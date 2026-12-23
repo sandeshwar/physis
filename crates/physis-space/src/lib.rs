@@ -30,6 +30,7 @@
 
 pub mod advect;
 pub mod key;
+pub mod refine;
 pub mod schedule;
 pub mod space;
 
