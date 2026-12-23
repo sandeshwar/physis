@@ -9,11 +9,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow};
+use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow, RigidBody2D};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, ConservationLedger,
-    ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance, KahanSum, Region,
-    Region3D, Scalar2D, Scalar3D, TimeScheme,
+    ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance, HeatCapacity, KahanSum,
+    Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
 use crate::lower::{Config, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig};
@@ -76,6 +76,20 @@ pub struct FlowOutcome {
     pub max_divergence: f64,
     /// Largest residual slip on a face touching the body, m/s.
     pub max_slip_speed: f64,
+    /// Final body centre, m.
+    pub body_position: [f64; 2],
+    /// Final body velocity, m/s.
+    pub body_velocity: [f64; 2],
+    /// Final net force on the body, N.
+    pub body_force: [f64; 2],
+    /// Final torque about the body centre, N·m.
+    pub body_torque: f64,
+    /// Path length the body travelled, m.
+    pub body_travel: f64,
+    /// Declared angular velocity, rad/s (measured, not integrated).
+    pub body_angular_velocity: f64,
+    /// Worst per-step relative residual of the body + fluid momentum budget.
+    pub momentum_residual: f64,
 }
 
 /// Oxygen figures from a reaction run.
@@ -170,9 +184,30 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         flow.set_velocity_fn(|_, _| velocity);
     }
 
+    let mut body = RigidBody2D::new(
+        config.sphere_centre,
+        config.body_velocity,
+        config.body_angular_velocity,
+        config.sphere_radius,
+        config.sphere_density,
+        config.density,
+        config.body_gravity,
+    )
+    .map_err(|error| format!("the body could not be built: {error}"))?;
+    let mut region = body.region(&config.grid);
+    if region.is_empty() {
+        return Err(format!(
+            "the body covers no cell of the {}x{} grid",
+            config.grid.nx(),
+            config.grid.ny()
+        ));
+    }
+
     let mut temperature = config.temperature.clone();
+    let mut capacity = config.capacity.clone();
+    let mut diffusivity = config.diffusivity.clone();
     let mut ledger = ConservationLedger::new();
-    ledger.begin_energy(&temperature, &config.capacity);
+    ledger.begin_energy(&temperature, &capacity);
 
     // The hottest cell drives the largest buoyant acceleration; the field only
     // cools, so this bound stays valid for the whole run.
@@ -184,6 +219,10 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         })
         .unwrap_or(0.0);
 
+    let body_mass = body.mass();
+    let net_weight = (config.sphere_density - config.density) * body.area();
+    let cell = config.grid.dx().min(config.grid.dy());
+
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon.max(1.0);
     let mut time = 0.0;
@@ -194,30 +233,156 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
     let mut max_slip_speed: f64 = 0.0;
     let mut max_pressure_iterations = 0usize;
     let mut total_pressure_iterations = 0usize;
+    // Energy carried by the solid as the material rasterisation slides with the
+    // body: the swap at fixed temperature is an internal transfer, not a flux.
+    let mut material_swap_energy = KahanSum::new();
+    let mut momentum_residual: f64 = 0.0;
+
+    // A body is free only when it declares gravity: without a body weight the
+    // reference coupled solve keeps the immersed body held, which is what the
+    // hot-sphere example relies on. A declared planet gravity releases it.
+    let free_body = config.body_gravity != [0.0, 0.0];
+    if !free_body {
+        // A held body has no degree of freedom; its declared velocity is not a
+        // state the solve integrates.
+        body.velocity = [0.0, 0.0];
+    }
 
     while time < horizon - tolerance {
         if step_cap.is_some_and(|cap| steps as u32 >= cap) {
             break;
         }
         let remaining = horizon - time;
-        let pre_step_model = flow.thermal_model(config.capacity.field(), &config.diffusivity);
-        let dt = clamp_coupled_dt(
+        let pre_step_model = flow.thermal_model(capacity.field(), &diffusivity);
+        let mut dt = clamp_coupled_dt(
             &flow,
             &pre_step_model,
             &config.cfl,
             max_acceleration,
             remaining,
         )?;
+        // A free body must not cross more than a CFL share of a cell in one
+        // step, so its region is re-rasterised smoothly rather than jumping.
+        let body_speed = body.velocity[0].hypot(body.velocity[1]);
+        if free_body && body_speed > 0.0 {
+            dt = dt.min(config.cfl.max_courant * cell / body_speed);
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err("the coupled time step with a moving body became invalid".to_owned());
+        }
+
+        flow.set_body_velocity(if free_body { body.velocity } else { [0.0, 0.0] });
+        flow.set_body_pivot(body.centre);
+        let fluid_momentum_before = flow.momentum();
+        let body_momentum_before = [body_mass * body.velocity[0], body_mass * body.velocity[1]];
+        let region_before = region.clone();
+
         let flow_step = flow
-            .step(&config.cfl, dt, Some(&temperature), Some(&config.sphere))
+            .step(&config.cfl, dt, Some(&temperature), Some(&region))
             .map_err(|error| format!("flow step failed: {error}"))?;
 
-        let model = flow.thermal_model(config.capacity.field(), &config.diffusivity);
+        let model = flow.thermal_model(capacity.field(), &diffusivity);
         let energy_step = temperature
             .advance(&model, flow_step.dt)
             .map_err(|error| format!("energy step failed: {error}"))?;
         ledger.account_flux(&energy_step.fluxes, flow_step.dt);
         temperature = energy_step.state;
+
+        // The penalized faces carry the displaced fluid with the body. Count
+        // that mass so the explicit partitioned update stays stable.
+        let added_mass = if free_body {
+            4.0 * config.density * region.count() as f64 * config.grid.volume()
+        } else {
+            0.0
+        };
+        let (body_step, next_region) = if free_body {
+            let step = body
+                .advance(
+                    flow_step.dt,
+                    flow_step.impulse.drag,
+                    flow_step.penalty_torque,
+                    added_mass,
+                    Some(&config.grid),
+                )
+                .map_err(|error| format!("body step failed: {error}"))?;
+            let next = body.region(&config.grid);
+            if !body.within(&config.grid) || next.is_empty() {
+                return Err(format!(
+                    "the body has left the {}x{} domain at ({:.4}, {:.4}) m after {:.4} s; stop \
+                     instead of simulating an empty tank",
+                    config.grid.nx(),
+                    config.grid.ny(),
+                    body.centre[0],
+                    body.centre[1],
+                    time + flow_step.dt
+                ));
+            }
+            (Some(step), next)
+        } else {
+            (None, region_before)
+        };
+
+        if let Some(body_step) = body_step {
+            // Re-rasterise the piecewise materials under the new body region and
+            // book the energy the material swap moved. The steel body is treated
+            // as isothermal (its conduction is far faster than the interface
+            // exchange), so its heat travels with it instead of being left
+            // behind on the Eulerian grid.
+            let solid_mean = mean_temperature(&temperature, &region);
+            let energy_before = capacity.energy(&temperature);
+            for (i, j) in next_region.cells() {
+                temperature.set_value(i, j, solid_mean);
+            }
+            let (next_capacity, next_diffusivity) = phase_fields(config, &next_region);
+            let energy_after = next_capacity.energy(&temperature);
+            material_swap_energy.add(energy_after - energy_before);
+            capacity = next_capacity;
+            diffusivity = next_diffusivity;
+            region = next_region;
+
+            // Per-step total momentum audit: body + fluid, against the external
+            // impulses and the boundary flux.
+            let fluid_momentum_after = flow.momentum();
+            let carried_mass = body_mass + added_mass;
+            let velocity_before = [
+                body_momentum_before[0] / body_mass,
+                body_momentum_before[1] / body_mass,
+            ];
+            let total_before = [
+                fluid_momentum_before[0] + carried_mass * velocity_before[0],
+                fluid_momentum_before[1] + carried_mass * velocity_before[1],
+            ];
+            let total_after = [
+                fluid_momentum_after[0] + carried_mass * body.velocity[0],
+                fluid_momentum_after[1] + carried_mass * body.velocity[1],
+            ];
+            let impulse = flow_step.impulse;
+            let mut expected = [0.0; 2];
+            for term in [
+                impulse.advective,
+                impulse.viscous,
+                impulse.pressure,
+                impulse.body,
+                impulse.buoyancy,
+            ] {
+                expected[0] += term[0];
+                expected[1] += term[1];
+            }
+            expected[0] += net_weight * body.gravity[0] * flow_step.dt + body_step.wall_impulse[0];
+            expected[1] += net_weight * body.gravity[1] * flow_step.dt + body_step.wall_impulse[1];
+            expected[0] += flow_step.inflow[0] - flow_step.outflow[0];
+            expected[1] += flow_step.inflow[1] - flow_step.outflow[1];
+            let delta = [
+                total_after[0] - total_before[0] - expected[0],
+                total_after[1] - total_before[1] - expected[1],
+            ];
+            let scale = total_before[0]
+                .hypot(total_before[1])
+                .max(total_after[0].hypot(total_after[1]))
+                .max(expected[0].hypot(expected[1]))
+                .max(f64::MIN_POSITIVE);
+            momentum_residual = momentum_residual.max(delta[0].hypot(delta[1]) / scale);
+        }
 
         time = (time + flow_step.dt).min(horizon);
         steps += 1;
@@ -229,19 +394,17 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         total_pressure_iterations += flow_step.pressure_iterations;
     }
 
-    let mut conservation = ledger.finish(None, Some((&temperature, &config.capacity)));
+    let mut conservation = ledger.finish(None, Some((&temperature, &capacity)));
+    // The material swap is an accounted internal transfer, so the flux-form
+    // drift stays at round-off while the solid slides through the grid.
+    conservation.energy_drift -= material_swap_energy.value();
     conservation.mass_initial = config.mass;
     conservation.mass_final = config.mass;
     conservation.mass_drift = 0.0;
 
-    let sphere_mean = mean_temperature(&temperature, &config.sphere);
-    let water_mean = mean_temperature(&temperature, &config.sphere.complement());
-    let plume = plume_profile(
-        &flow,
-        &config.sphere,
-        config.sphere_centre,
-        config.sphere_radius,
-    );
+    let sphere_mean = mean_temperature(&temperature, &region);
+    let water_mean = mean_temperature(&temperature, &region.complement());
+    let plume = plume_profile(&flow, &region, body.centre, config.sphere_radius);
 
     Ok(Outcome {
         backend: "cpu".to_owned(),
@@ -260,16 +423,46 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
             plume_peak_velocity: plume.peak,
             plume_peak_offset: plume.peak_offset,
             plume_edge_velocity: plume.edge,
+            max_divergence,
+            max_slip_speed,
+            body_position: body.centre,
+            body_velocity: body.velocity,
+            body_force: body.force,
+            body_torque: body.torque,
+            body_travel: body.travelled,
+            body_angular_velocity: body.angular_velocity,
+            momentum_residual,
             mean_pressure_iterations: if steps == 0 {
                 0.0
             } else {
                 total_pressure_iterations as f64 / steps as f64
             },
             max_pressure_iterations,
-            max_divergence,
-            max_slip_speed,
         }),
     })
+}
+
+/// Rebuilds the piecewise volumetric heat capacity and thermal diffusivity for
+/// a body region, so the material rasterisation follows the moving body.
+fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, Scalar2D) {
+    let grid = &config.grid;
+    let fluid = region.complement();
+    let mut capacity = HeatCapacity::zeroed(grid);
+    capacity.assign(region, &config.solid_material);
+    capacity.assign(&fluid, &config.fluid_material);
+    let mut conductivity = Scalar2D::cell(grid.clone());
+    for (i, j) in fluid.cells() {
+        conductivity.set_value(i, j, config.fluid_material.conductivity());
+    }
+    for (i, j) in region.cells() {
+        conductivity.set_value(i, j, config.solid_material.conductivity());
+    }
+    let mut diffusivity = Scalar2D::cell(grid.clone());
+    for (i, j) in grid.iter_cells() {
+        let (ii, jj) = (i as isize, j as isize);
+        diffusivity.set_value(i, j, conductivity.value(ii, jj) / capacity.at(ii, jj));
+    }
+    (capacity, diffusivity)
 }
 
 /// Vertical velocity in the column of fluid above the body.
@@ -832,6 +1025,32 @@ impl Report<'_> {
         writeln!(f, "max slip speed on body: {:?} m/s", flow.max_slip_speed)?;
         writeln!(
             f,
+            "body centre: ({:?}, {:?}) m",
+            flow.body_position[0], flow.body_position[1]
+        )?;
+        writeln!(
+            f,
+            "body velocity: ({:?}, {:?}) m/s",
+            flow.body_velocity[0], flow.body_velocity[1]
+        )?;
+        writeln!(
+            f,
+            "body net force: ({:?}, {:?}) N",
+            flow.body_force[0], flow.body_force[1]
+        )?;
+        writeln!(
+            f,
+            "body torque about centre: {:?} N*m (rotation is not integrated; omega = {:?} rad/s held)",
+            flow.body_torque, flow.body_angular_velocity
+        )?;
+        writeln!(f, "body distance travelled: {:?} m", flow.body_travel)?;
+        writeln!(
+            f,
+            "momentum residual: {:?} (worst, body + fluid, relative, per step)",
+            flow.momentum_residual
+        )?;
+        writeln!(
+            f,
             "mass drift: {:?} (relative {:?})",
             conservation.mass_drift,
             conservation.mass_drift_relative()
@@ -1032,6 +1251,33 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
             out.push_str(&format!(
                 "  \"max_slip_speed\": {},\n",
                 json_number(flow.max_slip_speed)
+            ));
+            out.push_str(&format!(
+                "  \"body_position\": [{}, {}],\n",
+                json_number(flow.body_position[0]),
+                json_number(flow.body_position[1])
+            ));
+            out.push_str(&format!(
+                "  \"body_velocity\": [{}, {}],\n",
+                json_number(flow.body_velocity[0]),
+                json_number(flow.body_velocity[1])
+            ));
+            out.push_str(&format!(
+                "  \"body_net_force\": [{}, {}],\n",
+                json_number(flow.body_force[0]),
+                json_number(flow.body_force[1])
+            ));
+            out.push_str(&format!(
+                "  \"body_torque\": {},\n",
+                json_number(flow.body_torque)
+            ));
+            out.push_str(&format!(
+                "  \"body_distance_travelled\": {},\n",
+                json_number(flow.body_travel)
+            ));
+            out.push_str(&format!(
+                "  \"momentum_residual\": {},\n",
+                json_number(flow.momentum_residual)
             ));
             out.push_str(&format!(
                 "  \"operator_split\": {},\n",

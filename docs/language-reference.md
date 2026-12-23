@@ -824,22 +824,26 @@ cover.
   `conserves momentum` (or `conserves mass`) law is present it integrates
   incompressible flow with Boussinesq buoyancy reading the temperature field
   and Brinkman no-slip on the body, operator-split as momentum prediction,
-  penalization, pressure projection, then energy transport; without one it
-  runs the conduction-only path with a fixed initial velocity. A `Volume3D`
-  domain instead takes the 3D conduction path: one `Volume3D` box, one
-  `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
-  cell-centred `Grid3D`. That path integrates heat conduction only — a
-  momentum law and the velocity field are notes, so there is no 3D flow,
-  buoyancy or advection. A single `reaction` declaration selects the
-  reaction–diffusion path instead: one tissue `Volume2D`, one
-  Michaelis–Menten reaction consuming one substrate, and a
-  `∂(Vessel ∩ Tissue)` wall held at the reservoir concentration. `--grid`,
-  `--steps` and `--json` apply to all paths. Body motion is held fixed,
-  `refine`, `sleep` and the accelerator `target` are advisory notes, and mass
-  is reported as constant because no CPU path transports mass through the
-  closed domain. Populations, multiple domains, multiple bodies, general
-  interfaces, `surrogate` solve clauses and `SoftVolume3D` domains are rejected
-  with status `2`.
+  penalization, pressure projection, then energy transport. A body that
+  declares `gravity: (…)` releases its translation: the net weight and the
+  momentum the Brinkman penalty removes from the fluid move it, the body region
+  is re-rasterised each step, and its position, velocity, force, torque and
+  distance are reported. A body without `gravity` is held at its initial
+  position; rotation is not integrated either way. Without a momentum law the
+  run is conduction-only with a fixed initial velocity. A `Volume3D` domain
+  instead takes the 3D conduction path: one `Volume3D` box, one `Sphere3D`
+  rigid body, the same fluid/solid thermal laws and couple, on a cell-centred
+  `Grid3D`. That path integrates heat conduction only — a momentum law and the
+  velocity field are notes, so there is no 3D flow, buoyancy, advection or body
+  motion. A single `reaction` declaration selects the reaction–diffusion path
+  instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
+  substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
+  concentration. `--grid`, `--steps` and `--json` apply to all paths. `refine`,
+  `sleep` and the accelerator `target` are advisory notes, and mass is reported
+  as constant because no CPU path transports mass through the closed domain.
+  Populations, multiple domains, multiple bodies, general interfaces,
+  `surrogate` solve clauses and `SoftVolume3D` domains are rejected with
+  status `2`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
   double-single transport step, and `physis run --backend gpu` dispatches to it
   for a 2D conduction-only module. It does not cover the coupled flow path, the

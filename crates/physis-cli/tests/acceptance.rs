@@ -125,6 +125,38 @@ fn relative_after(text: &str, key: &str) -> f64 {
         .unwrap_or_else(|error| panic!("relative drift is not a number in {line:?}: {error}"))
 }
 
+/// Parses the two-component tuple after `key:`, e.g.
+/// `body velocity: (0.0, -0.25) m/s`.
+fn tuple_after(text: &str, key: &str) -> [f64; 2] {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let inside = line
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(tuple, _)| tuple)
+        .unwrap_or_else(|| panic!("`{key}` line has no tuple: {line}"));
+    let mut parts = inside.split(',');
+    let first: f64 = parts
+        .next()
+        .expect("a first component")
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| {
+            panic!("`{key}` first component is not a number in {line:?}: {error}")
+        });
+    let second: f64 = parts
+        .next()
+        .expect("a second component")
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| {
+            panic!("`{key}` second component is not a number in {line:?}: {error}")
+        });
+    [first, second]
+}
+
 /// A uniquely named `.phys` file that removes itself.
 struct TempPhys {
     path: PathBuf,
@@ -277,6 +309,175 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
         notes.contains("rigid-body motion"),
         "the remaining body-motion advisory must stay:\n{notes}"
     );
+}
+
+/// A two-dimensional steel ball in a quiescent viscous tank. `gravity` is the
+/// body property text (`gravity: (0, -9.81)<m/s^2>,` or empty for a held body).
+fn settling_source(
+    solid_density: f64,
+    gravity: &str,
+    height: f64,
+    start_y: f64,
+    viscosity: f64,
+) -> String {
+    format!(
+        "domain Tank : Volume2D<m> [box: (0..0.06, 0..{height}), adaptive: 1mm..5mm]\n\
+         material Water {{\n\
+             rho0: 998.0<kg/m³>, mu: {viscosity}<Pa*s>, cp: 4184.0<J/(kg*K)>,\n\
+             k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>\n\
+         }}\n\
+         material Solid {{ rho: {solid_density}<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }}\n\
+         field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>\n\
+         field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>\n\
+         field T : Scalar<K> @Cell over Tank = 293.15<K>\n\
+         body Ball : RigidBody<Solid> {{\n\
+             shape: Circle2D(radius: 5<mm>), pos: (0.03, {start_y})<m>,\n\
+             vel: (0, 0)<m/s>, omega: 0<rad/s>, {gravity}\n\
+             field T_s : Scalar<K> @Cell over self = 293.15<K>\n\
+         }}\n\
+         law FluidMomentum(m: Water) over Tank \\ Ball conserves momentum {{\n\
+             let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)\n\
+             m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma\n\
+             ∇ · v == 0<1/s>\n\
+         }}\n\
+         law FluidThermal(m: Water) over Tank \\ Ball conserves energy {{\n\
+             m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)\n\
+         }}\n\
+         law SolidThermal(m: Solid) over Ball conserves energy {{\n\
+             m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n\
+         }}\n\
+         couple FluidSolid on S = ∂(Tank ∩ Ball) {{\n\
+             v|_S == Ball.vel + Ball.omega × (x - Ball.pos)\n\
+             let traction : Vector<Pa> = sigma · n_out\n\
+             Ball.ext_force += ∫_S traction dA\n\
+             T|_S == Ball.T_s|_S\n\
+         }}\n\
+         solve Settle for 5.0<s> {{\n\
+             timestep : local_cfl(max_courant: 0.5)\n\
+         }}\n"
+    )
+}
+
+const BALL_RADIUS: f64 = 0.005;
+
+#[test]
+fn a_settling_sphere_approaches_its_terminal_velocity() {
+    let fixture = TempPhys::new(&settling_source(
+        7850.0,
+        "gravity: (0, -9.81)<m/s^2>,",
+        0.6,
+        0.55,
+        0.05,
+    ));
+    let output = fixture.run_with(&["--steps", "300"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the settling run must succeed:\nstderr:\n{}\nstdout:\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let report = stdout(&output);
+    let velocity = tuple_after(&report, "body velocity:")[1];
+    let travelled = value_after(&report, "body distance travelled:");
+    assert!(
+        velocity < -0.1,
+        "the denser sphere must settle downward, got {velocity} m/s\n{report}"
+    );
+    assert!(
+        travelled > 0.05,
+        "the sphere must translate through the grid, travelled {travelled} m\n{report}"
+    );
+
+    let (rho_s, rho_f, mu) = (7850.0, 998.0, 0.05);
+    let stokes = 2.0 * (rho_s - rho_f) * 9.81 * BALL_RADIUS * BALL_RADIUS / (9.0 * mu);
+    let reynolds = rho_f * velocity.abs() * 2.0 * BALL_RADIUS / mu;
+    let corrected = if reynolds > 0.1 {
+        stokes / (1.0 + 0.15 * reynolds.powf(0.687))
+    } else {
+        stokes
+    };
+    let percent = 100.0 * (velocity.abs() - corrected).abs() / corrected;
+    println!(
+        "measured settling speed {:.4e} m/s vs 3D Stokes {:.4e} m/s, Re {:.3e}, \
+         Schiller-Naumann {:.4e} m/s ({:.0}% off; the reference body is a 2D disk, not a 3D sphere)",
+        velocity.abs(),
+        stokes,
+        reynolds,
+        corrected,
+        percent
+    );
+    assert!(
+        velocity.is_finite() && velocity.abs() > 1.0e-3,
+        "a measured settling speed is required, got {velocity}"
+    );
+}
+
+#[test]
+fn the_settling_body_and_fluid_momentum_budget_closes() {
+    let fixture = TempPhys::new(&settling_source(
+        7850.0,
+        "gravity: (0, -9.81)<m/s^2>,",
+        0.6,
+        0.55,
+        0.05,
+    ));
+    let output = fixture.run_with(&["--steps", "200"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    let residual = value_after(&report, "momentum residual:");
+    assert!(
+        residual < 1.0e-10,
+        "the body + fluid momentum residual {residual:e} must stay below 1e-10\n{report}"
+    );
+}
+
+#[test]
+fn a_neutrally_buoyant_sphere_stays_within_one_cell() {
+    let fixture = TempPhys::new(&settling_source(
+        998.0,
+        "gravity: (0, -9.81)<m/s^2>,",
+        0.12,
+        0.06,
+        0.05,
+    ));
+    let output = fixture.run_with(&["--steps", "200"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    let centre = tuple_after(&report, "body centre:");
+    let velocity = tuple_after(&report, "body velocity:");
+    let excursion = (centre[1] - 0.06).abs();
+    let cell = 0.06 / 24.0;
+    println!("neutral-buoyancy excursion {excursion:e} m over 200 steps (one cell {cell:e} m)");
+    assert!(
+        excursion <= cell,
+        "a matched-density sphere must stay within one cell ({cell:e} m), moved {excursion:e} m\n{report}"
+    );
+    assert!(
+        velocity[1].abs() < 1.0e-9,
+        "it must not drift: {velocity:?}\n{report}"
+    );
+}
+
+#[test]
+fn a_body_without_gravity_or_velocity_does_not_drift() {
+    let fixture = TempPhys::new(&settling_source(7850.0, "", 0.12, 0.06, 0.05));
+    let output = fixture.run_with(&["--steps", "200"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    let centre = tuple_after(&report, "body centre:");
+    let velocity = tuple_after(&report, "body velocity:");
+    let travelled = value_after(&report, "body distance travelled:");
+    println!(
+        "zero-gravity drift: centre ({:.6}, {:.6}) m, velocity {:?}, travelled {travelled:e} m",
+        centre[0], centre[1], velocity
+    );
+    assert!(
+        travelled < 1.0e-12,
+        "the body must not move: {travelled:e} m\n{report}"
+    );
+    assert!(velocity[1].abs() < 1.0e-12, "{velocity:?}\n{report}");
+    assert!((centre[1] - 0.06).abs() < 1.0e-12, "{centre:?}\n{report}");
 }
 
 #[test]
