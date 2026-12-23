@@ -510,17 +510,25 @@ fn face_value(
     scheme: AdvectionScheme,
 ) -> f64 {
     let (di, dj, dk) = axis.offset();
-    let direction = if speed >= 0.0 { -1 } else { 1 };
-    let near = (i + direction * di, j + direction * dj, k + direction * dk);
+    // Face `(i, j, k)` sits on the low side of cell `(i, j, k)` (see
+    // `divergence_of`). For positive speed the upstream cell is the one before
+    // the face, `(i - di, j - dj, k - dk)`; for negative speed it is the one
+    // after it, `(i, j, k)`. Reading `(i + di, j + dj, k + dk)` for negative
+    // speed skips the adjacent cell and shifts the profile two cells per step.
+    let near = if speed >= 0.0 {
+        (i - di, j - dj, k - dk)
+    } else {
+        (i, j, k)
+    };
     let first = sample.value(near.0, near.1, near.2);
     match scheme {
         AdvectionScheme::Upwind => first,
         AdvectionScheme::SecondOrderUpwind => {
-            let far = (
-                near.0 + direction * di,
-                near.1 + direction * dj,
-                near.2 + direction * dk,
-            );
+            let far = if speed >= 0.0 {
+                (i - 2 * di, j - 2 * dj, k - 2 * dk)
+            } else {
+                (i + di, j + dj, k + dk)
+            };
             1.5 * first - 0.5 * sample.value(far.0, far.1, far.2)
         }
     }
