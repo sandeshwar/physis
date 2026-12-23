@@ -267,6 +267,11 @@ pub unsafe extern "C" fn physis_diagnostics_free(diagnostics: *mut PhysisDiagnos
 /// `json_out` with `*json_len == 0` to query the size; the call then returns
 /// [`PHYSIS_ERROR_BUFFER_TOO_SMALL`] without writing.
 ///
+/// The host path always runs the reference CPU solver, because this crate does
+/// not link the GPU backend. The report's `backend` field therefore reads
+/// `"cpu"`, including for modules whose `physis run` default (`auto`) would
+/// choose a GPU.
+///
 /// # Safety
 ///
 /// When `json_out` is non-null it must point to at least `*json_len` writable
@@ -298,7 +303,20 @@ fn run_file_impl(path: *const c_char, json_out: *mut c_char, json_len: *mut usiz
     }
 }
 
+/// Renders the `physis run --json` object for `path` with the whole solve
+/// horizon.
 fn render_report(path: &Path) -> Result<String, c_int> {
+    render_report_within(path, None)
+}
+
+/// Renders the `physis run --json` object for `path`, capped at `steps` steps
+/// when one is given.
+///
+/// This is the single entry point both `physis_run_file` and the equivalence
+/// test use, so the host report and the CLI report cannot describe different
+/// physics: the CLI calls the same `lower_with_grid` and `simulate::execute`
+/// compiled from these sources.
+fn render_report_within(path: &Path, steps: Option<u32>) -> Result<String, c_int> {
     let started = Instant::now();
     let source = fs::read_to_string(path).map_err(|_| PHYSIS_ERROR_IO)?;
     let items = parse(&source).map_err(|_| PHYSIS_ERROR_CHECK)?;
@@ -309,7 +327,7 @@ fn render_report(path: &Path) -> Result<String, c_int> {
         return Err(PHYSIS_ERROR_CHECK);
     }
     let config = crate::lower::lower_with_grid(&items, None).map_err(|_| PHYSIS_ERROR_CHECK)?;
-    let mut outcome = crate::simulate::execute(&config, None).map_err(|_| PHYSIS_ERROR_SOLVER)?;
+    let mut outcome = crate::simulate::execute(&config, steps).map_err(|_| PHYSIS_ERROR_SOLVER)?;
     outcome.elapsed = started.elapsed();
     Ok(crate::simulate::to_json(&outcome, &config))
 }
@@ -332,4 +350,140 @@ fn write_json(json: &str, json_out: *mut c_char, json_len: *mut usize) -> c_int 
         *json_len = needed;
     }
     PHYSIS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::render_report_within;
+
+    /// The only field that legitimately differs between two runs of the same
+    /// physics: wall-clock time.
+    const VOLATILE: &[&str] = &["elapsed_seconds"];
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/physis-ffi lives under the repository root")
+            .to_path_buf()
+    }
+
+    fn target_dir() -> PathBuf {
+        std::env::current_exe()
+            .expect("test binary path")
+            .parent()
+            .and_then(Path::parent)
+            .expect("test binary lives under target/<profile>/deps")
+            .to_path_buf()
+    }
+
+    /// Builds `physis` on demand so the CLI side of the comparison is always
+    /// the binary compiled from the sources in this checkout, never a
+    /// previously installed one.
+    fn cli_binary() -> PathBuf {
+        let name = if cfg!(windows) {
+            "physis.exe"
+        } else {
+            "physis"
+        };
+        let binary = target_dir().join(name);
+        if !binary.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = Command::new(cargo)
+                .args(["build", "-p", "physis-cli"])
+                .current_dir(repo_root())
+                .status()
+                .expect("run cargo to build the physis binary");
+            assert!(status.success(), "cargo build -p physis-cli failed");
+        }
+        binary
+    }
+
+    fn cli_report(path: &Path, steps: u32) -> String {
+        let output = Command::new(cli_binary())
+            .arg("run")
+            .arg(path)
+            .args(["--steps", &steps.to_string(), "--json", "--backend", "cpu"])
+            .output()
+            .expect("run the physis binary");
+        assert!(
+            output.status.success(),
+            "physis run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("the report is UTF-8")
+    }
+
+    /// Splits one report object into its top-level `"key": value` fields.
+    ///
+    /// `simulate::to_json` writes one field per line, so a line-wise split is
+    /// enough for a field-by-field comparison and needs no JSON dependency.
+    fn fields(json: &str) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for line in json.lines() {
+            let Some(rest) = line.trim().strip_prefix('"') else {
+                continue;
+            };
+            let Some((key, value)) = rest.split_once("\": ") else {
+                continue;
+            };
+            let value = value.strip_suffix(',').unwrap_or(value).trim();
+            map.insert(key.to_string(), value.to_string());
+        }
+        map
+    }
+
+    #[test]
+    fn host_report_matches_the_cli_field_by_field() {
+        let path = repo_root().join("examples/hot_sphere_2d.phys");
+        let host = render_report_within(&path, Some(1)).expect("the host path runs the example");
+        let cli = cli_report(&path, 1);
+
+        let mut host = fields(&host);
+        let mut cli = fields(&cli);
+        for volatile in VOLATILE {
+            host.remove(*volatile);
+            cli.remove(*volatile);
+        }
+
+        assert_eq!(
+            host.keys().collect::<Vec<_>>(),
+            cli.keys().collect::<Vec<_>>(),
+            "the host report and `physis run` disagree on which fields exist"
+        );
+        for (key, value) in &cli {
+            assert_eq!(
+                host.get(key),
+                Some(value),
+                "field `{key}` differs: host {:?}, cli {value}",
+                host.get(key)
+            );
+        }
+
+        // The equivalence above would also hold if both sides regressed to the
+        // thermal-only lowering, so pin the coupled shape explicitly.
+        assert_eq!(
+            host.get("backend").map(String::as_str),
+            Some("\"cpu\""),
+            "the host path is CPU-only and must say so"
+        );
+        assert_eq!(
+            host.get("grid").map(String::as_str),
+            Some("{\"nx\": 80, \"ny\": 80, \"dx\": 0.025}"),
+            "the coupled flow grid resolves the body with 4 cells across"
+        );
+        assert!(
+            host.contains_key("plume_cells"),
+            "the coupled flow figures (plume, pressure, divergence) must be present"
+        );
+        assert_eq!(
+            host.get("operator_split").map(String::as_str),
+            Some(format!("\"{}\"", crate::simulate::FLOW_SPLIT).as_str()),
+            "the coupled operator split must be reported"
+        );
+    }
 }

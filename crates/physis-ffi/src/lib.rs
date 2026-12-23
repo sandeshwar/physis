@@ -21,6 +21,18 @@
 //! of `physis run --json` — not a second, drifting implementation — this crate
 //! compiles those two modules from their existing sources. They are not
 //! modified by this crate.
+//!
+//! Cargo tracks those `#[path]` sources in this crate's dep-info, so a change
+//! to `lower.rs` or `simulate.rs` rebuilds the library. The static and shared
+//! libraries are separate artifacts from the `rlib` that `cargo test` links,
+//! though: a host that loads one built from an older revision keeps running
+//! that revision's physics. The C and Python tests therefore rebuild the
+//! libraries before loading them, and both compare the host JSON with the CLI
+//! JSON field by field.
+//!
+//! The host path is CPU-only. This crate does not depend on `physis-gpu`, so
+//! the report's `backend` field always reads `"cpu"`, including for modules
+//! whose `physis run` default (`auto`) would pick a GPU adapter.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

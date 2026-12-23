@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -84,24 +85,95 @@ fn target_dir() -> PathBuf {
 }
 
 /// `cargo test` only links the `rlib`; the static and shared libraries that the
-/// C and Python callers load are built on demand so a plain `cargo test -p
-/// physis-ffi` is enough.
+/// C and Python callers load are not artifacts of a test run. They are rebuilt
+/// on every call rather than only when a file is missing: a library left over
+/// from an older checkout keeps answering with that revision's physics, so the
+/// host tests would silently validate obsolete code. That is exactly how the C
+/// ABI kept reporting the thermal-only grid after the CLI grew the coupled flow
+/// path.
 fn ensure_ffi_libraries() -> PathBuf {
     let target = target_dir();
-    if !target.join(static_library_name()).is_file()
-        || !target.join(shared_library_name()).is_file()
-    {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(cargo)
-            .arg("build")
-            .arg("-p")
-            .arg("physis-ffi")
-            .current_dir(repo_root())
-            .status()
-            .expect("run cargo to build the FFI libraries");
-        assert!(status.success(), "cargo build -p physis-ffi failed");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut build = Command::new(cargo);
+    build
+        .arg("build")
+        .arg("-p")
+        .arg("physis-ffi")
+        .current_dir(repo_root());
+    if is_release_profile(&target) {
+        build.arg("--release");
     }
+    let status = build
+        .status()
+        .expect("run cargo to build the FFI libraries");
+    assert!(status.success(), "cargo build -p physis-ffi failed");
     target
+}
+
+/// Whether `target` is the `release` profile directory.
+fn is_release_profile(target: &Path) -> bool {
+    target.file_name().is_some_and(|name| name == "release")
+}
+
+/// Builds `physis` on demand so the CLI side of a comparison is the binary
+/// compiled from this checkout, not one installed elsewhere.
+fn ensure_cli_binary() -> PathBuf {
+    let name = if cfg!(windows) {
+        "physis.exe"
+    } else {
+        "physis"
+    };
+    let binary = target_dir().join(name);
+    if !binary.is_file() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let mut build = Command::new(cargo);
+        build
+            .args(["build", "-p", "physis-cli"])
+            .current_dir(repo_root());
+        if is_release_profile(&target_dir()) {
+            build.arg("--release");
+        }
+        let status = build
+            .status()
+            .expect("run cargo to build the physis binary");
+        assert!(status.success(), "cargo build -p physis-cli failed");
+    }
+    binary
+}
+
+/// Runs `physis run --json --backend cpu` on `path` and returns its report.
+fn cli_report(path: &Path) -> String {
+    let output = Command::new(ensure_cli_binary())
+        .arg("run")
+        .arg(path)
+        .args(["--json", "--backend", "cpu"])
+        .output()
+        .expect("run the physis binary");
+    assert!(
+        output.status.success(),
+        "physis run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("the report is UTF-8")
+}
+
+/// Splits one report object into its top-level `"key": value` fields.
+///
+/// `simulate::to_json` writes one field per line, so a line-wise split is
+/// enough for a field-by-field comparison and needs no JSON dependency.
+fn fields(json: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in json.lines() {
+        let Some(rest) = line.trim().strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, value)) = rest.split_once("\": ") else {
+            continue;
+        };
+        let value = value.strip_suffix(',').unwrap_or(value).trim();
+        map.insert(key.to_string(), value.to_string());
+    }
+    map
 }
 
 fn run_report(path: &Path) -> Result<String, i32> {
@@ -190,10 +262,11 @@ fn invalid_utf8_and_null_are_rejected() {
 
 #[test]
 fn run_file_returns_the_cli_json() {
-    let report = run_report(&repo_root().join("examples/hot_sphere_2d.phys"))
-        .expect("the reference example runs");
+    let example = repo_root().join("examples/hot_sphere_2d.phys");
+    let report = run_report(&example).expect("the reference example runs");
     assert!(report.starts_with("{\n"), "unexpected report: {report}");
     for expected in [
+        "\"backend\": \"cpu\",",
         "\"mass_drift\": 0.0,",
         "\"mass_drift_relative\": 0.0,",
         "\"energy_drift\": 0.0,",
@@ -202,6 +275,7 @@ fn run_file_returns_the_cli_json() {
         "\"water_mean_temperature\": 293.151736681535,",
         "\"mean_upward_velocity_above_sphere\": 0.00015520229269625665,",
         "\"max_divergence\": 5.1799757788250494e-15,",
+        "\"plume_cells\": 48,",
         "\"grid\": {\"nx\": 80, \"ny\": 80, \"dx\": 0.025},",
     ] {
         assert!(
@@ -210,6 +284,26 @@ fn run_file_returns_the_cli_json() {
         );
     }
     assert!(report.trim_end().ends_with('}'));
+
+    // The host must compute what the CLI computes, so compare every field but
+    // the wall-clock one against `physis run --json --backend cpu`.
+    let mut host = fields(&report);
+    let mut cli = fields(&cli_report(&example));
+    host.remove("elapsed_seconds");
+    cli.remove("elapsed_seconds");
+    assert_eq!(
+        host.keys().collect::<Vec<_>>(),
+        cli.keys().collect::<Vec<_>>(),
+        "the host report and `physis run` disagree on which fields exist"
+    );
+    for (key, value) in &cli {
+        assert_eq!(
+            host.get(key),
+            Some(value),
+            "field `{key}` differs: host {:?}, cli {value}",
+            host.get(key)
+        );
+    }
 }
 
 #[test]
@@ -312,6 +406,10 @@ fn python_demo_prints_drift_numbers() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "python demo failed: {stderr}");
+    assert!(
+        stdout.contains("grid: 80 x 80 cells (0.025 m per cell)"),
+        "the demo must run the coupled flow grid: {stdout}"
+    );
     assert!(stdout.contains("mass drift: 0.0"), "stdout: {stdout}");
     assert!(stdout.contains("energy drift: 0.0"), "stdout: {stdout}");
     assert!(
