@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -26,3 +26,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  bench:
+    name: benchmark baseline (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Build the CLI the tissue fixture runs through
+        run: cargo build --release -p physis-cli
+      - name: Guard the benchmark baselines
+        run: cargo run --release -p xtask -- bench --check
+

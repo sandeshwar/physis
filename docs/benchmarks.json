@@ -1,0 +1,18 @@
+{
+  "commit": "2abf4a0bf777fd1081bb75d41a294d152b77a43e",
+  "environment": {
+    "gpu_adapter": "Apple M4 Max"
+  },
+  "measured_at_unix": 1798038718,
+  "metrics": {
+    "advection_2d_order": 1.9498441694834365,
+    "advection_3d_order": 1.8821076711599884,
+    "gpu_f32_throughput": 7420569218.666803,
+    "hot_sphere_energy_drift": 0.0,
+    "mpm_wave_speed_error": -0.001372794524544041,
+    "ssa_diffusion_length": 3.002935900082134,
+    "tissue_oxygen_drift": 2.76395857387148e-16
+  },
+  "reason": "establish the first committed benchmark baseline; mirrors the crate acceptance fixtures",
+  "schema": 1
+}
