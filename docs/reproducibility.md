@@ -206,11 +206,12 @@ Without an adapter:
   fresh artifacts.
 - **No cold-build warnings.** The build, clippy and test logs contained no
   `warning:` lines; an incremental build would not have changed that here.
-- **One stale documentation count.** The README says `cargo test --workspace`
-  passes 407 tests; the current tree reports 530 (506 library/integration plus
-  24 doctests). The clean run reproduced 530, so the count in the README is
-  simply out of date. It is a documentation number, not a build dependency, and
-  is outside this task's file scope.
+- **One stale documentation count, now reconciled.** The README said
+  `cargo test --workspace` passes 407 tests; the tree at commit `7961e19`
+  reported 530 (506 library/integration plus 24 doctests), and the clean run
+  reproduced that. The README now pins the count measured on the current tree,
+  538 (514 library/integration plus 24 doctests); the eight-test difference is
+  the `physis-gpu` transport tests merged after this measurement.
 - **A target-path assumption.** The quickstart shows `./target/debug/physis`.
   That is correct for the default target directory but not when
   `CARGO_TARGET_DIR` is relocated, as this script does; the script therefore

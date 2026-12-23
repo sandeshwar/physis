@@ -59,9 +59,12 @@ being lowered.
   `physis-space` bricks with finite-permeability walls, and a 1D continuum
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with the wall held at the reservoir concentration.
-- `cargo test --workspace` passes **535 tests**. `cargo fmt --all --check` and
+- `cargo test --workspace` passes **538 tests** (514 library/integration plus 24
+  doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
+  The [reproducibility page](docs/reproducibility.md) records the clean-checkout
+  run that measures this count.
 - `physis-mpm` implements 3D material point method with neo-Hookean
   elasticity, quadratic B-spline transfer and scalar damage with fracture
   energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md));
@@ -143,8 +146,10 @@ does not retain spans.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
 - [Examples](examples/README.md): the four reference programs and the C
   embedding example.
-- [Architecture](docs/architecture.md): the crate map, the three lowered paths,
+- [Architecture](docs/architecture.md): the crate map, the four lowered paths,
   the conservation story and the not-wired table.
+- [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
+  the stages it runs and the measured cost of a cold build.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
 documentation, all four example programs, and the documented check/run output
