@@ -1,9 +1,10 @@
 //! Stage 3 of the Physis pipeline: sparse hierarchical space IR.
 //!
 //! SpaceIR backs a continuous domain with a hierarchy of fixed-resolution
-//! bricks keyed in Morton Z-order ([`Space`]), advances them on a two-level
-//! local time schedule ([`Schedule`]) and parks quiescent regions in an
-//! analytical sleep state until a boundary flux wakes them.
+//! bricks keyed in Morton Z-order ([`Space`]), advances them on a 2–4 level
+//! local time schedule ([`Schedule`]) driven by a local CFL budget, parks
+//! quiescent regions in an analytical sleep state until a boundary flux wakes
+//! them, and reports where a refinement trigger wants bricks split.
 //!
 //! ```
 //! use physis_space::advect::{Advection, run};
