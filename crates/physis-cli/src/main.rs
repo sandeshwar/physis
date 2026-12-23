@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use physis_physir::{Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
 
 #[derive(Debug, Parser)]
@@ -51,8 +52,23 @@ fn check(path: &Path) -> u8 {
     };
     match parse(&source) {
         Ok(items) => {
-            println!("ok: {} items", items.len());
-            0
+            let diagnostics = check_items(&items);
+            if diagnostics.is_empty() {
+                println!("ok: {} items", items.len());
+                return 0;
+            }
+            let mut failed = false;
+            for diagnostic in &diagnostics {
+                let severity = match diagnostic.severity {
+                    Severity::Error => {
+                        failed = true;
+                        "error"
+                    }
+                    Severity::Warning => "warning",
+                };
+                eprintln!("{}: {severity}: {}", path.display(), diagnostic.message);
+            }
+            u8::from(failed)
         }
         Err(errors) => {
             eprint!("{}", render_diagnostics(path, &source, &errors));

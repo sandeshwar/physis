@@ -1,0 +1,70 @@
+//! Acceptance tests for the PhysIR checker: the reference programs check
+//! clean, diagnostics are declared in source order, and malformed prefixes
+//! never panic.
+
+use physis_physir::check::{check, diagnose};
+use physis_syntax::parse;
+
+const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
+const CAPILLARY: &str = include_str!("../../../examples/capillary_o2.phys");
+
+fn items(source: &str) -> Vec<physis_syntax::Item> {
+    parse(source).unwrap_or_else(|errors| panic!("source must parse: {errors:#?}"))
+}
+
+#[test]
+fn the_hot_sphere_example_checks_clean() {
+    assert_eq!(check(&items(HOT_SPHERE)), Vec::new());
+    assert_eq!(diagnose(&items(HOT_SPHERE)), Vec::new());
+}
+
+#[test]
+fn the_capillary_example_checks_clean() {
+    assert_eq!(check(&items(CAPILLARY)), Vec::new());
+    assert_eq!(diagnose(&items(CAPILLARY)), Vec::new());
+}
+
+#[test]
+fn every_prefix_of_the_examples_is_safe() {
+    for source in [HOT_SPHERE, CAPILLARY] {
+        for (end, ch) in source.char_indices() {
+            let boundary = end + ch.len_utf8();
+            let prefix = source.get(..boundary).unwrap_or_default();
+            if let Ok(items) = parse(prefix) {
+                let _ = check(&items);
+                let _ = diagnose(&items);
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostics_are_ordered_by_declaration() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field First : Scalar<furlong> @Cell over Tank
+field Second : Scalar<cubit> @Cell over Tank
+law Third over Tank { mystery == 0<1> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    let declarations: Vec<&str> = diagnostics
+        .iter()
+        .map(|found| found.declaration.as_str())
+        .collect();
+    assert_eq!(declarations, vec!["First", "Second", "Third"]);
+}
+
+#[test]
+fn diagnostics_name_their_declaration() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Broken over Tank { 1<m> == 1<s> }
+"#;
+    let diagnostics = check(&items(source));
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0].message.contains("Broken"),
+        "{}",
+        diagnostics[0].message
+    );
+}
