@@ -104,6 +104,7 @@ fn documented_phys_blocks_parse() {
         root.join("docs/language-reference.md"),
         root.join("docs/grammar.md"),
         root.join("docs/quickstart.md"),
+        root.join("docs/architecture.md"),
     ];
     collect_files(&root.join("examples"), "md", &mut documents);
 
@@ -163,6 +164,7 @@ fn example_programs_check_clean() {
         "examples/hot_sphere_2d.phys",
         "examples/tissue_oxygen_2d.phys",
         "examples/capillary_o2.phys",
+        "examples/hot_sphere_3d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -218,6 +220,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/hot_sphere_2d.phys",
         "examples/tissue_oxygen_2d.phys",
         "examples/capillary_o2.phys",
+        "examples/hot_sphere_3d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -276,6 +279,7 @@ fn documented_check_commands_match_cli() {
         root.join("README.md"),
         root.join("docs/language-reference.md"),
         root.join("docs/quickstart.md"),
+        root.join("docs/architecture.md"),
         root.join("examples/README.md"),
     ];
     let mut verified = 0;
@@ -388,27 +392,107 @@ fn examples_readme_run_outputs_match_cli() {
     );
     assert_lines_present(&actual, &expected, "examples/README.md reaction run");
 
-    let expected = text_block_after(&readme, "3D capillary program checks");
-    let error_line = expected
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("error:"))
-        .expect("the 3D example block documents its error line");
+    for (marker, example) in [
+        (
+            "<!-- examples-3d-body-run-output",
+            "examples/hot_sphere_3d.phys",
+        ),
+        (
+            "<!-- examples-3d-capillary-run-output",
+            "examples/capillary_o2.phys",
+        ),
+    ] {
+        let expected = text_block_after(&readme, marker);
+        let error_line = expected
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("error:"))
+            .unwrap_or_else(|| panic!("examples/README.md: {marker} documents no error line"));
+        let output = Command::new(EXE)
+            .args(["run", example])
+            .current_dir(&root)
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{example} should be rejected by lowering"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(error_line),
+            "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
+        );
+    }
+}
+
+/// The architecture page pins the coupled report and the reaction report, and
+/// documents both 3D lowering errors.
+#[test]
+fn architecture_outputs_match_cli() {
+    let root = workspace_root();
+    let page = root.join("docs/architecture.md");
+
+    let expected = text_block_after(&page, "<!-- architecture-flow-run-output");
     let output = Command::new(EXE)
-        .args(["run", "examples/capillary_o2.phys"])
+        .args(["run", "examples/hot_sphere_2d.phys", "--backend", "cpu"])
         .current_dir(&root)
         .output()
         .expect("the physis binary runs");
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "the 3D example should be rejected by lowering"
+        Some(0),
+        "coupled run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(error_line),
-        "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
+    assert_lines_present(&actual, &expected, "docs/architecture.md coupled run");
+
+    let expected = text_block_after(&page, "<!-- architecture-reaction-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_2d.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "reaction run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/architecture.md reaction run");
+
+    for (example, domain) in [
+        ("examples/hot_sphere_3d.phys", "Volume3D"),
+        ("examples/capillary_o2.phys", "SoftVolume3D"),
+    ] {
+        let output = Command::new(EXE)
+            .args(["run", example])
+            .current_dir(&root)
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{example} should be rejected by lowering"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "domain type `{domain}` is not supported yet (only `Volume2D`)"
+            )),
+            "docs/architecture.md: the {domain} error changed:\n{stderr}"
+        );
+    }
 }
 
 /// The quickstart claims about `--steps`, `--grid`, `--json`, and an explicit

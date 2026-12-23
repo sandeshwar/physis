@@ -1,11 +1,11 @@
 # Architecture: from a `.phys` file to a GPU kernel
 
-This page follows one source file through the workspace as it exists on the
-`physis-arch` branch: the crates that touch it, the checks that can reject it,
-the configuration the CLI builds from it, the two numerical paths that can
-advance it, and the report that comes out. It is written against the code, not
-the ADRs; where the prose and the code disagree, the code wins and the
-disagreement is listed at the end.
+This page follows one source file through the workspace as it exists on `main`:
+the crates that touch it, the checks that can reject it, the configuration the
+CLI builds from it, the three numerical paths that can advance it, and the
+report that comes out. It is written against the code, not the ADRs; where the
+prose and the code disagree, the code wins. Every command and output block
+below was executed on this worktree with the debug binary built from it.
 
 Three diagrams accompany the text:
 
@@ -20,11 +20,13 @@ light or dark theme.
 
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
-There are eleven crates: nine numerical or front-end stages, `physis-core`
-underneath them, and the `physis-cli` driver on top. Four of the nine
-(`physis-space`, `physis-scale`, `physis-io`, and the separate `physis-ffi`
-embedding path) are not reachable from `physis run`, which is why the diagram
-draws them dashed.
+There are fourteen crates: twelve library crates, the `physis-cli` driver on top
+of them, and the `xtask` repository task runner. Five of the libraries
+(`physis-space`, `physis-scale`, `physis-io`, `physis-mpm` and
+`physis-surrogate`) never execute on `physis run`; the diagram draws them
+dashed. `physis-space` is linked into the CLI binary transitively — through
+`physis-discir`'s tiled module and `physis-reaction`'s spatial solver — but no
+CLI code calls either entry point, so it is compiled, not run.
 
 | Crate | Role | Depends on | On the `physis run` path? |
 | --- | --- | --- | --- |
@@ -32,18 +34,23 @@ draws them dashed.
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction` | yes |
-| `physis-discir` | CPU finite-volume transport, CFL control, local sub-stepping, conservation ledger, flow solver, 3D twins | `core` | yes (thermal and reaction) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil and transport kernels | `wgpu` | yes (thermal only) |
-| `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, 1D bridge | nothing outside `std` | partly: network + Michaelis–Menten |
-| `physis-space` | Sparse Morton bricks, two-level schedule, sleep/wake | nothing outside `std` | no |
-| `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom | `space` | no |
-| `physis-io` | VTK `.vti` and PNG export of 2D and 3D fields, `.pvd` series | `discir` | no |
-| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate embed path) |
+| `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal and reaction steps) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil and transport kernels | `wgpu` | yes (the pure thermal step only) |
+| `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
+| `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | linked, not executed |
+| `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
+| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
+| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate CPU-only embed path) |
+| `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | no |
+| `physis-surrogate` | Conservation-bounded learned coarse step: spectral operator, regime check, per-step audit | `discir` | no |
+| `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
-record: `physis-cli` now links `discir`, `gpu` and `reaction`, and
-`physis-scale` links `physis-space`. The dependency direction is still the
-pipeline direction, with one exception: `physis-ffi` compiles
+record: `physis-cli` links `discir`, `gpu` and `reaction`; `physis-discir` now
+links `physis-space` for its brick decomposition, and `physis-reaction` links it
+for the spatial SSA; `physis-scale`, `physis-io`, `physis-mpm` and
+`physis-surrogate` all hang off `discir` or `space`. The dependency direction is
+still the pipeline direction, with one exception: `physis-ffi` compiles
 `physis-cli/src/lower.rs` and `simulate.rs` *by path* (`#[path = …]` in
 `crates/physis-ffi/src/lib.rs`) so the embedded report is the CLI's report, not
 a reimplementation.
@@ -65,12 +72,13 @@ structure but deliberately drops source spans, so semantic diagnostics name a
 declaration and quote the offending construct instead of pointing at a term.
 And the parser accepts more than the runtime executes: `capillary_o2.phys`
 parses and checks (`ok: 8 items`) even though its `SoftVolume3D` domains are not
-runnable.
+runnable, and `hot_sphere_3d.phys` checks (`ok: 12 items`) even though lowering
+only accepts `Volume2D`.
 
 ## Stage 2: `physis-physir` — translation and checks
 
 `check::check(&items)` is the function `physis check` and `physis run` both call
-(`crates/physis-physir/src/check/mod.rs:186`). It walks declarations in source
+(`crates/physis-physir/src/check/mod.rs:228`). It walks declarations in source
 order and returns `Vec<Diagnostic>`, each an error or a warning. There is a
 second entry point, `check::diagnose`, that returns typed `DiagnosticKind`
 values for tests.
@@ -100,75 +108,101 @@ scheme conserves anything. That guarantee is built in the next two stages.
 ## Stage 3: `physis-cli` — lowering to a configuration
 
 `physis run` (`crates/physis-cli/src/main.rs`) parses, checks, then calls
-`lower::lower_with_grid(&items, grid)` (`crates/physis-cli/src/lower.rs:158`).
-The result is one of two configurations:
+`lower::lower_with_grid(&items, grid)` (`crates/physis-cli/src/lower.rs:219`).
+The result is one of three configurations:
 
 ```rust
 pub enum Config {
     Thermal(Box<ThermalConfig>),
+    Flow(Box<FlowThermalConfig>),
     Reaction(Box<ReactionConfig>),
 }
 ```
 
-The dispatcher is literal: any `reaction` declaration selects `lower_reaction`;
-everything else goes to `lower_thermal`. Each lowering is a whitelist. Anything
-outside its subset fails with `error: <declaration>: <what is not supported yet>`
-and exit status `2`.
+The dispatcher is literal. Any `reaction` declaration selects
+`lower_reaction`. Everything else goes to `lower_thermal`, which returns
+`Flow` when some law `conserves momentum` or `conserves mass`
+(`resolves_momentum`, `lower.rs:1992`) and `Thermal` otherwise. Each lowering
+is a whitelist. Anything outside its subset fails with
+`error: <declaration>: <what is not supported yet>` and exit status `2`.
 
-### Thermal lowering (`lower.rs:165`)
+### Thermal and flow lowering (`lower.rs:226`)
 
-Accepted:
+Both paths accept the same declarations:
 
 - exactly one `Volume2D` domain with `box` and `adaptive` attributes and no
   `embedded_in`;
 - exactly one `RigidBody<Material>` with a `Circle2D` shape and a `pos`; `vel`
-  and `omega` are parsed and ignored;
+  and `omega` are parsed and ignored (`lower.rs:1314`);
 - `Scalar<K> @Cell` temperature fields, one on the fluid domain and one on the
   body;
-- exactly one energy law per phase; a momentum or mass law becomes a note;
+- exactly one energy law per phase; with a momentum law present the fluid
+  momentum law becomes the coupled flow step instead of a note;
 - one `couple` on `∂(domain ∩ body)` with temperature continuity;
 - one `solve` block whose only operational setting is
   `timestep: local_cfl(max_courant: …)`.
 
-`lower_with_grid` builds a uniform `Grid2D` (`choose_grid`, `lower.rs:1084`):
+`lower_with_grid` builds a uniform `Grid2D` (`choose_grid`, `lower.rs:1237`):
 start from the coarsest cell the `adaptive` range allows, then refine until the
-body diameter spans `BODY_CELLS_ACROSS = 8` cells (`lower.rs:34`), clamped to the
-`adaptive` minimum. `--grid N` overrides this with `N × N`.
+body diameter spans a target number of cells, clamped to the `adaptive`
+minimum. The target is `BODY_CELLS_ACROSS = 8` for the conduction-only path
+(`lower.rs:35`) and `FLOW_BODY_CELLS_ACROSS = 4` for the coupled flow path
+(`lower.rs:40`), because the momentum projection costs
+`O(cells · CG iterations)` per step. `--grid N` overrides both with `N × N`.
 
-For `examples/hot_sphere_2d.phys` that rule is visible in the report: the box is
-2 m, the adaptive maximum is 5 cm, but the 10 cm sphere must span 8 cells, so
-the cell is `0.1 / 8 = 0.0125 m` and the grid is `160 × 160`.
+For `examples/hot_sphere_2d.phys` that rule is visible in the report. The box
+is 2 m and the adaptive maximum is 5 cm, but the 10 cm sphere must span 4
+cells, so the cell is `0.1 / 4 = 0.025 m` and the grid is `80 × 80`. A module
+with the same geometry and no momentum law would take the 8-cell rule:
+`0.1 / 8 = 0.0125 m`, a `160 × 160` grid.
 
 Materials become `physis_discir::Material` through `physis_core::Quantity`, so
 unit conversion happens once, in `physis-core`, and the discretisation crate
 works in SI `f64`. The body becomes a `Region` mask; the piecewise heat
 capacity and diffusivity are written per cell from the solid/fluid material
-values. The initial velocity comes from the one `Vector<m/s> @Edge` field and
-is never updated.
+values. With a momentum law the `Vector<m/s> @Edge` field only seeds the first
+step; the projected velocity drives the energy equation afterwards. Without
+one, the initial velocity is fixed forever and the run says so.
 
-### Reaction lowering (`lower.rs:473`)
+The coupled flow configuration adds the fluid's kinematic viscosity and density
+from the material, a Boussinesq buoyancy when the momentum law reads the
+temperature field, the standard gravity `[0, -9.81] m/s²` (the declared `g`
+carries no unit), and a Brinkman penalty time of `1e-4 s` on the faces touching
+the body (`lower.rs:44`).
+
+### Reaction lowering (`lower.rs:626`)
 
 Accepted: one reaction domain, a Michaelis–Menten `rate`, a substrate species
 with a diffusivity `D` (or a material `D`), a `couple` of the form
 `∂(Vessel ∩ Tissue)`, and a vessel field that sets the wall concentration. The
-permeability is read but only used to decide the wall note; the wall is a fixed
-Dirichlet reservoir. The grid is sized from the first-order
-reaction–diffusion length `√(D·Km/(n·Vmax))`, at `λ/8` clamped into the
-domain's `adaptive` range.
+permeability is read but only used to decide the wall note; the CLI wall is a
+fixed Dirichlet reservoir, i.e. the infinite-permeability limit. The grid is
+sized from the first-order reaction–diffusion length `√(D·Km/(n·Vmax))`, at
+`λ/8` clamped into the domain's `adaptive` range (`lower.rs:849`).
+
+A `surrogate` solve clause is rejected: `surrogate` lowering does not exist
+(`lower.rs:1671`), so the 3D `capillary_o2.phys` that uses one cannot run even
+if its domain type were supported.
 
 ### Notes
 
 Everything accepted but not integrated is emitted as a `note:` line on stderr
-by `Config::notes()`. For a thermal run the note list is: body held fixed;
-momentum held fixed; interface traction and body motion absent; refinement not
-applied; sleep not applied; accelerator target ignored; unused fields; mass
-constant. The notes are produced during lowering, so the `target` note prints
-even when the GPU backend is actually selected (see "documentation drift").
+by `Config::notes()`. A coupled flow run notes what is *not* integrated (body
+motion, interface traction, refinement, sleep, the accelerator target, the
+unused pressure field, constant material mass) and also what *is* (momentum
+with buoyancy, Brinkman no-slip, the operator split, the grid rule, the
+projected velocity). A conduction-only run notes that momentum and the initial
+velocity stay fixed. Notes are produced during lowering, before the backend is
+resolved, so a `--backend gpu` run on a CPU-only path prints the `target` note
+and the backend note.
 
 ## Stage 4a: `physis-discir` — CPU finite volume
 
-`simulate::execute` (`crates/physis-cli/src/simulate.rs:75`) builds an
-`AdvectionDiffusion` model from the lowered fields and steps it.
+`simulate::execute` (`crates/physis-cli/src/simulate.rs:113`) dispatches on the
+configuration: `execute_flow` (`simulate.rs:155`), `execute_thermal`
+(`simulate.rs:356`) or `execute_reaction` (`simulate.rs:410`). The flow and
+thermal paths both build an `AdvectionDiffusion` model from the lowered fields;
+the flow path also builds an `IncompressibleFlow`.
 
 - **Grid.** `Grid2D` is cell-centred with a one-cell ghost ring and an
   `isize`-indexed interface for ghosts (`crates/physis-discir/src/grid.rs`).
@@ -189,16 +223,42 @@ even when the GPU backend is actually selected (see "documentation drift").
   the average of the two fine-stage fluxes, so energy at the interface cancels.
   This is *time* sub-cycling inside one uniform grid, not the tile-level
   scheduling in `physis-space`.
+- **Tiled bricks.** `tiled::TiledDomain` lays a brick decomposition over the
+  same `Grid2D` and runs the upwind stencil per brick with one halo layer; a
+  shared face is exchanged through a face-keyed buffer, so mass is conserved
+  however the domain is cut. Bricks are placed in the schedule's fine and
+  coarse buckets by activity and sleep when quiet. The CLI does not call it.
 - **Conservation ledger.** `ConservationLedger` (`conservation.rs:87`)
   accumulates boundary in/out per step and reports
   `drift = (final − initial) − (in − out)`, with every sum through a
   Kahan-compensated accumulator (`kahan.rs`).
 
-The same crate also contains the pieces the CLI does not call: an incompressible
-Chorin-projection solver with Boussinesq buoyancy and Brinkman penalisation
-(`flow.rs`), and a complete 3D advection–diffusion/CFL/ledger stack
-(`advection3d.rs`, `field3d.rs`, `grid3d.rs`). They are exercised by tests, not
-by `physis run`.
+### The coupled flow step
+
+`IncompressibleFlow` (`flow.rs:122` for its configuration) stores velocity on
+`x` and `y` faces and pressure at cell centres. `step` (`flow.rs:477`)
+advances momentum explicitly,
+`∂v/∂t = −(v·∇)v + ν∇²v + a_buoy(T) − (v − v_s)/η`, then removes the divergence
+with a pressure projection `v ← v* − dt ∇φ`. The projection is a matrix-free
+preconditioned conjugate-gradient solve on a Poisson equation (`flow/pressure.rs`)
+warm-started from the previous potential; it accepts a relative residual of
+`1e-12` in the CLI. Buoyancy is `−β (T − T_ref) g`; the immersed body is a
+Brinkman drag over the `Region` mask.
+
+`execute_flow` applies the operator split the report names: momentum
+prediction (advection, viscosity, buoyancy), Brinkman penalization, pressure
+projection, then energy advection–diffusion with the projected velocity. The
+step is clamped by `clamp_coupled_dt` (`simulate.rs:130`), the tightest of the
+flow CFL limit, the thermal diffusion limit, and an acceleration bound
+`dt · 2(|v| + a dt)/dx ≤ max_courant` derived from the hottest cell's buoyant
+acceleration. That acceleration bound is why the coupled example takes 51
+steps with a maximum CFL of `0.0152` rather than a handful at `0.5`: the first
+steps are limited by how fast buoyancy can spin the plume up.
+
+The same crate also contains the pieces the CLI does not call: the 3D
+advection–diffusion/CFL/ledger stack (`advection3d.rs`, `field3d.rs`,
+`grid3d.rs`) and the tiled bricks. They are exercised by tests, not by
+`physis run`.
 
 ## Stage 4b: `physis-gpu` — the thermal step on Metal
 
@@ -206,23 +266,25 @@ by `physis run`.
 state into the haloed GPU grid, builds a `TransportModel`, computes the energy
 baseline and loops over `DsTransportSolver::step`.
 
-`DsTransportSolver` (`crates/physis-gpu/src/transport.rs`) reproduces the CPU
-flux-form step, but every value is a double-single `(hi, lo)` pair of `f32`s
-(`float_float.wgsl`, ADR 0009). One local step is nine dispatches of five
-kernel programs:
+This path is reached only for `Config::Thermal` — a module with no momentum
+law. `main.rs` routes `Config::Flow` to the CPU whatever `--backend` says, with
+a printed note, because the GPU kernels implement a pure advection–diffusion
+step with a uniform velocity and no momentum projection. A copy of
+`hot_sphere_2d.phys` with the `FluidMomentum` law removed is enough to reach it:
+the run reports `grid: 160 x 160 cells` (the 8-across rule), and with
+`--backend gpu` reports `backend: gpu (metal)` and an energy residual of
+`9.5367431640625e-7 J` (relative `1.9442298694112165e-16`) after two steps.
 
-1. `flux_x`, `flux_y` on the first fine stage;
-2. `update` for fine cells;
-3. `flux_x`, `flux_y` on the second fine stage;
-4. `update` again for fine cells;
-5. `average_update` for coarse cells with `½(F₁+F₂)`;
-6. `combine` to select fine or coarse results per cell;
-7. `balance` to total wall fluxes into a 16-byte buffer.
-
-The host still owns the CFL decision: `DsTransportSolver::new` computes each
-cell's rate in `f64`, derives `dt_limit` and writes the fine/coarse mask to the
-device. It also clamps each requested step to `stable_dt()`, the same rule as
-`CflControl::clamp_dt`.
+`DsTransportSolver` (`crates/physis-gpu/src/transport.rs:141`) reproduces the
+CPU flux-form step, but every value is a double-single `(hi, lo)` pair of
+`f32`s (`float_float.wgsl`, ADR 0009). One local step is nine dispatches of five
+kernel programs: `flux_x`/`flux_y` on each fine stage, `update` for fine cells
+on each stage, `average_update` for coarse cells with `½(F₁+F₂)`, `combine` to
+select fine or coarse results per cell, and `balance` to total wall fluxes into
+a 16-byte buffer. The host still owns the CFL decision:
+`DsTransportSolver::new` computes each cell's rate in `f64`, derives `dt_limit`
+and writes the fine/coarse mask to the device. It also clamps each requested
+step to `stable_dt()`, the same rule as `CflControl::clamp_dt`.
 
 The crate also ships a plain `f32` five-point stencil (`stencil.rs`), a
 double-single variant (`ds_stencil.rs`) and a host-side bucketed drift audit
@@ -231,15 +293,18 @@ double-single variant (`ds_stencil.rs`) and a host-side bucketed drift audit
 
 ## Stage 5: the report
 
-Both paths produce `simulate::Outcome`; `Report` renders text and `to_json`
-renders the same figures as one object (`simulate.rs:432`). Thermal runs print
-grid, backend, steps, simulated seconds, max CFL, mass and energy drift, the two
-phase means and elapsed time. Reaction runs print the O₂ inventory, supplied and
-consumed amounts, the balance residual, tissue statistics and the penetration
-depth next to the analytic `λ`.
+All three paths produce `simulate::Outcome`; `Report` renders text and `to_json`
+renders the same figures as one object (`simulate.rs:770`). The coupled flow
+report prints grid, backend, steps, simulated seconds, max CFL, the operator
+split, max velocity, the plume averages and peak, the return flow, pressure CG
+iterations, the post-projection divergence, the residual slip on the body,
+mass and energy drift, the two phase means and elapsed time. A conduction-only
+run prints the same core figures without the flow block. Reaction runs print the
+O₂ inventory, supplied and consumed amounts, the balance residual, tissue
+statistics and the penetration depth next to the analytic `λ`.
 
 `elapsed` includes parse, check, lowering and stepping, so it varies between
-runs; the docs-snippet test deliberately ignores it.
+runs; the docs-snippet tests deliberately ignore it.
 
 ## Side systems: where they attach
 
@@ -247,15 +312,32 @@ runs; the docs-snippet test deliberately ignores it.
 
 Sparse hierarchical space IR. `Space` holds non-overlapping bricks of
 `8 << level` cells (level 0 is 8×8, up to `MAX_LEVEL = 3`), keyed in Morton
-order. `Schedule` runs a two-level clock with sleep/wake: quiet bricks drop out
-of both buckets and freeze until a boundary flux exceeds `wake_flux`.
-`advect.rs` is its own conservative upwind solver so the crate can prove
-conservation without depending on `physis-discir`.
+order.
+
+`Schedule` (`schedule.rs`) is an `N`-bucket clock with `N` in `2..=4`
+(`MAX_BUCKETS = 4`, default 2). A brick in bucket `b` advances with `2^b dt`;
+a master interval spans `2^(N-1) dt`, so bucket `b` takes `2^(N-1-b)` steps per
+interval and everything synchronises at the interval boundary. Bucket choice
+follows a local activity budget, and `Plan::refine` reports the bricks whose
+gradient (or a caller's residual projection) crossed a threshold. The schedule
+never splits anything itself.
+
+`refine::Patch` acts on those recommendations. `Patch::split` replaces a brick
+with its four quadrants and injects the parent field; `Patch::merge` carries
+the area-weighted average back and returns the parent bit for bit when the
+children were only injected. Faces between levels share a flux register: the
+fine side applies its share at once and the coarse share lands on the coarse
+cell's next step, so mass is conserved across a resolution change. Splitting or
+merging a brick with pending register mass moves that mass onto the surviving
+cells — the reflux a mid-run resolution change needs. `advect.rs` is its own
+conservative upwind solver so the crate can prove conservation without
+depending on `physis-discir`.
 
 Attach point: the space stage sits *between* DiscIR and execution in the
-blueprint, and its schedule is the generalisation of `discir`'s two-level time
-buckets. There is no code path from `physis-cli` to it: the CLI does not depend
-on the crate, and one uniform grid is stepped directly.
+blueprint. `physis-discir` links the crate for its tiled bricks and bucket
+report, and `physis-reaction` links it for the spatial SSA's on-demand tiles,
+so the crate is compiled into the CLI. No CLI code constructs a `Space`,
+`Schedule` or `Patch`, and `physis run` steps one uniform `Grid2D`.
 
 ### `physis-scale`
 
@@ -265,7 +347,9 @@ periodic cell problems and returns an effective tensor plus the mean fine flux;
 must respect and checks it; `zoom::Model` spawns a `Patch` on a `physis_space`
 tile, solves the true `k(x)` with macro boundary data, folds the aggregated flux
 back into the coarse tensor and retires the patch when the sub-grid gradient
-falls below `gradient_tol`.
+falls below `gradient_tol`. `runtime::Runtime` is the unsteady version: it
+keeps a coarse field, creates and retires zoom patches as the solution moves,
+and reports the patch lifetime and conservation per step.
 
 Attach point: it consumes `physis-space` tiles and produces effective
 coefficients for a coarse operator. Nothing in the CLI consumes tensors or
@@ -277,12 +361,21 @@ patches; `physis run` has no renormalised mode.
 `network.rs` holds integer stoichiometry over named species; `deterministic.rs`
 is RK4 with step doubling; `stochastic.rs` is Gillespie direct plus
 tau-leaping; `bridge.rs` is a 1D reaction–diffusion with a permeability wall and
-a hybrid integer/continuum switch.
+a hybrid integer/continuum switch. `spatial/` is an exact spatial
+Gillespie solver on `physis_space` tiles: reactions fire in-cell and diffusion
+is a set of integer first-order hops, with a Fenwick tree for `O(log K)` event
+selection. `SpatialSsa::set_wall` replaces a pinned Dirichlet cell with the
+finite-permeability wall of the blueprint's `couple CapillaryWall`: a diffusive
+channel with rate `p·A·(c_outside − c_inside)` on each boundary face, split into
+inward and outward channels, with per-step inflow/outflow counters so the
+molecule balance holds exactly.
 
 Attach points: the CLI uses `ReactionNetwork` + `MichaelisMenten` during
-lowering and then runs its own operator split in `simulate.rs:235`
-(diffuse with `discir`, then consume with an implicit positive root), not the
-crate's RK4 or bridge. The bridge and stochastic solvers are crate-level only.
+lowering and then runs its own operator split in `simulate.rs:410` (diffuse with
+`discir`, then consume with an implicit positive root), not the crate's RK4 or
+bridge. The CLI's wall is a fixed-concentration reservoir, the `p → ∞` limit;
+it does not call `set_wall`. The bridge, the spatial SSA and the stochastic
+solvers are crate-level only.
 
 ### `physis-io`
 
@@ -295,8 +388,41 @@ the solver's output fields, adding no crate to the CLI.
 
 Three C entry points declared in `bindings/include/physis.h`, with panics caught
 at the boundary. `physis_run_file` writes the same JSON as `physis run --json`
-by compiling the CLI's `lower.rs` and `simulate.rs` into the FFI crate. It is
-the CPU reference path only: the graphics stack is not linked into the C ABI.
+by compiling the CLI's `lower.rs` and `simulate.rs` into the FFI crate. The host
+path is CPU-only: the crate does not depend on `physis-gpu`, so the report's
+`backend` field always reads `"cpu"`, including for a module whose `physis run`
+default (`auto`) would resolve a GPU adapter. The Python binding under
+`bindings/python` loads the same library.
+
+### `physis-mpm`
+
+Three-dimensional material point method (`crates/physis-mpm`): quadratic
+B-spline particle-to-grid and grid-to-particle transfer with a conservative
+mass scatter, a neo-Hookean constitutive law, and APIC affine velocity in the
+particle state. `damage.rs` adds a per-particle scalar damage `d ∈ [0, 1]` that
+degrades stiffness by `(1 − d)`, driven by the tensile equivalent strain
+`max(0, λ_max(F) − 1)`, with a crack-band softening law that makes a fully
+failed band dissipate exactly `G_c A`. `damage::FractureBody` couples it back
+into the momentum balance and reports the fracture energy against the
+dissipated work (ADR 0013).
+
+Attach point: it reuses `physis_discir::Grid3D` for its background lattice.
+The CLI has no MPM path and no syntax for a material-point body; `mpm` and
+`xtask` are its only users.
+
+### `physis-surrogate`
+
+One conservation-bounded learned coarse step of a diffusing scalar on a 2D
+sub-domain with Neumann walls (ADR 0014): an orthonormal cosine spectral
+operator with one learned multiplier per retained mode, a training loop against
+the `physis-discir` finite-volume solver, a `regime` check that rejects inputs
+outside the trained band, and a `ConservationGuard` that makes each step's
+total exactly unchanged. `runtime::SurrogateRuntime` reports the maximum drift
+of every step.
+
+Attach point: it consumes `Scalar2D` state and `discir` steps. `physis run`
+rejects a `surrogate` solve clause (`lower.rs:1671`) and there is no learned
+mode in the CLI.
 
 ## Where conservation is enforced
 
@@ -307,12 +433,13 @@ the CPU reference path only: the graphics stack is not linked into the C ABI.
 | `physis-syntax` | nothing | Parses structure only |
 | `physis-physir` | A `conserves X` claim is dimensionally supportable; reactions balance atoms, mass and charge | `check/conservation.rs`, `check/stoichiometry.rs`; a heuristic on dimensions, not a proof |
 | `physis-cli` | Material mass is a fixed total | `V·(n_solid·ρ_solid + n_fluid·ρ_fluid)` computed once in `lower.rs` |
-| `physis-discir` | A flux-form update can only change the total through the boundary | One face flux applied ±; harmonic face conductivity; Heun convexity; averaged fine/coarse flux; Kahan ledger |
+| `physis-discir` | A flux-form update can only change the total through the boundary | One face flux applied ±; harmonic face conductivity; Heun convexity; averaged fine/coarse flux; a divergence-free projected velocity carrying no mass; Kahan ledger |
 | `physis-gpu` | The same statement, measured | Double-single flux kernels; on-device boundary totals; census readback and `f64` Kahan summation on the host |
+| `physis-reaction` (crate level) | Integer molecules are conserved across every hop, reaction and permeable-wall transfer | Antisymmetric hops; `set_wall` inflow/outflow counters with `after + outflow == before + inflow` |
 | report | A number the reader can check | `mass_drift`, `energy_drift` and their relative values; O₂ balance for reactions |
 
-For the thermal path, mass drift is printed as `0.0` by construction: no mass
-is transported, and the CLI substitutes the constant material mass into the
+For both CPU paths, mass drift is printed as `0.0` by construction: no mass is
+transported, and the CLI substitutes the constant material mass into the
 report. Energy drift is the ledger residual, so a nonzero value is a statement
 about the discrete fluxes and the census arithmetic, not about sum order.
 
@@ -328,22 +455,28 @@ energy, drift and phase means.
 Device: assemble face fluxes, update fine and coarse cells, combine them and
 total the wall balance, all in double-single arithmetic.
 
-The reaction solve never reaches the device. `main.rs:118` routes
-`Config::Reaction` to `simulate::execute` whatever `--backend` says, with an
-explicit note when `--backend gpu` was requested.
+Only a conduction-only module reaches the device. `main.rs` routes
+`Config::Reaction` and `Config::Flow` to `simulate::execute` whatever
+`--backend` says, with an explicit note when `--backend gpu` was requested, so
+the coupled hot-sphere run reports `backend: cpu` even for `--backend gpu`.
 
 ## What is not wired yet
 
-Each row was checked in the code, not in an ADR or the README.
+Each row was checked in the code, not in an ADR or the README. Momentum is no
+longer a gap: a momentum law now lowers to `Config::Flow` and the CLI
+integrates it, so the old "never constructed by the CLI" row is gone.
 
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
-| Momentum coupling | `IncompressibleFlow` with Chorin projection, Boussinesq buoyancy and Brinkman drag, plus five flow tests | `crates/physis-discir/src/flow.rs` is never constructed by the CLI; `lower.rs:334` turns a momentum law into a note | `rg -n IncompressibleFlow crates/physis-cli` → no matches; `rg -l IncompressibleFlow crates` → `flow.rs` and its tests only |
-| Body motion and interface traction | `vel`/`omega` are parsed; body is a static `Region` mask | `lower.rs:242` (held fixed) and `lower.rs:365` (traction not integrated); `body_geometry` ignores `vel`/`omega` | The two `note:` lines appear in every hot-sphere run; no position update exists in `discir` |
-| Tiled execution | `physis_space::Space`, `Schedule` (two-level + sleep/wake), `advect` | CLI depends on neither crate and steps one uniform `Grid2D` (`lower.rs:1084`, `simulate.rs:82`); `advance_local` is time sub-cycling, not tile scheduling | `crates/physis-cli/Cargo.toml` has no `physis-space`; the only two-level logic in the path is `discir/src/timestep.rs:149` |
-| MPM | Nothing in code | `crates/physis-discir/src/lib.rs:86` is an empty `Discretizer` placeholder whose comment defers the scheme table | `rg -ni mpm crates` → no matches (only the blueprint markdown) |
-| Reaction on GPU | `physis-reaction` and a CPU operator split | `crates/physis-cli/src/main.rs:118` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
-| 3D from the CLI | `physis-discir` has `Grid3D`, `Scalar3D`, `AdvectionDiffusion3D`, `Sphere3D` and six 3D test files | `domain_geometry` accepts only `Volume2D` (`lower.rs:982`); no CLI code mentions the 3D types | `rg -n 'AdvectionDiffusion3D\|Grid3D' crates/physis-cli` → no matches; `Volume2D` check at `lower.rs:982` |
+| Body motion and interface traction | `vel`/`omega` are parsed; body is a static `Region` mask | `body_geometry` drops `vel`/`omega` (`lower.rs:1314`); the couple lowers temperature continuity only; no position update exists in `discir` | The two `note:` lines appear in every coupled run; `rg -n '"vel" \| "omega"' crates/physis-cli/src/lower.rs` → one arm that discards them |
+| Tiled execution | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain` | No CLI code constructs a `TiledDomain`; the run steps one uniform `Grid2D`; `advance_local` is time sub-cycling, not tile scheduling | `rg -n TiledDomain crates/physis-cli` → no matches; `crates/physis-cli/Cargo.toml` lists no direct `physis-space` (it arrives through `discir` and `reaction`) |
+| Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
+| MPM | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | No CLI path, no body syntax for material points; `xtask` is the only caller | `rg -ni mpm crates/physis-cli` → no matches; not in `crates/physis-cli/Cargo.toml` |
+| Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:1671` "is not supported yet" |
+| Finite-permeability wall in the CLI reaction path | `SpatialSsa::set_wall` with exact inflow/outflow accounting, and `bridge::Wall` | The CLI reads `permeability` only for the note and holds the wall at a fixed concentration, i.e. `p → ∞` | `rg -n set_wall crates/physis-cli` → no matches; the wall note appears in every tissue run |
+| Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
+| Coupled flow on GPU | `physis-gpu` transport kernels for a uniform velocity | `main.rs` routes `Config::Flow` to the CPU; the device has no momentum projection | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--backend gpu` run of the hot sphere prints `backend: cpu` |
+| 3D from the CLI | `physis-discir` has `Grid3D`, `Scalar3D`, `AdvectionDiffusion3D`, `Sphere3D` | `domain_geometry` accepts only `Volume2D` (`lower.rs:1134`); no CLI code mentions the 3D types | `rg -n Volume3D crates/physis-cli/src` and `rg -n AdvectionDiffusion3D crates/physis-cli/src` → no matches; `physis run examples/hot_sphere_3d.phys` prints "domain type `Volume3D` is not supported yet (only `Volume2D`)" and exits 2 |
 
 The same evidence says `physis-io` export, `physis-scale` zoom and the
 `physis-space` sleep/wake schedule are crate-level features: none of the three
@@ -353,10 +486,13 @@ crates is a dependency of `physis-cli`.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 360 passed, 0 failed | `cargo test --workspace` (below) |
-| Hot-sphere grid | 160 × 160, 0.0125 m cells | `physis run` output; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:34` |
-| Hot-sphere CPU result | 598.1600054702662 K sphere, 293.15344989984897 K water, 3 steps, CFL 0.5, zero drift | `physis run --backend cpu` |
-| Hot-sphere GPU result | 598.1600052808176 K sphere, 293.1534499002043 K water; energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) | `physis run --backend gpu` |
+| Workspace tests | 522 passed, 0 failed | `cargo test --workspace` (below) |
+| Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:40` |
+| Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
+| Plume | peak 0.0008047103805385288 m/s at 0.75 R off the axis; column mean 0.00015520229269625665 m/s over 48 cells; edge return flow -0.00011271585893369998 m/s | same run |
+| Pressure solve | 160.2156862745098 CG iterations per step on average, max 174; `max div v` 5.1799757788250494e-15 1/s after projection | same run |
+| Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:35` |
+| Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4963694108381566e-9 mol, consumed 1.496369331101071e-9 mol | `physis run examples/tissue_oxygen_2d.phys` |
 | Penetration depth | 2.6445422268242525e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
@@ -364,19 +500,26 @@ crates is a dependency of `physis-cli`.
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |
 
 Machine for the runs below: this worktree's host, Apple Silicon with a Metal
-adapter available (`backend: gpu (metal)`). The ADR numbers are quoted as the
-ADRs recorded them; I did not re-benchmark the stencil.
+adapter available. The coupled run is CPU-only whatever the adapter; the
+conduction-only copy was also run on the Metal adapter for the two-step figures
+above. The ADR throughput numbers were not re-benchmarked.
 
 ## Commands run
 
-Workspace tests and formatting:
+Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 360 failed 0
+passed 522 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
+
+$ cargo clippy --workspace --all-targets -- -D warnings; echo "clippy exit: $?"
+clippy exit: 0
+
+$ cargo run --release -p xtask -- bench --check 2>&1 | tail -1
+xtask bench --check: all metrics within their bands
 ```
 
 Checks:
@@ -384,72 +527,84 @@ Checks:
 ```text
 $ ./target/debug/physis check examples/hot_sphere_2d.phys
 ok: 12 items
-$ ./target/debug/physis check examples/capillary_o2.phys
-ok: 8 items
+$ ./target/debug/physis check examples/hot_sphere_3d.phys
+ok: 12 items
 $ ./target/debug/physis check examples/tissue_oxygen_2d.phys
 ok: 9 items
+$ ./target/debug/physis check examples/capillary_o2.phys
+ok: 8 items
 ```
 
-The 3D blueprint example checks but does not lower:
+The two 3D examples check but do not lower:
 
 ```text
+$ ./target/debug/physis run examples/hot_sphere_3d.phys; echo "exit: $?"
+error: Tank: domain type `Volume3D` is not supported yet (only `Volume2D`)
+exit: 2
 $ ./target/debug/physis run examples/capillary_o2.phys; echo "exit: $?"
 error: Tissue: domain type `SoftVolume3D` is not supported yet (only `Volume2D`)
 exit: 2
 ```
 
-Thermal run on the CPU:
+The coupled run on the CPU:
 
-```text
-$ ./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu
-note: body `Sphere` is held fixed: rigid-body motion is not integrated
-note: law `FluidMomentum`: momentum is held fixed, the thermal solve reads the initial velocity
-note: couple `FluidSolid`: interface traction and body motion are not integrated; temperature continuity is realised by the piecewise material properties
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
-note: sleep: cells are not woken or suspended by the reference CPU solve
-note: target: the reference CPU solve ignores the accelerator hint
-note: field `p` is not used by the thermal solve
-note: mass: the thermal solve transports no mass; the material mass total is constant
-grid: 160 x 160 cells (0.0125 m per cell)
-backend: cpu
-steps: 3
-simulated seconds: 5.0
-max CFL: 0.5
-mass drift: 0.0 (relative 0.0)
-energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.1600054702662 K
-water mean temperature: 293.15344989984897 K
-elapsed: 0.1884145 s
+```sh
+./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu
 ```
 
-The same module on Metal:
+<!-- architecture-flow-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-$ ./target/debug/physis run examples/hot_sphere_2d.phys --backend gpu
-note: body `Sphere` is held fixed: rigid-body motion is not integrated
-note: law `FluidMomentum`: momentum is held fixed, the thermal solve reads the initial velocity
-note: couple `FluidSolid`: interface traction and body motion are not integrated; temperature continuity is realised by the piecewise material properties
+note: body `Sphere`: rigid-body motion (translation/rotation through the grid) is not integrated; the body stays at its initial position
+note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; interface traction/torque and body motion are not integrated
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
-note: field `p` is not used by the thermal solve
-note: mass: the thermal solve transports no mass; the material mass total is constant
-grid: 160 x 160 cells (0.0125 m per cell)
-backend: gpu (metal)
-steps: 3
+note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
+note: mass: the flow transports no mass through the closed tank; the material mass total is constant
+note: law `FluidMomentum`: incompressible momentum with buoyancy, Brinkman no-slip on `Sphere` and a pressure projection is integrated on the staggered grid
+note: buoyancy: Boussinesq -beta (T - T_ref) g with beta 2.1e-4 1/K, T_ref 293.15 K, g [0.0, -9.81] m/s² (the declared `g` carries no unit; standard gravity is used)
+note: immersed no-slip: Brinkman penalty time 1e-4 s on the faces touching the body
+note: operator split per step: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection–diffusion with the projected velocity
+note: grid: the coupled flow path resolves the body with 4 cells across its diameter (80x80 cells); `--grid` overrides it
+note: advection uses the projected velocity; the declared initial velocity [0.0, 0.0] m/s only seeds the first step
+grid: 80 x 80 cells (0.025 m per cell)
+backend: cpu
+steps: 51
 simulated seconds: 5.0
-max CFL: 0.5
+max CFL: 0.01520894252047898
+operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
+max velocity: 0.001975237404356006 m/s
+mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 160.2156862745098, max 174
+max |div v| after projection: 5.1799757788250494e-15 1/s
+max slip speed on body: 0.0 m/s
 mass drift: 0.0 (relative 0.0)
-energy drift: 9.5367431640625e-7 (relative 1.9442298694112165e-16)
-sphere mean temperature: 598.1600052808176 K
-water mean temperature: 293.1534499002043 K
-elapsed: 0.2623695 s
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.9964007489493 K
+water mean temperature: 293.151736681535 K
+```
+
+The same module with `--backend gpu` falls back, because the flow path is
+CPU-only; the rest of the report is identical to the CPU run above:
+
+```text
+$ ./target/debug/physis run examples/hot_sphere_2d.phys --backend gpu 2>&1 | rg '^note: the GPU|^backend:'
+note: the GPU backend covers the pure thermal step only (uniform velocity); the coupled thermal–flow solve continues on the CPU backend
+backend: cpu
 ```
 
 The reaction run:
 
+```sh
+./target/debug/physis run examples/tissue_oxygen_2d.phys
+```
+
+<!-- architecture-reaction-run-output: docs_snippets.rs checks these lines -->
+
 ```text
-$ ./target/debug/physis run examples/tissue_oxygen_2d.phys
 note: couple `CapillaryWall`: the permeable wall is realised as a fixed-concentration reservoir (the infinite-permeability limit) held at `0.01` on the x = 0 face; a finite permeability is not integrated
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
 note: products of `AerobicRespiration` (CO2, H2O, ATP) are not tracked by the reference solve
@@ -468,29 +623,12 @@ O2 conservation residual: 4.1359030627651384e-25 mol (relative 2.76395857387148e
 min tissue O2: 0.0004312884279945514 mol/m³
 mean tissue O2: 0.002617816404151657 mol/m³
 penetration depth: 0.00026445422268242525 m (analytic lambda 0.00025819888974716116 m)
-elapsed: 4.417195875 s
 ```
 
-The `elapsed` lines are wall-clock and change run to run. The GPU run prints
-the same `target` note as the CPU run because notes are generated during
-lowering, before the backend is resolved.
-
-## Documentation drift noticed
-
-These existing statements are behind the code. They were not edited, because
-this page is the only documentation in scope:
-
-- `README.md` says the Metal backend and reaction bridge are "not yet through
-  `physis run`". Both are: `--backend gpu` produces `backend: gpu (metal)`, and
-  `examples/tissue_oxygen_2d.phys` runs a Michaelis–Menten reaction solve.
-- `README.md` reports "269 tests"; the current workspace reports 360.
-- `docs/language-reference.md` says reactions are rejected with status `2`,
-  that species/reactions are outside the runtime, and that `physis run` never
-  dispatches to the GPU. `capillary_o2.phys` still fails in the CLI, but the 2D
-  `tissue_oxygen_2d.phys` reaction path runs, and the GPU path exists.
-- `docs/language-reference.md` says `physis run` only supports a horizon and
-  `local_cfl`; that is still true, but it omits `--grid`, `--steps` and
-  `--json`.
-- `examples/README.md` lists two examples and says "the dimensional checker and
-  runtime are not implemented yet"; there are now three runnable/checkable
-  examples and both stages exist.
+The `elapsed` line (present in the real output, omitted from both blocks above)
+is wall-clock time for parse, check, lowering and stepping, so it changes
+between runs and machines; the docs-snippet tests ignore it too. Every other
+figure above is deterministic: fixed grids, fixed horizons and fixed step
+counts. The pressure CG counts are deterministic for this fixture but depend on
+the projection's convergence, which is why `examples/README.md` leaves them out
+of its shorter pin.

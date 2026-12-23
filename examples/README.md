@@ -1,14 +1,15 @@
 # Physis examples
 
-Three complete `.phys` programs adapted from the blueprint, plus a C embedding
-example. Two programs run end to end through `physis run`; the 3D program and
-the embedding example only check.
+Four complete `.phys` programs adapted from the blueprint, plus a C embedding
+example. Two programs run end to end through `physis run`; the two 3D programs
+and the embedding example only check.
 
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
-| `hot_sphere_2d.phys` | Example A, reduced to 2D | thermal path (CPU or GPU thermal step) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
+| `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
+| `hot_sphere_3d.phys` | Example A, in 3D | not lowered | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -22,6 +23,8 @@ $ cargo run --quiet -p physis-cli -- check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ cargo run --quiet -p physis-cli -- check examples/capillary_o2.phys
 ok: 8 items
+$ cargo run --quiet -p physis-cli -- check examples/hot_sphere_3d.phys
+ok: 12 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -30,7 +33,7 @@ that `physis run` can lower it.
 
 ## Run the two supported 2D programs
 
-The hot-sphere thermal run:
+The hot-sphere coupled run:
 
 ```sh
 cargo run --quiet -p physis-cli -- run examples/hot_sphere_2d.phys --backend cpu
@@ -83,7 +86,19 @@ whole is pinned in the quickstart. The full thermal report, with the grid notes,
 the CG counts and every advisory note, is in the
 [quickstart](../docs/quickstart.md#4-run-the-hot-sphere-example).
 
-The 3D capillary program checks but does not lower:
+The two 3D programs check but do not lower. The `Volume3D` body example:
+
+<!-- examples-3d-body-run-output: docs_snippets.rs checks this error line -->
+
+```text
+$ cargo run --quiet -p physis-cli -- run examples/hot_sphere_3d.phys
+error: Tank: domain type `Volume3D` is not supported yet (only `Volume2D`)
+exit: 2
+```
+
+and the `SoftVolume3D` tissue example:
+
+<!-- examples-3d-capillary-run-output: docs_snippets.rs checks this error line -->
 
 ```text
 $ cargo run --quiet -p physis-cli -- run examples/capillary_o2.phys
@@ -91,9 +106,9 @@ error: Tissue: domain type `SoftVolume3D` is not supported yet (only `Volume2D`)
 exit: 2
 ```
 
-The limits behind this split — momentum and body motion fixed in the thermal
-run, GPU for the thermal step only, reaction runs on the CPU, and no 3D or
-tiled execution from the CLI — are listed in
+The limits behind this split — body motion fixed in the flow run, GPU for the
+pure thermal step only, reaction and coupled flow runs on the CPU, and no 3D,
+tiled or MPM execution from the CLI — are listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example

@@ -45,7 +45,7 @@
 
   <text class="n" x="24" y="240">Every value is an (hi, lo) f32 pair: ~45-48 bits.</text>
   <text class="n" x="24" y="254">Five kernel programs; nine dispatches per local step.</text>
-  <text class="n" x="24" y="268">The reaction solve never reaches this panel.</text>
+  <text class="n" x="24" y="268">Neither the reaction nor the coupled flow solve reaches this panel.</text>
 
   <rect class="row" x="410" y="44" width="286" height="34" rx="4"/>
   <text class="k" x="420" y="58">parse · check · lower</text>
