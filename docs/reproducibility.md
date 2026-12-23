@@ -58,65 +58,71 @@ sub-second stage timings; `date` is the fallback) besides the Rust toolchain.
 
 ## Measured run
 
-This run was made on 2026-12-23 from commit `7961e19` (`physis-repro`).
+This run was made on 2026-12-23 from commit `b639db4` (`physis-reprodoc`), the
+merge that serialises the FFI host rebuilds.
 
 | Item | Value |
 | --- | --- |
 | Host | Apple M4 Max, Darwin 27.3.0 arm64 (macOS) |
 | Toolchain | `rustc 1.95.0 (59807616e 2026-04-14)`, `cargo 1.95.0 (f2d3ce0bd 2026-03-21)` |
-| Copied tree | 233 files, 2744 KiB |
-| Wall clock | **713.83 s** (11 min 54 s) |
-| Peak disk | **1192 MiB** (copy plus cold target directory) |
-| Final disk | 1192 MiB |
+| Copied tree | 232 files, 2836 KiB |
+| Wall clock | **531.39 s** (8 min 51 s) |
+| Peak disk | **1240 MiB** (copy plus cold target directory) |
+| Final disk | 1240 MiB |
 | Stages | 27 |
 | Warnings | none |
 | Skipped optional stages | none on this machine |
-| Tests | 530 passed (506 library/integration + 24 doctests), 0 failed |
+| Tests | 538 passed (514 library/integration + 24 doctests), 0 failed, 0 ignored |
 
 The test stage dominates the wall clock; the copies, checks, and host examples
-are seconds each. The cold compile itself is 10.21 s on this machine, so the
+are seconds each. The cold compile itself is 10.64 s on this machine, so the
 run is a real from-scratch build rather than an incremental one.
 
-The test command is the documented `cargo test --workspace --locked` with
-`RUST_TEST_THREADS=1`. The clean run exposed a race between the two FFI host
-tests, which both rebuild the shared library; serializing libtest removes the
-overlap. The finding and its evidence are below.
+The test command is the documented `cargo test --workspace --locked` at
+libtest's default parallelism; the script does not set `RUST_TEST_THREADS`. The
+two FFI host tests in `crates/physis-ffi/tests/c_abi.rs` each rebuild the shared
+library so they cannot validate an older revision, and each rebuild takes a
+cross-process lock and resolves the artifact only after the build succeeds and
+the file exists. The race that once forced the serial workaround, and its fix,
+are described below.
 
 ### Stage timings
 
 | Stage | Seconds |
 | --- | ---: |
 | copy worktree (no `.git`, no `target`) | 0.11 |
-| `cargo build --workspace --locked` | 10.21 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 7.57 |
-| `cargo fmt --all --check` | 0.27 |
-| `cargo test --workspace --locked` (serial host tests) | 552.22 |
-| README: `cargo run -p physis-cli -- check` (hot sphere) | 0.63 |
+| `cargo build --workspace --locked` | 10.64 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 8.29 |
+| `cargo fmt --all --check` | 0.30 |
+| `cargo test --workspace --locked` (default parallelism) | 370.76 |
+| README: `cargo run -p physis-cli -- check` (hot sphere) | 0.55 |
 | quickstart: `cargo build -p physis-cli` | 0.07 |
-| quickstart: `physis check hot_sphere_2d.phys` | 0.28 |
+| quickstart: `physis check hot_sphere_2d.phys` | 0.25 |
 | quickstart: `physis check tissue_oxygen_2d.phys` | 0.01 |
 | quickstart: `physis check capillary_o2.phys` | 0.01 |
 | README: `physis fmt hot_sphere_2d.phys` | 0.01 |
 | quickstart: check the formatted module | 0.01 |
-| quickstart: hot-sphere CPU run | 8.86 |
-| examples: reaction CPU run (`cargo run`) | 4.54 |
-| quickstart: reaction `--backend gpu` stays on the CPU | 5.47 |
-| quickstart: hot-sphere `--steps 1` | 0.11 |
-| quickstart: hot-sphere `--grid 48` | 2.28 |
+| quickstart: hot-sphere CPU run | 8.24 |
+| examples: reaction CPU run (`cargo run`) | 4.27 |
+| quickstart: reaction `--backend gpu` stays on the CPU | 4.01 |
+| quickstart: hot-sphere `--steps 1` | 0.05 |
+| quickstart: hot-sphere `--grid 48` | 1.67 |
 | quickstart: hot-sphere `--json --steps 1` | 0.05 |
 | quickstart: check `minimal.phys` | 0.01 |
 | quickstart: `fmt minimal.phys` | 0.01 |
 | examples: `capillary_o2.phys` is not lowered (exit 2) | 0.01 |
-| quickstart: hot-sphere `--backend gpu` (adapter present) | 0.09 |
+| quickstart: hot-sphere `--backend gpu` (adapter present) | 0.08 |
 | examples/embed: `cargo build -p physis-ffi` | 0.05 |
-| examples/embed: `cc check.c` | 0.10 |
-| examples/embed: run the C host | 0.34 |
-| bindings: `python3 -m physis` hot sphere | 18.14 |
-| `cargo run -p xtask -- bench --check` | 101.76 |
+| examples/embed: `cc check.c` | 0.09 |
+| examples/embed: run the C host | 0.08 |
+| bindings: `python3 -m physis` hot sphere | 17.63 |
+| `cargo run -p xtask -- bench --check` | 103.69 |
 
-The GPU command is short because the script passes `--steps 1`; the adapter
-check and the coupled-run fallback note are what it verifies. The full thermal
-CPU run is the 8.27 s documented one.
+The previous measured run, on `7961e19`, took 713.83 s with the same stage
+list; the difference is almost entirely the test stage (552.22 s serial versus
+370.76 s parallel). The GPU command is short because the script passes
+`--steps 1`; the adapter check and the coupled-run fallback note are what it
+verifies. The full thermal CPU run is the 8.24 s documented one.
 
 ### Output checked by the run
 
@@ -178,11 +184,10 @@ Without an adapter:
   `c_example_compiles_and_runs` test skip; on Linux the link adds
   `-lpthread -ldl -lm` as the embedding README says.
 
-## What this run found
+## What these runs found
 
-- **A real host-test race on a cold target.** The first fully clean run passed
-  the default parallel `cargo test --workspace --locked`. A second clean run
-  failed in `crates/physis-ffi/tests/c_abi.rs` with
+- **The host-test race, fixed in the harness rather than by serialising
+  libtest.** A cold run once failed in `crates/physis-ffi/tests/c_abi.rs` with
 
   ```text
   shared library not built at …/target/debug/libphysis_ffi.dylib;
@@ -190,28 +195,37 @@ Without an adapter:
   ```
 
   `c_example_compiles_and_runs` and `python_demo_prints_drift_numbers` both call
-  `ensure_ffi_libraries()`, which runs `cargo build -p physis-ffi`. Under a cold
-  target the two nested builds can overlap: while one replaces the shared
-  library, the other's `is_file()` check sees the path briefly absent. The
-  library was present before and after the check. The failure is not a missing
-  committed file, but it is the same class of problem — a host test reading an
-  artifact another build is replacing. The harness now sets
-  `RUST_TEST_THREADS=1`, so the two host tests cannot overlap; the command is
-  still `cargo test --workspace --locked`. The better long-term fix is in the
-  test itself: serialize the rebuild or take cargo's lock around the check.
-  Crates are outside this task's file scope.
+  `ensure_ffi_library()`, which runs `cargo build -p physis-ffi` on every call,
+  because a library left from an older checkout would answer with that
+  revision's physics. Under a cold target the two nested builds could overlap:
+  while one replaced the shared library, the other's `is_file()` check saw the
+  path briefly absent, even though the library existed before and after the
+  check. A later cold run was worse than a clean error — a process resolved the
+  dylib, then blocked in `dlopen` for 19 minutes while another rebuild relinked
+  the file underneath it. The interim workaround set `RUST_TEST_THREADS=1`, so
+  no two test binaries could overlap; that hid the race but ran every suite one
+  at a time. The fix is in the test harness: each rebuild takes a `BuildLock` in
+  the system temp directory keyed by a hash of the canonical target directory,
+  which coordinates separate test binary processes as well as threads of one
+  binary, and the artifact path is returned only after the build succeeds and
+  the file exists. Cargo's own lock serialises the compilation but not the
+  final replacement of `target/<profile>/lib*`, which was the window the test
+  could observe. With the lock in place `scripts/fresh-build.sh` no longer sets
+  `RUST_TEST_THREADS`, and this run's test stage took 370.76 s against 552.22 s
+  under the serial workaround.
 - **No missing local-state dependency.** Every documented command, example and
   host path passed from the copied tree with an empty target directory. No file
   outside version control was needed, and the frozen report blocks matched the
   fresh artifacts.
 - **No cold-build warnings.** The build, clippy and test logs contained no
   `warning:` lines; an incremental build would not have changed that here.
-- **One stale documentation count, now reconciled.** The README said
-  `cargo test --workspace` passes 407 tests; the tree at commit `7961e19`
-  reported 530 (506 library/integration plus 24 doctests), and the clean run
-  reproduced that. The README now pins the count measured on the current tree,
-  538 (514 library/integration plus 24 doctests); the eight-test difference is
-  the `physis-gpu` transport tests merged after this measurement.
+- **Test counts reconciled.** The README once said `cargo test --workspace`
+  passes 407 tests. The first clean run measured **530** on `7961e19` (506
+  library/integration plus 24 doctests); the tree has since gained eight
+  `physis-gpu` transport tests. The current figure is **538** (514
+  library/integration plus 24 doctests, 0 failed, 0 ignored), which this run
+  reproduces from the clean copy and which the README now pins. The 530 figure
+  is historical, not the current count.
 - **A target-path assumption.** The quickstart shows `./target/debug/physis`.
   That is correct for the default target directory but not when
   `CARGO_TARGET_DIR` is relocated, as this script does; the script therefore
