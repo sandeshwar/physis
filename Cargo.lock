@@ -736,6 +736,7 @@ dependencies = [
  "physis-core",
  "physis-discir",
  "physis-physir",
+ "physis-reaction",
  "physis-syntax",
 ]
 
