@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 physis-core.workspace = true
+physis-space.workspace = true
 
 [lints]
 workspace = true

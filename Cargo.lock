@@ -728,6 +728,7 @@ name = "physis-discir"
 version = "0.1.0"
 dependencies = [
  "physis-core",
+ "physis-space",
 ]
 
 [[package]]
