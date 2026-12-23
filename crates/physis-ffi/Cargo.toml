@@ -1,0 +1,22 @@
+[package]
+name = "physis-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "C ABI and host-embedding bindings for the Physis compiler and reference solver"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+physis-core.workspace = true
+physis-discir.workspace = true
+physis-physir.workspace = true
+physis-syntax.workspace = true
+
+# The workspace forbids `unsafe` outright. This crate is the one place where
+# the C ABI needs raw-pointer shims, so it denies the lint here and allows it
+# only for the documented FFI module in `src/ffi.rs`.
+[lints.rust]
+unsafe_code = "deny"

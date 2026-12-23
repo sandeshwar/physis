@@ -1,0 +1,339 @@
+//! Drives the exported symbols the way a C host does: through `extern "C"`
+//! declarations, not the Rust API.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{CStr, CString, c_char};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use physis_ffi::{
+    PHYSIS_ERROR_BUFFER_TOO_SMALL, PHYSIS_ERROR_CHECK, PHYSIS_ERROR_INVALID_ARGUMENT,
+    PHYSIS_ERROR_UTF8, PhysisDiagnostic, PhysisDiagnostics, PhysisSeverity,
+};
+
+unsafe extern "C" {
+    fn physis_version() -> *const c_char;
+    unsafe fn physis_check(source: *const c_char, len: usize) -> PhysisDiagnostics;
+    unsafe fn physis_diagnostics_free(diagnostics: *mut PhysisDiagnostics);
+    unsafe fn physis_run_file(
+        path: *const c_char,
+        json_out: *mut c_char,
+        json_len: *mut usize,
+    ) -> i32;
+}
+
+const BROKEN: &str = "law X { 1<m> == 1<s> }\n";
+const BROKEN_MESSAGE: &str = "X: equation `1<m> == 1<s>` is dimensionally unbalanced";
+const TRUNCATED: &str = "domain Tank : Volume2D<m> [box: (0..1,";
+
+struct Checked {
+    status: i32,
+    messages: Vec<(PhysisSeverity, String)>,
+}
+
+fn check(source: &str) -> Checked {
+    let diagnostics = unsafe { physis_check(source.as_ptr().cast::<c_char>(), source.len()) };
+    let mut messages = Vec::new();
+    if !diagnostics.items.is_null() {
+        // SAFETY: the library returns `count` valid entries when `items` is
+        // non-null, and owns them until `physis_diagnostics_free`.
+        let items = unsafe { std::slice::from_raw_parts(diagnostics.items, diagnostics.count) };
+        for item in items {
+            messages.push((item.severity, message_of(item)));
+        }
+    }
+    let mut diagnostics = diagnostics;
+    let status = diagnostics.status;
+    // SAFETY: `diagnostics` came from `physis_check` and is freed exactly once.
+    unsafe { physis_diagnostics_free(&mut diagnostics) };
+    assert_eq!(diagnostics.count, 0, "free must reset the batch");
+    assert!(
+        diagnostics.items.is_null(),
+        "free must clear the item pointer"
+    );
+    Checked { status, messages }
+}
+
+fn message_of(item: &PhysisDiagnostic) -> String {
+    if item.message.is_null() {
+        return String::new();
+    }
+    // SAFETY: each non-null message is a NUL-terminated string owned by the
+    // batch, which is still live here.
+    unsafe { CStr::from_ptr(item.message) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/physis-ffi lives under the repository root")
+        .to_path_buf()
+}
+
+fn target_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("test binary path");
+    exe.parent()
+        .and_then(Path::parent)
+        .expect("test binary lives under target/<profile>/deps")
+        .to_path_buf()
+}
+
+/// `cargo test` only links the `rlib`; the static and shared libraries that the
+/// C and Python callers load are built on demand so a plain `cargo test -p
+/// physis-ffi` is enough.
+fn ensure_ffi_libraries() -> PathBuf {
+    let target = target_dir();
+    if !target.join(static_library_name()).is_file()
+        || !target.join(shared_library_name()).is_file()
+    {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = Command::new(cargo)
+            .arg("build")
+            .arg("-p")
+            .arg("physis-ffi")
+            .current_dir(repo_root())
+            .status()
+            .expect("run cargo to build the FFI libraries");
+        assert!(status.success(), "cargo build -p physis-ffi failed");
+    }
+    target
+}
+
+fn run_report(path: &Path) -> Result<String, i32> {
+    let path = CString::new(path.to_str().expect("UTF-8 path")).expect("no NUL in path");
+    // `elapsed_seconds` is formatted at full precision, so the report can grow
+    // between the size query and the call that fills the buffer.
+    for _ in 0..3 {
+        let mut needed = 0usize;
+        // SAFETY: a null buffer queries the required size.
+        let status = unsafe { physis_run_file(path.as_ptr(), std::ptr::null_mut(), &mut needed) };
+        if status != PHYSIS_ERROR_BUFFER_TOO_SMALL {
+            return Err(status);
+        }
+        assert!(needed > 0, "the query must report a buffer size");
+        let mut buffer = vec![0u8; needed];
+        // SAFETY: `buffer` holds `needed` writable bytes and `needed` is passed
+        // as the capacity.
+        let status =
+            unsafe { physis_run_file(path.as_ptr(), buffer.as_mut_ptr().cast(), &mut needed) };
+        if status == 0 {
+            assert!(needed >= 1 && needed <= buffer.len());
+            assert_eq!(buffer[needed - 1], 0, "the JSON must be NUL-terminated");
+            buffer.truncate(needed - 1);
+            return Ok(String::from_utf8(buffer).expect("the report is UTF-8"));
+        }
+        if status != PHYSIS_ERROR_BUFFER_TOO_SMALL {
+            return Err(status);
+        }
+    }
+    panic!("the report size kept changing");
+}
+
+#[test]
+fn version_is_exported() {
+    // SAFETY: `physis_version` returns a static NUL-terminated string.
+    let version = unsafe { CStr::from_ptr(physis_version()) };
+    assert_eq!(version.to_str().expect("UTF-8"), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn good_file_yields_zero_diagnostics() {
+    let source = fs::read_to_string(repo_root().join("examples/hot_sphere_2d.phys"))
+        .expect("the hot-sphere example exists");
+    let checked = check(&source);
+    assert_eq!(checked.status, 0, "messages: {:?}", checked.messages);
+    assert!(checked.messages.is_empty());
+}
+
+#[test]
+fn broken_file_matches_the_cli_message() {
+    let checked = check(BROKEN);
+    assert_eq!(checked.status, PHYSIS_ERROR_CHECK);
+    assert_eq!(checked.messages.len(), 1);
+    assert_eq!(checked.messages[0].0, PhysisSeverity::Error);
+    assert_eq!(checked.messages[0].1, BROKEN_MESSAGE);
+}
+
+#[test]
+fn truncated_source_reports_an_error_instead_of_crashing() {
+    let checked = check(TRUNCATED);
+    assert_eq!(checked.status, PHYSIS_ERROR_CHECK);
+    assert_eq!(checked.messages.len(), 1);
+    assert_eq!(checked.messages[0].0, PhysisSeverity::Error);
+    assert!(
+        checked.messages[0].1.contains("expected"),
+        "unexpected message: {}",
+        checked.messages[0].1
+    );
+}
+
+#[test]
+fn invalid_utf8_and_null_are_rejected() {
+    let bytes = [0xff_u8, 0xfe, 0x00];
+    // SAFETY: the pointer is valid for the three bytes we pass.
+    let diagnostics = unsafe { physis_check(bytes.as_ptr().cast::<c_char>(), bytes.len()) };
+    assert_eq!(diagnostics.status, PHYSIS_ERROR_UTF8);
+    assert_eq!(diagnostics.count, 0);
+    let mut diagnostics = diagnostics;
+    // SAFETY: freeing an empty batch is valid.
+    unsafe { physis_diagnostics_free(&mut diagnostics) };
+
+    // SAFETY: a null source is a documented invalid argument, not a crash.
+    let diagnostics = unsafe { physis_check(std::ptr::null(), 0) };
+    assert_eq!(diagnostics.status, PHYSIS_ERROR_INVALID_ARGUMENT);
+}
+
+#[test]
+fn run_file_returns_the_cli_json() {
+    let report = run_report(&repo_root().join("examples/hot_sphere_2d.phys"))
+        .expect("the reference example runs");
+    assert!(report.starts_with("{\n"), "unexpected report: {report}");
+    for expected in [
+        "\"mass_drift\": 0.0,",
+        "\"mass_drift_relative\": 0.0,",
+        "\"energy_drift\": 0.0,",
+        "\"energy_drift_relative\": 0.0,",
+        "\"sphere_mean_temperature\": 598.1600054702662,",
+        "\"water_mean_temperature\": 293.15344989984897,",
+        "\"grid\": {\"nx\": 160, \"ny\": 160, \"dx\": 0.0125},",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected} in:\n{report}"
+        );
+    }
+    assert!(report.trim_end().ends_with('}'));
+}
+
+#[test]
+fn run_file_reports_check_errors_as_a_status() {
+    let broken =
+        std::env::temp_dir().join(format!("physis-ffi-broken-{}.phys", std::process::id()));
+    fs::write(&broken, BROKEN).expect("write the broken module");
+    let status = run_report(&broken).expect_err("a broken module must not produce JSON");
+    let _ = fs::remove_file(&broken);
+    assert_eq!(status, PHYSIS_ERROR_CHECK);
+}
+
+#[test]
+fn c_example_compiles_and_runs() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("skipping: cc is not available");
+        return;
+    }
+    let repo = repo_root();
+    let library = ensure_ffi_libraries().join(static_library_name());
+    assert!(
+        library.is_file(),
+        "static library not built at {}; run `cargo build -p physis-ffi`",
+        library.display()
+    );
+    let out_dir = std::env::temp_dir().join(format!("physis-ffi-cc-{}", std::process::id()));
+    fs::create_dir_all(&out_dir).expect("create the scratch directory");
+    let binary = out_dir.join("physis-check");
+
+    let mut build = Command::new("cc");
+    build
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg(repo.join("examples/embed/check.c"))
+        .arg("-I")
+        .arg(repo.join("bindings/include"))
+        .arg(&library)
+        .arg("-o")
+        .arg(&binary)
+        .arg("-lm")
+        .arg("-lpthread");
+    if !cfg!(target_os = "macos") {
+        build.arg("-ldl");
+    }
+    let status = build.status().expect("run cc");
+    assert!(status.success(), "cc failed to link the static library");
+
+    let output = Command::new(&binary)
+        .arg(repo.join("examples/hot_sphere_2d.phys"))
+        .output()
+        .expect("run the compiled example");
+    assert!(
+        output.status.success(),
+        "example failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ok: no diagnostics"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "stdout: {stdout}"
+    );
+
+    let broken = out_dir.join("broken.phys");
+    fs::write(&broken, BROKEN).expect("write the broken module");
+    let output = Command::new(&binary)
+        .arg(&broken)
+        .output()
+        .expect("run the compiled example on a broken module");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(BROKEN_MESSAGE), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn python_demo_prints_drift_numbers() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipping: python3 is not available");
+        return;
+    }
+    let repo = repo_root();
+    let shared = ensure_ffi_libraries().join(shared_library_name());
+    assert!(
+        shared.is_file(),
+        "shared library not built at {}; run `cargo build -p physis-ffi`",
+        shared.display()
+    );
+    let output = Command::new("python3")
+        .arg("-m")
+        .arg("physis")
+        .arg("examples/hot_sphere_2d.phys")
+        .current_dir(&repo)
+        .env("PYTHONPATH", repo.join("bindings/python"))
+        .env("PHYSIS_LIB", &shared)
+        .output()
+        .expect("run the Python demo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "python demo failed: {stderr}");
+    assert!(stdout.contains("mass drift: 0.0"), "stdout: {stdout}");
+    assert!(stdout.contains("energy drift: 0.0"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("sphere mean temperature: 598.1600054702662 K"),
+        "stdout: {stdout}"
+    );
+}
+
+fn static_library_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libphysis_ffi.a"
+    } else if cfg!(target_os = "windows") {
+        "physis_ffi.lib"
+    } else {
+        "libphysis_ffi.a"
+    }
+}
+
+fn shared_library_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libphysis_ffi.dylib"
+    } else if cfg!(target_os = "windows") {
+        "physis_ffi.dll"
+    } else {
+        "libphysis_ffi.so"
+    }
+}

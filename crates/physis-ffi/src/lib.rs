@@ -1,0 +1,44 @@
+//! Host-embedding surface for the Physis compiler and reference solver.
+//!
+//! A host application drives Physis through three C entry points declared in
+//! `bindings/include/physis.h`:
+//!
+//! - [`physis_check`] parses and type-checks a module held in memory and
+//!   returns a heap-allocated [`PhysisDiagnostics`] the caller releases with
+//!   [`physis_diagnostics_free`];
+//! - [`physis_run_file`] runs the reference CPU solver on a module on disk and
+//!   writes the same JSON object that `physis run --json` prints;
+//! - [`physis_version`] reports the crate version.
+//!
+//! Every exported function catches panics with [`std::panic::catch_unwind`] and
+//! reports them as [`PHYSIS_ERROR_PANIC`], so unwinding never crosses the C
+//! boundary.
+//!
+//! # Relationship to the CLI
+//!
+//! The reference toolchain's lowering and simulation live in the `physis-cli`
+//! binary crate. To guarantee that [`physis_run_file`] emits exactly the JSON
+//! of `physis run --json` — not a second, drifting implementation — this crate
+//! compiles those two modules from their existing sources. They are not
+//! modified by this crate.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+// Reusing the CLI's modules verbatim keeps the host report identical to the
+// command-line report without touching the `physis-cli` crate.
+#[path = "../../physis-cli/src/lower.rs"]
+mod lower;
+// The CLI's human-readable `Report` renderer is unreachable from the JSON-only
+// host path.
+#[allow(dead_code)]
+#[path = "../../physis-cli/src/simulate.rs"]
+mod simulate;
+
+mod ffi;
+
+pub use ffi::{
+    PHYSIS_ERROR_BUFFER_TOO_SMALL, PHYSIS_ERROR_CHECK, PHYSIS_ERROR_INVALID_ARGUMENT,
+    PHYSIS_ERROR_IO, PHYSIS_ERROR_PANIC, PHYSIS_ERROR_SOLVER, PHYSIS_ERROR_UTF8, PHYSIS_OK,
+    PhysisDiagnostic, PhysisDiagnostics, PhysisSeverity, physis_check, physis_diagnostics_free,
+    physis_run_file, physis_version,
+};
