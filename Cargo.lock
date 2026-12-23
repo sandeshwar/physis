@@ -131,6 +131,9 @@ version = "0.1.0"
 [[package]]
 name = "physis-discir"
 version = "0.1.0"
+dependencies = [
+ "physis-core",
+]
 
 [[package]]
 name = "physis-gpu"

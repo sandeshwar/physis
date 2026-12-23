@@ -1,0 +1,313 @@
+//! CFL control and two-level local time stepping.
+//!
+//! [`CflControl`] turns the local wave and diffusion speeds into a stable `dt`.
+//! The CFL number of a cell is
+//!
+//! ```text
+//! CFL = dt * ( |u_x,east| + |u_x,west| ) / dx
+//!          + dt * ( |u_y,north| + |u_y,south| ) / dy
+//!          + 2 * alpha * dt * (1/dx² + 1/dy²)
+//! ```
+//!
+//! The first two terms are the upwind advection limit, the third the explicit
+//! diffusion limit. A step is stable when every cell has `CFL <= max_courant`.
+//!
+//! [`Scalar2D::advance_local`] implements the blueprint's time-step buckets
+//! reduced to two levels. Cells whose CFL at the coarse step is below
+//! `substep_threshold` advance once with the coarse step; every other cell
+//! advances twice with the half step. Faces that touch a coarse cell carry the
+//! time-averaged flux of the two fine stages, so the flux buffer is synchronised
+//! at the coarse boundary and no scalar or energy is created at the
+//! fine/coarse interface.
+
+use crate::field::Scalar2D;
+use crate::flux::{AdvectionDiffusion, FaceFluxes, StepError, divergence_of, face_fluxes};
+use crate::grid::Grid2D;
+
+/// Builds a stable `dt` from the local velocity and diffusivity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CflControl {
+    /// Largest admissible local CFL number.
+    pub max_courant: f64,
+    /// Cells below this CFL number at the coarse step use the coarse bucket.
+    pub substep_threshold: f64,
+}
+
+impl CflControl {
+    /// Default CFL control with `max_courant = 0.5` and a 0.25 sub-stepping
+    /// threshold.
+    pub fn new(max_courant: f64) -> Self {
+        let max_courant = if max_courant.is_finite() && max_courant > 0.0 {
+            max_courant.min(1.0)
+        } else {
+            0.5
+        };
+        Self {
+            max_courant,
+            substep_threshold: 0.5 * max_courant,
+        }
+    }
+
+    /// Overrides the sub-stepping threshold, clamped into `(0, max_courant]`.
+    pub fn with_substep_threshold(mut self, threshold: f64) -> Self {
+        let fallback = 0.5 * self.max_courant;
+        self.substep_threshold = if threshold.is_finite() && threshold > 0.0 {
+            threshold.min(self.max_courant)
+        } else {
+            fallback
+        };
+        self
+    }
+
+    /// Per-cell CFL number for a step of `dt`.
+    pub fn local_cfl(&self, model: &AdvectionDiffusion, dt: f64) -> Scalar2D {
+        let grid = model.diffusivity.grid().clone();
+        let dx = grid.dx();
+        let dy = grid.dy();
+        let mut cfl = Scalar2D::cell(grid.clone());
+        let mut velocity = model.velocity.clone();
+        velocity.apply_boundary();
+        for j in 0..grid.ny() {
+            for i in 0..grid.nx() {
+                let speed = (velocity.x_at(i as isize, j as isize).abs()
+                    + velocity.x_at(i as isize + 1, j as isize).abs())
+                    / dx
+                    + (velocity.y_at(i as isize, j as isize).abs()
+                        + velocity.y_at(i as isize, j as isize + 1).abs())
+                        / dy;
+                let alpha = model.diffusivity.value(i as isize, j as isize);
+                let diffusive = 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy));
+                cfl.set(i, j, [(speed + diffusive) * dt]);
+            }
+        }
+        cfl
+    }
+
+    /// Largest stable step, or `None` when the domain is at rest and has no
+    /// diffusivity (no limit).
+    pub fn stable_dt(&self, model: &AdvectionDiffusion) -> Option<f64> {
+        let rate = self.local_cfl(model, 1.0).max_abs();
+        if rate > 0.0 && rate.is_finite() {
+            Some(self.max_courant / rate)
+        } else {
+            None
+        }
+    }
+
+    /// Clamps a requested step to the stability limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError`] when `requested` is not a positive finite number.
+    pub fn clamp_dt(&self, requested: f64, model: &AdvectionDiffusion) -> Result<f64, StepError> {
+        if !requested.is_finite() {
+            return Err(StepError::NonFiniteDt);
+        }
+        if requested <= 0.0 {
+            return Err(StepError::NonPositiveDt);
+        }
+        Ok(match self.stable_dt(model) {
+            Some(limit) => requested.min(limit),
+            None => requested,
+        })
+    }
+}
+
+impl Default for CflControl {
+    fn default() -> Self {
+        Self::new(0.5)
+    }
+}
+
+/// Outcome of a two-level local step.
+#[derive(Clone, Debug)]
+pub struct LocalAdvance {
+    /// State after the coarse step.
+    pub state: Scalar2D,
+    /// Flux buffer over the coarse step: fine cells see the two sub-step fluxes
+    /// individually, and any face touching a coarse cell carries their average.
+    pub fluxes: FaceFluxes,
+    /// Coarse step length; the fine step is half of it.
+    pub coarse_dt: f64,
+    /// Half step length used by the fine bucket.
+    pub fine_dt: f64,
+    /// Cells that advanced twice.
+    pub fine_cells: usize,
+    /// Cells that advanced once.
+    pub coarse_cells: usize,
+    /// Largest local CFL number at the coarse step.
+    pub max_courant: f64,
+}
+
+impl Scalar2D {
+    /// Advances the field with two-level local time stepping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError`] for invalid `dt_requested` or a model that does
+    /// not match the state's grid.
+    pub fn advance_local(
+        &self,
+        model: &AdvectionDiffusion,
+        cfl: &CflControl,
+        dt_requested: f64,
+    ) -> Result<LocalAdvance, StepError> {
+        model.validate(self)?;
+        let coarse_dt = cfl.clamp_dt(dt_requested, model)?;
+        let fine_dt = 0.5 * coarse_dt;
+        let grid = self.grid().clone();
+        let local = cfl.local_cfl(model, coarse_dt);
+        let mut fine = vec![false; grid.cell_count()];
+        for (i, j) in grid.iter_cells() {
+            fine[grid.flat_index(i, j)] =
+                local.value(i as isize, j as isize) >= cfl.substep_threshold;
+        }
+        let fine_cells = fine.iter().filter(|is_fine| **is_fine).count();
+        let coarse_cells = grid.cell_count() - fine_cells;
+        let max_courant = local.max_abs();
+
+        if fine_cells == 0 {
+            let step = self.advance(model, coarse_dt)?;
+            return Ok(LocalAdvance {
+                state: step.state,
+                fluxes: step.fluxes,
+                coarse_dt,
+                fine_dt,
+                fine_cells,
+                coarse_cells,
+                max_courant,
+            });
+        }
+
+        let first = face_fluxes(self, model);
+        let after_first = update_masked(self, &first, model, fine_dt, &fine, &grid);
+        let second = face_fluxes(&after_first, model);
+        let after_second = update_masked(&after_first, &second, model, fine_dt, &fine, &grid);
+
+        let mut coarse = vec![false; grid.cell_count()];
+        for (index, is_coarse) in coarse.iter_mut().enumerate() {
+            *is_coarse = !fine[index];
+        }
+        let averaged = first.averaged(&second);
+        let advanced = update_masked(self, &averaged, model, coarse_dt, &coarse, &grid);
+
+        let mut out = after_second;
+        for (i, j) in grid.iter_cells() {
+            if coarse[grid.flat_index(i, j)] {
+                out.set(i, j, advanced.get(i as isize, j as isize));
+            }
+        }
+        out.set_bounds(self.bounds());
+
+        Ok(LocalAdvance {
+            state: out,
+            fluxes: averaged,
+            coarse_dt,
+            fine_dt,
+            fine_cells,
+            coarse_cells,
+            max_courant,
+        })
+    }
+}
+
+fn update_masked(
+    base: &Scalar2D,
+    fluxes: &FaceFluxes,
+    model: &AdvectionDiffusion,
+    dt: f64,
+    include: &[bool],
+    grid: &Grid2D,
+) -> Scalar2D {
+    let mut out = base.clone();
+    for (i, j) in grid.iter_cells() {
+        if include[grid.flat_index(i, j)] {
+            let rate = divergence_of(fluxes, grid, i, j);
+            let capacity = model.capacity.value(i as isize, j as isize);
+            let value = base.value(i as isize, j as isize) - dt * rate / capacity;
+            out.set(i, j, [value]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CflControl;
+    use crate::field::Scalar2D;
+    use crate::flux::AdvectionDiffusion;
+    use crate::grid::{Bounds, Grid2D, Location};
+
+    #[test]
+    fn default_is_half() {
+        assert_eq!(CflControl::default().max_courant, 0.5);
+        assert_eq!(CflControl::new(f64::NAN).max_courant, 0.5);
+        assert_eq!(CflControl::new(4.0).max_courant, 1.0);
+    }
+
+    #[test]
+    fn stable_dt_binds_the_diffusion_limit() {
+        let grid = Grid2D::square(1.0, 50).unwrap();
+        let model = AdvectionDiffusion::uniform(&grid, [0.0, 0.0], 1.0e-3);
+        let control = CflControl::new(0.5);
+        let limit = control.stable_dt(&model).unwrap();
+        let dx = grid.dx();
+        let expected = 0.5 / (2.0 * 1.0e-3 * 2.0 / (dx * dx));
+        assert!((limit - expected).abs() < 1e-12 * expected);
+    }
+
+    #[test]
+    fn still_fluid_has_no_limit() {
+        let grid = Grid2D::square(1.0, 8).unwrap();
+        let model = AdvectionDiffusion::uniform(&grid, [0.0, 0.0], 0.0);
+        assert!(CflControl::default().stable_dt(&model).is_none());
+    }
+
+    #[test]
+    fn local_cfl_matches_the_formula() {
+        let grid = Grid2D::square(1.0, 10).unwrap();
+        let model = AdvectionDiffusion::uniform(&grid, [0.3, 0.4], 0.0);
+        let control = CflControl::new(0.5);
+        let dt = 0.01;
+        let cfl = control.local_cfl(&model, dt);
+        let expected = dt * (2.0 * 0.3 / grid.dx() + 2.0 * 0.4 / grid.dy());
+        assert!((cfl.value(3, 3) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn local_step_conserves_and_stays_stable() {
+        let grid = Grid2D::square(1.0, 40).unwrap();
+        let mut velocity = crate::field::FaceVector2D::zero(&grid);
+        for j in 0..grid.ny() {
+            for i in 0..grid.nx() {
+                let speed = if i < grid.nx() / 2 { 2.0 } else { 0.01 };
+                velocity.x.set(i, j, [speed]);
+                velocity.x.set(i + 1, j, [speed]);
+            }
+        }
+        let mut model = AdvectionDiffusion::from_fields(
+            velocity,
+            Scalar2D::constant(grid.clone(), Location::Cell, 1.0e-5),
+        );
+        model.velocity.set_bounds(Bounds::neumann());
+        let control = CflControl::new(0.5);
+        let mut field = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| {
+            (-((x - 0.35) * (x - 0.35) + (y - 0.5) * (y - 0.5)) / 0.01).exp()
+        });
+        field.set_bounds(Bounds::neumann());
+        let mut state = field;
+        let mut ledger = crate::conservation::ConservationLedger::new();
+        ledger.begin_scalar(&state);
+        let mut max_cfl: f64 = 0.0;
+        for _ in 0..5 {
+            let step = state.advance_local(&model, &control, 0.01).unwrap();
+            assert!(step.fine_cells > 0 && step.coarse_cells > 0);
+            max_cfl = max_cfl.max(step.max_courant);
+            ledger.account_flux(&step.fluxes, step.coarse_dt);
+            state = step.state;
+        }
+        assert!(max_cfl <= control.max_courant + 1e-12);
+        let report = ledger.finish(Some(&state), None);
+        assert!(report.mass_drift_relative() < 1e-12, "{report}");
+    }
+}
