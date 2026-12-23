@@ -1,0 +1,52 @@
+// Hot steel sphere cooling in water in a two-metre cube (blueprint 5.3).
+domain Tank : Volume3D<m> [box: (0..2, 0..2, 0..2), adaptive: 2mm..5cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0, 0)<m/s>
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 5<cm>), pos: (1.0, 1.0, 1.8)<m>,
+    vel: (0, 0, -0.5)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidMomentum(m: Water) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    let f_buoy : Vector<N/m³> = m.rho0 * g * (1.0 - m.beta * (T - m.T_ref))
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma + f_buoy
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    v|_S == Sphere.vel + Sphere.omega × (x - Sphere.pos)
+    let traction : Vector<Pa> = sigma · n_out
+    Sphere.ext_force += ∫_S traction dA
+    Sphere.ext_torque += ∫_S ((x - Sphere.pos) × traction) dA
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 5.0<s> {
+    refine Tank where |∇v| > 10<1/s> || |∇T| > 50<K/m>
+    timestep : local_cfl(max_courant: 0.5)
+    sleep : where |v| < 1<mm/s> && |∂T/∂t| < 0.01<K/s>
+    target : gpu_auto(precision: mixed_f32_f64, tolerance: 1e-4)
+}
