@@ -187,18 +187,28 @@ pub struct Thermal3DConfig {
 pub struct FlowThermalConfig {
     /// Grid the module's domain box is discretised on.
     pub grid: Grid2D,
-    /// Cells occupied by the rigid body.
-    pub sphere: Region,
     /// Centre of the body in metres.
     pub sphere_centre: [f64; 2],
     /// Radius of the body in metres.
     pub sphere_radius: f64,
+    /// Density of the solid body in kg/m³.
+    pub sphere_density: f64,
+    /// Declared initial velocity of the body in m/s.
+    pub body_velocity: [f64; 2],
+    /// Declared angular velocity in rad/s; measured but not integrated.
+    pub body_angular_velocity: f64,
+    /// Gravity acting on the body in m/s²; zero when the body declares none.
+    pub body_gravity: [f64; 2],
     /// Initial temperature field.
     pub temperature: Scalar2D,
-    /// Piecewise volumetric heat capacity.
+    /// Piecewise volumetric heat capacity at the initial body position.
     pub capacity: HeatCapacity,
-    /// Piecewise thermal diffusivity `k / (rho cp)`.
+    /// Piecewise thermal diffusivity `k / (rho cp)` at the initial position.
     pub diffusivity: Scalar2D,
+    /// Volumetric heat capacity of the solid, J/(m³·K), for re-rasterising.
+    pub solid_material: Material,
+    /// The fluid's material, for re-rasterising as the body moves.
+    pub fluid_material: Material,
     /// Declared initial velocity in m/s.
     pub velocity: [f64; 2],
     /// Kinematic viscosity `mu / rho0` in m²/s.
@@ -350,20 +360,43 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
 
     let geometry = domain_geometry(domain)?;
     let body_shape = body_geometry(body)?;
+    let coupled = resolves_momentum(&laws);
 
-    let mut notes = vec![format!(
-        "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
-         the body stays at its initial position",
-        body.name
-    )];
+    let mut notes = if !coupled {
+        vec![format!(
+            "body `{}`: rigid-body motion (translation/rotation through the grid) is not \
+             integrated; the body stays at its initial position",
+            body.name
+        )]
+    } else if body_shape.gravity == [0.0, 0.0] {
+        vec![format!(
+            "body `{}`: no gravity is declared, so rigid-body motion is held at the initial \
+             position and the declared velocity is not applied; free translation is integrated \
+             when the body declares `gravity` (rotation is not integrated: omega = {} rad/s held)",
+            body.name, body_shape.angular_velocity
+        )]
+    } else {
+        vec![format!(
+            "body `{}`: translation through the grid is integrated from the immersed-interface \
+             traction and its net weight; rigid-body rotation is not integrated (omega = {} rad/s \
+             held)",
+            body.name, body_shape.angular_velocity
+        )]
+    };
+    if coupled && body_shape.gravity != [0.0, 0.0] {
+        notes.push(format!(
+            "body `{}`: gravity {:?} m/s² acts on the solid; the net weight uses the solid \
+             density and the displaced fluid density",
+            body.name, body_shape.gravity
+        ));
+        notes.push(format!(
+            "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
+             comes to rest on the floor instead of leaving the domain",
+            body.name
+        ));
+    }
 
-    let grid = choose_grid(
-        domain,
-        &geometry,
-        &body_shape,
-        cells,
-        resolves_momentum(&laws),
-    )?;
+    let grid = choose_grid(domain, &geometry, &body_shape, cells, coupled)?;
     let sphere = Region::disk(&grid, body_shape.centre, body_shape.radius);
     if sphere.is_empty() {
         return Err(LowerError::new(
@@ -486,11 +519,20 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         )
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
-    notes.push(format!(
-        "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-         interface traction/torque and body motion are not integrated",
-        couple.name
-    ));
+    if coupled {
+        notes.push(format!(
+            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+             the interface traction is integrated from the Brinkman penalization force (its \
+             torque is measured, rotation is not integrated)",
+            couple.name
+        ));
+    } else {
+        notes.push(format!(
+            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+             interface traction/torque and body motion are not integrated",
+            couple.name
+        ));
+    }
 
     let fluid_material_name = fluid_law
         .params
@@ -641,17 +683,24 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
             velocity
         ));
 
+        let fluid_density = fluid_material.density();
+        let fluid_dynamic_viscosity = fluid_material.dynamic_viscosity();
         return Ok(Config::Flow(Box::new(FlowThermalConfig {
             grid,
-            sphere,
             sphere_centre: body_shape.centre,
             sphere_radius: body_shape.radius,
+            sphere_density: solid_material.density(),
+            body_velocity: body_shape.velocity,
+            body_angular_velocity: body_shape.angular_velocity,
+            body_gravity: body_shape.gravity,
             temperature,
             capacity,
             diffusivity,
+            solid_material,
+            fluid_material,
             velocity,
-            kinematic_viscosity: fluid_material.dynamic_viscosity() / fluid_material.density(),
-            density: fluid_material.density(),
+            kinematic_viscosity: fluid_dynamic_viscosity / fluid_density,
+            density: fluid_density,
             buoyancy,
             brinkman: Brinkman::new(BRINKMAN_PENALTY_TIME),
             cfl,
@@ -752,6 +801,8 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let geometry = domain_geometry3d(domain)?;
     let body_shape = body_geometry3d(body)?;
 
+    // The 3D reference solve is conduction only, so no body motion is integrated.
+    let coupled = false;
     let mut notes = vec![format!(
         "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
          the body stays at its initial position",
@@ -882,11 +933,20 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         )
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
-    notes.push(format!(
-        "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-         interface traction/torque and body motion are not integrated",
-        couple.name
-    ));
+    if coupled {
+        notes.push(format!(
+            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+             the interface traction is integrated from the Brinkman penalization force (its \
+             torque is measured, rotation is not integrated)",
+            couple.name
+        ));
+    } else {
+        notes.push(format!(
+            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+             interface traction/torque and body motion are not integrated",
+            couple.name
+        ));
+    }
 
     let fluid_material_name = fluid_law
         .params
@@ -1846,7 +1906,11 @@ fn choose_grid3d(
 struct BodyGeometry {
     centre: [f64; 2],
     radius: f64,
+    velocity: [f64; 2],
+    angular_velocity: f64,
+    gravity: [f64; 2],
 }
+
 fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
     if body.ty.name != "RigidBody" {
         return Err(LowerError::new(
@@ -1859,6 +1923,9 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
     }
     let mut shape = None;
     let mut position = None;
+    let mut velocity = None;
+    let mut angular_velocity = None;
+    let mut gravity = None;
     for member in &body.entries {
         let Member::Property(binding) = member else {
             continue;
@@ -1866,7 +1933,25 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
         match binding.name.as_str() {
             "shape" => shape = Some(&binding.value),
             "pos" => position = Some(&binding.value),
-            "vel" | "omega" => {}
+            "vel" => velocity = Some(vector_in(&binding.value, None, "m/s", &body.name, "`vel`")?),
+            "omega" => {
+                angular_velocity = Some(quantity_in(
+                    &binding.value,
+                    None,
+                    "rad/s",
+                    &body.name,
+                    "`omega`",
+                )?)
+            }
+            "gravity" => {
+                gravity = Some(vector_in(
+                    &binding.value,
+                    None,
+                    "m/s^2",
+                    &body.name,
+                    "`gravity`",
+                )?)
+            }
             other => {
                 return Err(LowerError::new(
                     &body.name,
@@ -1922,7 +2007,13 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
 
     let position = position.ok_or_else(|| LowerError::new(&body.name, "the body needs a `pos`"))?;
     let centre = point_in(position, &body.name, "pos")?;
-    Ok(BodyGeometry { centre, radius })
+    Ok(BodyGeometry {
+        centre,
+        radius,
+        velocity: velocity.unwrap_or([0.0, 0.0]),
+        angular_velocity: angular_velocity.unwrap_or(0.0),
+        gravity: gravity.unwrap_or([0.0, 0.0]),
+    })
 }
 
 struct BodyGeometry3D {

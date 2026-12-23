@@ -91,8 +91,8 @@ error: Tissue: domain type `SoftVolume3D` is not supported yet (only `Volume2D`)
 exit: 2
 ```
 
-The limits behind this split — momentum and body motion fixed in the thermal
-run, GPU for the thermal step only, reaction runs on the CPU, and no 3D or
+The limits behind this split — body motion released only by a declared body
+`gravity`, GPU for the thermal step only, reaction runs on the CPU, and no 3D or
 tiled execution from the CLI — are listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 

@@ -26,6 +26,12 @@
 //! - **Buoyancy** adds `-β (T - T_ref) g` ([`Buoyancy`]).
 //! - **Immersed no-slip** is a Brinkman drag over a [`crate::grid::Region`]
 //!   ([`Brinkman`]); the residual slip decays linearly with the penalty time.
+//!   The penalty is set toward the body's own velocity, and the momentum sink
+//!   it leaves on the fluid is the force the fluid exerts on the body.
+//! - **Body motion** is a [`RigidBody2D`] driven by that penalty reaction and
+//!   its net weight: position and velocity advance on the flow's own step, the
+//!   region is re-rasterised each step, and the interface traction's torque is
+//!   measured (rotation is not integrated). The tank walls confine the body.
 //! - **Stability** clamps `dt` to the existing [`CflControl`] limit — the same
 //!   advection-plus-diffusion bound used for scalar transport, with `ν` as the
 //!   diffusivity.
@@ -43,12 +49,14 @@
 //! ```
 
 mod balance;
+mod body;
 mod brinkman;
 mod buoyancy;
 mod momentum;
 mod pressure;
 
 pub use balance::{FlowImpulse, MomentumBalance, MomentumReport};
+pub use body::{BodyError, BodyStep, RigidBody2D};
 pub use brinkman::Brinkman;
 pub use buoyancy::Buoyancy;
 
@@ -263,6 +271,17 @@ pub struct FlowStep {
     pub slip_speed: f64,
     /// Per-term impulse budget for this step.
     pub impulse: FlowImpulse,
+    /// Angular momentum the Brinkman penalty transferred from the body to the
+    /// fluid about the configured body pivot, in kg·m²/s. Its reaction,
+    /// `-penalty_torque / dt`, is the torque on the body.
+    pub penalty_torque: f64,
+    /// Pressure impulse the projection delivers to the body volume, kg·m/s.
+    ///
+    /// The body faces are not evolved by the projection, so this is the share
+    /// of the pressure force the fluid solve does not transmit to the body
+    /// through the penalty; it is reported so the body budget can be audited
+    /// term by term.
+    pub body_pressure_impulse: [f64; 2],
     /// Momentum carried into the domain over the step.
     pub inflow: [f64; 2],
     /// Momentum carried out of the domain over the step.
@@ -309,6 +328,7 @@ pub struct IncompressibleFlow {
     velocity: FaceVector2D,
     pressure: Scalar2D,
     time: f64,
+    body_pivot: [f64; 2],
 }
 
 impl IncompressibleFlow {
@@ -333,6 +353,7 @@ impl IncompressibleFlow {
             velocity,
             pressure,
             time: 0.0,
+            body_pivot: [0.0, 0.0],
         })
     }
 
@@ -354,6 +375,23 @@ impl IncompressibleFlow {
     /// Current cell pressure in Pa (from the last projection).
     pub fn pressure(&self) -> &Scalar2D {
         &self.pressure
+    }
+
+    /// Sets the velocity the Brinkman penalty enforces on the immersed body.
+    ///
+    /// The no-slip condition is applied toward this velocity, not zero, so a
+    /// translating body drags the fluid with it. Does nothing when no
+    /// [`Brinkman`] penalty is configured.
+    pub fn set_body_velocity(&mut self, velocity: [f64; 2]) {
+        if let Some(brinkman) = self.config.brinkman.as_mut() {
+            brinkman.solid_velocity = velocity;
+        }
+    }
+
+    /// Sets the point about which the penalty torque is measured (the body
+    /// centre), in metres.
+    pub fn set_body_pivot(&mut self, pivot: [f64; 2]) {
+        self.body_pivot = pivot;
     }
 
     /// Simulated time in seconds.
@@ -561,13 +599,17 @@ impl IncompressibleFlow {
         }
 
         let mut drag = [0.0; 2];
+        let mut penalty_torque = 0.0;
         if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
             for _ in 0..brinkman.passes.max(1) {
                 let before = self.weighted_velocity(&u_pred, &v_pred);
+                let before_moment = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
                 brinkman::penalize(&mut u_pred, &mut v_pred, &grid, mask, &brinkman, dt);
                 let after = self.weighted_velocity(&u_pred, &v_pred);
+                let after_moment = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
                 drag[0] += rho * (after[0] - before[0]);
                 drag[1] += rho * (after[1] - before[1]);
+                penalty_torque += rho * (after_moment - before_moment);
             }
         }
         momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
@@ -657,27 +699,70 @@ impl IncompressibleFlow {
         }
         physical_pressure.set_bounds(centre);
 
-        let domain_volume = grid.volume() * grid.cell_count() as f64;
+        // Book only the faces the update actually evolved. A face pinned by a
+        // wall or held by the immersed body does not move under the pressure
+        // gradient, so charging its gradient to the budget would leave a
+        // residual equal to the (large) pressure force on the body boundary.
+        let volume = grid.volume();
+        let mut advective = [0.0; 2];
+        let mut viscous = [0.0; 2];
+        let mut pressure = [0.0; 2];
+        let mut buoyancy = [0.0; 2];
+        let mut weight_u = 0.0;
+        let mut weight_v = 0.0;
+        let mut body_pressure_impulse = [0.0; 2];
+        for j in 0..ny {
+            for i in u0..=u1 {
+                let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+                let (ii, jj) = (i as isize, j as isize);
+                weight_u += weight;
+                advective[0] += weight * adv_u.value(ii, jj);
+                viscous[0] += weight * lap_u.value(ii, jj);
+                buoyancy[0] += weight * buoy_u.value(ii, jj);
+                if mask.as_ref().is_some_and(|mask| mask.u_at(&grid, i, j)) {
+                    body_pressure_impulse[0] +=
+                        rho * dt * volume * weight * gradient.x.value(ii, jj);
+                } else {
+                    pressure[0] -= weight * gradient.x.value(ii, jj);
+                }
+            }
+        }
+        for j in jv0..=jv1 {
+            for i in 0..nx {
+                let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+                let (ii, jj) = (i as isize, j as isize);
+                weight_v += weight;
+                advective[1] += weight * adv_v.value(ii, jj);
+                viscous[1] += weight * lap_v.value(ii, jj);
+                buoyancy[1] += weight * buoy_v.value(ii, jj);
+                if mask.as_ref().is_some_and(|mask| mask.v_at(&grid, i, j)) {
+                    body_pressure_impulse[1] +=
+                        rho * dt * volume * weight * gradient.y.value(ii, jj);
+                } else {
+                    pressure[1] -= weight * gradient.y.value(ii, jj);
+                }
+            }
+        }
         let impulse = FlowImpulse {
             advective: [
-                rho * dt * balance::weighted_x(&adv_u, &grid),
-                rho * dt * balance::weighted_y(&adv_v, &grid),
+                rho * dt * volume * advective[0],
+                rho * dt * volume * advective[1],
             ],
             viscous: [
-                rho * dt * nu * balance::weighted_x(&lap_u, &grid),
-                rho * dt * nu * balance::weighted_y(&lap_v, &grid),
+                rho * dt * nu * volume * viscous[0],
+                rho * dt * nu * volume * viscous[1],
             ],
             pressure: [
-                -rho * dt * balance::weighted_x(&gradient.x, &grid),
-                -rho * dt * balance::weighted_y(&gradient.y, &grid),
+                rho * dt * volume * pressure[0],
+                rho * dt * volume * pressure[1],
             ],
             body: [
-                rho * dt * body_force[0] * domain_volume,
-                rho * dt * body_force[1] * domain_volume,
+                rho * dt * body_force[0] * weight_u * volume,
+                rho * dt * body_force[1] * weight_v * volume,
             ],
             buoyancy: [
-                rho * dt * balance::weighted_x(&buoy_u, &grid),
-                rho * dt * balance::weighted_y(&buoy_v, &grid),
+                rho * dt * volume * buoyancy[0],
+                rho * dt * volume * buoyancy[1],
             ],
             drag,
         };
@@ -708,6 +793,8 @@ impl IncompressibleFlow {
             max_speed,
             slip_speed,
             impulse,
+            penalty_torque,
+            body_pressure_impulse,
             inflow,
             outflow,
         })
