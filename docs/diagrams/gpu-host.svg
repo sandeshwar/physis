@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 380" width="720" height="380" role="img" aria-labelledby="title desc">
+  <title id="title">What runs on the GPU and what runs on the host</title>
+  <desc id="desc">The Metal device evaluates five double-single transport kernels. The host parses, checks and lowers, decides CFL buckets, uploads, drives the step loop, reads back at census intervals and computes the conservation report.</desc>
+  <defs>
+    <marker id="arrow3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+    <marker id="arrow3b" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M10,0 L0,5 L10,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: currentColor; }
+    .panel { fill: currentColor; fill-opacity: .04; stroke: currentColor; stroke-opacity: .45; stroke-width: 1.2; }
+    .row { fill: currentColor; fill-opacity: .07; stroke: currentColor; stroke-opacity: .3; stroke-width: 1; }
+    .t { font-size: 12px; font-weight: 600; }
+    .k { font-size: 10px; font-weight: 600; }
+    .n { font-size: 9.5px; fill-opacity: .72; }
+    .lbl { font-size: 8.5px; fill-opacity: .75; }
+    .arw { stroke: currentColor; stroke-opacity: .55; stroke-width: 1.2; fill: none; marker-end: url(#arrow3); }
+    .back { stroke: currentColor; stroke-opacity: .55; stroke-width: 1.2; fill: none; marker-end: url(#arrow3b); }
+  </style>
+
+  <text class="t" x="12" y="20">GPU — Metal via wgpu, WGSL, double-single</text>
+  <text class="t" x="398" y="20">Host — Rust, f64 control</text>
+
+  <rect class="panel" x="12" y="30" width="310" height="266" rx="6"/>
+  <rect class="panel" x="398" y="30" width="310" height="266" rx="6"/>
+
+  <rect class="row" x="24" y="44" width="286" height="38" rx="4"/>
+  <text class="k" x="34" y="59">flux_x / flux_y</text>
+  <text class="n" x="34" y="73">F = rho*c*u*phi - k*dphi/dn per face</text>
+
+  <rect class="row" x="24" y="90" width="286" height="38" rx="4"/>
+  <text class="k" x="34" y="105">update / average_update</text>
+  <text class="n" x="34" y="119">phi - dt*div(F)/(rho*c); fine or coarse cell</text>
+
+  <rect class="row" x="24" y="136" width="286" height="38" rx="4"/>
+  <text class="k" x="34" y="151">combine</text>
+  <text class="n" x="34" y="165">fine/coarse shared face gets averaged flux</text>
+
+  <rect class="row" x="24" y="182" width="286" height="38" rx="4"/>
+  <text class="k" x="34" y="197">balance</text>
+  <text class="n" x="34" y="211">wall in/out totals over the step</text>
+
+  <text class="n" x="24" y="240">Every value is an (hi, lo) f32 pair: ~45-48 bits.</text>
+  <text class="n" x="24" y="254">Five kernel programs; nine dispatches per local step.</text>
+  <text class="n" x="24" y="268">The reaction solve never reaches this panel.</text>
+
+  <rect class="row" x="410" y="44" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="58">parse · check · lower</text>
+  <text class="n" x="420" y="71">syntax, physir checks, lower_with_grid</text>
+
+  <rect class="row" x="410" y="84" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="98">CFL buckets</text>
+  <text class="n" x="420" y="111">fine/coarse mask from f64 rates</text>
+
+  <rect class="row" x="410" y="124" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="138">upload_state</text>
+  <text class="n" x="420" y="151">state, capacity, conductivity as DS pairs</text>
+
+  <rect class="row" x="410" y="164" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="178">step loop</text>
+  <text class="n" x="420" y="191">clamp dt, dispatch, advance clock</text>
+
+  <rect class="row" x="410" y="204" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="218">census readback</text>
+  <text class="n" x="420" y="231">every run/8 steps, at least one</text>
+
+  <rect class="row" x="410" y="244" width="286" height="34" rx="4"/>
+  <text class="k" x="420" y="258">conservation and report</text>
+  <text class="n" x="420" y="271">Kahan energy sum, drift, JSON or text</text>
+
+  <path class="arw" d="M398 101 H322"/>
+  <text class="lbl" x="360" y="95" text-anchor="middle">mask</text>
+  <path class="arw" d="M398 141 H322"/>
+  <text class="lbl" x="360" y="135" text-anchor="middle">upload</text>
+  <path class="arw" d="M398 181 H322"/>
+  <text class="lbl" x="360" y="175" text-anchor="middle">dispatch</text>
+  <path class="back" d="M322 221 H398"/>
+  <text class="lbl" x="360" y="215" text-anchor="middle">readback</text>
+
+  <text class="n" x="12" y="322">Device work is arithmetic only: ds (hi, lo) pairs of f32. Host work is control, the</text>
+  <text class="n" x="12" y="336">CFL decision, census reads and the conservation ledger. Files: cli/src/gpu.rs,</text>
+  <text class="n" x="12" y="350">gpu/src/transport.rs and its five transport*.wgsl kernels.</text>
+</svg>

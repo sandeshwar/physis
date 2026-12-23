@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 430" width="720" height="430" role="img" aria-labelledby="title desc">
+  <title id="title">Where conservation is enforced at each stage</title>
+  <desc id="desc">Six stages: syntax has no conservation reasoning; physir type-checks conserves claims and reaction stoichiometry; lowering fixes the material mass total; discir applies one face flux to both cells and keeps a Kahan ledger; gpu reproduces the same flux form and audits by census; the report prints mass and energy drift.</desc>
+  <defs>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: currentColor; }
+    .stage { fill: currentColor; fill-opacity: .07; stroke: currentColor; stroke-opacity: .5; stroke-width: 1.2; }
+    .t { font-size: 11.5px; font-weight: 600; }
+    .n { font-size: 9.5px; fill-opacity: .82; }
+    .chip { fill: currentColor; fill-opacity: .06; stroke: currentColor; stroke-opacity: .35; stroke-width: 1; }
+    .c { font-size: 9px; fill-opacity: .7; }
+    .ln { stroke: currentColor; stroke-opacity: .5; stroke-width: 1.2; fill: none; marker-end: url(#arrow2); }
+  </style>
+
+  <text class="c" x="470" y="16">check = rejected at check time</text>
+  <text class="c" x="470" y="28">construction = scheme cannot drift</text>
+  <text class="c" x="470" y="40">measured = printed number</text>
+
+  <rect class="stage" x="8" y="24" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="42">physis-syntax</text>
+  <text class="n" x="18" y="56">structure only</text>
+  <text class="n" x="148" y="42">Tags and parses declarations. No dimensional,</text>
+  <text class="n" x="148" y="56">topological or conservation reasoning at all.</text>
+
+  <rect class="stage" x="8" y="88" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="106">physis-physir</text>
+  <text class="n" x="18" y="120">type check</text>
+  <text class="n" x="148" y="100">conserves X needs a divergence of X's flux or a time derivative</text>
+  <text class="n" x="148" y="113">of X's density rate (check/conservation.rs). Reactions balance</text>
+  <text class="n" x="148" y="126">atoms, molar mass and charge (check/stoichiometry.rs).</text>
+  <rect class="chip" x="592" y="100" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="111">check</text>
+
+  <rect class="stage" x="8" y="152" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="170">physis-cli</text>
+  <text class="n" x="18" y="184">lowering</text>
+  <text class="n" x="148" y="164">Material mass is fixed once: V · (n_solid·rho_solid + n_fluid·rho_fluid).</text>
+  <text class="n" x="148" y="177">Momentum and body motion are notes, not equations, in the thermal config.</text>
+  <rect class="chip" x="592" y="164" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="175">by construction</text>
+
+  <rect class="stage" x="8" y="216" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="234">physis-discir</text>
+  <text class="n" x="18" y="248">CPU step</text>
+  <text class="n" x="148" y="228">One flux per face, applied with opposite sign to both cells; harmonic</text>
+  <text class="n" x="148" y="241">conductivity at material faces; Heun is a convex Euler combination;</text>
+  <text class="n" x="148" y="254">fine/coarse interface uses the averaged fine flux. Ledger drift =</text>
+  <text class="n" x="148" y="267">(final - initial) - (in - out), every sum Kahan-compensated.</text>
+  <rect class="chip" x="592" y="228" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="239">construction</text>
+  <rect class="chip" x="592" y="248" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="259">+ measured</text>
+
+  <rect class="stage" x="8" y="280" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="298">physis-gpu</text>
+  <text class="n" x="18" y="312">device step</text>
+  <text class="n" x="148" y="292">Same flux form in double-single f32; a balance kernel totals wall</text>
+  <text class="n" x="148" y="305">in/out; host reads the field back every run/8 steps and Kahan-sums</text>
+  <text class="n" x="148" y="318">energy in f64. No device-wide barrier, so totals are host-side.</text>
+  <rect class="chip" x="592" y="292" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="303">measured</text>
+
+  <rect class="stage" x="8" y="344" width="128" height="42" rx="5"/>
+  <text class="t" x="18" y="362">report</text>
+  <text class="n" x="18" y="376">stdout / JSON</text>
+  <text class="n" x="148" y="356">Thermal mass drift prints 0 by construction because no mass is transported.</text>
+  <text class="n" x="148" y="369">Energy drift is the ledger residual; reaction runs report an O2 balance</text>
+  <text class="n" x="148" y="382">of initial + supplied - consumed - final.</text>
+  <rect class="chip" x="592" y="356" width="112" height="16" rx="8"/>
+  <text class="c" x="600" y="367">measured</text>
+
+  <path class="ln" d="M72 66 V88"/>
+  <path class="ln" d="M72 130 V152"/>
+  <path class="ln" d="M72 194 V216"/>
+  <path class="ln" d="M72 258 V280"/>
+  <path class="ln" d="M72 322 V344"/>
+
+  <text class="c" x="8" y="404">The checker proves dimensions of the claim, not the discrete discretisation; the ledger is what makes the</text>
+  <text class="c" x="8" y="418">runtime claim checkable. See check/conservation.rs and discir/src/conservation.rs in the map.</text>
+</svg>

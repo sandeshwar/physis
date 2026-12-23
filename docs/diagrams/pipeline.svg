@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">Physis pipeline from source to report</title>
+  <desc id="desc">A .phys file goes through physis-syntax, physis-physir and physis-cli lowering, then to the CPU finite-volume solver, the GPU double-single kernels or the reaction solver, and out as a report. Side systems are drawn dashed because they are not on the physis run path.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: currentColor; }
+    .box { fill: currentColor; fill-opacity: .07; stroke: currentColor; stroke-opacity: .5; stroke-width: 1.2; }
+    .side { fill: currentColor; fill-opacity: .025; stroke: currentColor; stroke-opacity: .38; stroke-width: 1.1; stroke-dasharray: 4 3; }
+    .t { font-size: 12px; font-weight: 600; }
+    .s { font-size: 9.5px; fill-opacity: .72; }
+    .lbl { font-size: 9.5px; fill-opacity: .72; }
+    .cap { font-size: 10px; fill-opacity: .6; }
+    .arw { stroke: currentColor; stroke-opacity: .55; stroke-width: 1.2; fill: none; marker-end: url(#arrow); }
+  </style>
+
+  <text class="cap" x="8" y="14">source</text>
+  <rect class="box" x="8" y="20" width="70" height="42" rx="5"/>
+  <text class="t" x="18" y="38">.phys</text>
+  <text class="s" x="18" y="52">module</text>
+
+  <rect class="box" x="96" y="20" width="112" height="42" rx="5"/>
+  <text class="t" x="106" y="38">physis-syntax</text>
+  <text class="s" x="106" y="52">lexer · AST · parser</text>
+
+  <rect class="box" x="226" y="20" width="134" height="42" rx="5"/>
+  <text class="t" x="236" y="38">physis-physir</text>
+  <text class="s" x="236" y="52">calculus + checks</text>
+
+  <rect class="box" x="378" y="20" width="138" height="42" rx="5"/>
+  <text class="t" x="388" y="38">physis-cli</text>
+  <text class="s" x="388" y="52">lower_with_grid</text>
+
+  <path class="arw" d="M78 41 H96"/>
+  <path class="arw" d="M208 41 H226"/>
+  <path class="arw" d="M360 41 H378"/>
+
+  <path class="arw" d="M447 62 V88 L122 88 V96"/>
+  <path class="arw" d="M447 62 V96"/>
+  <path class="arw" d="M447 62 V88 L532 88 V96"/>
+  <text class="lbl" x="250" y="84">Config::Thermal</text>
+  <text class="lbl" x="452" y="84">Config::Reaction</text>
+
+  <rect class="box" x="8" y="96" width="206" height="54" rx="5"/>
+  <text class="t" x="18" y="114">physis-discir</text>
+  <text class="s" x="18" y="129">CPU finite volume · local CFL · Kahan</text>
+  <text class="s" x="18" y="143">thermal and reaction steps</text>
+
+  <rect class="box" x="234" y="96" width="190" height="54" rx="5"/>
+  <text class="t" x="244" y="114">physis-gpu</text>
+  <text class="s" x="244" y="129">double-single transport</text>
+  <text class="s" x="244" y="143">5 WGSL kernels · host census</text>
+
+  <rect class="box" x="444" y="96" width="268" height="54" rx="5"/>
+  <text class="t" x="454" y="114">physis-reaction</text>
+  <text class="s" x="454" y="129">Michaelis–Menten network used by the reaction solve;</text>
+  <text class="s" x="454" y="143">rate laws, RK4, SSA and 1D bridge are crate-only</text>
+
+  <path class="arw" d="M122 150 V168 H260 V178"/>
+  <path class="arw" d="M329 150 V178"/>
+  <path class="arw" d="M532 150 V168 H400 V178"/>
+  <rect class="box" x="260" y="178" width="150" height="44" rx="5"/>
+  <text class="t" x="270" y="196">report</text>
+  <text class="s" x="270" y="210">stdout or --json</text>
+
+  <text class="cap" x="8" y="248">side systems — dashed: attached in the workspace, not on the physis run path</text>
+
+  <rect class="side" x="8" y="260" width="166" height="58" rx="5"/>
+  <text class="t" x="18" y="277">physis-space</text>
+  <text class="s" x="18" y="292">Morton bricks · schedule</text>
+  <text class="s" x="18" y="305">sleep/wake · own advection</text>
+
+  <rect class="side" x="186" y="260" width="166" height="58" rx="5"/>
+  <text class="t" x="196" y="277">physis-scale</text>
+  <text class="s" x="196" y="292">upscaled tensors · bounds</text>
+  <text class="s" x="196" y="305">zoom on space bricks</text>
+
+  <rect class="side" x="364" y="260" width="150" height="58" rx="5"/>
+  <text class="t" x="374" y="277">physis-io</text>
+  <text class="s" x="374" y="292">Scalar2D to .vti / PNG</text>
+  <text class="s" x="374" y="305">reads discir fields</text>
+
+  <rect class="side" x="526" y="260" width="186" height="58" rx="5"/>
+  <text class="t" x="536" y="277">physis-ffi</text>
+  <text class="s" x="536" y="292">C ABI: check · run_file</text>
+  <text class="s" x="536" y="305">compiles cli lower+simulate</text>
+
+  <text class="cap" x="8" y="340">Not drawn: physis-core (rational dimensions and units) is linked into every stage.</text>
+  <text class="cap" x="8" y="356">physis-io and physis-ffi are workspace crates; physis-cli does not depend on them.</text>
+</svg>
