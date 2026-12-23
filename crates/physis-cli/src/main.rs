@@ -111,9 +111,10 @@ fn run(
         eprintln!("note: {note}");
     }
 
-    // The GPU backend implements the thermal step only. A reaction run keeps
-    // the CPU solver, so an explicit `--backend gpu` says so instead of
-    // quietly running something else.
+    // The GPU backend implements the pure thermal step only (a uniform
+    // advection velocity). Reaction and coupled thermal–flow runs keep the CPU
+    // solver, so an explicit `--backend gpu` says so instead of quietly
+    // running something else.
     let resolution = match (&config, backend) {
         (lower::Config::Reaction(_), BackendRequest::Gpu) => {
             eprintln!(
@@ -123,6 +124,22 @@ fn run(
             Resolution::Cpu { note: None }
         }
         (lower::Config::Reaction(_), _) => Resolution::Cpu { note: None },
+        (lower::Config::Flow(_), backend) => {
+            match backend::resolve(backend, physis_gpu::Device::new) {
+                Ok(Resolution::Gpu(_)) => {
+                    eprintln!(
+                        "note: the GPU backend covers the pure thermal step only (uniform \
+                         velocity); the coupled thermal–flow solve continues on the CPU backend"
+                    );
+                    Resolution::Cpu { note: None }
+                }
+                Ok(cpu) => cpu,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return 3;
+                }
+            }
+        }
         (lower::Config::Thermal(_), _) => {
             match backend::resolve(backend, physis_gpu::Device::new) {
                 Ok(resolution) => resolution,

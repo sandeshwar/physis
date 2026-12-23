@@ -17,8 +17,10 @@
 //! - **Diffusion** is an explicit three-point stencil with the no-slip mirror
 //!   ghost in the transverse direction.
 //! - **Pressure** is a matrix-free preconditioned conjugate-gradient Poisson
-//!   solve ([`pressure`]); its iterations are reported on [`FlowStep`]. The
-//!   projection is accepted when the relative CG residual drops below
+//!   solve ([`pressure`]); its iterations are reported on [`FlowStep`]. Each
+//!   step warm-starts from the previous pressure potential, which keeps the
+//!   iteration count small when the field evolves slowly. The projection is
+//!   accepted when the relative CG residual drops below
 //!   [`FlowConfig::pressure_tolerance`] (default `1e-11`), after which the
 //!   divergence over the evolved domain is at round-off, well below `1e-9 s⁻¹`.
 //! - **Buoyancy** adds `-β (T - T_ref) g` ([`Buoyancy`]).
@@ -491,18 +493,29 @@ impl IncompressibleFlow {
         let lap_u = momentum::laplacian_u(&u, &grid, bounds);
         let lap_v = momentum::laplacian_v(&v, &grid, bounds);
 
+        let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
+
         let mut buoy_u = Scalar2D::x_face(grid.clone());
         let mut buoy_v = Scalar2D::y_face(grid.clone());
         if let Some(buoyancy) = self.config.buoyancy {
             let temperature = temperature.ok_or(FlowError::MissingTemperature)?;
+            // Buoyancy is a force on fluid parcels: a face touching the
+            // immersed body is a solid boundary, not a buoyant parcel, and
+            // forcing it would only leak a spurious pressure gradient.
             for j in 0..ny {
                 for i in 0..=nx {
+                    if mask.as_ref().is_some_and(|mask| mask.u_at(&grid, i, j)) {
+                        continue;
+                    }
                     let t = momentum::cell_mean_x(temperature, &grid, i as isize, j as isize);
                     buoy_u.set(i, j, [buoyancy.acceleration(t)[0]]);
                 }
             }
             for j in 0..=ny {
                 for i in 0..nx {
+                    if mask.as_ref().is_some_and(|mask| mask.v_at(&grid, i, j)) {
+                        continue;
+                    }
                     let t = momentum::cell_mean_y(temperature, &grid, i as isize, j as isize);
                     buoy_v.set(i, j, [buoyancy.acceleration(t)[1]]);
                 }
@@ -534,14 +547,15 @@ impl IncompressibleFlow {
             }
         }
 
-        let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
         let mut drag = [0.0; 2];
         if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
-            let before = self.weighted_velocity(&u_pred, &v_pred);
-            brinkman::penalize(&mut u_pred, &mut v_pred, &grid, mask, &brinkman, dt);
-            let after = self.weighted_velocity(&u_pred, &v_pred);
-            drag[0] += rho * (after[0] - before[0]);
-            drag[1] += rho * (after[1] - before[1]);
+            for _ in 0..brinkman.passes.max(1) {
+                let before = self.weighted_velocity(&u_pred, &v_pred);
+                brinkman::penalize(&mut u_pred, &mut v_pred, &grid, mask, &brinkman, dt);
+                let after = self.weighted_velocity(&u_pred, &v_pred);
+                drag[0] += rho * (after[0] - before[0]);
+                drag[1] += rho * (after[1] - before[1]);
+            }
         }
         momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
 
@@ -557,11 +571,19 @@ impl IncompressibleFlow {
                 rhs.set_value(i, j, -divergence.value(i as isize, j as isize) / dt);
             }
         }
-        let poisson = pressure::solve(
+        let mut guess = vec![0.0; nx * ny];
+        for j in 0..ny {
+            for i in 0..nx {
+                guess[i + j * nx] = self.pressure.value(i as isize, j as isize) / rho;
+            }
+        }
+        let poisson = pressure::solve_with_initial(
             &rhs,
+            Some(&guess),
             self.config.pressure_tolerance,
             self.config.pressure_max_iterations,
             centre,
+            body,
         );
         if poisson.residual > self.config.pressure_tolerance
             && poisson.iterations >= self.config.pressure_max_iterations
@@ -577,12 +599,18 @@ impl IncompressibleFlow {
         let mut v_new = v_pred.clone();
         for j in 0..ny {
             for i in 0..=nx {
+                if mask.as_ref().is_some_and(|mask| mask.u_at(&grid, i, j)) {
+                    continue;
+                }
                 let (ii, jj) = (i as isize, j as isize);
                 u_new.set(i, j, [u_pred.value(ii, jj) - dt * gradient.x.value(ii, jj)]);
             }
         }
         for j in 0..=ny {
             for i in 0..nx {
+                if mask.as_ref().is_some_and(|mask| mask.v_at(&grid, i, j)) {
+                    continue;
+                }
                 let (ii, jj) = (i as isize, j as isize);
                 v_new.set(i, j, [v_pred.value(ii, jj) - dt * gradient.y.value(ii, jj)]);
             }
@@ -593,18 +621,22 @@ impl IncompressibleFlow {
             x: u_new.clone(),
             y: v_new.clone(),
         };
-        let max_divergence = projected.divergence().max_abs();
-
-        if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
-            for _ in 1..brinkman.passes.max(1) {
-                let before = self.weighted_velocity(&u_new, &v_new);
-                brinkman::penalize(&mut u_new, &mut v_new, &grid, mask, &brinkman, dt);
-                let after = self.weighted_velocity(&u_new, &v_new);
-                drag[0] += rho * (after[0] - before[0]);
-                drag[1] += rho * (after[1] - before[1]);
+        let divergence = projected.divergence();
+        // Inside the immersed body the residual penalty leaves a velocity of
+        // order `exp(-dt/eta)`; that is not fluid, so the audit covers the
+        // fluid cells only.
+        let max_divergence = match body {
+            Some(region) => {
+                let mut max: f64 = 0.0;
+                for (i, j) in grid.iter_cells() {
+                    if !region.contains(i, j) {
+                        max = max.max(divergence.value(i as isize, j as isize).abs());
+                    }
+                }
+                max
             }
-            momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
-        }
+            None => divergence.max_abs(),
+        };
 
         let mut physical_pressure = Scalar2D::cell(grid.clone());
         for (i, j) in grid.iter_cells() {

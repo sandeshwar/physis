@@ -9,12 +9,17 @@
 use std::fmt;
 use std::time::Duration;
 
+use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{
-    AdvectionDiffusion, Bc, Bounds, ConservationLedger, ConservationReport, FluxBalance, KahanSum,
-    Region, Scalar2D, TimeScheme,
+    AdvectionDiffusion, Bc, Bounds, CflControl, ConservationLedger, ConservationReport,
+    FluxBalance, KahanSum, Region, Scalar2D, TimeScheme,
 };
 
-use crate::lower::{Config, ReactionConfig, ThermalConfig};
+use crate::lower::{Config, FlowThermalConfig, ReactionConfig, ThermalConfig};
+
+/// The operator split the coupled thermal–flow path applies each step.
+pub const FLOW_SPLIT: &str = "momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> \
+     pressure projection -> energy advection-diffusion with the projected velocity";
 
 /// A completed run.
 #[derive(Debug)]
@@ -37,6 +42,27 @@ pub struct Outcome {
     pub elapsed: Duration,
     /// Oxygen accounting and profile, for a reaction run.
     pub reaction: Option<ReactionOutcome>,
+    /// Flow figures, for a coupled thermal–flow run.
+    pub flow: Option<FlowOutcome>,
+}
+
+/// Velocity and pressure figures from a coupled run.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowOutcome {
+    /// Largest face speed after any step, m/s.
+    pub max_velocity: f64,
+    /// Mean cell-centred upward velocity in the column above the body, m/s.
+    pub mean_upward_velocity: f64,
+    /// Cells the plume average was taken over.
+    pub plume_cells: usize,
+    /// Mean conjugate-gradient iterations per pressure projection.
+    pub mean_pressure_iterations: f64,
+    /// Largest conjugate-gradient iteration count in one projection.
+    pub max_pressure_iterations: usize,
+    /// Largest `|div v|` immediately after a projection, 1/s.
+    pub max_divergence: f64,
+    /// Largest residual slip on a face touching the body, m/s.
+    pub max_slip_speed: f64,
 }
 
 /// Oxygen figures from a reaction run.
@@ -75,8 +101,191 @@ pub struct ReactionOutcome {
 pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String> {
     match config {
         Config::Thermal(config) => execute_thermal(config, step_cap),
+        Config::Flow(config) => execute_flow(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap),
     }
+}
+
+/// Clamps a requested step to the tighter of the momentum, thermal and
+/// buoyancy-acceleration stability limits, so the operator-split step is stable
+/// in both equations.
+///
+/// The velocity-based limit only sees the velocity at the start of the step; a
+/// hot body accelerates the fluid inside one step, so the clamp additionally
+/// requires `dt * 2 (|v| + a dt) / dx <= max_courant` for the largest buoyant
+/// acceleration `a`, which bounds the end-of-step velocity as well.
+///
+/// # Errors
+///
+/// Returns a message when the request is not a positive finite number.
+pub(crate) fn clamp_coupled_dt(
+    flow: &IncompressibleFlow,
+    thermal: &AdvectionDiffusion,
+    cfl: &CflControl,
+    max_acceleration: f64,
+    requested: f64,
+) -> Result<f64, String> {
+    let mut limit = flow
+        .clamp_dt(cfl, requested)
+        .map_err(|error| format!("coupled time step rejected: {error}"))?;
+    limit = limit.min(cfl.stable_dt(thermal).unwrap_or(f64::INFINITY));
+    if max_acceleration.is_finite() && max_acceleration > 0.0 {
+        let grid = flow.grid();
+        let cell = grid.dx().min(grid.dy());
+        let speed = flow.velocity().max_speed();
+        let budget = 2.0 * max_acceleration * cfl.max_courant * cell;
+        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * max_acceleration);
+        limit = limit.min(accelerated);
+    }
+    Ok(limit)
+}
+
+fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let mut flow_config = FlowConfig::new(config.kinematic_viscosity)
+        .with_density(config.density)
+        .with_brinkman(config.brinkman)
+        .with_bounds(FlowBounds::no_slip())
+        .with_pressure_tolerance(1.0e-12);
+    if let Some(buoyancy) = config.buoyancy {
+        flow_config = flow_config.with_buoyancy(buoyancy);
+    }
+    let mut flow = IncompressibleFlow::new(config.grid.clone(), flow_config)
+        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    if config.velocity != [0.0, 0.0] {
+        let velocity = config.velocity;
+        flow.set_velocity_fn(|_, _| velocity);
+    }
+
+    let mut temperature = config.temperature.clone();
+    let mut ledger = ConservationLedger::new();
+    ledger.begin_energy(&temperature, &config.capacity);
+
+    // The hottest cell drives the largest buoyant acceleration; the field only
+    // cools, so this bound stays valid for the whole run.
+    let max_acceleration = config
+        .buoyancy
+        .map(|buoyancy| {
+            let deviation = buoyancy.acceleration(temperature.max_abs());
+            deviation[0].hypot(deviation[1])
+        })
+        .unwrap_or(0.0);
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+    let mut max_velocity: f64 = 0.0;
+    let mut max_divergence: f64 = 0.0;
+    let mut max_slip_speed: f64 = 0.0;
+    let mut max_pressure_iterations = 0usize;
+    let mut total_pressure_iterations = 0usize;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let pre_step_model = flow.thermal_model(config.capacity.field(), &config.diffusivity);
+        let dt = clamp_coupled_dt(
+            &flow,
+            &pre_step_model,
+            &config.cfl,
+            max_acceleration,
+            remaining,
+        )?;
+        let flow_step = flow
+            .step(&config.cfl, dt, Some(&temperature), Some(&config.sphere))
+            .map_err(|error| format!("flow step failed: {error}"))?;
+
+        let model = flow.thermal_model(config.capacity.field(), &config.diffusivity);
+        let energy_step = temperature
+            .advance(&model, flow_step.dt)
+            .map_err(|error| format!("energy step failed: {error}"))?;
+        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
+        temperature = energy_step.state;
+
+        time = (time + flow_step.dt).min(horizon);
+        steps += 1;
+        max_courant = max_courant.max(flow_step.courant);
+        max_velocity = max_velocity.max(flow_step.max_speed);
+        max_divergence = max_divergence.max(flow_step.max_divergence);
+        max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
+        max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
+        total_pressure_iterations += flow_step.pressure_iterations;
+    }
+
+    let mut conservation = ledger.finish(None, Some((&temperature, &config.capacity)));
+    conservation.mass_initial = config.mass;
+    conservation.mass_final = config.mass;
+    conservation.mass_drift = 0.0;
+
+    let sphere_mean = mean_temperature(&temperature, &config.sphere);
+    let water_mean = mean_temperature(&temperature, &config.sphere.complement());
+    let (mean_upward_velocity, plume_cells) = plume_velocity(
+        &flow,
+        &config.sphere,
+        config.sphere_centre,
+        config.sphere_radius,
+    );
+
+    Ok(Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: Some(FlowOutcome {
+            max_velocity,
+            mean_upward_velocity,
+            plume_cells,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_pressure_iterations as f64 / steps as f64
+            },
+            max_pressure_iterations,
+            max_divergence,
+            max_slip_speed,
+        }),
+    })
+}
+
+/// Mean cell-centred upward velocity in the column of fluid above the body:
+/// `|x - x_c| < 2R` and `1R < y - y_c < 4R`, as in the flow plume test.
+fn plume_velocity(
+    flow: &IncompressibleFlow,
+    sphere: &Region,
+    centre: [f64; 2],
+    radius: f64,
+) -> (f64, usize) {
+    let grid = flow.grid();
+    let mut sum = KahanSum::new();
+    let mut count = 0usize;
+    for (i, j) in sphere.complement().cells() {
+        let [x, y] = grid.cell_center(i, j);
+        if (x - centre[0]).abs() >= 2.0 * radius
+            || y <= centre[1] + radius
+            || y >= centre[1] + 4.0 * radius
+        {
+            continue;
+        }
+        let upward = 0.5
+            * (flow.velocity().y_at(i as isize, j as isize)
+                + flow.velocity().y_at(i as isize, j as isize + 1));
+        sum.add(upward);
+        count += 1;
+    }
+    let mean = if count == 0 {
+        f64::NAN
+    } else {
+        sum.value() / count as f64
+    };
+    (mean, count)
 }
 
 fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
@@ -127,6 +336,7 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        flow: None,
     })
 }
 
@@ -227,6 +437,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
             analytic_depth: config.analytic_depth,
             warmup_steps,
         }),
+        flow: None,
     })
 }
 
@@ -357,6 +568,7 @@ impl fmt::Display for Report<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.config {
             Config::Thermal(config) => self.fmt_thermal(f, config),
+            Config::Flow(config) => self.fmt_flow(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
         }
     }
@@ -377,6 +589,56 @@ impl Report<'_> {
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(
+            f,
+            "mass drift: {:?} (relative {:?})",
+            conservation.mass_drift,
+            conservation.mass_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            conservation.energy_drift,
+            conservation.energy_drift_relative()
+        )?;
+        writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
+        writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
+    fn fmt_flow(&self, f: &mut fmt::Formatter<'_>, config: &FlowThermalConfig) -> fmt::Result {
+        let outcome = self.outcome;
+        let conservation = &outcome.conservation;
+        let flow = outcome.flow.expect("a coupled run has flow figures");
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "operator split: {FLOW_SPLIT}")?;
+        writeln!(f, "max velocity: {:?} m/s", flow.max_velocity)?;
+        writeln!(
+            f,
+            "mean upward velocity above sphere: {:?} m/s ({} cells)",
+            flow.mean_upward_velocity, flow.plume_cells
+        )?;
+        writeln!(
+            f,
+            "pressure CG iterations per step: mean {:?}, max {}",
+            flow.mean_pressure_iterations, flow.max_pressure_iterations
+        )?;
+        writeln!(
+            f,
+            "max |div v| after projection: {:?} 1/s",
+            flow.max_divergence
+        )?;
+        writeln!(f, "max slip speed on body: {:?} m/s", flow.max_slip_speed)?;
         writeln!(
             f,
             "mass drift: {:?} (relative {:?})",
@@ -482,6 +744,68 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(config.grid.dx())
             ));
         }
+        Config::Flow(config) => {
+            let flow = outcome.flow.expect("a coupled run has flow figures");
+            out.push_str(&format!(
+                "  \"mass_drift\": {},\n",
+                json_number(conservation.mass_drift)
+            ));
+            out.push_str(&format!(
+                "  \"mass_drift_relative\": {},\n",
+                json_number(conservation.mass_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift\": {},\n",
+                json_number(conservation.energy_drift)
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift_relative\": {},\n",
+                json_number(conservation.energy_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"sphere_mean_temperature\": {},\n",
+                json_number(outcome.sphere_mean)
+            ));
+            out.push_str(&format!(
+                "  \"water_mean_temperature\": {},\n",
+                json_number(outcome.water_mean)
+            ));
+            out.push_str(&format!(
+                "  \"max_velocity\": {},\n",
+                json_number(flow.max_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"mean_upward_velocity_above_sphere\": {},\n",
+                json_number(flow.mean_upward_velocity)
+            ));
+            out.push_str(&format!("  \"plume_cells\": {},\n", flow.plume_cells));
+            out.push_str(&format!(
+                "  \"pressure_iterations_mean\": {},\n",
+                json_number(flow.mean_pressure_iterations)
+            ));
+            out.push_str(&format!(
+                "  \"pressure_iterations_max\": {},\n",
+                flow.max_pressure_iterations
+            ));
+            out.push_str(&format!(
+                "  \"max_divergence\": {},\n",
+                json_number(flow.max_divergence)
+            ));
+            out.push_str(&format!(
+                "  \"max_slip_speed\": {},\n",
+                json_number(flow.max_slip_speed)
+            ));
+            out.push_str(&format!(
+                "  \"operator_split\": {},\n",
+                json_string(FLOW_SPLIT)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                json_number(config.grid.dx())
+            ));
+        }
         Config::Reaction(config) => {
             let oxygen = outcome.reaction.expect("a reaction run has oxygen figures");
             out.push_str(&format!(
@@ -566,4 +890,54 @@ fn json_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_coupled_dt;
+    use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow};
+    use physis_discir::{AdvectionDiffusion, CflControl, Grid2D};
+
+    #[test]
+    fn the_coupled_step_is_clamped_by_the_buoyant_acceleration() {
+        let grid = Grid2D::square(1.0, 24).unwrap();
+        let mut flow = IncompressibleFlow::new(
+            grid.clone(),
+            FlowConfig::new(1.0e-6).with_bounds(FlowBounds::periodic()),
+        )
+        .unwrap();
+        flow.set_velocity_fn(|_, _| [0.05, 0.0]);
+        let thermal = AdvectionDiffusion::uniform(&grid, [0.05, 0.0], 1.0e-7);
+        let cfl = CflControl::new(0.5);
+        let acceleration = 0.633;
+
+        let flow_limit = flow.stable_dt(&cfl).unwrap();
+        let acceleration_limit = (-0.05
+            + (0.05f64 * 0.05 + 2.0 * acceleration * cfl.max_courant * grid.dx()).sqrt())
+            / (2.0 * acceleration);
+        let expected = flow_limit
+            .min(acceleration_limit)
+            .min(cfl.stable_dt(&thermal).unwrap_or(f64::INFINITY));
+
+        let dt = clamp_coupled_dt(&flow, &thermal, &cfl, acceleration, 1.0e9).unwrap();
+        assert!(
+            dt < 1.0e9,
+            "a request past the limit must be clamped, got {dt:e}"
+        );
+        assert!(
+            dt <= expected + 1e-12 * expected,
+            "clamped {dt:e} exceeds the coupled limit {expected:e}"
+        );
+        assert!(
+            (dt - expected).abs() <= 1e-9 * expected,
+            "dt {dt:e} vs {expected:e}"
+        );
+
+        // Without a buoyant acceleration the velocity limit is the binding one.
+        let passive = clamp_coupled_dt(&flow, &thermal, &cfl, 0.0, 1.0e9).unwrap();
+        assert!((passive - flow_limit).abs() <= 1e-12 * flow_limit);
+        println!(
+            "coupled clamp: flow {flow_limit:e}, buoyant {acceleration_limit:e}, applied {dt:e}"
+        );
+    }
 }

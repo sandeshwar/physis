@@ -22,6 +22,7 @@
 use std::fmt;
 
 use physis_core::{Quantity, parse_unit};
+use physis_discir::flow::{Brinkman, Buoyancy};
 use physis_discir::{CflControl, FaceVector2D, Grid2D, HeatCapacity, Material, Region, Scalar2D};
 use physis_reaction::{MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
@@ -32,6 +33,18 @@ use physis_syntax::ast::{
 /// How many cells we want across the diameter of a body before accepting a
 /// coarser grid from the adaptive range.
 const BODY_CELLS_ACROSS: f64 = 8.0;
+
+/// Body resolution the explicit coupled flow path uses. The thermal path is
+/// cheap enough for `BODY_CELLS_ACROSS`; the momentum projection costs
+/// `O(cells · CG iterations)` per step, so it starts from a coarser body.
+const FLOW_BODY_CELLS_ACROSS: f64 = 4.0;
+
+/// The source spells buoyancy through the free symbol `g`, which carries no
+/// unit; the reference solver pins it to standard gravity.
+const STANDARD_GRAVITY: [f64; 2] = [0.0, -9.81];
+
+/// Brinkman penalty time for the immersed no-slip body, in seconds.
+const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
 
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +77,9 @@ impl std::error::Error for LowerError {}
 pub enum Config {
     /// Conjugate heat conduction on a fluid/solid grid.
     Thermal(Box<ThermalConfig>),
+    /// Coupled incompressible flow and thermal transport with a buoyant
+    /// Boussinesq force and an immersed no-slip body.
+    Flow(Box<FlowThermalConfig>),
     /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
     Reaction(Box<ReactionConfig>),
 }
@@ -74,6 +90,7 @@ impl Config {
     pub fn notes(&self) -> &[String] {
         match self {
             Self::Thermal(config) => &config.notes,
+            Self::Flow(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
         }
     }
@@ -110,6 +127,50 @@ impl ThermalConfig {
     pub fn velocity_field(&self) -> FaceVector2D {
         FaceVector2D::uniform(&self.grid, self.velocity)
     }
+}
+
+/// Coupled incompressible flow and thermal transport on a fluid/solid grid.
+///
+/// The momentum law lowers to an [`IncompressibleFlow`] with Boussinesq
+/// buoyancy reading the temperature field and a Brinkman penalty on the body;
+/// the energy law is the same piecewise advection–diffusion model the thermal
+/// path integrates, advected by the projected velocity.
+///
+/// [`IncompressibleFlow`]: physis_discir::flow::IncompressibleFlow
+#[derive(Debug)]
+pub struct FlowThermalConfig {
+    /// Grid the module's domain box is discretised on.
+    pub grid: Grid2D,
+    /// Cells occupied by the rigid body.
+    pub sphere: Region,
+    /// Centre of the body in metres.
+    pub sphere_centre: [f64; 2],
+    /// Radius of the body in metres.
+    pub sphere_radius: f64,
+    /// Initial temperature field.
+    pub temperature: Scalar2D,
+    /// Piecewise volumetric heat capacity.
+    pub capacity: HeatCapacity,
+    /// Piecewise thermal diffusivity `k / (rho cp)`.
+    pub diffusivity: Scalar2D,
+    /// Declared initial velocity in m/s.
+    pub velocity: [f64; 2],
+    /// Kinematic viscosity `mu / rho0` in m²/s.
+    pub kinematic_viscosity: f64,
+    /// Reference density in kg/m³.
+    pub density: f64,
+    /// Boussinesq coupling, when the momentum law reads the temperature.
+    pub buoyancy: Option<Buoyancy>,
+    /// Immersed no-slip penalty on the body.
+    pub brinkman: Brinkman,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Total material mass in kg; the flow solve transports no mass.
+    pub mass: f64,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
 }
 
 /// One substrate diffusing on a 2D grid while a Michaelis–Menten reaction
@@ -239,11 +300,18 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     let body_shape = body_geometry(body)?;
 
     let mut notes = vec![format!(
-        "body `{}` is held fixed: rigid-body motion is not integrated",
+        "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
+         the body stays at its initial position",
         body.name
     )];
 
-    let grid = choose_grid(domain, &geometry, &body_shape, cells)?;
+    let grid = choose_grid(
+        domain,
+        &geometry,
+        &body_shape,
+        cells,
+        resolves_momentum(&laws),
+    )?;
     let sphere = Region::disk(&grid, body_shape.centre, body_shape.radius);
     if sphere.is_empty() {
         return Err(LowerError::new(
@@ -257,12 +325,13 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     }
     let fluid = sphere.complement();
 
-    // Classify laws. Energy laws carry the temperature fields; momentum laws
-    // are accepted only as a source for the (fixed) velocity field.
+    // Classify laws. Energy laws carry the temperature fields; a momentum law
+    // is integrated as incompressible flow when one is declared.
     let mut fluid_law: Option<&Law> = None;
     let mut solid_law: Option<&Law> = None;
     let mut fluid_temperature: Option<&Field> = None;
     let mut solid_temperature: Option<&Field> = None;
+    let mut momentum_law: Option<&Law> = None;
 
     let body_field_names: Vec<&str> = body
         .entries
@@ -331,10 +400,14 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
             .iter()
             .any(|quantity| quantity == "momentum" || quantity == "mass")
         {
-            notes.push(format!(
-                "law `{}`: momentum is held fixed, the thermal solve reads the initial velocity",
-                law.name
-            ));
+            if momentum_law.is_some() {
+                return Err(LowerError::new(
+                    &law.name,
+                    "multiple momentum laws are not supported yet",
+                ));
+            }
+            check_domain_set(law, &domain.name, &body.name)?;
+            momentum_law = Some(law);
         } else {
             let quantity = law.conserves.first().map_or("nothing", String::as_str);
             return Err(LowerError::new(
@@ -362,8 +435,8 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     notes.push(format!(
-        "couple `{}`: interface traction and body motion are not integrated; \
-         temperature continuity is realised by the piecewise material properties",
+        "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+         interface traction/torque and body motion are not integrated",
         couple.name
     ));
 
@@ -425,7 +498,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     }
 
     let velocity = velocity_field(&fields, &domain.name)?;
-    if velocity != [0.0, 0.0] {
+    if velocity != [0.0, 0.0] && momentum_law.is_none() {
         notes.push(format!(
             "advection uses the fixed initial velocity ({velocity:?} m/s); it is not updated by the momentum law"
         ));
@@ -441,10 +514,21 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         .map(|field| field.name.as_str());
     for field in &fields {
         if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
-            notes.push(format!(
-                "field `{}` is not used by the thermal solve",
-                field.name
-            ));
+            if momentum_law.is_some()
+                && field.ty.name == "Scalar"
+                && field.ty.marker.as_deref() == Some("Cell")
+            {
+                notes.push(format!(
+                    "field `{}`: its initial value is not used; the pressure is the \
+                     projection potential (zero-mean gauge)",
+                    field.name
+                ));
+            } else {
+                notes.push(format!(
+                    "field `{}` is not used by the thermal solve",
+                    field.name
+                ));
+            }
         }
     }
 
@@ -452,9 +536,78 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         * (sphere.count() as f64 * solid_material.density()
             + fluid.count() as f64 * fluid_material.density());
     notes.push(
-        "mass: the thermal solve transports no mass; the material mass total is constant"
+        "mass: the flow transports no mass through the closed tank; the material mass total is constant"
             .to_string(),
     );
+
+    if let Some(momentum_law) = momentum_law {
+        let buoyancy = if references_name(momentum_law, &fluid_temperature.name) {
+            Some(Buoyancy::new(
+                STANDARD_GRAVITY,
+                fluid_material.thermal_expansion(),
+                fluid_material.reference_temperature(),
+            ))
+        } else {
+            None
+        };
+        notes.push(format!(
+            "law `{}`: incompressible momentum with buoyancy, Brinkman no-slip on `{}` and a \
+             pressure projection is integrated on the staggered grid",
+            momentum_law.name, body.name
+        ));
+        match &buoyancy {
+            Some(buoyancy) => notes.push(format!(
+                "buoyancy: Boussinesq -beta (T - T_ref) g with beta {:e} 1/K, T_ref {:?} K, \
+                 g {:?} m/s² (the declared `g` carries no unit; standard gravity is used)",
+                buoyancy.beta, buoyancy.t_ref, buoyancy.gravity
+            )),
+            None => notes.push(
+                "buoyancy: the momentum law does not read the temperature field, so no buoyant \
+                 force is applied"
+                    .to_string(),
+            ),
+        }
+        notes.push(format!(
+            "immersed no-slip: Brinkman penalty time {:e} s on the faces touching the body",
+            BRINKMAN_PENALTY_TIME
+        ));
+        notes.push(
+            "operator split per step: momentum prediction (advection, viscosity, buoyancy) -> \
+             Brinkman penalization -> pressure projection -> energy advection–diffusion with the \
+             projected velocity"
+                .to_string(),
+        );
+        notes.push(format!(
+            "grid: the coupled flow path resolves the body with {FLOW_BODY_CELLS_ACROSS} cells \
+             across its diameter ({}x{} cells); `--grid` overrides it",
+            grid.nx(),
+            grid.ny()
+        ));
+        notes.push(format!(
+            "advection uses the projected velocity; the declared initial velocity {:?} m/s only \
+             seeds the first step",
+            velocity
+        ));
+
+        return Ok(Config::Flow(Box::new(FlowThermalConfig {
+            grid,
+            sphere,
+            sphere_centre: body_shape.centre,
+            sphere_radius: body_shape.radius,
+            temperature,
+            capacity,
+            diffusivity,
+            velocity,
+            kinematic_viscosity: fluid_material.dynamic_viscosity() / fluid_material.density(),
+            density: fluid_material.density(),
+            buoyancy,
+            brinkman: Brinkman::new(BRINKMAN_PENALTY_TIME),
+            cfl,
+            duration,
+            mass,
+            notes,
+        })));
+    }
 
     Ok(Config::Thermal(Box::new(ThermalConfig {
         grid,
@@ -1086,6 +1239,7 @@ fn choose_grid(
     geometry: &DomainGeometry,
     body: &BodyGeometry,
     cells: Option<usize>,
+    coupled_flow: bool,
 ) -> Result<Grid2D, LowerError> {
     if let Some(cells) = cells {
         if cells == 0 {
@@ -1110,9 +1264,14 @@ fn choose_grid(
         });
     }
     // Start from the coarsest cell the adaptive range allows, then refine just
-    // enough that the body spans BODY_CELLS_ACROSS cells.
+    // enough that the body spans the target number of cells.
     let mut cell = geometry.cell_max;
-    let wanted = 2.0 * body.radius / BODY_CELLS_ACROSS;
+    let across = if coupled_flow {
+        FLOW_BODY_CELLS_ACROSS
+    } else {
+        BODY_CELLS_ACROSS
+    };
+    let wanted = 2.0 * body.radius / across;
     if wanted < cell {
         cell = wanted.max(geometry.cell_min);
     }
@@ -1825,6 +1984,34 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
         Expr::Integral { integrand, .. } => visit_expr(integrand, visit),
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }
+}
+
+/// Whether any law evolves momentum or mass, i.e. the module is a coupled
+/// thermal–flow case rather than pure heat conduction.
+fn resolves_momentum(laws: &[&Law]) -> bool {
+    laws.iter().any(|law| {
+        law.conserves
+            .iter()
+            .any(|quantity| quantity == "momentum" || quantity == "mass")
+    })
+}
+
+/// Whether a law's expressions mention the identifier `name` anywhere.
+fn references_name(law: &Law, name: &str) -> bool {
+    let mut found = false;
+    for statement in &law.body {
+        visit_stmt(statement, &mut |expr| {
+            if let Expr::Ident(candidate)
+            | Expr::Member {
+                name: candidate, ..
+            } = expr
+                && candidate == name
+            {
+                found = true;
+            }
+        });
+    }
+    found
 }
 
 fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {

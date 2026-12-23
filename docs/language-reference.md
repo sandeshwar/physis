@@ -814,12 +814,15 @@ cover.
   `(v · ∇)v` advection case.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
-  `∂(domain ∩ body)` temperature-continuity couple onto a uniform CPU
-  advection–diffusion grid. Momentum and body motion are held fixed, `refine`,
+  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
+  `conserves momentum` law is present it also integrates incompressible flow
+  with Boussinesq buoyancy reading the temperature field and Brinkman no-slip
+  on the body, operator-split as momentum prediction, penalization, pressure
+  projection, then energy transport. Body motion is held fixed, `refine`,
   `sleep` and the accelerator `target` are advisory notes, and mass is reported
-  as constant because the thermal solve transports no mass. Species,
-  populations, reactions, multiple domains, multiple bodies and general
-  interfaces are rejected with status `2`.
+  as constant because the flow transports no mass through the closed domain.
+  Species, populations, reactions, multiple domains, multiple bodies and
+  general interfaces are rejected with status `2`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
   double-single path, but `physis run` never dispatches to it. The CLI's
   `target` line is accepted and ignored; see

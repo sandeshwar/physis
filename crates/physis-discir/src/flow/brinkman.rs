@@ -23,7 +23,9 @@ pub struct Brinkman {
     pub penalty_time: f64,
     /// Velocity the body enforces, in m/s (zero for a fixed sphere).
     pub solid_velocity: [f64; 2],
-    /// Penalization passes per step (before and after the projection).
+    /// Penalization passes per step, applied before the pressure projection;
+    /// the projection itself keeps the body faces fixed at their penalized
+    /// value.
     pub passes: usize,
 }
 

@@ -70,24 +70,35 @@ they look like this on this machine:
 <!-- quickstart-run-output: docs_snippets.rs compares these deterministic lines -->
 
 ```text
-note: body `Sphere` is held fixed: rigid-body motion is not integrated
-note: law `FluidMomentum`: momentum is held fixed, the thermal solve reads the initial velocity
-note: couple `FluidSolid`: interface traction and body motion are not integrated; temperature continuity is realised by the piecewise material properties
+note: body `Sphere`: rigid-body motion (translation/rotation through the grid) is not integrated; the body stays at its initial position
+note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; interface traction/torque and body motion are not integrated
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
-note: field `p` is not used by the thermal solve
-note: mass: the thermal solve transports no mass; the material mass total is constant
-grid: 160 x 160 cells (0.0125 m per cell)
+note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
+note: mass: the flow transports no mass through the closed tank; the material mass total is constant
+note: law `FluidMomentum`: incompressible momentum with buoyancy, Brinkman no-slip on `Sphere` and a pressure projection is integrated on the staggered grid
+note: buoyancy: Boussinesq -beta (T - T_ref) g with beta 2.1e-4 1/K, T_ref 293.15 K, g [0.0, -9.81] m/s² (the declared `g` carries no unit; standard gravity is used)
+note: immersed no-slip: Brinkman penalty time 1e-4 s on the faces touching the body
+note: operator split per step: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection–diffusion with the projected velocity
+note: grid: the coupled flow path resolves the body with 4 cells across its diameter (80x80 cells); `--grid` overrides it
+note: advection uses the projected velocity; the declared initial velocity [0.0, 0.0] m/s only seeds the first step
+grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
-steps: 3
+steps: 56
 simulated seconds: 5.0
-max CFL: 0.5
+max CFL: 0.3617091641010382
+operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
+max velocity: 0.06748872158976624 m/s
+mean upward velocity above sphere: 2.2628739052520636e-5 m/s (48 cells)
+pressure CG iterations per step: mean 160.28571428571428, max 174
+max |div v| after projection: 5.05540054263065e-13 1/s
+max slip speed on body: 1.377899952062107e-70 m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.1600054702662 K
-water mean temperature: 293.15344989984897 K
-elapsed: 0.163252708 s
+sphere mean temperature: 598.9961499165051 K
+water mean temperature: 293.15173711558884 K
+elapsed: 9.014874125 s
 ```
 
 The `elapsed` line is wall-clock time for parse, check, lowering and stepping,
@@ -96,12 +107,29 @@ and compares everything else.
 
 ### How to read the report
 
-- `grid` and `max CFL` describe the uniform 160×160 grid chosen from the
-  domain's `adaptive` range and the `local_cfl(max_courant: 0.5)` setting.
+- `grid` and `max CFL` describe the uniform 80×80 grid chosen from the
+  domain's `adaptive` range and the `local_cfl(max_courant: 0.5)` setting. The
+  coupled flow path resolves the body with four cells across its diameter; the
+  thermal path uses eight.
+- `operator split` states the order the coupled step applies: momentum
+  prediction, Brinkman penalization, pressure projection, then the energy
+  advection–diffusion with the projected velocity.
 - `steps` and `simulated seconds` show how far the horizon (`solve … for 5.0<s>`)
-  was advanced. Three local-CFL steps cover the five seconds here.
-- `mass drift` is `0.0` by construction: the thermal solve transports no mass,
-  and the report says so in its final note.
+  was advanced. The step is clamped by the advection/diffusion limits, by the
+  thermal limit and by the largest buoyant acceleration, so it stays stable
+  while the plume spins up.
+- `max velocity` and `mean upward velocity above sphere` are the peak face
+  speed over the run and the mean cell-centred upward velocity in the column
+  above the body. The plume rises; the body's wake drives the peak.
+- `pressure CG iterations per step` reports the matrix-free projection's
+  conjugate-gradient work; it is warm-started and preconditioned by an
+  incomplete Cholesky factorisation.
+- `max |div v| after projection` is the largest discrete divergence over the
+  fluid cells right after the projection (the immersed body is not fluid).
+- `max slip speed on body` is the residual slip on a face touching the body
+  after Brinkman penalization.
+- `mass drift` is `0.0` by construction: the flow transports no mass through
+  the closed tank, and the report says so in its final note.
 - `energy drift` is the finite-volume ledger's conservation residual and the
   relative residual against the initial energy. Both are `0.0` for this run;
   the ledger uses compensated summation so a nonzero drift would reflect the

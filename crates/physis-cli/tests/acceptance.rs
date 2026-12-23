@@ -124,6 +124,12 @@ impl TempPhys {
     fn run(&self) -> Output {
         physis(&["run", self.path.to_str().expect("utf-8 path")])
     }
+
+    fn run_with(&self, extra: &[&str]) -> Output {
+        let mut arguments = vec!["run", self.path.to_str().expect("utf-8 path")];
+        arguments.extend_from_slice(extra);
+        physis(&arguments)
+    }
 }
 
 impl Drop for TempPhys {
@@ -165,6 +171,64 @@ fn hot_sphere_example_runs_and_conserves_energy() {
     assert!(
         report.contains("water mean temperature:"),
         "the report names the water mean:\n{report}"
+    );
+}
+
+#[test]
+fn the_hot_sphere_run_integrates_buoyant_flow() {
+    let output = run_example(&["--backend", "cpu"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+
+    let plume = value_after(&report, "mean upward velocity above sphere:");
+    assert!(
+        plume > 0.0,
+        "the buoyant plume above the sphere must rise, mean upward velocity {plume:e} m/s\n{report}"
+    );
+    let peak = value_after(&report, "max velocity:");
+    assert!(
+        peak > 0.0,
+        "the sphere's wake must show in the peak velocity, got {peak:e} m/s\n{report}"
+    );
+    let divergence = value_after(&report, "max |div v| after projection:");
+    assert!(
+        divergence < 1e-10,
+        "post-projection divergence {divergence:e} 1/s must stay below 1e-10\n{report}"
+    );
+    let drift = relative_after(&report, "energy drift:");
+    assert!(
+        drift < 1e-9,
+        "energy drift {drift:e} with buoyancy on must stay below 1e-9\n{report}"
+    );
+    assert!(
+        report.contains("pressure CG iterations per step:"),
+        "the report names the pressure iterations per step:\n{report}"
+    );
+    assert!(
+        report.contains("operator split: momentum prediction"),
+        "the report states the split order:\n{report}"
+    );
+    println!(
+        "plume {plume:e} m/s, peak {peak:e} m/s, div {divergence:e} 1/s, energy drift {drift:e}"
+    );
+
+    let notes = stderr(&output);
+    assert!(
+        !notes.contains("momentum is held fixed"),
+        "momentum is integrated, so the advisory must be gone:\n{notes}"
+    );
+    assert!(
+        !notes.contains("is held fixed"),
+        "the body is no longer described as held fixed:\n{notes}"
+    );
+    assert!(
+        notes.contains("rigid-body motion"),
+        "the remaining body-motion advisory must stay:\n{notes}"
     );
 }
 
@@ -443,11 +507,40 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
         eprintln!("skipping gpu_backend_runs_the_example_and_agrees_with_the_cpu: no adapter");
         return;
     }
+
+    // The example is now a coupled thermal–flow case. The GPU step advects
+    // with a uniform velocity, so an explicit gpu request says so and keeps
+    // the coupled solve on the CPU instead of silently changing the physics.
     let gpu = run_example(&["--backend", "gpu"]);
     assert_eq!(
         gpu.status.code(),
         Some(0),
         "--backend gpu must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let report = stdout(&gpu);
+    assert!(
+        stderr(&gpu).contains("coupled thermal–flow solve continues on the CPU backend"),
+        "the fallback explains itself:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        report.lines().any(|line| line == "backend: cpu"),
+        "the coupled run reports its CPU backend:\n{report}"
+    );
+    assert!(
+        number_after(&report, "simulated seconds:") == 5.0,
+        "{report}"
+    );
+
+    // The GPU thermal step still runs, and still agrees with the CPU, for the
+    // same case with the momentum law removed: a pure thermal drop.
+    let thermal = thermal_fixture();
+    let gpu = thermal.run_with(&["--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "--backend gpu must succeed on a thermal drop:\nstderr:\n{}",
         stderr(&gpu)
     );
     let report = stdout(&gpu);
@@ -462,12 +555,8 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
         drift < 1e-6,
         "GPU energy drift {drift:e} must stay below 1e-6\n{report}"
     );
-    assert!(
-        number_after(&report, "simulated seconds:") == 5.0,
-        "{report}"
-    );
 
-    let cpu = run_example(&["--backend", "cpu"]);
+    let cpu = thermal.run_with(&["--backend", "cpu"]);
     assert_eq!(cpu.status.code(), Some(0));
     let cpu_report = stdout(&cpu);
     assert!(
@@ -486,13 +575,31 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
         );
     }
 
-    let json = run_example(&["--backend", "gpu", "--json"]);
+    let json = thermal.run_with(&["--backend", "gpu", "--json"]);
     assert_eq!(json.status.code(), Some(0));
     let body = stdout(&json);
     assert!(
         body.contains("\"backend\": \"gpu ("),
         "the JSON report names the GPU backend:\n{body}"
     );
+}
+
+/// The hot-sphere example with its momentum law removed, so it lowers to the
+/// pure thermal path the GPU backend implements.
+fn thermal_fixture() -> TempPhys {
+    let source = fs::read_to_string(example()).expect("the example is readable");
+    let start = source
+        .find("law FluidMomentum")
+        .expect("the example has the law");
+    let end = start
+        + source[start..]
+            .find("\n}")
+            .expect("the law has a closing brace")
+        + "\n}".len();
+    let mut thermal = String::from(&source[..start]);
+    thermal.push_str(&source[end..]);
+    assert!(!thermal.contains("FluidMomentum"));
+    TempPhys::new(&thermal)
 }
 
 #[test]
