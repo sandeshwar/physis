@@ -1,10 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use physis_physir::{Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
+
+mod lower;
+mod simulate;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,9 +30,12 @@ enum Command {
     /// Run the simulation described by a Physis module
     Run {
         file: PathBuf,
-        /// Number of time steps to advance
-        #[arg(long, default_value_t = 1)]
-        steps: u32,
+        /// Stop after this many time steps instead of running the horizon
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Print the report as one JSON object
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -37,12 +44,72 @@ fn main() -> ExitCode {
     let status = match &cli.command {
         Command::Check { file } => check(file),
         Command::Fmt { file } => fmt(file),
-        Command::Run { file, .. } => {
-            eprintln!("physis: run {}: not implemented yet", file.display());
-            2
-        }
+        Command::Run { file, steps, json } => run(file, *steps, *json),
     };
     ExitCode::from(status)
+}
+
+fn run(path: &Path, steps: Option<u32>, json: bool) -> u8 {
+    let started = Instant::now();
+    let source = match read_source(path) {
+        Ok(source) => source,
+        Err(status) => return status,
+    };
+    let items = match parse(&source) {
+        Ok(items) => items,
+        Err(errors) => {
+            eprint!("{}", render_diagnostics(path, &source, &errors));
+            return 1;
+        }
+    };
+
+    let mut failed = false;
+    for diagnostic in check_items(&items) {
+        let severity = match diagnostic.severity {
+            Severity::Error => {
+                failed = true;
+                "error"
+            }
+            Severity::Warning => "warning",
+        };
+        eprintln!("{}: {severity}: {}", path.display(), diagnostic.message);
+    }
+    if failed {
+        return 1;
+    }
+
+    let config = match lower::lower(&items) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    for note in &config.notes {
+        eprintln!("note: {note}");
+    }
+
+    let mut outcome = match simulate::execute(&config, steps) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    outcome.elapsed = started.elapsed();
+
+    if json {
+        print!("{}", simulate::to_json(&outcome, &config));
+    } else {
+        println!(
+            "{}",
+            simulate::Report {
+                outcome: &outcome,
+                config: &config,
+            }
+        );
+    }
+    0
 }
 
 fn check(path: &Path) -> u8 {
