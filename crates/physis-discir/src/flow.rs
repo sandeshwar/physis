@@ -1,0 +1,782 @@
+//! Incompressible flow on the crate's staggered grid: a Chorin projection solver
+//! with Boussinesq buoyancy and Brinkman-penalized immersed no-slip.
+//!
+//! The velocity is stored in the finite-volume layout the rest of the crate
+//! already uses — `u` on `x` faces and `v` on `y` faces ([`FaceVector2D`]) — and
+//! the pressure and temperature live at cell centres. One [`IncompressibleFlow::step`]
+//! advances the momentum equation explicitly,
+//!
+//! ```text
+//! ∂v/∂t = -(v·∇)v + ν ∇²v + a_body + a_buoy(T) - (v - v_s)/η,
+//! ```
+//!
+//! then removes the divergence with a pressure projection `v ← v* - dt ∇φ`.
+//!
+//! - **Advection** reuses the crate's second-order upwind reconstruction
+//!   ([`crate::field::Scalar2D::advect_upwind`]).
+//! - **Diffusion** is an explicit three-point stencil with the no-slip mirror
+//!   ghost in the transverse direction.
+//! - **Pressure** is a matrix-free preconditioned conjugate-gradient Poisson
+//!   solve ([`pressure`]); its iterations are reported on [`FlowStep`]. The
+//!   projection is accepted when the relative CG residual drops below
+//!   [`FlowConfig::pressure_tolerance`] (default `1e-11`), after which the
+//!   divergence over the evolved domain is at round-off, well below `1e-9 s⁻¹`.
+//! - **Buoyancy** adds `-β (T - T_ref) g` ([`Buoyancy`]).
+//! - **Immersed no-slip** is a Brinkman drag over a [`crate::grid::Region`]
+//!   ([`Brinkman`]); the residual slip decays linearly with the penalty time.
+//! - **Stability** clamps `dt` to the existing [`CflControl`] limit — the same
+//!   advection-plus-diffusion bound used for scalar transport, with `ν` as the
+//!   diffusivity.
+//! - **Momentum accounting** is a face-weighted impulse budget in the style of
+//!   [`crate::conservation::ConservationReport`] ([`MomentumReport`]).
+//!
+//! ```no_run
+//! use physis_discir::flow::{FlowConfig, IncompressibleFlow};
+//! use physis_discir::{CflControl, Grid2D};
+//!
+//! let grid = Grid2D::square(1.0, 64).unwrap();
+//! let mut flow = IncompressibleFlow::new(grid, FlowConfig::new(1.0e-3)).unwrap();
+//! let run = flow.run(&CflControl::default(), 0.1, 0.01).unwrap();
+//! println!("{run}");
+//! ```
+
+mod balance;
+mod brinkman;
+mod buoyancy;
+mod momentum;
+mod pressure;
+
+pub use balance::{FlowImpulse, MomentumBalance, MomentumReport};
+pub use brinkman::Brinkman;
+pub use buoyancy::Buoyancy;
+
+use crate::field::{FaceVector2D, Scalar2D};
+use crate::flux::AdvectionDiffusion;
+use crate::grid::{Grid2D, Region};
+use crate::timestep::CflControl;
+
+/// Boundary condition on one side of the flow domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowBc {
+    /// A no-slip wall: zero wall-normal velocity, mirrored tangential ghost.
+    NoSlip,
+    /// Periodic wrap to the opposite side.
+    Periodic,
+}
+
+/// Boundary conditions for all four sides of the flow domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowBounds {
+    /// Low `x` side.
+    pub left: FlowBc,
+    /// High `x` side.
+    pub right: FlowBc,
+    /// Low `y` side.
+    pub bottom: FlowBc,
+    /// High `y` side.
+    pub top: FlowBc,
+}
+
+impl FlowBounds {
+    /// No-slip walls on every side (a closed tank).
+    pub fn no_slip() -> Self {
+        Self {
+            left: FlowBc::NoSlip,
+            right: FlowBc::NoSlip,
+            bottom: FlowBc::NoSlip,
+            top: FlowBc::NoSlip,
+        }
+    }
+
+    /// Periodic in both directions.
+    pub fn periodic() -> Self {
+        Self {
+            left: FlowBc::Periodic,
+            right: FlowBc::Periodic,
+            bottom: FlowBc::Periodic,
+            top: FlowBc::Periodic,
+        }
+    }
+
+    /// Periodic streamwise (`x`), no-slip channel walls (`y`).
+    pub fn channel() -> Self {
+        Self {
+            left: FlowBc::Periodic,
+            right: FlowBc::Periodic,
+            bottom: FlowBc::NoSlip,
+            top: FlowBc::NoSlip,
+        }
+    }
+}
+
+impl Default for FlowBounds {
+    fn default() -> Self {
+        Self::no_slip()
+    }
+}
+
+/// Physical and numerical settings for an [`IncompressibleFlow`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowConfig {
+    /// Kinematic viscosity `ν = μ / ρ₀` in m²/s.
+    pub kinematic_viscosity: f64,
+    /// Reference density `ρ₀` in kg/m³, used only for reporting impulses.
+    pub density: f64,
+    /// Body acceleration in m/s² (for example a driving pressure gradient).
+    pub body_force: [f64; 2],
+    /// Optional Boussinesq coupling.
+    pub buoyancy: Option<Buoyancy>,
+    /// Optional immersed no-slip penalization.
+    pub brinkman: Option<Brinkman>,
+    /// Boundary conditions.
+    pub bounds: FlowBounds,
+    /// Relative tolerance of the pressure Poisson solve.
+    pub pressure_tolerance: f64,
+    /// Cap on conjugate-gradient iterations.
+    pub pressure_max_iterations: usize,
+}
+
+impl FlowConfig {
+    /// Defaults for a fluid of kinematic viscosity `kinematic_viscosity`:
+    /// unit density, no forcing, no-slip walls.
+    pub fn new(kinematic_viscosity: f64) -> Self {
+        Self {
+            kinematic_viscosity,
+            density: 1.0,
+            body_force: [0.0, 0.0],
+            buoyancy: None,
+            brinkman: None,
+            bounds: FlowBounds::no_slip(),
+            pressure_tolerance: 1.0e-11,
+            pressure_max_iterations: 4000,
+        }
+    }
+
+    /// Sets the reference density.
+    pub fn with_density(mut self, density: f64) -> Self {
+        self.density = density;
+        self
+    }
+
+    /// Sets a uniform body acceleration.
+    pub fn with_body_force(mut self, body_force: [f64; 2]) -> Self {
+        self.body_force = body_force;
+        self
+    }
+
+    /// Enables Boussinesq buoyancy.
+    pub fn with_buoyancy(mut self, buoyancy: Buoyancy) -> Self {
+        self.buoyancy = Some(buoyancy);
+        self
+    }
+
+    /// Enables Brinkman penalization.
+    pub fn with_brinkman(mut self, brinkman: Brinkman) -> Self {
+        self.brinkman = Some(brinkman);
+        self
+    }
+
+    /// Sets the boundary conditions.
+    pub fn with_bounds(mut self, bounds: FlowBounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// Sets the pressure-solver tolerance.
+    pub fn with_pressure_tolerance(mut self, tolerance: f64) -> Self {
+        self.pressure_tolerance = tolerance;
+        self
+    }
+}
+
+/// Why a flow operation could not be carried out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlowError {
+    /// `dt` was zero or negative.
+    NonPositiveDt,
+    /// `dt` was NaN or infinite.
+    NonFiniteDt,
+    /// The kinematic viscosity was negative or not finite.
+    InvalidViscosity,
+    /// The density was not positive and finite.
+    InvalidDensity,
+    /// Buoyancy was configured but no temperature was supplied.
+    MissingTemperature,
+    /// The solid body was built for a different grid.
+    SolidGridMismatch,
+    /// The pressure solve did not reach the requested tolerance.
+    PressureFailed {
+        /// Iterations taken before giving up.
+        iterations: usize,
+        /// Relative residual reached.
+        residual: f64,
+    },
+}
+
+impl std::fmt::Display for FlowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlowError::NonPositiveDt => write!(f, "time step must be positive"),
+            FlowError::NonFiniteDt => write!(f, "time step must be finite"),
+            FlowError::InvalidViscosity => {
+                write!(f, "kinematic viscosity must be non-negative and finite")
+            }
+            FlowError::InvalidDensity => write!(f, "density must be positive and finite"),
+            FlowError::MissingTemperature => {
+                write!(
+                    f,
+                    "buoyancy is enabled but no temperature field was supplied"
+                )
+            }
+            FlowError::SolidGridMismatch => write!(f, "solid region belongs to another grid"),
+            FlowError::PressureFailed {
+                iterations,
+                residual,
+            } => write!(
+                f,
+                "pressure solve stopped after {iterations} iterations at relative residual {residual:e}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+/// Diagnostics from one [`IncompressibleFlow::step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowStep {
+    /// Step length actually taken, in seconds.
+    pub dt: f64,
+    /// Conjugate-gradient iterations used by the projection.
+    pub pressure_iterations: usize,
+    /// Relative residual the projection reached.
+    pub pressure_residual: f64,
+    /// Largest `|div v|` over the domain right after the projection.
+    pub max_divergence: f64,
+    /// Largest local CFL number at this step.
+    pub courant: f64,
+    /// Largest face speed in m/s after the step.
+    pub max_speed: f64,
+    /// Effective slip speed on the body faces in m/s (0 without a body).
+    pub slip_speed: f64,
+    /// Per-term impulse budget for this step.
+    pub impulse: FlowImpulse,
+    /// Momentum carried into the domain over the step.
+    pub inflow: [f64; 2],
+    /// Momentum carried out of the domain over the step.
+    pub outflow: [f64; 2],
+}
+
+/// Summary of [`IncompressibleFlow::run`].
+#[derive(Clone, Debug)]
+pub struct FlowRun {
+    /// Number of steps taken.
+    pub steps: usize,
+    /// Simulated time in seconds.
+    pub time: f64,
+    /// Largest local CFL number observed.
+    pub max_courant: f64,
+    /// Mean conjugate-gradient iterations per step.
+    pub mean_pressure_iterations: f64,
+    /// Largest post-projection divergence observed.
+    pub max_divergence: f64,
+    /// Momentum budget over the run.
+    pub momentum: MomentumReport,
+}
+
+impl std::fmt::Display for FlowRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "flow: {} steps, {:.4} s, max CFL {:.3}, mean CG iters {:.1}, max |div v| {:.2e}",
+            self.steps,
+            self.time,
+            self.max_courant,
+            self.mean_pressure_iterations,
+            self.max_divergence
+        )?;
+        write!(f, "{}", self.momentum)
+    }
+}
+
+/// A staggered incompressible flow solver.
+#[derive(Clone, Debug)]
+pub struct IncompressibleFlow {
+    grid: Grid2D,
+    config: FlowConfig,
+    velocity: FaceVector2D,
+    pressure: Scalar2D,
+    time: f64,
+}
+
+impl IncompressibleFlow {
+    /// Builds a flow at rest on `grid`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a negative viscosity or a non-positive density.
+    pub fn new(grid: Grid2D, config: FlowConfig) -> Result<Self, FlowError> {
+        if !config.kinematic_viscosity.is_finite() || config.kinematic_viscosity < 0.0 {
+            return Err(FlowError::InvalidViscosity);
+        }
+        if !config.density.is_finite() || config.density <= 0.0 {
+            return Err(FlowError::InvalidDensity);
+        }
+        let velocity = FaceVector2D::zero(&grid);
+        let mut pressure = Scalar2D::cell(grid.clone());
+        pressure.set_bounds(momentum::cell_bounds(config.bounds));
+        Ok(Self {
+            grid,
+            config,
+            velocity,
+            pressure,
+            time: 0.0,
+        })
+    }
+
+    /// The grid the flow is discretised on.
+    pub fn grid(&self) -> &Grid2D {
+        &self.grid
+    }
+
+    /// The active configuration.
+    pub fn config(&self) -> &FlowConfig {
+        &self.config
+    }
+
+    /// Current face velocity.
+    pub fn velocity(&self) -> &FaceVector2D {
+        &self.velocity
+    }
+
+    /// Current cell pressure in Pa (from the last projection).
+    pub fn pressure(&self) -> &Scalar2D {
+        &self.pressure
+    }
+
+    /// Simulated time in seconds.
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    /// Total momentum `∫ ρ v dV` in kg·m/s.
+    pub fn momentum(&self) -> [f64; 2] {
+        balance::momentum(
+            &self.velocity.x,
+            &self.velocity.y,
+            &self.grid,
+            self.config.density,
+        )
+    }
+
+    /// Fills the face velocity from a function of the face-centre position.
+    pub fn set_velocity_fn(&mut self, mut f: impl FnMut(f64, f64) -> [f64; 2]) {
+        let grid = self.grid.clone();
+        let [x0, y0] = grid.origin();
+        for j in 0..grid.ny() {
+            for i in 0..=grid.nx() {
+                let x = x0 + i as f64 * grid.dx();
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
+                let [u, _] = f(x, y);
+                self.velocity.x.set(i, j, [u]);
+            }
+        }
+        for j in 0..=grid.ny() {
+            for i in 0..grid.nx() {
+                let x = x0 + (i as f64 + 0.5) * grid.dx();
+                let y = y0 + j as f64 * grid.dy();
+                let [_, v] = f(x, y);
+                self.velocity.y.set(i, j, [v]);
+            }
+        }
+        momentum::enforce_velocity_bounds(
+            &mut self.velocity.x,
+            &mut self.velocity.y,
+            &grid,
+            self.config.bounds,
+        );
+    }
+
+    /// Overwrites the face velocity with an existing field and enforces walls.
+    pub fn set_velocity(&mut self, velocity: FaceVector2D) {
+        self.velocity = velocity;
+        let grid = self.grid.clone();
+        momentum::enforce_velocity_bounds(
+            &mut self.velocity.x,
+            &mut self.velocity.y,
+            &grid,
+            self.config.bounds,
+        );
+    }
+
+    /// The scalar transport model for advecting temperature with the current
+    /// velocity, using the supplied diffusivity and capacity fields.
+    pub fn thermal_model(&self, capacity: &Scalar2D, diffusivity: &Scalar2D) -> AdvectionDiffusion {
+        AdvectionDiffusion::from_fields(self.velocity.clone(), diffusivity.clone())
+            .with_capacity(capacity.clone())
+            .with_bounds(momentum::cell_bounds(self.config.bounds))
+    }
+
+    /// Transport model used only to query the stability limit.
+    fn stability_model(&self) -> AdvectionDiffusion {
+        let mut model =
+            AdvectionDiffusion::uniform(&self.grid, [0.0, 0.0], self.config.kinematic_viscosity);
+        model.velocity = self.velocity.clone();
+        model
+    }
+
+    /// Largest stable step from the combined advection and diffusion limit.
+    pub fn stable_dt(&self, cfl: &CflControl) -> Option<f64> {
+        cfl.stable_dt(&self.stability_model())
+    }
+
+    /// Clamps a requested step to the stability limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowError::NonPositiveDt`] or [`FlowError::NonFiniteDt`] for an
+    /// invalid request.
+    pub fn clamp_dt(&self, cfl: &CflControl, requested: f64) -> Result<f64, FlowError> {
+        if !requested.is_finite() {
+            return Err(FlowError::NonFiniteDt);
+        }
+        if requested <= 0.0 {
+            return Err(FlowError::NonPositiveDt);
+        }
+        Ok(match self.stable_dt(cfl) {
+            Some(limit) => requested.min(limit),
+            None => requested,
+        })
+    }
+
+    /// Advances the flow by one step.
+    ///
+    /// `temperature` is required when buoyancy is configured; `body` is the
+    /// solid region for Brinkman penalization (ignored when no [`Brinkman`]
+    /// penalty is configured).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
+    /// solid region on another grid.
+    pub fn step(
+        &mut self,
+        cfl: &CflControl,
+        dt_requested: f64,
+        temperature: Option<&Scalar2D>,
+        body: Option<&Region>,
+    ) -> Result<FlowStep, FlowError> {
+        let dt = self.clamp_dt(cfl, dt_requested)?;
+        let grid = self.grid.clone();
+        let bounds = self.config.bounds;
+        let (nx, ny) = (grid.nx(), grid.ny());
+        let nu = self.config.kinematic_viscosity;
+        let rho = self.config.density;
+        let body_force = self.config.body_force;
+        let centre = momentum::cell_bounds(bounds);
+
+        if let Some(body) = body
+            && !body.matches(&grid)
+        {
+            return Err(FlowError::SolidGridMismatch);
+        }
+
+        let mut u = self.velocity.x.clone();
+        let mut v = self.velocity.y.clone();
+        momentum::enforce_velocity_bounds(&mut u, &mut v, &grid, bounds);
+
+        let (adv_cell_u, adv_cell_v) = momentum::advective_tendency(&u, &v, &grid, bounds);
+        let adv_u = momentum::face_interp_x(&adv_cell_u, &grid);
+        let adv_v = momentum::face_interp_y(&adv_cell_v, &grid);
+        let lap_u = momentum::laplacian_u(&u, &grid, bounds);
+        let lap_v = momentum::laplacian_v(&v, &grid, bounds);
+
+        let mut buoy_u = Scalar2D::x_face(grid.clone());
+        let mut buoy_v = Scalar2D::y_face(grid.clone());
+        if let Some(buoyancy) = self.config.buoyancy {
+            let temperature = temperature.ok_or(FlowError::MissingTemperature)?;
+            for j in 0..ny {
+                for i in 0..=nx {
+                    let t = momentum::cell_mean_x(temperature, &grid, i as isize, j as isize);
+                    buoy_u.set(i, j, [buoyancy.acceleration(t)[0]]);
+                }
+            }
+            for j in 0..=ny {
+                for i in 0..nx {
+                    let t = momentum::cell_mean_y(temperature, &grid, i as isize, j as isize);
+                    buoy_v.set(i, j, [buoyancy.acceleration(t)[1]]);
+                }
+            }
+        }
+
+        let (u0, u1) = momentum::u_face_range(&grid, bounds);
+        let (jv0, jv1) = momentum::v_face_range(&grid, bounds);
+        let mut u_pred = u.clone();
+        let mut v_pred = v.clone();
+        for j in 0..ny {
+            for i in u0..=u1 {
+                let (ii, jj) = (i as isize, j as isize);
+                let acc = adv_u.value(ii, jj)
+                    + nu * lap_u.value(ii, jj)
+                    + body_force[0]
+                    + buoy_u.value(ii, jj);
+                u_pred.set(i, j, [u.value(ii, jj) + dt * acc]);
+            }
+        }
+        for j in jv0..=jv1 {
+            for i in 0..nx {
+                let (ii, jj) = (i as isize, j as isize);
+                let acc = adv_v.value(ii, jj)
+                    + nu * lap_v.value(ii, jj)
+                    + body_force[1]
+                    + buoy_v.value(ii, jj);
+                v_pred.set(i, j, [v.value(ii, jj) + dt * acc]);
+            }
+        }
+
+        let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
+        let mut drag = [0.0; 2];
+        if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
+            let before = self.weighted_velocity(&u_pred, &v_pred);
+            brinkman::penalize(&mut u_pred, &mut v_pred, &grid, mask, &brinkman, dt);
+            let after = self.weighted_velocity(&u_pred, &v_pred);
+            drag[0] += rho * (after[0] - before[0]);
+            drag[1] += rho * (after[1] - before[1]);
+        }
+        momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
+
+        let predicted = FaceVector2D {
+            x: u_pred.clone(),
+            y: v_pred.clone(),
+        };
+        let divergence = predicted.divergence();
+        let mut rhs = Scalar2D::cell(grid.clone());
+        rhs.set_bounds(centre);
+        for j in 0..ny {
+            for i in 0..nx {
+                rhs.set_value(i, j, -divergence.value(i as isize, j as isize) / dt);
+            }
+        }
+        let poisson = pressure::solve(
+            &rhs,
+            self.config.pressure_tolerance,
+            self.config.pressure_max_iterations,
+            centre,
+        );
+        if poisson.residual > self.config.pressure_tolerance
+            && poisson.iterations >= self.config.pressure_max_iterations
+        {
+            return Err(FlowError::PressureFailed {
+                iterations: poisson.iterations,
+                residual: poisson.residual,
+            });
+        }
+        let gradient = poisson.pressure.gradient();
+
+        let mut u_new = u_pred.clone();
+        let mut v_new = v_pred.clone();
+        for j in 0..ny {
+            for i in 0..=nx {
+                let (ii, jj) = (i as isize, j as isize);
+                u_new.set(i, j, [u_pred.value(ii, jj) - dt * gradient.x.value(ii, jj)]);
+            }
+        }
+        for j in 0..=ny {
+            for i in 0..nx {
+                let (ii, jj) = (i as isize, j as isize);
+                v_new.set(i, j, [v_pred.value(ii, jj) - dt * gradient.y.value(ii, jj)]);
+            }
+        }
+        momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
+
+        let projected = FaceVector2D {
+            x: u_new.clone(),
+            y: v_new.clone(),
+        };
+        let max_divergence = projected.divergence().max_abs();
+
+        if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
+            for _ in 1..brinkman.passes.max(1) {
+                let before = self.weighted_velocity(&u_new, &v_new);
+                brinkman::penalize(&mut u_new, &mut v_new, &grid, mask, &brinkman, dt);
+                let after = self.weighted_velocity(&u_new, &v_new);
+                drag[0] += rho * (after[0] - before[0]);
+                drag[1] += rho * (after[1] - before[1]);
+            }
+            momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
+        }
+
+        let mut physical_pressure = Scalar2D::cell(grid.clone());
+        for (i, j) in grid.iter_cells() {
+            physical_pressure.set_value(i, j, rho * poisson.pressure.value(i as isize, j as isize));
+        }
+        physical_pressure.set_bounds(centre);
+
+        let domain_volume = grid.volume() * grid.cell_count() as f64;
+        let impulse = FlowImpulse {
+            advective: [
+                rho * dt * balance::weighted_x(&adv_u, &grid),
+                rho * dt * balance::weighted_y(&adv_v, &grid),
+            ],
+            viscous: [
+                rho * dt * nu * balance::weighted_x(&lap_u, &grid),
+                rho * dt * nu * balance::weighted_y(&lap_v, &grid),
+            ],
+            pressure: [
+                -rho * dt * balance::weighted_x(&gradient.x, &grid),
+                -rho * dt * balance::weighted_y(&gradient.y, &grid),
+            ],
+            body: [
+                rho * dt * body_force[0] * domain_volume,
+                rho * dt * body_force[1] * domain_volume,
+            ],
+            buoyancy: [
+                rho * dt * balance::weighted_x(&buoy_u, &grid),
+                rho * dt * balance::weighted_y(&buoy_v, &grid),
+            ],
+            drag,
+        };
+
+        let (inflow, outflow) = boundary_momentum_flux(&u_new, &v_new, &grid, bounds, rho, dt);
+        let courant = self.courant(&u, &v, dt, cfl);
+        let max_speed = FaceVector2D {
+            x: u_new.clone(),
+            y: v_new.clone(),
+        }
+        .max_speed();
+        let slip_speed = mask
+            .as_ref()
+            .map(|mask| brinkman::slip_speed(&u_new, &v_new, &grid, mask))
+            .unwrap_or(0.0);
+
+        let final_velocity = FaceVector2D { x: u_new, y: v_new };
+        self.velocity = final_velocity;
+        self.pressure = physical_pressure;
+        self.time += dt;
+
+        Ok(FlowStep {
+            dt,
+            pressure_iterations: poisson.iterations,
+            pressure_residual: poisson.residual,
+            max_divergence,
+            courant,
+            max_speed,
+            slip_speed,
+            impulse,
+            inflow,
+            outflow,
+        })
+    }
+
+    /// Runs a constant-forcing, constant-temperature flow for `duration`.
+    ///
+    /// This convenience entry point does not advect a temperature field, so it
+    /// requires buoyancy to be switched off; use [`IncompressibleFlow::step`]
+    /// for a coupled buoyant run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FlowError::MissingTemperature`] when buoyancy is enabled.
+    pub fn run(
+        &mut self,
+        cfl: &CflControl,
+        duration: f64,
+        dt_requested: f64,
+    ) -> Result<FlowRun, FlowError> {
+        if self.config.buoyancy.is_some() {
+            return Err(FlowError::MissingTemperature);
+        }
+        let mut ledger = MomentumBalance::begin(self.momentum());
+        let mut steps = 0;
+        let mut max_courant: f64 = 0.0;
+        let mut max_divergence: f64 = 0.0;
+        let mut total_iterations = 0usize;
+        while self.time < duration - 1e-12 * duration.max(1.0) {
+            let remaining = duration - self.time;
+            let step = self.step(cfl, dt_requested.min(remaining), None, None)?;
+            ledger.account(&step.impulse, step.inflow, step.outflow);
+            total_iterations += step.pressure_iterations;
+            max_courant = max_courant.max(step.courant);
+            max_divergence = max_divergence.max(step.max_divergence);
+            steps += 1;
+        }
+        let momentum = ledger.finish(self.momentum());
+        Ok(FlowRun {
+            steps,
+            time: self.time,
+            max_courant,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_iterations as f64 / steps as f64
+            },
+            max_divergence,
+            momentum,
+        })
+    }
+
+    fn weighted_velocity(&self, u: &Scalar2D, v: &Scalar2D) -> [f64; 2] {
+        [
+            balance::weighted_x(u, &self.grid),
+            balance::weighted_y(v, &self.grid),
+        ]
+    }
+
+    fn courant(&self, u: &Scalar2D, v: &Scalar2D, dt: f64, cfl: &CflControl) -> f64 {
+        let mut model =
+            AdvectionDiffusion::uniform(&self.grid, [0.0, 0.0], self.config.kinematic_viscosity);
+        model.velocity = FaceVector2D {
+            x: u.clone(),
+            y: v.clone(),
+        };
+        cfl.local_cfl(&model, dt).max_abs()
+    }
+}
+
+/// Normal momentum flux magnitudes crossing the domain boundary over `dt`.
+fn boundary_momentum_flux(
+    u: &Scalar2D,
+    v: &Scalar2D,
+    grid: &Grid2D,
+    _bounds: FlowBounds,
+    density: f64,
+    dt: f64,
+) -> ([f64; 2], [f64; 2]) {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let (area_x, area_y) = (grid.face_area_x() * dt, grid.face_area_y() * dt);
+    let mut inflow = [0.0; 2];
+    let mut outflow = [0.0; 2];
+    for j in 0..ny {
+        let left = u.value(0, j as isize);
+        let right = u.value(nx as isize, j as isize);
+        let left_flux = density * left * left * area_x;
+        let right_flux = density * right * right * area_x;
+        if left > 0.0 {
+            inflow[0] += left_flux;
+        } else {
+            outflow[0] += left_flux;
+        }
+        if right > 0.0 {
+            outflow[0] += right_flux;
+        } else {
+            inflow[0] += right_flux;
+        }
+    }
+    for i in 0..nx {
+        let bottom = v.value(i as isize, 0);
+        let top = v.value(i as isize, ny as isize);
+        let bottom_flux = density * bottom * bottom * area_y;
+        let top_flux = density * top * top * area_y;
+        if bottom > 0.0 {
+            inflow[1] += bottom_flux;
+        } else {
+            outflow[1] += bottom_flux;
+        }
+        if top > 0.0 {
+            outflow[1] += top_flux;
+        } else {
+            inflow[1] += top_flux;
+        }
+    }
+    (inflow, outflow)
+}

@@ -38,6 +38,7 @@
 pub mod case;
 pub mod conservation;
 pub mod field;
+pub mod flow;
 pub mod flux;
 pub mod grid;
 pub mod kahan;
