@@ -768,6 +768,9 @@ dependencies = [
 [[package]]
 name = "physis-reaction"
 version = "0.1.0"
+dependencies = [
+ "physis-space",
+]
 
 [[package]]
 name = "physis-scale"

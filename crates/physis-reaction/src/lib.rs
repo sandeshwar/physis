@@ -15,6 +15,7 @@
 //! | [`stochastic`] | Gillespie direct, fixed-step tau-leaping |
 //! | [`rng`] | seeded xoshiro256\*\* / SplitMix64, no external crates |
 //! | [`bridge`] | 1D diffusion, capillary-wall permeability, hybrid switching |
+//! | [`spatial`] | compartment Gillespie on sparse `physis-space` tiles, diffusion jumps, hybrid seam |
 //!
 //! Everything is `f64`. The stochastic solvers use integer molecule counts, and
 //! the hybrid bridge conserves the total count exactly across region switches.
@@ -43,6 +44,7 @@ pub mod network;
 pub mod rate;
 pub mod rng;
 pub mod sampling;
+pub mod spatial;
 pub mod stochastic;
 
 pub use bridge::{
