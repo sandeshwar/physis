@@ -5,9 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use physis_ffi::{
     PHYSIS_ERROR_BUFFER_TOO_SMALL, PHYSIS_ERROR_CHECK, PHYSIS_ERROR_INVALID_ARGUMENT,
@@ -91,8 +93,81 @@ fn target_dir() -> PathBuf {
 /// host tests would silently validate obsolete code. That is exactly how the C
 /// ABI kept reporting the thermal-only grid after the CLI grew the coupled flow
 /// path.
-fn ensure_ffi_libraries() -> PathBuf {
+///
+/// Each rebuild holds a lock shared by every process that builds into this
+/// target directory, and the path is resolved only after the build succeeds and
+/// the artifact exists. A rebuild replaces the library, so without the lock a
+/// test in another process can hold a path that is briefly absent mid-replace.
+fn ensure_ffi_library(library_name: &str) -> PathBuf {
     let target = target_dir();
+    let _lock = BuildLock::acquire(&target);
+    build_ffi_libraries(&target);
+    wait_for_file(&target.join(library_name))
+}
+
+/// A lock file in the system temp directory, keyed by the canonical target
+/// directory, so it coordinates separate test binary processes as well as the
+/// threads of one binary. Cargo's own artifact-directory lock serialises the
+/// compilation but not the final replacement of `target/<profile>/lib*`, which
+/// is the window this test can observe.
+struct BuildLock {
+    file: File,
+}
+
+impl BuildLock {
+    fn acquire(target: &Path) -> BuildLock {
+        let path = lock_path(target);
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|err| panic!("open the build lock {}: {err}", path.display()));
+        loop {
+            match file.lock() {
+                Ok(()) => return BuildLock { file },
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => panic!("lock {}: {err}", path.display()),
+            }
+        }
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Stable across processes: a 64-bit FNV-1a hash of the canonical target path.
+fn lock_path(target: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    std::env::temp_dir().join(format!("physis-ffi-build-{hash:016x}.lock"))
+}
+
+/// Waits briefly for an artifact that a concurrent rebuild may be replacing.
+/// Every rebuild that reaches this point already holds [`BuildLock`], so the
+/// retry only covers writers that do not use it, such as `cargo clean`.
+fn wait_for_file(path: &Path) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "library not built at {}; run `cargo build -p physis-ffi`",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    path.to_path_buf()
+}
+
+fn build_ffi_libraries(target: &Path) {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut build = Command::new(cargo);
     build
@@ -100,14 +175,13 @@ fn ensure_ffi_libraries() -> PathBuf {
         .arg("-p")
         .arg("physis-ffi")
         .current_dir(repo_root());
-    if is_release_profile(&target) {
+    if is_release_profile(target) {
         build.arg("--release");
     }
     let status = build
         .status()
         .expect("run cargo to build the FFI libraries");
     assert!(status.success(), "cargo build -p physis-ffi failed");
-    target
 }
 
 /// Whether `target` is the `release` profile directory.
@@ -118,19 +192,24 @@ fn is_release_profile(target: &Path) -> bool {
 /// Builds `physis` on demand so the CLI side of a comparison is the binary
 /// compiled from this checkout, not one installed elsewhere.
 fn ensure_cli_binary() -> PathBuf {
+    let target = target_dir();
     let name = if cfg!(windows) {
         "physis.exe"
     } else {
         "physis"
     };
-    let binary = target_dir().join(name);
+    let binary = target.join(name);
+    if binary.is_file() {
+        return binary;
+    }
+    let _lock = BuildLock::acquire(&target);
     if !binary.is_file() {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let mut build = Command::new(cargo);
         build
             .args(["build", "-p", "physis-cli"])
             .current_dir(repo_root());
-        if is_release_profile(&target_dir()) {
+        if is_release_profile(&target) {
             build.arg("--release");
         }
         let status = build
@@ -138,7 +217,7 @@ fn ensure_cli_binary() -> PathBuf {
             .expect("run cargo to build the physis binary");
         assert!(status.success(), "cargo build -p physis-cli failed");
     }
-    binary
+    wait_for_file(&binary)
 }
 
 /// Runs `physis run --json --backend cpu` on `path` and returns its report.
@@ -323,12 +402,7 @@ fn c_example_compiles_and_runs() {
         return;
     }
     let repo = repo_root();
-    let library = ensure_ffi_libraries().join(static_library_name());
-    assert!(
-        library.is_file(),
-        "static library not built at {}; run `cargo build -p physis-ffi`",
-        library.display()
-    );
+    let library = ensure_ffi_library(static_library_name());
     let out_dir = std::env::temp_dir().join(format!("physis-ffi-cc-{}", std::process::id()));
     fs::create_dir_all(&out_dir).expect("create the scratch directory");
     let binary = out_dir.join("physis-check");
@@ -388,12 +462,7 @@ fn python_demo_prints_drift_numbers() {
         return;
     }
     let repo = repo_root();
-    let shared = ensure_ffi_libraries().join(shared_library_name());
-    assert!(
-        shared.is_file(),
-        "shared library not built at {}; run `cargo build -p physis-ffi`",
-        shared.display()
-    );
+    let shared = ensure_ffi_library(shared_library_name());
     let output = Command::new("python3")
         .arg("-m")
         .arg("physis")
