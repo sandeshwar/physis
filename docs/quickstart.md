@@ -87,20 +87,22 @@ note: grid: the coupled flow path resolves the body with 4 cells across its diam
 note: advection uses the projected velocity; the declared initial velocity [0.0, 0.0] m/s only seeds the first step
 grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
-steps: 56
+steps: 51
 simulated seconds: 5.0
-max CFL: 0.3617091641010382
+max CFL: 0.01520894252047898
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.06748872158976624 m/s
-mean upward velocity above sphere: 2.2628739052520636e-5 m/s (48 cells)
-pressure CG iterations per step: mean 160.28571428571428, max 174
-max |div v| after projection: 5.05540054263065e-13 1/s
-max slip speed on body: 1.377899952062107e-70 m/s
+max velocity: 0.001975237404356006 m/s
+mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 160.2156862745098, max 174
+max |div v| after projection: 5.1799757788250494e-15 1/s
+max slip speed on body: 0.0 m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9961499165051 K
-water mean temperature: 293.15173711558884 K
-elapsed: 9.014874125 s
+sphere mean temperature: 598.9964007489493 K
+water mean temperature: 293.151736681535 K
+elapsed: 8.747465833 s
 ```
 
 The `elapsed` line is wall-clock time for parse, check, lowering and stepping,
@@ -122,7 +124,16 @@ and compares everything else.
   while the plume spins up.
 - `max velocity` and `mean upward velocity above sphere` are the peak face
   speed over the run and the mean cell-centred upward velocity in the column
-  above the body. The plume rises; the body's wake drives the peak.
+  above the body. The column is two body radii each side of the axis, so its
+  mean also averages the return flow that closes the circulation; it rises
+  here, but it understates the plume.
+- `peak upward velocity above sphere` is the fastest cell-centred upward
+  sample in that column and how far it sits off the body's axis, in body radii.
+  It is the number that describes the plume itself: it rises faster than the
+  column mean and its core sits over the body.
+- `return flow at the column edge` is the mean upward velocity over the outer
+  band of the column (`|x - x_c| >= 1.5R`) at the peak's height. A rising core
+  must be fed from somewhere, so this is negative.
 - `pressure CG iterations per step` reports the matrix-free projection's
   conjugate-gradient work; it is warm-started and preconditioned by an
   incomplete Cholesky factorisation.

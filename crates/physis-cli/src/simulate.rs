@@ -52,9 +52,21 @@ pub struct FlowOutcome {
     /// Largest face speed after any step, m/s.
     pub max_velocity: f64,
     /// Mean cell-centred upward velocity in the column above the body, m/s.
+    ///
+    /// The column is two body radii each side of the axis and one to four
+    /// radii above it, so it spans the rising core *and* the return flow that
+    /// closes the circulation. It is reported for continuity; the plume itself
+    /// is described by [`Self::plume_peak_velocity`].
     pub mean_upward_velocity: f64,
     /// Cells the plume average was taken over.
     pub plume_cells: usize,
+    /// Fastest cell-centred upward velocity in the column, m/s.
+    pub plume_peak_velocity: f64,
+    /// Distance of that peak from the body's axis, in m.
+    pub plume_peak_offset: f64,
+    /// Mean upward velocity over the outer band of the column at the height of
+    /// the peak, m/s; the return flow makes this negative.
+    pub plume_edge_velocity: f64,
     /// Mean conjugate-gradient iterations per pressure projection.
     pub mean_pressure_iterations: f64,
     /// Largest conjugate-gradient iteration count in one projection.
@@ -222,7 +234,7 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
 
     let sphere_mean = mean_temperature(&temperature, &config.sphere);
     let water_mean = mean_temperature(&temperature, &config.sphere.complement());
-    let (mean_upward_velocity, plume_cells) = plume_velocity(
+    let plume = plume_profile(
         &flow,
         &config.sphere,
         config.sphere_centre,
@@ -241,8 +253,11 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         reaction: None,
         flow: Some(FlowOutcome {
             max_velocity,
-            mean_upward_velocity,
-            plume_cells,
+            mean_upward_velocity: plume.mean,
+            plume_cells: plume.cells,
+            plume_peak_velocity: plume.peak,
+            plume_peak_offset: plume.peak_offset,
+            plume_edge_velocity: plume.edge,
             mean_pressure_iterations: if steps == 0 {
                 0.0
             } else {
@@ -255,37 +270,87 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
     })
 }
 
-/// Mean cell-centred upward velocity in the column of fluid above the body:
-/// `|x - x_c| < 2R` and `1R < y - y_c < 4R`, as in the flow plume test.
-fn plume_velocity(
+/// Vertical velocity in the column of fluid above the body.
+#[derive(Clone, Copy, Debug)]
+struct Plume {
+    /// Mean cell-centred upward velocity over the whole column, m/s.
+    mean: f64,
+    /// Number of cells in the column.
+    cells: usize,
+    /// Fastest cell-centred upward velocity in the column, m/s.
+    peak: f64,
+    /// Distance of the peak from the body's axis, in m.
+    peak_offset: f64,
+    /// Mean upward velocity over the column's outer band at the peak's row.
+    edge: f64,
+}
+
+/// Measures the column of fluid above the body: `|x - x_c| < 2R` and
+/// `1R < y - y_c < 4R`, as in the flow plume test.
+///
+/// The column is deliberately wide — two radii each side of the axis — so its
+/// mean carries both the rising core and the return flow that closes the
+/// circulation. The mean therefore understates a plume that is narrower than
+/// the column, and can even change sign, so the plume is also characterised
+/// where it actually is: the fastest upward sample (with how far it sits off
+/// the axis) and the outer band of that same row, which incompressibility
+/// forces downward.
+fn plume_profile(
     flow: &IncompressibleFlow,
     sphere: &Region,
     centre: [f64; 2],
     radius: f64,
-) -> (f64, usize) {
+) -> Plume {
     let grid = flow.grid();
     let mut sum = KahanSum::new();
-    let mut count = 0usize;
+    let mut cells = 0usize;
+    let mut peak = f64::NEG_INFINITY;
+    let mut peak_offset = f64::NAN;
+    let mut peak_row = 0usize;
+    let mut samples: Vec<(usize, f64, f64)> = Vec::new();
     for (i, j) in sphere.complement().cells() {
         let [x, y] = grid.cell_center(i, j);
-        if (x - centre[0]).abs() >= 2.0 * radius
-            || y <= centre[1] + radius
-            || y >= centre[1] + 4.0 * radius
-        {
+        let offset = (x - centre[0]).abs();
+        if offset >= 2.0 * radius || y <= centre[1] + radius || y >= centre[1] + 4.0 * radius {
             continue;
         }
         let upward = 0.5
             * (flow.velocity().y_at(i as isize, j as isize)
                 + flow.velocity().y_at(i as isize, j as isize + 1));
         sum.add(upward);
-        count += 1;
+        cells += 1;
+        samples.push((j, offset, upward));
+        if upward > peak {
+            peak = upward;
+            peak_offset = offset;
+            peak_row = j;
+        }
     }
-    let mean = if count == 0 {
-        f64::NAN
-    } else {
-        sum.value() / count as f64
-    };
-    (mean, count)
+    // Incompressibility forces the return flow down where the core rises, so
+    // the outer band of the peak's own row must carry a downward mean.
+    let mut edge = KahanSum::new();
+    let mut edge_cells = 0usize;
+    for (j, offset, upward) in &samples {
+        if *j == peak_row && *offset >= 1.5 * radius {
+            edge.add(*upward);
+            edge_cells += 1;
+        }
+    }
+    Plume {
+        mean: if cells == 0 {
+            f64::NAN
+        } else {
+            sum.value() / cells as f64
+        },
+        cells,
+        peak,
+        peak_offset,
+        edge: if edge_cells == 0 {
+            f64::NAN
+        } else {
+            edge.value() / edge_cells as f64
+        },
+    }
 }
 
 fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
@@ -625,8 +690,19 @@ impl Report<'_> {
         writeln!(f, "max velocity: {:?} m/s", flow.max_velocity)?;
         writeln!(
             f,
-            "mean upward velocity above sphere: {:?} m/s ({} cells)",
+            "mean upward velocity above sphere: {:?} m/s ({} cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)",
             flow.mean_upward_velocity, flow.plume_cells
+        )?;
+        writeln!(
+            f,
+            "peak upward velocity above sphere: {:?} m/s ({:.2} R off the axis)",
+            flow.plume_peak_velocity,
+            flow.plume_peak_offset / config.sphere_radius
+        )?;
+        writeln!(
+            f,
+            "return flow at the column edge: {:?} m/s (mean over |x - x_c| >= 1.5R at the peak's height)",
+            flow.plume_edge_velocity
         )?;
         writeln!(
             f,
@@ -777,6 +853,18 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
             out.push_str(&format!(
                 "  \"mean_upward_velocity_above_sphere\": {},\n",
                 json_number(flow.mean_upward_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"peak_upward_velocity_above_sphere\": {},\n",
+                json_number(flow.plume_peak_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"peak_upward_velocity_offset\": {},\n",
+                json_number(flow.plume_peak_offset)
+            ));
+            out.push_str(&format!(
+                "  \"return_flow_at_column_edge\": {},\n",
+                json_number(flow.plume_edge_velocity)
             ));
             out.push_str(&format!("  \"plume_cells\": {},\n", flow.plume_cells));
             out.push_str(&format!(

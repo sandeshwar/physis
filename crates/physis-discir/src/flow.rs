@@ -53,7 +53,7 @@ pub use brinkman::Brinkman;
 pub use buoyancy::Buoyancy;
 
 use crate::field::{FaceVector2D, Scalar2D};
-use crate::flux::AdvectionDiffusion;
+use crate::flux::{AdvectionDiffusion, AdvectionScheme};
 use crate::grid::{Grid2D, Region};
 use crate::timestep::CflControl;
 
@@ -413,9 +413,22 @@ impl IncompressibleFlow {
 
     /// The scalar transport model for advecting temperature with the current
     /// velocity, using the supplied diffusivity and capacity fields.
+    ///
+    /// Temperature is advected with monotone first-order upwind. The coupled
+    /// path carries a temperature discontinuity at every immersed body (a
+    /// 600 K solid against 293 K water), and the unlimited second-order
+    /// reconstruction extrapolates across that jump: it leaves fluid below
+    /// ambient beside the body. Buoyancy turns a temperature error into a
+    /// force, `a = -β (T - T_ref) g`, so a handful of kelvin of overshoot
+    /// becomes a flow several times stronger than the physical O(1 K) signal
+    /// and sets the direction of the velocity field. Upwind keeps an advected
+    /// face value a convex blend of the two cells it separates, so the
+    /// transported temperature — and with it the buoyant force — stays inside
+    /// the range of the known field.
     pub fn thermal_model(&self, capacity: &Scalar2D, diffusivity: &Scalar2D) -> AdvectionDiffusion {
         AdvectionDiffusion::from_fields(self.velocity.clone(), diffusivity.clone())
             .with_capacity(capacity.clone())
+            .with_scheme(AdvectionScheme::Upwind)
             .with_bounds(momentum::cell_bounds(self.config.bounds))
     }
 

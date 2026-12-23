@@ -89,6 +89,27 @@ fn value_after(text: &str, key: &str) -> f64 {
         .unwrap_or_else(|error| panic!("`{key}` is not a number in {line:?}: {error}"))
 }
 
+/// Parses the number that precedes `unit` inside the parenthesised note of a
+/// report line, e.g. `… m/s (0.75 R off the axis)`.
+fn parenthetical_number(text: &str, key: &str, unit: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let (_, note) = line
+        .split_once('(')
+        .unwrap_or_else(|| panic!("`{key}` line carries no note: {line}"));
+    let (value, _) = note
+        .split_once(unit)
+        .unwrap_or_else(|| panic!("`{key}` note has no `{unit}`: {line}"));
+    value
+        .split_whitespace()
+        .next()
+        .expect("a number before the unit")
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` note is not a number in {line:?}: {error}"))
+}
+
 fn relative_after(text: &str, key: &str) -> f64 {
     let line = text
         .lines()
@@ -188,7 +209,32 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
     let plume = value_after(&report, "mean upward velocity above sphere:");
     assert!(
         plume > 0.0,
-        "the buoyant plume above the sphere must rise, mean upward velocity {plume:e} m/s\n{report}"
+        "the buoyant plume above the sphere must rise. The column mean spans the rising core \
+         and the return flow that closes the circulation, so it understates the plume; a \
+         negative value here means the column is sinking, not that the sample is too wide. \
+         mean upward velocity {plume:e} m/s\n{report}"
+    );
+    // The column is four body radii wide, so the mean mixes the rising core
+    // with the return flow beside it. The plume itself is the fastest upward
+    // sample in that column, and incompressibility puts the return flow down
+    // at the column's outer edge on the same row.
+    let peak_up = value_after(&report, "peak upward velocity above sphere:");
+    assert!(
+        peak_up > 0.0 && peak_up >= 2.0 * plume,
+        "the plume core must rise faster than the column average it is diluted in: peak \
+         {peak_up:e} m/s vs mean {plume:e} m/s\n{report}"
+    );
+    let peak_offset = parenthetical_number(&report, "peak upward velocity above sphere:", "R");
+    assert!(
+        peak_offset < 1.0,
+        "the fastest upwelling must sit over the body, within one radius of its axis, not in \
+         a side lobe: peak at {peak_offset:.2} R off the axis\n{report}"
+    );
+    let edge = value_after(&report, "return flow at the column edge:");
+    assert!(
+        edge < 0.0,
+        "a rising core has to be fed from somewhere: the outer band of the column at the \
+         peak's height must carry downward return flow, got {edge:e} m/s\n{report}"
     );
     let peak = value_after(&report, "max velocity:");
     assert!(
@@ -214,7 +260,8 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
         "the report states the split order:\n{report}"
     );
     println!(
-        "plume {plume:e} m/s, peak {peak:e} m/s, div {divergence:e} 1/s, energy drift {drift:e}"
+        "plume mean {plume:e} m/s, peak {peak_up:e} m/s at {peak_offset:.2} R, edge {edge:e} m/s, \
+         max {peak:e} m/s, div {divergence:e} 1/s, energy drift {drift:e}"
     );
 
     let notes = stderr(&output);
