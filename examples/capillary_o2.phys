@@ -1,0 +1,22 @@
+// Vascular oxygenation and metabolism in living tissue (blueprint 5.4).
+domain Tissue : SoftVolume3D<mm> [adaptive: 5um..200um]
+domain Vessel : TubeNetwork3D<mm> embedded_in Tissue
+
+field O2_blood : Scalar<mol/m³> @Cell over Vessel
+field O2_tissue : Scalar<mol/m³> @Cell over Tissue
+field ATP : Scalar<mol/m³> @Cell over Tissue
+
+reaction AerobicRespiration over Tissue conserves atoms, energy {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+    rate : michaelis_menten(Vmax: 1.2<mol/(m³*s)>, Km: 0.015<mol/m³>, substrate: O2_tissue)
+}
+
+couple CapillaryWall on M = ∂(Vessel ∩ Tissue) {
+    // Permeability-driven diffusive flux across the endothelial membrane.
+    flux(O2)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
+}
+
+solve TissueMetabolism for 60.0<s> {
+    surrogate AerobicRespiration via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    target : gpu_auto(precision: f32)
+}

@@ -1,12 +1,1251 @@
-use crate::ParseError;
-use crate::ast::Item;
+//! Recursive-descent parser for Physis source.
+//!
+//! The parser is deliberately tolerant: a broken declaration records a
+//! [`ParseError`] and resynchronises at the next top-level keyword so a file
+//! with several mistakes reports all of them in one pass.
+
+use crate::ast::{
+    Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
+    Expr, Field, FieldType, Item, Law, Material, Member, Param, Population, Reaction, Solve,
+    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+};
+use crate::lexer::{self, Token, TokenKind};
+use crate::{ParseError, Span};
+
+// Binding powers. Higher binds tighter.
+const P_OR: u8 = 1;
+const P_AND: u8 = 2;
+const P_CMP: u8 = 3;
+const P_RANGE: u8 = 4;
+const P_ADD: u8 = 5;
+const P_MUL: u8 = 6;
+const P_UNARY: u8 = 7;
+const P_POW: u8 = 8;
 
 /// Parses a complete Physis module.
 ///
 /// All errors are collected so the caller can report every syntax problem in
 /// one pass rather than stopping at the first.
 pub fn parse(source: &str) -> Result<Vec<Item>, Vec<ParseError>> {
-    // TODO(stage1): recursive-descent parser over the lexer's token stream.
-    let _ = source;
-    unimplemented!("Physis parser")
+    let (tokens, lex_errors) = lexer::lex(source);
+    let mut parser = Parser::new(source, tokens);
+    parser.errors.extend(lex_errors);
+
+    let mut items = Vec::new();
+    while !parser.check(&TokenKind::Eof) {
+        match parser.parse_item() {
+            Ok(item) => items.push(item),
+            Err(error) => {
+                parser.errors.push(error);
+                parser.synchronize_item();
+            }
+        }
+    }
+
+    if parser.errors.is_empty() {
+        Ok(items)
+    } else {
+        Err(parser.errors)
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    prev_end: usize,
+    last_span: Span,
+    errors: Vec<ParseError>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, tokens: Vec<Token>) -> Self {
+        Self {
+            source,
+            tokens,
+            pos: 0,
+            prev_end: 0,
+            last_span: Span::new(0, 0),
+            errors: Vec::new(),
+        }
+    }
+
+    // ----- token helpers -------------------------------------------------
+
+    fn peek(&self) -> &Token {
+        let index = self.pos.min(self.tokens.len().saturating_sub(1));
+        match self.tokens.get(index) {
+            Some(token) => token,
+            None => &EOF_TOKEN,
+        }
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.peek().kind
+    }
+
+    fn peek_n(&self, n: usize) -> &TokenKind {
+        let index = (self.pos + n).min(self.tokens.len().saturating_sub(1));
+        match self.tokens.get(index) {
+            Some(token) => &token.kind,
+            None => &TokenKind::Eof,
+        }
+    }
+
+    fn bump(&mut self) -> Token {
+        let index = self.pos;
+        let token = match self.tokens.get(index) {
+            Some(token) => token.clone(),
+            None => EOF_TOKEN.clone(),
+        };
+        if index + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        self.prev_end = token.span.end;
+        self.last_span = token.span;
+        token
+    }
+
+    fn check(&self, kind: &TokenKind) -> bool {
+        self.peek_kind() == kind
+    }
+
+    fn eat(&mut self, kind: &TokenKind) -> bool {
+        if self.check(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_word(&self, word: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(text) if text == word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.check_word(word) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, kind: &TokenKind, what: &str) -> Result<Token, ParseError> {
+        if self.check(kind) {
+            Ok(self.bump())
+        } else {
+            Err(self.error_here(format!("expected {what}")))
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<Token, ParseError> {
+        if self.check_word(word) {
+            Ok(self.bump())
+        } else {
+            Err(self.error_here(format!("expected `{word}`")))
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<String, ParseError> {
+        match self.peek_kind().clone() {
+            TokenKind::Ident(name) => {
+                self.bump();
+                Ok(name)
+            }
+            _ => Err(self.error_here(format!("expected {what}"))),
+        }
+    }
+
+    fn error_at(&self, span: Span, message: impl Into<String>) -> ParseError {
+        ParseError {
+            span,
+            message: message.into(),
+        }
+    }
+
+    fn error_here(&self, message: impl Into<String>) -> ParseError {
+        let span = if self.check(&TokenKind::Eof) && self.last_span.start < self.last_span.end {
+            self.last_span
+        } else {
+            self.peek().span
+        };
+        self.error_at(span, message)
+    }
+
+    fn is_adjacent(&self) -> bool {
+        self.peek().span.start == self.prev_end
+    }
+
+    fn at_eof(&self) -> bool {
+        self.check(&TokenKind::Eof)
+    }
+
+    // ----- error recovery ------------------------------------------------
+
+    fn synchronize_item(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.peek_kind().clone() {
+                TokenKind::Eof => return,
+                TokenKind::Ident(word) if depth == 0 && is_item_start(&word) => return,
+                TokenKind::LBrace => {
+                    depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    depth = (depth - 1).max(0);
+                    self.bump();
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn recover_statement(&mut self) {
+        loop {
+            match self.peek_kind() {
+                TokenKind::Eof | TokenKind::RBrace | TokenKind::Semicolon => return,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    // ----- items ---------------------------------------------------------
+
+    fn parse_item(&mut self) -> Result<Item, ParseError> {
+        let word = match self.peek_kind().clone() {
+            TokenKind::Ident(word) => word,
+            _ => return Err(self.error_here("expected a declaration")),
+        };
+        match word.as_str() {
+            "domain" => self.parse_domain().map(Item::Domain),
+            "material" => self.parse_material().map(Item::Material),
+            "species" => self.parse_species().map(Item::Species),
+            "field" => self.parse_field().map(Item::Field),
+            "body" => self.parse_body().map(Item::Body),
+            "population" => self.parse_population().map(Item::Population),
+            "law" => self.parse_law().map(Item::Law),
+            "reaction" => self.parse_reaction().map(Item::Reaction),
+            "couple" => self.parse_couple().map(Item::Couple),
+            "solve" => self.parse_solve().map(Item::Solve),
+            other => Err(self.error_here(format!("unknown declaration `{other}`"))),
+        }
+    }
+
+    fn parse_domain(&mut self) -> Result<Domain, ParseError> {
+        self.expect_word("domain")?;
+        let name = self.expect_ident("a domain name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let ty = self.parse_type_ref()?;
+        let embedded_in = if self.eat_word("embedded_in") {
+            Some(self.expect_ident("an embedding domain")?)
+        } else {
+            None
+        };
+        let attributes = self.parse_attributes()?;
+        Ok(Domain {
+            name,
+            ty,
+            embedded_in,
+            attributes,
+        })
+    }
+
+    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ParseError> {
+        let mut attributes = Vec::new();
+        if !self.eat(&TokenKind::LBracket) {
+            return Ok(attributes);
+        }
+        while !self.check(&TokenKind::RBracket) && !self.at_eof() {
+            let name = self.expect_ident("an attribute name")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let value = self.parse_expr()?;
+            attributes.push(Attribute { name, value });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        Ok(attributes)
+    }
+
+    fn parse_material(&mut self) -> Result<Material, ParseError> {
+        self.expect_word("material")?;
+        let name = self.expect_ident("a material name")?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let entries = self.parse_bindings()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Material { name, entries })
+    }
+
+    fn parse_bindings(&mut self) -> Result<Vec<Binding>, ParseError> {
+        let mut entries = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let name = self.expect_ident("a field name")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let value = self.parse_expr()?;
+            entries.push(Binding { name, value });
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
+        Ok(entries)
+    }
+
+    fn parse_species(&mut self) -> Result<Species, ParseError> {
+        self.expect_word("species")?;
+        let name = self.expect_ident("a species name")?;
+        let mut relation = None;
+        let mut domain = None;
+        if self.check_word("in") || self.check_word("over") {
+            if let TokenKind::Ident(word) = self.peek_kind().clone() {
+                relation = Some(word);
+            }
+            self.bump();
+            domain = Some(self.expect_ident("a domain name")?);
+        }
+        let entries = if self.eat(&TokenKind::LBrace) {
+            let entries = self.parse_bindings()?;
+            self.expect(&TokenKind::RBrace, "`}`")?;
+            entries
+        } else {
+            Vec::new()
+        };
+        Ok(Species {
+            name,
+            relation,
+            domain,
+            entries,
+        })
+    }
+
+    fn parse_field(&mut self) -> Result<Field, ParseError> {
+        self.expect_word("field")?;
+        self.parse_field_body()
+    }
+
+    fn parse_field_body(&mut self) -> Result<Field, ParseError> {
+        let name = self.expect_ident("a field name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let ty = self.parse_field_type()?;
+        let over = if self.eat_word("over") {
+            Some(self.expect_ident("a domain name")?)
+        } else {
+            None
+        };
+        let init = if self.eat(&TokenKind::Eq) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Field {
+            name,
+            ty,
+            over,
+            init,
+        })
+    }
+
+    fn parse_field_type(&mut self) -> Result<FieldType, ParseError> {
+        let name = self.expect_ident("a field type")?;
+        let unit = if self.check(&TokenKind::Lt) {
+            Some(self.parse_dimension_literal()?)
+        } else {
+            None
+        };
+        let marker = if self.eat(&TokenKind::At) {
+            Some(self.expect_ident("a topological marker")?)
+        } else {
+            None
+        };
+        Ok(FieldType { name, unit, marker })
+    }
+
+    fn parse_type_ref(&mut self) -> Result<TypeRef, ParseError> {
+        let name = self.expect_ident("a type name")?;
+        let arg = if self.check(&TokenKind::Lt) {
+            Some(self.parse_dimension_literal()?.text)
+        } else {
+            None
+        };
+        Ok(TypeRef { name, arg })
+    }
+
+    fn parse_body(&mut self) -> Result<Body, ParseError> {
+        self.expect_word("body")?;
+        let name = self.expect_ident("a body name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let ty = self.parse_type_ref()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let entries = self.parse_members()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Body { name, ty, entries })
+    }
+
+    fn parse_population(&mut self) -> Result<Population, ParseError> {
+        self.expect_word("population")?;
+        let name = self.expect_ident("a population name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let ty = self.parse_type_ref()?;
+        let over = if self.eat_word("over") {
+            Some(self.expect_ident("a domain name")?)
+        } else {
+            None
+        };
+        let entries = if self.eat(&TokenKind::LBrace) {
+            let entries = self.parse_members()?;
+            self.expect(&TokenKind::RBrace, "`}`")?;
+            entries
+        } else {
+            Vec::new()
+        };
+        Ok(Population {
+            name,
+            ty,
+            over,
+            entries,
+        })
+    }
+
+    fn parse_members(&mut self) -> Result<Vec<Member>, ParseError> {
+        let mut entries = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.check_word("field") {
+                entries.push(Member::Field(self.parse_field()?));
+            } else {
+                let name = self.expect_ident("a property name")?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let value = self.parse_expr()?;
+                entries.push(Member::Property(Binding { name, value }));
+            }
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
+        Ok(entries)
+    }
+
+    fn parse_law(&mut self) -> Result<Law, ParseError> {
+        self.expect_word("law")?;
+        let name = self.expect_ident("a law name")?;
+        let params = self.parse_params()?;
+        let over = if self.eat_word("over") {
+            Some(self.parse_domain_set()?)
+        } else {
+            None
+        };
+        let conserves = if self.eat_word("conserves") {
+            self.parse_name_list()?
+        } else {
+            Vec::new()
+        };
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let body = self.parse_statements()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Law {
+            name,
+            params,
+            over,
+            conserves,
+            body,
+        })
+    }
+
+    fn parse_params(&mut self) -> Result<Vec<Param>, ParseError> {
+        let mut params = Vec::new();
+        if !self.eat(&TokenKind::LParen) {
+            return Ok(params);
+        }
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let name = self.expect_ident("a parameter name")?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let ty = self.parse_type_ref()?;
+            params.push(Param { name, ty });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(params)
+    }
+
+    fn parse_name_list(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut names = vec![self.expect_ident("a conserved quantity")?];
+        while self.eat(&TokenKind::Comma) {
+            if self.check(&TokenKind::LBrace) {
+                break;
+            }
+            names.push(self.expect_ident("a conserved quantity")?);
+        }
+        Ok(names)
+    }
+
+    fn parse_statements(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        let mut body = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            match self.parse_statement() {
+                Ok(stmt) => body.push(stmt),
+                Err(error) => {
+                    self.errors.push(error);
+                    self.recover_statement();
+                }
+            }
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
+        Ok(body)
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+        if self.eat_word("let") {
+            let name = self.expect_ident("a binding name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type_ref()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Eq, "`=`")?;
+            let value = self.parse_expr()?;
+            return Ok(Stmt::Let { name, ty, value });
+        }
+
+        let lhs = self.parse_expr_bp(P_CMP + 1)?;
+        match self.peek_kind().clone() {
+            TokenKind::EqEq | TokenKind::Equiv => {
+                self.bump();
+                let rhs = self.parse_expr()?;
+                Ok(Stmt::Equation { lhs, rhs })
+            }
+            TokenKind::Eq => {
+                self.bump();
+                let value = self.parse_expr()?;
+                Ok(Stmt::Assign {
+                    target: lhs,
+                    op: AssignOp::Set,
+                    value,
+                })
+            }
+            TokenKind::PlusEq => {
+                self.bump();
+                let value = self.parse_expr()?;
+                Ok(Stmt::Assign {
+                    target: lhs,
+                    op: AssignOp::Add,
+                    value,
+                })
+            }
+            TokenKind::MinusEq => {
+                self.bump();
+                let value = self.parse_expr()?;
+                Ok(Stmt::Assign {
+                    target: lhs,
+                    op: AssignOp::Sub,
+                    value,
+                })
+            }
+            _ => Err(self.error_here("expected `==` or an assignment")),
+        }
+    }
+
+    fn parse_reaction(&mut self) -> Result<Reaction, ParseError> {
+        self.expect_word("reaction")?;
+        let name = self.expect_ident("a reaction name")?;
+        let over = if self.eat_word("over") {
+            Some(self.parse_domain_set()?)
+        } else {
+            None
+        };
+        let conserves = if self.eat_word("conserves") {
+            self.parse_name_list()?
+        } else {
+            Vec::new()
+        };
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let (reactants, products) = self.parse_stoichiometry()?;
+        let entries = self.parse_bindings()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Reaction {
+            name,
+            over,
+            conserves,
+            reactants,
+            products,
+            entries,
+        })
+    }
+
+    fn parse_stoichiometry(&mut self) -> Result<(Vec<StoichTerm>, Vec<StoichTerm>), ParseError> {
+        let mut reactants = vec![self.parse_stoich_term()?];
+        while self.eat(&TokenKind::Plus) {
+            reactants.push(self.parse_stoich_term()?);
+        }
+        self.expect(&TokenKind::Arrow, "`->`")?;
+        let mut products = vec![self.parse_stoich_term()?];
+        while self.eat(&TokenKind::Plus) {
+            products.push(self.parse_stoich_term()?);
+        }
+        Ok((reactants, products))
+    }
+
+    fn parse_stoich_term(&mut self) -> Result<StoichTerm, ParseError> {
+        let coefficient = match self.peek_kind().clone() {
+            TokenKind::Number(value) => {
+                self.bump();
+                Some(value)
+            }
+            _ => None,
+        };
+        let species = self.expect_ident("a species name")?;
+        Ok(StoichTerm {
+            coefficient,
+            species,
+        })
+    }
+
+    fn parse_couple(&mut self) -> Result<Couple, ParseError> {
+        self.expect_word("couple")?;
+        let name = self.expect_ident("a coupling name")?;
+        self.expect_word("on")?;
+        let surface = self.expect_ident("a surface name")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let on = self.parse_domain_set()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let body = self.parse_statements()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Couple {
+            name,
+            surface,
+            on,
+            body,
+        })
+    }
+
+    fn parse_solve(&mut self) -> Result<Solve, ParseError> {
+        self.expect_word("solve")?;
+        let name = self.expect_ident("a solve block name")?;
+        self.expect_word("for")?;
+        let horizon = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut clauses = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            clauses.push(self.parse_solve_clause()?);
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Solve {
+            name,
+            horizon,
+            clauses,
+        })
+    }
+
+    fn parse_solve_clause(&mut self) -> Result<SolveClause, ParseError> {
+        if self.eat_word("refine") {
+            let target = self.expect_ident("a refinement target")?;
+            self.expect_word("where")?;
+            let condition = self.parse_expr()?;
+            return Ok(SolveClause::Refine { target, condition });
+        }
+        if self.eat_word("surrogate") {
+            let target = self.expect_ident("a surrogate target")?;
+            self.expect_word("via")?;
+            let via = self.parse_expr()?;
+            return Ok(SolveClause::Surrogate { target, via });
+        }
+        let name = self.expect_ident("a solve setting")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let value = self.parse_expr()?;
+        Ok(SolveClause::Setting { name, value })
+    }
+
+    // ----- domain sets ---------------------------------------------------
+
+    fn parse_domain_set(&mut self) -> Result<DomainSet, ParseError> {
+        let mut lhs = self.parse_domain_union()?;
+        while self.eat(&TokenKind::Backslash) {
+            let rhs = self.parse_domain_union()?;
+            lhs = DomainSet::Diff(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_domain_union(&mut self) -> Result<DomainSet, ParseError> {
+        let mut lhs = self.parse_domain_atom()?;
+        loop {
+            if self.eat(&TokenKind::Inter) {
+                let rhs = self.parse_domain_atom()?;
+                lhs = DomainSet::Inter(Box::new(lhs), Box::new(rhs));
+            } else if self.eat(&TokenKind::Union) {
+                let rhs = self.parse_domain_atom()?;
+                lhs = DomainSet::Union(Box::new(lhs), Box::new(rhs));
+            } else {
+                return Ok(lhs);
+            }
+        }
+    }
+
+    fn parse_domain_atom(&mut self) -> Result<DomainSet, ParseError> {
+        if self.eat(&TokenKind::Partial) {
+            let inner = self.parse_domain_atom()?;
+            return Ok(DomainSet::Boundary(Box::new(inner)));
+        }
+        if self.eat(&TokenKind::LParen) {
+            let inner = self.parse_domain_set()?;
+            self.expect(&TokenKind::RParen, "`)`")?;
+            return Ok(inner);
+        }
+        let name = self.expect_ident("a domain name")?;
+        Ok(DomainSet::Name(name))
+    }
+
+    // ----- dimensions ----------------------------------------------------
+
+    fn parse_dimension_literal(&mut self) -> Result<Dimension, ParseError> {
+        let open = self.expect(&TokenKind::Lt, "`<` starting a dimension")?;
+        let mut depth = 0i32;
+        loop {
+            match self.peek_kind().clone() {
+                TokenKind::Eof
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Semicolon => {
+                    return Err(self.error_at(open.span, "unterminated dimension literal"));
+                }
+                TokenKind::LParen => {
+                    depth += 1;
+                    self.bump();
+                }
+                TokenKind::RParen => {
+                    depth -= 1;
+                    self.bump();
+                }
+                TokenKind::Gt if depth == 0 => {
+                    let close = self.bump();
+                    let text = self
+                        .source
+                        .get(open.span.end..close.span.start)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if text.is_empty() {
+                        return Err(self.error_at(open.span, "empty dimension literal"));
+                    }
+                    return Ok(Dimension::new(text));
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    // ----- expressions ---------------------------------------------------
+
+    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.parse_expr_bp(0)
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_prefix()?;
+        while let Some((op, bp, right_assoc)) = self.peek_infix() {
+            if bp < min_bp {
+                break;
+            }
+            self.bump();
+            let next_bp = if right_assoc { bp } else { bp + 1 };
+            let rhs = self.parse_expr_bp(next_bp)?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn peek_infix(&self) -> Option<(BinOp, u8, bool)> {
+        let info = match self.peek_kind() {
+            TokenKind::BarBar => (BinOp::Or, P_OR, false),
+            TokenKind::AmpAmp => (BinOp::And, P_AND, false),
+            TokenKind::EqEq | TokenKind::Equiv => (BinOp::Eq, P_CMP, false),
+            TokenKind::NotEq => (BinOp::Ne, P_CMP, false),
+            TokenKind::Lt => (BinOp::Lt, P_CMP, false),
+            TokenKind::Le => (BinOp::Le, P_CMP, false),
+            TokenKind::Gt => (BinOp::Gt, P_CMP, false),
+            TokenKind::Ge => (BinOp::Ge, P_CMP, false),
+            TokenKind::DotDot => (BinOp::Range, P_RANGE, false),
+            TokenKind::Plus => (BinOp::Add, P_ADD, false),
+            TokenKind::Minus => (BinOp::Sub, P_ADD, false),
+            TokenKind::Star => (BinOp::Mul, P_MUL, false),
+            TokenKind::Slash => (BinOp::Div, P_MUL, false),
+            TokenKind::MiddleDot => (BinOp::Dot, P_MUL, false),
+            TokenKind::Times => (BinOp::Cross, P_MUL, false),
+            TokenKind::Caret => (BinOp::Pow, P_POW, true),
+            _ => return None,
+        };
+        Some(info)
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
+        match self.peek_kind().clone() {
+            TokenKind::Minus => {
+                self.bump();
+                let expr = self.parse_expr_bp(P_UNARY)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(expr),
+                })
+            }
+            TokenKind::Plus => {
+                self.bump();
+                let expr = self.parse_expr_bp(P_UNARY)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Pos,
+                    expr: Box::new(expr),
+                })
+            }
+            TokenKind::Bang => {
+                self.bump();
+                let expr = self.parse_expr_bp(P_UNARY)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                })
+            }
+            TokenKind::Nabla => self.parse_nabla(),
+            TokenKind::Partial => self.parse_partial(),
+            TokenKind::Integral => self.parse_integral(),
+            TokenKind::Bar => {
+                self.bump();
+                let expr = self.parse_expr()?;
+                self.expect(&TokenKind::Bar, "`|`")?;
+                Ok(Expr::Abs(Box::new(expr)))
+            }
+            TokenKind::Ident(word) if word == "where" => {
+                self.bump();
+                let expr = self.parse_expr_bp(P_OR)?;
+                Ok(Expr::Where(Box::new(expr)))
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_nabla(&mut self) -> Result<Expr, ParseError> {
+        self.bump();
+        if self.eat(&TokenKind::MiddleDot) {
+            let expr = self.parse_expr_bp(P_UNARY)?;
+            return Ok(Expr::Divergence(Box::new(expr)));
+        }
+        if self.eat(&TokenKind::Times) {
+            let expr = self.parse_expr_bp(P_UNARY)?;
+            return Ok(Expr::Curl(Box::new(expr)));
+        }
+        if !self.starts_primary() {
+            return Ok(Expr::GradOp);
+        }
+        let expr = self.parse_expr_bp(P_UNARY)?;
+        Ok(Expr::Grad(Box::new(expr)))
+    }
+
+    fn parse_partial(&mut self) -> Result<Expr, ParseError> {
+        self.bump();
+        if self.eat(&TokenKind::Slash) {
+            self.expect(&TokenKind::Partial, "`∂`")?;
+            let var = self.expect_ident("a derivative variable")?;
+            if !self.starts_primary() {
+                return Err(self.error_here("expected an expression after `∂/∂`"));
+            }
+            let expr = self.parse_expr_bp(P_UNARY)?;
+            return Ok(Expr::Partial {
+                var,
+                expr: Box::new(expr),
+            });
+        }
+        let numerator = self.parse_expr_bp(P_UNARY)?;
+        self.expect(&TokenKind::Slash, "`/`")?;
+        self.expect(&TokenKind::Partial, "`∂`")?;
+        let var = self.expect_ident("a derivative variable")?;
+        Ok(Expr::Partial {
+            var,
+            expr: Box::new(numerator),
+        })
+    }
+
+    fn parse_integral(&mut self) -> Result<Expr, ParseError> {
+        self.bump();
+        let surface = match self.peek_kind().clone() {
+            TokenKind::Ident(name) if name.starts_with('_') && name.len() > 1 => {
+                self.bump();
+                Some(name[1..].to_string())
+            }
+            TokenKind::Ident(name) if name == "_" => {
+                self.bump();
+                Some(self.expect_ident("a surface name")?)
+            }
+            _ => None,
+        };
+        let integrand = self.parse_expr()?;
+        let measure = match self.peek_kind().clone() {
+            TokenKind::Ident(name) if is_measure(&name) => {
+                self.bump();
+                Some(name)
+            }
+            _ => None,
+        };
+        Ok(Expr::Integral {
+            surface,
+            integrand: Box::new(integrand),
+            measure,
+        })
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.eat(&TokenKind::Dot) {
+                let name = self.expect_ident("a member name")?;
+                expr = Expr::Member {
+                    base: Box::new(expr),
+                    name,
+                };
+                continue;
+            }
+            if self.check(&TokenKind::LParen) && self.is_adjacent() {
+                let args = self.parse_call_args()?;
+                expr = reshape_call(expr, args);
+                continue;
+            }
+            if self.check(&TokenKind::Bar)
+                && let Some((consume, surface)) = self.restriction_surface()
+            {
+                self.bump();
+                for _ in 0..consume {
+                    self.bump();
+                }
+                expr = Expr::Restrict {
+                    base: Box::new(expr),
+                    surface,
+                };
+                continue;
+            }
+            return Ok(expr);
+        }
+    }
+
+    fn restriction_surface(&self) -> Option<(usize, String)> {
+        match self.peek_n(1) {
+            TokenKind::Ident(name) if name.starts_with('_') && name.len() > 1 => {
+                Some((1, name[1..].to_string()))
+            }
+            TokenKind::Ident(name) if name == "_" => match self.peek_n(2) {
+                TokenKind::Ident(surface) => Some((2, surface.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<Argument>, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut args = Vec::new();
+        if self.eat(&TokenKind::RParen) {
+            return Ok(args);
+        }
+        loop {
+            if self.check(&TokenKind::RParen) || self.at_eof() {
+                break;
+            }
+            let named = matches!(
+                (self.peek_kind(), self.peek_n(1)),
+                (TokenKind::Ident(_), TokenKind::Colon)
+            );
+            if named {
+                let name = self.expect_ident("an argument name")?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let value = self.parse_expr()?;
+                args.push(Argument::Named { name, value });
+            } else {
+                let value = self.parse_expr()?;
+                args.push(Argument::Positional(value));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        match self.peek_kind().clone() {
+            TokenKind::Number(text) => {
+                self.bump();
+                let mut expr = Expr::Number(text);
+                if let Some(unit) = self.parse_quantity_suffix()? {
+                    expr = Expr::Quantity {
+                        value: Box::new(expr),
+                        unit,
+                    };
+                }
+                Ok(expr)
+            }
+            TokenKind::Str(text) => {
+                self.bump();
+                Ok(Expr::String(text))
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                self.parse_word_primary(name)
+            }
+            TokenKind::LParen => self.parse_group_or_tuple(),
+            _ => Err(self.error_here("expected an expression")),
+        }
+    }
+
+    fn parse_word_primary(&mut self, name: String) -> Result<Expr, ParseError> {
+        if name == "true" {
+            return Ok(Expr::Bool(true));
+        }
+        if name == "false" {
+            return Ok(Expr::Bool(false));
+        }
+        if self.is_ascii_derivative(&name) {
+            return self.parse_ascii_derivative(&name);
+        }
+        if name.len() > 1
+            && name.starts_with('D')
+            && self.check(&TokenKind::Slash)
+            && matches!(self.peek_n(1), TokenKind::Ident(word) if word == "Dt")
+        {
+            self.bump();
+            self.bump();
+            let inner = name.get(1..).unwrap_or_default().to_string();
+            return Ok(Expr::MaterialDerivative(Box::new(Expr::Ident(inner))));
+        }
+        Ok(Expr::Ident(name))
+    }
+
+    fn is_ascii_derivative(&self, name: &str) -> bool {
+        let expected = match name {
+            "d" => "dt",
+            "D" => "Dt",
+            _ => return false,
+        };
+        self.check(&TokenKind::Slash)
+            && matches!(self.peek_n(1), TokenKind::Ident(word) if word == expected)
+            && matches!(self.peek_n(2), TokenKind::LParen)
+    }
+
+    fn parse_ascii_derivative(&mut self, name: &str) -> Result<Expr, ParseError> {
+        self.bump();
+        self.bump();
+        let args = self.parse_call_args()?;
+        let expr = single_positional(args)
+            .ok_or_else(|| self.error_here("derivative takes exactly one argument"))?;
+        if name == "d" {
+            Ok(Expr::Partial {
+                var: "t".to_string(),
+                expr: Box::new(expr),
+            })
+        } else {
+            Ok(Expr::MaterialDerivative(Box::new(expr)))
+        }
+    }
+
+    fn parse_group_or_tuple(&mut self) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        if self.eat(&TokenKind::RParen) {
+            return Ok(Expr::Tuple(Vec::new()));
+        }
+        let first = self.parse_expr()?;
+        let mut grouped = false;
+        let mut expr = if self.eat(&TokenKind::Comma) {
+            let mut items = vec![first];
+            while !self.check(&TokenKind::RParen) && !self.at_eof() {
+                items.push(self.parse_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            Expr::Tuple(items)
+        } else {
+            grouped = true;
+            first
+        };
+        self.expect(&TokenKind::RParen, "`)`")?;
+
+        if let Some(unit) = self.parse_bracket_unit_suffix()? {
+            expr = Expr::Quantity {
+                value: Box::new(expr),
+                unit,
+            };
+        }
+
+        if grouped && is_advection_group(&expr) && self.starts_primary() {
+            let rhs = self.parse_expr_bp(P_UNARY)?;
+            expr = Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_quantity_suffix(&mut self) -> Result<Option<Dimension>, ParseError> {
+        if let Some(unit) = self.parse_bracket_unit_suffix()? {
+            return Ok(Some(unit));
+        }
+        if self.is_adjacent()
+            && let TokenKind::Ident(name) = self.peek_kind().clone()
+            && is_bare_unit(&name)
+        {
+            self.bump();
+            return Ok(Some(Dimension::new(name)));
+        }
+        Ok(None)
+    }
+
+    fn parse_bracket_unit_suffix(&mut self) -> Result<Option<Dimension>, ParseError> {
+        if self.check(&TokenKind::Lt) && self.is_adjacent() {
+            return self.parse_dimension_literal().map(Some);
+        }
+        Ok(None)
+    }
+
+    fn starts_primary(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Ident(_)
+                | TokenKind::Number(_)
+                | TokenKind::Str(_)
+                | TokenKind::LParen
+                | TokenKind::Nabla
+                | TokenKind::Partial
+                | TokenKind::Integral
+                | TokenKind::Bar
+        )
+    }
+}
+
+const EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: Span { start: 0, end: 0 },
+};
+
+fn is_item_start(word: &str) -> bool {
+    matches!(
+        word,
+        "domain"
+            | "material"
+            | "species"
+            | "field"
+            | "body"
+            | "population"
+            | "law"
+            | "reaction"
+            | "couple"
+            | "solve"
+    )
+}
+
+fn is_measure(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('d')) && chars.next().is_some()
+}
+
+fn is_bare_unit(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if !name.chars().next().is_some_and(char::is_alphabetic) {
+        return false;
+    }
+    if !name.chars().all(char::is_alphanumeric) {
+        return false;
+    }
+    !matches!(
+        name,
+        "in" | "over"
+            | "where"
+            | "conserves"
+            | "on"
+            | "for"
+            | "via"
+            | "refine"
+            | "surrogate"
+            | "embedded_in"
+            | "true"
+            | "false"
+    )
+}
+
+fn is_advection_group(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Binary {
+            op: BinOp::Dot,
+            rhs,
+            ..
+        } if matches!(rhs.as_ref(), Expr::GradOp)
+    ) || matches!(expr, Expr::GradOp)
+}
+
+fn single_positional(args: Vec<Argument>) -> Option<Expr> {
+    let mut exprs = Vec::new();
+    for arg in args {
+        match arg {
+            Argument::Positional(expr) => exprs.push(expr),
+            Argument::Named { .. } => return None,
+        }
+    }
+    if exprs.len() == 1 { exprs.pop() } else { None }
+}
+
+fn reshape_call(callee: Expr, args: Vec<Argument>) -> Expr {
+    if let Expr::Ident(name) = &callee {
+        let mut positional = Vec::new();
+        let mut all_positional = true;
+        for arg in &args {
+            match arg {
+                Argument::Positional(expr) => positional.push(expr),
+                Argument::Named { .. } => {
+                    all_positional = false;
+                    break;
+                }
+            }
+        }
+        if all_positional {
+            match (name.as_str(), positional.len()) {
+                ("grad", 1) => return Expr::Grad(Box::new(positional[0].clone())),
+                ("div", 1) => return Expr::Divergence(Box::new(positional[0].clone())),
+                ("curl", 1) => return Expr::Curl(Box::new(positional[0].clone())),
+                ("dot", 2) => {
+                    return Expr::Binary {
+                        op: BinOp::Dot,
+                        lhs: Box::new(positional[0].clone()),
+                        rhs: Box::new(positional[1].clone()),
+                    };
+                }
+                ("cross", 2) => {
+                    return Expr::Binary {
+                        op: BinOp::Cross,
+                        lhs: Box::new(positional[0].clone()),
+                        rhs: Box::new(positional[1].clone()),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    Expr::Call {
+        callee: Box::new(callee),
+        args,
+    }
 }

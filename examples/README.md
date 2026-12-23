@@ -5,13 +5,12 @@ reference programs are defined in section 5 of the blueprint: the hot steel
 sphere cooling in a water tank (fluid, rigid-body and thermal coupling) and
 vascular oxygenation in living tissue (reaction and membrane coupling).
 
-Nothing runs yet. The lexer and parser land first, then `physis check` and
-`physis fmt` are wired to these files as fixtures.
+Both files parse with `physis check` and round-trip through `physis fmt`.
 
-## Planned files
+## Files
 
-- `hot_sphere.physis` — Example A from the blueprint
-- `tissue_oxygen.physis` — Example B from the blueprint
+- `hot_sphere_2d.phys` — Example A from the blueprint, reduced to 2D
+- `capillary_o2.phys` — Example B from the blueprint
 
 Examples may not use constructs that the current parser does not accept; each
 example is added alongside the feature it demonstrates.
