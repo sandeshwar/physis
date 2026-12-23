@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{
-    AdvectionDiffusion, Bc, Bounds, CflControl, ConservationLedger, ConservationReport,
-    FluxBalance, KahanSum, Region, Scalar2D, TimeScheme,
+    AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, ConservationLedger,
+    ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance, KahanSum, Region,
+    Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
-use crate::lower::{Config, FlowThermalConfig, ReactionConfig, ThermalConfig};
+use crate::lower::{Config, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig};
 
 /// The operator split the coupled thermal–flow path applies each step.
 pub const FLOW_SPLIT: &str = "momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> \
@@ -113,6 +114,7 @@ pub struct ReactionOutcome {
 pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String> {
     match config {
         Config::Thermal(config) => execute_thermal(config, step_cap),
+        Config::Thermal3D(config) => execute_thermal3d(config, step_cap),
         Config::Flow(config) => execute_flow(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap),
     }
@@ -405,6 +407,74 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
     })
 }
 
+/// Runs the conduction-only 3D thermal configuration on the CPU by at most
+/// `step_cap` steps.
+fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let mut velocity = FaceVector3D::zero(&config.grid);
+    velocity.set_bounds(Bounds3D::neumann());
+    let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_bounds(Bounds3D::neumann());
+
+    let mut temperature = config.temperature.clone();
+    let mut ledger = ConservationLedger3D::new();
+    ledger.begin_energy(&temperature, &config.capacity);
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let dt = config
+            .cfl
+            .clamp_dt(remaining, &model)
+            .map_err(|error| format!("solver step failed: {error}"))?;
+        let advance = temperature
+            .advance(&model, dt)
+            .map_err(|error| format!("solver step failed: {error}"))?;
+        ledger.account_flux(&advance.fluxes, dt);
+        max_courant = max_courant.max(config.cfl.local_cfl(&model, dt).max_abs());
+        temperature = advance.state;
+        time = (time + dt).min(horizon);
+        steps += 1;
+    }
+
+    let report = ledger.finish(None, Some((&temperature, &config.capacity)));
+    let conservation = ConservationReport {
+        mass_initial: config.mass,
+        mass_final: config.mass,
+        mass_in: 0.0,
+        mass_out: 0.0,
+        mass_drift: 0.0,
+        energy_initial: report.energy_initial,
+        energy_final: report.energy_final,
+        energy_in: report.energy_in,
+        energy_out: report.energy_out,
+        energy_drift: report.energy_drift,
+    };
+    let sphere_mean = mean_temperature3d(&temperature, &config.sphere);
+    let water_mean = mean_temperature3d(&temperature, &config.sphere.complement());
+
+    Ok(Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+    })
+}
+
 /// Runs the reaction–diffusion configuration on the CPU by at most `step_cap`
 /// steps.
 fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
@@ -623,6 +693,18 @@ fn mean_temperature(temperature: &Scalar2D, region: &Region) -> f64 {
     total.value() / count as f64
 }
 
+fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
+    let count = region.count();
+    if count == 0 {
+        return f64::NAN;
+    }
+    let mut total = KahanSum::new();
+    for (i, j, k) in region.cells() {
+        total.add(temperature.value(i as isize, j as isize, k as isize));
+    }
+    total.value() / count as f64
+}
+
 /// A run report as the text the CLI prints.
 pub struct Report<'a> {
     pub outcome: &'a Outcome,
@@ -633,6 +715,7 @@ impl fmt::Display for Report<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.config {
             Config::Thermal(config) => self.fmt_thermal(f, config),
+            Config::Thermal3D(config) => self.fmt_thermal3d(f, config),
             Config::Flow(config) => self.fmt_flow(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
         }
@@ -640,6 +723,38 @@ impl fmt::Display for Report<'_> {
 }
 
 impl Report<'_> {
+    fn fmt_thermal3d(&self, f: &mut fmt::Formatter<'_>, config: &Thermal3DConfig) -> fmt::Result {
+        let outcome = self.outcome;
+        let conservation = &outcome.conservation;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.nz(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(
+            f,
+            "mass drift: {:?} (relative {:?})",
+            conservation.mass_drift,
+            conservation.mass_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            conservation.energy_drift,
+            conservation.energy_drift_relative()
+        )?;
+        writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
+        writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
     fn fmt_thermal(&self, f: &mut fmt::Formatter<'_>, config: &ThermalConfig) -> fmt::Result {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
@@ -788,6 +903,41 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
         json_number(outcome.elapsed.as_secs_f64())
     ));
     match config {
+        Config::Thermal3D(config) => {
+            out.push_str(&format!(
+                "  \"mass_drift\": {},\n",
+                json_number(conservation.mass_drift)
+            ));
+            out.push_str(&format!(
+                "  \"mass_drift_relative\": {},\n",
+                json_number(conservation.mass_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift\": {},\n",
+                json_number(conservation.energy_drift)
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift_relative\": {},\n",
+                json_number(conservation.energy_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"sphere_mean_temperature\": {},\n",
+                json_number(outcome.sphere_mean)
+            ));
+            out.push_str(&format!(
+                "  \"water_mean_temperature\": {},\n",
+                json_number(outcome.water_mean)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                config.grid.nz(),
+                json_number(config.grid.dx()),
+                json_number(config.grid.dy()),
+                json_number(config.grid.dz())
+            ));
+        }
         Config::Thermal(config) => {
             out.push_str(&format!(
                 "  \"mass_drift\": {},\n",

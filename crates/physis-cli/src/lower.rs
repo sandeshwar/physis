@@ -13,6 +13,11 @@
 //! - `solve … for <duration>` and `timestep: local_cfl(max_courant: …)` to
 //!   the run horizon and [`CflControl`].
 //!
+//! A `Volume3D` domain with a `Sphere3D` body takes the conduction-only 3D
+//! twin: `Grid3D`/`Region3D`, piecewise `HeatCapacity3D`, and
+//! `AdvectionDiffusion3D` with `CflControl3D`. Momentum (and therefore
+//! buoyancy) is not integrated in 3D yet.
+//!
 //! Everything the numerical core does not integrate — momentum, body motion,
 //! interface tractions, and the `refine`/`sleep`/`target` hints — is reported
 //! as an advisory note instead of being silently replaced by a default.
@@ -23,7 +28,10 @@ use std::fmt;
 
 use physis_core::{Quantity, parse_unit};
 use physis_discir::flow::{Brinkman, Buoyancy};
-use physis_discir::{CflControl, FaceVector2D, Grid2D, HeatCapacity, Material, Region, Scalar2D};
+use physis_discir::{
+    CflControl, CflControl3D, FaceVector2D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
+    Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
+};
 use physis_reaction::{MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law, Member, Solve,
@@ -38,6 +46,13 @@ const BODY_CELLS_ACROSS: f64 = 8.0;
 /// cheap enough for `BODY_CELLS_ACROSS`; the momentum projection costs
 /// `O(cells · CG iterations)` per step, so it starts from a coarser body.
 const FLOW_BODY_CELLS_ACROSS: f64 = 4.0;
+
+/// Body resolution the 3D conduction path uses.
+///
+/// A 3D grid costs `N³` cells, so the default resolves the body with four
+/// cells across its diameter instead of the eight the 2D path uses. `--grid N`
+/// still sets `N` cells per axis on all axes.
+const BODY_CELLS_3D_ACROSS: f64 = 4.0;
 
 /// The source spells buoyancy through the free symbol `g`, which carries no
 /// unit; the reference solver pins it to standard gravity.
@@ -77,6 +92,8 @@ impl std::error::Error for LowerError {}
 pub enum Config {
     /// Conjugate heat conduction on a fluid/solid grid.
     Thermal(Box<ThermalConfig>),
+    /// Conduction-only heat transport on a 3D fluid/solid grid.
+    Thermal3D(Box<Thermal3DConfig>),
     /// Coupled incompressible flow and thermal transport with a buoyant
     /// Boussinesq force and an immersed no-slip body.
     Flow(Box<FlowThermalConfig>),
@@ -90,6 +107,7 @@ impl Config {
     pub fn notes(&self) -> &[String] {
         match self {
             Self::Thermal(config) => &config.notes,
+            Self::Thermal3D(config) => &config.notes,
             Self::Flow(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
         }
@@ -127,6 +145,34 @@ impl ThermalConfig {
     pub fn velocity_field(&self) -> FaceVector2D {
         FaceVector2D::uniform(&self.grid, self.velocity)
     }
+}
+
+/// Conduction-only heat transport on a 3D fluid/solid grid.
+///
+/// The 3D reference solve has no momentum projection, so the fluid is at rest
+/// and heat moves by conduction alone. Declared velocities and momentum laws
+/// are advisory notes rather than silently applied.
+#[derive(Debug)]
+pub struct Thermal3DConfig {
+    /// Grid the module's domain box is discretised on.
+    pub grid: Grid3D,
+    /// Cells occupied by the rigid body.
+    pub sphere: Region3D,
+    /// Initial temperature field.
+    pub temperature: Scalar3D,
+    /// Piecewise volumetric heat capacity.
+    pub capacity: HeatCapacity3D,
+    /// Piecewise thermal diffusivity `k / (rho cp)`.
+    pub diffusivity: Scalar3D,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl3D,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Total material mass in kg; the thermal solve transports no mass, so the
+    /// total is constant by construction.
+    pub mass: f64,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
 }
 
 /// Coupled incompressible flow and thermal transport on a fluid/solid grid.
@@ -219,6 +265,12 @@ pub struct ReactionConfig {
 pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
     if items.iter().any(|item| matches!(item, Item::Reaction(_))) {
         return lower_reaction(items);
+    }
+    if items
+        .iter()
+        .any(|item| matches!(item, Item::Domain(domain) if domain.ty.name == "Volume3D"))
+    {
+        return lower_thermal3d(items, cells);
     }
     lower_thermal(items, cells)
 }
@@ -616,6 +668,338 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         capacity,
         diffusivity,
         velocity,
+        cfl,
+        duration,
+        mass,
+        notes,
+    })))
+}
+
+/// Lowers a `Volume3D`/`Sphere3D` module to the conduction-only 3D solver.
+fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    let mut domain: Option<&Domain> = None;
+    let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
+    let mut fields: Vec<&Field> = Vec::new();
+    let mut bodies: Vec<&Body> = Vec::new();
+    let mut laws: Vec<&Law> = Vec::new();
+    let mut couples: Vec<&Couple> = Vec::new();
+    let mut solves: Vec<&Solve> = Vec::new();
+
+    for item in items {
+        match item {
+            Item::Domain(found) => {
+                if domain.replace(found).is_some() {
+                    return Err(LowerError::new(
+                        &found.name,
+                        "multiple domains are not supported yet",
+                    ));
+                }
+            }
+            Item::Material(found) => materials.push(found),
+            Item::Field(found) => fields.push(found),
+            Item::Body(found) => bodies.push(found),
+            Item::Law(found) => laws.push(found),
+            Item::Couple(found) => couples.push(found),
+            Item::Solve(found) => solves.push(found),
+            Item::Species(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "species declarations are not supported yet",
+                ));
+            }
+            Item::Population(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "population declarations are not supported yet",
+                ));
+            }
+            Item::Reaction(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "reaction declarations are not supported yet",
+                ));
+            }
+        }
+    }
+
+    let domain = domain.ok_or_else(|| LowerError::new("module", "a `domain` is required"))?;
+    let solve = *solves
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+    if couples.len() > 1 {
+        return Err(LowerError::new(
+            &couples[1].name,
+            "multiple `couple` blocks are not supported yet",
+        ));
+    }
+
+    let body = *bodies
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `body` is required"))?;
+    if bodies.len() > 1 {
+        return Err(LowerError::new(
+            &bodies[1].name,
+            "multiple bodies are not supported yet",
+        ));
+    }
+
+    let geometry = domain_geometry3d(domain)?;
+    let body_shape = body_geometry3d(body)?;
+
+    let mut notes = vec![format!(
+        "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
+         the body stays at its initial position",
+        body.name
+    )];
+
+    let grid = choose_grid3d(domain, &geometry, &body_shape, cells)?;
+    let sphere = Region3D::sphere(&grid, body_shape.centre, body_shape.radius);
+    if sphere.is_empty() {
+        return Err(LowerError::new(
+            &body.name,
+            format!(
+                "the body covers no cell of the {}x{}x{} grid chosen from the adaptive range",
+                grid.nx(),
+                grid.ny(),
+                grid.nz()
+            ),
+        ));
+    }
+    let fluid = sphere.complement();
+
+    // Classify laws exactly as the 2D path does; a momentum law is accepted
+    // here but stays advisory because the 3D solve is conduction only.
+    let mut fluid_law: Option<&Law> = None;
+    let mut solid_law: Option<&Law> = None;
+    let mut fluid_temperature: Option<&Field> = None;
+    let mut solid_temperature: Option<&Field> = None;
+    let mut momentum_law: Option<&Law> = None;
+
+    let body_field_names: Vec<&str> = body
+        .entries
+        .iter()
+        .filter_map(|member| match member {
+            Member::Field(field) => Some(field.name.as_str()),
+            Member::Property(_) => None,
+        })
+        .collect();
+
+    for law in &laws {
+        if law.conserves.iter().any(|quantity| quantity == "energy") {
+            let mut derived = Vec::new();
+            for statement in &law.body {
+                visit_stmt(statement, &mut |expr| {
+                    collect_time_derivative(expr, &mut derived);
+                });
+            }
+            if derived.len() != 1 {
+                return Err(LowerError::new(
+                    &law.name,
+                    "an energy law must evolve exactly one temperature field",
+                ));
+            }
+            let name = &derived[0];
+            if body_field_names.iter().any(|candidate| candidate == name) {
+                if solid_law.is_some() {
+                    return Err(LowerError::new(
+                        &law.name,
+                        "multiple solid thermal laws are not supported yet",
+                    ));
+                }
+                let field = body
+                    .entries
+                    .iter()
+                    .find_map(|member| match member {
+                        Member::Field(field) if &field.name == name => Some(field),
+                        _ => None,
+                    })
+                    .expect("the field name came from the body");
+                check_domain_set(law, &domain.name, &body.name)?;
+                solid_law = Some(law);
+                solid_temperature = Some(field);
+            } else {
+                if fluid_law.is_some() {
+                    return Err(LowerError::new(
+                        &law.name,
+                        "multiple fluid thermal laws are not supported yet",
+                    ));
+                }
+                let field = fields
+                    .iter()
+                    .find(|field| &field.name == name)
+                    .ok_or_else(|| {
+                        LowerError::new(
+                            &law.name,
+                            format!("temperature field `{name}` is not declared"),
+                        )
+                    })?;
+                check_domain_set(law, &domain.name, &body.name)?;
+                fluid_law = Some(law);
+                fluid_temperature = Some(*field);
+            }
+        } else if law
+            .conserves
+            .iter()
+            .any(|quantity| quantity == "momentum" || quantity == "mass")
+        {
+            if momentum_law.is_some() {
+                return Err(LowerError::new(
+                    &law.name,
+                    "multiple momentum laws are not supported yet",
+                ));
+            }
+            check_domain_set(law, &domain.name, &body.name)?;
+            momentum_law = Some(law);
+        } else {
+            let quantity = law.conserves.first().map_or("nothing", String::as_str);
+            return Err(LowerError::new(
+                &law.name,
+                format!("conserving `{quantity}` is not supported yet"),
+            ));
+        }
+    }
+
+    let (fluid_law, fluid_temperature) = fluid_law
+        .zip(fluid_temperature)
+        .ok_or_else(|| LowerError::new("module", "a fluid thermal `law` is required"))?;
+    let (_, solid_temperature) = solid_law.zip(solid_temperature).ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a thermal law over the body is required (not supported yet otherwise)",
+        )
+    })?;
+
+    let couple = couples.first().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a `couple` declaration is required for the body interface",
+        )
+    })?;
+    check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
+    notes.push(format!(
+        "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+         interface traction/torque and body motion are not integrated",
+        couple.name
+    ));
+
+    let fluid_material_name = fluid_law
+        .params
+        .first()
+        .map(|param| param.ty.name.clone())
+        .ok_or_else(|| {
+            LowerError::new(
+                &fluid_law.name,
+                "a fluid thermal law needs a material parameter (not supported yet)",
+            )
+        })?;
+    let solid_material_name = body.ty.arg.clone().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a body needs a material type argument, e.g. `RigidBody<Steel>`",
+        )
+    })?;
+
+    let fluid_material =
+        build_material(&materials, &fluid_material_name, MaterialRole::Fluid, None)?;
+    let solid_material = build_material(
+        &materials,
+        &solid_material_name,
+        MaterialRole::Solid,
+        Some(fluid_material.reference_temperature()),
+    )?;
+
+    let water_temperature = initial_scalar(fluid_temperature, &domain.name)?;
+    let sphere_temperature = initial_scalar(solid_temperature, &body.name)?;
+
+    let mut temperature = Scalar3D::constant(grid.clone(), Location3D::Cell, water_temperature);
+    for (i, j, k) in sphere.cells() {
+        temperature.set_value(i, j, k, sphere_temperature);
+    }
+
+    let mut capacity = HeatCapacity3D::zeroed(&grid);
+    capacity.assign(&sphere, &solid_material);
+    capacity.assign(&fluid, &fluid_material);
+
+    let mut conductivity = Scalar3D::cell(grid.clone());
+    for (i, j, k) in fluid.cells() {
+        conductivity.set_value(i, j, k, fluid_material.conductivity());
+    }
+    for (i, j, k) in sphere.cells() {
+        conductivity.set_value(i, j, k, solid_material.conductivity());
+    }
+
+    let mut diffusivity = Scalar3D::cell(grid.clone());
+    for (i, j, k) in grid.iter_cells() {
+        let heat_capacity = capacity.at(i as isize, j as isize, k as isize);
+        let value = conductivity.value(i as isize, j as isize, k as isize) / heat_capacity;
+        diffusivity.set_value(i, j, k, value);
+    }
+
+    if let Some(momentum_law) = momentum_law {
+        notes.push(format!(
+            "law `{}`: momentum is not integrated in the 3D reference solve; the run is \
+             conduction only and buoyancy is advisory",
+            momentum_law.name
+        ));
+    }
+    let velocity_name = fields
+        .iter()
+        .find(|field| field.ty.name == "Vector")
+        .map(|field| field.name.as_str());
+    if let Some(name) = velocity_name {
+        notes.push(format!(
+            "field `{name}`: the 3D conduction solve does not advect; the declared velocity is \
+             not applied"
+        ));
+    }
+
+    let (duration, cfl, solve_notes) = lower_solve3d(solve, &domain.name, Some(&body.name))?;
+    notes.extend(solve_notes);
+
+    for field in &fields {
+        if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
+            if field.ty.name == "Scalar" && field.ty.marker.as_deref() == Some("Cell") {
+                notes.push(format!(
+                    "field `{}`: its initial value is not used by the 3D conduction solve",
+                    field.name
+                ));
+            } else {
+                notes.push(format!(
+                    "field `{}` is not used by the 3D thermal solve",
+                    field.name
+                ));
+            }
+        }
+    }
+
+    let mass = grid.volume()
+        * (sphere.count() as f64 * solid_material.density()
+            + fluid.count() as f64 * fluid_material.density());
+    notes.push(
+        "mass: the 3D conduction solve transports no mass through the closed tank; the material \
+         mass total is constant"
+            .to_string(),
+    );
+    notes.push(format!(
+        "grid: the 3D conduction path resolves the body with {BODY_CELLS_3D_ACROSS} cells across \
+         its diameter ({}x{}x{} cells); `--grid` overrides it",
+        grid.nx(),
+        grid.ny(),
+        grid.nz()
+    ));
+
+    Ok(Config::Thermal3D(Box::new(Thermal3DConfig {
+        grid,
+        sphere,
+        temperature,
+        capacity,
+        diffusivity,
         cfl,
         duration,
         mass,
@@ -1234,6 +1618,117 @@ fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
     })
 }
 
+struct DomainGeometry3D {
+    origin: [f64; 3],
+    extent: [f64; 3],
+    cell_min: f64,
+    cell_max: f64,
+}
+
+fn domain_geometry3d(domain: &Domain) -> Result<DomainGeometry3D, LowerError> {
+    if domain.ty.name != "Volume3D" {
+        return Err(LowerError::new(
+            &domain.name,
+            format!(
+                "domain type `{}` is not supported yet (only `Volume3D` here)",
+                domain.ty.name
+            ),
+        ));
+    }
+    if let Some(embedding) = &domain.embedded_in {
+        return Err(LowerError::new(
+            &domain.name,
+            format!("`embedded_in {embedding}` is not supported yet"),
+        ));
+    }
+    let unit = domain
+        .ty
+        .arg
+        .clone()
+        .ok_or_else(|| LowerError::new(&domain.name, "the domain needs a coordinate unit"))?;
+    if parse_unit(&unit).is_err() {
+        return Err(LowerError::new(
+            &domain.name,
+            format!("coordinate unit `{unit}` is not supported"),
+        ));
+    }
+
+    let mut box_value = None;
+    let mut adaptive = None;
+    for attribute in &domain.attributes {
+        match attribute.name.as_str() {
+            "box" => box_value = Some(attribute),
+            "adaptive" => adaptive = Some(attribute),
+            other => {
+                return Err(LowerError::new(
+                    &domain.name,
+                    format!("domain attribute `{other}` is not supported yet"),
+                ));
+            }
+        }
+    }
+    let box_value = box_value
+        .ok_or_else(|| LowerError::new(&domain.name, "the domain needs a `box` attribute"))?;
+    let adaptive = adaptive.ok_or_else(|| {
+        LowerError::new(
+            &domain.name,
+            "domains without an `adaptive` range are not supported yet",
+        )
+    })?;
+
+    let Expr::Tuple(axes) = &box_value.value else {
+        return Err(LowerError::new(
+            &domain.name,
+            "`box` must be three ranges, e.g. `(0..2, 0..2, 0..2)`",
+        ));
+    };
+    if axes.len() != 3 {
+        return Err(LowerError::new(
+            &domain.name,
+            "a `Volume3D` box needs exactly three ranges, e.g. `(0..2, 0..2, 0..2)`",
+        ));
+    }
+    let mut origin = [0.0; 3];
+    let mut extent = [0.0; 3];
+    for (axis, range) in axes.iter().enumerate() {
+        let (low, high) = range_endpoints(range).ok_or_else(|| {
+            LowerError::new(&domain.name, "`box` axes must be ranges such as `0..2`")
+        })?;
+        let low = length_in(low, &unit, &domain.name, "box")?;
+        let high = length_in(high, &unit, &domain.name, "box")?;
+        if !high.is_finite() || !low.is_finite() || high <= low {
+            return Err(LowerError::new(
+                &domain.name,
+                "`box` ranges must increase, e.g. `(0..2, 0..2, 0..2)`",
+            ));
+        }
+        origin[axis] = low;
+        extent[axis] = high - low;
+    }
+
+    let (low, high) = range_endpoints(&adaptive.value).ok_or_else(|| {
+        LowerError::new(
+            &domain.name,
+            "`adaptive` must be a range such as `2mm..5cm`",
+        )
+    })?;
+    let cell_min = length_in(low, "", &domain.name, "adaptive minimum")?;
+    let cell_max = length_in(high, "", &domain.name, "adaptive maximum")?;
+    if !(cell_max >= cell_min && cell_min > 0.0) {
+        return Err(LowerError::new(
+            &domain.name,
+            "the `adaptive` range must increase, e.g. `2mm..5cm`",
+        ));
+    }
+
+    Ok(DomainGeometry3D {
+        origin,
+        extent,
+        cell_min,
+        cell_max,
+    })
+}
+
 fn choose_grid(
     domain: &Domain,
     geometry: &DomainGeometry,
@@ -1287,11 +1782,71 @@ fn choose_grid(
     })
 }
 
+fn choose_grid3d(
+    domain: &Domain,
+    geometry: &DomainGeometry3D,
+    body: &BodyGeometry3D,
+    cells: Option<usize>,
+) -> Result<Grid3D, LowerError> {
+    if let Some(cells) = cells {
+        if cells == 0 {
+            return Err(LowerError::new(
+                &domain.name,
+                "`--grid` needs at least one cell per axis",
+            ));
+        }
+        return Grid3D::new(
+            geometry.origin[0],
+            geometry.origin[1],
+            geometry.origin[2],
+            geometry.origin[0] + geometry.extent[0],
+            geometry.origin[1] + geometry.extent[1],
+            geometry.origin[2] + geometry.extent[2],
+            cells,
+            cells,
+            cells,
+        )
+        .map_err(|error| {
+            LowerError::new(
+                &domain.name,
+                format!("the grid could not be built from `--grid`: {error}"),
+            )
+        });
+    }
+    // Start from the coarsest cell the adaptive range allows, then refine just
+    // enough that the body spans the target number of cells. All three axes
+    // share one cell size, as in 2D.
+    let mut cell = geometry.cell_max;
+    let wanted = 2.0 * body.radius / BODY_CELLS_3D_ACROSS;
+    if wanted < cell {
+        cell = wanted.max(geometry.cell_min);
+    }
+    let counts = geometry
+        .extent
+        .map(|extent| ((extent / cell).round() as usize).max(1));
+    Grid3D::new(
+        geometry.origin[0],
+        geometry.origin[1],
+        geometry.origin[2],
+        geometry.origin[0] + geometry.extent[0],
+        geometry.origin[1] + geometry.extent[1],
+        geometry.origin[2] + geometry.extent[2],
+        counts[0],
+        counts[1],
+        counts[2],
+    )
+    .map_err(|error| {
+        LowerError::new(
+            &domain.name,
+            format!("the grid could not be built from the box and adaptive range: {error}"),
+        )
+    })
+}
+
 struct BodyGeometry {
     centre: [f64; 2],
     radius: f64,
 }
-
 fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
     if body.ty.name != "RigidBody" {
         return Err(LowerError::new(
@@ -1368,6 +1923,122 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
     let position = position.ok_or_else(|| LowerError::new(&body.name, "the body needs a `pos`"))?;
     let centre = point_in(position, &body.name, "pos")?;
     Ok(BodyGeometry { centre, radius })
+}
+
+struct BodyGeometry3D {
+    centre: [f64; 3],
+    radius: f64,
+}
+
+fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
+    if body.ty.name != "RigidBody" {
+        return Err(LowerError::new(
+            &body.name,
+            format!(
+                "body type `{}` is not supported yet (only `RigidBody`)",
+                body.ty.name
+            ),
+        ));
+    }
+    let mut shape = None;
+    let mut position = None;
+    for member in &body.entries {
+        let Member::Property(binding) = member else {
+            continue;
+        };
+        match binding.name.as_str() {
+            "shape" => shape = Some(&binding.value),
+            "pos" => position = Some(&binding.value),
+            "vel" | "omega" => {}
+            other => {
+                return Err(LowerError::new(
+                    &body.name,
+                    format!("body property `{other}` is not supported yet"),
+                ));
+            }
+        }
+    }
+    let shape = shape.ok_or_else(|| LowerError::new(&body.name, "the body needs a `shape`"))?;
+    let Expr::Call { callee, args } = shape else {
+        return Err(LowerError::new(
+            &body.name,
+            "`shape` must be a `Sphere3D(radius: …)` call",
+        ));
+    };
+    let Expr::Ident(shape_name) = callee.as_ref() else {
+        return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
+    };
+    if shape_name != "Sphere3D" {
+        return Err(LowerError::new(
+            &body.name,
+            format!("shape `{shape_name}` is not supported yet (only `Sphere3D`)"),
+        ));
+    }
+    let mut radius = None;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value } if name == "radius" => {
+                radius = Some(length_in(value, "", &body.name, "shape radius")?);
+            }
+            Argument::Named { name, .. } => {
+                return Err(LowerError::new(
+                    &body.name,
+                    format!("shape argument `{name}` is not supported yet"),
+                ));
+            }
+            Argument::Positional(_) => {
+                return Err(LowerError::new(
+                    &body.name,
+                    "positional shape arguments are not supported yet",
+                ));
+            }
+        }
+    }
+    let radius = radius
+        .ok_or_else(|| LowerError::new(&body.name, "`Sphere3D` needs a `radius` argument"))?;
+    if radius <= 0.0 {
+        return Err(LowerError::new(
+            &body.name,
+            "the body radius must be positive",
+        ));
+    }
+
+    let position = position.ok_or_else(|| LowerError::new(&body.name, "the body needs a `pos`"))?;
+    let centre = point_in3d(position, &body.name, "pos")?;
+    Ok(BodyGeometry3D { centre, radius })
+}
+
+fn point_in3d(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 3], LowerError> {
+    let (items, unit) = match expr {
+        Expr::Quantity { value, unit } => match value.as_ref() {
+            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+            _ => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("`{what}` must be a three-component quantity"),
+                ));
+            }
+        },
+        Expr::Tuple(items) => (items, None),
+        _ => {
+            return Err(LowerError::new(
+                declaration,
+                format!("`{what}` must be a three-component tuple"),
+            ));
+        }
+    };
+    if items.len() != 3 {
+        return Err(LowerError::new(
+            declaration,
+            format!("`{what}` must have exactly three components"),
+        ));
+    }
+    let default = unit.unwrap_or("m");
+    Ok([
+        quantity_in(&items[0], Some(default), "m", declaration, what)?,
+        quantity_in(&items[1], Some(default), "m", declaration, what)?,
+        quantity_in(&items[2], Some(default), "m", declaration, what)?,
+    ])
 }
 
 fn check_domain_set(law: &Law, domain: &str, body: &str) -> Result<(), LowerError> {
@@ -1642,6 +2313,24 @@ fn lower_solve(
     domain: &str,
     body: Option<&str>,
 ) -> Result<(f64, CflControl, Vec<String>), LowerError> {
+    let (duration, max_courant, notes) = lower_solve_settings(solve, domain, body)?;
+    Ok((duration, CflControl::new(max_courant), notes))
+}
+
+fn lower_solve3d(
+    solve: &Solve,
+    domain: &str,
+    body: Option<&str>,
+) -> Result<(f64, CflControl3D, Vec<String>), LowerError> {
+    let (duration, max_courant, notes) = lower_solve_settings(solve, domain, body)?;
+    Ok((duration, CflControl3D::new(max_courant), notes))
+}
+
+fn lower_solve_settings(
+    solve: &Solve,
+    domain: &str,
+    body: Option<&str>,
+) -> Result<(f64, f64, Vec<String>), LowerError> {
     let duration = quantity_in(&solve.horizon, None, "s", &solve.name, "solve horizon")?;
     if duration <= 0.0 {
         return Err(LowerError::new(
@@ -1672,7 +2361,9 @@ fn lower_solve(
                 ));
             }
             SolveClause::Setting { name, value } => match name.as_str() {
-                "timestep" => cfl = Some(cfl_control(value, &solve.name)?),
+                "timestep" => {
+                    cfl = Some(cfl_control(value, &solve.name)?.max_courant);
+                }
                 "sleep" => {
                     if !matches!(value, Expr::Where(_)) {
                         return Err(LowerError::new(
@@ -1711,13 +2402,13 @@ fn lower_solve(
         }
     }
 
-    let cfl = cfl.ok_or_else(|| {
+    let max_courant = cfl.ok_or_else(|| {
         LowerError::new(
             &solve.name,
             "a `timestep: local_cfl(max_courant: …)` setting is required",
         )
     })?;
-    Ok((duration, cfl, notes))
+    Ok((duration, max_courant, notes))
 }
 
 fn cfl_control(value: &Expr, declaration: &str) -> Result<CflControl, LowerError> {

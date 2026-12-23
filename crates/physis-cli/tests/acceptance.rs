@@ -704,3 +704,148 @@ fn grid_flag_overrides_the_adaptive_grid() {
         "`--grid 48` selects a 48x48 grid:\n{report}"
     );
 }
+
+fn example_3d() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hot_sphere_3d.phys")
+}
+
+fn example_reaction() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/tissue_oxygen_2d.phys")
+}
+
+fn run_example_3d(extra: &[&str]) -> Output {
+    let file = example_3d();
+    let mut arguments = vec!["run", file.to_str().expect("utf-8 path")];
+    arguments.extend_from_slice(extra);
+    physis(&arguments)
+}
+
+/// The 3D grid dimensions on the report's `grid:` line.
+fn grid_dimensions(report: &str) -> Vec<usize> {
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("grid:"))
+        .unwrap_or_else(|| panic!("report has no `grid:` line:\n{report}"));
+    line.split_whitespace()
+        .filter_map(|token| token.parse().ok())
+        .collect()
+}
+
+#[test]
+fn the_3d_hot_sphere_example_runs_conduction_only() {
+    let output = run_example_3d(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+
+    assert!(
+        report.lines().any(|line| line == "backend: cpu"),
+        "there is no 3D GPU path, so the report says cpu:\n{report}"
+    );
+    let dimensions = grid_dimensions(&report);
+    assert_eq!(
+        dimensions.len(),
+        3,
+        "a 3D grid has three extents:\n{report}"
+    );
+    assert!(
+        dimensions.iter().all(|&cells| cells > 1),
+        "the 3D grid spans every axis, got {dimensions:?}:\n{report}"
+    );
+
+    let simulated = number_after(&report, "simulated seconds:");
+    assert!(
+        (simulated - 5.0).abs() < 1e-9,
+        "the solve horizon is 5.0 s, got {simulated}\n{report}"
+    );
+    assert_eq!(
+        number_after(&report, "mass drift:"),
+        0.0,
+        "the conduction solve transports no mass:\n{report}"
+    );
+    let energy = relative_after(&report, "energy drift:");
+    assert!(
+        energy < 1e-9,
+        "relative energy drift {energy} must stay below 1e-9\n{report}"
+    );
+    assert!(
+        stderr(&output).contains("buoyancy is advisory"),
+        "3D buoyancy is an advisory note:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn the_3d_json_report_carries_the_grid_and_drift() {
+    let output = run_example_3d(&["--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D JSON run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let body = stdout(&output);
+    assert!(
+        body.contains("\"grid\": {\"nx\":") && body.contains("\"ny\":") && body.contains("\"nz\":"),
+        "the JSON report carries the 3D grid:\n{body}"
+    );
+    assert_eq!(json_number(&body, "mass_drift"), 0.0);
+    assert!(
+        json_number(&body, "energy_drift_relative") < 1e-9,
+        "the JSON energy drift must stay below 1e-9:\n{body}"
+    );
+    assert_eq!(
+        json_number(&body, "simulated_seconds"),
+        number_after(&stdout(&run_example_3d(&[])), "simulated seconds:")
+    );
+}
+
+/// The 2D reference runs keep the numbers they had before the 3D lowering
+/// landed, so adding `Volume3D` support cannot move a 2D baseline.
+#[test]
+fn the_2d_examples_keep_their_reference_numbers() {
+    let thermal = physis(&[
+        "run",
+        example().to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(
+        thermal.status.code(),
+        Some(0),
+        "the 2D thermal run failed:\n{}",
+        stderr(&thermal)
+    );
+    let report = stdout(&thermal);
+    assert_eq!(grid_dimensions(&report), [80, 80], "\n{report}");
+    assert_eq!(number_after(&report, "steps:"), 51.0, "\n{report}");
+    assert!(
+        (value_after(&report, "sphere mean temperature:") - 598.9964007489493).abs() < 1e-9,
+        "\n{report}"
+    );
+    assert!(
+        (value_after(&report, "water mean temperature:") - 293.151736681535).abs() < 1e-9,
+        "\n{report}"
+    );
+
+    let reaction = physis(&[
+        "run",
+        example_reaction().to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(
+        reaction.status.code(),
+        Some(0),
+        "the 2D reaction run failed:\n{}",
+        stderr(&reaction)
+    );
+    let report = stdout(&reaction);
+    assert_eq!(grid_dimensions(&report), [31, 31], "\n{report}");
+    assert_eq!(number_after(&report, "steps:"), 171.0, "\n{report}");
+    assert_eq!(number_after(&report, "max CFL:"), 0.9, "\n{report}");
+}
