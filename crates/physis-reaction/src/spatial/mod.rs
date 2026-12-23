@@ -28,6 +28,27 @@
 //! into a Dirichlet reservoir: it never reacts, emits from its fixed count,
 //! absorbs arrivals and only moves its neighbour on a continuum edge.
 //!
+//! # Permeable walls (blueprint 5.4)
+//!
+//! [`SpatialSsa::set_wall`] replaces the hard `pin` with the finite-permeability
+//! `couple CapillaryWall` boundary: the outer face of every boundary cell on a
+//! side becomes a diffusive channel of area `A` whose net rate, per species, is
+//!
+//! ```text
+//! p · A · (c_outside − c_inside)      molecules / s
+//! ```
+//!
+//! with `c = n / V` the cell's own count concentration and the same
+//! [`crate::bridge::Wall::flux`] the 1D solver uses. The signed rate is split
+//! into two non-negative channels, `p·A·c_outside` inward and `p·A·n/V`
+//! outward, so both directions are sampled as ordinary Gillespie events in
+//! stochastic cells and materialised through a carried fractional residual in
+//! continuum cells. Every transfer is an integer molecule move across the face,
+//! counted in [`SpatialStep::wall_inflow`] / [`SpatialStep::wall_outflow`], so
+//! `after + outflow == before + inflow` holds exactly
+//! ([`SpatialStep::balance_holds`]). Pinning remains the `p → ∞` limit of the
+//! same wall.
+//!
 //! # Event selection and propensity updates
 //!
 //! The solver uses a **dependency graph** rather than a bounded candidate set.
@@ -75,5 +96,5 @@ mod fenwick;
 mod solver;
 
 pub use solver::{
-    Diffusivity, SpatialError, SpatialGrid, SpatialRunReport, SpatialSsa, SpatialStep,
+    Diffusivity, SpatialError, SpatialGrid, SpatialRunReport, SpatialSsa, SpatialStep, WallSide,
 };
