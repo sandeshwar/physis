@@ -1,0 +1,13 @@
+[package]
+name = "physis-surrogate"
+description = "Conservation-bounded learned operator for one coarse-step sub-domain advance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+physis-discir.workspace = true
+
+[lints]
+workspace = true

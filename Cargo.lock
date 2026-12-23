@@ -791,6 +791,13 @@ name = "physis-space"
 version = "0.1.0"
 
 [[package]]
+name = "physis-surrogate"
+version = "0.1.0"
+dependencies = [
+ "physis-discir",
+]
+
+[[package]]
 name = "physis-syntax"
 version = "0.1.0"
 
