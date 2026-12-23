@@ -1,0 +1,852 @@
+//! Brick decomposition, ghost gather and the tiled substep.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::Instant;
+
+use physis_space::advect::{Face, SUBSTEPS};
+use physis_space::schedule::{Plan, Schedule, ScheduleConfig, max_gradient};
+use physis_space::{Cell, Key, MAX_LEVEL, Space, SpaceError, TILE_SIDE, Tile};
+
+use crate::field::{FaceVector2D, Scalar2D};
+use crate::flux::{AdvectionDiffusion, AdvectionScheme, FaceFluxes, StepError, face_fluxes};
+use crate::grid::{Bc, Bounds, Grid2D, GridError};
+use crate::kahan::KahanSum;
+
+use super::exchange::{FaceExchange, x_face, y_face};
+use super::report::{BucketTally, TiledRunReport};
+
+/// Halo cells the padded field carries on every side.
+///
+/// Two, not one: the dense upwind reconstruction indexes one cell past a
+/// `y` face when the normal speed is negative, so reproducing it bit for bit
+/// at a brick boundary needs the second neighbour as well.
+const HALO: usize = 2;
+
+/// Which per-brick measure drives the schedule's buckets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activity {
+    /// Largest value difference to a stored neighbour, in field units.
+    #[default]
+    MaxGradient,
+    /// Largest local CFL number at the fine step, in CFL units.
+    ///
+    /// Unlike [`Activity::MaxGradient`] this does not change when a uniform
+    /// field is advected, so it never reports a moving but flat region as
+    /// quiescent. The `fine_activity` and `sleep_activity` thresholds in
+    /// [`ScheduleConfig`] are compared against this number directly.
+    LocalCfl,
+}
+
+/// Why a [`TiledDomain`] could not be built or updated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TiledError {
+    /// A brick count of zero.
+    EmptyBricks,
+    /// The brick counts do not divide the grid.
+    UnevenDecomposition {
+        cells: [usize; 2],
+        bricks: [usize; 2],
+    },
+    /// Rectangular bricks are not supported by the square brick store.
+    NonSquareBrick { side: [usize; 2] },
+    /// The brick side is not a supported `8 << level`.
+    BrickSideNotSupported { side: usize },
+    /// The sparse store rejected the decomposition.
+    Space(SpaceError),
+    /// The grid rejected the brick geometry.
+    Grid(GridError),
+    /// The transport model does not match the grid or its coefficients.
+    Model(StepError),
+    /// The field is sampled on a different grid than the domain.
+    GridMismatch,
+    /// The tiled path only carries a nearest-neighbour stencil.
+    UnsupportedScheme,
+}
+
+impl fmt::Display for TiledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBricks => write!(f, "a tiled domain needs at least one brick per axis"),
+            Self::UnevenDecomposition { cells, bricks } => write!(
+                f,
+                "{}x{} bricks do not tile a {}x{} grid",
+                bricks[0], bricks[1], cells[0], cells[1]
+            ),
+            Self::NonSquareBrick { side } => {
+                write!(f, "brick extents {}x{} must be square", side[0], side[1])
+            }
+            Self::BrickSideNotSupported { side } => write!(
+                f,
+                "brick side {side} must be {} times a power of two up to {}",
+                TILE_SIDE,
+                TILE_SIDE << MAX_LEVEL
+            ),
+            Self::Space(error) => write!(f, "brick store: {error}"),
+            Self::Grid(error) => write!(f, "brick geometry: {error}"),
+            Self::Model(error) => write!(f, "transport model: {error}"),
+            Self::GridMismatch => write!(f, "the field and the domain are on different grids"),
+            Self::UnsupportedScheme => write!(
+                f,
+                "the tiled path only supports the nearest-neighbour upwind reconstruction"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TiledError {}
+
+impl From<SpaceError> for TiledError {
+    fn from(error: SpaceError) -> Self {
+        Self::Space(error)
+    }
+}
+
+/// What the schedule did in one interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TiledInterval {
+    /// Bricks planned into the fine bucket.
+    pub fine: usize,
+    /// Bricks planned into the coarse bucket.
+    pub coarse: usize,
+    /// Bricks inert at plan time.
+    pub asleep: usize,
+    /// Of the inert bricks, the ones a boundary flux woke this interval.
+    pub woken: usize,
+}
+
+impl TiledInterval {
+    /// Bricks advanced this interval (fine, coarse and woken).
+    pub fn active(&self) -> usize {
+        self.fine + self.coarse + self.woken
+    }
+
+    /// Brick-substeps that were not taken because the brick was asleep.
+    pub fn skipped(&self) -> usize {
+        self.asleep.saturating_sub(self.woken)
+    }
+}
+
+/// One brick: its padded field geometry and transport model.
+#[derive(Clone, Debug)]
+struct Brick {
+    key: Key,
+    /// Global cell index of the brick's lower corner.
+    origin: [usize; 2],
+    side: usize,
+    /// Grid covering the brick plus a [`HALO`]-cell halo on every side.
+    padded: Grid2D,
+    /// The dense model on `padded`, sliced out of the domain-wide model.
+    model: AdvectionDiffusion,
+    /// Capacity of each real brick cell, row-major.
+    capacity: Vec<f64>,
+}
+
+impl Brick {
+    /// Global key of the x-face at `local` `[face, row]`.
+    fn x_face(&self, local: [usize; 2]) -> Face {
+        x_face(self.origin, self.side, local)
+    }
+
+    /// Global key of the y-face at `local` `[column, face]`.
+    fn y_face(&self, local: [usize; 2]) -> Face {
+        y_face(self.origin, self.side, local)
+    }
+
+    /// Global faces on the four sides of the brick.
+    fn border_faces(&self) -> Vec<Face> {
+        let side = self.side;
+        let mut faces = Vec::with_capacity(4 * side);
+        for row in 0..side {
+            faces.push(self.x_face([0, row]));
+            faces.push(self.x_face([side, row]));
+        }
+        for column in 0..side {
+            faces.push(self.y_face([column, 0]));
+            faces.push(self.y_face([column, side]));
+        }
+        faces
+    }
+
+    /// Largest local CFL number of the brick's cells for a fine step of `dt`.
+    fn max_cfl(&self, dt: f64) -> f64 {
+        let (dx, dy) = (self.padded.dx(), self.padded.dy());
+        let model = &self.model;
+        let mut max: f64 = 0.0;
+        for ly in 0..self.side {
+            for lx in 0..self.side {
+                let (i, j) = ((lx + HALO) as isize, (ly + HALO) as isize);
+                let speed = (model.velocity.x.value(i + 1, j).abs()
+                    + model.velocity.x.value(i, j).abs())
+                    / dx
+                    + (model.velocity.y.value(i, j + 1).abs() + model.velocity.y.value(i, j).abs())
+                        / dy;
+                let alpha = model.diffusivity.value(i, j);
+                let diffusive = 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy));
+                max = max.max((speed + diffusive) * dt);
+            }
+        }
+        max
+    }
+}
+
+/// Fluxes built for one substep plus the exchange between bricks.
+struct BuiltFluxes {
+    by_brick: BTreeMap<Key, FaceFluxes>,
+    exchange: FaceExchange,
+}
+
+/// A rectangular brick decomposition that runs the dense stencil per brick.
+///
+/// The brick side is `8 << level` cells, so a `64x64` grid can be held as one
+/// `64x64` brick (level 3), four `32x32` bricks (level 2) or sixteen `16x16`
+/// bricks (level 1). All bricks share the parent grid's cell size and origin.
+#[derive(Clone, Debug)]
+pub struct TiledDomain {
+    grid: Grid2D,
+    bricks_xy: [usize; 2],
+    brick_side: usize,
+    level: u8,
+    space: Space,
+    schedule: Schedule,
+    bricks: Vec<Brick>,
+    index: BTreeMap<Key, usize>,
+    activity: Activity,
+    state_bounds: Bounds,
+    capacity_field: Scalar2D,
+    tally: BucketTally,
+}
+
+impl TiledDomain {
+    /// Tiles `grid` with `bricks = [nx, ny]` square bricks and no initial data.
+    ///
+    /// The model must be sampled on the same grid and must use
+    /// [`AdvectionScheme::Upwind`]; its velocity, diffusivity and capacity are
+    /// sliced into one padded model per brick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TiledError`] for a decomposition that is not square bricks of
+    /// a supported side, a model on another grid, or an unsupported scheme.
+    pub fn new(
+        grid: Grid2D,
+        bricks: [usize; 2],
+        model: AdvectionDiffusion,
+    ) -> Result<Self, TiledError> {
+        if bricks[0] == 0 || bricks[1] == 0 {
+            return Err(TiledError::EmptyBricks);
+        }
+        let cells = [grid.nx(), grid.ny()];
+        if !cells[0].is_multiple_of(bricks[0]) || !cells[1].is_multiple_of(bricks[1]) {
+            return Err(TiledError::UnevenDecomposition { cells, bricks });
+        }
+        let side = [cells[0] / bricks[0], cells[1] / bricks[1]];
+        if side[0] != side[1] {
+            return Err(TiledError::NonSquareBrick { side });
+        }
+        let brick_side = side[0];
+        let level = brick_level(brick_side)
+            .ok_or(TiledError::BrickSideNotSupported { side: brick_side })?;
+
+        let probe = Scalar2D::cell(grid.clone());
+        model.validate(&probe).map_err(TiledError::Model)?;
+        if model.scheme != AdvectionScheme::Upwind {
+            return Err(TiledError::UnsupportedScheme);
+        }
+
+        let mut space = Space::new(level + 1)?;
+        space.alloc_rect(
+            level,
+            [0, 0],
+            [(bricks[0] - 1) as u32, (bricks[1] - 1) as u32],
+        )?;
+
+        let mut tiled = Vec::with_capacity(bricks[0] * bricks[1]);
+        let mut index = BTreeMap::new();
+        for ty in 0..bricks[1] {
+            for tx in 0..bricks[0] {
+                let key = Key::new(level, [tx as u32, ty as u32]);
+                let origin = [tx * brick_side, ty * brick_side];
+                let brick = build_brick(&grid, &model, key, origin, brick_side)?;
+                index.insert(key, tiled.len());
+                tiled.push(brick);
+            }
+        }
+
+        Ok(Self {
+            capacity_field: model.capacity.clone(),
+            grid,
+            bricks_xy: bricks,
+            brick_side,
+            level,
+            space,
+            schedule: Schedule::new(ScheduleConfig::default()),
+            bricks: tiled,
+            index,
+            activity: Activity::default(),
+            state_bounds: Bounds::default(),
+            tally: BucketTally::default(),
+        })
+    }
+
+    /// Builds the domain and copies `field` into its bricks.
+    ///
+    /// The field's boundary conditions become the domain's.
+    ///
+    /// # Errors
+    ///
+    /// As [`TiledDomain::new`], plus [`TiledError::GridMismatch`] when the
+    /// field is not sampled on the domain's grid.
+    pub fn from_field(
+        field: &Scalar2D,
+        bricks: [usize; 2],
+        model: AdvectionDiffusion,
+    ) -> Result<Self, TiledError> {
+        let mut domain = Self::new(field.grid().clone(), bricks, model)?;
+        domain.state_bounds = field.bounds();
+        domain.set_field(field)?;
+        Ok(domain)
+    }
+
+    /// Selects the activity measure that drives the schedule.
+    pub fn with_activity(mut self, activity: Activity) -> Self {
+        self.activity = activity;
+        self
+    }
+
+    /// Replaces the schedule configuration, keeping the brick state.
+    pub fn with_schedule(mut self, config: ScheduleConfig) -> Self {
+        self.schedule = Schedule::new(config);
+        self
+    }
+
+    /// The parent grid.
+    pub fn grid(&self) -> &Grid2D {
+        &self.grid
+    }
+
+    /// Bricks along `x` and `y`.
+    pub fn bricks(&self) -> [usize; 2] {
+        self.bricks_xy
+    }
+
+    /// Cells along one brick side.
+    pub fn brick_side(&self) -> usize {
+        self.brick_side
+    }
+
+    /// Hierarchy level of the bricks.
+    pub fn level(&self) -> u8 {
+        self.level
+    }
+
+    /// The brick store holding the state.
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    pub fn schedule_mut(&mut self) -> &mut Schedule {
+        &mut self.schedule
+    }
+
+    /// Replaces the state's boundary conditions.
+    pub fn set_bounds(&mut self, bounds: Bounds) {
+        self.state_bounds = bounds;
+    }
+
+    /// Overwrites the brick state from a field on the same grid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TiledError::GridMismatch`] if `field` has a different shape.
+    pub fn set_field(&mut self, field: &Scalar2D) -> Result<(), TiledError> {
+        if field.grid() != &self.grid {
+            return Err(TiledError::GridMismatch);
+        }
+        for brick in &self.bricks {
+            let tile = self
+                .space
+                .tile_mut(brick.key)
+                .ok_or(TiledError::GridMismatch)?;
+            for ly in 0..brick.side {
+                for lx in 0..brick.side {
+                    let value = field.value(
+                        (brick.origin[0] + lx) as isize,
+                        (brick.origin[1] + ly) as isize,
+                    );
+                    *tile.value_mut(lx, ly) = value;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the brick state back into a dense field.
+    pub fn to_field(&self) -> Scalar2D {
+        let mut field = Scalar2D::cell(self.grid.clone());
+        field.set_bounds(self.state_bounds);
+        for brick in &self.bricks {
+            let Some(tile) = self.space.tile(brick.key) else {
+                continue;
+            };
+            for ly in 0..brick.side {
+                for lx in 0..brick.side {
+                    field.set_value(
+                        brick.origin[0] + lx,
+                        brick.origin[1] + ly,
+                        tile.value(lx, ly),
+                    );
+                }
+            }
+        }
+        field
+    }
+
+    /// The scalar's volume integral and its capacity-weighted integral.
+    pub fn totals(&self) -> (f64, f64) {
+        let mut mass = KahanSum::new();
+        let mut energy = KahanSum::new();
+        let volume = self.grid.volume();
+        for (_, tile) in self.space.iter_active_tiles() {
+            for (cell, value) in tile.cells() {
+                mass.add(value * volume);
+                let capacity = self.capacity_field.value(cell.x as isize, cell.y as isize);
+                energy.add(capacity * value * volume);
+            }
+        }
+        (mass.value(), energy.value())
+    }
+
+    /// Runs `intervals` coarse intervals and measures the outcome.
+    pub fn run(&mut self, intervals: u32) -> TiledRunReport {
+        let clock = Instant::now();
+        let (mass_start, energy_start) = self.totals();
+        let stats_before = *self.schedule.stats();
+        let tally_before = self.tally;
+
+        let mut max_fine_bricks = 0;
+        let mut max_coarse_bricks = 0;
+        let mut max_asleep_bricks = 0;
+        for _ in 0..intervals {
+            let interval = self.step_interval();
+            max_fine_bricks = max_fine_bricks.max(interval.fine + interval.woken);
+            max_coarse_bricks = max_coarse_bricks.max(interval.coarse);
+            max_asleep_bricks = max_asleep_bricks.max(interval.skipped());
+        }
+
+        let (mass_end, energy_end) = self.totals();
+        let stats = *self.schedule.stats();
+        TiledRunReport {
+            cells: self.grid.cell_count(),
+            bricks: self.bricks.len(),
+            bricks_xy: self.bricks_xy,
+            brick_side: self.brick_side,
+            level: self.level,
+            intervals,
+            dt: self.schedule.config().dt,
+            mass_start,
+            mass_end,
+            energy_start,
+            energy_end,
+            steps: BucketTally {
+                fine_brick_steps: self.tally.fine_brick_steps - tally_before.fine_brick_steps,
+                coarse_brick_steps: self.tally.coarse_brick_steps - tally_before.coarse_brick_steps,
+                skipped_brick_steps: self.tally.skipped_brick_steps
+                    - tally_before.skipped_brick_steps,
+            },
+            max_fine_bricks,
+            max_coarse_bricks,
+            max_asleep_bricks,
+            sleeps: stats.sleeps - stats_before.sleeps,
+            wakes: stats.wakes - stats_before.wakes,
+            elapsed: clock.elapsed(),
+        }
+    }
+
+    /// Plans one coarse interval, runs its two substeps and flushes the coarse
+    /// bucket.
+    pub fn step_interval(&mut self) -> TiledInterval {
+        let dt = self.schedule.config().dt;
+        let plan = {
+            let (space, bricks, index) = (&self.space, &self.bricks, &self.index);
+            let activity = self.activity;
+            let mut measure = |key: &Key, tile: &Tile| {
+                activity_of(activity, space, bricks, index, *key, tile, dt)
+            };
+            self.schedule.plan_interval(space, &mut measure)
+        };
+
+        let mut woken: BTreeSet<Key> = BTreeSet::new();
+        let mut coarse: BTreeMap<Key, Vec<f64>> = plan
+            .coarse
+            .iter()
+            .map(|key| (*key, vec![0.0; self.brick_side * self.brick_side]))
+            .collect();
+
+        for _ in 0..SUBSTEPS {
+            let built = loop {
+                let candidate = self.build_fluxes(&plan, &woken);
+                let newly: Vec<Key> = self
+                    .schedule
+                    .asleep()
+                    .into_iter()
+                    .filter(|key| !woken.contains(key))
+                    .filter(|key| {
+                        self.border_flux(*key, &candidate.exchange)
+                            > self.schedule.config().wake_flux
+                    })
+                    .collect();
+                if newly.is_empty() {
+                    break candidate;
+                }
+                for key in newly {
+                    self.schedule.wake(key);
+                    woken.insert(key);
+                }
+            };
+            self.apply_substep(&plan, &woken, &built, &mut coarse);
+            self.tally.fine_brick_steps += (plan.fine.len() + woken.len()) as u64;
+            self.tally.skipped_brick_steps += plan.asleep.saturating_sub(woken.len()) as u64;
+        }
+
+        let side = self.brick_side;
+        for (key, balances) in coarse {
+            let Some(&position) = self.index.get(&key) else {
+                continue;
+            };
+            let brick = &self.bricks[position];
+            let Some(tile) = self.space.tile_mut(key) else {
+                continue;
+            };
+            for (index, balance) in balances.iter().enumerate() {
+                let (lx, ly) = (index % side, index / side);
+                *tile.value_mut(lx, ly) -= dt * balance / brick.capacity[index];
+            }
+        }
+        self.tally.coarse_brick_steps += plan.coarse.len() as u64;
+
+        TiledInterval {
+            fine: plan.fine.len(),
+            coarse: plan.coarse.len(),
+            asleep: plan.asleep,
+            woken: woken.len(),
+        }
+    }
+
+    /// Builds a padded field per active brick and publishes border fluxes.
+    fn build_fluxes(&self, plan: &Plan, woken: &BTreeSet<Key>) -> BuiltFluxes {
+        let side = self.brick_side;
+        let mut by_brick = BTreeMap::new();
+        let mut exchange = FaceExchange::new();
+        for key in plan
+            .fine
+            .iter()
+            .chain(plan.coarse.iter())
+            .chain(woken.iter())
+        {
+            let brick = &self.bricks[self.index[key]];
+            let padded = self.gather(brick);
+            let fluxes = face_fluxes(&padded, &brick.model);
+            for row in HALO..HALO + side {
+                for face in [HALO, HALO + side] {
+                    exchange.publish(
+                        brick.x_face([face - HALO, row - HALO]),
+                        fluxes.x_at(face, row),
+                    );
+                }
+            }
+            for column in HALO..HALO + side {
+                for face in [HALO, HALO + side] {
+                    exchange.publish(
+                        brick.y_face([column - HALO, face - HALO]),
+                        fluxes.y_at(column, face),
+                    );
+                }
+            }
+            by_brick.insert(*key, fluxes);
+        }
+        BuiltFluxes { by_brick, exchange }
+    }
+
+    /// Copies the brick and its halo into a padded field.
+    fn gather(&self, brick: &Brick) -> Scalar2D {
+        let mut field = Scalar2D::cell(brick.padded.clone());
+        field.set_bounds(Bounds::neumann());
+        let (width, height) = field.extents();
+        let side = brick.side as i64;
+        let origin = [brick.origin[0] as i64, brick.origin[1] as i64];
+        let tile = self.space.tile(brick.key);
+        for py in 0..height {
+            for px in 0..width {
+                let x = origin[0] + px as i64 - HALO as i64;
+                let y = origin[1] + py as i64 - HALO as i64;
+                let inside = x >= origin[0]
+                    && y >= origin[1]
+                    && x < origin[0] + side
+                    && y < origin[1] + side;
+                let value = match tile {
+                    Some(tile) if inside => {
+                        tile.value((x - origin[0]) as usize, (y - origin[1]) as usize)
+                    }
+                    _ => self.sample(Cell::new(x, y)),
+                };
+                field.set_value(px, py, value);
+            }
+        }
+        field
+    }
+
+    /// Value at a global cell, resolving the domain boundary condition.
+    fn sample(&self, cell: Cell) -> f64 {
+        let (nx, ny) = (self.grid.nx() as i64, self.grid.ny() as i64);
+        let (x, wall_x) = ghost_axis(cell.x, nx, self.state_bounds.left, self.state_bounds.right);
+        let (y, wall_y) = ghost_axis(cell.y, ny, self.state_bounds.bottom, self.state_bounds.top);
+        let mut value = self.space.get(Cell::new(x, y)).unwrap_or(0.0);
+        if let Some(wall) = wall_x {
+            value = 2.0 * wall - value;
+        }
+        if let Some(wall) = wall_y {
+            value = 2.0 * wall - value;
+        }
+        value
+    }
+
+    /// Largest absolute exchange flux on a sleeping brick's four sides.
+    fn border_flux(&self, key: Key, exchange: &FaceExchange) -> f64 {
+        exchange.max_abs(self.bricks[self.index[&key]].border_faces())
+    }
+
+    /// Advances the fine bricks and accumulates the coarse ones.
+    fn apply_substep(
+        &mut self,
+        plan: &Plan,
+        woken: &BTreeSet<Key>,
+        built: &BuiltFluxes,
+        coarse: &mut BTreeMap<Key, Vec<f64>>,
+    ) {
+        let fine: Vec<Key> = plan.fine.iter().chain(woken.iter()).copied().collect();
+        let mut advanced = Vec::with_capacity(fine.len());
+        for key in &fine {
+            let brick = &self.bricks[self.index[key]];
+            let fluxes = &built.by_brick[key];
+            advanced.push((*key, self.balances(brick, fluxes, &built.exchange)));
+        }
+        let mut accumulated = Vec::with_capacity(plan.coarse.len());
+        for key in &plan.coarse {
+            let brick = &self.bricks[self.index[key]];
+            let fluxes = &built.by_brick[key];
+            accumulated.push((*key, self.balances(brick, fluxes, &built.exchange)));
+        }
+
+        let dt = self.schedule.config().dt;
+        let side = self.brick_side;
+        for (key, balances) in advanced {
+            let brick = &self.bricks[self.index[&key]];
+            let Some(tile) = self.space.tile_mut(key) else {
+                continue;
+            };
+            for (index, balance) in balances.iter().enumerate() {
+                let (lx, ly) = (index % side, index / side);
+                *tile.value_mut(lx, ly) -= dt * balance / brick.capacity[index];
+            }
+        }
+        for (key, balances) in accumulated {
+            if let Some(slots) = coarse.get_mut(&key) {
+                for (slot, balance) in slots.iter_mut().zip(balances) {
+                    *slot += balance;
+                }
+            }
+        }
+    }
+
+    /// Net flux balance of every cell of `brick` for this substep.
+    fn balances(&self, brick: &Brick, fluxes: &FaceFluxes, exchange: &FaceExchange) -> Vec<f64> {
+        let side = self.brick_side;
+        let (dx, dy) = (self.grid.dx(), self.grid.dy());
+        let mut out = vec![0.0; side * side];
+        for ly in 0..side {
+            for lx in 0..side {
+                let east = face_x(fluxes, exchange, brick, lx + 1, ly, side);
+                let west = face_x(fluxes, exchange, brick, lx, ly, side);
+                let north = face_y(fluxes, exchange, brick, lx, ly + 1, side);
+                let south = face_y(fluxes, exchange, brick, lx, ly, side);
+                let flux_x = (east - west) / dx;
+                let flux_y = (north - south) / dy;
+                out[ly * side + lx] = flux_x + flux_y;
+            }
+        }
+        out
+    }
+}
+
+/// Flux through a brick's x-face, from the exchange buffer when it is shared.
+fn face_x(
+    fluxes: &FaceFluxes,
+    exchange: &FaceExchange,
+    brick: &Brick,
+    local_x: usize,
+    local_y: usize,
+    side: usize,
+) -> f64 {
+    if local_x == 0 || local_x == side {
+        exchange.rate(brick.x_face([local_x, local_y]))
+    } else {
+        fluxes.x_at(local_x + HALO, local_y + HALO)
+    }
+}
+
+/// Flux through a brick's y-face, from the exchange buffer when it is shared.
+fn face_y(
+    fluxes: &FaceFluxes,
+    exchange: &FaceExchange,
+    brick: &Brick,
+    local_x: usize,
+    local_y: usize,
+    side: usize,
+) -> f64 {
+    if local_y == 0 || local_y == side {
+        exchange.rate(brick.y_face([local_x, local_y]))
+    } else {
+        fluxes.y_at(local_x + HALO, local_y + HALO)
+    }
+}
+
+fn activity_of(
+    activity: Activity,
+    space: &Space,
+    bricks: &[Brick],
+    index: &BTreeMap<Key, usize>,
+    key: Key,
+    tile: &Tile,
+    dt: f64,
+) -> f64 {
+    match activity {
+        Activity::MaxGradient => max_gradient(space, key, tile),
+        Activity::LocalCfl => match index.get(&key) {
+            Some(&position) => bricks[position].max_cfl(dt),
+            None => 0.0,
+        },
+    }
+}
+
+/// Level of a square brick side, if the store supports it.
+fn brick_level(side: usize) -> Option<u8> {
+    if side < TILE_SIDE as usize || !side.is_multiple_of(TILE_SIDE as usize) {
+        return None;
+    }
+    let ratio = side / TILE_SIDE as usize;
+    if !ratio.is_power_of_two() {
+        return None;
+    }
+    let level = ratio.trailing_zeros() as u8;
+    (level <= MAX_LEVEL).then_some(level)
+}
+
+/// Builds one brick's padded grid and sliced model.
+fn build_brick(
+    grid: &Grid2D,
+    model: &AdvectionDiffusion,
+    key: Key,
+    origin: [usize; 2],
+    side: usize,
+) -> Result<Brick, TiledError> {
+    let (dx, dy) = (grid.dx(), grid.dy());
+    let padded_side = side + 2 * HALO;
+    let x0 = grid.origin()[0] + (origin[0] as f64 - HALO as f64) * dx;
+    let y0 = grid.origin()[1] + (origin[1] as f64 - HALO as f64) * dy;
+    let padded = Grid2D::new(
+        x0,
+        y0,
+        x0 + padded_side as f64 * dx,
+        y0 + padded_side as f64 * dy,
+        padded_side,
+        padded_side,
+    )
+    .map_err(TiledError::Grid)?;
+
+    let mut velocity = FaceVector2D::zero(&padded);
+    for py in 0..padded_side {
+        for pf in 0..=padded_side {
+            let global_x = origin[0] as isize + pf as isize - HALO as isize;
+            let global_y = origin[1] as isize + py as isize - HALO as isize;
+            velocity
+                .x
+                .set(pf, py, [model.velocity.x.value(global_x, global_y)]);
+        }
+    }
+    for px in 0..padded_side {
+        for pfy in 0..=padded_side {
+            let global_x = origin[0] as isize + px as isize - HALO as isize;
+            let global_y = origin[1] as isize + pfy as isize - HALO as isize;
+            velocity
+                .y
+                .set(px, pfy, [model.velocity.y.value(global_x, global_y)]);
+        }
+    }
+    velocity.set_bounds(Bounds::neumann());
+
+    let mut diffusivity = Scalar2D::cell(padded.clone());
+    let mut capacity = Scalar2D::cell(padded.clone());
+    for py in 0..padded_side {
+        for px in 0..padded_side {
+            let global_x = clamp_cell(origin[0] as isize + px as isize - HALO as isize, grid.nx());
+            let global_y = clamp_cell(origin[1] as isize + py as isize - HALO as isize, grid.ny());
+            diffusivity.set_value(px, py, model.diffusivity.value(global_x, global_y));
+            capacity.set_value(px, py, model.capacity.value(global_x, global_y));
+        }
+    }
+    diffusivity.set_bounds(Bounds::neumann());
+    capacity.set_bounds(Bounds::neumann());
+
+    let mut real_capacity = vec![0.0; side * side];
+    for ly in 0..side {
+        for lx in 0..side {
+            real_capacity[ly * side + lx] =
+                capacity.value((lx + HALO) as isize, (ly + HALO) as isize);
+        }
+    }
+
+    Ok(Brick {
+        key,
+        origin,
+        side,
+        padded,
+        model: AdvectionDiffusion {
+            velocity,
+            diffusivity,
+            capacity,
+            scheme: AdvectionScheme::Upwind,
+            time: model.time,
+        },
+        capacity: real_capacity,
+    })
+}
+
+/// Clamps a padded cell coordinate into the parent grid's interior.
+fn clamp_cell(coordinate: isize, cells: usize) -> isize {
+    coordinate.clamp(0, cells as isize - 1)
+}
+
+/// Resolves one axis of a ghost coordinate to a stored cell plus a Dirichlet
+/// wall, mirroring `Field2D::apply_boundary`.
+fn ghost_axis(coordinate: i64, cells: i64, low: Bc, high: Bc) -> (i64, Option<f64>) {
+    if coordinate < 0 {
+        match low {
+            Bc::Neumann => (0, None),
+            Bc::Periodic => (coordinate.rem_euclid(cells), None),
+            Bc::Dirichlet(wall) => (0, Some(wall)),
+        }
+    } else if coordinate >= cells {
+        match high {
+            Bc::Neumann => (cells - 1, None),
+            Bc::Periodic => (coordinate.rem_euclid(cells), None),
+            Bc::Dirichlet(wall) => (cells - 1, Some(wall)),
+        }
+    } else {
+        (coordinate, None)
+    }
+}

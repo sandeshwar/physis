@@ -43,6 +43,7 @@ pub mod flux;
 pub mod grid;
 pub mod kahan;
 pub mod material;
+pub mod tiled;
 pub mod timestep;
 
 pub use case::{
