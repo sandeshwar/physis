@@ -126,6 +126,7 @@ pub fn execute_gpu(
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        flow: None,
     })
 }
 

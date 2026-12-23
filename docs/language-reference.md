@@ -15,17 +15,14 @@ The short version of the current state:
   names and units, checks dimensions, topological forms and reference frames,
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
-- `physis run` lowers two 2D subsets and prints a run report. The thermal path
-  puts a `Volume2D` conjugate-heat problem on the `physis-discir` finite-volume
-  solver, on the CPU or on Metal for the thermal step. The reaction path puts a
-  `Volume2D` Michaelis–Menten reaction–diffusion problem on the CPU solver.
-  `hot_sphere_2d.phys` and `tissue_oxygen_2d.phys` run end to end;
-  `capillary_o2.phys` checks but is not lowered because it is 3D.
-- `physis-gpu` is dispatched by `physis run --backend gpu` for the thermal step.
-  `physis-reaction` supplies the reaction network used by the 2D tissue run.
-- The remaining gaps, including the limits of both lowered paths, are listed
-  under [Not yet implemented](#not-yet-implemented) and
-  [Runtime limits](#runtime-limits).
+- `physis run` lowers the supported two-dimensional thermal subset onto the CPU
+  finite-volume solver in `physis-discir` and prints a run report. The
+  `hot_sphere_2d.phys` example runs end to end; `capillary_o2.phys` checks but
+  is not yet lowered.
+- The Metal stencil backend in `physis-gpu` and the reaction kinetics and bridge
+  in `physis-reaction` are implemented and tested, but `physis run` does not
+  call them.
+- The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
 ## Module structure
 
@@ -62,8 +59,6 @@ summary:
 ```text
 $ ./target/debug/physis check examples/hot_sphere_2d.phys
 ok: 12 items
-$ ./target/debug/physis check examples/tissue_oxygen_2d.phys
-ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
 ```
@@ -108,47 +103,6 @@ checker calls `physis_core::parse_unit` on every field unit, law quantity and
 `let` annotation it type-checks. A unit that is never part of a checked
 expression can still escape, for example a coordinate unit in a domain type
 argument; `physis run` validates the domain's coordinate unit while lowering.
-
-## What `physis run` does
-
-`physis run` parses and checks the module, then lowers one of two supported
-shapes:
-
-- **Thermal.** One 2D `Volume2D` domain, one circular `RigidBody`, a fluid and
-  a solid thermal law, and a `∂(domain ∩ body)` temperature-continuity couple
-  are put on a uniform advection–diffusion grid. The grid comes from the
-  domain's `adaptive` range, and `solve … for` plus
-  `timestep: local_cfl(max_courant: …)` set the horizon and CFL control.
-- **Reaction.** One 2D `Volume2D` tissue domain, one reaction whose rate is
-  `michaelis_menten(…)`, one substrate field, one vessel reservoir field, and a
-  `∂(Vessel ∩ Tissue)` permeable-wall couple are put on a uniform
-  reaction–diffusion grid. Diffusion and reaction are operator-split on the CPU;
-  the wall is held at the reservoir concentration.
-
-The CLI flags apply as follows:
-
-- `--backend auto|cpu|gpu` selects the backend. `auto` is the default and uses
-  the GPU when an adapter exists, otherwise the CPU with a printed note. `cpu`
-  never touches the graphics stack. `gpu` requires an adapter and exits `3`
-  when none exists. For a reaction module, the GPU covers the thermal step only,
-  so the solve stays on the CPU; an explicit `gpu` request prints a note saying
-  so rather than pretending the reaction ran on the device.
-- `--grid N` overrides the thermal run's cells per axis. The reaction grid is
-  chosen from the reaction–diffusion length and is not overridden.
-- `--steps N` caps the simulated time steps. The report then shows the smaller
-  `steps` count and a shorter simulated time; the reaction warm-up still runs
-  first.
-- `--json` prints the same report as one JSON object instead of text.
-
-Advisory `note:` lines go to stderr and the report goes to stdout. The
-advisories name what the run accepted but did not integrate: momentum and
-rigid-body motion, interface traction, refinement, sleep/wake, the accelerator
-target, and untracked reaction products. The `target` note is produced while
-lowering, so it also appears on a GPU run. Notes never change the exit status.
-
-Exit status is `1` for parse or semantic errors, `2` for a lowering or solver
-error, and `3` for an explicit `--backend gpu` without an adapter. The precise
-runtime limits are in [Runtime limits](#runtime-limits).
 
 ## Dimensional type system
 
@@ -798,48 +752,6 @@ targets as declared laws or reactions, and the parameters mentioned by a
 unvalidated at check time. `physis run` accepts a horizon and
 `timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target`
 as advisory notes, and rejects any other `timestep` setting with status `2`.
-Grid size and the step cap are CLI flags (`--grid`, `--steps`), not module
-settings.
-
-## Runtime limits
-
-These are the limits of this worktree as built here. Each point names how it was
-verified; the behavioural claims are also pinned by
-`crates/physis-cli/tests/docs_snippets.rs`.
-
-- **Momentum and body motion stay fixed.** The thermal run advances temperature
-  only. Velocity is read once from the initial `v` field and installed as a
-  uniform advection field; the body is masked from its initial circle and its
-  pose, velocity and angular velocity are never updated. The run says so in the
-  `body … held fixed` and `law … momentum is held fixed` notes. Verified by
-  running `physis run examples/hot_sphere_2d.phys --backend cpu` and reading
-  `lower.rs` and `simulate.rs`.
-- **The GPU covers the thermal step only.** `--backend gpu` selects
-  `gpu::execute_gpu`, which runs the advection–diffusion update on the device
-  and reads the field back for conservation accounting. It does not integrate
-  reactions. A reaction module always takes the CPU path; `physis run
-  examples/tissue_oxygen_2d.phys --backend gpu` prints `note: the GPU backend
-  covers the thermal step only; the reaction solve continues on the CPU
-  backend`. The reaction report has no `backend:` line. Verified by that
-  command and by reading `gpu.rs`.
-- **Reaction runs are narrow.** One Michaelis–Menten reaction consuming one
-  substrate on one 2D tissue domain, one vessel reservoir field, and one
-  `∂(Vessel ∩ Tissue)` wall; diffusion and reaction are operator-split. The
-  products `CO2`, `H2O` and `ATP` are not tracked. Verified by running the
-  tissue example and reading `lower_reaction`.
-- **3D and tiled execution are not reachable from the CLI.** `physis-discir`
-  has 3D and tiled solvers, and `physis-mpm` is a 3D material point method, but
-  CLI lowering accepts only `Volume2D` and calls the dense 2D `Scalar2D` path.
-  `physis run examples/capillary_o2.phys` exits `2` with `error: Tissue: domain
-  type SoftVolume3D is not supported yet (only Volume2D)`, and no CLI flag
-  selects a 3D or tiled solver. Verified by that command and by reading
-  `lower::domain_geometry` and the `physis-cli` imports.
-- **Other declarations are rejected.** The thermal path rejects species and
-  reaction declarations, multiple domains and multiple bodies. The reaction
-  path rejects bodies, laws, populations and multiple reactions. Both reject a
-  second `solve` or `couple` block. Each exits `2` with an `error:` line naming
-  the declaration. Verified by reading `lower.rs` and by the capillary run
-  above.
 
 ## Not yet implemented
 
@@ -859,7 +771,7 @@ cover.
 - **Unit coverage everywhere.** A unit is validated when an expression or field
   type is type-checked. Units in untyped positions, such as a domain type
   argument, escape `physis check`; `physis run` validates the coordinate unit of
-  each domain it lowers.
+  the one domain it supports.
 - **Markers as the primary topological form.** The type name decides the form
   when it is known, so `Scalar @Cell` is a 0-form at cells and cannot be used as
   a 3-form. The marker is only a fallback for an unknown type name. There is no
@@ -891,9 +803,8 @@ cover.
   surface is the boundary of the set.
 - **Solve validation.** Only `refine`, `surrogate`, and arbitrary settings are
   parsed. Target references and guard parameters are checked; setting names and
-  values are not. From the module, `physis run` supports only a horizon and
-  `local_cfl(max_courant: …)`; `--grid`, `--steps` and `--json` are CLI
-  overrides.
+  values are not. `physis run` supports only a horizon and
+  `local_cfl(max_courant: …)`.
 - **ASCII spellings.** `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and
   `D/Dt` exist. The blueprint's `integral` spelling is not implemented: there is
   no ASCII form for `∫`, and `integral(x)` is an ordinary call expression.
@@ -901,22 +812,22 @@ cover.
   string interpolation or raw strings, no modulo, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special
   `(v · ∇)v` advection case.
-- **Runtime scope.** `physis run` lowers either a 2D conjugate-heat problem or a
-  2D single-substrate reaction–diffusion problem; see
-  [Runtime limits](#runtime-limits) for the exact boundaries. In the thermal
-  path momentum and body motion are held fixed, `refine`, `sleep` and the
-  accelerator `target` are advisory notes, and mass is reported as constant
-  because the thermal solve transports no mass. Declarations outside the two
-  lowered shapes are rejected with status `2`: species and reactions in the
-  thermal path, bodies, laws and populations in the reaction path, and extra
-  bodies, unsupported interfaces or settings in either.
-- **GPU integration.** `physis run --backend gpu` dispatches the thermal
-  advection–diffusion step to `physis-gpu`, which has a working Metal five-point
-  stencil and a double-single transport path. Reactions stay on the CPU, and
-  the CLI's `target` line is advisory; see
+- **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
+  one circular `RigidBody`, a fluid and solid thermal law, and a
+  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
+  `conserves momentum` law is present it also integrates incompressible flow
+  with Boussinesq buoyancy reading the temperature field and Brinkman no-slip
+  on the body, operator-split as momentum prediction, penalization, pressure
+  projection, then energy transport. Body motion is held fixed, `refine`,
+  `sleep` and the accelerator `target` are advisory notes, and mass is reported
+  as constant because the flow transports no mass through the closed domain.
+  Species, populations, reactions, multiple domains, multiple bodies and
+  general interfaces are rejected with status `2`.
+- **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
+  double-single path, but `physis run` never dispatches to it. The CLI's
+  `target` line is accepted and ignored; see
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, and a 1D continuum bridge with a
-  capillary wall. `physis run` consumes one `reaction` (Michaelis–Menten) plus
-  its wall `couple` for the 2D `tissue_oxygen_2d.phys` example. The 3D
-  `capillary_o2.phys` therefore checks but does not run.
+  capillary wall, but `physis run` does not consume a `reaction` or a reaction
+  `couple` yet. `capillary_o2.phys` therefore checks but does not run.

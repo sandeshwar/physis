@@ -11,17 +11,23 @@
 //!
 //! leaves `div u = 0`. We solve the symmetric positive-definite system
 //! `A φ = b` with `A = -L` using conjugate gradients preconditioned by the
-//! constant Jacobi diagonal of the five-point stencil. Closed and periodic
-//! domains give `A` a constant null space, so the right-hand side is projected
-//! to zero mean and the gauge is fixed to zero mean after the solve.
+//! incomplete Cholesky factorisation `M = L Lᵀ` of the five-point stencil
+//! (IC(0)), which keeps the iteration count near `sqrt(n)` instead of `n` and
+//! lets the residual reach the `1e-12` range the divergence audit needs.
+//! Closed and periodic domains give `A` a constant null space, so the
+//! right-hand side is projected to zero mean and the gauge is fixed to zero
+//! mean after the solve.
 //!
 //! The operator is applied with an allocation-free five-point stencil on flat
 //! row-major storage, identical to `Scalar2D::laplacian` with the pressure
 //! boundary conditions applied.
 
 use crate::field::Scalar2D;
-use crate::grid::{Bc, Bounds, Grid2D};
+use crate::grid::{Bc, Bounds, Region};
 use crate::kahan::KahanSum;
+
+/// Iterations between exact-residual restarts of the conjugate-gradient loop.
+const RESTART_INTERVAL: usize = 256;
 
 /// A completed Poisson solve.
 #[derive(Clone, Debug)]
@@ -34,73 +40,206 @@ pub(crate) struct PoissonSolution {
     pub residual: f64,
 }
 
-/// Solves `-L φ = rhs` on the interior, preconditioned by the Jacobi diagonal.
-pub(crate) fn solve(
+/// Solves `-L φ = rhs` starting from `initial` (the previous step's potential),
+/// which removes most of the conjugate-gradient work in successive steps.
+///
+/// `solid` marks the immersed body: its cells are not unknowns, the faces that
+/// touch it carry zero velocity, and the potential is not differentiated
+/// there, so the corrected velocity is divergence-free *and* no-slip in one
+/// projection.
+pub(crate) fn solve_with_initial(
     rhs: &Scalar2D,
+    initial: Option<&[f64]>,
     tolerance: f64,
     max_iterations: usize,
     bounds: Bounds,
+    solid: Option<&Region>,
 ) -> PoissonSolution {
     let grid = rhs.grid().clone();
     let (nx, ny) = (grid.nx(), grid.ny());
     let (dx, dy) = (grid.dx(), grid.dy());
     let count = nx * ny;
-    let diagonal_inverse = 1.0 / (2.0 * (1.0 / (dx * dx) + 1.0 / (dy * dy)));
+    let (inv_dx2, inv_dy2) = (1.0 / (dx * dx), 1.0 / (dy * dy));
     let wrap_x = bounds.left == Bc::Periodic && bounds.right == Bc::Periodic;
     let wrap_y = bounds.bottom == Bc::Periodic && bounds.top == Bc::Periodic;
 
     let index = |i: usize, j: usize| j * nx + i;
-    let resolve = |i: isize, j: isize| -> (usize, usize) {
-        let ii = if wrap_x {
-            i.rem_euclid(nx as isize) as usize
-        } else {
-            i.clamp(0, nx as isize - 1) as usize
-        };
-        let jj = if wrap_y {
-            j.rem_euclid(ny as isize) as usize
-        } else {
-            j.clamp(0, ny as isize - 1) as usize
-        };
-        (ii, jj)
-    };
-    let sample = |field: &[f64], i: isize, j: isize| -> f64 {
-        let (ii, jj) = resolve(i, j);
-        field[index(ii, jj)]
+    let is_fluid = |i: usize, j: usize| solid.is_none_or(|region| !region.contains(i, j));
+
+    // Five-point stencil with the body faces removed: a face touching a solid
+    // cell is a wall (zero velocity), so it contributes nothing to the cell's
+    // divergence or to its potential equation.
+    let mut diagonal = vec![0.0; count];
+    let mut links: Vec<[(usize, f64); 4]> = vec![[(0, 0.0); 4]; count];
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = index(i, j);
+            if !is_fluid(i, j) {
+                diagonal[idx] = 1.0;
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut west = (0usize, 0.0f64);
+            let mut east = (0usize, 0.0f64);
+            let mut south = (0usize, 0.0f64);
+            let mut north = (0usize, 0.0f64);
+            if i > 0 && is_fluid(i - 1, j) {
+                west = (index(i - 1, j), inv_dx2);
+                sum += inv_dx2;
+            } else if i == 0 && wrap_x && is_fluid(nx - 1, j) {
+                west = (index(nx - 1, j), inv_dx2);
+                sum += inv_dx2;
+            }
+            if i + 1 < nx && is_fluid(i + 1, j) {
+                east = (index(i + 1, j), inv_dx2);
+                sum += inv_dx2;
+            } else if i + 1 == nx && wrap_x && is_fluid(0, j) {
+                east = (index(0, j), inv_dx2);
+                sum += inv_dx2;
+            }
+            if j > 0 && is_fluid(i, j - 1) {
+                south = (index(i, j - 1), inv_dy2);
+                sum += inv_dy2;
+            } else if j == 0 && wrap_y && is_fluid(i, ny - 1) {
+                south = (index(i, ny - 1), inv_dy2);
+                sum += inv_dy2;
+            }
+            if j + 1 < ny && is_fluid(i, j + 1) {
+                north = (index(i, j + 1), inv_dy2);
+                sum += inv_dy2;
+            } else if j + 1 == ny && wrap_y && is_fluid(i, 0) {
+                north = (index(i, 0), inv_dy2);
+                sum += inv_dy2;
+            }
+            links[idx] = [west, east, south, north];
+            diagonal[idx] = sum;
+        }
+    }
+    let apply = |input: &[f64], out: &mut [f64]| {
+        for k in 0..count {
+            let mut value = diagonal[k] * input[k];
+            for &(neighbour, weight) in &links[k] {
+                if weight != 0.0 {
+                    value -= weight * input[neighbour];
+                }
+            }
+            out[k] = value;
+        }
     };
 
-    let mean = mean(rhs, &grid);
+    let mut fluid_count = 0usize;
+    let mut sum = KahanSum::new();
+    for j in 0..ny {
+        for i in 0..nx {
+            if is_fluid(i, j) {
+                sum.add(rhs.value(i as isize, j as isize));
+                fluid_count += 1;
+            }
+        }
+    }
+    let mean = if fluid_count == 0 {
+        0.0
+    } else {
+        sum.value() / fluid_count as f64
+    };
     let mut b = vec![0.0; count];
     for j in 0..ny {
         for i in 0..nx {
-            b[index(i, j)] = rhs.value(i as isize, j as isize) - mean;
+            if is_fluid(i, j) {
+                b[index(i, j)] = rhs.value(i as isize, j as isize) - mean;
+            }
         }
     }
 
     let mut x = vec![0.0; count];
-    let mut r = b.clone();
-    let mut z: Vec<f64> = r.iter().map(|value| diagonal_inverse * value).collect();
+    if let Some(guess) = initial.filter(|guess| guess.len() == count) {
+        let mut total = 0.0;
+        for j in 0..ny {
+            for i in 0..nx {
+                if is_fluid(i, j) {
+                    total += guess[index(i, j)];
+                }
+            }
+        }
+        let guess_mean = if fluid_count == 0 {
+            0.0
+        } else {
+            total / fluid_count as f64
+        };
+        for j in 0..ny {
+            for i in 0..nx {
+                if is_fluid(i, j) {
+                    let idx = index(i, j);
+                    x[idx] = guess[idx] - guess_mean;
+                }
+            }
+        }
+    }
+
+    // IC(0) factor of the masked five-point stencil: the pivots use only the
+    // west and south links, which are already computed in row-major order.
+    let mut factor = vec![1.0; count];
+    for idx in 0..count {
+        let mut pivot = diagonal[idx];
+        for &(neighbour, weight) in &links[idx] {
+            if weight != 0.0 && neighbour < idx {
+                pivot -= weight * weight / factor[neighbour];
+            }
+        }
+        factor[idx] = pivot.max(f64::MIN_POSITIVE);
+    }
+    let mut work = vec![0.0; count];
+    let precondition = |r: &[f64], out: &mut [f64], work: &mut [f64]| {
+        for idx in 0..count {
+            let mut value = r[idx];
+            for &(neighbour, weight) in &links[idx] {
+                if weight != 0.0 && neighbour < idx {
+                    value += weight * work[neighbour];
+                }
+            }
+            work[idx] = value / factor[idx];
+        }
+        for idx in (0..count).rev() {
+            let mut value = work[idx];
+            for &(neighbour, weight) in &links[idx] {
+                if weight != 0.0 && neighbour > idx {
+                    value += weight * out[neighbour];
+                }
+            }
+            out[idx] = value / factor[idx];
+        }
+    };
+
+    let mut ap = vec![0.0; count];
+    apply(&x, &mut ap);
+    let mut r: Vec<f64> = b.iter().zip(&ap).map(|(b, ap)| b - ap).collect();
+    let mut z = vec![0.0; count];
+    precondition(&r, &mut z, &mut work);
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
     let b_norm = norm(&b).max(f64::MIN_POSITIVE);
-    let mut ap = vec![0.0; count];
 
     let mut iterations = 0;
     let mut residual = norm(&r) / b_norm;
+    let mut since_restart = 0usize;
     while residual > tolerance && iterations < max_iterations {
-        for j in 0..ny {
-            for i in 0..nx {
-                let centre = p[index(i, j)];
-                let (ii, jj) = (i as isize, j as isize);
-                let lap_x =
-                    (sample(&p, ii + 1, jj) - 2.0 * centre + sample(&p, ii - 1, jj)) / (dx * dx);
-                let lap_y =
-                    (sample(&p, ii, jj + 1) - 2.0 * centre + sample(&p, ii, jj - 1)) / (dy * dy);
-                ap[index(i, j)] = -(lap_x + lap_y);
-            }
-        }
+        apply(&p, &mut ap);
         let curvature = dot(&p, &ap);
-        if curvature <= 0.0 {
-            break;
+        // Loss of conjugacy shows up as a non-positive curvature; rebuild the
+        // exact residual from `b - A x` instead of trusting the recursively
+        // updated one, which is what limits plain CG below about `1e-10`.
+        if curvature <= 0.0 || since_restart >= RESTART_INTERVAL {
+            apply(&x, &mut ap);
+            for k in 0..count {
+                r[k] = b[k] - ap[k];
+            }
+            precondition(&r, &mut z, &mut work);
+            p.copy_from_slice(&z);
+            rz = dot(&r, &z);
+            residual = norm(&r) / b_norm;
+            since_restart = 0;
+            iterations += 1;
+            continue;
         }
         let alpha = rz / curvature;
         for k in 0..count {
@@ -108,13 +247,26 @@ pub(crate) fn solve(
             r[k] -= alpha * ap[k];
         }
         iterations += 1;
+        since_restart += 1;
         residual = norm(&r) / b_norm;
         if residual <= tolerance {
-            break;
+            // The recursively updated residual can drift below the true one;
+            // confirm with `b - A x` before accepting the projection.
+            apply(&x, &mut ap);
+            residual = exact_residual(&b, &ap) / b_norm;
+            if residual <= tolerance {
+                break;
+            }
+            for k in 0..count {
+                r[k] = b[k] - ap[k];
+            }
+            precondition(&r, &mut z, &mut work);
+            p.copy_from_slice(&z);
+            rz = dot(&r, &z);
+            since_restart = 0;
+            continue;
         }
-        for k in 0..count {
-            z[k] = diagonal_inverse * r[k];
-        }
+        precondition(&r, &mut z, &mut work);
         let rz_next = dot(&r, &z);
         let beta = rz_next / rz;
         for k in 0..count {
@@ -123,12 +275,26 @@ pub(crate) fn solve(
         rz = rz_next;
     }
 
-    let gauge = x.iter().sum::<f64>() / count as f64;
+    let mut gauge = 0.0;
+    for j in 0..ny {
+        for i in 0..nx {
+            if is_fluid(i, j) {
+                gauge += x[index(i, j)];
+            }
+        }
+    }
+    gauge = if fluid_count == 0 {
+        0.0
+    } else {
+        gauge / fluid_count as f64
+    };
     let mut pressure = Scalar2D::cell(grid);
     pressure.set_bounds(bounds);
     for j in 0..ny {
         for i in 0..nx {
-            pressure.set_value(i, j, x[index(i, j)] - gauge);
+            if is_fluid(i, j) {
+                pressure.set_value(i, j, x[index(i, j)] - gauge);
+            }
         }
     }
 
@@ -151,10 +317,11 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).max(0.0).sqrt()
 }
 
-fn mean(a: &Scalar2D, grid: &Grid2D) -> f64 {
+fn exact_residual(b: &[f64], ax: &[f64]) -> f64 {
     let mut sum = KahanSum::new();
-    for (i, j) in grid.iter_cells() {
-        sum.add(a.value(i as isize, j as isize));
+    for (b, ax) in b.iter().zip(ax) {
+        let difference = b - ax;
+        sum.add(difference * difference);
     }
-    sum.value() / grid.cell_count() as f64
+    sum.value().max(0.0).sqrt()
 }
