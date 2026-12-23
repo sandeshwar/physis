@@ -124,6 +124,13 @@ fn run(
             Resolution::Cpu { note: None }
         }
         (lower::Config::Reaction(_), _) => Resolution::Cpu { note: None },
+        (lower::Config::Thermal3D(_), BackendRequest::Gpu) => {
+            eprintln!(
+                "note: there is no 3D GPU path; the 3D thermal solve runs on the CPU backend"
+            );
+            Resolution::Cpu { note: None }
+        }
+        (lower::Config::Thermal3D(_), _) => Resolution::Cpu { note: None },
         (lower::Config::Flow(_), backend) => {
             match backend::resolve(backend, physis_gpu::Device::new) {
                 Ok(Resolution::Gpu(_)) => {
