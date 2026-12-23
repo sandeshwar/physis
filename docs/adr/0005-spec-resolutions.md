@@ -1,0 +1,82 @@
+# 0005: Stage 1 checker spec resolutions
+
+## Context
+
+The parser and the typed symbolic layer landed before the checker. That exposed
+five questions the outline in `docs/language-reference.md` leaves open:
+topological markers, which terms satisfy a `conserves` claim, how reaction
+species resolve, how frames behave at interfaces, and what a domain set
+difference or a boundary variable means. The checker settles them in
+`crates/physis-physir/src/check/`; this record states the decisions so the
+grammar and the checker stay aligned.
+
+## 1. Type constructs, not `@` markers, decide the topological form
+
+A field's algebra comes from its type name: `Scalar` is a Point (0-form),
+`Vector` an Edge (1-form), `Flux` a Face (2-form), `SymTensor` a rank-2
+symmetric tensor, and `Cell` a Cell (3-form). The `@Cell`/`@Edge`/`@Face`
+marker is a storage hint and only selects the form when the type name is not
+one the table knows. The language-reference table calls `Scalar<U> @Cell` a
+3-form, but the reference laws differentiate and add temperatures as ordinary
+scalars; treating the marker as the form would make `∇T` and `∇ · (k∇T)`
+illegal. The type construct wins.
+
+## 2. A `conserves` claim needs a matching flux or density rate
+
+Each supported claim has a canonical density and flux: energy `J/m³` and
+`J/(m²·s)`, momentum `kg/(m²·s)` and `Pa`, mass `kg/m³` and `kg/(m²·s)`,
+charge `A·s/m³` and `A/m²`, amount `mol/m³` and `mol/(m²·s)`, angular
+momentum `kg/(m·s)` and `kg/s²`. A law satisfies `conserves X` when one
+equation side contains a divergence whose dimension is `X`'s density rate or
+whose flux dimension is `X`'s flux, or contains a time derivative and the
+equation's dimension is `X`'s density rate. If a law has divergences but none
+matches, the claim reports the flux mismatch; a claim with no supporting term
+at all is an error. Unknown claim names are warnings rather than guesses.
+
+## 3. Species resolve through the builtin table, declarations, and domain suffixes
+
+The builtin table is Glucose `C6H12O6`, O2, CO2, H2O and ATP. A `species`
+declaration overrides a builtin through `formula` (a string or bare token) and
+`charge` (an integer) entries. A reaction name such as `O2_tissue` first
+resolves exactly, then by stripping `_domain` suffixes, because reaction terms
+often name the field that carries the species. An unresolved species is a
+warning and skips the balance, since no atom counts exist. ATP is a
+coarse-grained energy carrier with no atoms and zero charge by default: the
+reference aerobic-respiration reaction writes 32 ATP as an energy yield, not as
+an atom-balanced product; a declaration can give it a real formula when a model
+needs one. Mass is summed from standard atomic weights in micrograms per mole;
+charge defaults to zero for neutral species.
+
+## 4. Frame rules apply to laws and `let` values, not to `couple` bodies
+
+Inside a law, `∂/∂t` is legal only on Eulerian fields, `D/Dt` only on
+Lagrangian (body or population) fields, and one equation may not mix the two
+without an explicit material derivative. A `let` value obeys the same rules.
+`couple` blocks are interface equations: `v|_S == Sphere.vel` intentionally
+relates a Eulerian field to a Lagrangian body property across the boundary, so
+the frame-mixing rule is not applied there. This keeps the interface honest
+without forbidding the conversion the language exists to express.
+
+## 5. Set differences restrict fields; boundary variables must be declared
+
+For `law ... over A \ B`, `self` in a body or population field resolves to its
+owning entity, and mentioning a field whose declared `over` domain is in `B`
+is an error. Domain-set names may denote domains, bodies or populations, so
+`∂(Tank ∩ Sphere)` accepts a fluid `Tank` and a rigid `Sphere`. In a `couple`,
+every restricted variable `x|_S` whose base is an identifier or member path
+must resolve to a declared field or body member; dimension agreement is checked
+when both sides of a boundary equation are typeable. Opaque operators and
+parameters such as `flux(O2)` and `permeability` are left to later stages
+instead of being rejected as unknown fields.
+
+## Consequences
+
+- The checker's decisions are explicit and testable; the negative corpus pins
+  each one to a typed diagnostic.
+- `Scalar<U> @Cell` remains a scalar in laws even though the reference table
+  calls it a 3-form; a future discrete-forms stage may reintroduce a separate
+  storage form without changing the symbolic algebra.
+- Unknown species and conservation names degrade to warnings, so a partially
+  modelled reaction still parses and checks.
+- Interface equations are exempt from the frame-mixing rule by construction,
+  not by a special case in the frame walker.

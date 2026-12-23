@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 physis-syntax.workspace = true
+physis-physir.workspace = true
 
 [lints]
 workspace = true

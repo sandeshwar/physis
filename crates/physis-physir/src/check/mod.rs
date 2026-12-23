@@ -1,15 +1,226 @@
 //! Dimensional, topological and reference-frame consistency checks.
+//!
+//! The checker runs over a parsed module before any numerical code is
+//! generated. It reports, for each declaration in source order,
+//!
+//! - dimensional mismatches in laws, `let` annotations and declared field units;
+//! - conservation claims that no divergence or time-derivative term supports;
+//! - stoichiometric imbalances in reactions (atoms, mass and charge);
+//! - Eulerian/Lagrangian frame mistakes;
+//! - illegal differential-operator forms and inconsistent `couple` interfaces;
+//! - references to domains, materials, bodies and fields that do not exist.
+//!
+//! The AST carries no spans, so every diagnostic names the declaration it came
+//! from and reproduces the offending construct in words. [`check`] returns the
+//! plain [`Diagnostic`] stream the rest of the compiler consumes;
+//! [`diagnose`] additionally exposes a typed [`DiagnosticKind`] for tests and
+//! tooling.
 
-use physis_syntax::Item;
+mod balance;
+mod conservation;
+mod interface;
+mod stoichiometry;
+mod world;
 
-use crate::Diagnostic;
+use physis_core::Dimension;
+use physis_syntax::{Item, Span};
 
-/// The semantic checker for a parsed module.
-#[derive(Debug, Default)]
-pub struct Checker;
+use self::world::World;
+
+use crate::{Diagnostic, Severity};
+
+/// The category of a checker diagnostic.
+///
+/// Tests match on these variants instead of message text, so wording can
+/// improve without breaking the negative corpus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    /// Two values that must agree carry different canonical dimensions.
+    DimensionMismatch {
+        /// The dimension found on the declared or left side.
+        left: Dimension,
+        /// The dimension found on the annotated or right side.
+        right: Dimension,
+    },
+    /// A unit expression does not parse.
+    UnitNotParseable {
+        /// The offending unit text.
+        unit: String,
+    },
+    /// A dimensional or algebraic error discovered while typing an expression.
+    Dimensional {
+        /// The underlying explanation.
+        detail: String,
+    },
+    /// A `conserves` clause has no matching divergence or conserved density.
+    ConservationMissing {
+        /// The claimed invariant.
+        quantity: String,
+    },
+    /// A `conserves` clause only has divergences of the wrong quantity.
+    ConservationFluxMismatch {
+        /// The claimed invariant.
+        quantity: String,
+        /// The flux dimensions that were found instead.
+        found: Vec<Dimension>,
+    },
+    /// A conservation claim the checker has no dimension table for.
+    UnknownConservation {
+        /// The claimed invariant.
+        quantity: String,
+    },
+    /// A reaction does not balance one element.
+    AtomImbalance {
+        /// The element symbol.
+        element: String,
+        /// Reactant atom count.
+        reactants: i128,
+        /// Product atom count.
+        products: i128,
+    },
+    /// A reaction does not balance mass (in micrograms per mole).
+    MassImbalance {
+        /// Reactant molar mass.
+        reactants: i128,
+        /// Product molar mass.
+        products: i128,
+    },
+    /// A reaction does not balance electric charge.
+    ChargeImbalance {
+        /// Reactant charge.
+        reactants: i128,
+        /// Product charge.
+        products: i128,
+    },
+    /// A species has no formula in the builtin or declared table.
+    UnknownSpecies {
+        /// The species name as written.
+        name: String,
+    },
+    /// A stoichiometric coefficient is not an integer.
+    BadCoefficient {
+        /// The coefficient text as written.
+        text: String,
+    },
+    /// A term mixes Eulerian and Lagrangian quantities, or uses the wrong
+    /// derivative for the frame.
+    FrameViolation {
+        /// The underlying explanation.
+        detail: String,
+    },
+    /// An operand form is illegal for a differential operator, or a term's
+    /// static type disagrees with its operands.
+    TopologicalForm {
+        /// The underlying explanation.
+        detail: String,
+    },
+    /// The two sides of a `couple` equation disagree across the boundary.
+    CoupleDimensionMismatch {
+        /// Left-hand dimension.
+        left: Dimension,
+        /// Right-hand dimension.
+        right: Dimension,
+    },
+    /// A restricted boundary variable is not declared.
+    UndeclaredBoundaryVariable {
+        /// The variable name as written.
+        name: String,
+    },
+    /// A law over a set difference mentions a field restricted to the removed set.
+    RemovedSetReference {
+        /// The field name as written.
+        field: String,
+        /// The removed domain the field belongs to.
+        domain: String,
+    },
+    /// A referenced entity is not declared.
+    UndefinedReference {
+        /// The name as written.
+        name: String,
+    },
+}
+
+/// A checker diagnostic with its declaration name and typed category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    /// The declaration the diagnostic came from.
+    pub declaration: String,
+    /// The typed category.
+    pub kind: DiagnosticKind,
+    /// The compiler-facing diagnostic.
+    pub diagnostic: Diagnostic,
+}
+
+impl CheckDiagnostic {
+    fn error(declaration: &str, kind: DiagnosticKind, detail: impl Into<String>) -> Self {
+        Self::new(declaration, kind, Severity::Error, detail)
+    }
+
+    fn warning(declaration: &str, kind: DiagnosticKind, detail: impl Into<String>) -> Self {
+        Self::new(declaration, kind, Severity::Warning, detail)
+    }
+
+    fn new(
+        declaration: &str,
+        kind: DiagnosticKind,
+        severity: Severity,
+        detail: impl Into<String>,
+    ) -> Self {
+        let detail = detail.into();
+        let message = format!("{declaration}: {detail}");
+        Self {
+            declaration: declaration.to_string(),
+            kind,
+            diagnostic: Diagnostic {
+                span: Span::new(0, 0),
+                severity,
+                message,
+            },
+        }
+    }
+}
 
 /// Type-checks a module and returns every diagnostic it finds.
-pub fn check(_items: &[Item]) -> Vec<Diagnostic> {
-    // TODO(stage1): SI dimension, tensor form, frame and stoichiometry checks.
-    unimplemented!("PhysIR checker")
+///
+/// Diagnostics are ordered by declaration, in source order.
+pub fn check(items: &[Item]) -> Vec<Diagnostic> {
+    diagnose(items)
+        .into_iter()
+        .map(|found| found.diagnostic)
+        .collect()
+}
+
+/// Type-checks a module and returns typed diagnostics.
+pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
+    let world = World::from_items(items);
+    let mut diagnostics = Vec::new();
+    for item in items {
+        match item {
+            Item::Domain(domain) => {
+                diagnostics.extend(balance::check_domain(&world, domain));
+            }
+            Item::Material(_) => {}
+            Item::Species(_) => {}
+            Item::Field(field) => {
+                diagnostics.extend(balance::check_field(&world, &field.name, field));
+            }
+            Item::Body(body) => {
+                diagnostics.extend(balance::check_body(&world, &body.name, &body.entries));
+            }
+            Item::Population(population) => {
+                diagnostics.extend(balance::check_body(
+                    &world,
+                    &population.name,
+                    &population.entries,
+                ));
+            }
+            Item::Law(law) => diagnostics.extend(balance::check_law(&world, law)),
+            Item::Reaction(reaction) => {
+                diagnostics.extend(stoichiometry::check_reaction(&world, reaction));
+            }
+            Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),
+            Item::Solve(solve) => diagnostics.extend(interface::check_solve(&world, solve)),
+        }
+    }
+    diagnostics
 }

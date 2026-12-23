@@ -1,0 +1,544 @@
+//! The declaration index the checks resolve names against.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::calculus::{Form, Scope, Statics};
+use crate::check::{CheckDiagnostic, DiagnosticKind};
+use physis_core::{Dimension, parse_unit};
+use physis_syntax::ast::{
+    Body, DomainSet, Expr, Field, Item, Member, Population, Species, TypeRef,
+};
+
+/// The atom counts, charge and molar mass of a chemical species.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpeciesInfo {
+    /// Elements and how many atoms of each one molecule carries.
+    pub(crate) atoms: BTreeMap<String, i128>,
+    /// Net electric charge in elementary units.
+    pub(crate) charge: i128,
+    /// Molar mass in micrograms per mole, or `None` when an element has no
+    /// tabulated atomic mass.
+    pub(crate) molar_mass: Option<i128>,
+}
+
+impl SpeciesInfo {
+    fn from_atoms(atoms: BTreeMap<String, i128>, charge: i128) -> Self {
+        let molar_mass = atoms.iter().try_fold(0_i128, |total, (element, count)| {
+            let mass = atomic_mass(element)?;
+            total.checked_add(count.checked_mul(mass)?)
+        });
+        Self {
+            atoms,
+            charge,
+            molar_mass,
+        }
+    }
+}
+
+/// Where a field lives, for the `over A \ B` restriction check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FieldSite {
+    /// The domain named after `over`, with `self` already resolved.
+    pub(crate) domain: Option<String>,
+}
+
+/// Every declaration in a module, indexed by name.
+#[derive(Debug, Clone)]
+pub(crate) struct World {
+    /// Declared domains.
+    pub(crate) domains: BTreeSet<String>,
+    /// Declared materials.
+    pub(crate) materials: BTreeSet<String>,
+    /// Declared rigid or soft bodies.
+    pub(crate) bodies: BTreeSet<String>,
+    /// Declared populations.
+    pub(crate) populations: BTreeSet<String>,
+    /// Declared laws.
+    pub(crate) laws: BTreeSet<String>,
+    /// Declared reactions.
+    pub(crate) reactions: BTreeSet<String>,
+    /// Builtin and declared species.
+    pub(crate) species: BTreeMap<String, SpeciesInfo>,
+    /// Fields and the domain they are restricted to.
+    pub(crate) fields: BTreeMap<String, FieldSite>,
+    /// The symbolic scope used to translate expressions.
+    pub(crate) scope: Scope,
+}
+
+impl World {
+    /// Indexes every declaration in `items`.
+    pub(crate) fn from_items(items: &[Item]) -> Self {
+        let mut world = World {
+            domains: BTreeSet::new(),
+            materials: BTreeSet::new(),
+            bodies: BTreeSet::new(),
+            populations: BTreeSet::new(),
+            laws: BTreeSet::new(),
+            reactions: BTreeSet::new(),
+            species: builtin_species(),
+            fields: BTreeMap::new(),
+            scope: Scope::from_items(items),
+        };
+        for item in items {
+            match item {
+                Item::Domain(domain) => {
+                    world.domains.insert(domain.name.clone());
+                }
+                Item::Material(material) => {
+                    world.materials.insert(material.name.clone());
+                }
+                Item::Species(species) => {
+                    world.declare_species(species);
+                }
+                Item::Field(field) => {
+                    world.declare_field(&field.name, field, field.over.clone());
+                }
+                Item::Body(body) => {
+                    world.bodies.insert(body.name.clone());
+                    world.declare_body_fields(body);
+                }
+                Item::Population(population) => {
+                    world.populations.insert(population.name.clone());
+                    world.declare_population_fields(population);
+                }
+                Item::Law(law) => {
+                    world.laws.insert(law.name.clone());
+                }
+                Item::Reaction(reaction) => {
+                    world.reactions.insert(reaction.name.clone());
+                }
+                _ => {}
+            }
+        }
+        world
+    }
+
+    /// Whether `name` denotes a domain or a body, both of which may appear in
+    /// domain-set expressions such as `∂(Tank ∩ Sphere)`.
+    pub(crate) fn is_spatial_entity(&self, name: &str) -> bool {
+        self.domains.contains(name) || self.bodies.contains(name) || self.populations.contains(name)
+    }
+
+    /// The field site named `name` (qualified or not).
+    pub(crate) fn field_site(&self, name: &str) -> Option<&FieldSite> {
+        self.fields.get(name)
+    }
+
+    /// A species by exact name, then by stripping `_domain` suffixes used for
+    /// field spellings such as `O2_tissue`.
+    pub(crate) fn species(&self, name: &str) -> Option<&SpeciesInfo> {
+        if let Some(species) = self.species.get(name) {
+            return Some(species);
+        }
+        let mut candidate = name;
+        while let Some((base, _)) = candidate.rsplit_once('_') {
+            if let Some(species) = self.species.get(base) {
+                return Some(species);
+            }
+            candidate = base;
+        }
+        None
+    }
+
+    fn declare_species(&mut self, species: &Species) {
+        let Some(atoms) = species_formula(species) else {
+            return;
+        };
+        let charge = species_charge(species).unwrap_or(0);
+        self.species
+            .insert(species.name.clone(), SpeciesInfo::from_atoms(atoms, charge));
+    }
+
+    fn declare_field(&mut self, qualified: &str, field: &Field, domain: Option<String>) {
+        let site = FieldSite { domain };
+        self.fields.insert(qualified.to_string(), site.clone());
+        if qualified != field.name {
+            self.fields.insert(field.name.clone(), site);
+        }
+    }
+
+    fn declare_body_fields(&mut self, body: &Body) {
+        for member in &body.entries {
+            if let Member::Field(field) = member {
+                let domain = match field.over.as_deref() {
+                    None | Some("self") => Some(body.name.clone()),
+                    Some(other) => Some(other.to_string()),
+                };
+                self.declare_field(&format!("{}.{}", body.name, field.name), field, domain);
+            }
+        }
+    }
+
+    fn declare_population_fields(&mut self, population: &Population) {
+        for member in &population.entries {
+            if let Member::Field(field) = member {
+                let domain = match field.over.as_deref() {
+                    None | Some("self") => Some(population.name.clone()),
+                    Some(other) => Some(other.to_string()),
+                };
+                self.declare_field(
+                    &format!("{}.{}", population.name, field.name),
+                    field,
+                    domain,
+                );
+            }
+        }
+    }
+}
+
+/// The builtin species table. ATP is a coarse-grained energy carrier: the
+/// reference aerobic-respiration reaction treats its 32 ATP as an energy yield,
+/// not as an atom-balanced product, so it carries no atoms or charge here.
+fn builtin_species() -> BTreeMap<String, SpeciesInfo> {
+    let mut species = BTreeMap::new();
+    let mut insert = |name: &str, formula: &str, charge: i128| {
+        if let Some(atoms) = parse_formula(formula) {
+            species.insert(name.to_string(), SpeciesInfo::from_atoms(atoms, charge));
+        }
+    };
+    insert("Glucose", "C6H12O6", 0);
+    insert("O2", "O2", 0);
+    insert("CO2", "CO2", 0);
+    insert("H2O", "H2O", 0);
+    species.insert(
+        "ATP".to_string(),
+        SpeciesInfo::from_atoms(BTreeMap::new(), 0),
+    );
+    species
+}
+
+/// Parses a chemical formula such as `C6H12O6` into element counts.
+pub(crate) fn parse_formula(text: &str) -> Option<BTreeMap<String, i128>> {
+    let mut counts = BTreeMap::new();
+    let mut chars = text.chars().peekable();
+    while let Some(first) = chars.next() {
+        if !first.is_ascii_uppercase() {
+            return None;
+        }
+        let mut element = String::from(first);
+        if let Some(next) = chars.peek().copied()
+            && next.is_ascii_lowercase()
+            && let Some(next) = chars.next()
+        {
+            element.push(next);
+        }
+        let mut digits = String::new();
+        while let Some(digit) = chars.peek().copied() {
+            if digit.is_ascii_digit() {
+                digits.push(digit);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let count = if digits.is_empty() {
+            1
+        } else {
+            digits.parse::<i128>().ok()?
+        };
+        *counts.entry(element).or_insert(0) += count;
+    }
+    if counts.is_empty() {
+        None
+    } else {
+        Some(counts)
+    }
+}
+
+/// The standard atomic weights used for mass balance, in micrograms per mole.
+pub(crate) fn atomic_mass(element: &str) -> Option<i128> {
+    Some(match element {
+        "H" => 1_008_000,
+        "C" => 12_011_000,
+        "N" => 14_007_000,
+        "O" => 15_999_000,
+        "P" => 30_974_000,
+        "S" => 32_060_000,
+        "Na" => 22_990_000,
+        "K" => 39_098_000,
+        "Ca" => 40_078_000,
+        "Mg" => 24_305_000,
+        "Cl" => 35_453_000,
+        "Fe" => 55_845_000,
+        "Zn" => 65_380_000,
+        "Cu" => 63_546_000,
+        "Mn" => 54_938_000,
+        "Co" => 58_933_000,
+        "Se" => 78_971_000,
+        "I" => 126_904_000,
+        _ => return None,
+    })
+}
+
+fn species_formula(species: &Species) -> Option<BTreeMap<String, i128>> {
+    species.entries.iter().find_map(|binding| {
+        if binding.name != "formula" {
+            return None;
+        }
+        match &binding.value {
+            Expr::String(text) | Expr::Ident(text) => parse_formula(text),
+            _ => None,
+        }
+    })
+}
+
+fn species_charge(species: &Species) -> Option<i128> {
+    species.entries.iter().find_map(|binding| {
+        if binding.name != "charge" {
+            return None;
+        }
+        integer_value(&binding.value)
+    })
+}
+
+fn integer_value(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Number(text) => text.parse().ok(),
+        Expr::Unary {
+            op: physis_syntax::ast::UnaryOp::Neg,
+            expr,
+        } => integer_value(expr)?.checked_neg(),
+        Expr::Unary {
+            op: physis_syntax::ast::UnaryOp::Pos,
+            expr,
+        } => integer_value(expr),
+        _ => None,
+    }
+}
+
+/// Flattens a domain-set expression into the names it mentions.
+pub(crate) fn domain_names(set: &DomainSet) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_domain_names(set, &mut names);
+    names
+}
+
+fn collect_domain_names(set: &DomainSet, names: &mut BTreeSet<String>) {
+    match set {
+        DomainSet::Name(name) => {
+            names.insert(name.clone());
+        }
+        DomainSet::Union(lhs, rhs) | DomainSet::Inter(lhs, rhs) | DomainSet::Diff(lhs, rhs) => {
+            collect_domain_names(lhs, names);
+            collect_domain_names(rhs, names);
+        }
+        DomainSet::Boundary(inner) => collect_domain_names(inner, names),
+    }
+}
+
+/// The names on the right of every set difference in `set`.
+pub(crate) fn removed_names(set: &DomainSet) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_removed(set, &mut names);
+    names
+}
+
+fn collect_removed(set: &DomainSet, names: &mut BTreeSet<String>) {
+    match set {
+        DomainSet::Name(_) => {}
+        DomainSet::Diff(lhs, rhs) => {
+            collect_removed(lhs, names);
+            collect_domain_names(rhs, names);
+            collect_removed(rhs, names);
+        }
+        DomainSet::Union(lhs, rhs) | DomainSet::Inter(lhs, rhs) => {
+            collect_removed(lhs, names);
+            collect_removed(rhs, names);
+        }
+        DomainSet::Boundary(inner) => collect_removed(inner, names),
+    }
+}
+
+/// Every identifier and dotted member path mentioned by `expr`.
+pub(crate) fn expressions_identifiers<'a>(
+    expressions: impl IntoIterator<Item = &'a Expr>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for expr in expressions {
+        collect_identifiers(expr, &mut names);
+    }
+    names
+}
+
+fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Ident(name) => {
+            names.insert(name.clone());
+        }
+        Expr::Member { base, .. } => {
+            if let Some(dotted) = dotted_name(expr) {
+                names.insert(dotted);
+            }
+            collect_identifiers(base, names);
+        }
+        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_identifiers(item, names);
+            }
+        }
+        Expr::Quantity { value, .. } => collect_identifiers(value, names),
+        Expr::Unary { expr, .. }
+        | Expr::Grad(expr)
+        | Expr::Divergence(expr)
+        | Expr::Curl(expr)
+        | Expr::MaterialDerivative(expr)
+        | Expr::Abs(expr)
+        | Expr::Where(expr) => collect_identifiers(expr, names),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_identifiers(lhs, names);
+            collect_identifiers(rhs, names);
+        }
+        Expr::Call { callee, args } => {
+            collect_identifiers(callee, names);
+            for arg in args {
+                match arg {
+                    physis_syntax::ast::Argument::Positional(expr) => {
+                        collect_identifiers(expr, names)
+                    }
+                    physis_syntax::ast::Argument::Named { value, .. } => {
+                        collect_identifiers(value, names)
+                    }
+                }
+            }
+        }
+        Expr::Restrict { base, .. } | Expr::Partial { expr: base, .. } => {
+            collect_identifiers(base, names);
+        }
+        Expr::Integral {
+            integrand, measure, ..
+        } => {
+            collect_identifiers(integrand, names);
+            if let Some(measure) = measure {
+                names.insert(measure.clone());
+            }
+        }
+    }
+}
+
+/// The base expression of every `x|_S` restriction in `expr`.
+pub(crate) fn restricted_variables<'a>(
+    expressions: impl IntoIterator<Item = &'a Expr>,
+) -> Vec<&'a Expr> {
+    let mut found = Vec::new();
+    for expr in expressions {
+        collect_restricted(expr, &mut found);
+    }
+    found
+}
+
+fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
+    if let Expr::Restrict { base, .. } = expr {
+        found.push(base);
+    }
+    match expr {
+        Expr::Tuple(items) => {
+            for item in items {
+                collect_restricted(item, found);
+            }
+        }
+        Expr::Quantity { value, .. } => collect_restricted(value, found),
+        Expr::Unary { expr, .. }
+        | Expr::Grad(expr)
+        | Expr::Divergence(expr)
+        | Expr::Curl(expr)
+        | Expr::MaterialDerivative(expr)
+        | Expr::Abs(expr)
+        | Expr::Where(expr)
+        | Expr::Restrict { base: expr, .. }
+        | Expr::Partial { expr, .. } => collect_restricted(expr, found),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_restricted(lhs, found);
+            collect_restricted(rhs, found);
+        }
+        Expr::Call { callee, args } => {
+            collect_restricted(callee, found);
+            for arg in args {
+                match arg {
+                    physis_syntax::ast::Argument::Positional(expr) => {
+                        collect_restricted(expr, found)
+                    }
+                    physis_syntax::ast::Argument::Named { value, .. } => {
+                        collect_restricted(value, found)
+                    }
+                }
+            }
+        }
+        Expr::Member { base, .. } => collect_restricted(base, found),
+        Expr::Integral {
+            integrand, measure, ..
+        } => {
+            collect_restricted(integrand, found);
+            let _ = measure;
+        }
+        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+    }
+}
+
+/// The final dotted name of a member chain, e.g. `Sphere.T_s`.
+pub(crate) fn dotted_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::Member { base, name } => Some(format!("{}.{}", dotted_name(base)?, name)),
+        _ => None,
+    }
+}
+
+/// The topological form a type name denotes, if any.
+pub(crate) fn form_of(name: &str) -> Option<Form> {
+    Form::from_name(name)
+}
+
+/// Why a `let` annotation cannot be turned into static properties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnnotationError {
+    /// The unit argument does not parse.
+    Unit(String),
+    /// The type name does not denote a known form.
+    Form(String),
+}
+
+impl AnnotationError {
+    /// The checker diagnostic this annotation failure becomes.
+    pub(crate) fn into_kind(self) -> DiagnosticKind {
+        match self {
+            AnnotationError::Unit(unit) => DiagnosticKind::UnitNotParseable { unit },
+            AnnotationError::Form(detail) => DiagnosticKind::TopologicalForm { detail },
+        }
+    }
+}
+
+/// Statics from a `let` annotation such as `Vector<m/s>`.
+pub(crate) fn statics_from_type_ref(ty: &TypeRef) -> Result<Statics, AnnotationError> {
+    let dimension = match &ty.arg {
+        Some(text) => *parse_unit(text)
+            .map_err(|_| AnnotationError::Unit(text.clone()))?
+            .dimension(),
+        None => Dimension::dimensionless(),
+    };
+    let form = form_of(&ty.name).ok_or_else(|| {
+        AnnotationError::Form(format!(
+            "cannot determine the topological form of type `{}`",
+            ty.name
+        ))
+    })?;
+    Ok(Statics::new(dimension, form, None))
+}
+
+/// Builds an error diagnostic.
+pub(crate) fn error(
+    declaration: &str,
+    kind: DiagnosticKind,
+    detail: impl Into<String>,
+) -> CheckDiagnostic {
+    CheckDiagnostic::error(declaration, kind, detail)
+}
+
+/// Builds a warning diagnostic.
+pub(crate) fn warning(
+    declaration: &str,
+    kind: DiagnosticKind,
+    detail: impl Into<String>,
+) -> CheckDiagnostic {
+    CheckDiagnostic::warning(declaration, kind, detail)
+}
