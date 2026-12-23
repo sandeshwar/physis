@@ -100,6 +100,7 @@ fn parse_snippet(path: &Path, line: usize, source: &str) {
 fn documented_phys_blocks_parse() {
     let root = workspace_root();
     let mut documents = vec![
+        root.join("README.md"),
         root.join("docs/language-reference.md"),
         root.join("docs/grammar.md"),
         root.join("docs/quickstart.md"),
@@ -158,7 +159,11 @@ fn example_programs_parse() {
 #[test]
 fn example_programs_check_clean() {
     let root = workspace_root();
-    for relative in ["examples/hot_sphere_2d.phys", "examples/capillary_o2.phys"] {
+    for relative in [
+        "examples/hot_sphere_2d.phys",
+        "examples/tissue_oxygen_2d.phys",
+        "examples/capillary_o2.phys",
+    ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
@@ -190,6 +195,12 @@ fn quickstart_minimal_program_checks_clean() {
         "{}:{line}: the checker rejected the quickstart program: {diagnostics:#?}",
         path.display()
     );
+    assert_eq!(
+        items.len(),
+        4,
+        "{}:{line}: the quickstart says `ok: 4 items`",
+        path.display()
+    );
 }
 
 /// The quickstart's check summaries must match the CLI item counts.
@@ -203,7 +214,11 @@ fn quickstart_check_summaries_match_cli() {
         .filter(|line| line.starts_with("ok:"))
         .collect();
     let mut actual = Vec::new();
-    for relative in ["examples/hot_sphere_2d.phys", "examples/capillary_o2.phys"] {
+    for relative in [
+        "examples/hot_sphere_2d.phys",
+        "examples/tissue_oxygen_2d.phys",
+        "examples/capillary_o2.phys",
+    ] {
         let output = Command::new(EXE)
             .args(["check", relative])
             .current_dir(&root)
@@ -251,6 +266,253 @@ fn quickstart_run_report_matches_cli() {
         "{}: the quickstart report drifted from the CLI",
         quickstart.display()
     );
+}
+
+/// Every documented `check <path>` command must print the `ok:` line below it.
+#[test]
+fn documented_check_commands_match_cli() {
+    let root = workspace_root();
+    let documents = [
+        root.join("README.md"),
+        root.join("docs/language-reference.md"),
+        root.join("docs/quickstart.md"),
+        root.join("examples/README.md"),
+    ];
+    let mut verified = 0;
+
+    for path in documents {
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let lines: Vec<&str> = text.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let Some(relative) = check_command_path(line) else {
+                continue;
+            };
+            // Illustrative error snippets point at files that do not exist, and
+            // `minimal.phys` is created by the reader. The real examples are
+            // the ones this test can run.
+            if !root.join(relative).is_file() {
+                continue;
+            }
+            let expected = lines[index + 1..]
+                .iter()
+                .map(|candidate| candidate.trim())
+                .find(|candidate| !candidate.is_empty() && !candidate.starts_with("```"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}:{}: no `ok:` line after `check {relative}`",
+                        path.display(),
+                        index + 1
+                    )
+                });
+            assert!(
+                expected.starts_with("ok:"),
+                "{}:{}: expected an `ok:` line after `check {relative}`, found `{expected}`",
+                path.display(),
+                index + 1
+            );
+
+            let output = Command::new(EXE)
+                .args(["check", relative])
+                .current_dir(&root)
+                .output()
+                .expect("the physis binary runs");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{}:{}: `check {relative}` failed:\n{}",
+                path.display(),
+                index + 1,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            assert_eq!(
+                actual,
+                expected,
+                "{}:{}: the documented check output for {relative} drifted",
+                path.display(),
+                index + 1
+            );
+            verified += 1;
+        }
+    }
+
+    assert!(
+        verified >= 9,
+        "expected the docs to document at least 9 runnable example checks, found {verified}"
+    );
+}
+
+/// The examples README pins the stable lines of both runnable programs and the
+/// status of the 3D program that only checks.
+#[test]
+fn examples_readme_run_outputs_match_cli() {
+    let root = workspace_root();
+    let readme = root.join("examples/README.md");
+
+    let expected = text_block_after(&readme, "<!-- examples-thermal-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_2d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "thermal run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "examples/README.md thermal run");
+
+    let expected = text_block_after(&readme, "<!-- examples-reaction-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_2d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "reaction run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "examples/README.md reaction run");
+
+    let expected = text_block_after(&readme, "3D capillary program checks");
+    let error_line = expected
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("error:"))
+        .expect("the 3D example block documents its error line");
+    let output = Command::new(EXE)
+        .args(["run", "examples/capillary_o2.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the 3D example should be rejected by lowering"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(error_line),
+        "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
+    );
+}
+
+/// The quickstart claims about `--steps`, `--grid`, `--json`, and an explicit
+/// GPU request on a reaction module.
+#[test]
+fn documented_run_flags_match_cli() {
+    let root = workspace_root();
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_2d.phys",
+            "--backend",
+            "cpu",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("steps: 1"),
+        "--steps 1 should report one step"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_2d.phys",
+            "--backend",
+            "cpu",
+            "--grid",
+            "48",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("grid: 48 x 48 cells"),
+        "--grid 48 should override the adaptive grid"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_2d.phys",
+            "--backend",
+            "cpu",
+            "--steps",
+            "1",
+            "--json",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        json.starts_with("{\n"),
+        "--json should print one JSON object"
+    );
+    assert!(json.contains("\"backend\": \"cpu\""));
+    assert!(json.contains("\"grid\": {\"nx\": 160, \"ny\": 160, \"dx\": 0.0125}"));
+
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_2d.phys", "--backend", "gpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the GPU backend covers the thermal step only"),
+        "a GPU request on a reaction module must say it stays on the CPU:\n{stderr}"
+    );
+}
+
+fn check_command_path(line: &str) -> Option<&str> {
+    let command = line.trim().strip_prefix("$ ").unwrap_or(line.trim());
+    let mut after_check = false;
+    for token in command.split_whitespace() {
+        if after_check {
+            return token.ends_with(".phys").then_some(token);
+        }
+        if token == "check" {
+            after_check = true;
+        }
+    }
+    None
+}
+
+fn assert_lines_present(actual: &str, expected: &str, context: &str) {
+    for line in expected
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        assert!(
+            actual.lines().any(|candidate| candidate.trim() == line),
+            "{context}: documented line `{line}` is missing from:\n{actual}"
+        );
+    }
 }
 
 /// Returns the text of the first ` ```text ` block after `marker`.
