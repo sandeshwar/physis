@@ -1,0 +1,340 @@
+# Physis grammar
+
+This is the concrete grammar accepted by `crates/physis-syntax/src/parser.rs`
+and `src/lexer.rs`. It describes the implementation, not the blueprint's prose.
+Where the parser is looser than the blueprint, the looseness is stated here.
+
+The notation is ISO-style EBNF: `{ x }` is zero or more, `[ x ]` is optional,
+`( x | y )` is a choice, and `,` concatenates. Terminals are quoted. `EOF` is
+the end of input. Whitespace and comments may appear between tokens unless a
+rule says a token must be immediately adjacent.
+
+## Lexical grammar
+
+Keywords are not reserved. `domain`, `material`, `law`, `in`, `over`, and the
+rest are ordinary identifiers; the parser gives them meaning only in specific
+positions. This is why `Water` and `T` are usable as names.
+
+```text
+module      = { item }, EOF ;
+
+item        = domain-decl | material-decl | species-decl | field-decl
+            | body-decl | population-decl | law-decl | reaction-decl
+            | couple-decl | solve-decl ;
+
+ident       = ident-start, { ident-part } ;
+ident-start = letter | "_" ;
+ident-part  = letter | digit | "_" ;
+
+letter      = ? Unicode alphabetic character ? ;
+digit       = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+
+number      = digit, { digit },
+              [ ".", digit, { digit } ],
+              [ ( "e" | "E" ), [ "+" | "-" ], digit, { digit } ] ;
+
+string      = '"', { string-char }, '"' ;
+string-char = ? any character except '"' and "\" ?
+            | "\", ( "n" | "t" | "r" | '"' | "\" ) ;
+
+comment     = "//", { ? any character except newline ? }
+            | "/*", { ? any character ? }, "*/" ;
+```
+
+Notes on the lexer:
+
+- There is no leading-dot number: `.5` is a `.` token followed by `5`. A
+  trailing dot is not part of a number either: `1.` is `1`, then `.`.
+- `..` is a single token (`DotDot`), and `1..2` scans as `1`, `..`, `2`.
+- An unrecognised escape after `\` is preserved literally: the backslash and the
+  following character both become part of the string value.
+- `/* ... */` comments do not nest. An unterminated block comment or string is a
+  lexical error.
+- Single characters outside the token set are lexical errors. `%` in
+  particular is not a modulo operator.
+
+## Declarations
+
+```text
+domain-decl     = "domain", ident, ":", type-ref,
+                  [ "embedded_in", ident ], [ attributes ] ;
+
+material-decl   = "material", ident, "{", bindings, "}" ;
+
+species-decl    = "species", ident,
+                  [ ( "in" | "over" ), ident ],
+                  [ "{", bindings, "}" ] ;
+
+field-decl      = "field", field-body ;
+
+body-decl       = "body", ident, ":", type-ref, "{", members, "}" ;
+
+population-decl = "population", ident, ":", type-ref,
+                  [ "over", ident ], [ "{", members, "}" ] ;
+
+law-decl        = "law", ident,
+                  [ "(", [ params ], ")" ],
+                  [ "over", domain-set ],
+                  [ "conserves", name-list ],
+                  "{", statements, "}" ;
+
+reaction-decl   = "reaction", ident,
+                  [ "over", domain-set ],
+                  [ "conserves", name-list ],
+                  "{", stoichiometry, bindings, "}" ;
+
+couple-decl     = "couple", ident, "on", ident, "=", domain-set,
+                  "{", statements, "}" ;
+
+solve-decl      = "solve", ident, "for", expression,
+                  "{", { solve-clause, binding-separator }, "}" ;
+```
+
+Shared pieces:
+
+```text
+type-ref        = ident, [ dimension ] ;
+
+field-body      = ident, ":", field-type, [ "over", ident ], [ "=", expression ] ;
+field-type      = ident, [ dimension ], [ "@", ident ] ;
+
+attributes      = "[", [ attribute, { ",", attribute }, [ "," ] ], "]" ;
+attribute       = ident, ":", expression ;
+
+params          = param, { ",", param }, [ "," ] ;
+param           = ident, ":", type-ref ;
+
+name-list       = ident, { ",", ident }, [ "," ] ;
+
+bindings        = { binding, binding-separator } ;
+binding         = ident, ":", expression ;
+
+members         = { member, binding-separator } ;
+member          = field-decl | ( ident, ":", expression ) ;
+
+binding-separator = [ "," ], [ ";" ] ;
+```
+
+`dimension` is a raw angle-bracketed literal:
+
+```text
+dimension       = "<", { dimension-token }, ">" ;
+dimension-token = ? any token, except "{", "}", ",", ";", and except ">"
+                    when the parenthesis depth is zero ? ;
+```
+
+The text between `<` and `>` is trimmed. It must be non-empty. Parentheses are
+tracked only to decide which `>` closes the literal; the contents are stored as
+a string and are not parsed by the syntax crate. A dimension literal can
+therefore contain an invalid unit such as `furlong` and still parse.
+
+### Statements
+
+```text
+statements      = { statement, binding-separator } ;
+statement       = let-stmt | equation-or-assignment ;
+let-stmt        = "let", ident, [ ":", type-ref ], "=", expression ;
+equation-or-assignment
+                = range-expression,
+                  ( "==" | "≡" | "=" | "+=" | "-=" ),
+                  expression ;
+```
+
+The left side of an equation or assignment is a `range-expression`, which is
+the expression grammar below with top-level comparisons removed. A comparison
+on the left therefore needs parentheses. The right side is a full `expression`.
+A failed statement is discarded up to the next `}` or `;` during error
+recovery, but that is a diagnostic behaviour, not part of the accepted grammar.
+
+### Reactions and solve clauses
+
+```text
+stoichiometry   = stoich-term, { "+", stoich-term },
+                  "->", stoich-term, { "+", stoich-term } ;
+stoich-term     = [ number ], ident ;
+
+solve-clause    = "refine", ident, "where", expression
+                | "surrogate", ident, "via", expression
+                | ident, ":", expression ;
+```
+
+A stoichiometric coefficient is a bare number token. A reaction body has one
+required arrow and then ordinary `bindings` (`rate: ...`, for example).
+
+### Domain sets
+
+```text
+domain-set      = domain-union, { "\\", domain-union } ;
+domain-union    = domain-atom, { ( "∩" | "∪" ), domain-atom } ;
+domain-atom     = "∂", domain-atom
+                | "(", domain-set, ")"
+                | ident ;
+```
+
+`\` is set difference. `∩` and `∪` share one loop, so they associate left to
+right with no precedence between them; use parentheses when mixing them. The
+only other set atoms are names, boundaries, and parenthesised sets.
+
+## Expressions
+
+Expressions are parsed with precedence climbing. Every binary operator is
+left-associative except `^`, which is right-associative.
+
+```text
+expression      = or-expression ;
+
+or-expression   = and-expression, { "||", and-expression } ;
+and-expression  = comparison, { "&&", comparison } ;
+comparison      = range-expression, { comparison-op, range-expression } ;
+range-expression= additive, { "..", additive } ;
+additive        = multiplicative, { ( "+" | "-" ), multiplicative } ;
+multiplicative  = unary, { ( "*" | "/" | "·" | "×" ), unary } ;
+
+unary           = ( "-" | "+" | "!" ), unary
+                | where-expression
+                | nabla
+                | partial
+                | integral
+                | abs
+                | power ;
+
+power           = postfix, [ "^", unary ] ;
+
+comparison-op   = "==" | "≡" | "!=" | "<" | "<=" | ">" | ">=" ;
+```
+
+`where` binds its whole operand, so it swallows the rest of the enclosing
+expression:
+
+```text
+where-expression = "where", expression ;
+```
+
+### Calculus forms
+
+```text
+nabla           = "∇", [ "·", unary | "×", unary | unary ] ;
+
+partial         = "∂", ( "/", "∂", ident, unary
+                       | unary, "/", "∂", ident ) ;
+
+integral        = "∫", [ surface ], expression, [ measure ] ;
+surface         = "_", ident ;
+measure         = ident ;   (* must start with "d" and have length > 1 *)
+
+abs             = "|", expression, "|" ;
+```
+
+The three `∇` forms are divergence, curl, and gradient. When nothing that can
+start a primary follows `∇`, the parser produces a bare gradient-operator node
+instead of a gradient; that is what makes `(v · ∇)v` parse. `surface` is the
+identifier after `_`, so `∫_S f dA` and `∫ _S f dA` both work. The optional
+`dA` measure is recognised only when it starts with `d` and has more than one
+character. Because the integrand is a full expression, a measure that touches a
+numeric integrand is read as a unit suffix: `∫ 2dA` is the integral of the
+quantity `2dA`, not an integral with measure `dA`.
+
+### Primary and postfix expressions
+
+```text
+postfix         = primary, { postfix-op } ;
+postfix-op      = ".", ident
+                | call
+                | restriction ;
+
+primary         = number, [ quantity-suffix ]
+                | string
+                | "true"
+                | "false"
+                | ascii-derivative
+                | material-short
+                | ident
+                | group-or-tuple ;
+
+call            = "(", [ call-args ], ")" ;
+call-args       = argument, { ",", argument }, [ "," ] ;
+argument        = [ ident, ":" ], expression ;
+
+restriction     = "|", ( underscore-ident | "_", ident ) ;
+underscore-ident= ? an identifier whose first character is "_" and whose
+                    length is greater than one ? ;
+```
+
+`call` is only a call when the `(` immediately follows the callee; `f (x)` is
+not a call. The same adjacency rule applies to `quantity-suffix`. `restriction`
+does not require adjacency, so `v|_S`, `v |_S`, and `v | _ S` all parse.
+
+### Quantity suffixes
+
+```text
+quantity-suffix = immediate-dimension | immediate-bare-unit ;
+immediate-dimension = ? a dimension literal with no whitespace before "<" ? ;
+immediate-bare-unit = ? an identifier with no whitespace before it, starting
+                        with a letter, containing only alphanumerics, and not
+                        one of the reserved words below ? ;
+```
+
+The reserved words that cannot be bare units are `in`, `over`, `where`,
+`conserves`, `on`, `for`, `via`, `refine`, `surrogate`, `embedded_in`, `true`,
+and `false`. Thus `5<cm>`, `5cm`, and `293.15<K>` are quantities, but `5 <cm>`
+is a comparison and `5 < cm` does not form a quantity. A bracket suffix may
+follow a parenthesised tuple, as in `(0, 0)<m/s>`; a bare unit may not.
+
+### Groups, tuples, and advection
+
+```text
+group-or-tuple  = "(", ")"
+                | "(", expression, ")", [ dimension ]
+                | "(", expression, { ",", expression }, ")", [ dimension ] ;
+```
+
+`()` is the empty tuple, `(x)` is a group, and `(x, y, ...)` is a tuple. A
+group whose value is a bare `∇` or a dot product whose right operand is a bare
+`∇`, followed by a primary, is turned into a multiplication. That single
+special case is what allows the advection spelling `(v · ∇)v`; there is no
+general implicit multiplication.
+
+Two ASCII derivative spellings are word primaries:
+
+```text
+ascii-derivative = ( ( "d", "/", "dt" ) | ( "D", "/", "Dt" ) ),
+                   "(", [ call-args ], ")" ;
+material-short   = "D", ident-rest, "/", "Dt" ;
+ident-rest       = ? the non-empty characters after the leading "D" in a
+                      single identifier ? ;
+```
+
+`d/dt(T)` and `D/Dt(T)` are the parenthesised forms. `DT_s/Dt` is the
+unparenthesised Lagrangian form: the lexer produces one identifier `DT_s`, and
+the parser recognises the leading `D` and the trailing `/Dt`. `d/dt` always
+records the variable `t`; `∂x/∂y` records whatever identifier follows `∂`.
+
+Calls named `grad`, `div`, `curl`, `dot`, and `cross` are rewritten into the
+corresponding calculus or binary AST nodes when all arguments are positional
+and the arity matches (one, one, one, two, two). Any other call keeps the
+generic `Expr::Call` form. This is why `grad(T)` and `∇T` produce equal ASTs.
+
+## Parser recovery
+
+`parse` never stops at the first error. A failed item is discarded until the
+next top-level declaration word, and a failed statement is discarded until the
+next `}`, `;`, or end of input. The returned `Result<Vec<Item>, Vec<ParseError>>`
+contains every error collected in one pass. Each `ParseError` has a byte span
+into the source. `physis check` renders that span as a 1-based line and
+character column.
+
+## Differences from the blueprint
+
+- The blueprint talks about seven declaration groups; the parser has ten
+  keywords: `domain`, `material`, `species`, `field`, `body`, `population`,
+  `law`, `reaction`, `couple`, and `solve`.
+- There is no frame syntax, no frame annotation, and no type or topological
+  check in the grammar. `Scalar`, `Flux`, `Vector`, and `SymTensor` are ordinary
+  type names, and `@Cell` is an ordinary marker.
+- Unit literals are opaque text. `physis-core::parse_unit` defines the real unit
+  language, but the syntax grammar accepts any non-empty balanced text.
+- The blueprint lists `integral` as an ASCII spelling of `∫`. The parser has no
+  such rewrite: `integral(x)` is an ordinary call. The ASCII spellings that do
+  exist are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and `D/Dt`.
+- There are no control-flow or function-definition productions, no indexing, no
+  modulo, and no string interpolation.

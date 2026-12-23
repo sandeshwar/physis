@@ -1,32 +1,64 @@
 # Physis
 
-Physis is a physics-native programming language for describing matter, fields
-and living systems declaratively. Authors write domains, materials, governing
-laws, reactions and multiphysics couplings in math-aligned syntax, and the
-compiler checks dimensions, conservation invariants and frame consistency
-before it emits anything numeric. The full rationale and specification live in
-[the blueprint](Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md).
+Physis is a declarative, physics-native language for describing domains,
+materials, fields, conservation laws, reactions, multiphysics couplings, and
+solver strategy in math-aligned syntax. The long-term goal is a compiler that
+checks dimensions, topological form, frame, and conservation before generating
+numerical code; the blueprint in
+[the specification](Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
+describes that target.
 
-The compiler is a staged pipeline. `physis-syntax` turns source into an AST,
-`physis-physir` type-checks and symbolically simplifies it, `physis-discir`
-selects discretization schemes and synthesizes interface stencils, and
-`physis-gpu` emits kernels for the target hardware. `physis-core` holds the
-dimensionally typed value types every stage shares, and `physis-cli` is the
-`physis` driver binary. Only interface contracts exist so far; the stages are
-filled in over the roadmap in section 7 of the blueprint.
+What exists in this tree is the front end: a lexer, parser, AST, and formatter
+for `.phys` modules, plus an exact dimensional type system in `physis-core`.
+`physis check` currently parses only. It does not check units, dimensions,
+topological forms, frames, or `conserves` clauses yet, and `physis run` is not
+implemented.
 
-## Crate map
+## 30-second check
+
+```sh
+cargo run -p physis-cli -- check examples/hot_sphere_2d.phys
+```
+
+```text
+ok: 12 items
+```
+
+The program is the blueprint's hot steel sphere in water, reduced to two
+dimensions. To reformat instead, use `cargo run -p physis-cli -- fmt <file>`.
+
+## Status
+
+`cargo test --workspace` passes 67 tests: 49 `physis-core` unit tests, 10
+`physis-syntax` parser integration tests, 2 `physis-cli` documentation and
+example snippet tests, and 6 doctests. `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` are clean.
+
+The 14 ` ```phys ` blocks in [the language reference](docs/language-reference.md)
+and both `.phys` files in [`examples/`](examples/) are parsed by
+`crates/physis-cli/tests/docs_snippets.rs`, so the documentation cannot drift
+from the parser without a test failure.
+
+## Documentation
+
+- [Language reference](docs/language-reference.md): declarations, expressions,
+  the dimensional type system, exact unit syntax, topological and frame status,
+  and what is not implemented.
+- [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
+- [Examples](examples/README.md): the two reference programs.
+
+## Crates
 
 | Crate | Role |
 | --- | --- |
-| `physis-core` | Dimensions, rational exponents, units and quantities; no dependencies |
-| `physis-syntax` | Lexer, AST, parser and formatter for `.physis` source |
-| `physis-physir` | Dimensional and topological checker plus symbolic physics IR |
-| `physis-discir` | Discretization and conservation IR |
-| `physis-gpu` | GPU backend (wgpu/WebGPU) |
-| `physis-cli` | The `physis` command-line driver |
+| `physis-core` | Exact rational dimensions, units, and quantities; no dependencies |
+| `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
+| `physis-physir` | Dimensional, topological, and frame checking; currently a stub |
+| `physis-discir` | Discretization and conservation IR; currently a stub |
+| `physis-gpu` | GPU backend; currently a stub |
+| `physis-cli` | The `physis` driver (`check`, `fmt`, and a stub `run`) |
 
-## Build and test
+## Development checks
 
 ```sh
 cargo build --workspace
@@ -36,12 +68,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
-clippy). CI runs the same three checks on macOS and Ubuntu.
-
-## Stage 1 status
-
-Stage 1 is the symbolic physics IR. This commit is the scaffold: the workspace
-builds, units and dimensions are real, and every remaining stage is an
-`unimplemented!()` stub with a `TODO(stage1)` note. Dimensional checking,
-unit parsing, the parser and the formatter are the next work items; see
-[docs/language-reference.md](docs/language-reference.md) for the target surface.
+clippy), and CI runs the format, clippy, and test commands on macOS and Ubuntu.
