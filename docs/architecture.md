@@ -37,7 +37,7 @@ draws them dashed.
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, 1D bridge | nothing outside `std` | partly: network + Michaelis–Menten |
 | `physis-space` | Sparse Morton bricks, two-level schedule, sleep/wake | nothing outside `std` | no |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom | `space` | no |
-| `physis-io` | VTK `.vti` and PNG export of a 2D field | `discir` | no |
+| `physis-io` | VTK `.vti` and PNG export of 2D and 3D fields, `.pvd` series | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate embed path) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
@@ -286,10 +286,10 @@ crate's RK4 or bridge. The bridge and stochastic solvers are crate-level only.
 
 ### `physis-io`
 
-Reads a `physis_discir::Scalar2D` and writes VTK XML `ImageData` (`.vti`) or a
-PNG heatmap; no physics and no dependency beyond `discir`. 2D only. Attach
-point: it is a consumer of the solver's output fields, adding no crate to the
-CLI.
+Writes VTK XML `ImageData` (`.vti`) for `Scalar2D`/`Scalar3D`, multi-array
+frames for `Vector3D`/`Vector2D`, a `.pvd` series index, and PNG heatmaps; no
+physics and no dependency beyond `discir`. Attach point: it is a consumer of
+the solver's output fields, adding no crate to the CLI.
 
 ### `physis-ffi`
 

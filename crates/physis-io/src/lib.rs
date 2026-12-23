@@ -3,17 +3,20 @@
 //! Blueprint 4.2 keeps Physis out of the rendering business: the solver emits
 //! physical state, and external programs display it. This crate is that seam.
 //! It reads nothing back from a simulation and adds no physics; it only
-//! serialises a [`physis_discir::Scalar2D`] into a format another program can
-//! open.
+//! serialises fields into formats another program can open.
 //!
 //! | Module | Contents |
 //! | --- | --- |
-//! | [`vti`] | VTK XML `ImageData` (`.vti`) writer and round-trip reader |
+//! | [`vti`] | VTK XML `ImageData` (`.vti`) writers and round-trip reader |
+//! | [`pvd`] | ParaView collection (`.pvd`) index and appending `SeriesWriter` |
 //! | [`png`] | Minimal RGBA PNG encoder built on stored deflate blocks |
 //! | [`heatmap`] | Colour ramp and nearest-neighbour rasteriser for PNG output |
 //!
-//! Two-dimensional fields only: `physis-discir` has no `Scalar3D` yet, so
-//! there is nothing to serialise as a 3D image. See ADR 0012.
+//! Two- and three-dimensional fields are both supported: a [`VtiImage`] holds
+//! one scalar over a lattice, and a [`VtiFrame`] holds several point arrays
+//! (a velocity and its magnitude). A [`SeriesWriter`] indexes per-frame
+//! `.vti` files into a `.pvd` that ParaView opens as an animation. See ADR
+//! 0012.
 //!
 //! ```
 //! use physis_discir::{Grid2D, Location, Scalar2D};
@@ -34,8 +37,12 @@
 
 pub mod heatmap;
 pub mod png;
+pub mod pvd;
 pub mod vti;
 
 pub use heatmap::{HeatmapOptions, RAMP, ramp_color, render_heatmap};
 pub use png::{PngError, RgbaImage, encode_png, write_png};
-pub use vti::{VtiError, VtiImage, read_vti, write_vti};
+pub use pvd::{Pvd, PvdError, PvdFrame, SeriesWriter};
+pub use vti::{
+    VtiError, VtiField, VtiFrame, VtiImage, read_vti, write_vti, write_vti_frame, write_vti3d,
+};
