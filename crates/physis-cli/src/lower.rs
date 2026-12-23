@@ -23,9 +23,10 @@ use std::fmt;
 
 use physis_core::{Quantity, parse_unit};
 use physis_discir::{CflControl, FaceVector2D, Grid2D, HeatCapacity, Material, Region, Scalar2D};
+use physis_reaction::{MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law, Member, Solve,
-    SolveClause, Stmt, UnaryOp,
+    SolveClause, Species, Stmt, UnaryOp,
 };
 
 /// How many cells we want across the diameter of a body before accepting a
@@ -60,7 +61,27 @@ impl std::error::Error for LowerError {}
 
 /// A solver configuration built from one checked module.
 #[derive(Debug)]
-pub struct Config {
+pub enum Config {
+    /// Conjugate heat conduction on a fluid/solid grid.
+    Thermal(Box<ThermalConfig>),
+    /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
+    Reaction(Box<ReactionConfig>),
+}
+
+impl Config {
+    /// Notes about declarations the reference solver accepted but did not
+    /// integrate.
+    pub fn notes(&self) -> &[String] {
+        match self {
+            Self::Thermal(config) => &config.notes,
+            Self::Reaction(config) => &config.notes,
+        }
+    }
+}
+
+/// Conjugate heat conduction on a fluid/solid grid.
+#[derive(Debug)]
+pub struct ThermalConfig {
     /// Grid the module's domain box is discretised on.
     pub grid: Grid2D,
     /// Cells occupied by the rigid body.
@@ -84,15 +105,59 @@ pub struct Config {
     pub notes: Vec<String>,
 }
 
-impl Config {
+impl ThermalConfig {
     /// The staggered velocity field used for advection.
     pub fn velocity_field(&self) -> FaceVector2D {
         FaceVector2D::uniform(&self.grid, self.velocity)
     }
 }
 
+/// One substrate diffusing on a 2D grid while a Michaelis–Menten reaction
+/// consumes it.
+#[derive(Debug)]
+pub struct ReactionConfig {
+    /// Grid the tissue domain's box is discretised on.
+    pub grid: Grid2D,
+    /// Initial substrate concentration field.
+    pub initial: Scalar2D,
+    /// Uniform substrate diffusivity, `m²/s`.
+    pub diffusivity: f64,
+    /// Fixed concentration held at the vessel wall, `mol/m³`.
+    pub wall_value: f64,
+    /// Cells the reaction acts in.
+    pub region: Region,
+    /// The reaction network built from the module's species and reaction.
+    pub network: ReactionNetwork,
+    /// Index of the respiring reaction in `network`.
+    pub reaction_index: usize,
+    /// Species index of the consumed substrate.
+    pub substrate: usize,
+    /// Stoichiometric coefficient of the substrate (negative for a reactant).
+    pub substrate_delta: i64,
+    /// Saturated reaction rate, `mol/(m³ s)`.
+    pub vmax: f64,
+    /// Half-saturation concentration, `mol/m³`.
+    pub km: f64,
+    /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`, where
+    /// `n` is the substrate stoichiometric coefficient, `m`.
+    pub analytic_depth: f64,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
+}
+
 /// Lowers a checked module, or explains the first unsupported declaration.
 pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
+    if items.iter().any(|item| matches!(item, Item::Reaction(_))) {
+        return lower_reaction(items);
+    }
+    lower_thermal(items)
+}
+
+fn lower_thermal(items: &[Item]) -> Result<Config, LowerError> {
     let mut domain: Option<&Domain> = None;
     let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
     let mut fields: Vec<&Field> = Vec::new();
@@ -361,7 +426,7 @@ pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
         ));
     }
 
-    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, &body.name)?;
+    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
 
     // Fields that neither phase evolves are carried but not used; say so.
@@ -386,7 +451,7 @@ pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
             .to_string(),
     );
 
-    Ok(Config {
+    Ok(Config::Thermal(Box::new(ThermalConfig {
         grid,
         sphere,
         temperature,
@@ -397,7 +462,506 @@ pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
         duration,
         mass,
         notes,
+    })))
+}
+
+fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
+    let mut domains: Vec<&Domain> = Vec::new();
+    let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
+    let mut species: Vec<&Species> = Vec::new();
+    let mut fields: Vec<&Field> = Vec::new();
+    let mut reactions: Vec<&physis_syntax::ast::Reaction> = Vec::new();
+    let mut couples: Vec<&Couple> = Vec::new();
+    let mut solves: Vec<&Solve> = Vec::new();
+
+    for item in items {
+        match item {
+            Item::Domain(found) => domains.push(found),
+            Item::Material(found) => materials.push(found),
+            Item::Species(found) => species.push(found),
+            Item::Field(found) => fields.push(found),
+            Item::Reaction(found) => reactions.push(found),
+            Item::Couple(found) => couples.push(found),
+            Item::Solve(found) => solves.push(found),
+            Item::Body(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "bodies are not supported by the reaction solve yet",
+                ));
+            }
+            Item::Population(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "populations are not supported yet",
+                ));
+            }
+            Item::Law(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "laws are not supported by the reaction solve yet",
+                ));
+            }
+        }
+    }
+
+    let reaction = *reactions.first().ok_or_else(|| {
+        LowerError::new(
+            "module",
+            "the reaction solve needs a `reaction` declaration",
+        )
+    })?;
+    if reactions.len() > 1 {
+        return Err(LowerError::new(
+            &reactions[1].name,
+            "multiple reactions are not supported yet",
+        ));
+    }
+    let solve = *solves
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+    let couple = *couples.first().ok_or_else(|| {
+        LowerError::new(
+            &reaction.name,
+            "a `couple` permeable wall is required for the reaction solve",
+        )
+    })?;
+    if couples.len() > 1 {
+        return Err(LowerError::new(
+            &couples[1].name,
+            "multiple `couple` blocks are not supported yet",
+        ));
+    }
+
+    let tissue_name = reaction_domain_name(reaction).ok_or_else(|| {
+        LowerError::new(
+            &reaction.name,
+            "the reaction must be declared `over` a single domain, e.g. `over Tissue`",
+        )
+    })?;
+    let tissue = domains
+        .iter()
+        .find(|domain| domain.name == tissue_name)
+        .copied()
+        .ok_or_else(|| {
+            LowerError::new(
+                &reaction.name,
+                format!("the reaction domain `{tissue_name}` is not declared"),
+            )
+        })?;
+    let geometry = domain_geometry(tissue)?;
+
+    let vessel_name = couple_domain_names(&couple.on)
+        .into_iter()
+        .find(|name| name != &tissue_name)
+        .ok_or_else(|| {
+            LowerError::new(
+                &couple.name,
+                "the couple must connect the tissue domain to a vessel domain",
+            )
+        })?;
+    if !is_wall_between(&couple.on, &vessel_name, &tissue_name) {
+        return Err(LowerError::new(
+            &couple.name,
+            "only a `∂(Vessel ∩ Tissue)` permeable wall is supported yet",
+        ));
+    }
+
+    let params = reaction_parameters(reaction)?;
+    let diffusivity = substrate_diffusivity(&species, &materials, &params.substrate)?;
+    if !(diffusivity.is_finite() && diffusivity > 0.0) {
+        return Err(LowerError::new(
+            &params.substrate,
+            "the substrate diffusivity must be positive",
+        ));
+    }
+    if !(params.vmax.is_finite() && params.vmax > 0.0) {
+        return Err(LowerError::new(
+            &reaction.name,
+            "`Vmax` must be a positive rate",
+        ));
+    }
+    if !(params.km.is_finite() && params.km > 0.0) {
+        return Err(LowerError::new(
+            &reaction.name,
+            "`Km` must be a positive concentration",
+        ));
+    }
+    let substrate_field = fields
+        .iter()
+        .find(|field| field.name == params.substrate)
+        .copied()
+        .ok_or_else(|| {
+            LowerError::new(
+                &reaction.name,
+                format!(
+                    "the substrate `{}` needs a `field` declaration on the tissue",
+                    params.substrate
+                ),
+            )
+        })?;
+    let initial_value = match substrate_field.init.as_ref() {
+        Some(init) => scalar_in(init, substrate_field, "mol/m³", &tissue_name)?,
+        None => 0.0,
+    };
+    for field in &fields {
+        if field.name != substrate_field.name && !field_over(field, &vessel_name) {
+            return Err(LowerError::new(
+                &field.name,
+                "only the substrate field and the vessel reservoir field are supported yet",
+            ));
+        }
+    }
+
+    let wall_field = fields
+        .iter()
+        .find(|field| field_over(field, &vessel_name))
+        .copied()
+        .ok_or_else(|| {
+            LowerError::new(
+                &couple.name,
+                "the vessel needs a concentration `field` to set the wall value",
+            )
+        })?;
+    let wall_init = wall_field.init.as_ref().ok_or_else(|| {
+        LowerError::new(
+            &wall_field.name,
+            format!("field `{}` has no initial value", wall_field.name),
+        )
+    })?;
+    let wall_value = scalar_in(wall_init, wall_field, "mol/m³", &vessel_name)?;
+    if !(wall_value.is_finite() && wall_value > 0.0) {
+        return Err(LowerError::new(
+            &wall_field.name,
+            "the vessel concentration must be positive",
+        ));
+    }
+
+    let permeability = couple_permeability(couple)?;
+
+    let (reactants, products) = reaction_stoichiometry(reaction)?;
+    let consumed_per_firing = reactants
+        .iter()
+        .find(|(name, _)| name == &params.substrate)
+        .map(|(_, coefficient)| *coefficient)
+        .filter(|coefficient| *coefficient > 0.0)
+        .ok_or_else(|| {
+            LowerError::new(
+                &params.substrate,
+                "the Michaelis–Menten substrate must appear on the reactant side",
+            )
+        })?;
+    let analytic_depth = (diffusivity * params.km / (consumed_per_firing * params.vmax)).sqrt();
+    let mut names: Vec<String> = species.iter().map(|item| item.name.clone()).collect();
+    for (name, _) in reactants.iter().chain(products.iter()) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let mut network = ReactionNetwork::new(names)
+        .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
+    let spec = ReactionSpec::new(&reaction.name, reactants, products)
+        .with_law(MichaelisMenten::new(params.vmax, params.km))
+        .with_substrate(&params.substrate);
+    let reaction_index = network
+        .add_reaction(spec)
+        .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
+    let substrate = network.species_index(&params.substrate).ok_or_else(|| {
+        LowerError::new(
+            &reaction.name,
+            format!(
+                "substrate `{}` is not part of the reaction network",
+                params.substrate
+            ),
+        )
+    })?;
+    let substrate_delta = network.reactions()[reaction_index].delta(substrate);
+    if substrate_delta >= 0 {
+        return Err(LowerError::new(
+            &params.substrate,
+            "the Michaelis–Menten substrate must be consumed by the reaction",
+        ));
+    }
+
+    let cell = (analytic_depth / 8.0).clamp(geometry.cell_min, geometry.cell_max);
+    let width = geometry.x1 - geometry.x0;
+    let height = geometry.y1 - geometry.y0;
+    let nx = ((width / cell).round() as usize).max(1);
+    let ny = ((height / cell).round() as usize).max(1);
+    let grid = Grid2D::new(geometry.x0, geometry.y0, geometry.x1, geometry.y1, nx, ny)
+        .map_err(|error| LowerError::new(&tissue.name, error.to_string()))?;
+
+    let initial = Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, initial_value);
+    let region = Region::full(&grid);
+
+    let mut notes = vec![
+        format!(
+            "couple `{}`: the permeable wall is realised as a fixed-concentration reservoir \
+             (the infinite-permeability limit) held at `{}` on the x = 0 face; a finite \
+             permeability is not integrated",
+            couple.name, wall_value
+        ),
+        format!(
+            "reaction `{}`: diffusion and reaction are operator-split (diffuse, then consume); \
+             the splitting error is first order in dt",
+            reaction.name
+        ),
+        format!(
+            "products of `{}` (CO2, H2O, ATP) are not tracked by the reference solve",
+            reaction.name
+        ),
+    ];
+    if permeability.is_finite() {
+        notes.push(format!(
+            "couple `{}`: the declared permeability {} m/s only sets the reservoir; the wall \
+             concentration is fixed",
+            couple.name, permeability
+        ));
+    }
+    if initial_value != 0.0 {
+        notes.push(format!(
+            "field `{}` starts at {} mol/m³; the solver warms up to the reaction–diffusion \
+             steady state before accounting",
+            substrate_field.name, initial_value
+        ));
+    }
+
+    let (duration, cfl, solve_notes) = lower_solve(solve, &tissue.name, None)?;
+    notes.extend(solve_notes);
+
+    Ok(Config::Reaction(Box::new(ReactionConfig {
+        grid,
+        initial,
+        diffusivity,
+        wall_value,
+        region,
+        network,
+        reaction_index,
+        substrate,
+        substrate_delta,
+        vmax: params.vmax,
+        km: params.km,
+        analytic_depth,
+        duration,
+        cfl,
+        notes,
+    })))
+}
+
+struct ReactionParameters {
+    vmax: f64,
+    km: f64,
+    substrate: String,
+}
+
+fn reaction_parameters(
+    reaction: &physis_syntax::ast::Reaction,
+) -> Result<ReactionParameters, LowerError> {
+    let binding = reaction
+        .entries
+        .iter()
+        .find(|binding| binding.name == "rate")
+        .ok_or_else(|| {
+            LowerError::new(
+                &reaction.name,
+                "a `rate: michaelis_menten(...)` binding is required",
+            )
+        })?;
+    let Expr::Call { callee, args } = &binding.value else {
+        return Err(LowerError::new(
+            &reaction.name,
+            "`rate` must be a `michaelis_menten(...)` call",
+        ));
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return Err(LowerError::new(
+            &reaction.name,
+            "`rate` must call a named rate law",
+        ));
+    };
+    if name != "michaelis_menten" {
+        return Err(LowerError::new(
+            &reaction.name,
+            format!("rate law `{name}` is not supported yet (only `michaelis_menten`)"),
+        ));
+    }
+    let mut vmax = None;
+    let mut km = None;
+    let mut substrate = None;
+    for argument in args {
+        let Argument::Named { name, value } = argument else {
+            return Err(LowerError::new(
+                &reaction.name,
+                "positional `michaelis_menten` arguments are not supported yet",
+            ));
+        };
+        match name.as_str() {
+            "Vmax" => {
+                vmax = Some(quantity_in(
+                    value,
+                    None,
+                    "mol/(m³*s)",
+                    &reaction.name,
+                    "`Vmax`",
+                )?)
+            }
+            "Km" => km = Some(quantity_in(value, None, "mol/m³", &reaction.name, "`Km`")?),
+            "substrate" => match value {
+                Expr::Ident(species) => substrate = Some(species.clone()),
+                _ => {
+                    return Err(LowerError::new(
+                        &reaction.name,
+                        "`substrate` must name a species, e.g. `substrate: O2_tissue`",
+                    ));
+                }
+            },
+            other => {
+                return Err(LowerError::new(
+                    &reaction.name,
+                    format!("`michaelis_menten` argument `{other}` is not supported yet"),
+                ));
+            }
+        }
+    }
+    let substrate =
+        substrate.ok_or_else(|| LowerError::new(&reaction.name, "`substrate` is required"))?;
+    Ok(ReactionParameters {
+        vmax: vmax.ok_or_else(|| LowerError::new(&reaction.name, "`Vmax` is required"))?,
+        km: km.ok_or_else(|| LowerError::new(&reaction.name, "`Km` is required"))?,
+        substrate,
     })
+}
+
+type Stoichiometry = Vec<(String, f64)>;
+
+fn reaction_stoichiometry(
+    reaction: &physis_syntax::ast::Reaction,
+) -> Result<(Stoichiometry, Stoichiometry), LowerError> {
+    let side = |terms: &[physis_syntax::ast::StoichTerm]| {
+        terms
+            .iter()
+            .map(|term| {
+                let coefficient = match term.coefficient.as_deref() {
+                    Some(text) => text.parse::<f64>().map_err(|_| {
+                        LowerError::new(
+                            &reaction.name,
+                            format!("stoichiometric coefficient `{text}` is not a number"),
+                        )
+                    })?,
+                    None => 1.0,
+                };
+                Ok((term.species.clone(), coefficient))
+            })
+            .collect::<Result<Vec<_>, LowerError>>()
+    };
+    Ok((side(&reaction.reactants)?, side(&reaction.products)?))
+}
+
+fn substrate_diffusivity(
+    species: &[&Species],
+    materials: &[&physis_syntax::ast::Material],
+    substrate: &str,
+) -> Result<f64, LowerError> {
+    let names = ["D", "diffusivity"];
+    if let Some(declaration) = species.iter().find(|item| item.name == substrate) {
+        for name in names {
+            if let Some(binding) = declaration
+                .entries
+                .iter()
+                .find(|binding| binding.name == name)
+            {
+                return quantity_in(
+                    &binding.value,
+                    None,
+                    "m²/s",
+                    &declaration.name,
+                    "substrate diffusivity",
+                );
+            }
+        }
+    }
+    for material in materials {
+        for name in names {
+            if let Some(binding) = material.entries.iter().find(|binding| binding.name == name) {
+                return quantity_in(
+                    &binding.value,
+                    None,
+                    "m²/s",
+                    &material.name,
+                    "material diffusivity",
+                );
+            }
+        }
+    }
+    Err(LowerError::new(
+        substrate,
+        "the substrate needs a diffusivity binding, e.g. `D: 2.0e-9<m²/s>`",
+    ))
+}
+
+fn couple_permeability(couple: &Couple) -> Result<f64, LowerError> {
+    for statement in &couple.body {
+        if let Stmt::Let { name, value, .. } = statement
+            && name == "permeability"
+        {
+            return quantity_in(value, None, "m/s", &couple.name, "`permeability`");
+        }
+    }
+    Ok(f64::INFINITY)
+}
+
+fn field_over(field: &Field, domain: &str) -> bool {
+    field.over.as_deref() == Some(domain)
+}
+
+fn reaction_domain_name(reaction: &physis_syntax::ast::Reaction) -> Option<String> {
+    match reaction.over.as_ref()? {
+        DomainSet::Name(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn couple_domain_names(set: &DomainSet) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_domain_names(set, &mut names);
+    names
+}
+
+fn collect_domain_names(set: &DomainSet, names: &mut Vec<String>) {
+    match set {
+        DomainSet::Name(name) => {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        DomainSet::Union(left, right)
+        | DomainSet::Inter(left, right)
+        | DomainSet::Diff(left, right) => {
+            collect_domain_names(left, names);
+            collect_domain_names(right, names);
+        }
+        DomainSet::Boundary(inner) => collect_domain_names(inner, names),
+    }
+}
+
+fn is_wall_between(set: &DomainSet, first: &str, second: &str) -> bool {
+    match set {
+        DomainSet::Boundary(inner) => match inner.as_ref() {
+            DomainSet::Inter(left, right) => match (left.as_ref(), right.as_ref()) {
+                (DomainSet::Name(a), DomainSet::Name(b)) => {
+                    (a == first && b == second) || (a == second && b == first)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 struct DomainGeometry {
@@ -889,7 +1453,7 @@ fn velocity_field(fields: &[&Field], domain: &str) -> Result<[f64; 2], LowerErro
 fn lower_solve(
     solve: &Solve,
     domain: &str,
-    body: &str,
+    body: Option<&str>,
 ) -> Result<(f64, CflControl, Vec<String>), LowerError> {
     let duration = quantity_in(&solve.horizon, None, "s", &solve.name, "solve horizon")?;
     if duration <= 0.0 {
@@ -904,7 +1468,7 @@ fn lower_solve(
     for clause in &solve.clauses {
         match clause {
             SolveClause::Refine { target, .. } => {
-                if target != domain && target != body {
+                if target != domain && Some(target.as_str()) != body {
                     return Err(LowerError::new(
                         &solve.name,
                         format!("refining unknown target `{target}` is not supported yet"),
