@@ -145,6 +145,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "physis-space"
+version = "0.1.0"
+
+[[package]]
 name = "physis-syntax"
 version = "0.1.0"
 
