@@ -14,6 +14,7 @@ physis-syntax = { path = "crates/physis-syntax" }
 physis-physir = { path = "crates/physis-physir" }
 physis-discir = { path = "crates/physis-discir" }
 physis-gpu = { path = "crates/physis-gpu" }
+physis-reaction = { path = "crates/physis-reaction" }
 clap = { version = "4.5", features = ["derive"] }
 wgpu = "=31.0.1"
 
