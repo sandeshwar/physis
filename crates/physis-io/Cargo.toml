@@ -1,0 +1,13 @@
+[package]
+name = "physis-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Field export for external tools: VTK XML image data and PNG heatmaps"
+
+[dependencies]
+physis-discir.workspace = true
+
+[lints]
+workspace = true
