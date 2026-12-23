@@ -36,6 +36,7 @@ pub mod cell;
 pub mod field;
 pub mod grid;
 pub mod linalg;
+pub mod runtime;
 pub mod tensor;
 pub mod zoom;
 
