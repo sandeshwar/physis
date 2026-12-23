@@ -29,13 +29,15 @@ cargo build -p physis-cli
 The binary is `./target/debug/physis`. The rest of this page invokes it
 directly; replace that path with an installed `physis` if you have one.
 
-## 3. Check both reference examples
+## 3. Check all three reference examples
 
 <!-- quickstart-check-output: docs_snippets.rs compares the ok lines -->
 
 ```text
 $ ./target/debug/physis check examples/hot_sphere_2d.phys
 ok: 12 items
+$ ./target/debug/physis check examples/tissue_oxygen_2d.phys
+ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
 ```
@@ -44,7 +46,7 @@ ok: 8 items
 errors. It checked names, units, dimensions, topological forms, frames,
 `conserves` claims, reaction stoichiometry, and the `couple` and `solve`
 interfaces. It does not mean the module can be simulated: `capillary_o2.phys`
-checks clean but is outside the current `physis run` subset.
+checks clean but is a 3D module outside the current `physis run` subset.
 
 A semantic mistake instead prints one line per diagnostic and exits `1`:
 
@@ -61,8 +63,8 @@ broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
 
 `--backend` accepts `auto` (the default: the GPU when an adapter exists, the CPU
 with a printed note otherwise), `cpu`, or `gpu` (which fails with exit code 3
-when no adapter exists). The report below pins the CPU reference solver so it
-is reproducible on every machine.
+when no adapter exists). The GPU runs the thermal step only. The report below
+pins the CPU reference solver so it is reproducible on every machine.
 
 The advisory `note:` lines go to stderr and the report goes to stdout. Together
 they look like this on this machine:
@@ -114,10 +116,35 @@ and compares everything else.
   argument. Notes are advisory and do not change the exit status.
 
 For machine-readable output, add `--json`. To stop early, add `--steps 1`; the
-report then shows `steps: 1` and a shorter simulated time.
+report then shows `steps: 1` and a shorter simulated time. To override the grid
+chosen from the `adaptive` range, add `--grid 48`; the report then shows
+`grid: 48 x 48 cells`.
 
 An unsupported declaration or a bad run setting exits `2` with an `error:` line
 naming the declaration; a checker error exits `1` before any stepping starts.
+
+### Run the reaction example
+
+```sh
+./target/debug/physis run examples/tissue_oxygen_2d.phys --backend cpu
+```
+
+This is the second runnable example. `physis run` takes its reaction path:
+Michaelis–Menten oxygen consumption on a 31×31 tissue grid, with the capillary
+wall held at the vessel concentration. The report shows 171 steps over 20.0
+simulated seconds after the steady-state warm-up and an O₂ conservation residual
+that is zero to about `2.8e-16` relative. The reaction report has no `backend:`
+line, but the solve is on the CPU. The notes say that the wall is an
+infinite-permeability reservoir, that diffusion and reaction are operator-split,
+and that CO₂, H₂O and ATP are not tracked.
+
+Reaction runs stay on the CPU. Asking for `--backend gpu` prints `note: the GPU
+backend covers the thermal step only; the reaction solve continues on the CPU
+backend` and the solve still runs there.
+
+The third example, `capillary_o2.phys`, is a 3D `SoftVolume3D` module. It checks
+clean but `physis run` exits `2` because CLI lowering supports only 2D
+`Volume2D` domains.
 
 ## 5. Write a minimal module that checks clean
 
@@ -154,6 +181,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the two reference programs.
+- [Examples](../examples/README.md) for the three reference programs and the C
+  embedding example.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
-  measured throughput, which `physis run` does not use yet.
+  measured throughput; `physis run --backend gpu` uses it for the thermal step.
