@@ -1,19 +1,28 @@
 # Physis language reference
 
-This reference describes the language as implemented by `physis-syntax` and
-`physis-core` in this repository. Where the blueprint in
+This reference describes the language as implemented by `physis-syntax`,
+`physis-physir`, `physis-discir`, `physis-reaction` and `physis-gpu` in this
+repository. Where the blueprint in
 [`Physis_ Blueprint for a Physics-Native Programming Language & Reality Simulation Architecture.md`](../Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 asks for more than the code does, this document says so and marks the blueprint
 text as intent rather than behaviour. Every ` ```phys ` block in this file is
 parsed by `crates/physis-cli/tests/docs_snippets.rs`, so the examples are
 syntax-checked by the same parser the CLI uses.
 
-The short version of the current state: `physis check` parses a module and
-reports syntax errors. It does **not** resolve names, check dimensions, check
-topological forms, check frames, or verify `conserves` clauses. Those checks are
-specified in the blueprint and have stubs in `physis-physir`, but they are not
-implemented yet. The exact dimensional machinery in `physis-core` exists and is
-tested; it is simply not connected to `physis check` yet.
+The short version of the current state:
+
+- `physis check` parses a module and runs the semantic checker. It resolves
+  names and units, checks dimensions, topological forms and reference frames,
+  validates `conserves` claims, balances reaction stoichiometry, and checks
+  `couple`/`solve` interfaces.
+- `physis run` lowers the supported two-dimensional thermal subset onto the CPU
+  finite-volume solver in `physis-discir` and prints a run report. The
+  `hot_sphere_2d.phys` example runs end to end; `capillary_o2.phys` checks but
+  is not yet lowered.
+- The Metal stencil backend in `physis-gpu` and the reaction kinetics and bridge
+  in `physis-reaction` are implemented and tested, but `physis run` does not
+  call them.
+- The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
 ## Module structure
 
@@ -43,24 +52,41 @@ The full EBNF, including every parser quirk described below, is in
 
 ## What `physis check` does
 
-`physis check` reads one file, calls `physis_syntax::parse`, and prints either a
-summary or one diagnostic per syntax error:
+`physis check` reads one file, parses it with `physis_syntax::parse`, and runs
+`physis_physir::check::check` over every declaration. A clean module prints a
+summary:
 
 ```text
-$ cargo run -p physis-cli -- check examples/hot_sphere_2d.phys
+$ ./target/debug/physis check examples/hot_sphere_2d.phys
 ok: 12 items
+$ ./target/debug/physis check examples/capillary_o2.phys
+ok: 8 items
 ```
 
-Diagnostics are `path:line:column: error: message`. Line and column are 1-based;
-the column counts Unicode scalar values, not bytes. The parser records an error
-and resynchronises at the next top-level declaration keyword, so one run reports
-as many independent syntax mistakes as it can find. Exit status is `0` for a
-successful parse, `1` for syntax errors, and `2` for an I/O failure or for
-`physis run`, which is not implemented.
+Syntax errors are `path:line:column: error: message`, with 1-based line and
+column; the column counts Unicode scalar values, not bytes. The parser records
+an error and resynchronises at the next top-level declaration keyword, so one
+run reports as many independent syntax mistakes as it can find.
 
-The parser does not validate the contents of `<...>` unit literals. It stores
-the text verbatim in `Dimension` / `TypeRef` / `FieldType`. This module is
-therefore accepted even though `furlong` is not a unit:
+Semantic diagnostics are `path: error: Declaration: message` or
+`path: warning: Declaration: message`. They name the declaration rather than a
+source span because the AST does not retain spans. They report:
+
+- unknown domains, materials, bodies, fields and boundary variables;
+- unparseable units and dimensionally unbalanced equations, `let` annotations
+  and field declarations;
+- illegal differential-operator operands and inconsistent topological forms;
+- Eulerian/Lagrangian frame mistakes;
+- `conserves` claims with no matching divergence or conserved-density time
+  derivative;
+- reaction atom, molar-mass and charge imbalances;
+- `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
+
+Warnings are advisory and do not fail the command; errors do. Exit status is
+`0` for a clean check, `1` for syntax or semantic errors, and `2` for an I/O
+failure or an error from `physis run` after checking.
+
+For example, an unknown unit is rejected before any lowering:
 
 ```text
 domain Tank : Volume2D<m>
@@ -68,12 +94,15 @@ field T : Scalar<furlong> @Cell over Tank = 1<furlong>
 ```
 
 ```text
-$ physis check unit-space.phys
-ok: 2 items
+$ ./target/debug/physis check unit-space.phys
+unit-space.phys: error: T: field `T` has an unparseable unit `furlong`
 ```
 
-Unit strings are validated only when they are passed to
-`physis_core::parse_unit`; see [Dimensional type system](#dimensional-type-system).
+Unit text is stored verbatim in `Dimension` / `TypeRef` / `FieldType`, but the
+checker calls `physis_core::parse_unit` on every field unit, law quantity and
+`let` annotation it type-checks. A unit that is never part of a checked
+expression can still escape, for example a coordinate unit in a domain type
+argument; `physis run` validates the domain's coordinate unit while lowering.
 
 ## Dimensional type system
 
@@ -172,12 +201,13 @@ number or a type name:
 
 ```phys
 field T : Scalar<K> @Cell over Tank = 293.15<K>
-field q : Flux<W/(m*K)> @Face over Tank
+field q : Flux<W/(m*K)> @Face over Tank = 1<W/(m*K)>
 field speed : Scalar<mm/s> @Cell over Tank = 2.5<mm/s>
 ```
 
-Every dimension literal in this file is stored as text; if a unit is malformed,
-`physis check` still succeeds. Call `physis_core::parse_unit` to get a
+The checker resolves every unit it needs in order to type an expression. It
+calls `physis_core::parse_unit` and reports an `UnitNotParseable` diagnostic if
+the text is malformed; the core function returns
 `Result<Unit, UnitError>`. `UnitError` distinguishes `Empty`,
 `UnexpectedCharacter`, `UnexpectedEnd`, `UnknownUnit`, `UnbalancedParenthesis`,
 `ZeroDivisor`, `NonFiniteScale`, `NestingTooDeep`, and `Overflow`, and carries
@@ -197,75 +227,108 @@ unit and an `@` marker:
 field-type = ident [ "<" unit-text ">" ] [ "@" marker ] ;
 ```
 
-The parser does not define special type names. `Scalar`, `Flux`, `Vector`,
-`SymTensor`, and any other identifier are treated alike, and the marker is any
-identifier. The following spellings are the ones used by the examples and by
-the blueprint:
+The parser does not reserve type names. The checker maps type names and markers
+onto five forms:
 
-| Source spelling | Marker | Blueprint's form | Blueprint's meaning |
+| Type names | Marker fallback | Form | Blueprint's meaning |
 | --- | --- | --- | --- |
-| `Scalar<U> @Cell` | `@Cell` | 3-form (volume) | density, pressure, temperature, concentration |
-| `Flux<U> @Face` | `@Face` | 2-form (surface) | mass flux, heat flux, membrane current |
-| `Vector<U> @Edge` | `@Edge` | 1-form (line) | velocity, electric field, momentum |
-| `SymTensor<U>` | none | rank-2 symmetric | Cauchy stress, strain, diffusion tensor |
-| `Reaction<A -> B>` | none | stoichiometric map | a reaction type, not a field type |
+| `Scalar`, `Point`, `Vertex` | `@Point` | 0-form (`Point`) | temperature, pressure, concentration |
+| `Vector`, `Edge`, `Line` | `@Edge` | 1-form (`Edge`) | velocity, electric field |
+| `Flux`, `Face` | `@Face` | 2-form (`Face`) | heat flux, mass flux, membrane current |
+| `Cell`, `Volume` | `@Cell` | 3-form (`Cell`) | density, volumetric charge |
+| `SymTensor`, `Symmetric2` | none | rank-2 symmetric (`Symmetric2`) | Cauchy stress, strain |
 
-Two cautions about that table. First, `@Cell`, `@Face`, and `@Edge` are not
-keywords; `@Cell`, `@Hinge`, and `@Anything` all parse. Second, the blueprint's
-`Reaction<A -> B>` type construct has no dedicated AST node. The parser would
-store `A -> B` as opaque dimension-literal text if it appeared in a type
-position. Reactions are declared with the separate `reaction` declaration
-described below.
+The type name decides the form whenever it is one of those names. The marker is
+only a fallback for a type name the table does not know, so
+`Temperature<K> @Cell` becomes a `Cell` term while `Scalar<K> @Cell` remains a
+`Point` term sampled at cells. That is deliberate: the examples integrate
+`∇T` and add `p` as scalars, so `@Cell` cannot turn a scalar into a 3-form.
+A known type with an arbitrary marker (`Scalar<K> @Hinge`) is accepted and the
+marker is ignored. A declaration with neither a known type name nor a known
+marker is rejected with a topological-form error.
+
+The blueprint's `Reaction<A -> B>` type construct still has no dedicated AST
+node. The parser would store `A -> B` as opaque dimension-literal text if it
+appeared in a type position. Reactions are declared with the separate
+`reaction` declaration described below.
 
 ### Which operator/operand pairs are legal
 
-At the parser level, every operator accepts every operand. `∇ ·` can be applied
-to a number, `·` can join two field names, and `+` can join a scalar and a
-tensor. The parser has no expression type checker, so none of these is rejected.
-The legality that the blueprint intends, and that a future checker must add, is:
+`physis check` translates law and `couple` expressions through
+`physis_physir::calculus::Scope`, which carries a dimension and a form on every
+term. The checker rejects an operand whose form does not fit the operator:
 
-| Operation | Blueprint-intended operands | Blueprint-intended result |
+| Operation | Accepted operand forms | Resulting form |
 | --- | --- | --- |
-| `∇ ·` (divergence) | `Flux<U> @Face` | a cell quantity whose volume integral is the boundary flux |
-| `∇ ×` (curl) | `Vector<U> @Edge` | a `Flux<U> @Face` |
-| `∇ · (∇ × F)` | any vector field `F` | identically zero, checked statically |
-| `∇` (gradient) | a `Scalar<U> @Cell` | a `Vector<U> @Edge` |
-| `a · b` (dot) | two fields of the same rank | a scalar |
-| `a × b` (cross) | two `Vector<U> @Edge` | a `Vector<U> @Edge` |
-| `a + b`, `a - b` | the same topological form and dimension | that form |
-| `a == b` | the same topological form and dimension | a balance equation |
-| `∫_S f dA` | a surface integral over a `@Face` set | a cell quantity |
+| `∇` (gradient) | `Point` (0-form), `Edge` (1-form) | `Edge`, or `SymTensor` from an `Edge` |
+| `∇ ·` (divergence) | `Edge`, `Face` (2-form), `SymTensor` | `Point`, `Cell`, or `Edge` respectively |
+| `∇ ×` (curl) | `Edge` | `Face` |
+| `a · b` (dot) | same or mixed forms in the rule table | `Point` for Point/Point, Edge/Edge and Face/Face; `Edge` for SymTensor/Edge and Face/Edge; `SymTensor` for SymTensor/SymTensor |
+| `a × b` (cross) | `Edge` with `Edge`, or a `Point` and an `Edge` | `Edge` |
+| `a + b`, `a - b` | the same dimension and form | that form |
+| `a == b` | the same dimension on both sides; each side is form-checked | a balance equation |
+| `v\|_S` | any form; the surface name is not resolved as a domain | the same form |
+| `∫_S f dA` | any integrand; `dA`, `dV`, `dS`, `dl` add a measure dimension | `Point` |
 
-These are blueprint rules, not enforced rules. The examples use some spellings
-that a strict DEC checker would have to reconcile, such as `∇T` where `T` is
-declared `@Cell` and `∇ · sigma` where `sigma` is a `SymTensor`.
+Multiplication is form-sensitive too: a `Point` scales any other form, two
+`Edge` terms multiply to `Edge`, `SymTensor` contracts with `Edge` to `Edge`,
+`Face × Face` stays `Face`, and the remaining pairs are rejected as needing a
+contraction operator. A product of two arbitrary forms is not silently allowed.
+
+The checker does not prove algebraic identities such as `∇ · (∇ × F) ≡ 0`.
+`physis_physir::calculus::simplify` can rewrite them, but `physis check` uses
+the operator rules above and does not run that simplifier over the file.
 
 ## Frames
 
 The blueprint separates Eulerian (space-fixed) fields from Lagrangian
-(matter-following) bodies so `∂/∂t` and `D/Dt` can never be confused. In this
-implementation there is **no frame syntax**: no `frame` keyword, no frame
-annotation on a `field` or `body`, and no frame field in the AST. A `body` can
-contain fields, but nothing marks them Lagrangian.
+(matter-following) bodies so `∂/∂t` and `D/Dt` can never be confused. There is
+still **no frame syntax**: no `frame` keyword and no annotation on a `field` or
+`body`. The checker infers the frame from where a field is declared and rejects
+a derivative or mix that cannot belong to it.
 
-The only frame-like information is the spelling of a derivative:
+| Declaration | Inferred frame |
+| --- | --- |
+| a top-level `field` | Eulerian |
+| a `field` member of a `body` or `population` | Lagrangian |
+| a material binding or numeric literal | no frame (frame agnostic) |
+| `g`, `x`, builtin vectors | Eulerian |
 
-| Source | AST | Note |
+The spelling of a derivative and the inferred frame are then checked:
+
+| Source | AST | Rule |
 | --- | --- | --- |
-| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | `d/dt` hard-codes `var` to `t`; `∂` accepts any identifier |
-| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | no variable and no frame is recorded |
+| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian fields; rejected on a Lagrangian field |
+| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian fields; rejected on a Eulerian field |
 
-These forms parse independently and can appear in the same law. Nothing checks
-which frame the surrounding field lives in:
+`d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
+Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
+is rejected: use an explicit `D/Dt` to convert the body-local quantity.
 
 ```phys
+domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+body Sphere : RigidBody<Steel> {
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
 law Frames(m: Steel) over Sphere conserves energy {
     m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
     m.rho * m.cp * (∂T_s/∂t) == ∇ · (m.k * ∇T_s)
 }
 ```
 
-The blueprint's static frame separation is not implemented.
+The second equation is accepted by the parser but rejected by `physis check`
+because `∂/∂t` is applied to `T_s`, a field of the Lagrangian body `Sphere`.
+`physis check` reports:
+
+```text
+$ ./target/debug/physis check frames.phys
+frames.phys: error: Frames: frame error in an equation
+```
+
+There is no way to declare an explicitly Lagrangian free field, no frame
+conversion operator other than the material derivative, and no frame check on a
+material's constitutive bindings.
 
 ## Expressions
 
@@ -326,11 +389,10 @@ law Continuity(m: Water) over Tank conserves mass {
 
 ## Declarations
 
-Each subsection gives the parser's grammar, a minimal complete module, and the
-verbatim output of `physis check` for one deliberate mistake. The diagnostics
-were produced by this worktree; the file name in each diagnostic belongs to a
-throwaway fixture, so only the line, column, and message are meant to be
-reproduced.
+Each subsection gives the parser's grammar, one or more example declarations,
+and the verbatim syntax diagnostic from `physis check` for one deliberate
+mistake. The file name in each diagnostic belongs to a throwaway fixture, so
+only the line, column, and message are meant to be reproduced.
 
 ### `domain`
 
@@ -362,7 +424,11 @@ diag/domain.phys:1:13: error: expected `:`
 ```
 
 The parser does not validate the type name, the coordinate unit, the box, or the
-adaptive range.
+adaptive range. `physis check` resolves an `embedded_in` name and any parameter
+mentioned by an attribute, but not the geometry. `physis run` is stricter about
+the one domain it supports: it requires `Volume2D` with a parseable coordinate
+unit, a two-axis `box`, and an `adaptive` range, and rejects every other
+`domain` attribute or `embedded_in`.
 
 ### `material`
 
@@ -423,8 +489,13 @@ species O2 in { charge: 0 }
 diag/species.phys:1:15: error: expected a domain name
 ```
 
-The blueprint's atom, charge, and stoichiometry guarantees are not checked here;
-`charge` and `atoms` are ordinary bindings.
+The blueprint's atom and charge guarantees enter the checker through this
+declaration: a `formula` binding (a string or identifier, such as
+`formula: "C6H12O6"`) supplies atom counts, and a numeric `charge` binding
+supplies the elementary charge. A species without a formula is not in the
+checker's table, so a reaction that uses it gets an `unknown species` warning
+and skips atom balance for that side. Ordinary bindings such as `atoms: 2` are
+not interpreted.
 
 ### `field`
 
@@ -454,7 +525,11 @@ field T Scalar<K> @Cell over Tank
 diag/field.phys:1:9: error: expected `:`
 ```
 
-Fields carry no frame annotation. `@Cell` is only a marker; no form is checked.
+Fields carry no frame annotation; a top-level field is Eulerian by
+construction. The checker validates the unit and resolves the `over` domain.
+The topological form comes from the type name, not the `@` marker when the type
+name is known: `Scalar<K> @Cell` is a 0-form sampled at cells, as described in
+[Topological forms](#topological-forms-and-operator-legality).
 
 ### `body`
 
@@ -485,8 +560,10 @@ body Sphere RigidBody<Steel> { pos: (0, 0)<m> }
 diag/body.phys:1:13: error: expected `:`
 ```
 
-`self` is an ordinary identifier in `over self`; the parser has no notion of a
-body-local domain or a Lagrangian frame.
+`self` resolves to the containing body when the field's site is recorded for
+the removed-set check, and a field nested in a body is Lagrangian for frame
+checking. There is still no run-time body-local domain and no way to declare a
+body field in a frame other than Lagrangian.
 
 ### `population`
 
@@ -528,16 +605,18 @@ statement      = "let" ident [ ":" type-ref ] "=" expression
 ```
 
 A law declares parameters, an optional domain set, an optional list of names in
-`conserves`, and a statement block. `conserves` names are recorded as strings;
-nothing checks that the equations actually conserve them. A `let` type is
-optional and is not checked, and it is a `type-ref`: it can name a type and a
-unit text, but it cannot carry a `@marker`. A marked field must be declared with
-`field`. The left side of a statement is parsed below comparison precedence, so
-a top-level comparison on the left must be parenthesised. The right side is a
-full expression.
+`conserves`, and a statement block. The checker resolves each parameter's
+material, checks the domain set, translates every `let` and equation, checks
+dimensions, forms and frames, and validates each `conserves` claim against a
+divergence or a conserved-density time derivative in the equations. A `let`
+type is a `type-ref`: it can name a type and a unit text, but it cannot carry a
+`@marker`. A marked field must be declared with `field`. The left side of a
+statement is parsed below comparison precedence, so a top-level comparison on
+the left must be parenthesised. The right side is a full expression.
 
 `=` is ordinary assignment, `+=` and `-=` are accumulating assignments, and
-`==` or `≡` is an equation. `domain-set` is defined under [`couple`](#couple).
+`==` or `≡` is an equation. Assignments are not dimension-checked; equations
+are. `domain-set` is defined under [`couple`](#couple).
 
 ```phys
 law FluidThermal(m: Water) over Tank conserves energy {
@@ -569,9 +648,10 @@ stoich-term   = [ number ] ident ;
 ```
 
 A reaction has exactly one stoichiometric equation, followed by ordinary
-bindings such as `rate`. Coefficients are optional numeric tokens; they are
-stored as strings and not balanced against each other. `conserves` is again a
-list of names.
+bindings such as `rate`. Coefficients are parsed as numeric tokens and must be
+integers for the checker. `conserves` is again a list of names; the checker does
+not use it to choose which balances to perform, because it checks atoms, molar
+mass and charge for every reaction with known species.
 
 ```phys
 reaction AerobicRespiration over Tissue conserves atoms, energy {
@@ -590,8 +670,13 @@ reaction R over Tissue { A - B }
 diag/reaction.phys:1:28: error: expected `->`
 ```
 
-The parser does not compute atom or charge balance, and there is no activation
-energy field; such information would have to be an ordinary binding.
+The checker balances atom counts element by element, compares molar mass from
+the standard atomic weights in `physis-physir`, and compares net charge. Species
+come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and `ATP` as a
+zero-atom energy carrier) plus any `species` declaration with a `formula`
+binding. An unknown species produces a warning and skips atom balance for the
+whole side. There is no activation energy syntax; such information would have to
+be an ordinary binding.
 
 ### `couple`
 
@@ -623,8 +708,11 @@ couple C S = ∂(A ∩ B) { a == b }
 diag/couple.phys:1:10: error: expected `on`
 ```
 
-Flux continuity, Newton's third law, and surface matching are blueprint intent.
-The parser only records the surface identifier and the set.
+The checker resolves the surface identifiers in the set, resolves every
+restricted boundary variable such as `T|_S`, and rejects an equation whose two
+sides carry different dimensions. It does not enforce flux continuity, Newton's
+third law, or that the named surface is actually the boundary of the declared
+set; those remain blueprint intent.
 
 ### `solve`
 
@@ -658,61 +746,85 @@ solve S for 1<s> { timestep local_cfl(max_courant: 0.5) }
 diag/solve.phys:1:29: error: expected `:`
 ```
 
-Setting names and values are not validated. `physis run` reports that it is not
-implemented and exits with status `2`.
+The checker resolves `refine` targets as declared domains or bodies, `surrogate`
+targets as declared laws or reactions, and the parameters mentioned by a
+`refine` guard or a `sleep` setting. Setting names and values are otherwise
+unvalidated at check time. `physis run` accepts a horizon and
+`timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target`
+as advisory notes, and rejects any other `timestep` setting with status `2`.
 
 ## Not yet implemented
 
-This list is derived from the AST in `crates/physis-syntax/src/ast.rs` and the
-parser in `crates/physis-syntax/src/parser.rs`, plus the stub checker and CLI.
-These are things the blueprint asks for that the code cannot do yet.
+This list is the remaining gap between the blueprint and the code. The semantic
+checker, `physis run`, the CPU finite-volume solver, the Metal stencil backend
+and the reaction bridge all exist now; what follows is what they still do not
+cover.
 
-- **Semantic checking.** `physis check` only parses. There is no name
-  resolution, dimensional checking, topological checking, frame checking, or
-  `conserves` verification. `physis-physir::check` is a `TODO(stage1)` stub.
-- **Unit validation.** Dimension literals are opaque text in the syntax AST. A
-  bad unit is accepted by `physis check`. `physis_core::parse_unit` can validate
-  a unit, but nothing in the compiler pipeline calls it yet.
-- **Dimension types as distinct type constructors.** `Scalar`, `Flux`,
-  `Vector`, and `SymTensor` are ordinary identifiers. There is no type table,
-  no arity checking, and no requirement that `@Cell` means a 3-form.
-- **Topological operator rules.** Every operator accepts every operand at the
-  syntax level. The static identity `∇ · (∇ × F) ≡ 0` and the operand table in
-  [Topological forms](#topological-forms-and-operator-legality) are blueprint
-  intent, not implemented checks.
-- **Frames.** There is no frame syntax, no frame annotation, and no frame in
-  the AST. `∂`/`d` and `D` derivatives are distinguished only by spelling, and
-  nothing checks which frame a field belongs to.
+- **Source spans in semantic diagnostics.** Syntax errors carry line and column;
+  checker diagnostics name only the declaration. The AST drops spans, so a
+  dimension error in a law cannot point at the offending term.
+- **Full semantic checking of every declaration.** Domains are checked for
+  known embedding and attribute parameters, not for geometry. Pop
+  declarations and body properties are indexed, but only their fields are
+  checked. Attributes, material binding values and solve settings are not a
+  typed semantic model.
+- **Unit coverage everywhere.** A unit is validated when an expression or field
+  type is type-checked. Units in untyped positions, such as a domain type
+  argument, escape `physis check`; `physis run` validates the coordinate unit of
+  the one domain it supports.
+- **Markers as the primary topological form.** The type name decides the form
+  when it is known, so `Scalar @Cell` is a 0-form at cells and cannot be used as
+  a 3-form. The marker is only a fallback for an unknown type name. There is no
+  requirement that `@Cell` means a volume form, and no cross-check between a
+  type name and a contradictory marker.
 - **Distinct dimensionless ratios.** `Angle`, `Strain`, and `Stoichiometry` are
   not separate types; the implementation has one dimensionless dimension, and
   `rad`/`sr` are dimensionless units.
-- **`Reaction<A -> B>` type construct.** Reactions are declarations, not a
-  field type. The angle-bracket form would be stored as opaque text.
+- **`Reaction<A -> B>` type construct.** Reactions are declarations, not a field
+  type. The angle-bracket form would be stored as opaque text.
 - **Material and species semantics.** Materials are flat bindings, with no
-  phase blocks or constitutive equations. Species are a name, an optional
-  relation, a domain, and flat bindings; atoms and charge are not interpreted.
-  There is no atom, mass, or charge balance checking.
-- **Law typing and frame rules.** `let` types are optional and unchecked, and a
-  `let` annotation is only a `type-ref`, so it cannot carry a `@marker`;
-  equations are not type-checked; no statement form exists for function
-  definitions, loops, conditionals, or any control flow.
-- **Reaction restrictions.** Exactly one stoichiometric equation is parsed.
-  Coefficients are strings and can be arbitrary numbers. There is no activation
-  energy syntax; a `rate` is an ordinary binding.
-- **Couple restrictions.** Couples have statements but no `conserves` clause, no
-  automatic second-law or flux-continuity enforcement, and no validation that
-  the named surface is the boundary of the declared set.
+  phase blocks or constitutive equations. Species gain atom and charge data
+  only from a `formula` and `charge` binding; there is no activation-energy
+  field or rate-law declaration in the language.
+- **Conservation proofs beyond the check heuristic.** `conserves` is accepted
+  when a divergence of the claimed flux, or a time derivative of the claimed
+  density, appears with the right dimension. The checker does not prove flux
+  signs, boundary terms, or that the whole equation is a conservative
+  discretisation.
+- **Static exterior identities.** The operator forms are enforced, but
+  `∇ · (∇ × F) ≡ 0` is not rewritten or proved by `physis check`.
+  `calculus::simplify` implements the identity for direct users of `physis-physir`.
+- **Explicit frames and conversions.** Frames are inferred (top-level fields
+  Eulerian, body fields Lagrangian) and derivative misuse is rejected, but there
+  is no `frame` syntax and no conversion other than an explicit material
+  derivative.
+- **Couple enforcement.** Couples check boundary variables and dimensions.
+  They do not enforce flux continuity, traction balance, or that the named
+  surface is the boundary of the set.
 - **Solve validation.** Only `refine`, `surrogate`, and arbitrary settings are
-  parsed. Setting names are not checked, refinement targets are single
-  identifiers, and there is no explicit local-time-stepping or sleep syntax
-  beyond ordinary settings.
+  parsed. Target references and guard parameters are checked; setting names and
+  values are not. `physis run` supports only a horizon and
+  `local_cfl(max_courant: …)`.
 - **ASCII spellings.** `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and
-  `D/Dt` were implemented. The blueprint's `integral` spelling is not: there is
+  `D/Dt` exist. The blueprint's `integral` spelling is not implemented: there is
   no ASCII form for `∫`, and `integral(x)` is an ordinary call expression.
 - **Expression language.** No indexing (`v[i]`), no user-defined functions, no
   string interpolation or raw strings, no modulo, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special
   `(v · ∇)v` advection case.
-- **Runtime.** `physis run` exits with status `2` and the message
-  `physis: run <file>: not implemented yet`. There is no code generation,
-  discretisation, GPU backend, or simulation execution in this worktree.
+- **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
+  one circular `RigidBody`, a fluid and solid thermal law, and a
+  `∂(domain ∩ body)` temperature-continuity couple onto a uniform CPU
+  advection–diffusion grid. Momentum and body motion are held fixed, `refine`,
+  `sleep` and the accelerator `target` are advisory notes, and mass is reported
+  as constant because the thermal solve transports no mass. Species,
+  populations, reactions, multiple domains, multiple bodies and general
+  interfaces are rejected with status `2`.
+- **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
+  double-single path, but `physis run` never dispatches to it. The CLI's
+  `target` line is accepted and ignored; see
+  [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
+- **Reaction integration.** `physis-reaction` implements rate laws,
+  deterministic and stochastic solvers, and a 1D continuum bridge with a
+  capillary wall, but `physis run` does not consume a `reaction` or a reaction
+  `couple` yet. `capillary_o2.phys` therefore checks but does not run.
