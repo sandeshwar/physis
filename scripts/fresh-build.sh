@@ -244,11 +244,10 @@ BIN="$CARGO_TARGET_DIR/debug/physis"
 stage "cargo clippy --workspace --all-targets -- -D warnings" \
     cargo clippy --workspace --all-targets -- -D warnings
 stage "cargo fmt --all --check" cargo fmt --all --check
-# The FFI host tests rebuild libphysis_ffi from two tests in one binary. Run
-# libtest single-threaded so those nested cargo builds cannot overlap and
-# briefly hide the cdylib from each other (see docs/reproducibility.md).
-stage "cargo test --workspace --locked (serial)" \
-    env RUST_TEST_THREADS=1 cargo test --workspace --locked
+# The FFI host tests rebuild libphysis_ffi from two tests in one binary. The
+# rebuild takes a cross-process lock keyed by the target directory and resolves
+# the artifact only after it exists, so the tests keep the default parallelism.
+stage "cargo test --workspace --locked" cargo test --workspace --locked
 
 # --- documented checks -----------------------------------------------------
 
