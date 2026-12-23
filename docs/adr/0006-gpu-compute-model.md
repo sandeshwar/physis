@@ -52,10 +52,112 @@ Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal backend.
 | Plain `f32` conserved-mass drift, 5000 steps | 4.36e-6 relative |
 
 The throughput figures are measured end to end: command encoding, submission,
-GPU execution and the host wait. They are not GPU-only timestamp-query numbers,
-and timestamp queries are not enabled yet. The double-single rows are described
-in ADR 0009; both figures come from
+GPU execution and the host wait. The double-single rows are described in ADR
+0009; both figures come from
 `cargo run --release -p physis-gpu --example throughput`.
+
+## Transport path: fused dispatches, batching and device timestamps
+
+The thermal transport solver (`DsTransportSolver`, see ADR 0011 for its
+semantics) used to issue nine dispatches per local step: `flux_x`, `flux_y`,
+fine update, the same three again for the second fine stage, `average_update`,
+`combine` and `balance`. Every step was its own submission and ended in a
+device wait plus a 16-byte totals readback. Three changes were made:
+
+1. **One fused stage kernel.** `transport_stage.wgsl` computes the nine x
+   faces and nine y faces of an 8x8 tile into workgroup memory
+   (`var<workgroup>`, 72 `vec2<f32>` per axis), then `workgroupBarrier()` and
+   one update per cell from the staged pairs. A stage is now one dispatch
+   instead of three, and the fluxes reach the update without a global
+   round-trip. The staged pairs are the same `(hi, lo)` the old kernels wrote,
+   so the update is bit-identical. When the coarse bucket is empty the coarse
+   pass is skipped and the second stage writes the final state directly.
+2. **Fused coarse update and combine.** `transport_coarse.wgsl` applies the
+   time-averaged flux to coarse cells and copies the fine result for fine
+   cells, instead of writing a coarse scratch plane and then combining it.
+3. **Batched submission.** Up to 32 steps with the same coarse step are
+   recorded into one command buffer. Each step gets a slot in a uniform ring
+   (dynamic offsets) and in a boundary-totals ring. The host waits and reads
+   the totals only at a census (`read_f64`, i.e. `run / 8` steps); the
+   unbatched reference path is `set_batch_limit(1)`. Timestamp query sets are
+   pooled (Metal caps live counter sample buffers), and the pooled timings are
+   resolved only after the device has finished, which is the only ordering on
+   this backend that returns every sample.
+
+Per step: **9 dispatches before, 4 after** (3 when every cell is in the fine
+bucket). A `--steps 200` run with the CLI's census interval goes from 200
+submissions/1800 passes to 8 step submissions/800 passes.
+
+When the adapter reports `TIMESTAMP_QUERY`, each step is bracketed by
+timestamps around its cell-parallel passes. The 1-thread `balance` pass is
+excluded from the bracket (it is O(nx + ny), a few microseconds). Timings are
+reported per step next to the host wall clock, and the difference is the host
+gap: command encoding, queue submission and the census readbacks.
+
+### Measured before/after
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Same workload both sides: a hot disk (12.85k fine / 249.3k coarse
+cells at 512²) advected at rest, census readback every `steps / 8`, best of
+five runs. "Before" is `HEAD` before this change (nine dispatches, wait every
+step), measured in a clean worktree.
+
+| Quantity | Before | After |
+| --- | --- | --- |
+| Dispatches per local step | 9 | **4** (3 all-fine) |
+| Host submissions, 200 steps / 25 censuses | 200 | **8** |
+| 512x512, 200 steps, wall | 0.217 s, 2.41e8 cells/s | **0.0779 s, 6.73e8 cells/s** (2.8x) |
+| 1280x1280, 60 steps, wall | 0.150 s, 6.54e8 cells/s | **0.0996 s, 9.87e8 cells/s** (1.5x) |
+| 256x256, 5000 steps, census drift | 1.838e-12 | **1.838e-12** (identical) |
+| GPU-only time per step, 512x512 | not available | 73.1 us |
+| Host wall per step, 512x512 | 1085 us | 389 us |
+| Host-device gap, 512x512 | — | **316 us/step** |
+| GPU-only time per step, 1280x1280 | not available | 595 us |
+| Host wall per step, 1280x1280 | 2507 us | 1661 us |
+| Host-device gap, 1280x1280 | — | **1065 us/step** |
+| 5000-step GPU-only time, 256x256 | not available | 30.0 us/step |
+
+The 1280² gap is dominated by the eight census readbacks (8 x 13.2 MB), which
+is the price of the conservation audit, not dispatch overhead: the GPU work
+alone is 0.036 s of the 0.100 s wall. At 512² the fused path removes more
+per-step host work, hence the larger speed-up.
+
+### Conservation and agreement
+
+| Check | Before | After |
+| --- | --- | --- |
+| Transport census drift, 256², 5000 steps, `run / 8` | 1.838e-12 | 1.838e-12 |
+| Same run, unbatched (`set_batch_limit(1)`) reference | — | 1.838e-12 |
+| Transport vs f64 CPU, 500-step smooth field, 48² | — | 1.49e-11 max relative |
+| Transport vs f64 CPU, 200-step mixed bucket, 32² | — | 2.84e-9 max relative |
+| DS stencil vs f64 CPU, 500 steps, 512² | 1.263e-13 | 1.263e-13 |
+| DS stencil conserved-mass drift, 5000 steps, 256² | 2.813e-14 | 2.813e-14 |
+
+The 5000-step transport drift is bit-identical between the batched and
+unbatched paths, so batching does not move the audit. The CPU comparisons use
+an `f64` transcription of the same flux-form step with the device's `f32`
+parameters (spacing, velocity, step size); the residual is the double-single
+rounding. The stencil rows are untouched by this change and reproduce the ADR
+0009 numbers.
+
+Commands:
+
+```text
+cargo run --release -p physis-gpu --example transport_throughput -- \
+    --nx 512 --ny 512 --steps 200 --repeat 5
+cargo run --release -p physis-gpu --example transport_throughput -- \
+    --nx 1280 --ny 1280 --steps 60 --repeat 5
+cargo run --release -p physis-gpu --example transport_throughput -- \
+    --nx 256 --ny 256 --steps 5000 --census 625   # and --batch 1 for the reference
+cargo test -p physis-gpu
+cargo run --release -p physis-gpu --example throughput
+cargo run -p xtask -- bench --check
+```
+
+`cargo run -p xtask -- bench --check` still passes; the measured
+`gpu_f32_throughput` (8.80e9 cells/s) stays inside the +-30% band of the saved
+7.42e9 baseline. That metric exercises the untouched `f32` stencil, so no
+baseline was re-saved.
 
 ## What this Metal path cannot do
 
@@ -99,7 +201,10 @@ Blueprint 6.3 is therefore unimplemented.
 ### Execution model limits
 
 - No device-wide or cross-workgroup barriers: coupled multi-pass algorithms must
-  be separate dispatches; there is no fused halo exchange inside one kernel.
+  be separate dispatches. Workgroup-local staging (`var<workgroup>` plus
+  `workgroupBarrier()`) is used inside the transport stage kernel to fuse the
+  face fluxes and the update; a halo exchange across tiles still needs ordered
+  dispatches.
 - Workgroup size is fixed at 8x8 here; the adapter allows up to 1024
   invocations per workgroup, but larger tiles need a different kernel.
 - 65535 workgroups per axis caps one dispatch at about 524,280 cells per axis

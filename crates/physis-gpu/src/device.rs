@@ -83,6 +83,7 @@ pub struct Device {
     queue: wgpu::Queue,
     info: DeviceInfo,
     limits: LimitsSnapshot,
+    features: wgpu::Features,
 }
 
 impl fmt::Debug for Device {
@@ -139,9 +140,10 @@ impl Device {
     fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, GpuError> {
         let info = adapter.get_info();
         let adapter_limits = adapter.limits();
+        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("physis-gpu"),
-            required_features: wgpu::Features::empty(),
+            required_features: features,
             required_limits: adapter_limits.clone(),
             ..Default::default()
         }))
@@ -169,7 +171,26 @@ impl Device {
                 device_type: info.device_type,
             },
             limits,
+            features,
         })
+    }
+
+    /// Features the logical device was created with.
+    #[must_use]
+    pub fn features(&self) -> wgpu::Features {
+        self.features
+    }
+
+    /// Whether GPU timestamp queries can be used for device-only timing.
+    #[must_use]
+    pub fn supports_timestamps(&self) -> bool {
+        self.features.contains(wgpu::Features::TIMESTAMP_QUERY)
+    }
+
+    /// Nanoseconds per timestamp tick.
+    #[must_use]
+    pub fn timestamp_period(&self) -> f32 {
+        self.queue.get_timestamp_period()
     }
 
     /// Details of the selected adapter.

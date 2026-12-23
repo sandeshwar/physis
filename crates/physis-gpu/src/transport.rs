@@ -15,20 +15,39 @@
 //! and any advective flow through them is summed by a small on-device kernel so
 //! the host ledger sees the same `in`/`out` amounts the CPU ledger reports.
 //!
-//! The host still owns the initial upload, the CFL control (which bucket each
-//! cell belongs to is decided once, in `f64`, from the same formula as
-//! `CflControl::local_cfl`), the census readbacks and the conservation
-//! accumulation. See `docs/adr/0011-gpu-run.md`.
+//! # Dispatches and submission
+//!
+//! One local step is four dispatches, down from nine:
+//!
+//! 1. fine stage 1: the nine x faces and nine y faces of every 8x8 tile are
+//!    computed into workgroup memory, then the tile's cells are updated from
+//!    the staged fluxes (`transport_stage.wgsl`);
+//! 2. fine stage 2: the same kernel over stage 1's output;
+//! 3. coarse update + combine: `average_update` and `combine` fused into one
+//!    pass (`transport_coarse.wgsl`);
+//! 4. balance: the wall flux totals into a per-step slot of a ring
+//!    (`transport_balance.wgsl`).
+//!
+//! With a uniform fine bucket there are no coarse cells, so the coarse pass is
+//! skipped and stage 2 writes the final state directly: three dispatches.
+//!
+//! Steps are also batched: up to [`MAX_BATCH`] steps with the same coarse step
+//! are recorded into one command buffer and submitted together, with one
+//! uniform slot per step for the balance bookkeeping. The per-step device wait
+//! and 16-byte totals readback are gone; the host waits only when
+//! [`DsTransportSolver::read_f64`] is called (the census readback).
+//!
+//! When the adapter supports `TIMESTAMP_QUERY`, every step is bracketed by
+//! timestamps around its compute passes, so [`DsTransportSolver::gpu_timings`]
+//! reports GPU-only time next to the host wall clock.
 
 use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, WGSL as DS_WGSL};
 use crate::stencil::Grid;
-use crate::support::{check_grid, read_back, storage_entry};
+use crate::support::{check_grid, map_buffer, read_back, storage_entry};
 
-const FLUX_WGSL: &str = include_str!("transport_flux.wgsl");
-const UPDATE_WGSL: &str = include_str!("transport_update.wgsl");
-const AVERAGE_WGSL: &str = include_str!("transport_average.wgsl");
-const COMBINE_WGSL: &str = include_str!("transport_combine.wgsl");
+const STAGE_WGSL: &str = include_str!("transport_stage.wgsl");
+const COARSE_WGSL: &str = include_str!("transport_coarse.wgsl");
 const BALANCE_WGSL: &str = include_str!("transport_balance.wgsl");
 
 /// Compute workgroup extent; must match `@workgroup_size` in the kernels.
@@ -37,11 +56,17 @@ const WORKGROUP: u32 = 8;
 /// Bytes of the kernel parameter block: `dims`, `geom` and `speed` `vec4`s.
 const PARAMS_BYTES: u64 = 48;
 
-/// Bytes of the footprint-selection block read by the combine kernel.
-const DIMS_BYTES: u64 = 16;
-
-/// Bytes of the boundary totals: `(in, out)` as double-single pairs.
+/// Bytes of one step's boundary totals: `(in, out)` as double-single pairs.
 const TOTALS_BYTES: u64 = 16;
+
+/// Largest number of steps recorded into one command buffer. The parameter and
+/// totals rings are sized for this many slots.
+const MAX_BATCH: u32 = 32;
+
+/// Timestamp query sets are pooled: Metal caps how many counter sample buffers
+/// can exist at once, so batches reuse a small pool and the host drains it when
+/// it fills.
+const QUERY_POOL: usize = 8;
 
 /// Coefficients and control for one thermal advection–diffusion solve.
 ///
@@ -120,21 +145,34 @@ pub struct LocalStep {
     pub coarse_cells: usize,
 }
 
+/// GPU-only time accumulated from timestamp queries.
+#[derive(Debug, Clone, Copy)]
+pub struct GpuTiming {
+    /// Steps that contributed a timestamp pair.
+    pub steps: u32,
+    /// Sum of the per-step GPU durations, in seconds.
+    pub seconds: f64,
+}
+
 struct Pipelines {
-    flux_x: wgpu::ComputePipeline,
-    flux_y: wgpu::ComputePipeline,
-    update: wgpu::ComputePipeline,
-    average: wgpu::ComputePipeline,
-    combine: wgpu::ComputePipeline,
+    stage: wgpu::ComputePipeline,
+    coarse: wgpu::ComputePipeline,
     balance: wgpu::ComputePipeline,
 }
 
 struct Layouts {
-    flux: wgpu::BindGroupLayout,
-    update: wgpu::BindGroupLayout,
-    average: wgpu::BindGroupLayout,
-    combine: wgpu::BindGroupLayout,
+    stage: wgpu::BindGroupLayout,
+    coarse: wgpu::BindGroupLayout,
     balance: wgpu::BindGroupLayout,
+}
+
+/// One submitted batch whose boundary totals and timestamps have not been read
+/// back yet.
+struct PendingBatch {
+    steps: u32,
+    dt: f64,
+    totals: wgpu::Buffer,
+    query_slot: Option<usize>,
 }
 
 /// A GPU-resident double-single thermal transport solver.
@@ -148,29 +186,32 @@ pub struct DsTransportSolver<'a> {
     max_rate: f64,
     fine_cells: usize,
     coarse_cells: usize,
+    mixed: bool,
     pipelines: Pipelines,
-    layouts: Layouts,
-    params_flux: wgpu::Buffer,
-    params_fine: wgpu::Buffer,
+    params_stage: wgpu::Buffer,
     params_coarse: wgpu::Buffer,
-    params_combine: wgpu::Buffer,
     params_balance: wgpu::Buffer,
+    param_stride: u64,
+    stage_groups: [wgpu::BindGroup; 2],
+    stage2_groups: [wgpu::BindGroup; 2],
+    coarse_groups: [wgpu::BindGroup; 2],
+    balance_group: wgpu::BindGroup,
     state: [wgpu::Buffer; 2],
-    fine_first: wgpu::Buffer,
-    fine_second: wgpu::Buffer,
-    coarse: wgpu::Buffer,
-    flux_first_x: wgpu::Buffer,
-    flux_first_y: wgpu::Buffer,
-    flux_second_x: wgpu::Buffer,
-    flux_second_y: wgpu::Buffer,
-    capacity: wgpu::Buffer,
-    conductivity: wgpu::Buffer,
-    inv_capacity: wgpu::Buffer,
-    mask: wgpu::Buffer,
     totals: wgpu::Buffer,
+    timestamps: bool,
+    query_pool: Vec<wgpu::QuerySet>,
+    query_next: usize,
+    batch_query_slot: Option<usize>,
+    encoder: Option<wgpu::CommandEncoder>,
+    batch_steps: u32,
+    batch_dt: f64,
+    batch_limit: u32,
+    pending: Vec<PendingBatch>,
     current: usize,
     boundary_in: f64,
     boundary_out: f64,
+    gpu_seconds: f64,
+    gpu_steps: u32,
 }
 
 impl<'a> DsTransportSolver<'a> {
@@ -238,6 +279,7 @@ impl<'a> DsTransportSolver<'a> {
             mask[(y + 1) * stride + (x + 1)] = if is_fine { 1.0 } else { 0.0 };
         }
         let coarse_cells = (grid.width() as usize * grid.height() as usize) - fine_cells;
+        let mixed = coarse_cells > 0;
 
         let wgpu_device = device.wgpu_device();
         let module = |label: &str, body: &str| {
@@ -246,10 +288,8 @@ impl<'a> DsTransportSolver<'a> {
                 source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
             })
         };
-        let flux_module = module("physis transport flux kernel", FLUX_WGSL);
-        let update_module = module("physis transport update kernel", UPDATE_WGSL);
-        let average_module = module("physis transport average kernel", AVERAGE_WGSL);
-        let combine_module = module("physis transport combine kernel", COMBINE_WGSL);
+        let stage_module = module("physis transport stage kernel", STAGE_WGSL);
+        let coarse_module = module("physis transport coarse kernel", COARSE_WGSL);
         let balance_module = module("physis transport balance kernel", BALANCE_WGSL);
 
         let make_layout = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -259,18 +299,8 @@ impl<'a> DsTransportSolver<'a> {
             })
         };
         let layouts = Layouts {
-            flux: make_layout(
-                "physis transport flux layout",
-                &[
-                    uniform_entry(0, PARAMS_BYTES),
-                    storage_entry(1, true),
-                    storage_entry(2, true),
-                    storage_entry(3, true),
-                    storage_entry(4, false),
-                ],
-            ),
-            update: make_layout(
-                "physis transport update layout",
+            stage: make_layout(
+                "physis transport stage layout",
                 &[
                     uniform_entry(0, PARAMS_BYTES),
                     storage_entry(1, true),
@@ -279,10 +309,12 @@ impl<'a> DsTransportSolver<'a> {
                     storage_entry(4, true),
                     storage_entry(5, true),
                     storage_entry(6, false),
+                    storage_entry(7, false),
+                    storage_entry(8, false),
                 ],
             ),
-            average: make_layout(
-                "physis transport average layout",
+            coarse: make_layout(
+                "physis transport coarse layout",
                 &[
                     uniform_entry(0, PARAMS_BYTES),
                     storage_entry(1, true),
@@ -291,23 +323,15 @@ impl<'a> DsTransportSolver<'a> {
                     storage_entry(4, true),
                     storage_entry(5, true),
                     storage_entry(6, true),
-                    storage_entry(7, false),
-                ],
-            ),
-            combine: make_layout(
-                "physis transport combine layout",
-                &[
-                    uniform_entry(0, DIMS_BYTES),
-                    storage_entry(1, true),
-                    storage_entry(2, true),
-                    storage_entry(3, true),
-                    storage_entry(4, false),
+                    storage_entry(7, true),
+                    storage_entry(8, true),
+                    storage_entry(9, false),
                 ],
             ),
             balance: make_layout(
                 "physis transport balance layout",
                 &[
-                    uniform_entry(0, PARAMS_BYTES),
+                    uniform_entry_dynamic(0, PARAMS_BYTES),
                     storage_entry(1, true),
                     storage_entry(2, true),
                     storage_entry(3, true),
@@ -337,35 +361,17 @@ impl<'a> DsTransportSolver<'a> {
             })
         };
         let pipelines = Pipelines {
-            flux_x: make_pipeline(
-                "physis transport flux x pipeline",
-                &flux_module,
-                &layouts.flux,
-                "flux_x",
+            stage: make_pipeline(
+                "physis transport stage pipeline",
+                &stage_module,
+                &layouts.stage,
+                "stage",
             ),
-            flux_y: make_pipeline(
-                "physis transport flux y pipeline",
-                &flux_module,
-                &layouts.flux,
-                "flux_y",
-            ),
-            update: make_pipeline(
-                "physis transport update pipeline",
-                &update_module,
-                &layouts.update,
-                "update",
-            ),
-            average: make_pipeline(
-                "physis transport average pipeline",
-                &average_module,
-                &layouts.average,
-                "average_update",
-            ),
-            combine: make_pipeline(
-                "physis transport combine pipeline",
-                &combine_module,
-                &layouts.combine,
-                "combine",
+            coarse: make_pipeline(
+                "physis transport coarse pipeline",
+                &coarse_module,
+                &layouts.coarse,
+                "coarse_update",
             ),
             balance: make_pipeline(
                 "physis transport balance pipeline",
@@ -382,7 +388,6 @@ impl<'a> DsTransportSolver<'a> {
         ];
         let fine_first = new_pair("physis transport fine first");
         let fine_second = new_pair("physis transport fine second");
-        let coarse = new_pair("physis transport coarse");
         let flux_first_x = new_pair("physis transport flux first x");
         let flux_first_y = new_pair("physis transport flux first y");
         let flux_second_x = new_pair("physis transport flux second x");
@@ -419,9 +424,10 @@ impl<'a> DsTransportSolver<'a> {
         });
         device.queue().write_buffer(&mask_buffer, 0, &mask_bytes);
 
+        // One `(in, out)` double-single pair per step of a batch.
         let totals = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport boundary totals"),
-            size: TOTALS_BYTES,
+            size: u64::from(MAX_BATCH) * TOTALS_BYTES,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -434,16 +440,9 @@ impl<'a> DsTransportSolver<'a> {
             (1.0 / model.dx) as f32,
             (1.0 / model.dy) as f32,
         ];
-        let params_flux = params_buffer(
+        let params_stage = params_buffer(
             device,
-            "physis transport flux params",
-            dims,
-            geometry,
-            speed,
-        );
-        let params_fine = params_buffer(
-            device,
-            "physis transport fine params",
+            "physis transport stage params",
             dims,
             geometry,
             speed,
@@ -455,14 +454,136 @@ impl<'a> DsTransportSolver<'a> {
             geometry,
             speed,
         );
-        let params_balance = params_buffer(
-            device,
-            "physis transport balance params",
-            dims,
-            geometry,
-            speed,
+
+        let alignment = u64::from(
+            wgpu_device
+                .limits()
+                .min_uniform_buffer_offset_alignment
+                .max(PARAMS_BYTES as u32),
         );
-        let params_combine = dims_buffer(device, "physis transport combine params", dims);
+        let param_stride = PARAMS_BYTES.div_ceil(alignment) * alignment;
+        let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis transport balance params"),
+            size: u64::from(MAX_BATCH) * param_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let timestamps = device.supports_timestamps();
+        let query_pool = if timestamps {
+            (0..QUERY_POOL)
+                .map(|slot| {
+                    wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some(&format!("physis transport timestamps {slot}")),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2 * MAX_BATCH,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let make_group =
+            |label: &str, layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
+                wgpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries,
+                })
+            };
+        let stage_group = |state_buf: &wgpu::Buffer, target: &wgpu::Buffer| {
+            make_group(
+                "physis transport stage bind group",
+                &layouts.stage,
+                &[
+                    bind(0, &params_stage),
+                    bind(1, state_buf),
+                    bind(2, &capacity),
+                    bind(3, &conductivity),
+                    bind(4, &inv_capacity),
+                    bind(5, &mask_buffer),
+                    bind(6, &flux_first_x),
+                    bind(7, &flux_first_y),
+                    bind(8, target),
+                ],
+            )
+        };
+        let stage_groups = [
+            stage_group(&state[0], &fine_first),
+            stage_group(&state[1], &fine_first),
+        ];
+
+        // Stage 2 writes `fine_second` when the coarse bucket needs it, and the
+        // final state directly when every cell is fine.
+        let stage2_group = |flux_x: &wgpu::Buffer, flux_y: &wgpu::Buffer, target: &wgpu::Buffer| {
+            make_group(
+                "physis transport stage 2 bind group",
+                &layouts.stage,
+                &[
+                    bind(0, &params_stage),
+                    bind(1, &fine_first),
+                    bind(2, &capacity),
+                    bind(3, &conductivity),
+                    bind(4, &inv_capacity),
+                    bind(5, &mask_buffer),
+                    bind(6, flux_x),
+                    bind(7, flux_y),
+                    bind(8, target),
+                ],
+            )
+        };
+        let stage2_groups = if mixed {
+            [
+                stage2_group(&flux_second_x, &flux_second_y, &fine_second),
+                stage2_group(&flux_second_x, &flux_second_y, &fine_second),
+            ]
+        } else {
+            [
+                stage2_group(&flux_second_x, &flux_second_y, &state[1]),
+                stage2_group(&flux_second_x, &flux_second_y, &state[0]),
+            ]
+        };
+
+        let coarse_group = |source: usize| {
+            make_group(
+                "physis transport coarse bind group",
+                &layouts.coarse,
+                &[
+                    bind(0, &params_coarse),
+                    bind(1, &state[source]),
+                    bind(2, &flux_first_x),
+                    bind(3, &flux_first_y),
+                    bind(4, &flux_second_x),
+                    bind(5, &flux_second_y),
+                    bind(6, &inv_capacity),
+                    bind(7, &mask_buffer),
+                    bind(8, &fine_second),
+                    bind(9, &state[1 - source]),
+                ],
+            )
+        };
+        let coarse_groups = [coarse_group(0), coarse_group(1)];
+
+        let balance_group = make_group(
+            "physis transport balance bind group",
+            &layouts.balance,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params_balance,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(PARAMS_BYTES),
+                    }),
+                },
+                bind(1, &flux_first_x),
+                bind(2, &flux_first_y),
+                bind(3, &flux_second_x),
+                bind(4, &flux_second_y),
+                bind(5, &totals),
+            ],
+        );
 
         Ok(Self {
             device,
@@ -474,29 +595,32 @@ impl<'a> DsTransportSolver<'a> {
             max_rate,
             fine_cells,
             coarse_cells,
+            mixed,
             pipelines,
-            layouts,
-            params_flux,
-            params_fine,
+            params_stage,
             params_coarse,
-            params_combine,
             params_balance,
+            param_stride,
+            stage_groups,
+            stage2_groups,
+            coarse_groups,
+            balance_group,
             state,
-            fine_first,
-            fine_second,
-            coarse,
-            flux_first_x,
-            flux_first_y,
-            flux_second_x,
-            flux_second_y,
-            capacity,
-            conductivity,
-            inv_capacity,
-            mask: mask_buffer,
             totals,
+            timestamps,
+            query_pool,
+            query_next: 0,
+            batch_query_slot: None,
+            encoder: None,
+            batch_steps: 0,
+            batch_dt: 0.0,
+            batch_limit: MAX_BATCH,
+            pending: Vec::new(),
             current: 0,
             boundary_in: 0.0,
             boundary_out: 0.0,
+            gpu_seconds: 0.0,
+            gpu_steps: 0,
         })
     }
 
@@ -529,11 +653,47 @@ impl<'a> DsTransportSolver<'a> {
         self.coarse_cells
     }
 
+    /// Compute dispatches issued per local step: four when both buckets are
+    /// populated, three when every cell is in the fine bucket.
+    #[must_use]
+    pub fn dispatches_per_step(&self) -> u32 {
+        if self.mixed { 4 } else { 3 }
+    }
+
+    /// Whether device timestamps are being collected.
+    #[must_use]
+    pub fn timestamps_enabled(&self) -> bool {
+        self.timestamps
+    }
+
+    /// Caps how many steps share one submission. `1` submits and reads the
+    /// boundary totals every step, which is the unbatched reference path used
+    /// to check that batching does not move the conservation audit.
+    pub fn set_batch_limit(&mut self, limit: u32) {
+        self.batch_limit = limit.clamp(1, MAX_BATCH);
+    }
+
     /// Boundary amounts accumulated since the last [`Self::upload_state`], in
     /// joules (or scalar units) over the whole time integrated so far.
+    ///
+    /// Steps still held in the current batch are included once they have been
+    /// submitted, which [`Self::read_f64`] forces.
     #[must_use]
     pub fn boundary_totals(&self) -> (f64, f64) {
         (self.boundary_in, self.boundary_out)
+    }
+
+    /// GPU-only time accumulated from timestamp queries over the steps read
+    /// back so far, or `None` when the adapter has no timestamp support.
+    #[must_use]
+    pub fn gpu_timings(&self) -> Option<GpuTiming> {
+        if !self.timestamps {
+            return None;
+        }
+        (self.gpu_steps > 0).then_some(GpuTiming {
+            steps: self.gpu_steps,
+            seconds: self.gpu_seconds,
+        })
     }
 
     /// Uploads a haloed `f64` state and resets the boundary account.
@@ -545,6 +705,8 @@ impl<'a> DsTransportSolver<'a> {
                 self.grid.len()
             )));
         }
+        self.flush()?;
+        self.collect_pending()?;
         let bytes = interleave(field);
         for buffer in &self.state {
             self.device.queue().write_buffer(buffer, 0, &bytes);
@@ -552,13 +714,17 @@ impl<'a> DsTransportSolver<'a> {
         self.current = 0;
         self.boundary_in = 0.0;
         self.boundary_out = 0.0;
+        self.gpu_seconds = 0.0;
+        self.gpu_steps = 0;
         Ok(())
     }
 
     /// Advances one two-level local step of at most `requested` seconds.
     ///
     /// The coarse step is clamped to [`Self::stable_dt`], exactly like
-    /// `CflControl::clamp_dt` on the CPU path.
+    /// `CflControl::clamp_dt` on the CPU path. The step is recorded into the
+    /// current submission batch and returns without waiting for the device;
+    /// [`Self::read_f64`] or a batch boundary flushes it.
     pub fn step(&mut self, requested: f64) -> Result<LocalStep, GpuError> {
         if !(requested.is_finite() && requested > 0.0) {
             return Err(GpuError::InvalidConfig(
@@ -569,320 +735,63 @@ impl<'a> DsTransportSolver<'a> {
         let fine_dt = 0.5 * coarse_dt;
         let max_courant = coarse_dt * self.max_rate;
 
-        let dims = [self.grid.width(), self.grid.height(), self.grid.stride(), 0];
-        let geometry = [self.dx as f32, self.dy as f32, 0.0, 1.0];
-        let speed = [
-            self.velocity[0] as f32,
-            self.velocity[1] as f32,
-            (1.0 / self.dx) as f32,
-            (1.0 / self.dy) as f32,
+        if self.batch_steps > 0
+            && (coarse_dt != self.batch_dt || self.batch_steps >= self.batch_limit)
+        {
+            self.flush()?;
+        }
+        if self.batch_steps == 0 {
+            self.batch_dt = coarse_dt;
+            if self.pending.len() >= QUERY_POOL {
+                self.drain_timings()?;
+            }
+            if self.timestamps {
+                self.batch_query_slot = Some(self.query_next);
+                self.query_next = (self.query_next + 1) % QUERY_POOL;
+            }
+            let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];
+            let speed = [
+                self.velocity[0] as f32,
+                self.velocity[1] as f32,
+                (1.0 / self.dx) as f32,
+                (1.0 / self.dy) as f32,
+            ];
+            let dims = [
+                self.grid.width(),
+                self.grid.height(),
+                self.grid.stride(),
+                u32::from(self.mixed),
+            ];
+            self.device.queue().write_buffer(
+                &self.params_stage,
+                0,
+                &params_bytes(dims, geometry, speed),
+            );
+            let coarse_geometry = [self.dx as f32, self.dy as f32, coarse_dt as f32, 1.0];
+            self.device.queue().write_buffer(
+                &self.params_coarse,
+                0,
+                &params_bytes(dims, coarse_geometry, speed),
+            );
+        }
+
+        let slot = self.batch_steps;
+        let dims = [
+            self.grid.width(),
+            self.grid.height(),
+            self.grid.stride(),
+            slot,
         ];
         self.device.queue().write_buffer(
-            &self.params_fine,
-            0,
-            &params_bytes(
-                [dims[0], dims[1], dims[2], 1],
-                [geometry[0], geometry[1], fine_dt as f32, 1.0],
-                speed,
-            ),
-        );
-        self.device.queue().write_buffer(
-            &self.params_coarse,
-            0,
-            &params_bytes(
-                [dims[0], dims[1], dims[2], 0],
-                [geometry[0], geometry[1], coarse_dt as f32, 1.0],
-                speed,
-            ),
+            &self.params_balance,
+            u64::from(slot) * self.param_stride,
+            &params_bytes(dims, [self.dx as f32, self.dy as f32, 0.0, 1.0], [0.0; 4]),
         );
 
         let source = self.current;
-        let target = 1 - self.current;
-
-        let bind_flux = |source: &wgpu::Buffer, target: &wgpu::Buffer| {
-            self.device
-                .wgpu_device()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("physis transport flux bind group"),
-                    layout: &self.layouts.flux,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_flux.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: source.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.capacity.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.conductivity.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: target.as_entire_binding(),
-                        },
-                    ],
-                })
-        };
-        let bind_update = |params: &wgpu::Buffer,
-                           source: &wgpu::Buffer,
-                           flux_x: &wgpu::Buffer,
-                           flux_y: &wgpu::Buffer,
-                           target: &wgpu::Buffer| {
-            self.device
-                .wgpu_device()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("physis transport update bind group"),
-                    layout: &self.layouts.update,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: params.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: source.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: flux_x.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: flux_y.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.inv_capacity.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.mask.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: target.as_entire_binding(),
-                        },
-                    ],
-                })
-        };
-
-        let groups_x = (self.grid.width() + 1).div_ceil(WORKGROUP);
-        let groups_y = (self.grid.height() + 1).div_ceil(WORKGROUP);
-        let interior_x = self.grid.width().div_ceil(WORKGROUP);
-        let interior_y = self.grid.height().div_ceil(WORKGROUP);
-
-        let mut encoder =
-            self.device
-                .wgpu_device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("physis transport encoder"),
-                });
-        let mut dispatch = |pipeline: &wgpu::ComputePipeline,
-                            bind_group: &wgpu::BindGroup,
-                            groups: (u32, u32),
-                            label: &str| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, 1);
-        };
-
-        let first_x_group = bind_flux(&self.state[source], &self.flux_first_x);
-        let first_y_group = bind_flux(&self.state[source], &self.flux_first_y);
-        dispatch(
-            &self.pipelines.flux_x,
-            &first_x_group,
-            (groups_x, self.grid.height().div_ceil(WORKGROUP)),
-            "physis transport flux x (first)",
-        );
-        dispatch(
-            &self.pipelines.flux_y,
-            &first_y_group,
-            (interior_x, groups_y),
-            "physis transport flux y (first)",
-        );
-        let first_update = bind_update(
-            &self.params_fine,
-            &self.state[source],
-            &self.flux_first_x,
-            &self.flux_first_y,
-            &self.fine_first,
-        );
-        dispatch(
-            &self.pipelines.update,
-            &first_update,
-            (interior_x, interior_y),
-            "physis transport fine update (first)",
-        );
-
-        let second_x_group = bind_flux(&self.fine_first, &self.flux_second_x);
-        let second_y_group = bind_flux(&self.fine_first, &self.flux_second_y);
-        dispatch(
-            &self.pipelines.flux_x,
-            &second_x_group,
-            (groups_x, self.grid.height().div_ceil(WORKGROUP)),
-            "physis transport flux x (second)",
-        );
-        dispatch(
-            &self.pipelines.flux_y,
-            &second_y_group,
-            (interior_x, groups_y),
-            "physis transport flux y (second)",
-        );
-        let second_update = bind_update(
-            &self.params_fine,
-            &self.fine_first,
-            &self.flux_second_x,
-            &self.flux_second_y,
-            &self.fine_second,
-        );
-        dispatch(
-            &self.pipelines.update,
-            &second_update,
-            (interior_x, interior_y),
-            "physis transport fine update (second)",
-        );
-
-        let average_group =
-            self.device
-                .wgpu_device()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("physis transport average bind group"),
-                    layout: &self.layouts.average,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_coarse.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.state[source].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.flux_first_x.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.flux_first_y.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.flux_second_x.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.flux_second_y.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: self.inv_capacity.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: self.coarse.as_entire_binding(),
-                        },
-                    ],
-                });
-        dispatch(
-            &self.pipelines.average,
-            &average_group,
-            (interior_x, interior_y),
-            "physis transport coarse update",
-        );
-
-        let combine_group =
-            self.device
-                .wgpu_device()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("physis transport combine bind group"),
-                    layout: &self.layouts.combine,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_combine.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.mask.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.fine_second.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.coarse.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.state[target].as_entire_binding(),
-                        },
-                    ],
-                });
-        dispatch(
-            &self.pipelines.combine,
-            &combine_group,
-            (interior_x, interior_y),
-            "physis transport combine",
-        );
-
-        let balance_group =
-            self.device
-                .wgpu_device()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("physis transport balance bind group"),
-                    layout: &self.layouts.balance,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_balance.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.flux_first_x.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.flux_first_y.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.flux_second_x.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.flux_second_y.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.totals.as_entire_binding(),
-                        },
-                    ],
-                });
-        dispatch(
-            &self.pipelines.balance,
-            &balance_group,
-            (1, 1),
-            "physis transport balance",
-        );
-
-        self.device.queue().submit(Some(encoder.finish()));
-        self.device.wait()?;
-
-        let floats = read_back(self.device, &self.totals, TOTALS_BYTES)?;
-        self.boundary_in += (f64::from(floats[0]) + f64::from(floats[1])) * coarse_dt;
-        self.boundary_out += (f64::from(floats[2]) + f64::from(floats[3])) * coarse_dt;
-        self.current = target;
+        self.record_step(source, slot)?;
+        self.current = 1 - source;
+        self.batch_steps += 1;
 
         Ok(LocalStep {
             coarse_dt,
@@ -893,13 +802,193 @@ impl<'a> DsTransportSolver<'a> {
         })
     }
 
+    fn record_step(&mut self, source: usize, slot: u32) -> Result<(), GpuError> {
+        let groups_x = self.grid.width().div_ceil(WORKGROUP);
+        let groups_y = self.grid.height().div_ceil(WORKGROUP);
+        let mut encoder =
+            match self.encoder.take() {
+                Some(encoder) => encoder,
+                None => self.device.wgpu_device().create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("physis transport batch encoder"),
+                    },
+                ),
+            };
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physis transport fine stage (first)"),
+                timestamp_writes: self.stamp(Some(2 * slot), None),
+            });
+            pass.set_pipeline(&self.pipelines.stage);
+            pass.set_bind_group(0, &self.stage_groups[source], &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        }
+        {
+            let stage2 = if self.mixed { 0 } else { source };
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physis transport fine stage (second)"),
+                timestamp_writes: self.stamp(None, (!self.mixed).then_some(2 * slot + 1)),
+            });
+            pass.set_pipeline(&self.pipelines.stage);
+            pass.set_bind_group(0, &self.stage2_groups[stage2], &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        }
+        if self.mixed {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physis transport coarse update and combine"),
+                timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
+            });
+            pass.set_pipeline(&self.pipelines.coarse);
+            pass.set_bind_group(0, &self.coarse_groups[source], &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physis transport balance"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipelines.balance);
+            pass.set_bind_group(
+                0,
+                &self.balance_group,
+                &[(u64::from(slot) * self.param_stride) as u32],
+            );
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        self.encoder = Some(encoder);
+        Ok(())
+    }
+
+    fn stamp(
+        &self,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        if begin.is_none() && end.is_none() {
+            return None;
+        }
+        self.batch_query_slot
+            .and_then(|slot| self.query_pool.get(slot))
+            .map(|query_set| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: begin,
+                end_of_pass_write_index: end,
+            })
+    }
+
+    /// Submits the recorded batch and queues its totals and timestamps for a
+    /// later readback.
+    fn flush(&mut self) -> Result<(), GpuError> {
+        if self.batch_steps == 0 {
+            return Ok(());
+        }
+        let steps = self.batch_steps;
+        let bytes = u64::from(steps) * TOTALS_BYTES;
+        let mut encoder = self
+            .encoder
+            .take()
+            .expect("batch encoder exists while steps are pending");
+
+        let totals = staging_buffer(self.device, "physis transport totals batch", bytes);
+        encoder.copy_buffer_to_buffer(&self.totals, 0, &totals, 0, bytes);
+
+        let query_slot = self.batch_query_slot.take();
+
+        self.device.queue().submit(Some(encoder.finish()));
+        self.pending.push(PendingBatch {
+            steps,
+            dt: self.batch_dt,
+            totals,
+            query_slot,
+        });
+        self.batch_steps = 0;
+        Ok(())
+    }
+
+    /// Resolves and maps the timestamps of every batch that still holds a query
+    /// slot, folding the per-step durations into the GPU timing.
+    fn drain_timings(&mut self) -> Result<(), GpuError> {
+        if !self.timestamps {
+            return Ok(());
+        }
+        for index in 0..self.pending.len() {
+            let Some(slot) = self.pending[index].query_slot.take() else {
+                continue;
+            };
+            let steps = self.pending[index].steps;
+            let bytes = u64::from(steps) * TOTALS_BYTES;
+            let resolve = self
+                .device
+                .wgpu_device()
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("physis transport timestamp resolve"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+            let staging = staging_buffer(self.device, "physis transport timestamps batch", bytes);
+            let mut encoder =
+                self.device
+                    .wgpu_device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("physis transport timestamp encoder"),
+                    });
+            encoder.resolve_query_set(&self.query_pool[slot], 0..2 * steps, &resolve, 0);
+            encoder.copy_buffer_to_buffer(&resolve, 0, &staging, 0, bytes);
+            self.device.queue().submit(Some(encoder.finish()));
+            let bytes = map_buffer(self.device, &staging, bytes)
+                .map_err(|error| GpuError::Readback(format!("timestamps: {error}")))?;
+            let period = f64::from(self.device.timestamp_period());
+            for step in 0..steps as usize {
+                let offset = step * 16;
+                let begin = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+                let end = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+                if end >= begin {
+                    self.gpu_seconds += (end - begin) as f64 * period * 1.0e-9;
+                    self.gpu_steps += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps every submitted batch's boundary totals into the host-side ledger.
+    fn collect_pending(&mut self) -> Result<(), GpuError> {
+        let pending = std::mem::take(&mut self.pending);
+        for batch in pending {
+            let bytes = u64::from(batch.steps) * TOTALS_BYTES;
+            let totals = map_buffer(self.device, &batch.totals, bytes)
+                .map_err(|error| GpuError::Readback(format!("boundary totals: {error}")))?;
+            for step in 0..batch.steps as usize {
+                let offset = step * 16;
+                let in_hi = f32::from_le_bytes(totals[offset..offset + 4].try_into().unwrap());
+                let in_lo = f32::from_le_bytes(totals[offset + 4..offset + 8].try_into().unwrap());
+                let out_hi =
+                    f32::from_le_bytes(totals[offset + 8..offset + 12].try_into().unwrap());
+                let out_lo =
+                    f32::from_le_bytes(totals[offset + 12..offset + 16].try_into().unwrap());
+                self.boundary_in += (f64::from(in_hi) + f64::from(in_lo)) * batch.dt;
+                self.boundary_out += (f64::from(out_hi) + f64::from(out_lo)) * batch.dt;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies the current state back, recombining each pair into an `f64`.
-    pub fn read_f64(&self) -> Result<Vec<f64>, GpuError> {
+    ///
+    /// This submits any pending batch and waits for the device, so it is also
+    /// the barrier the census audit relies on.
+    pub fn read_f64(&mut self) -> Result<Vec<f64>, GpuError> {
+        self.flush()?;
         let floats = read_back(
             self.device,
             &self.state[self.current],
             (self.grid.len() as u64) * 8,
-        )?;
+        )
+        .map_err(|error| GpuError::Readback(format!("state: {error}")))?;
+        self.drain_timings()?;
+        self.collect_pending()?;
         Ok(floats
             .chunks_exact(2)
             .map(|pair| f64::from(pair[0]) + f64::from(pair[1]))
@@ -916,6 +1005,22 @@ fn interleave(values: &[f64]) -> Vec<u8> {
         bytes.extend_from_slice(&pair.lo.to_le_bytes());
     }
     bytes
+}
+
+fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn pair_buffer(device: &Device, label: &str, grid: Grid) -> wgpu::Buffer {
@@ -962,21 +1067,6 @@ fn params_buffer(
     buffer
 }
 
-fn dims_buffer(device: &Device, label: &str, dims: [u32; 4]) -> wgpu::Buffer {
-    let buffer = device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: DIMS_BYTES,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut data = [0_u8; DIMS_BYTES as usize];
-    for (slot, value) in dims.iter().enumerate() {
-        data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    device.queue().write_buffer(&buffer, 0, &data);
-    buffer
-}
-
 fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -990,18 +1080,29 @@ fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: wgpu::BufferSize::new(bytes),
+        },
+        count: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AVERAGE_WGSL, BALANCE_WGSL, COMBINE_WGSL, FLUX_WGSL, UPDATE_WGSL};
+    use super::{BALANCE_WGSL, COARSE_WGSL, STAGE_WGSL};
     use crate::float_float::WGSL as DS_WGSL;
 
     #[test]
     fn kernels_parse_and_validate() {
         for (label, body) in [
-            ("flux", FLUX_WGSL),
-            ("update", UPDATE_WGSL),
-            ("average", AVERAGE_WGSL),
-            ("combine", COMBINE_WGSL),
+            ("stage", STAGE_WGSL),
+            ("coarse", COARSE_WGSL),
             ("balance", BALANCE_WGSL),
         ] {
             let source = format!("{DS_WGSL}\n{body}");

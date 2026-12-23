@@ -4,7 +4,7 @@
 // reference does for its closed or driven domain.
 
 struct TransportParams {
-    // (nx, ny, stride, flag)
+    // (nx, ny, stride, slot); `slot` selects this step's pair in the totals ring.
     dims: vec4<u32>,
     // (dx, dy, dt, one)
     geom: vec4<f32>,
@@ -27,7 +27,8 @@ var<storage, read> second_x: array<vec2<f32>>;
 @group(0) @binding(4)
 var<storage, read> second_y: array<vec2<f32>>;
 
-// (in.hi, in.lo, out.hi, out.lo)
+// (in.hi, in.lo, out.hi, out.lo) for every step of a batch, selected by
+// `params.dims.w`.
 @group(0) @binding(5)
 var<storage, read_write> totals: array<vec2<f32>>;
 
@@ -92,6 +93,6 @@ fn balance() {
         }
     }
 
-    totals[0] = vec2<f32>(inflow.hi, inflow.lo);
-    totals[1] = vec2<f32>(outflow.hi, outflow.lo);
+    totals[2u * params.dims.w] = vec2<f32>(inflow.hi, inflow.lo);
+    totals[2u * params.dims.w + 1u] = vec2<f32>(outflow.hi, outflow.lo);
 }

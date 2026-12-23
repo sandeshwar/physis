@@ -138,7 +138,20 @@ pub(crate) fn read_back(
     encoder.copy_buffer_to_buffer(source, 0, &staging, 0, byte_len);
     device.queue().submit(Some(encoder.finish()));
 
-    let slice = staging.slice(..);
+    let bytes = map_buffer(device, &staging, byte_len)?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect())
+}
+
+/// Maps an already-submitted `MAP_READ` buffer and returns its bytes.
+pub(crate) fn map_buffer(
+    device: &Device,
+    buffer: &wgpu::Buffer,
+    byte_len: u64,
+) -> Result<Vec<u8>, GpuError> {
+    let slice = buffer.slice(..byte_len);
     let (sender, receiver) = mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
@@ -152,11 +165,8 @@ pub(crate) fn read_back(
     let mapped = slice
         .get_mapped_range()
         .map_err(|err| GpuError::Readback(err.to_string()))?;
-    let floats = mapped
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect();
+    let bytes = mapped.to_vec();
     drop(mapped);
-    staging.unmap();
-    Ok(floats)
+    buffer.unmap();
+    Ok(bytes)
 }
