@@ -7,6 +7,10 @@ use clap::{Parser, Subcommand};
 use physis_physir::{Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
 
+use crate::backend::{BackendRequest, Resolution};
+
+mod backend;
+mod gpu;
 mod lower;
 mod simulate;
 
@@ -36,6 +40,12 @@ enum Command {
         /// Print the report as one JSON object
         #[arg(long)]
         json: bool,
+        /// Execution backend: prefer a GPU with `auto`, or require one with `gpu`
+        #[arg(long, value_enum, default_value_t = BackendRequest::Auto)]
+        backend: BackendRequest,
+        /// Cells per axis, overriding the grid chosen from the adaptive range
+        #[arg(long)]
+        grid: Option<usize>,
     },
 }
 
@@ -44,12 +54,24 @@ fn main() -> ExitCode {
     let status = match &cli.command {
         Command::Check { file } => check(file),
         Command::Fmt { file } => fmt(file),
-        Command::Run { file, steps, json } => run(file, *steps, *json),
+        Command::Run {
+            file,
+            steps,
+            json,
+            backend,
+            grid,
+        } => run(file, *steps, *json, *backend, *grid),
     };
     ExitCode::from(status)
 }
 
-fn run(path: &Path, steps: Option<u32>, json: bool) -> u8 {
+fn run(
+    path: &Path,
+    steps: Option<u32>,
+    json: bool,
+    backend: BackendRequest,
+    grid: Option<usize>,
+) -> u8 {
     let started = Instant::now();
     let source = match read_source(path) {
         Ok(source) => source,
@@ -78,7 +100,7 @@ fn run(path: &Path, steps: Option<u32>, json: bool) -> u8 {
         return 1;
     }
 
-    let config = match lower::lower(&items) {
+    let config = match lower::lower_with_grid(&items, grid) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("error: {error}");
@@ -89,7 +111,39 @@ fn run(path: &Path, steps: Option<u32>, json: bool) -> u8 {
         eprintln!("note: {note}");
     }
 
-    let mut outcome = match simulate::execute(&config, steps) {
+    // The GPU backend implements the thermal step only. A reaction run keeps
+    // the CPU solver, so an explicit `--backend gpu` says so instead of
+    // quietly running something else.
+    let resolution = match (&config, backend) {
+        (lower::Config::Reaction(_), BackendRequest::Gpu) => {
+            eprintln!(
+                "note: the GPU backend covers the thermal step only; \
+                 the reaction solve continues on the CPU backend"
+            );
+            Resolution::Cpu { note: None }
+        }
+        (lower::Config::Reaction(_), _) => Resolution::Cpu { note: None },
+        (lower::Config::Thermal(_), _) => {
+            match backend::resolve(backend, physis_gpu::Device::new) {
+                Ok(resolution) => resolution,
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return 3;
+                }
+            }
+        }
+    };
+    if let Resolution::Cpu { note: Some(note) } = &resolution {
+        eprintln!("note: {note}");
+    }
+
+    let outcome = match (&config, &resolution) {
+        (lower::Config::Thermal(thermal), Resolution::Gpu(device)) => {
+            gpu::execute_gpu(thermal, steps, device)
+        }
+        _ => simulate::execute(&config, steps),
+    };
+    let mut outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
             eprintln!("error: {error}");

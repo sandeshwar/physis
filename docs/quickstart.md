@@ -56,8 +56,13 @@ broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
 ## 4. Run the hot-sphere example
 
 ```sh
-./target/debug/physis run examples/hot_sphere_2d.phys
+./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu
 ```
+
+`--backend` accepts `auto` (the default: the GPU when an adapter exists, the CPU
+with a printed note otherwise), `cpu`, or `gpu` (which fails with exit code 3
+when no adapter exists). The report below pins the CPU reference solver so it
+is reproducible on every machine.
 
 The advisory `note:` lines go to stderr and the report goes to stdout. Together
 they look like this on this machine:
@@ -74,6 +79,7 @@ note: target: the reference CPU solve ignores the accelerator hint
 note: field `p` is not used by the thermal solve
 note: mass: the thermal solve transports no mass; the material mass total is constant
 grid: 160 x 160 cells (0.0125 m per cell)
+backend: cpu
 steps: 3
 simulated seconds: 5.0
 max CFL: 0.5

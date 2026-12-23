@@ -308,7 +308,7 @@ fn render_report(path: &Path) -> Result<String, c_int> {
     {
         return Err(PHYSIS_ERROR_CHECK);
     }
-    let config = crate::lower::lower(&items).map_err(|_| PHYSIS_ERROR_CHECK)?;
+    let config = crate::lower::lower_with_grid(&items, None).map_err(|_| PHYSIS_ERROR_CHECK)?;
     let mut outcome = crate::simulate::execute(&config, None).map_err(|_| PHYSIS_ERROR_SOLVER)?;
     outcome.elapsed = started.elapsed();
     Ok(crate::simulate::to_json(&outcome, &config))

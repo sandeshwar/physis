@@ -149,15 +149,20 @@ pub struct ReactionConfig {
     pub notes: Vec<String>,
 }
 
-/// Lowers a checked module, or explains the first unsupported declaration.
-pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
+/// Lowers a checked module onto a grid chosen from the domain's `adaptive`
+/// range, or onto `cells` by `cells` cells when `--grid` overrides it.
+///
+/// # Errors
+///
+/// Returns the first unsupported or malformed declaration.
+pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
     if items.iter().any(|item| matches!(item, Item::Reaction(_))) {
         return lower_reaction(items);
     }
-    lower_thermal(items)
+    lower_thermal(items, cells)
 }
 
-fn lower_thermal(items: &[Item]) -> Result<Config, LowerError> {
+fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
     let mut domain: Option<&Domain> = None;
     let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
     let mut fields: Vec<&Field> = Vec::new();
@@ -238,7 +243,7 @@ fn lower_thermal(items: &[Item]) -> Result<Config, LowerError> {
         body.name
     )];
 
-    let grid = choose_grid(domain, &geometry, &body_shape)?;
+    let grid = choose_grid(domain, &geometry, &body_shape, cells)?;
     let sphere = Region::disk(&grid, body_shape.centre, body_shape.radius);
     if sphere.is_empty() {
         return Err(LowerError::new(
@@ -1080,7 +1085,30 @@ fn choose_grid(
     domain: &Domain,
     geometry: &DomainGeometry,
     body: &BodyGeometry,
+    cells: Option<usize>,
 ) -> Result<Grid2D, LowerError> {
+    if let Some(cells) = cells {
+        if cells == 0 {
+            return Err(LowerError::new(
+                &domain.name,
+                "`--grid` needs at least one cell per axis",
+            ));
+        }
+        return Grid2D::new(
+            geometry.x0,
+            geometry.y0,
+            geometry.x1,
+            geometry.y1,
+            cells,
+            cells,
+        )
+        .map_err(|error| {
+            LowerError::new(
+                &domain.name,
+                format!("the grid could not be built from `--grid`: {error}"),
+            )
+        });
+    }
     // Start from the coarsest cell the adaptive range allows, then refine just
     // enough that the body spans BODY_CELLS_ACROSS cells.
     let mut cell = geometry.cell_max;

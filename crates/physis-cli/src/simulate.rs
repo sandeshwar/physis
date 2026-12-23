@@ -1,5 +1,10 @@
 //! Driving a lowered configuration through the CPU finite-volume solver and
 //! rendering the run report.
+//!
+//! The CPU path is the `physis-discir` reference solver. The GPU path runs the
+//! same flux-form thermal step on Metal in double-single (see `crate::gpu` and
+//! `physis_gpu::DsTransportSolver`), reads the field back at census intervals
+//! and accumulates the conservation totals in `f64` on the host.
 
 use std::fmt;
 use std::time::Duration;
@@ -14,6 +19,8 @@ use crate::lower::{Config, ReactionConfig, ThermalConfig};
 /// A completed run.
 #[derive(Debug)]
 pub struct Outcome {
+    /// Backend that produced the report, e.g. `cpu` or `gpu (metal)`.
+    pub backend: String,
     /// Time steps taken.
     pub steps: usize,
     /// Simulated seconds.
@@ -111,6 +118,7 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
     let water_mean = mean_temperature(&temperature, &config.sphere.complement());
 
     Ok(Outcome {
+        backend: "cpu".to_owned(),
         steps,
         simulated_seconds: time,
         max_courant,
@@ -122,6 +130,8 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
     })
 }
 
+/// Runs the reaction–diffusion configuration on the CPU by at most `step_cap`
+/// steps.
 fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
     let model = AdvectionDiffusion::uniform(&config.grid, [0.0, 0.0], config.diffusivity)
         .with_time(TimeScheme::Euler);
@@ -196,6 +206,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
     };
 
     Ok(Outcome {
+        backend: "cpu".to_owned(),
         steps,
         simulated_seconds: time,
         max_courant,
@@ -362,6 +373,7 @@ impl Report<'_> {
             config.grid.ny(),
             config.grid.dx()
         )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
@@ -420,6 +432,10 @@ impl Report<'_> {
 pub fn to_json(outcome: &Outcome, config: &Config) -> String {
     let conservation = &outcome.conservation;
     let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"backend\": {},\n",
+        json_string(&outcome.backend)
+    ));
     out.push_str(&format!("  \"steps\": {},\n", outcome.steps));
     out.push_str(&format!(
         "  \"simulated_seconds\": {},\n",

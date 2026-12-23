@@ -713,6 +713,7 @@ dependencies = [
  "clap",
  "physis-core",
  "physis-discir",
+ "physis-gpu",
  "physis-physir",
  "physis-reaction",
  "physis-syntax",
@@ -744,6 +745,7 @@ dependencies = [
 name = "physis-gpu"
 version = "0.1.0"
 dependencies = [
+ "naga",
  "wgpu",
 ]
 

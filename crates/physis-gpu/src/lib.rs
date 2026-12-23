@@ -12,6 +12,12 @@
 //! evaluates the stencil in two ordered passes. [`audit`] sums the conserved
 //! quantity back on the host in `f64` at configurable bucket boundaries.
 //! Rationale and measured numbers: `docs/adr/0009-gpu-mixed-precision.md`.
+//!
+//! [`DsTransportSolver`] is the second kernel family: the flux-form
+//! advection–diffusion step `physis run` uses for the thermal solve, with
+//! piecewise cell properties, two-level local time stepping and Neumann walls,
+//! all in double-single. `docs/adr/0011-gpu-run.md` records what runs on the
+//! device, what stays on the host, and the readback cost.
 
 mod audit;
 mod device;
@@ -19,6 +25,7 @@ mod ds_stencil;
 pub mod float_float;
 mod stencil;
 mod support;
+mod transport;
 
 pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
@@ -28,6 +35,7 @@ pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
 };
+pub use transport::{DsTransportSolver, LocalStep, TransportModel};
 
 /// Entry point for compiling and dispatching kernels on the GPU.
 #[derive(Debug, Default)]

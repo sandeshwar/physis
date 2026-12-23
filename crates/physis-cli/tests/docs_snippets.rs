@@ -232,7 +232,7 @@ fn quickstart_run_report_matches_cli() {
     let quickstart = root.join("docs/quickstart.md");
     let expected = text_block_after(&quickstart, "<!-- quickstart-run-output");
     let output = Command::new(EXE)
-        .args(["run", "examples/hot_sphere_2d.phys"])
+        .args(["run", "examples/hot_sphere_2d.phys", "--backend", "cpu"])
         .current_dir(&root)
         .output()
         .expect("the physis binary runs");
