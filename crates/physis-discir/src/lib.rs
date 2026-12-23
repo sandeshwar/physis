@@ -51,6 +51,7 @@ pub mod conservation;
 pub mod field;
 pub mod field3d;
 pub mod flow;
+pub mod flow3d;
 pub mod flux;
 pub mod grid;
 pub mod grid3d;
