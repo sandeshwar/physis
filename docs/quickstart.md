@@ -1,0 +1,153 @@
+# Physis quickstart
+
+This is the shortest path from a checkout to a checked module and a running
+thermal simulation. It takes about five minutes on a machine with a Rust
+toolchain.
+
+## 1. Install the pinned toolchain
+
+The workspace pins Rust 1.95.0 with `rustfmt` and `clippy` in
+`rust-toolchain.toml`. If you do not have `rustup`, install it from
+<https://rustup.rs>, then check the toolchain that the checkout selects:
+
+```text
+$ rustc --version
+rustc 1.95.0 (59807616e 2026-04-14)
+$ cargo --version
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+```
+
+`rustup` downloads the pinned toolchain the first time a `cargo` command runs in
+the checkout.
+
+## 2. Build the CLI
+
+```sh
+cargo build -p physis-cli
+```
+
+The binary is `./target/debug/physis`. The rest of this page invokes it
+directly; replace that path with an installed `physis` if you have one.
+
+## 3. Check both reference examples
+
+<!-- quickstart-check-output: docs_snippets.rs compares the ok lines -->
+
+```text
+$ ./target/debug/physis check examples/hot_sphere_2d.phys
+ok: 12 items
+$ ./target/debug/physis check examples/capillary_o2.phys
+ok: 8 items
+```
+
+`ok` means the parser accepted the file and the semantic checker found no
+errors. It checked names, units, dimensions, topological forms, frames,
+`conserves` claims, reaction stoichiometry, and the `couple` and `solve`
+interfaces. It does not mean the module can be simulated: `capillary_o2.phys`
+checks clean but is outside the current `physis run` subset.
+
+A semantic mistake instead prints one line per diagnostic and exits `1`:
+
+```text
+$ ./target/debug/physis check broken.phys
+broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
+```
+
+## 4. Run the hot-sphere example
+
+```sh
+./target/debug/physis run examples/hot_sphere_2d.phys
+```
+
+The advisory `note:` lines go to stderr and the report goes to stdout. Together
+they look like this on this machine:
+
+<!-- quickstart-run-output: docs_snippets.rs compares these deterministic lines -->
+
+```text
+note: body `Sphere` is held fixed: rigid-body motion is not integrated
+note: law `FluidMomentum`: momentum is held fixed, the thermal solve reads the initial velocity
+note: couple `FluidSolid`: interface traction and body motion are not integrated; temperature continuity is realised by the piecewise material properties
+note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: sleep: cells are not woken or suspended by the reference CPU solve
+note: target: the reference CPU solve ignores the accelerator hint
+note: field `p` is not used by the thermal solve
+note: mass: the thermal solve transports no mass; the material mass total is constant
+grid: 160 x 160 cells (0.0125 m per cell)
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15344989984897 K
+elapsed: 0.163252708 s
+```
+
+The `elapsed` line is wall-clock time for parse, check, lowering and stepping,
+so it changes between runs and machines. The snippet test ignores that one line
+and compares everything else.
+
+### How to read the report
+
+- `grid` and `max CFL` describe the uniform 160×160 grid chosen from the
+  domain's `adaptive` range and the `local_cfl(max_courant: 0.5)` setting.
+- `steps` and `simulated seconds` show how far the horizon (`solve … for 5.0<s>`)
+  was advanced. Three local-CFL steps cover the five seconds here.
+- `mass drift` is `0.0` by construction: the thermal solve transports no mass,
+  and the report says so in its final note.
+- `energy drift` is the finite-volume ledger's conservation residual and the
+  relative residual against the initial energy. Both are `0.0` for this run;
+  the ledger uses compensated summation so a nonzero drift would reflect the
+  discrete fluxes rather than accumulation noise.
+- `sphere mean temperature` and `water mean temperature` are the volume means of
+  the two phases at the end of the horizon.
+- Every `note:` line names something the run accepted but did not integrate:
+  momentum and rigid-body motion, interface traction, refinement, sleep/wake,
+  the accelerator target, the unused pressure field, and the structural mass
+  argument. Notes are advisory and do not change the exit status.
+
+For machine-readable output, add `--json`. To stop early, add `--steps 1`; the
+report then shows `steps: 1` and a shorter simulated time.
+
+An unsupported declaration or a bad run setting exits `2` with an `error:` line
+naming the declaration; a checker error exits `1` before any stepping starts.
+
+## 5. Write a minimal module that checks clean
+
+Save this as `minimal.phys`:
+
+```phys
+domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)>
+}
+
+field T : Scalar<K> @Cell over Tank = 300.0<K>
+
+law Heat(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+```
+
+```text
+$ ./target/debug/physis check minimal.phys
+ok: 4 items
+```
+
+The four items are the domain, material, field and law. The law passes because
+both sides are `W/m³`: the left side is density × heat capacity × a temperature
+rate, and the right side is the divergence of a heat flux. `conserves energy`
+passes because the equation contains both a conserved-density time derivative
+and the matching energy divergence.
+
+To reformat a module without checking it, use `physis fmt minimal.phys`.
+
+## Next steps
+
+- [Language reference](language-reference.md) for the complete syntax and the
+  precise remaining limits.
+- [Examples](../examples/README.md) for the two reference programs.
+- [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
+  measured throughput, which `physis run` does not use yet.

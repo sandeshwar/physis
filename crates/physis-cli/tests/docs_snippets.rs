@@ -6,8 +6,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use physis_physir::check::check as check_items;
 use physis_syntax::parse;
+
+const EXE: &str = env!("CARGO_BIN_EXE_physis");
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,6 +102,7 @@ fn documented_phys_blocks_parse() {
     let mut documents = vec![
         root.join("docs/language-reference.md"),
         root.join("docs/grammar.md"),
+        root.join("docs/quickstart.md"),
     ];
     collect_files(&root.join("examples"), "md", &mut documents);
 
@@ -147,4 +152,128 @@ fn example_programs_parse() {
             );
         }
     }
+}
+
+/// Parses and checks every reference example that the docs claim checks clean.
+#[test]
+fn example_programs_check_clean() {
+    let root = workspace_root();
+    for relative in ["examples/hot_sphere_2d.phys", "examples/capillary_o2.phys"] {
+        let path = root.join(relative);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let items = parse(&source).unwrap_or_else(|errors| {
+            panic!("{relative}: parse failed with {} error(s)", errors.len())
+        });
+        let diagnostics = check_items(&items);
+        assert!(
+            diagnostics.is_empty(),
+            "{relative}: the checker reported {diagnostics:#?}"
+        );
+    }
+}
+
+/// The first ` ```phys ` block in the quickstart must pass the checker, not
+/// just the parser.
+#[test]
+fn quickstart_minimal_program_checks_clean() {
+    let path = workspace_root().join("docs/quickstart.md");
+    let (line, source) = phys_blocks(&path)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{}: no ```phys block", path.display()));
+    let items = parse(&source)
+        .unwrap_or_else(|errors| panic!("{}:{line}: parse failed: {errors:#?}", path.display()));
+    let diagnostics = check_items(&items);
+    assert!(
+        diagnostics.is_empty(),
+        "{}:{line}: the checker rejected the quickstart program: {diagnostics:#?}",
+        path.display()
+    );
+}
+
+/// The quickstart's check summaries must match the CLI item counts.
+#[test]
+fn quickstart_check_summaries_match_cli() {
+    let root = workspace_root();
+    let quickstart = root.join("docs/quickstart.md");
+    let expected = text_block_after(&quickstart, "<!-- quickstart-check-output");
+    let expected: Vec<&str> = expected
+        .lines()
+        .filter(|line| line.starts_with("ok:"))
+        .collect();
+    let mut actual = Vec::new();
+    for relative in ["examples/hot_sphere_2d.phys", "examples/capillary_o2.phys"] {
+        let output = Command::new(EXE)
+            .args(["check", relative])
+            .current_dir(&root)
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{relative}: check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        actual.push(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    }
+    assert_eq!(
+        actual,
+        expected,
+        "{}: the quickstart check summaries drifted from the CLI",
+        quickstart.display()
+    );
+}
+
+/// The quickstart's run report must match the CLI, apart from wall-clock time.
+#[test]
+fn quickstart_run_report_matches_cli() {
+    let root = workspace_root();
+    let quickstart = root.join("docs/quickstart.md");
+    let expected = text_block_after(&quickstart, "<!-- quickstart-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_2d.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let actual = format!("{}\n{}", stderr.trim_end(), stdout.trim_end());
+    assert_eq!(
+        without_elapsed(&actual),
+        without_elapsed(&expected),
+        "{}: the quickstart report drifted from the CLI",
+        quickstart.display()
+    );
+}
+
+/// Returns the text of the first ` ```text ` block after `marker`.
+fn text_block_after(path: &Path, marker: &str) -> String {
+    let text =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let start = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("{}: missing marker {marker}", path.display()));
+    let rest = &text[start..];
+    let body = rest
+        .find("```text\n")
+        .map(|offset| &rest[offset + "```text\n".len()..])
+        .unwrap_or_else(|| panic!("{}: no ```text block after {marker}", path.display()));
+    let end = body
+        .find("\n```")
+        .unwrap_or_else(|| panic!("{}: unclosed ```text block", path.display()));
+    body[..end].to_string()
+}
+
+fn without_elapsed(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with("elapsed:"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
