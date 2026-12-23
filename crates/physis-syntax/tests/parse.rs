@@ -1,0 +1,260 @@
+use physis_syntax::ast::{Expr, Item};
+use physis_syntax::{format, parse};
+
+const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
+const CAPILLARY: &str = include_str!("../../../examples/capillary_o2.phys");
+
+fn parse_module(source: &str) -> Vec<Item> {
+    parse(source).unwrap_or_else(|errors| panic!("unexpected parse errors: {errors:#?}"))
+}
+
+#[test]
+fn examples_parse_and_round_trip_through_formatter() {
+    for (name, source, expected_items) in [
+        ("hot_sphere_2d", HOT_SPHERE, 12),
+        ("capillary_o2", CAPILLARY, 8),
+    ] {
+        let items = parse_module(source);
+        assert_eq!(items.len(), expected_items, "{name}: item count");
+
+        let formatted = format(&items);
+        let reparsed = parse(&formatted).unwrap_or_else(|errors| {
+            panic!("{name}: formatted output failed: {errors:#?}\n{formatted}")
+        });
+        assert_eq!(reparsed, items, "{name}: AST round-trip");
+        assert_eq!(format(&reparsed), formatted, "{name}: format is idempotent");
+    }
+}
+
+#[test]
+fn every_byte_prefix_parses_without_panicking() {
+    for source in [HOT_SPHERE, CAPILLARY] {
+        let bytes = source.as_bytes();
+        for length in 0..=bytes.len() {
+            let prefix = String::from_utf8_lossy(&bytes[..length]);
+            let _ = parse(&prefix);
+        }
+    }
+}
+
+#[test]
+fn malformed_snippets_report_errors_with_spans() {
+    let cases = [
+        ("unclosed braces", "material Water { rho0: 1.0<K>"),
+        (
+            "missing equality",
+            "law L over Tank conserves momentum { ∇ · v }",
+        ),
+        (
+            "stray operator",
+            "field T : Scalar<K> @Cell over Tank = * 3<K>",
+        ),
+        (
+            "unterminated dimension",
+            "field T : Scalar<K over Tank = 1<K",
+        ),
+    ];
+
+    for (name, snippet) in cases {
+        let errors = parse(snippet).expect_err(&format!("{name}: expected a parse error"));
+        assert!(!errors.is_empty(), "{name}: no errors");
+        for error in &errors {
+            assert!(
+                error.span.start <= snippet.len() && error.span.end <= snippet.len(),
+                "{name}: span {:?} outside 0..{}",
+                error.span,
+                snippet.len()
+            );
+            assert!(
+                error.span.start < error.span.end,
+                "{name}: empty diagnostic span {:?}",
+                error.span
+            );
+        }
+    }
+}
+
+#[test]
+fn three_mistakes_yield_three_errors() {
+    let source = "\
+field A : Scalar<K> @Cell over Tank = * 1<K>
+field B : Scalar<K> @Cell over Tank = * 1<K>
+field C : Scalar<K> @Cell over Tank = * 1<K>
+";
+    let errors = parse(source).expect_err("expected three errors");
+    assert_eq!(errors.len(), 3, "errors: {errors:#?}");
+}
+
+fn parse_initializer(expression: &str) -> Expr {
+    let source = format!("field F : Scalar<K> @Cell over D = {expression}\n");
+    let items = parse_module(&source);
+    match items.into_iter().next() {
+        Some(Item::Field(field)) => field.init.expect("field initializer"),
+        other => panic!("unexpected first item: {other:?}"),
+    }
+}
+
+#[test]
+fn ascii_and_unicode_operators_produce_equal_asts() {
+    assert_eq!(parse_initializer("grad(T)"), parse_initializer("∇T"));
+    assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));
+    assert_eq!(parse_initializer("dot(a, b)"), parse_initializer("a · b"));
+    assert_eq!(parse_initializer("d/dt(T)"), parse_initializer("∂T/∂t"));
+}
+
+#[test]
+fn lexer_records_byte_spans_for_every_token() {
+    let source = "field T : Scalar<K> @Cell over Tank = 293.15<K>\n";
+    let (tokens, errors) = physis_syntax::lexer::lex(source);
+    assert!(errors.is_empty());
+    assert!(tokens.len() > 1);
+    for token in &tokens {
+        assert!(token.span.start <= token.span.end);
+        assert!(token.span.end <= source.len());
+    }
+    assert_eq!(
+        tokens.last().map(|token| &token.kind),
+        Some(&physis_syntax::lexer::TokenKind::Eof)
+    );
+}
+
+#[test]
+fn lexer_handles_comments_strings_and_unicode_operators() {
+    use physis_syntax::lexer::{TokenKind, lex};
+
+    let source = "// line comment ∇\n/* block comment × */ \"a\\\"b\" ∇ ∂ ∫ · × ≡ ∩ ∪";
+    let (tokens, errors) = lex(source);
+    assert!(errors.is_empty(), "errors: {errors:#?}");
+    let kinds: Vec<TokenKind> = tokens.into_iter().map(|token| token.kind).collect();
+    assert!(kinds.contains(&TokenKind::Str("a\"b".to_string())));
+    for expected in [
+        TokenKind::Nabla,
+        TokenKind::Partial,
+        TokenKind::Integral,
+        TokenKind::MiddleDot,
+        TokenKind::Times,
+        TokenKind::Equiv,
+        TokenKind::Inter,
+        TokenKind::Union,
+    ] {
+        assert!(kinds.contains(&expected), "missing {expected:?}");
+    }
+
+    let (_, string_errors) = lex("\"unterminated");
+    assert_eq!(string_errors.len(), 1);
+    let (_, comment_errors) = lex("/* unterminated");
+    assert_eq!(comment_errors.len(), 1);
+}
+
+#[test]
+fn all_seven_declaration_forms_parse() {
+    let source = "\
+domain D : Volume2D<m> [adaptive: 1mm..10m]
+material M { rho: 1.0<kg/m³> }
+species S in D { charge: 0 }
+field f : Scalar<K> @Cell over D = 1<K>
+body B : RigidBody<M> { pos: (0, 0)<m> }
+population P : Agents<Cell> over D { count: 100 }
+law L over D conserves mass { ∇ · v == 0<1/s> }
+reaction R over D conserves atoms { A -> B rate: k }
+couple C on X = ∂(D ∩ D) { a == b }
+solve S2 for 1<s> { target : gpu_auto(precision: f32) }
+";
+    let items = parse_module(source);
+    let kinds: Vec<&str> = items
+        .iter()
+        .map(|item| match item {
+            Item::Domain(_) => "domain",
+            Item::Material(_) => "material",
+            Item::Species(_) => "species",
+            Item::Field(_) => "field",
+            Item::Body(_) => "body",
+            Item::Population(_) => "population",
+            Item::Law(_) => "law",
+            Item::Reaction(_) => "reaction",
+            Item::Couple(_) => "couple",
+            Item::Solve(_) => "solve",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "domain",
+            "material",
+            "species",
+            "field",
+            "body",
+            "population",
+            "law",
+            "reaction",
+            "couple",
+            "solve"
+        ]
+    );
+}
+
+#[test]
+fn hot_sphere_has_complete_declaration_bodies() {
+    let items = parse_module(HOT_SPHERE);
+
+    let laws: Vec<&physis_syntax::ast::Law> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Law(law) => Some(law),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(laws.len(), 3);
+    assert_eq!(laws[0].name, "FluidMomentum");
+    assert_eq!(laws[0].body.len(), 4);
+    assert_eq!(laws[0].conserves, ["momentum"]);
+
+    let couples: Vec<&physis_syntax::ast::Couple> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Couple(couple) => Some(couple),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(couples.len(), 1);
+    assert_eq!(couples[0].body.len(), 6, "couple statements must not merge");
+
+    let bodies: Vec<&physis_syntax::ast::Body> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Body(body) => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies[0].entries.len(), 5);
+
+    let solves: Vec<&physis_syntax::ast::Solve> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Solve(solve) => Some(solve),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(solves[0].clauses.len(), 4);
+}
+
+#[test]
+fn reaction_stoichiometry_has_the_blueprint_coefficients() {
+    let items = parse_module(CAPILLARY);
+    let reaction = items
+        .iter()
+        .find_map(|item| match item {
+            Item::Reaction(reaction) => Some(reaction),
+            _ => None,
+        })
+        .expect("reaction declaration");
+    assert_eq!(reaction.conserves, ["atoms", "energy"]);
+    let coefficients: Vec<Option<&str>> = reaction
+        .reactants
+        .iter()
+        .map(|term| term.coefficient.as_deref())
+        .collect();
+    assert_eq!(coefficients, [None, Some("6")]);
+    assert_eq!(reaction.products.len(), 3);
+    assert_eq!(reaction.entries.len(), 1);
+}
