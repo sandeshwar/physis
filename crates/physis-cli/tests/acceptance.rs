@@ -70,6 +70,22 @@ fn relative_after(text: &str, key: &str) -> f64 {
         .unwrap_or_else(|error| panic!("relative drift is not a number in {line:?}: {error}"))
 }
 
+/// Parses the first whitespace-delimited number after `key`, so lines with a
+/// trailing unit such as `… 598.16 K` work.
+fn value_after(text: &str, key: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let (_, value) = line.split_once(':').expect("report lines are `key: value`");
+    value
+        .split_whitespace()
+        .next()
+        .expect("a value follows the colon")
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` is not a number in {line:?}: {error}"))
+}
+
 /// A uniquely named `.phys` file that removes itself.
 struct TempPhys {
     path: PathBuf,
@@ -258,5 +274,123 @@ fn steps_flag_limits_the_run() {
     assert!(
         number_after(&report, "simulated seconds:") < 5.0,
         "one step is shorter than the horizon:\n{report}"
+    );
+}
+
+fn has_adapter() -> bool {
+    physis_gpu::Device::new().is_ok()
+}
+
+#[test]
+fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
+    if !has_adapter() {
+        eprintln!("skipping gpu_backend_runs_the_example_and_agrees_with_the_cpu: no adapter");
+        return;
+    }
+    let gpu = run_example(&["--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "--backend gpu must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let report = stdout(&gpu);
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (")),
+        "the report names the GPU backend:\n{report}"
+    );
+    let drift = relative_after(&report, "energy drift:");
+    assert!(
+        drift < 1e-6,
+        "GPU energy drift {drift:e} must stay below 1e-6\n{report}"
+    );
+    assert!(
+        number_after(&report, "simulated seconds:") == 5.0,
+        "{report}"
+    );
+
+    let cpu = run_example(&["--backend", "cpu"]);
+    assert_eq!(cpu.status.code(), Some(0));
+    let cpu_report = stdout(&cpu);
+    assert!(
+        cpu_report
+            .lines()
+            .any(|line| line.starts_with("backend: cpu")),
+        "the CPU report names its backend:\n{cpu_report}"
+    );
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let gpu_value = value_after(&report, key);
+        let cpu_value = value_after(&cpu_report, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-3,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+
+    let json = run_example(&["--backend", "gpu", "--json"]);
+    assert_eq!(json.status.code(), Some(0));
+    let body = stdout(&json);
+    assert!(
+        body.contains("\"backend\": \"gpu ("),
+        "the JSON report names the GPU backend:\n{body}"
+    );
+}
+
+#[test]
+fn auto_falls_back_to_the_cpu_and_explicit_gpu_requires_an_adapter() {
+    if has_adapter() {
+        eprintln!(
+            "skipping auto_falls_back_to_the_cpu_and_explicit_gpu_requires_an_adapter: \
+             an adapter exists on this machine"
+        );
+        return;
+    }
+
+    let auto = run_example(&["--backend", "auto"]);
+    assert_eq!(auto.status.code(), Some(0));
+    assert!(
+        stderr(&auto).contains("falling back to the CPU backend"),
+        "auto must print the fallback note:\n{}",
+        stderr(&auto)
+    );
+    assert!(
+        stdout(&auto).lines().any(|line| line == "backend: cpu"),
+        "auto ran on the CPU:\n{}",
+        stdout(&auto)
+    );
+
+    let gpu = run_example(&["--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(3),
+        "an explicit gpu run without an adapter exits 3:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&gpu),
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("no usable GPU adapter"),
+        "the failure explains the missing adapter:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        !stdout(&gpu).contains("elapsed"),
+        "nothing ran:\n{}",
+        stdout(&gpu)
+    );
+}
+
+#[test]
+fn grid_flag_overrides_the_adaptive_grid() {
+    let output = run_example(&["--grid", "48", "--backend", "cpu"]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = stdout(&output);
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("grid: 48 x 48 cells")),
+        "`--grid 48` selects a 48x48 grid:\n{report}"
     );
 }

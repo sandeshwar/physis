@@ -28,7 +28,7 @@ impl fmt::Display for GpuError {
         match self {
             Self::NoAdapter(msg) => write!(f, "no GPU adapter available: {msg}"),
             Self::DeviceRequest(msg) => write!(f, "creating the GPU device failed: {msg}"),
-            Self::InvalidConfig(msg) => write!(f, "invalid stencil configuration: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
             Self::LimitExceeded(msg) => write!(f, "configuration exceeds GPU limits: {msg}"),
             Self::Readback(msg) => write!(f, "GPU readback failed: {msg}"),
         }
