@@ -22,6 +22,16 @@
 //! - [`HotSphereCase`] — the blueprint's hot steel sphere in a water tank,
 //!   rebuilt from Rust constants ([`case`]).
 //!
+//! The three-dimensional twins live alongside their 2D counterparts:
+//!
+//! - [`Grid3D`], [`Region3D`] — a cuboid lattice with a ghost ring and a
+//!   sphere mask ([`grid3d`]).
+//! - [`Scalar3D`], [`Vector3D`] — the same operators on the 7-point stencil
+//!   ([`field3d`]).
+//! - [`AdvectionDiffusion3D`], [`CflControl3D`], [`ConservationLedger3D`] —
+//!   the flux-form update, stability limit and conservation audit in 3D, plus
+//!   the [`Sphere3D`] case builder ([`advection3d`]).
+//!
 //! Quantities are plain `f64` in SI base units. Material properties are
 //! constructed as [`physis_core::Quantity`] values and converted once, so the
 //! dimensional logic is not duplicated here.
@@ -35,26 +45,35 @@
 //! assert!(run.conservation.energy_drift_relative() < 1e-9);
 //! ```
 
+pub mod advection3d;
 pub mod case;
 pub mod conservation;
 pub mod field;
+pub mod field3d;
 pub mod flow;
 pub mod flux;
 pub mod grid;
+pub mod grid3d;
 pub mod kahan;
 pub mod material;
 pub mod timestep;
 
+pub use advection3d::{
+    AdvectionDiffusion3D, CflControl3D, ConservationLedger3D, ConservationReport3D, FaceFluxes3D,
+    HeatCapacity3D, Sphere3D, SphereRunReport3D, Step3D, face_fluxes3d,
+};
 pub use case::{
     DURATION, HotSphereCase, RunReport, SPHERE_RADIUS, SPHERE_TEMPERATURE, WATER_TEMPERATURE,
 };
 pub use conservation::{ConservationLedger, ConservationReport, HeatCapacity};
 pub use field::{FaceVector2D, Field2D, Scalar2D, Vector2D};
+pub use field3d::{FaceVector3D, Field3D, Scalar3D, Vector3D};
 pub use flux::{
     AdvectionDiffusion, AdvectionScheme, FaceFluxes, FluxBalance, Step, StepError, TimeScheme,
     face_fluxes,
 };
 pub use grid::{Bc, Bounds, Grid2D, GridError, Location, Region};
+pub use grid3d::{Bounds3D, Grid3D, Location3D, Region3D};
 pub use kahan::KahanSum;
 pub use material::{Material, MaterialError};
 pub use timestep::{CflControl, LocalAdvance};
