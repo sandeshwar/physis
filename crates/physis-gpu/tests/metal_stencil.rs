@@ -81,3 +81,29 @@ fn cpu_reference_keeps_halo_at_zero() {
         }
     }
 }
+
+#[test]
+fn f32_reflective_halo_matches_the_f64_reference() {
+    let Some(device) = device_or_skip("f32_reflective_halo_matches_the_f64_reference") else {
+        return;
+    };
+    use physis_gpu::{Boundary, cpu_reference_with};
+
+    let grid = Grid::new(64, 64).expect("valid grid");
+    let field = smooth_field(grid);
+    let boundary = Boundary::Reflective;
+    let reference = cpu_reference_with(&field, grid, 40, boundary);
+
+    let mut solver =
+        StencilSolver::with_boundary(&device, grid, boundary).expect("create reflective solver");
+    solver.upload(&field).expect("upload field");
+    solver.step(40).expect("dispatch stencil");
+    let gpu = solver.read().expect("read back field");
+
+    let relative = max_relative_error(&gpu, &reference, grid);
+    println!("reflective f32 max relative error after 40 steps: {relative:.3e}");
+    assert!(
+        relative < 1.0e-5,
+        "reflective f32 path diverged: {relative:.3e}"
+    );
+}
