@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use physis_space::{Cell, Key, Space};
 
+use crate::bridge::Wall;
 use crate::network::{NetworkError, ReactionNetwork};
 use crate::rng::Rng;
 use crate::sampling::exponential;
@@ -13,6 +14,66 @@ use super::fenwick::Fenwick;
 /// The four von Neumann neighbour directions, in the order the hop channels are
 /// laid out: `+x, -x, +y, -y`.
 const DIRECTIONS: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+/// A domain edge that can carry a permeable wall.
+///
+/// The wall sits on the outer face of every boundary cell on that edge, so
+/// [`WallSide::Left`] is the −x face of column `x = 0`, [`WallSide::Right`] the
+/// +x face of the last column, and likewise for bottom (−y) and top (+y).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WallSide {
+    /// The −x edge, `x = 0`.
+    Left,
+    /// The +x edge, `x = cells_x − 1`.
+    Right,
+    /// The −y edge, `y = 0`.
+    Bottom,
+    /// The +y edge, `y = cells_y − 1`.
+    Top,
+}
+
+impl WallSide {
+    /// Every side, in index order.
+    const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Bottom, Self::Top];
+
+    /// The side at index `0..4` of [`Self::ALL`].
+    fn from_index(index: usize) -> Self {
+        Self::ALL[index]
+    }
+
+    /// This side's index in [`Self::ALL`].
+    fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Bottom => 2,
+            Self::Top => 3,
+        }
+    }
+
+    /// Whether `cell` lies on this edge of the domain, i.e. whether it owns a
+    /// face on this side.
+    fn owns_face(self, cell: Cell, grid: &SpatialGrid) -> bool {
+        match self {
+            Self::Left => cell.x == 0,
+            Self::Right => cell.x as usize + 1 == grid.cells_x(),
+            Self::Bottom => cell.y == 0,
+            Self::Top => cell.y as usize + 1 == grid.cells_y(),
+        }
+    }
+
+    /// Whether two sides share at least one corner cell, i.e. whether they
+    /// would both claim a face of the same cell. Only opposite sides of the
+    /// same axis avoid each other, and even they coincide on a one-cell-wide
+    /// grid.
+    fn cells_overlap(self, other: Self, grid: &SpatialGrid) -> bool {
+        match (self, other) {
+            (Self::Left, Self::Right) | (Self::Right, Self::Left) => grid.cells_x() == 1,
+            (Self::Bottom, Self::Top) | (Self::Top, Self::Bottom) => grid.cells_y() == 1,
+            _ => true,
+        }
+    }
+}
 
 /// Diffusivity of every species, `m²/s`.
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +297,8 @@ pub enum SpatialError {
     InvalidTime(f64),
     /// The hybrid threshold must be at least one molecule.
     InvalidThreshold(u64),
+    /// A permeable wall does not match the network or the grid.
+    InvalidWall(&'static str),
     /// The network declares no species.
     EmptyNetwork,
     /// A step is too large for the explicit continuum flux.
@@ -267,6 +330,7 @@ impl std::fmt::Display for SpatialError {
             Self::InvalidThreshold(threshold) => {
                 write!(f, "hybrid threshold {threshold} must be at least 1")
             }
+            Self::InvalidWall(why) => write!(f, "invalid permeable wall: {why}"),
             Self::EmptyNetwork => write!(f, "the network declares no species"),
             Self::CflViolated { dt, max_dt } => {
                 write!(f, "CFL violated: dt={dt:e} > max_dt={max_dt:e}")
@@ -329,6 +393,10 @@ pub struct SpatialStep {
     pub totals_before: Vec<u64>,
     /// Species totals at the end of the step.
     pub totals_after: Vec<u64>,
+    /// Molecules that crossed a permeable wall into the domain, by species.
+    pub wall_inflow: Vec<u64>,
+    /// Molecules that crossed a permeable wall out of the domain, by species.
+    pub wall_outflow: Vec<u64>,
 }
 
 impl SpatialStep {
@@ -348,6 +416,37 @@ impl SpatialStep {
     #[must_use]
     pub fn continuum_firings(&self) -> u64 {
         self.continuum_by_reaction.iter().sum()
+    }
+
+    /// Molecules that entered through a permeable wall in this step.
+    #[must_use]
+    pub fn wall_inflow_total(&self) -> u64 {
+        self.wall_inflow.iter().sum()
+    }
+
+    /// Molecules that left through a permeable wall in this step.
+    #[must_use]
+    pub fn wall_outflow_total(&self) -> u64 {
+        self.wall_outflow.iter().sum()
+    }
+
+    /// Signed number of molecules that entered through a permeable wall:
+    /// `inflow − outflow`.
+    #[must_use]
+    pub fn wall_net(&self) -> i64 {
+        self.wall_inflow_total() as i64 - self.wall_outflow_total() as i64
+    }
+
+    /// Whether the molecule balance is exact for this step:
+    /// `after + outflow == before + inflow`, in integers.
+    ///
+    /// This is the ledger identity of a permeable wall. It holds for networks
+    /// that preserve the molecule count; a network that changes it (for example
+    /// `A → B + C`) adds its own production term.
+    #[must_use]
+    pub fn balance_holds(&self) -> bool {
+        self.total_molecules_after() + self.wall_outflow_total()
+            == self.total_molecules_before() + self.wall_inflow_total()
     }
 
     /// Whether the total molecule count is unchanged by the step.
@@ -460,6 +559,78 @@ impl SpatialRunReport {
         let end: u64 = self.totals_end.iter().sum();
         start == end && self.steps.iter().all(SpatialStep::conserved)
     }
+
+    /// Molecules that entered through permeable walls over the run, by species.
+    #[must_use]
+    pub fn wall_inflow(&self) -> Vec<u64> {
+        let mut totals = vec![0_u64; self.totals_start.len()];
+        for step in &self.steps {
+            for (total, count) in totals.iter_mut().zip(&step.wall_inflow) {
+                *total += count;
+            }
+        }
+        totals
+    }
+
+    /// Molecules that left through permeable walls over the run, by species.
+    #[must_use]
+    pub fn wall_outflow(&self) -> Vec<u64> {
+        let mut totals = vec![0_u64; self.totals_start.len()];
+        for step in &self.steps {
+            for (total, count) in totals.iter_mut().zip(&step.wall_outflow) {
+                *total += count;
+            }
+        }
+        totals
+    }
+
+    /// Whether every step's wall ledger balances exactly and the run's totals
+    /// close: `end + outflow == start + inflow`, in integers.
+    ///
+    /// As with [`SpatialStep::balance_holds`], this is the identity for
+    /// molecule-count-preserving networks.
+    #[must_use]
+    pub fn molecule_balance_holds(&self) -> bool {
+        if !self.steps.iter().all(SpatialStep::balance_holds) {
+            return false;
+        }
+        let inflow: u64 = self.wall_inflow().iter().sum();
+        let outflow: u64 = self.wall_outflow().iter().sum();
+        let start: u64 = self.totals_start.iter().sum();
+        let end: u64 = self.totals_end.iter().sum();
+        end + outflow == start + inflow
+    }
+
+    /// Duration the run averaged over, `s`.
+    #[must_use]
+    pub fn duration(&self) -> f64 {
+        match (self.steps.first(), self.steps.last()) {
+            (Some(first), Some(last)) => last.end_time - first.start_time,
+            _ => 0.0,
+        }
+    }
+
+    /// Time-averaged signed flux through the permeable walls, per species, in
+    /// `molecules / (m² s)` with `face_area` the area of the wetted face.
+    ///
+    /// Each wall transfer is an integer molecule move, so this is the run's
+    /// exact `(inflow − outflow) / (duration · area)` and not an estimate of it.
+    #[must_use]
+    pub fn mean_wall_flux(&self, face_area: f64) -> Vec<f64> {
+        let inflow = self.wall_inflow();
+        let outflow = self.wall_outflow();
+        let duration = self.duration();
+        let scale = if duration > 0.0 && face_area > 0.0 {
+            1.0 / (duration * face_area)
+        } else {
+            0.0
+        };
+        inflow
+            .iter()
+            .zip(&outflow)
+            .map(|(in_, out)| (*in_ as f64 - *out as f64) * scale)
+            .collect()
+    }
 }
 
 /// Exact compartment Gillespie on sparse spatial tiles.
@@ -482,6 +653,12 @@ pub struct SpatialSsa {
     integrated: f64,
     reaction_residual: Vec<f64>,
     edge_residual: Vec<f64>,
+    /// Walls by side index, see [`WallSide::ALL`].
+    walls: [Option<Wall>; 4],
+    /// The side index of the wall owning each slot's outer face, if any.
+    slot_walls: Vec<Option<usize>>,
+    /// Fractional wall transfer not yet materialised, `[slot][species]`.
+    wall_residual: Vec<f64>,
     scratch: Vec<f64>,
 }
 
@@ -536,6 +713,9 @@ impl SpatialSsa {
             integrated: 0.0,
             reaction_residual: Vec::new(),
             edge_residual: Vec::new(),
+            walls: [None, None, None, None],
+            slot_walls: Vec::new(),
+            wall_residual: Vec::new(),
             scratch: Vec::new(),
         })
     }
@@ -603,12 +783,90 @@ impl SpatialSsa {
     /// A pinned cell never reacts and its counts never change: stochastic hops
     /// out of it are emitted from the fixed reservoir, hops into it are
     /// absorbed, and a continuum edge touching it only moves the other side.
-    /// This gives a Dirichlet boundary for a fixed source plane.
+    /// This gives a Dirichlet boundary for a fixed source plane — the
+    /// `p → ∞` limit of [`Self::set_wall`]. A pinned cell ignores any wall on
+    /// its outer face.
     pub fn pin(&mut self, cell: Cell) -> Result<(), SpatialError> {
         self.check_cell(cell)?;
         let slot = self.ensure_slot(cell)?;
         self.slots[slot].pinned = true;
         self.sync()
+    }
+
+    /// Attaches a permeable wall to the outer face of every cell on `side`.
+    ///
+    /// Blueprint 5.4's `couple CapillaryWall` gives the net rate through the
+    /// wetted face `A` of a boundary cell as
+    ///
+    /// ```text
+    /// p_s · A · (c_outside,s − c_inside,s)     molecules / s
+    /// ```
+    ///
+    /// with `c_inside = n / V` the cell's own count concentration and
+    /// `c_outside` the reservoir outside the wall (see [`Wall::flux`], the same
+    /// law the 1D [`crate::bridge::ContinuumBridge`] uses). The signed rate is
+    /// split into two non-negative channels, `p·A·c_outside` inward and
+    /// `p·A·n/V` outward ([`Wall::split_flux`]), so a stochastic cell samples
+    /// both directions exactly as Gillespie events and a continuum cell
+    /// materialises them through a carried fractional residual. Every transfer
+    /// moves whole molecules across the face and is counted in
+    /// [`SpatialStep::wall_inflow`] / [`SpatialStep::wall_outflow`], so
+    /// `after + outflow == before + inflow` holds in integers.
+    ///
+    /// A [`Wall::Sealed`] wall removes the wall from that side. Two walls may
+    /// not share a cell (that would leave its outer face ambiguous).
+    pub fn set_wall(&mut self, side: WallSide, wall: Wall) -> Result<(), SpatialError> {
+        let species = self.net.species_count();
+        if let Err(err) = wall.validate(species) {
+            return Err(SpatialError::InvalidWall(match err {
+                crate::bridge::BridgeError::InvalidGrid(why) => why,
+                _ => "wall rejected",
+            }));
+        }
+        if !matches!(wall, Wall::Sealed) {
+            for (index, existing) in self.walls.iter().enumerate() {
+                let other = WallSide::from_index(index);
+                if existing.is_some() && other.cells_overlap(side, &self.grid) {
+                    return Err(SpatialError::InvalidWall(
+                        "walls on two sides that share a boundary cell are ambiguous",
+                    ));
+                }
+            }
+        }
+        self.walls[side.index()] = match wall {
+            Wall::Sealed => None,
+            wall => Some(wall),
+        };
+        self.sync()
+    }
+
+    /// The wall on `side`, if one is configured.
+    #[must_use]
+    pub fn wall(&self, side: WallSide) -> Option<&Wall> {
+        self.walls[side.index()].as_ref()
+    }
+
+    /// Largest step stable for the explicit continuum wall flux, `h / (2·p_max)`
+    /// for the strongest permeability (`p → ∞` never reaches it: sealed and
+    /// wall-free configurations return `inf`).
+    ///
+    /// A wall injects at rate `p·A/V = p/h` into the boundary cell, exactly the
+    /// 1D bound [`crate::bridge::ContinuumBridge::max_stable_dt`] applies.
+    #[must_use]
+    pub fn wall_max_dt(&self) -> f64 {
+        let mut max_permeability: f64 = 0.0;
+        for wall in self.walls.iter().flatten() {
+            if let Wall::Permeable { permeability, .. } = wall {
+                for p in permeability {
+                    max_permeability = max_permeability.max(*p);
+                }
+            }
+        }
+        if max_permeability > 0.0 {
+            self.grid.spacing() / (2.0 * max_permeability)
+        } else {
+            f64::INFINITY
+        }
     }
 
     /// Counts of `cell`, if it exists in the store.
@@ -733,6 +991,8 @@ impl SpatialSsa {
         let mut events_by_reaction = vec![0_u64; reactions];
         let mut hops_by_species = vec![0_u64; species];
         let mut continuum_by_reaction = vec![0_u64; reactions];
+        let mut wall_inflow = vec![0_u64; species];
+        let mut wall_outflow = vec![0_u64; species];
         let mut stochastic_cells = 0;
         let mut continuum_cells = 0;
         for (slot, state) in self.slots.iter().enumerate() {
@@ -747,13 +1007,19 @@ impl SpatialSsa {
         }
 
         if continuum_cells > 0 {
-            let max_dt = self.grid.max_stable_dt();
+            let max_dt = self.grid.max_stable_dt().min(self.wall_max_dt());
             if dt > max_dt {
                 return Err(SpatialError::CflViolated { dt, max_dt });
             }
             let mut touched = Vec::new();
             self.flush_all(start);
-            self.advance_continuum(dt, &mut continuum_by_reaction, &mut touched)?;
+            self.advance_continuum(
+                dt,
+                &mut continuum_by_reaction,
+                &mut wall_inflow,
+                &mut wall_outflow,
+                &mut touched,
+            )?;
             touched.sort_unstable();
             touched.dedup();
             for slot in touched {
@@ -783,7 +1049,7 @@ impl SpatialSsa {
                 self.fire_reaction(slot, offset)?;
                 events_by_reaction[offset] += 1;
                 self.refresh_slot(slot)?;
-            } else {
+            } else if offset < reactions + 4 * species {
                 let dir = (offset - reactions) / species;
                 let kind = (offset - reactions) % species;
                 let Some(target) = self.neighbours[slot][dir] else {
@@ -795,6 +1061,24 @@ impl SpatialSsa {
                 hops_by_species[kind] += 1;
                 self.refresh_slot(slot)?;
                 self.refresh_slot(target)?;
+            } else {
+                // A boundary-face channel: the inward channel adds one
+                // molecule from the reservoir, the outward channel removes one
+                // into it.
+                let wall = offset - (reactions + 4 * species);
+                let kind = wall % species;
+                let inward = wall < species;
+                let state = &mut self.slots[slot];
+                if inward {
+                    state.counts[kind] += 1;
+                    state.total += 1;
+                    wall_inflow[kind] += 1;
+                } else if state.counts[kind] > 0 {
+                    state.counts[kind] -= 1;
+                    state.total -= 1;
+                    wall_outflow[kind] += 1;
+                }
+                self.refresh_slot(slot)?;
             }
         }
         self.time = end;
@@ -814,6 +1098,8 @@ impl SpatialSsa {
             continuum_by_reaction,
             totals_before,
             totals_after: self.species_totals(),
+            wall_inflow,
+            wall_outflow,
         })
     }
 
@@ -844,7 +1130,17 @@ impl SpatialSsa {
     }
 
     fn channels_per_slot(&self) -> usize {
-        self.net.reactions().len() + 4 * self.net.species_count()
+        self.net.reactions().len() + 4 * self.net.species_count() + self.wall_channels()
+    }
+
+    /// Wall channels per slot: an inward and an outward face channel per
+    /// species, present only when at least one wall is configured.
+    fn wall_channels(&self) -> usize {
+        if self.walls.iter().any(Option::is_some) {
+            2 * self.net.species_count()
+        } else {
+            0
+        }
     }
 
     fn is_stochastic(&self, total: u64) -> bool {
@@ -902,6 +1198,15 @@ impl SpatialSsa {
             .map(|state| self.is_stochastic(state.total))
             .collect();
         self.stochastic = classification;
+        self.slot_walls = self
+            .slots
+            .iter()
+            .map(|state| {
+                WallSide::ALL.into_iter().position(|side| {
+                    self.walls[side.index()].is_some() && side.owns_face(state.cell, &self.grid)
+                })
+            })
+            .collect();
         let mut values = vec![0.0; slots * channels];
         let mut scratch = vec![0.0; channels];
         for (slot, block) in values.chunks_mut(channels).enumerate() {
@@ -912,7 +1217,8 @@ impl SpatialSsa {
         self.propensities = values;
         self.scratch = scratch;
         self.reaction_residual = vec![0.0; slots * self.net.reactions().len()];
-        self.edge_residual = vec![0.0; slots * 2 * species];
+        self.edge_residual = vec![0.0; slots * 4 * species];
+        self.wall_residual = vec![0.0; slots * species];
         Ok(())
     }
 
@@ -940,6 +1246,25 @@ impl SpatialSsa {
                 } else {
                     0.0
                 };
+            }
+        }
+        let wall_base = reactions + 4 * species;
+        if out.len() > wall_base {
+            out[wall_base..].fill(0.0);
+            if let Some(side) = self.slot_walls.get(slot).copied().flatten()
+                && hops
+                && !state.pinned
+            {
+                let wall = self.walls[side]
+                    .as_ref()
+                    .expect("slot_walls only names configured walls");
+                let area = self.grid.section();
+                for kind in 0..species {
+                    let inside = state.counts[kind] as f64 / volume;
+                    let (inward, outward) = wall.split_flux(kind, inside);
+                    out[wall_base + kind] = inward * area;
+                    out[wall_base + species + kind] = outward * area;
+                }
             }
         }
         Ok(())
@@ -1053,12 +1378,14 @@ impl SpatialSsa {
         Ok(flips)
     }
 
-    /// Deterministic update of the continuum cells and of every edge that
-    /// touches one.
+    /// Deterministic update of the continuum cells, of every edge that touches
+    /// one, and of the wall on a continuum boundary cell.
     fn advance_continuum(
         &mut self,
         dt: f64,
         firings: &mut [u64],
+        wall_inflow: &mut [u64],
+        wall_outflow: &mut [u64],
         touched: &mut Vec<usize>,
     ) -> Result<(), SpatialError> {
         let species = self.net.species_count();
@@ -1102,13 +1429,60 @@ impl SpatialSsa {
             self.slots[slot].total = self.slots[slot].counts.iter().sum();
         }
 
+        // A wall on a continuum cell moves whole molecules at the net rate
+        // `p·A·(c_out − c_in)`, carrying the fractional part so the wall's
+        // time-averaged flux is exact and no molecule is invented or lost.
+        if self.wall_channels() > 0 {
+            let area = self.grid.section();
+            for slot in 0..self.slots.len() {
+                let Some(side) = self.slot_walls[slot] else {
+                    continue;
+                };
+                if self.stochastic[slot] || self.slots[slot].pinned {
+                    continue;
+                }
+                let wall = self.walls[side]
+                    .as_ref()
+                    .expect("slot_walls only names configured walls");
+                for kind in 0..species {
+                    let inside = self.slots[slot].counts[kind] as f64 / volume;
+                    let rate = wall.flux(kind, inside) * area;
+                    let residual = &mut self.wall_residual[slot * species + kind];
+                    *residual += rate * dt;
+                    let mut moved = residual.trunc();
+                    if moved < 0.0 {
+                        moved = -(-moved).min(self.slots[slot].counts[kind] as f64);
+                    }
+                    *residual -= moved;
+                    let moved = moved as i64;
+                    if moved == 0 {
+                        continue;
+                    }
+                    let amount = moved.unsigned_abs();
+                    if moved > 0 {
+                        self.slots[slot].counts[kind] += amount;
+                        wall_inflow[kind] += amount;
+                    } else {
+                        self.slots[slot].counts[kind] -= amount;
+                        wall_outflow[kind] += amount;
+                    }
+                    touched.push(slot);
+                }
+                self.slots[slot].total = self.slots[slot].counts.iter().sum();
+            }
+        }
+
         // Residual-carrying rounded flux on every edge touching a continuum
         // cell, exactly as `HybridBridge` treats its non-stochastic edges. A
         // pinned endpoint keeps its count and only the other side moves.
+        //
+        // Only the `+x` and `+y` directions are visited so that every interior
+        // edge is integrated once: walking the negative directions as well
+        // would apply the same diffusive transfer twice.
         let spacing = self.grid.spacing();
         let area = self.grid.section();
         for slot in 0..self.slots.len() {
-            for axis in 0..2 {
+            for axis in [0, 2] {
                 let Some(target) = self.neighbours[slot][axis] else {
                     continue;
                 };
@@ -1128,7 +1502,7 @@ impl SpatialSsa {
                     let left = source as f64 / volume;
                     let right = sink as f64 / volume;
                     let flux = self.diffusivities[kind] * (left - right) / spacing;
-                    let residual = &mut self.edge_residual[(slot * 2 + axis) * species + kind];
+                    let residual = &mut self.edge_residual[(slot * 4 + axis) * species + kind];
                     *residual += flux * area * dt;
                     let mut moved = residual.trunc();
                     if moved > 0.0 {
@@ -1224,6 +1598,75 @@ mod tests {
         }
         // Diffusion only spreads: every cell stays non-negative by construction.
         assert!(solver.species_totals().iter().sum::<u64>() == before);
+    }
+
+    #[test]
+    fn wall_channels_are_the_two_directions_of_p_area_delta_c() {
+        // p = 0.5, A = 1, c_out = 4: inward p·A·c_out = 2/s, outward p·A·c_in
+        // with c_in = 2 molecules in a unit-volume cell = 1/s.
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = SpatialGrid::uniform(2, 1, 1.0, 1.0, 1.0).unwrap();
+        let mut solver = SpatialSsa::new(net, grid, 1).unwrap();
+        solver.seed(Cell::new(0, 0), &[2]).unwrap();
+        solver
+            .set_wall(WallSide::Left, Wall::permeable(1, 4.0, 0.5))
+            .unwrap();
+        let channels = solver.channels_per_slot();
+        let reactions = solver.net.reactions().len();
+        let wall_base = reactions + 4;
+        let left = solver.index[&Cell::new(0, 0)];
+        let right = solver.index[&Cell::new(1, 0)];
+        assert_eq!(solver.propensities[left * channels + wall_base], 2.0);
+        assert_eq!(solver.propensities[left * channels + wall_base + 1], 1.0);
+        // Only the cell that owns the outer face has a wall channel.
+        assert_eq!(solver.propensities[right * channels + wall_base], 0.0);
+        assert_eq!(solver.propensities[right * channels + wall_base + 1], 0.0);
+        assert_eq!(
+            solver.wall(WallSide::Left).unwrap().flux(0, 2.0),
+            0.5 * (4.0 - 2.0)
+        );
+        assert!(solver.wall(WallSide::Right).is_none());
+    }
+
+    #[test]
+    fn wall_rejects_bad_species_counts_and_overlapping_sides() {
+        let net = ReactionNetwork::new(["A", "B"]).unwrap();
+        let grid = SpatialGrid::uniform(4, 4, 1.0, 1.0, 1.0).unwrap();
+        let mut solver = SpatialSsa::new(net, grid, 1).unwrap();
+        assert!(matches!(
+            solver.set_wall(WallSide::Left, Wall::permeable(1, 1.0, 1.0)),
+            Err(SpatialError::InvalidWall(_))
+        ));
+        solver
+            .set_wall(WallSide::Left, Wall::permeable(2, 1.0, 1.0))
+            .unwrap();
+        assert!(matches!(
+            solver.set_wall(WallSide::Bottom, Wall::permeable(2, 1.0, 1.0)),
+            Err(SpatialError::InvalidWall(_))
+        ));
+        solver
+            .set_wall(WallSide::Right, Wall::permeable(2, 1.0, 1.0))
+            .unwrap();
+        solver.set_wall(WallSide::Left, Wall::Sealed).unwrap();
+        assert!(solver.wall(WallSide::Left).is_none());
+    }
+
+    #[test]
+    fn wall_moves_whole_molecules_and_balances_the_ledger() {
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = SpatialGrid::uniform(3, 1, 1.0, 1.0, 0.5).unwrap();
+        let mut solver = SpatialSsa::new(net, grid, 7).unwrap();
+        solver.seed(Cell::new(1, 0), &[40]).unwrap();
+        solver
+            .set_wall(WallSide::Left, Wall::permeable(1, 200.0, 2.0))
+            .unwrap();
+        let report = solver.run(4.0, 0.05).unwrap();
+        let inflow: u64 = report.wall_inflow().iter().sum();
+        let outflow: u64 = report.wall_outflow().iter().sum();
+        eprintln!("wall ledger: +{inflow} -{outflow}");
+        assert!(inflow > 0 && outflow > 0, "both directions must run");
+        assert!(report.steps.iter().all(SpatialStep::balance_holds));
+        assert!(report.molecule_balance_holds());
     }
 
     #[test]

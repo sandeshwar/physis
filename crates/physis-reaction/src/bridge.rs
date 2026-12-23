@@ -21,6 +21,12 @@
 //! entering the cell as `J / dx` in `mol/(m³ s)`. [`ContinuumBridge::wall_flux`]
 //! reports the exact `J` used by the last step.
 //!
+//! [`Wall::flux`] is the one definition of `J`; the spatial solver's boundary
+//! face channel ([`crate::spatial::SpatialSsa::set_wall`]) splits the same flux
+//! into its two non-negative directions ([`Wall::split_flux`]) and multiplies by
+//! the face area, so the stochastic wall and this deterministic one carry the
+//! same law `p·A·(c_out − c_in)` in molecules per second.
+//!
 //! ## Hybrid switch
 //!
 //! [`HybridBridge`] keeps an integer molecule count per cell and species. A cell
@@ -109,6 +115,11 @@ impl Side {
 }
 
 /// Boundary condition on one wall.
+///
+/// The permeable variant is blueprint 5.4's `CapillaryWall`, and
+/// [`Wall::flux`] / [`Wall::split_flux`] are the single definition of the wall
+/// law that both this 1D solver and the spatial solver's boundary-face channel
+/// use.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wall {
     /// Zero flux: nothing crosses.
@@ -134,7 +145,10 @@ impl Wall {
         }
     }
 
-    fn check(&self, species: usize) -> Result<(), BridgeError> {
+    /// Checks that a permeable wall is usable for a network of `species`
+    /// species: one finite, non-negative outside concentration and permeability
+    /// per species.
+    pub fn validate(&self, species: usize) -> Result<(), BridgeError> {
         if let Self::Permeable {
             outside,
             permeability,
@@ -153,13 +167,40 @@ impl Wall {
         Ok(())
     }
 
-    fn flux(&self, species: usize, inside: f64) -> f64 {
+    /// Net inward flux `J = p (outside − inside)` for one species, in
+    /// `mol/(m² s)`.
+    ///
+    /// A positive value carries material into the domain. This is blueprint
+    /// 5.4's `flux(O2)|_M == permeability * (O2_blood|_M − O2_tissue|_M)`,
+    /// signed so that inflow is positive.
+    #[must_use]
+    pub fn flux(&self, species: usize, inside: f64) -> f64 {
         match self {
             Self::Sealed => 0.0,
             Self::Permeable {
                 outside,
                 permeability,
             } => permeability[species] * (outside[species] - inside),
+        }
+    }
+
+    /// The two non-negative directional fluxes whose difference is
+    /// [`Self::flux`], in `mol/(m² s)`: `(p·outside, p·inside)`.
+    ///
+    /// Splitting the signed flux this way makes each direction a first-order
+    /// channel whose rate depends on one side only, so a stochastic wall can
+    /// sample both directions exactly instead of clamping a signed rate.
+    #[must_use]
+    pub fn split_flux(&self, species: usize, inside: f64) -> (f64, f64) {
+        match self {
+            Self::Sealed => (0.0, 0.0),
+            Self::Permeable {
+                outside,
+                permeability,
+            } => (
+                permeability[species] * outside[species],
+                permeability[species] * inside,
+            ),
         }
     }
 }
@@ -261,8 +302,8 @@ impl ContinuumBridge {
             });
         }
         let species = net.species_count();
-        left.check(species)?;
-        right.check(species)?;
+        left.validate(species)?;
+        right.validate(species)?;
         let mut state = Vec::with_capacity(grid.cells * species);
         for cell in initial {
             if cell.len() != species {
