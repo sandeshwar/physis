@@ -55,6 +55,24 @@ fn number_after(text: &str, key: &str) -> f64 {
         .unwrap_or_else(|error| panic!("`{key}` is not a number in {line:?}: {error}"))
 }
 
+/// Parses the first token after `key:` when the value carries a unit suffix.
+fn quantity_after(text: &str, key: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let value = line
+        .split_once(':')
+        .expect("report lines are `key: value`")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("a value");
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` is not a number in {line:?}: {error}"))
+}
+
 fn relative_after(text: &str, key: &str) -> f64 {
     let line = text
         .lines()
@@ -258,5 +276,143 @@ fn steps_flag_limits_the_run() {
     assert!(
         number_after(&report, "simulated seconds:") < 5.0,
         "one step is shorter than the horizon:\n{report}"
+    );
+}
+
+fn tissue_example() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/tissue_oxygen_2d.phys")
+}
+
+fn run_tissue(extra: &[&str]) -> Output {
+    let file = tissue_example();
+    let mut arguments = vec!["run", file.to_str().expect("utf-8 path")];
+    arguments.extend_from_slice(extra);
+    physis(&arguments)
+}
+
+#[test]
+fn tissue_oxygen_example_checks() {
+    let file = tissue_example();
+    let output = physis(&["check", file.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "`physis check` must pass:\nstderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn tissue_oxygen_penetration_matches_lambda_and_conserves_oxygen() {
+    let output = run_tissue(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the tissue oxygen example must run:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("penetration depth:"))
+        .unwrap_or_else(|| panic!("the report has no penetration depth:\n{report}"));
+    let body = line.split_once(':').expect("`key: value`").1;
+    let depth: f64 = body
+        .split_whitespace()
+        .next()
+        .expect("a depth")
+        .parse()
+        .unwrap_or_else(|error| panic!("depth is not a number in {line:?}: {error}"));
+    let lambda: f64 = body
+        .split("analytic lambda ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the analytic lambda")
+        .parse()
+        .unwrap_or_else(|error| panic!("lambda is not a number in {line:?}: {error}"));
+    let error = (depth - lambda).abs() / lambda;
+    assert!(
+        error < 0.15,
+        "penetration depth {depth:e} m vs analytic lambda {lambda:e} m is {:.1}% off (limit 15%)",
+        100.0 * error
+    );
+
+    let supplied = quantity_after(&report, "O2 supplied through wall:");
+    let consumed = quantity_after(&report, "O2 consumed by respiration:");
+    let conservation = (supplied - consumed).abs() / supplied.abs();
+    assert!(
+        conservation < 1e-6,
+        "supplied {supplied:e} mol and consumed {consumed:e} mol differ by {conservation:e} (limit 1e-6)"
+    );
+    assert!(
+        report.contains("O2 total before:") && report.contains("O2 total after:"),
+        "the report carries the before/after totals:\n{report}"
+    );
+    assert!(
+        quantity_after(&report, "min tissue O2:") < quantity_after(&report, "mean tissue O2:"),
+        "the tissue oxygen profile must fall away from the vessel:\n{report}"
+    );
+}
+
+#[test]
+fn tissue_oxygen_json_carries_depth_and_conservation() {
+    let text = run_tissue(&[]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    let report = stdout(&text);
+
+    let json = run_tissue(&["--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "--json must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    let depth = json_number(&body, "penetration_depth");
+    let lambda = json_number(&body, "analytic_lambda");
+    assert!(
+        (depth - lambda).abs() / lambda < 0.15,
+        "JSON depth {depth:e} vs lambda {lambda:e}"
+    );
+    assert_eq!(
+        depth,
+        quantity_after(&report, "penetration depth:"),
+        "JSON and text depths agree"
+    );
+    let relative = json_number(&body, "o2_conservation_relative");
+    assert!(
+        relative < 1e-6,
+        "JSON conservation relative {relative:e} must stay below 1e-6"
+    );
+    assert!(
+        json_number(&body, "o2_supplied") > 0.0 && json_number(&body, "o2_consumed") > 0.0,
+        "JSON carries supplied and consumed oxygen:\n{body}"
+    );
+}
+
+#[test]
+fn an_unsupported_reaction_law_exits_two() {
+    let source = fs::read_to_string(tissue_example()).expect("the example is readable");
+    let unsupported = source.replace("michaelis_menten", "arrhenius");
+    assert_ne!(source, unsupported, "the fixture changed the rate law");
+    let fixture = TempPhys::new(&unsupported);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an unsupported rate law exits 2:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("AerobicRespiration") && message.contains("not supported yet"),
+        "the error names the reaction and the gap:\n{message}"
+    );
+    assert!(
+        !stdout(&output).contains("elapsed"),
+        "nothing ran:\n{}",
+        stdout(&output)
     );
 }

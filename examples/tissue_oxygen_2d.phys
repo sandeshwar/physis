@@ -1,0 +1,29 @@
+// Oxygen delivery and consumption in a 2D tissue slab (blueprint 5.4).
+//
+// A capillary line at x = 0 holds the tissue surface at the blood oxygen
+// concentration; aerobic respiration consumes O2 throughout the slab by
+// Michaelis-Menten kinetics, so the steady profile decays over the
+// reaction-diffusion length lambda = sqrt(D * Km / Vmax).
+domain Tissue : Volume2D<mm> [box: (0..1, 0..1), adaptive: 5um..40um]
+domain Vessel : Volume2D<mm> [box: (-0.1..0, 0..1), adaptive: 5um..40um]
+
+species O2_tissue in Tissue { formula: O2, D: 2.0e-9<m²/s> }
+species O2_blood in Vessel { formula: O2 }
+
+field O2_blood : Scalar<mol/m³> @Cell over Vessel = 0.01<mol/m³>
+field O2_tissue : Scalar<mol/m³> @Cell over Tissue = 0.0<mol/m³>
+
+reaction AerobicRespiration over Tissue conserves atoms, energy {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+    rate : michaelis_menten(Vmax: 5.0e-4<mol/(m³*s)>, Km: 0.1<mol/m³>, substrate: O2_tissue)
+}
+
+couple CapillaryWall on M = ∂(Vessel ∩ Tissue) {
+    let permeability : Scalar<m/s> = 5.0e-3<m/s>
+    flux(O2_tissue)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
+}
+
+solve TissueMetabolism for 20.0<s> {
+    timestep : local_cfl(max_courant: 0.9)
+    target : gpu_auto(precision: f32)
+}

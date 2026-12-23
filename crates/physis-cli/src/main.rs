@@ -85,7 +85,7 @@ fn run(path: &Path, steps: Option<u32>, json: bool) -> u8 {
             return 2;
         }
     };
-    for note in &config.notes {
+    for note in config.notes() {
         eprintln!("note: {note}");
     }
 

@@ -1,14 +1,15 @@
-//! Driving the lowered configuration through the CPU finite-volume solver and
+//! Driving a lowered configuration through the CPU finite-volume solver and
 //! rendering the run report.
 
 use std::fmt;
 use std::time::Duration;
 
 use physis_discir::{
-    AdvectionDiffusion, Bounds, ConservationLedger, ConservationReport, KahanSum, Region, Scalar2D,
+    AdvectionDiffusion, Bc, Bounds, ConservationLedger, ConservationReport, FluxBalance, KahanSum,
+    Region, Scalar2D, TimeScheme,
 };
 
-use crate::lower::Config;
+use crate::lower::{Config, ReactionConfig, ThermalConfig};
 
 /// A completed run.
 #[derive(Debug)]
@@ -27,6 +28,35 @@ pub struct Outcome {
     pub water_mean: f64,
     /// Wall-clock duration of parse, check, lowering and stepping.
     pub elapsed: Duration,
+    /// Oxygen accounting and profile, for a reaction run.
+    pub reaction: Option<ReactionOutcome>,
+}
+
+/// Oxygen figures from a reaction run.
+#[derive(Debug, Clone, Copy)]
+pub struct ReactionOutcome {
+    /// Total O₂ in the tissue after the steady-state warm-up.
+    pub o2_initial: f64,
+    /// Total O₂ in the tissue at the end of the run.
+    pub o2_final: f64,
+    /// O₂ that entered through the capillary wall.
+    pub supplied: f64,
+    /// O₂ removed by the Michaelis–Menten reaction.
+    pub consumed: f64,
+    /// `initial + supplied - consumed - final`.
+    pub balance: f64,
+    /// The same residual relative to the supplied amount.
+    pub balance_relative: f64,
+    /// Smallest tissue O₂ concentration.
+    pub min_tissue: f64,
+    /// Mean tissue O₂ concentration.
+    pub mean_tissue: f64,
+    /// Distance from the wall where O₂ falls to `1/e` of the vessel value.
+    pub penetration_depth: f64,
+    /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`.
+    pub analytic_depth: f64,
+    /// Steps advanced before accounting to reach steady state.
+    pub warmup_steps: usize,
 }
 
 /// Advances the configuration by at most `step_cap` steps.
@@ -36,6 +66,13 @@ pub struct Outcome {
 /// Returns a message when the solver rejects a step (a malformed `dt`, a grid
 /// mismatch, or a non-positive coefficient).
 pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String> {
+    match config {
+        Config::Thermal(config) => execute_thermal(config, step_cap),
+        Config::Reaction(config) => execute_reaction(config, step_cap),
+    }
+}
+
+fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
     let model =
         AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
             .with_capacity(config.capacity.field().clone())
@@ -81,7 +118,210 @@ pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String
         sphere_mean,
         water_mean,
         elapsed: Duration::ZERO,
+        reaction: None,
     })
+}
+
+fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let model = AdvectionDiffusion::uniform(&config.grid, [0.0, 0.0], config.diffusivity)
+        .with_time(TimeScheme::Euler);
+    let mut state = config.initial.clone();
+    let mut bounds = Bounds::neumann();
+    bounds.left = Bc::Dirichlet(config.wall_value);
+    state.set_bounds(bounds);
+
+    let dt = config
+        .cfl
+        .stable_dt(&model)
+        .ok_or_else(|| "the reaction grid has no stable time step".to_string())?;
+    let cfl_rate = config.cfl.local_cfl(&model, 1.0).max_abs();
+
+    // Reach the reaction–diffusion steady state before accounting, so the
+    // conserved balance is `supplied = consumed` rather than dominated by the
+    // initial charge of the tissue.
+    let warmup_tolerance = 1e-10 * config.wall_value;
+    let warmup_limit = 400_000;
+    let mut warmup_steps = 0;
+    loop {
+        let (next, _, _) = react_diffuse(&state, &model, config, dt)?;
+        let change = max_change(&state, &next, &config.region);
+        state = next;
+        warmup_steps += 1;
+        if change <= warmup_tolerance || warmup_steps >= warmup_limit {
+            break;
+        }
+    }
+
+    let o2_initial = state.volume_integral();
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+    let mut supplied = KahanSum::new();
+    let mut consumed = 0.0;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let step = dt.min(horizon - time);
+        let (next, step_balance, step_consumed) = react_diffuse(&state, &model, config, step)?;
+        supplied.add(step_balance.inflow - step_balance.outflow);
+        consumed += step_consumed;
+        max_courant = max_courant.max(cfl_rate * step);
+        state = next;
+        time = (time + step).min(horizon);
+        steps += 1;
+    }
+
+    let o2_final = state.volume_integral();
+    let supplied_total = supplied.value();
+    let balance = (o2_initial + supplied_total - consumed) - o2_final;
+    let balance_relative = if supplied_total.abs() > 0.0 {
+        balance.abs() / supplied_total.abs()
+    } else {
+        0.0
+    };
+
+    let (min_tissue, mean_tissue) = tissue_statistics(&state, &config.region);
+    let penetration_depth = penetration_depth(&state, config.wall_value);
+
+    let conservation = ConservationReport {
+        mass_initial: o2_initial,
+        mass_final: o2_final,
+        mass_in: supplied_total,
+        mass_drift: balance,
+        ..ConservationReport::default()
+    };
+
+    Ok(Outcome {
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean: f64::NAN,
+        water_mean: f64::NAN,
+        elapsed: Duration::ZERO,
+        reaction: Some(ReactionOutcome {
+            o2_initial,
+            o2_final,
+            supplied: supplied_total,
+            consumed,
+            balance,
+            balance_relative,
+            min_tissue,
+            mean_tissue,
+            penetration_depth,
+            analytic_depth: config.analytic_depth,
+            warmup_steps,
+        }),
+    })
+}
+
+/// One operator-split step: diffuse with the finite-volume core, then consume
+/// the substrate implicitly so the reaction cannot drive it negative.
+fn react_diffuse(
+    state: &Scalar2D,
+    model: &AdvectionDiffusion,
+    config: &ReactionConfig,
+    dt: f64,
+) -> Result<(Scalar2D, FluxBalance, f64), String> {
+    let advance = state
+        .advance(model, dt)
+        .map_err(|error| format!("solver step failed: {error}"))?;
+    let balance = advance.fluxes.boundary_balance(state.grid(), dt);
+    let mut next = advance.state;
+
+    let reaction = &config.network.reactions()[config.reaction_index];
+    let expanded = reaction.expanded_substrates();
+    let mut values = vec![0.0; expanded.len()];
+    let reactions_per_substrate = -config.substrate_delta as f64;
+    let volume = config.grid.volume();
+    let mut consumed = 0.0;
+
+    for (i, j) in config.region.cells() {
+        let old = next.value(i as isize, j as isize);
+        if old <= 0.0 {
+            continue;
+        }
+        values.fill(0.0);
+        for (slot, &species) in expanded.iter().enumerate() {
+            if species == config.substrate {
+                values[slot] = old;
+            }
+        }
+        let rate = reaction.law().rate(&values);
+        if !rate.is_finite() {
+            return Err("the reaction rate became non-finite".to_string());
+        }
+
+        // Implicit Euler for dc/dt = -n Vmax c/(Km + c), positive root of
+        // (c_new - c)(Km + c_new) + n Vmax dt c_new = 0.
+        let a = config.km - old + dt * reactions_per_substrate * config.vmax;
+        let discriminant = a * a + 4.0 * config.km * old;
+        let updated = (0.5 * (-a + discriminant.sqrt())).clamp(0.0, old);
+        consumed += (old - updated) * volume;
+        next.set_value(i, j, updated);
+    }
+
+    Ok((next, balance, consumed))
+}
+
+fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
+    let mut change: f64 = 0.0;
+    for (i, j) in region.cells() {
+        change = change.max(
+            (after.value(i as isize, j as isize) - before.value(i as isize, j as isize)).abs(),
+        );
+    }
+    change
+}
+
+fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
+    let mut min = f64::INFINITY;
+    let mut total = KahanSum::new();
+    let mut count = 0;
+    for (i, j) in region.cells() {
+        let value = state.value(i as isize, j as isize);
+        min = min.min(value);
+        total.add(value);
+        count += 1;
+    }
+    let mean = if count > 0 {
+        total.value() / count as f64
+    } else {
+        f64::NAN
+    };
+    (min, mean)
+}
+
+fn penetration_depth(state: &Scalar2D, wall_value: f64) -> f64 {
+    let grid = state.grid();
+    let target = wall_value / std::f64::consts::E;
+    let mut previous = column_mean(state, 0);
+    if previous <= target {
+        return 0.5 * grid.dx();
+    }
+    for i in 1..grid.nx() {
+        let current = column_mean(state, i);
+        if current <= target {
+            let x0 = (i as f64 - 0.5) * grid.dx();
+            let x1 = (i as f64 + 0.5) * grid.dx();
+            let fraction = (previous - target) / (previous - current);
+            return x0 + fraction * (x1 - x0);
+        }
+        previous = current;
+    }
+    0.5 * (grid.nx() as f64 + 1.0) * grid.dx()
+}
+
+fn column_mean(state: &Scalar2D, i: usize) -> f64 {
+    let mut total = KahanSum::new();
+    for j in 0..state.grid().ny() {
+        total.add(state.value(i as isize, j as isize));
+    }
+    total.value() / state.grid().ny() as f64
 }
 
 fn mean_temperature(temperature: &Scalar2D, region: &Region) -> f64 {
@@ -104,14 +344,23 @@ pub struct Report<'a> {
 
 impl fmt::Display for Report<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.config {
+            Config::Thermal(config) => self.fmt_thermal(f, config),
+            Config::Reaction(config) => self.fmt_reaction(f, config),
+        }
+    }
+}
+
+impl Report<'_> {
+    fn fmt_thermal(&self, f: &mut fmt::Formatter<'_>, config: &ThermalConfig) -> fmt::Result {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
         writeln!(
             f,
             "grid: {} x {} cells ({:?} m per cell)",
-            self.config.grid.nx(),
-            self.config.grid.ny(),
-            self.config.grid.dx()
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.dx()
         )?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
@@ -132,6 +381,39 @@ impl fmt::Display for Report<'_> {
         writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
         write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
     }
+
+    fn fmt_reaction(&self, f: &mut fmt::Formatter<'_>, config: &ReactionConfig) -> fmt::Result {
+        let outcome = self.outcome;
+        let oxygen = outcome.reaction.expect("a reaction run has oxygen figures");
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "steady-state warm-up steps: {}", oxygen.warmup_steps)?;
+        writeln!(f, "O2 total before: {:?} mol", oxygen.o2_initial)?;
+        writeln!(f, "O2 total after: {:?} mol", oxygen.o2_final)?;
+        writeln!(f, "O2 supplied through wall: {:?} mol", oxygen.supplied)?;
+        writeln!(f, "O2 consumed by respiration: {:?} mol", oxygen.consumed)?;
+        writeln!(
+            f,
+            "O2 conservation residual: {:?} mol (relative {:?})",
+            oxygen.balance, oxygen.balance_relative
+        )?;
+        writeln!(f, "min tissue O2: {:?} mol/m³", oxygen.min_tissue)?;
+        writeln!(f, "mean tissue O2: {:?} mol/m³", oxygen.mean_tissue)?;
+        writeln!(
+            f,
+            "penetration depth: {:?} m (analytic lambda {:?} m)",
+            oxygen.penetration_depth, oxygen.analytic_depth
+        )?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
 }
 
 /// The same report as one JSON object.
@@ -148,41 +430,95 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
         json_number(outcome.max_courant)
     ));
     out.push_str(&format!(
-        "  \"mass_drift\": {},\n",
-        json_number(conservation.mass_drift)
-    ));
-    out.push_str(&format!(
-        "  \"mass_drift_relative\": {},\n",
-        json_number(conservation.mass_drift_relative())
-    ));
-    out.push_str(&format!(
-        "  \"energy_drift\": {},\n",
-        json_number(conservation.energy_drift)
-    ));
-    out.push_str(&format!(
-        "  \"energy_drift_relative\": {},\n",
-        json_number(conservation.energy_drift_relative())
-    ));
-    out.push_str(&format!(
-        "  \"sphere_mean_temperature\": {},\n",
-        json_number(outcome.sphere_mean)
-    ));
-    out.push_str(&format!(
-        "  \"water_mean_temperature\": {},\n",
-        json_number(outcome.water_mean)
-    ));
-    out.push_str(&format!(
         "  \"elapsed_seconds\": {},\n",
         json_number(outcome.elapsed.as_secs_f64())
     ));
-    out.push_str(&format!(
-        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-        config.grid.nx(),
-        config.grid.ny(),
-        json_number(config.grid.dx())
-    ));
+    match config {
+        Config::Thermal(config) => {
+            out.push_str(&format!(
+                "  \"mass_drift\": {},\n",
+                json_number(conservation.mass_drift)
+            ));
+            out.push_str(&format!(
+                "  \"mass_drift_relative\": {},\n",
+                json_number(conservation.mass_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift\": {},\n",
+                json_number(conservation.energy_drift)
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift_relative\": {},\n",
+                json_number(conservation.energy_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"sphere_mean_temperature\": {},\n",
+                json_number(outcome.sphere_mean)
+            ));
+            out.push_str(&format!(
+                "  \"water_mean_temperature\": {},\n",
+                json_number(outcome.water_mean)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                json_number(config.grid.dx())
+            ));
+        }
+        Config::Reaction(config) => {
+            let oxygen = outcome.reaction.expect("a reaction run has oxygen figures");
+            out.push_str(&format!(
+                "  \"o2_initial\": {},\n",
+                json_number(oxygen.o2_initial)
+            ));
+            out.push_str(&format!(
+                "  \"o2_final\": {},\n",
+                json_number(oxygen.o2_final)
+            ));
+            out.push_str(&format!(
+                "  \"o2_supplied\": {},\n",
+                json_number(oxygen.supplied)
+            ));
+            out.push_str(&format!(
+                "  \"o2_consumed\": {},\n",
+                json_number(oxygen.consumed)
+            ));
+            out.push_str(&format!(
+                "  \"o2_conservation_residual\": {},\n",
+                json_number(oxygen.balance)
+            ));
+            out.push_str(&format!(
+                "  \"o2_conservation_relative\": {},\n",
+                json_number(oxygen.balance_relative)
+            ));
+            out.push_str(&format!(
+                "  \"min_tissue_o2\": {},\n",
+                json_number(oxygen.min_tissue)
+            ));
+            out.push_str(&format!(
+                "  \"mean_tissue_o2\": {},\n",
+                json_number(oxygen.mean_tissue)
+            ));
+            out.push_str(&format!(
+                "  \"penetration_depth\": {},\n",
+                json_number(oxygen.penetration_depth)
+            ));
+            out.push_str(&format!(
+                "  \"analytic_lambda\": {},\n",
+                json_number(oxygen.analytic_depth)
+            ));
+            out.push_str(&format!("  \"warmup_steps\": {},\n", oxygen.warmup_steps));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                json_number(config.grid.dx())
+            ));
+        }
+    }
     out.push_str("  \"notes\": [");
-    for (index, note) in config.notes.iter().enumerate() {
+    for (index, note) in config.notes().iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
