@@ -1,0 +1,13 @@
+[package]
+name = "physis-mpm"
+description = "Material point method: particles, grid transfer and neo-Hookean soft bodies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+physis-discir.workspace = true
+
+[lints]
+workspace = true
