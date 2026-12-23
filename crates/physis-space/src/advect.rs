@@ -1,4 +1,4 @@
-//! Conservative scalar advection driven by the two-level schedule.
+//! Conservative scalar advection driven by the N-level schedule.
 //!
 //! The scheme is first-order upwind in flux form. Every substep builds one
 //! [`FluxBuffer`] holding the mass flux through each cell face; both cells on
@@ -6,19 +6,24 @@
 //! by construction and total mass is conserved to rounding regardless of which
 //! bricks sit in which time bucket.
 //!
-//! At a coarse interval the fine bucket takes two `dt` substeps while the
-//! coarse bucket keeps its values fixed and accumulates the flux balance of
-//! every face over both substeps. The flush applies
-//! `2dt * (balance_A + balance_B) / 2`, which is exactly the exchange the fine
-//! side performed (`dt * balance_A + dt * balance_B`).
+//! One master interval spans `2^(N-1) * dt` and counts `2^(N-1)` fine
+//! substeps. Bucket 0 applies each substep straight away; bucket `b >= 1`
+//! keeps its values fixed, accumulates the raw flux balance of every face it
+//! touches over its `2^b` substeps, and at that boundary applies
+//! `dt * (sum of balances) / dx` — exactly the transfer its fine neighbour
+//! already performed one substep at a time. With `N = 2` this is the original
+//! `dt * (balance_A + balance_B) / dx` coarse flush.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::key::{Cell, Key};
 use crate::schedule::{Plan, Schedule, ScheduleStats};
 use crate::space::Space;
 
-/// Fine substeps per coarse interval.
+/// Finest substeps per master interval at the default two-bucket setting.
+/// Schedules with `N` buckets take `2^(N-1)` substeps (see
+/// [`Schedule::master_substeps`]).
 pub const SUBSTEPS: u32 = 2;
 
 /// Face orientation.
@@ -78,7 +83,8 @@ impl FluxBuffer {
             - self.rate(lower_y)
     }
 
-    fn insert(&mut self, space: &Space, face: Face, velocity: f64) {
+    /// Stores `flux` at `face`; returns whether the stored value changed.
+    fn insert(&mut self, space: &Space, face: Face, velocity: f64) -> bool {
         let (left, right) = match face.axis {
             Axis::X => (
                 space.get(face.cell),
@@ -101,48 +107,76 @@ impl FluxBuffer {
             // nothing to advect in.
             _ => 0.0,
         };
-        self.faces.entry(face).or_insert(flux);
+        match self.faces.entry(face) {
+            Entry::Vacant(slot) => {
+                slot.insert(flux);
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                if slot.get() == &flux {
+                    false
+                } else {
+                    slot.insert(flux);
+                    true
+                }
+            }
+        }
     }
 
     /// Adds every face of `key`'s cells. Faces are computed from stored values
     /// only, so the same face yields the same flux whichever brick inserts it.
     pub fn add_tile(&mut self, space: &Space, key: Key, velocity: [f64; 2]) {
+        self.add_tile_tracked(space, key, velocity, &mut Vec::new());
+    }
+
+    /// Like [`Self::add_tile`], reporting the faces whose stored flux changed
+    /// so the caller can refresh exactly the cells they touch.
+    pub fn add_tile_tracked(
+        &mut self,
+        space: &Space,
+        key: Key,
+        velocity: [f64; 2],
+        changed: &mut Vec<Face>,
+    ) {
         let Some(tile) = space.tile(key) else {
             return;
         };
-        for (cell, _) in tile.cells() {
-            self.insert(
-                space,
-                Face {
-                    cell,
-                    axis: Axis::X,
-                },
-                velocity[0],
-            );
-            self.insert(
-                space,
-                Face {
-                    cell: Cell::new(cell.x - 1, cell.y),
-                    axis: Axis::X,
-                },
-                velocity[0],
-            );
-            self.insert(
-                space,
-                Face {
-                    cell,
-                    axis: Axis::Y,
-                },
-                velocity[1],
-            );
-            self.insert(
-                space,
-                Face {
-                    cell: Cell::new(cell.x, cell.y - 1),
-                    axis: Axis::Y,
-                },
-                velocity[1],
-            );
+        let faces = tile.cells().flat_map(|(cell, _)| {
+            [
+                (
+                    Face {
+                        cell,
+                        axis: Axis::X,
+                    },
+                    velocity[0],
+                ),
+                (
+                    Face {
+                        cell: Cell::new(cell.x - 1, cell.y),
+                        axis: Axis::X,
+                    },
+                    velocity[0],
+                ),
+                (
+                    Face {
+                        cell,
+                        axis: Axis::Y,
+                    },
+                    velocity[1],
+                ),
+                (
+                    Face {
+                        cell: Cell::new(cell.x, cell.y - 1),
+                        axis: Axis::Y,
+                    },
+                    velocity[1],
+                ),
+            ]
+        });
+        for (face, face_velocity) in faces {
+            if self.insert(space, face, face_velocity) {
+                changed.push(face);
+            }
         }
     }
 
@@ -212,13 +246,26 @@ pub fn run(
     }
 }
 
-/// Plans one coarse interval and runs its two fine substeps plus the flush.
+/// Plans one master interval and subcycles every bucket, flushing each bucket
+/// at its own boundary.
 ///
 /// Waking is part of the substep: a sleeping brick whose boundary flux is
 /// non-zero is woken *before* any update, so the flux it receives is applied
-/// to it in the same substep and nothing leaks. The flux build is repeated
-/// until no further brick wakes, which handles a front crossing a chain of
-/// sleeping bricks.
+/// to it in the same substep and nothing leaks. The check repeats until no
+/// further brick wakes, which handles a front crossing a chain of sleeping
+/// bricks.
+///
+/// # Flux synchronisation
+///
+/// Every brick seeds the flux of all its faces when it starts a window
+/// (`substep % 2^b == 0`, which for bucket 0 is every substep). Faces are kept
+/// in a carried [`FluxBuffer`] across substeps, because no brick's values
+/// change between two of its window starts: a carried face is exactly the flux
+/// the last writer computed. Each cell then integrates its own net outflow as a
+/// piecewise-constant signal and applies `dt / dx` times that integral at its
+/// bucket boundary. Both cells of a face see the same flux sequence, so the
+/// transfer is antisymmetric to rounding and the flush is exact for any mix of
+/// buckets.
 pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advection) -> Plan {
     let plan = {
         let space_ref: &Space = space;
@@ -228,77 +275,125 @@ pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advect
     };
     let dt = schedule.config().dt;
     let dx = scheme.dx;
-    let mut accumulated: BTreeMap<Cell, f64> = BTreeMap::new();
-    let mut woken: BTreeSet<Key> = BTreeSet::new();
+    let levels = usize::from(schedule.bucket_levels());
+    let master = schedule.master_substeps();
 
-    for _ in 0..SUBSTEPS {
-        let buffer = build_with_wake(space, schedule, scheme, &plan, &mut woken);
-        for key in plan.fine.iter().chain(woken.iter()) {
-            apply_tile(space, *key, &buffer, dt, dx);
+    let mut index: BTreeMap<Cell, usize> = BTreeMap::new();
+    let mut cells: Vec<Cell> = Vec::new();
+    space.for_each_active_cell(|cell, _| {
+        index.insert(cell, cells.len());
+        cells.push(cell);
+    });
+    let slots = cells.len();
+    let mut carried = FluxBuffer::default();
+    let mut balance = vec![0.0f64; slots];
+    let mut accumulated = vec![0.0f64; slots];
+    let mut since = vec![0u32; slots];
+    let mut queued = vec![false; slots];
+    let mut dirty: Vec<usize> = Vec::new();
+    let mut changed: Vec<Face> = Vec::new();
+    let mut woken: BTreeSet<Key> = BTreeSet::new();
+    let mut keys: Vec<Key> = Vec::new();
+    let mut totals: Vec<f64> = Vec::new();
+
+    for substep in 0..master {
+        changed.clear();
+        for bucket in 0..levels {
+            // Bucket 0 restarts every substep; bucket `b` every `2^b`.
+            if bucket > 0 && substep % schedule.bucket_period(bucket) != 0 {
+                continue;
+            }
+            for key in plan.bucket(bucket) {
+                carried.add_tile_tracked(space, *key, scheme.velocity, &mut changed);
+            }
         }
-        for key in &plan.coarse {
-            if let Some(tile) = space.tile(*key) {
-                for (cell, _) in tile.cells() {
-                    *accumulated.entry(cell).or_insert(0.0) += buffer.balance(cell);
+        loop {
+            let newly: Vec<Key> = schedule
+                .asleep()
+                .into_iter()
+                .filter(|key| !woken.contains(key))
+                .filter(|key| carried.max_border_flux(space, *key) > schedule.config().wake_flux)
+                .collect();
+            if newly.is_empty() {
+                break;
+            }
+            for key in newly {
+                schedule.wake(key);
+                woken.insert(key);
+                // A woken brick starts a fresh window: it receives nothing
+                // from the substeps it slept through.
+                if let Some(tile) = space.tile(key) {
+                    for (cell, _) in tile.cells() {
+                        if let Some(&id) = index.get(&cell) {
+                            accumulated[id] = 0.0;
+                            balance[id] = 0.0;
+                            since[id] = substep;
+                        }
+                    }
+                }
+                carried.add_tile_tracked(space, key, scheme.velocity, &mut changed);
+            }
+        }
+
+        for &face in &changed {
+            for cell in [face.cell, high_cell(face)] {
+                if let Some(&id) = index.get(&cell)
+                    && !queued[id]
+                {
+                    queued[id] = true;
+                    dirty.push(id);
                 }
             }
         }
-        schedule.record_fine_steps(plan.fine.len() + woken.len());
-        schedule.record_skipped(plan.asleep.saturating_sub(woken.len()));
-    }
+        for &id in &dirty {
+            queued[id] = false;
+            accumulated[id] += balance[id] * f64::from(substep - since[id]);
+            balance[id] = carried.balance(cells[id]);
+            since[id] = substep;
+        }
+        dirty.clear();
 
-    schedule.record_coarse_steps(plan.coarse.len());
-    for (cell, balance) in accumulated {
-        space.add(cell, -dt / dx * balance);
+        let factor = dt / dx;
+        for bucket in 0..levels {
+            if (substep + 1) % schedule.bucket_period(bucket) != 0 {
+                continue;
+            }
+            keys.clear();
+            keys.extend_from_slice(plan.bucket(bucket));
+            if bucket == 0 {
+                keys.extend(woken.iter().copied());
+            }
+            for &key in &keys {
+                let Some(tile) = space.tile(key) else {
+                    continue;
+                };
+                let side = tile.side() as usize;
+                totals.clear();
+                totals.reserve(side * side);
+                for (cell, _) in tile.cells() {
+                    let id = index[&cell];
+                    let total = accumulated[id] + balance[id] * f64::from(substep + 1 - since[id]);
+                    accumulated[id] = 0.0;
+                    since[id] = substep + 1;
+                    totals.push(factor * total);
+                }
+                if let Some(tile) = space.tile_mut(key) {
+                    for (offset, total) in totals.iter().enumerate() {
+                        *tile.value_mut(offset % side, offset / side) -= total;
+                    }
+                }
+            }
+            schedule.record_bucket_steps(bucket, keys.len());
+        }
+        schedule.record_skipped(plan.asleep.saturating_sub(woken.len()));
     }
     plan
 }
 
-fn build_with_wake(
-    space: &Space,
-    schedule: &mut Schedule,
-    scheme: &Advection,
-    plan: &Plan,
-    woken: &mut BTreeSet<Key>,
-) -> FluxBuffer {
-    loop {
-        let mut buffer = FluxBuffer::default();
-        for key in plan
-            .fine
-            .iter()
-            .chain(plan.coarse.iter())
-            .chain(woken.iter())
-        {
-            buffer.add_tile(space, *key, scheme.velocity);
-        }
-        let newly: Vec<Key> = schedule
-            .asleep()
-            .into_iter()
-            .filter(|key| !woken.contains(key))
-            .filter(|key| buffer.max_border_flux(space, *key) > schedule.config().wake_flux)
-            .collect();
-        if newly.is_empty() {
-            return buffer;
-        }
-        for key in newly {
-            schedule.wake(key);
-            woken.insert(key);
-        }
-    }
-}
-
-fn apply_tile(space: &mut Space, key: Key, buffer: &FluxBuffer, dt: f64, dx: f64) {
-    let Some(tile) = space.tile_mut(key) else {
-        return;
-    };
-    let origin = tile.origin();
-    let side = tile.side();
-    let factor = dt / dx;
-    for ly in 0..side {
-        for lx in 0..side {
-            let cell = Cell::new(origin.x + lx, origin.y + ly);
-            let balance = buffer.balance(cell);
-            *tile.value_mut(lx as usize, ly as usize) -= factor * balance;
-        }
+/// Cell on the high side of a face.
+fn high_cell(face: Face) -> Cell {
+    match face.axis {
+        Axis::X => Cell::new(face.cell.x + 1, face.cell.y),
+        Axis::Y => Cell::new(face.cell.x, face.cell.y + 1),
     }
 }
