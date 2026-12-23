@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+physis-core = { path = "crates/physis-core" }
+physis-syntax = { path = "crates/physis-syntax" }
+physis-physir = { path = "crates/physis-physir" }
+physis-discir = { path = "crates/physis-discir" }
+physis-gpu = { path = "crates/physis-gpu" }
+clap = { version = "4.5", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

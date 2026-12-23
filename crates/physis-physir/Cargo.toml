@@ -1,0 +1,13 @@
+[package]
+name = "physis-physir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+physis-core.workspace = true
+physis-syntax.workspace = true
+
+[lints]
+workspace = true
