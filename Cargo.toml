@@ -15,6 +15,7 @@ physis-physir = { path = "crates/physis-physir" }
 physis-discir = { path = "crates/physis-discir" }
 physis-gpu = { path = "crates/physis-gpu" }
 clap = { version = "4.5", features = ["derive"] }
+wgpu = "=31.0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
