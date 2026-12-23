@@ -730,6 +730,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "physis-ffi"
+version = "0.1.0"
+dependencies = [
+ "physis-core",
+ "physis-discir",
+ "physis-physir",
+ "physis-syntax",
+]
+
+[[package]]
 name = "physis-gpu"
 version = "0.1.0"
 dependencies = [
