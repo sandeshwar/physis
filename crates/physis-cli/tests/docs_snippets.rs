@@ -473,7 +473,11 @@ fn documented_run_flags_match_cli() {
         "--json should print one JSON object"
     );
     assert!(json.contains("\"backend\": \"cpu\""));
-    assert!(json.contains("\"grid\": {\"nx\": 160, \"ny\": 160, \"dx\": 0.0125}"));
+    assert!(json.contains("\"grid\": {\"nx\": 80, \"ny\": 80, \"dx\": 0.025}"));
+    assert!(
+        json.contains("\"operator_split\":"),
+        "the coupled JSON report should carry the operator split"
+    );
 
     let output = Command::new(EXE)
         .args(["run", "examples/tissue_oxygen_2d.phys", "--backend", "gpu"])

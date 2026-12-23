@@ -41,13 +41,20 @@ The stable report lines are:
 <!-- examples-thermal-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-grid: 160 x 160 cells (0.0125 m per cell)
+grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
-steps: 3
+steps: 51
 simulated seconds: 5.0
-max CFL: 0.5
+max CFL: 0.01520894252047898
+operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
+max velocity: 0.001975237404356006 m/s
+mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.9964007489493 K
+water mean temperature: 293.151736681535 K
 ```
 
 The reaction–diffusion run:
@@ -70,8 +77,10 @@ max CFL: 0.9
 The reaction report has no `backend:` line; the run is on the CPU, and a
 `--backend gpu` request adds a note saying the reaction solve stays there.
 
-The `elapsed` line is wall-clock time and changes between runs and machines.
-The full thermal report, with all advisory notes, is in the
+The `elapsed` line is wall-clock time and the pressure CG iteration counts depend
+on the solver's convergence, so both are excluded from this list; the run as a
+whole is pinned in the quickstart. The full thermal report, with the grid notes,
+the CG counts and every advisory note, is in the
 [quickstart](../docs/quickstart.md#4-run-the-hot-sphere-example).
 
 The 3D capillary program checks but does not lower:
