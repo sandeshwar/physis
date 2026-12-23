@@ -755,6 +755,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "physis-mpm"
+version = "0.1.0"
+dependencies = [
+ "physis-discir",
+]
+
+[[package]]
 name = "physis-physir"
 version = "0.1.0"
 dependencies = [
