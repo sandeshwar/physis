@@ -41,6 +41,7 @@
 //! assert_eq!(report.particle_mass, report.transferred_mass);
 //! ```
 
+pub mod coupling;
 pub mod damage;
 pub mod grid;
 pub mod mat3;
