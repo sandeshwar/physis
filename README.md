@@ -10,43 +10,74 @@ describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
 semantically checks a module, and `physis run` lowers two 2D examples onto
-finite-volume solvers. The thermal path runs on the CPU or, with `--backend
-gpu`, on Metal for the thermal step. The reaction–diffusion path runs on the
-CPU. The 3D `capillary_o2.phys` example checks but is not lowered.
+finite-volume solvers. The hot-sphere module has a momentum law, so it runs the
+coupled incompressible-flow and thermal path on the CPU; a module without one
+falls back to the conduction-only thermal path, whose step can also run on
+Metal with `--backend gpu`. The reaction–diffusion path runs on the CPU. The
+two 3D examples (`capillary_o2.phys`, `hot_sphere_3d.phys`) check but are not
+lowered.
 
 ## Status
 
-- `physis check` accepts all three reference examples:
+- `physis check` accepts all four reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
-  `examples/tissue_oxygen_2d.phys` (`ok: 9 items`) and
-  `examples/capillary_o2.phys` (`ok: 8 items`). It checks names, units,
+  `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
+  `examples/capillary_o2.phys` (`ok: 8 items`) and
+  `examples/hot_sphere_3d.phys` (`ok: 12 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
-- `physis run examples/hot_sphere_2d.phys --backend cpu` advances a 160×160
-  advection–diffusion grid over 5.0 simulated seconds in 3 local-CFL steps,
-  reports zero relative energy and mass drift, and ends at 598.1600054702662 K
-  in the sphere and 293.15344989984897 K in the water. The same run with
-  `--backend gpu` dispatches the thermal step to Metal.
+- `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
+  flow and thermal solve: an 80×80 grid over 5.0 simulated seconds in 51
+  local-CFL steps. Momentum is integrated with Boussinesq buoyancy, Brinkman
+  no-slip on the body and a pressure projection, and the energy equation is
+  advected by the projected velocity. The run reports zero relative energy and
+  mass drift and ends at 598.9964007489493 K in the sphere and
+  293.151736681535 K in the water, with the plume reaching
+  0.0008047103805385288 m/s above the body. `--backend gpu` on this module
+  prints a note and continues on the CPU, because the GPU implements the
+  pure thermal step only.
 - `physis run examples/tissue_oxygen_2d.phys` runs the reaction–diffusion path
   on the CPU: a 31×31 grid, 171 steps over 20.0 simulated seconds after 3942
   steady-state warm-up steps, with `1.4963694108381566e-9 mol` of O₂ supplied
   through the capillary wall and `1.496369331101071e-9 mol` consumed by
   respiration.
-- `capillary_o2.phys` checks but is outside the current run subset: it is a 3D
-  `SoftVolume3D` module, and `physis run` lowers only 2D `Volume2D` domains.
+- `capillary_o2.phys` and `hot_sphere_3d.phys` check but are outside the
+  current run subset: they declare `SoftVolume3D` and `Volume3D` domains, and
+  `physis run` lowers only 2D `Volume2D` domains.
 - The Metal backend in `physis-gpu` measures **2.6e9 cell updates/s** on an
   Apple M4 Max (40-core GPU), 512×512, 100 iterations after warm-up
   ([ADR 0006](docs/adr/0006-gpu-compute-model.md)). Its double-single path costs
   1.30–1.56× the plain `f32` throughput for roughly `1e-13` accuracy.
 - `physis-reaction` implements mass-action, Michaelis–Menten and Arrhenius rate
-  laws, RK4 and stochastic solvers, and a 1D continuum bridge with a capillary
-  wall. `physis run` uses its Michaelis–Menten network for the 2D tissue
-  example.
-- `cargo test --workspace` passes **407 tests**. `cargo fmt --all --check` and
-  `cargo clippy --workspace --all-targets -- -D warnings` are clean.
+  laws, RK4 and stochastic solvers, a spatial Gillespie solver on
+  `physis-space` bricks with finite-permeability walls, and a 1D continuum
+  bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
+  example, with the wall held at the reservoir concentration.
+- `cargo test --workspace` passes **522 tests**. `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
+  `cargo run -p xtask -- bench --check` reports every metric inside its band.
+- `physis-mpm` implements 3D material point method with neo-Hookean
+  elasticity, quadratic B-spline transfer and scalar damage with fracture
+  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md));
+  `physis-surrogate` implements one conservation-bounded learned coarse step
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)). Neither is reachable from
+  `physis run`.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
+
+## What changed most recently
+
+2026-12-23: the default `physis run` for `hot_sphere_2d.phys` is now the
+coupled flow path — momentum, buoyancy, immersed no-slip and pressure
+projection are integrated each step, which moves the report from a 160×160
+conduction grid at 598.1600 K to an 80×80 coupled grid at 598.9964 K with plume
+metrics; the same day added n-bucket time stepping (2–4 buckets) with a
+refinement trigger in `physis-space`, brick split/merge with conservative
+reflux, a finite-permeability wall in the spatial reaction solver, MPM damage
+and fracture energy, a conservation-bounded learned surrogate, an
+unsteady zoom runtime, an FFI host path that emits exactly the CLI's JSON, and
+the `xtask bench` baseline guard now wired into CI.
 
 ## 30-second check
 
@@ -64,59 +95,69 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## What this is not yet
 
-`physis run` is not a general physics engine. It has two lowered paths:
+`physis run` is not a general physics engine. It has three lowered paths:
 
-- a 2D conjugate-heat path with one `Volume2D` domain, one circular rigid body,
-  fluid and solid thermal laws, and a temperature-continuity interface;
+- a coupled 2D incompressible-flow and thermal path with one `Volume2D`
+  domain, one circular rigid body, a fluid momentum law, fluid and solid
+  thermal laws, and a temperature-continuity interface, split each step into
+  momentum prediction, Brinkman penalization, pressure projection and energy
+  advection–diffusion;
+- a conduction-only 2D thermal path for the same geometry when no momentum law
+  is declared; this is the only path the GPU backend implements;
 - a 2D reaction–diffusion path with one `Volume2D` tissue domain, one
   Michaelis–Menten reaction consuming one substrate, a reservoir field, and a
   permeable-wall couple.
 
-Momentum and body motion stay fixed in the thermal run, `refine`/`sleep`/`target`
-are advisory notes, and the GPU covers the thermal step only. Reaction runs are
-CPU-only: `--backend gpu` on a reaction module prints a note and keeps the CPU
-solver. 3D and tiled execution are implemented in the library crates but are
-not reachable from the CLI, and extra bodies, populations, unsupported
-interfaces and the 3D model are rejected with status `2`. The precise list,
-with the commands used to verify it, is in
+Body motion stays fixed, `refine`/`sleep`/`target` are advisory notes, and the
+GPU covers the pure thermal step only. Reaction runs are CPU-only, and so are
+coupled thermal–flow runs: `--backend gpu` prints a note and keeps the CPU
+solver. 3D, tiled and MPM execution are implemented in the library crates but
+are not reachable from the CLI, and extra bodies, populations, unsupported
+interfaces, `surrogate` solve clauses and the 3D models are rejected with
+status `2`. The precise list, with the commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#runtime-limits). Semantic
 diagnostics also name a declaration rather than a source span because the AST
 does not retain spans.
 
 ## Documentation
 
-- [Quickstart](docs/quickstart.md): toolchain, all three checks, a real thermal
-  run report, the reaction example, and a minimal checking module.
+- [Quickstart](docs/quickstart.md): toolchain, every example check, the full
+  coupled-run report, the reaction example, and a minimal checking module.
 - [Language reference](docs/language-reference.md): declarations, expressions,
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the three reference programs and the C
+- [Examples](examples/README.md): the four reference programs and the C
   embedding example.
+- [Architecture](docs/architecture.md): the crate map, the three lowered paths,
+  the conservation story and the not-wired table.
 
-Every ` ```phys ` block in the reference, quickstart, and example documentation,
-all three example programs, and the documented check/run output are exercised by
-`crates/physis-cli/tests/docs_snippets.rs`, so the documentation cannot drift
-from the parser, checker or CLI without a test failure.
+Every ` ```phys ` block in the reference, quickstart, architecture and example
+documentation, all four example programs, and the documented check/run output
+are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
+documentation cannot drift from the parser, checker or CLI without a test
+failure.
 
 ## Crates
 
-Eleven library crates plus the CLI:
+Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 
 | Crate | Role |
 | --- | --- |
 | `physis-core` | Exact rational dimensions, units, and quantities; no dependencies |
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
-| `physis-discir` | CPU finite-volume advection–diffusion (2D, 3D and tiled) with compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil and double-single transport step; supplies the thermal step for `physis run --backend gpu` |
-| `physis-space` | Sparse Morton-ordered bricks, local time schedule, sleep/wake |
-| `physis-reaction` | Rate laws, RK4 and stochastic solvers, 1D reaction–diffusion bridge; supplies the tissue network for `physis run` |
-| `physis-scale` | Cell upscaling, effective-tensor bounds, and on-demand zoom |
-| `physis-io` | VTK `.vti` and PNG field export |
-| `physis-ffi` | C ABI and Python host embedding; check-and-run entry points |
-| `physis-mpm` | 3D material point method for large-deformation soft bodies |
+| `physis-discir` | CPU finite-volume advection–diffusion (2D, 3D, tiled), coupled incompressible flow, local CFL control and compensated conservation accounting |
+| `physis-gpu` | `wgpu`/Metal dense stencil and double-single transport step; supplies the pure thermal step for `physis run --backend gpu` |
+| `physis-space` | Sparse Morton-ordered bricks, 2–4 bucket local time schedule, sleep/wake, refinement trigger, and split/merge with conservative reflux |
+| `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA with permeable walls, 1D reaction–diffusion bridge; supplies the tissue network for `physis run` |
+| `physis-scale` | Cell upscaling, effective-tensor bounds, on-demand zoom and an unsteady zoom runtime |
+| `physis-io` | VTK `.vti` and `.pvd` series plus PNG field export |
+| `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file` entry points that emit the CLI's JSON |
+| `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
+| `physis-surrogate` | Conservation-bounded learned coarse step: spectral operator, regime check and per-step audit |
 | `physis-cli` | The `physis` driver (`check`, `fmt`, `run`) |
+| `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
 ## Development checks
 
@@ -125,7 +166,10 @@ cargo build --workspace
 cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo run --release -p xtask -- bench --check
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
-clippy), and CI runs the format, clippy, and test commands on macOS and Ubuntu.
+clippy). CI runs the format, clippy and test commands on macOS, Ubuntu and
+Windows, and the benchmark baseline check on macOS, where the GPU timing is
+meaningful.

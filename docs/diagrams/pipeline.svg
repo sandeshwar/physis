@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 400" width="720" height="400" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 460" width="720" height="460" role="img" aria-labelledby="title desc">
   <title id="title">Physis pipeline from source to report</title>
-  <desc id="desc">A .phys file goes through physis-syntax, physis-physir and physis-cli lowering, then to the CPU finite-volume solver, the GPU double-single kernels or the reaction solver, and out as a report. Side systems are drawn dashed because they are not on the physis run path.</desc>
+  <desc id="desc">A .phys file goes through physis-syntax, physis-physir and physis-cli lowering, then to one of three configurations: the coupled flow and thermal step on the CPU, the pure thermal step on the CPU or GPU, or the reaction solver on the CPU, and out as a report. Side systems are drawn dashed because no physis run path executes them.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
@@ -41,17 +41,17 @@
   <path class="arw" d="M447 62 V88 L122 88 V96"/>
   <path class="arw" d="M447 62 V96"/>
   <path class="arw" d="M447 62 V88 L532 88 V96"/>
-  <text class="lbl" x="250" y="84">Config::Thermal</text>
+  <text class="lbl" x="150" y="84">Config::Flow / Thermal</text>
   <text class="lbl" x="452" y="84">Config::Reaction</text>
 
   <rect class="box" x="8" y="96" width="206" height="54" rx="5"/>
   <text class="t" x="18" y="114">physis-discir</text>
-  <text class="s" x="18" y="129">CPU finite volume · local CFL · Kahan</text>
-  <text class="s" x="18" y="143">thermal and reaction steps</text>
+  <text class="s" x="18" y="129">CPU finite volume · flow · local CFL</text>
+  <text class="s" x="18" y="143">coupled flow, thermal and reaction steps</text>
 
   <rect class="box" x="234" y="96" width="190" height="54" rx="5"/>
   <text class="t" x="244" y="114">physis-gpu</text>
-  <text class="s" x="244" y="129">double-single transport</text>
+  <text class="s" x="244" y="129">double-single transport · thermal only</text>
   <text class="s" x="244" y="143">5 WGSL kernels · host census</text>
 
   <rect class="box" x="444" y="96" width="268" height="54" rx="5"/>
@@ -66,17 +66,17 @@
   <text class="t" x="270" y="196">report</text>
   <text class="s" x="270" y="210">stdout or --json</text>
 
-  <text class="cap" x="8" y="248">side systems — dashed: attached in the workspace, not on the physis run path</text>
+  <text class="cap" x="8" y="248">side systems — dashed: attached in the workspace, none executed by a physis run path</text>
 
   <rect class="side" x="8" y="260" width="166" height="58" rx="5"/>
   <text class="t" x="18" y="277">physis-space</text>
-  <text class="s" x="18" y="292">Morton bricks · schedule</text>
-  <text class="s" x="18" y="305">sleep/wake · own advection</text>
+  <text class="s" x="18" y="292">Morton bricks · 2–4 buckets</text>
+  <text class="s" x="18" y="305">split/merge + reflux</text>
 
   <rect class="side" x="186" y="260" width="166" height="58" rx="5"/>
   <text class="t" x="196" y="277">physis-scale</text>
   <text class="s" x="196" y="292">upscaled tensors · bounds</text>
-  <text class="s" x="196" y="305">zoom on space bricks</text>
+  <text class="s" x="196" y="305">zoom · unsteady runtime</text>
 
   <rect class="side" x="364" y="260" width="150" height="58" rx="5"/>
   <text class="t" x="374" y="277">physis-io</text>
@@ -85,9 +85,25 @@
 
   <rect class="side" x="526" y="260" width="186" height="58" rx="5"/>
   <text class="t" x="536" y="277">physis-ffi</text>
-  <text class="s" x="536" y="292">C ABI: check · run_file</text>
+  <text class="s" x="536" y="292">C ABI, CPU-only host path</text>
   <text class="s" x="536" y="305">compiles cli lower+simulate</text>
 
-  <text class="cap" x="8" y="340">Not drawn: physis-core (rational dimensions and units) is linked into every stage.</text>
-  <text class="cap" x="8" y="356">physis-io and physis-ffi are workspace crates; physis-cli does not depend on them.</text>
+  <rect class="side" x="8" y="328" width="166" height="58" rx="5"/>
+  <text class="t" x="18" y="345">physis-mpm</text>
+  <text class="s" x="18" y="360">3D material points · APIC</text>
+  <text class="s" x="18" y="373">damage + fracture energy</text>
+
+  <rect class="side" x="186" y="328" width="166" height="58" rx="5"/>
+  <text class="t" x="196" y="345">physis-surrogate</text>
+  <text class="s" x="196" y="360">learned coarse step</text>
+  <text class="s" x="196" y="373">conservation guard</text>
+
+  <rect class="side" x="364" y="328" width="150" height="58" rx="5"/>
+  <text class="t" x="374" y="345">xtask</text>
+  <text class="s" x="374" y="360">bench --check</text>
+  <text class="s" x="374" y="373">baseline guard</text>
+
+  <text class="cap" x="8" y="408">Not drawn: physis-core (rational dimensions and units) is linked into every stage.</text>
+  <text class="cap" x="8" y="424">physis-space is compiled into the CLI through discir's tiled module and reaction's spatial</text>
+  <text class="cap" x="8" y="440">solver, but no CLI code constructs its types; the run steps one uniform grid.</text>
 </svg>

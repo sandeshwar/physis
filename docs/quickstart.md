@@ -29,7 +29,7 @@ cargo build -p physis-cli
 The binary is `./target/debug/physis`. The rest of this page invokes it
 directly; replace that path with an installed `physis` if you have one.
 
-## 3. Check all three reference examples
+## 3. Check every reference example
 
 <!-- quickstart-check-output: docs_snippets.rs compares the ok lines -->
 
@@ -40,13 +40,16 @@ $ ./target/debug/physis check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
+$ ./target/debug/physis check examples/hot_sphere_3d.phys
+ok: 12 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
 errors. It checked names, units, dimensions, topological forms, frames,
 `conserves` claims, reaction stoichiometry, and the `couple` and `solve`
 interfaces. It does not mean the module can be simulated: `capillary_o2.phys`
-checks clean but is a 3D module outside the current `physis run` subset.
+and `hot_sphere_3d.phys` check clean but are 3D modules outside the current
+`physis run` subset.
 
 A semantic mistake instead prints one line per diagnostic and exits `1`:
 
@@ -61,10 +64,14 @@ broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
 ./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu
 ```
 
-`--backend` accepts `auto` (the default: the GPU when an adapter exists, the CPU
-with a printed note otherwise), `cpu`, or `gpu` (which fails with exit code 3
-when no adapter exists). The GPU runs the thermal step only. The report below
-pins the CPU reference solver so it is reproducible on every machine.
+`--backend` accepts `auto` (the default), `cpu`, or `gpu` (which fails with
+exit code 3 when no adapter exists). The hot-sphere module declares a momentum
+law, so `physis run` lowers it to the coupled flow path, which is CPU-only
+today: with an adapter present, `auto` and `gpu` both print a note saying the
+GPU covers the pure thermal step only, and the coupled solve continues on the
+CPU. The GPU step runs for a conduction-only module (one with thermal laws and
+no momentum law). The report below pins the CPU reference solver so it is
+reproducible on every machine.
 
 The advisory `note:` lines go to stderr and the report goes to stdout. Together
 they look like this on this machine:
@@ -102,7 +109,7 @@ mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
 sphere mean temperature: 598.9964007489493 K
 water mean temperature: 293.151736681535 K
-elapsed: 8.747465833 s
+elapsed: 8.812767333 s
 ```
 
 The `elapsed` line is wall-clock time for parse, check, lowering and stepping,
@@ -150,9 +157,11 @@ and compares everything else.
 - `sphere mean temperature` and `water mean temperature` are the volume means of
   the two phases at the end of the horizon.
 - Every `note:` line names something the run accepted but did not integrate:
-  momentum and rigid-body motion, interface traction, refinement, sleep/wake,
-  the accelerator target, the unused pressure field, and the structural mass
-  argument. Notes are advisory and do not change the exit status.
+  rigid-body motion, interface traction, refinement, sleep/wake, the
+  accelerator target, the unused pressure field, and the structural mass
+  argument. The momentum, buoyancy, no-slip and operator-split notes are there
+  to state what *is* integrated, because those were notes-only in earlier
+  revisions. Notes are advisory and do not change the exit status.
 
 For machine-readable output, add `--json`. To stop early, add `--steps 1`; the
 report then shows `steps: 1` and a shorter simulated time. To override the grid
@@ -181,9 +190,9 @@ Reaction runs stay on the CPU. Asking for `--backend gpu` prints `note: the GPU
 backend covers the thermal step only; the reaction solve continues on the CPU
 backend` and the solve still runs there.
 
-The third example, `capillary_o2.phys`, is a 3D `SoftVolume3D` module. It checks
-clean but `physis run` exits `2` because CLI lowering supports only 2D
-`Volume2D` domains.
+The two 3D examples, `capillary_o2.phys` and `hot_sphere_3d.phys`, check clean
+but `physis run` exits `2` because CLI lowering supports only 2D `Volume2D`
+domains (`SoftVolume3D` and `Volume3D` are rejected).
 
 ## 5. Write a minimal module that checks clean
 
@@ -220,7 +229,9 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the three reference programs and the C
+- [Examples](../examples/README.md) for the four reference programs and the C
   embedding example.
+- [Architecture](architecture.md) for the crate map, the three lowered paths
+  and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the thermal step.

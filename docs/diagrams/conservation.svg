@@ -39,7 +39,7 @@
   <text class="t" x="18" y="170">physis-cli</text>
   <text class="n" x="18" y="184">lowering</text>
   <text class="n" x="148" y="164">Material mass is fixed once: V · (n_solid·rho_solid + n_fluid·rho_fluid).</text>
-  <text class="n" x="148" y="177">Momentum and body motion are notes, not equations, in the thermal config.</text>
+  <text class="n" x="148" y="177">Momentum is integrated in the flow config; body motion is a note in both configs.</text>
   <rect class="chip" x="592" y="164" width="112" height="16" rx="8"/>
   <text class="c" x="600" y="175">by construction</text>
 
