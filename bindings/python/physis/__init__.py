@@ -147,7 +147,11 @@ def check(source) -> list[str]:
 
 
 def run_file(path) -> dict:
-    """Run the module at ``path`` and return the ``physis run --json`` report."""
+    """Run the module at ``path`` and return the ``physis run --json`` report.
+
+    The host path always runs the reference CPU solver, so ``report["backend"]``
+    is ``"cpu"`` even when ``physis run`` would default to a GPU.
+    """
     encoded = os.fsencode(path)
     # The report carries `elapsed_seconds`, so its length can differ between the
     # size query and the real call. Retry if the buffer was just short.

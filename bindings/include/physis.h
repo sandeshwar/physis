@@ -84,6 +84,9 @@ void physis_diagnostics_free(physis_diagnostics *diagnostics);
  * Runs the module at `path` and writes the same JSON object that
  * `physis run --json` prints into `json_out`.
  *
+ * The host path always runs the reference CPU solver, so the report's
+ * `backend` field reads "cpu" even when `physis run` would default to a GPU.
+ *
  * `*json_len` is the capacity of `json_out` in bytes on entry and the required
  * size in bytes on return; both counts include the terminating NUL. To query
  * the size, pass json_out = NULL and *json_len = 0: the call writes the
