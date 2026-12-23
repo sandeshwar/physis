@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::calculus::{Form, Scope, Statics};
+use crate::check::geometry::{DomainBox, box_attribute, coordinate_unit, domain_space, parse_box};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 use physis_core::{Dimension, parse_unit};
 use physis_syntax::ast::{
@@ -47,6 +48,8 @@ pub(crate) struct FieldSite {
 pub(crate) struct World {
     /// Declared domains.
     pub(crate) domains: BTreeSet<String>,
+    /// Well-formed `box:` attributes, by domain name.
+    pub(crate) boxes: BTreeMap<String, DomainBox>,
     /// Declared materials.
     pub(crate) materials: BTreeSet<String>,
     /// Declared rigid or soft bodies.
@@ -70,6 +73,7 @@ impl World {
     pub(crate) fn from_items(items: &[Item]) -> Self {
         let mut world = World {
             domains: BTreeSet::new(),
+            boxes: BTreeMap::new(),
             materials: BTreeSet::new(),
             bodies: BTreeSet::new(),
             populations: BTreeSet::new(),
@@ -83,6 +87,7 @@ impl World {
             match item {
                 Item::Domain(domain) => {
                     world.domains.insert(domain.name.clone());
+                    world.declare_domain_box(domain);
                 }
                 Item::Material(material) => {
                     world.materials.insert(material.name.clone());
@@ -111,6 +116,25 @@ impl World {
             }
         }
         world
+    }
+
+    /// Indexes a domain's `box:` attribute when both the type name and the box
+    /// are well formed. Malformed boxes are reported by [`super::balance`].
+    fn declare_domain_box(&mut self, domain: &physis_syntax::ast::Domain) {
+        let Some(space) = domain_space(&domain.ty.name) else {
+            return;
+        };
+        let Some(value) = box_attribute(domain) else {
+            return;
+        };
+        if let Ok(found) = parse_box(value, space, &coordinate_unit(domain)) {
+            self.boxes.insert(domain.name.clone(), found);
+        }
+    }
+
+    /// Every declared box, in domain name order.
+    pub(crate) fn boxes(&self) -> impl Iterator<Item = (&String, &DomainBox)> {
+        self.boxes.iter()
     }
 
     /// Whether `name` denotes a domain or a body, both of which may appear in

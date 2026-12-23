@@ -1,10 +1,14 @@
 //! Dimensional balance, frame and topological-form checks for declarations.
 
-use physis_core::parse_unit;
-use physis_syntax::ast::{Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
+use physis_core::{Base, Dimension, parse_unit};
+use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
 use crate::calculus::{Equation, Term, check_equation, check_forms, check_frames, divergence_form};
 use crate::check::conservation::check_conservation;
+use crate::check::geometry::{
+    BoxError, DimensionConflict, body_property, body_shape, box_attribute, coordinate_unit,
+    domain_space, length_components, length_value, named_argument, parse_box, shape_space,
+};
 use crate::check::world::{
     World, domain_names, error, expressions_identifiers, form_of, removed_names,
     statics_from_type_ref,
@@ -38,6 +42,199 @@ pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnosti
                 format!("domain attribute references unknown parameter `{name}`"),
             ));
         }
+    }
+    check_domain_geometry(&domain.name, domain, &mut diagnostics);
+    diagnostics
+}
+
+/// Checks a domain's type name and its `box:` attribute.
+fn check_domain_geometry(
+    declaration: &str,
+    domain: &Domain,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let Some(space) = domain_space(&domain.ty.name) else {
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::UnknownGeometryType {
+                name: domain.ty.name.clone(),
+            },
+            format!(
+                "domain `{declaration}` has unknown geometry type `{}`; expected a `Volume2D`, `Volume3D`, `SoftVolume2D`, `SoftVolume3D`, `TubeNetwork2D` or `TubeNetwork3D` domain",
+                domain.ty.name
+            ),
+        ));
+        return;
+    };
+    let Some(value) = box_attribute(domain) else {
+        return;
+    };
+    let coordinate = coordinate_unit(domain);
+    match parse_box(value, space, &coordinate) {
+        Ok(found) => {
+            if !coordinate.dimension().is_dimensionless() && found.dimension != *coordinate.dimension()
+            {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch {
+                        left: *coordinate.dimension(),
+                        right: found.dimension,
+                    },
+                    format!(
+                        "the box of `{declaration}` spans `{}` but a `{}` domain coordinates in `{}`",
+                        found.dimension,
+                        domain.ty.name,
+                        coordinate.dimension()
+                    ),
+                ));
+            }
+        }
+        Err(BoxError::Arity { expected, found }) => diagnostics.push(error(
+            declaration,
+            DiagnosticKind::DomainBoxArity {
+                domain: declaration.to_string(),
+                expected,
+                found,
+            },
+            format!(
+                "domain `{declaration}` is {} (`{}`) but its box has {found} component(s); a {} box needs {expected}",
+                space.label(),
+                domain.ty.name,
+                space.label()
+            ),
+        )),
+        Err(BoxError::DimensionMismatch(conflict)) => {
+            let DimensionConflict { left, right } = *conflict;
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::DimensionMismatch { left, right },
+                format!("the box of `{declaration}` mixes `{left}` and `{right}` components"),
+            ));
+        }
+        Err(BoxError::NotRange) => diagnostics.push(error(
+            declaration,
+            DiagnosticKind::TopologicalForm {
+                detail: format!(
+                    "the box of `{declaration}` must be a tuple of `lo..hi` ranges"
+                ),
+            },
+            format!(
+                "the box of `{declaration}` must be a tuple of `lo..hi` ranges"
+            ),
+        )),
+        Err(BoxError::UnknownUnit(unit)) => diagnostics.push(error(
+            declaration,
+            DiagnosticKind::UnitNotParseable { unit: unit.clone() },
+            format!("the box of `{declaration}` has an unparseable unit `{unit}`"),
+        )),
+    }
+}
+
+/// Checks that a body's shape is a known one and that its region stays inside
+/// the box of every domain that bounds the same space.
+pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let Some((shape, args)) = body_shape(body) else {
+        return diagnostics;
+    };
+    let Some(space) = shape_space(shape) else {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::UnknownGeometryType {
+                name: shape.to_string(),
+            },
+            format!("body `{}` has unknown shape type `{shape}`", body.name),
+        ));
+        return diagnostics;
+    };
+    let Some(radius_expr) = named_argument(args, "radius") else {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::MissingShapeArgument {
+                body: body.name.clone(),
+                shape: shape.to_string(),
+                argument: "radius".to_string(),
+            },
+            format!(
+                "`{shape}` in body `{}` needs a `radius` argument",
+                body.name
+            ),
+        ));
+        return diagnostics;
+    };
+    let Some(radius) = length_value(radius_expr) else {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::DimensionMismatch {
+                left: Dimension::base(Base::Length),
+                right: Dimension::dimensionless(),
+            },
+            format!(
+                "`{shape}(radius: …)` in body `{}` must be a length",
+                body.name
+            ),
+        ));
+        return diagnostics;
+    };
+    let Some(pos) = body_property(body, "pos") else {
+        return diagnostics;
+    };
+    let Some(center) = length_components(pos) else {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::Dimensional {
+                detail: format!("`pos` of body `{}` is not a length vector", body.name),
+            },
+            format!("`pos` of body `{}` is not a length vector", body.name),
+        ));
+        return diagnostics;
+    };
+    if center.len() != space.components() {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::ShapeArity {
+                body: body.name.clone(),
+                shape: shape.to_string(),
+                expected: space.components(),
+                found: center.len(),
+            },
+            format!(
+                "`pos` of body `{}` has {} component(s) but `{shape}` needs {}",
+                body.name,
+                center.len(),
+                space.components()
+            ),
+        ));
+        return diagnostics;
+    }
+    for (domain, bounds) in world.boxes() {
+        if bounds.space != space || bounds.contains_sphere(&center, radius) {
+            continue;
+        }
+        let spans = bounds
+            .lo
+            .iter()
+            .zip(&bounds.hi)
+            .map(|(lo, hi)| format!("{lo}..{hi}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let center = center
+            .iter()
+            .map(|value| format!("{value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::BodyOutsideDomain {
+                body: body.name.clone(),
+                domain: domain.clone(),
+            },
+            format!(
+                "body `{}` does not fit inside the box of domain `{domain}`: `{shape}` (radius {radius} m) at ({center}) m escapes the {} box ({spans})",
+                body.name,
+                bounds.space.label()
+            ),
+        ));
     }
     diagnostics
 }

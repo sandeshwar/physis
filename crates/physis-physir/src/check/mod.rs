@@ -18,6 +18,7 @@
 
 mod balance;
 mod conservation;
+mod geometry;
 mod interface;
 mod stoichiometry;
 mod world;
@@ -138,6 +139,47 @@ pub enum DiagnosticKind {
         /// The name as written.
         name: String,
     },
+    /// A domain type or body shape name is not a known geometry.
+    UnknownGeometryType {
+        /// The name as written.
+        name: String,
+    },
+    /// A `box:` attribute does not have one range per space dimension.
+    DomainBoxArity {
+        /// The domain whose box is malformed.
+        domain: String,
+        /// How many components its type needs.
+        expected: usize,
+        /// How many the attribute has.
+        found: usize,
+    },
+    /// A body shape call does not have one coordinate per space dimension.
+    ShapeArity {
+        /// The body whose shape is malformed.
+        body: String,
+        /// The shape type name.
+        shape: String,
+        /// How many coordinates the shape needs.
+        expected: usize,
+        /// How many it has.
+        found: usize,
+    },
+    /// A body shape call omits a required argument.
+    MissingShapeArgument {
+        /// The body whose shape is incomplete.
+        body: String,
+        /// The shape type name.
+        shape: String,
+        /// The missing argument name.
+        argument: String,
+    },
+    /// A body's shape region is not contained in a domain's box.
+    BodyOutsideDomain {
+        /// The body that escapes.
+        body: String,
+        /// The domain whose box it escapes.
+        domain: String,
+    },
 }
 
 /// A checker diagnostic with its declaration name and typed category.
@@ -206,6 +248,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Body(body) => {
                 diagnostics.extend(balance::check_body(&world, &body.name, &body.entries));
+                diagnostics.extend(balance::check_body_geometry(&world, body));
             }
             Item::Population(population) => {
                 diagnostics.extend(balance::check_body(
