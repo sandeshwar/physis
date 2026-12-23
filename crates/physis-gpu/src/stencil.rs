@@ -1,8 +1,10 @@
 //! 2D five-point stencil: WGSL kernel, GPU runner and CPU reference.
 
-use std::sync::mpsc;
-
+use crate::audit::{AuditedStencil, DriftReport, run_audit};
 use crate::device::{Device, GpuError};
+use crate::support::{
+    check_grid, field_buffer, params_buffer, read_back, storage_entry, uniform_entry,
+};
 
 /// Diffusivity used by both the GPU kernel and the CPU reference.
 pub const STENCIL_ALPHA: f32 = 0.1;
@@ -11,6 +13,38 @@ pub const STENCIL_ALPHA: f32 = 0.1;
 const WORKGROUP: u32 = 8;
 
 const KERNEL: &str = include_str!("kernel.wgsl");
+
+/// Boundary condition applied through the one-cell halo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Boundary {
+    /// Halo cells stay zero, so the field leaks out of the domain.
+    #[default]
+    Dirichlet,
+    /// Ghost cells mirror the adjacent interior cell. The discrete sum is then
+    /// exactly conserved, which makes it the right mode for a drift audit.
+    Reflective,
+}
+
+impl Boundary {
+    /// Numeric code shared with the WGSL kernels.
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Dirichlet => 0,
+            Self::Reflective => 1,
+        }
+    }
+
+    /// Neighbour index for the CPU reference, replicating the kernel's clamp.
+    fn neighbour(self, x: u32, y: u32, dx: i64, dy: i64, grid: Grid) -> u32 {
+        let (mut nx, mut ny) = (i64::from(x) + dx, i64::from(y) + dy);
+        if self == Self::Reflective {
+            nx = nx.clamp(0, i64::from(grid.width) - 1);
+            ny = ny.clamp(0, i64::from(grid.height) - 1);
+        }
+        ((ny + 1) * i64::from(grid.stride()) + (nx + 1)) as u32
+    }
+}
 
 /// A cell-centred 2D grid with a one-cell halo on every side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +106,7 @@ impl Grid {
         (y as usize + 1) * self.stride() as usize + (x as usize + 1)
     }
 
-    fn dispatch_groups(&self) -> (u32, u32) {
+    pub(crate) fn dispatch_groups(&self) -> (u32, u32) {
         (
             self.width.div_ceil(WORKGROUP),
             self.height.div_ceil(WORKGROUP),
@@ -99,12 +133,25 @@ pub fn smooth_field(grid: Grid) -> Vec<f32> {
 /// Runs the identical stencil in `f64` on the CPU.
 ///
 /// The input is the haloed initial field; halo cells stay zero so the
-/// boundary condition matches the GPU kernel.
+/// boundary condition matches the `Dirichlet` GPU kernel.
 #[must_use]
 pub fn cpu_reference(field: &[f32], grid: Grid, iterations: u32) -> Vec<f64> {
+    cpu_reference_with(field, grid, iterations, Boundary::Dirichlet)
+}
+
+/// Runs the stencil in `f64` on the CPU with an explicit boundary condition.
+///
+/// This is the precision oracle used by every GPU accuracy check, not a
+/// fallback executor.
+#[must_use]
+pub fn cpu_reference_with(
+    field: &[f32],
+    grid: Grid,
+    iterations: u32,
+    boundary: Boundary,
+) -> Vec<f64> {
     assert_eq!(field.len(), grid.len(), "field length must match grid");
     let alpha = f64::from(STENCIL_ALPHA);
-    let stride = grid.stride() as usize;
     let mut current: Vec<f64> = field.iter().map(|&v| f64::from(v)).collect();
     let mut next = current.clone();
 
@@ -113,10 +160,44 @@ pub fn cpu_reference(field: &[f32], grid: Grid, iterations: u32) -> Vec<f64> {
             for x in 0..grid.width() {
                 let index = grid.index(x, y);
                 let centre = current[index];
-                let neighbours = current[index - 1]
-                    + current[index + 1]
-                    + current[index - stride]
-                    + current[index + stride];
+                let neighbours = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .iter()
+                    .map(|&(dx, dy)| current[boundary.neighbour(x, y, dx, dy, grid) as usize])
+                    .sum::<f64>();
+                next[index] = centre + alpha * (neighbours - 4.0 * centre);
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+    }
+    current
+}
+
+/// Same as [`cpu_reference_with`] but over an `f64` initial field.
+///
+/// Used to seed the double-single path from a reference-quality field: the
+/// GPU comparison then isolates the kernel's arithmetic from the `f32` rounding
+/// of the initial condition.
+#[must_use]
+pub fn cpu_reference_f64(
+    field: &[f64],
+    grid: Grid,
+    iterations: u32,
+    boundary: Boundary,
+) -> Vec<f64> {
+    assert_eq!(field.len(), grid.len(), "field length must match grid");
+    let alpha = f64::from(STENCIL_ALPHA);
+    let mut current = field.to_vec();
+    let mut next = current.clone();
+
+    for _ in 0..iterations {
+        for y in 0..grid.height() {
+            for x in 0..grid.width() {
+                let index = grid.index(x, y);
+                let centre = current[index];
+                let neighbours = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .iter()
+                    .map(|&(dx, dy)| current[boundary.neighbour(x, y, dx, dy, grid) as usize])
+                    .sum::<f64>();
                 next[index] = centre + alpha * (neighbours - 4.0 * centre);
             }
         }
@@ -147,10 +228,32 @@ pub fn max_relative_error(gpu: &[f32], reference: &[f64], grid: Grid) -> f64 {
     worst
 }
 
+/// Maximum element-wise relative error between two `f64` interior fields.
+#[must_use]
+pub fn max_relative_error_f64(gpu: &[f64], reference: &[f64], grid: Grid) -> f64 {
+    assert_eq!(gpu.len(), grid.len(), "GPU field length must match grid");
+    assert_eq!(
+        reference.len(),
+        grid.len(),
+        "reference field length must match grid"
+    );
+    let mut worst = 0.0_f64;
+    for y in 0..grid.height() {
+        for x in 0..grid.width() {
+            let index = grid.index(x, y);
+            let expected = reference[index];
+            let scale = expected.abs().max(1.0e-6);
+            worst = worst.max((gpu[index] - expected).abs() / scale);
+        }
+    }
+    worst
+}
+
 /// A GPU-resident stencil solver with ping-pong storage buffers.
 pub struct StencilSolver<'a> {
     device: &'a Device,
     grid: Grid,
+    boundary: Boundary,
     pipeline: wgpu::ComputePipeline,
     bind_groups: [wgpu::BindGroup; 2],
     buffers: [wgpu::Buffer; 2],
@@ -158,61 +261,25 @@ pub struct StencilSolver<'a> {
 }
 
 impl<'a> StencilSolver<'a> {
-    /// Compiles the kernel and allocates buffers for `grid`.
+    /// Compiles the kernel and allocates buffers for `grid` with a zero halo.
     pub fn new(device: &'a Device, grid: Grid) -> Result<Self, GpuError> {
-        let limits = device.limits();
-        let buffer_bytes = (grid.len() as u64) * 4;
-        if buffer_bytes > limits.max_storage_buffer_binding_size {
-            return Err(GpuError::LimitExceeded(format!(
-                "field needs {buffer_bytes} bytes but max storage binding is {} bytes",
-                limits.max_storage_buffer_binding_size
-            )));
-        }
-        if buffer_bytes > limits.max_buffer_size {
-            return Err(GpuError::LimitExceeded(format!(
-                "field needs {buffer_bytes} bytes but max buffer size is {} bytes",
-                limits.max_buffer_size
-            )));
-        }
-        let (groups_x, groups_y) = grid.dispatch_groups();
-        let max_groups = limits.max_compute_workgroups_per_dimension;
-        if groups_x > max_groups || groups_y > max_groups {
-            return Err(GpuError::LimitExceeded(format!(
-                "dispatch of {groups_x}x{groups_y} workgroups exceeds {max_groups} per axis"
-            )));
-        }
+        Self::with_boundary(device, grid, Boundary::Dirichlet)
+    }
+
+    /// Compiles the kernel and allocates buffers for `grid`.
+    pub fn with_boundary(
+        device: &'a Device,
+        grid: Grid,
+        boundary: Boundary,
+    ) -> Result<Self, GpuError> {
+        check_grid(device, grid, 2)?;
 
         let wgpu_device = device.wgpu_device();
-        let usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
         let buffers = [
-            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("physis stencil A"),
-                size: buffer_bytes,
-                usage,
-                mapped_at_creation: false,
-            }),
-            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("physis stencil B"),
-                size: buffer_bytes,
-                usage,
-                mapped_at_creation: false,
-            }),
+            field_buffer(device, "physis stencil A", grid),
+            field_buffer(device, "physis stencil B", grid),
         ];
-
-        let mut params_data = [0_u8; 16];
-        params_data[0..4].copy_from_slice(&grid.width().to_le_bytes());
-        params_data[4..8].copy_from_slice(&grid.height().to_le_bytes());
-        params_data[8..12].copy_from_slice(&grid.stride().to_le_bytes());
-        params_data[12..16].copy_from_slice(&STENCIL_ALPHA.to_le_bytes());
-        let params = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis stencil params"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        device.queue().write_buffer(&params, 0, &params_data);
+        let params = params_buffer(device, "physis stencil params", grid, boundary);
 
         let layout = wgpu_device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("physis stencil bind group layout"),
@@ -269,6 +336,7 @@ impl<'a> StencilSolver<'a> {
         Ok(Self {
             device,
             grid,
+            boundary,
             pipeline,
             bind_groups,
             buffers,
@@ -280,6 +348,12 @@ impl<'a> StencilSolver<'a> {
     #[must_use]
     pub fn grid(&self) -> Grid {
         self.grid
+    }
+
+    /// The boundary condition applied at the halo.
+    #[must_use]
+    pub fn boundary(&self) -> Boundary {
+        self.boundary
     }
 
     /// Uploads a haloed initial field into both ping-pong buffers.
@@ -329,72 +403,29 @@ impl<'a> StencilSolver<'a> {
 
     /// Copies the current field back to the host.
     pub fn read(&self) -> Result<Vec<f32>, GpuError> {
-        let buffer = &self.buffers[self.current];
-        let byte_len = (self.grid.len() as u64) * 4;
-        let staging = self
-            .device
-            .wgpu_device()
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("physis stencil readback"),
-                size: byte_len,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        let mut encoder =
-            self.device
-                .wgpu_device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("physis stencil readback encoder"),
-                });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, byte_len);
-        self.device.queue().submit(Some(encoder.finish()));
+        read_back(
+            self.device,
+            &self.buffers[self.current],
+            (self.grid.len() as u64) * 4,
+        )
+    }
 
-        let slice = staging.slice(..);
-        let (sender, receiver) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        self.device.wait()?;
-        receiver
-            .recv()
-            .map_err(|err| GpuError::Readback(err.to_string()))?
-            .map_err(|err| GpuError::Readback(err.to_string()))?;
-
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|err| GpuError::Readback(err.to_string()))?;
-        let field = mapped
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect();
-        drop(mapped);
-        staging.unmap();
-        Ok(field)
+    /// Advances `steps`, reading back every `bucket_steps` to audit the
+    /// conserved quantity in `f64` on the host.
+    ///
+    /// Only meaningful with [`Boundary::Reflective`], where the discrete sum is
+    /// exactly conserved and any drift is arithmetic error.
+    pub fn run_audited(&mut self, steps: u32, bucket_steps: u32) -> Result<DriftReport, GpuError> {
+        run_audit(self, self.grid, steps, bucket_steps)
     }
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(16),
-        },
-        count: None,
+impl AuditedStencil for StencilSolver<'_> {
+    fn audit_step(&mut self, steps: u32) -> Result<(), GpuError> {
+        self.step(steps)
     }
-}
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+    fn audit_field(&self) -> Result<Vec<f64>, GpuError> {
+        Ok(self.read()?.into_iter().map(f64::from).collect())
     }
 }
