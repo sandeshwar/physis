@@ -35,7 +35,7 @@ pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
 };
-pub use transport::{DsTransportSolver, LocalStep, TransportModel};
+pub use transport::{DsTransportSolver, GpuTiming, LocalStep, TransportModel};
 
 /// Entry point for compiling and dispatching kernels on the GPU.
 #[derive(Debug, Default)]
