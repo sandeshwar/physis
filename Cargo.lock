@@ -711,6 +711,8 @@ name = "physis-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "physis-core",
+ "physis-discir",
  "physis-physir",
  "physis-syntax",
 ]

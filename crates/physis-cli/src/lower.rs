@@ -1,0 +1,1252 @@
+//! Lowering from checked PhysIR declarations to the CPU finite-volume solver.
+//!
+//! The reference solver in `physis-discir` can integrate conjugate heat
+//! conduction on a uniform two-dimensional grid. This module maps exactly the
+//! declarations that model supports:
+//!
+//! - a `Volume2D` domain's `box` and `adaptive` range to a [`Grid2D`];
+//! - `material` bindings to [`Material`] through [`physis_core::Quantity`];
+//! - scalar and vector `field` initial values to the initial state;
+//! - a `RigidBody`'s `Circle2D` to a [`Region`];
+//! - the fluid and solid thermal laws to one piecewise
+//!   advection–diffusion model;
+//! - `solve … for <duration>` and `timestep: local_cfl(max_courant: …)` to
+//!   the run horizon and [`CflControl`].
+//!
+//! Everything the numerical core does not integrate — momentum, body motion,
+//! interface tractions, and the `refine`/`sleep`/`target` hints — is reported
+//! as an advisory note instead of being silently replaced by a default.
+//! Declarations outside the supported subset fail with
+//! `error: <declaration>: <what is not supported yet>`.
+
+use std::fmt;
+
+use physis_core::{Quantity, parse_unit};
+use physis_discir::{CflControl, FaceVector2D, Grid2D, HeatCapacity, Material, Region, Scalar2D};
+use physis_syntax::ast::{
+    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law, Member, Solve,
+    SolveClause, Stmt, UnaryOp,
+};
+
+/// How many cells we want across the diameter of a body before accepting a
+/// coarser grid from the adaptive range.
+const BODY_CELLS_ACROSS: f64 = 8.0;
+
+/// A declaration that could not be lowered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerError {
+    /// Name of the declaration at fault.
+    pub declaration: String,
+    /// What about it is not supported or malformed.
+    pub detail: String,
+}
+
+impl LowerError {
+    fn new(declaration: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            declaration: declaration.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.declaration, self.detail)
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+/// A solver configuration built from one checked module.
+#[derive(Debug)]
+pub struct Config {
+    /// Grid the module's domain box is discretised on.
+    pub grid: Grid2D,
+    /// Cells occupied by the rigid body.
+    pub sphere: Region,
+    /// Initial temperature field.
+    pub temperature: Scalar2D,
+    /// Piecewise volumetric heat capacity.
+    pub capacity: HeatCapacity,
+    /// Piecewise thermal diffusivity `k / (rho cp)`.
+    pub diffusivity: Scalar2D,
+    /// Initial velocity used for advection.
+    pub velocity: [f64; 2],
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Total material mass in kg; the thermal solve transports no mass, so the
+    /// total is constant by construction.
+    pub mass: f64,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
+}
+
+impl Config {
+    /// The staggered velocity field used for advection.
+    pub fn velocity_field(&self) -> FaceVector2D {
+        FaceVector2D::uniform(&self.grid, self.velocity)
+    }
+}
+
+/// Lowers a checked module, or explains the first unsupported declaration.
+pub fn lower(items: &[Item]) -> Result<Config, LowerError> {
+    let mut domain: Option<&Domain> = None;
+    let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
+    let mut fields: Vec<&Field> = Vec::new();
+    let mut bodies: Vec<&Body> = Vec::new();
+    let mut laws: Vec<&Law> = Vec::new();
+    let mut couples: Vec<&Couple> = Vec::new();
+    let mut solves: Vec<&Solve> = Vec::new();
+
+    for item in items {
+        match item {
+            Item::Domain(found) => {
+                if domain.replace(found).is_some() {
+                    return Err(LowerError::new(
+                        &found.name,
+                        "multiple domains are not supported yet",
+                    ));
+                }
+            }
+            Item::Material(found) => materials.push(found),
+            Item::Field(found) => fields.push(found),
+            Item::Body(found) => bodies.push(found),
+            Item::Law(found) => laws.push(found),
+            Item::Couple(found) => couples.push(found),
+            Item::Solve(found) => solves.push(found),
+            Item::Species(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "species declarations are not supported yet",
+                ));
+            }
+            Item::Population(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "population declarations are not supported yet",
+                ));
+            }
+            Item::Reaction(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "reaction declarations are not supported yet",
+                ));
+            }
+        }
+    }
+
+    let domain = domain.ok_or_else(|| LowerError::new("module", "a `domain` is required"))?;
+    let solve = *solves
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+    if couples.len() > 1 {
+        return Err(LowerError::new(
+            &couples[1].name,
+            "multiple `couple` blocks are not supported yet",
+        ));
+    }
+
+    let body = *bodies
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `body` is required"))?;
+    if bodies.len() > 1 {
+        return Err(LowerError::new(
+            &bodies[1].name,
+            "multiple bodies are not supported yet",
+        ));
+    }
+
+    let geometry = domain_geometry(domain)?;
+    let body_shape = body_geometry(body)?;
+
+    let mut notes = vec![format!(
+        "body `{}` is held fixed: rigid-body motion is not integrated",
+        body.name
+    )];
+
+    let grid = choose_grid(domain, &geometry, &body_shape)?;
+    let sphere = Region::disk(&grid, body_shape.centre, body_shape.radius);
+    if sphere.is_empty() {
+        return Err(LowerError::new(
+            &body.name,
+            format!(
+                "the body covers no cell of the {}x{} grid chosen from the adaptive range",
+                grid.nx(),
+                grid.ny()
+            ),
+        ));
+    }
+    let fluid = sphere.complement();
+
+    // Classify laws. Energy laws carry the temperature fields; momentum laws
+    // are accepted only as a source for the (fixed) velocity field.
+    let mut fluid_law: Option<&Law> = None;
+    let mut solid_law: Option<&Law> = None;
+    let mut fluid_temperature: Option<&Field> = None;
+    let mut solid_temperature: Option<&Field> = None;
+
+    let body_field_names: Vec<&str> = body
+        .entries
+        .iter()
+        .filter_map(|member| match member {
+            Member::Field(field) => Some(field.name.as_str()),
+            Member::Property(_) => None,
+        })
+        .collect();
+
+    for law in &laws {
+        if law.conserves.iter().any(|quantity| quantity == "energy") {
+            let mut derived = Vec::new();
+            for statement in &law.body {
+                visit_stmt(statement, &mut |expr| {
+                    collect_time_derivative(expr, &mut derived);
+                });
+            }
+            if derived.len() != 1 {
+                return Err(LowerError::new(
+                    &law.name,
+                    "an energy law must evolve exactly one temperature field",
+                ));
+            }
+            let name = &derived[0];
+            if body_field_names.iter().any(|candidate| candidate == name) {
+                if solid_law.is_some() {
+                    return Err(LowerError::new(
+                        &law.name,
+                        "multiple solid thermal laws are not supported yet",
+                    ));
+                }
+                let field = body
+                    .entries
+                    .iter()
+                    .find_map(|member| match member {
+                        Member::Field(field) if &field.name == name => Some(field),
+                        _ => None,
+                    })
+                    .expect("the field name came from the body");
+                check_domain_set(law, &domain.name, &body.name)?;
+                solid_law = Some(law);
+                solid_temperature = Some(field);
+            } else {
+                if fluid_law.is_some() {
+                    return Err(LowerError::new(
+                        &law.name,
+                        "multiple fluid thermal laws are not supported yet",
+                    ));
+                }
+                let field = fields
+                    .iter()
+                    .find(|field| &field.name == name)
+                    .ok_or_else(|| {
+                        LowerError::new(
+                            &law.name,
+                            format!("temperature field `{name}` is not declared"),
+                        )
+                    })?;
+                check_domain_set(law, &domain.name, &body.name)?;
+                fluid_law = Some(law);
+                fluid_temperature = Some(*field);
+            }
+        } else if law
+            .conserves
+            .iter()
+            .any(|quantity| quantity == "momentum" || quantity == "mass")
+        {
+            notes.push(format!(
+                "law `{}`: momentum is held fixed, the thermal solve reads the initial velocity",
+                law.name
+            ));
+        } else {
+            let quantity = law.conserves.first().map_or("nothing", String::as_str);
+            return Err(LowerError::new(
+                &law.name,
+                format!("conserving `{quantity}` is not supported yet"),
+            ));
+        }
+    }
+
+    let (fluid_law, fluid_temperature) = fluid_law
+        .zip(fluid_temperature)
+        .ok_or_else(|| LowerError::new("module", "a fluid thermal `law` is required"))?;
+    let (_, solid_temperature) = solid_law.zip(solid_temperature).ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a thermal law over the body is required (not supported yet otherwise)",
+        )
+    })?;
+
+    let couple = couples.first().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a `couple` declaration is required for the body interface",
+        )
+    })?;
+    check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
+    notes.push(format!(
+        "couple `{}`: interface traction and body motion are not integrated; \
+         temperature continuity is realised by the piecewise material properties",
+        couple.name
+    ));
+
+    let fluid_material_name = fluid_law
+        .params
+        .first()
+        .map(|param| param.ty.name.clone())
+        .ok_or_else(|| {
+            LowerError::new(
+                &fluid_law.name,
+                "a fluid thermal law needs a material parameter (not supported yet)",
+            )
+        })?;
+    let solid_material_name = body.ty.arg.clone().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a body needs a material type argument, e.g. `RigidBody<Steel>`",
+        )
+    })?;
+
+    let fluid_material =
+        build_material(&materials, &fluid_material_name, MaterialRole::Fluid, None)?;
+    let solid_material = build_material(
+        &materials,
+        &solid_material_name,
+        MaterialRole::Solid,
+        Some(fluid_material.reference_temperature()),
+    )?;
+
+    let water_temperature = initial_scalar(fluid_temperature, &domain.name)?;
+    let sphere_temperature = initial_scalar(solid_temperature, &body.name)?;
+
+    let mut temperature = Scalar2D::constant(
+        grid.clone(),
+        physis_discir::Location::Cell,
+        water_temperature,
+    );
+    for (i, j) in sphere.cells() {
+        temperature.set_value(i, j, sphere_temperature);
+    }
+
+    let mut capacity = HeatCapacity::zeroed(&grid);
+    capacity.assign(&sphere, &solid_material);
+    capacity.assign(&fluid, &fluid_material);
+
+    let mut conductivity = Scalar2D::cell(grid.clone());
+    for (i, j) in fluid.cells() {
+        conductivity.set_value(i, j, fluid_material.conductivity());
+    }
+    for (i, j) in sphere.cells() {
+        conductivity.set_value(i, j, solid_material.conductivity());
+    }
+
+    let mut diffusivity = Scalar2D::cell(grid.clone());
+    for (i, j) in grid.iter_cells() {
+        let heat_capacity = capacity.at(i as isize, j as isize);
+        let value = conductivity.value(i as isize, j as isize) / heat_capacity;
+        diffusivity.set_value(i, j, value);
+    }
+
+    let velocity = velocity_field(&fields, &domain.name)?;
+    if velocity != [0.0, 0.0] {
+        notes.push(format!(
+            "advection uses the fixed initial velocity ({velocity:?} m/s); it is not updated by the momentum law"
+        ));
+    }
+
+    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, &body.name)?;
+    notes.extend(solve_notes);
+
+    // Fields that neither phase evolves are carried but not used; say so.
+    let velocity_name = fields
+        .iter()
+        .find(|field| field.ty.name == "Vector")
+        .map(|field| field.name.as_str());
+    for field in &fields {
+        if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
+            notes.push(format!(
+                "field `{}` is not used by the thermal solve",
+                field.name
+            ));
+        }
+    }
+
+    let mass = grid.volume()
+        * (sphere.count() as f64 * solid_material.density()
+            + fluid.count() as f64 * fluid_material.density());
+    notes.push(
+        "mass: the thermal solve transports no mass; the material mass total is constant"
+            .to_string(),
+    );
+
+    Ok(Config {
+        grid,
+        sphere,
+        temperature,
+        capacity,
+        diffusivity,
+        velocity,
+        cfl,
+        duration,
+        mass,
+        notes,
+    })
+}
+
+struct DomainGeometry {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    cell_min: f64,
+    cell_max: f64,
+}
+
+fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
+    if domain.ty.name != "Volume2D" {
+        return Err(LowerError::new(
+            &domain.name,
+            format!(
+                "domain type `{}` is not supported yet (only `Volume2D`)",
+                domain.ty.name
+            ),
+        ));
+    }
+    if let Some(embedding) = &domain.embedded_in {
+        return Err(LowerError::new(
+            &domain.name,
+            format!("`embedded_in {embedding}` is not supported yet"),
+        ));
+    }
+    let unit = domain
+        .ty
+        .arg
+        .clone()
+        .ok_or_else(|| LowerError::new(&domain.name, "the domain needs a coordinate unit"))?;
+    if parse_unit(&unit).is_err() {
+        return Err(LowerError::new(
+            &domain.name,
+            format!("coordinate unit `{unit}` is not supported"),
+        ));
+    }
+
+    let mut box_value = None;
+    let mut adaptive = None;
+    for attribute in &domain.attributes {
+        match attribute.name.as_str() {
+            "box" => box_value = Some(attribute),
+            "adaptive" => adaptive = Some(attribute),
+            other => {
+                return Err(LowerError::new(
+                    &domain.name,
+                    format!("domain attribute `{other}` is not supported yet"),
+                ));
+            }
+        }
+    }
+    let box_value = box_value
+        .ok_or_else(|| LowerError::new(&domain.name, "the domain needs a `box` attribute"))?;
+    let adaptive = adaptive.ok_or_else(|| {
+        LowerError::new(
+            &domain.name,
+            "domains without an `adaptive` range are not supported yet",
+        )
+    })?;
+
+    let Expr::Tuple(axes) = &box_value.value else {
+        return Err(LowerError::new(
+            &domain.name,
+            "`box` must be a pair of ranges, e.g. `(0..2, 0..2)`",
+        ));
+    };
+    if axes.len() != 2 {
+        return Err(LowerError::new(
+            &domain.name,
+            "only two-dimensional boxes are supported yet",
+        ));
+    }
+    let (x0, x1) = range_endpoints(&axes[0])
+        .ok_or_else(|| LowerError::new(&domain.name, "`box` axes must be ranges such as `0..2`"))?;
+    let (y0, y1) = range_endpoints(&axes[1])
+        .ok_or_else(|| LowerError::new(&domain.name, "`box` axes must be ranges such as `0..2`"))?;
+    let x0 = length_in(x0, &unit, &domain.name, "box")?;
+    let x1 = length_in(x1, &unit, &domain.name, "box")?;
+    let y0 = length_in(y0, &unit, &domain.name, "box")?;
+    let y1 = length_in(y1, &unit, &domain.name, "box")?;
+    if !(x1 > x0 && y1 > y0) {
+        return Err(LowerError::new(
+            &domain.name,
+            "`box` ranges must increase, e.g. `(0..2, 0..2)`",
+        ));
+    }
+
+    let (low, high) = range_endpoints(&adaptive.value).ok_or_else(|| {
+        LowerError::new(
+            &domain.name,
+            "`adaptive` must be a range such as `2mm..5cm`",
+        )
+    })?;
+    let cell_min = length_in(low, "", &domain.name, "adaptive minimum")?;
+    let cell_max = length_in(high, "", &domain.name, "adaptive maximum")?;
+    if !(cell_max >= cell_min && cell_min > 0.0) {
+        return Err(LowerError::new(
+            &domain.name,
+            "the `adaptive` range must increase, e.g. `2mm..5cm`",
+        ));
+    }
+
+    Ok(DomainGeometry {
+        x0,
+        y0,
+        x1,
+        y1,
+        cell_min,
+        cell_max,
+    })
+}
+
+fn choose_grid(
+    domain: &Domain,
+    geometry: &DomainGeometry,
+    body: &BodyGeometry,
+) -> Result<Grid2D, LowerError> {
+    // Start from the coarsest cell the adaptive range allows, then refine just
+    // enough that the body spans BODY_CELLS_ACROSS cells.
+    let mut cell = geometry.cell_max;
+    let wanted = 2.0 * body.radius / BODY_CELLS_ACROSS;
+    if wanted < cell {
+        cell = wanted.max(geometry.cell_min);
+    }
+    let width = geometry.x1 - geometry.x0;
+    let height = geometry.y1 - geometry.y0;
+    let nx = ((width / cell).round() as usize).max(1);
+    let ny = ((height / cell).round() as usize).max(1);
+    Grid2D::new(geometry.x0, geometry.y0, geometry.x1, geometry.y1, nx, ny).map_err(|error| {
+        LowerError::new(
+            &domain.name,
+            format!("the grid could not be built from the box and adaptive range: {error}"),
+        )
+    })
+}
+
+struct BodyGeometry {
+    centre: [f64; 2],
+    radius: f64,
+}
+
+fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
+    if body.ty.name != "RigidBody" {
+        return Err(LowerError::new(
+            &body.name,
+            format!(
+                "body type `{}` is not supported yet (only `RigidBody`)",
+                body.ty.name
+            ),
+        ));
+    }
+    let mut shape = None;
+    let mut position = None;
+    for member in &body.entries {
+        let Member::Property(binding) = member else {
+            continue;
+        };
+        match binding.name.as_str() {
+            "shape" => shape = Some(&binding.value),
+            "pos" => position = Some(&binding.value),
+            "vel" | "omega" => {}
+            other => {
+                return Err(LowerError::new(
+                    &body.name,
+                    format!("body property `{other}` is not supported yet"),
+                ));
+            }
+        }
+    }
+    let shape = shape.ok_or_else(|| LowerError::new(&body.name, "the body needs a `shape`"))?;
+    let Expr::Call { callee, args } = shape else {
+        return Err(LowerError::new(
+            &body.name,
+            "`shape` must be a `Circle2D(radius: …)` call",
+        ));
+    };
+    let Expr::Ident(shape_name) = callee.as_ref() else {
+        return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
+    };
+    if shape_name != "Circle2D" {
+        return Err(LowerError::new(
+            &body.name,
+            format!("shape `{shape_name}` is not supported yet (only `Circle2D`)"),
+        ));
+    }
+    let mut radius = None;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value } if name == "radius" => {
+                radius = Some(length_in(value, "", &body.name, "shape radius")?);
+            }
+            Argument::Named { name, .. } => {
+                return Err(LowerError::new(
+                    &body.name,
+                    format!("shape argument `{name}` is not supported yet"),
+                ));
+            }
+            Argument::Positional(_) => {
+                return Err(LowerError::new(
+                    &body.name,
+                    "positional shape arguments are not supported yet",
+                ));
+            }
+        }
+    }
+    let radius = radius
+        .ok_or_else(|| LowerError::new(&body.name, "`Circle2D` needs a `radius` argument"))?;
+    if radius <= 0.0 {
+        return Err(LowerError::new(
+            &body.name,
+            "the body radius must be positive",
+        ));
+    }
+
+    let position = position.ok_or_else(|| LowerError::new(&body.name, "the body needs a `pos`"))?;
+    let centre = point_in(position, &body.name, "pos")?;
+    Ok(BodyGeometry { centre, radius })
+}
+
+fn check_domain_set(law: &Law, domain: &str, body: &str) -> Result<(), LowerError> {
+    let supported = match &law.over {
+        Some(DomainSet::Name(name)) => name == domain || name == body,
+        Some(DomainSet::Diff(left, right)) => match (left.as_ref(), right.as_ref()) {
+            (DomainSet::Name(a), DomainSet::Name(b)) => {
+                (a == domain && b == body) || (a == body && b == domain)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(LowerError::new(
+            &law.name,
+            "the `over` set is not supported yet (only a domain, the body, or `domain \\ body`)",
+        ))
+    }
+}
+
+fn check_couple(
+    couple: &Couple,
+    domain: &Domain,
+    body: &Body,
+    fluid_temperature: &Field,
+    solid_temperature: &Field,
+) -> Result<(), LowerError> {
+    let supported = matches!(
+        &couple.on,
+        DomainSet::Boundary(inner)
+            if matches!(inner.as_ref(), DomainSet::Inter(left, right)
+                if matches!((left.as_ref(), right.as_ref()),
+                    (DomainSet::Name(a), DomainSet::Name(b))
+                        if (a == &domain.name && b == &body.name)
+                            || (a == &body.name && b == &domain.name)))
+    );
+    if !supported {
+        return Err(LowerError::new(
+            &couple.name,
+            "only `on S = ∂(domain ∩ body)` interfaces are supported yet",
+        ));
+    }
+
+    let mut names = Vec::new();
+    for statement in &couple.body {
+        visit_stmt(statement, &mut |expr| match expr {
+            Expr::Ident(name) | Expr::Member { name, .. } => names.push(name.clone()),
+            _ => {}
+        });
+    }
+    let touches_fluid = names.iter().any(|name| name == &fluid_temperature.name);
+    let touches_solid = names.iter().any(|name| name == &solid_temperature.name);
+    if !(touches_fluid && touches_solid) {
+        return Err(LowerError::new(
+            &couple.name,
+            "only temperature continuity between the fluid and the body is supported yet",
+        ));
+    }
+    Ok(())
+}
+
+enum MaterialRole {
+    Fluid,
+    Solid,
+}
+
+fn build_material(
+    materials: &[&physis_syntax::ast::Material],
+    name: &str,
+    role: MaterialRole,
+    reference: Option<f64>,
+) -> Result<Material, LowerError> {
+    let material = materials
+        .iter()
+        .find(|material| material.name == name)
+        .ok_or_else(|| LowerError::new(name, "material is not declared"))?;
+
+    let allowed: &[&str] = match role {
+        MaterialRole::Fluid => &["rho", "rho0", "cp", "k", "mu", "beta", "T_ref"],
+        MaterialRole::Solid => &["rho", "rho0", "cp", "k", "mu", "beta", "T_ref"],
+    };
+    for binding in &material.entries {
+        if !allowed.contains(&binding.name.as_str()) {
+            return Err(LowerError::new(
+                &material.name,
+                format!("property `{}` is not supported yet", binding.name),
+            ));
+        }
+    }
+
+    let density = required_property(material, &["rho", "rho0"], "kg/m^3", "density")?;
+    let heat_capacity = required_property(material, &["cp"], "J/(kg*K)", "heat capacity")?;
+    let conductivity = required_property(material, &["k"], "W/(m*K)", "conductivity")?;
+
+    let viscosity = match role {
+        MaterialRole::Fluid => required_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
+        MaterialRole::Solid => optional_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
+    };
+    let expansion = match role {
+        MaterialRole::Fluid => required_property(material, &["beta"], "1/K", "thermal expansion")?,
+        MaterialRole::Solid => optional_property(material, &["beta"], "1/K", "thermal expansion")?,
+    };
+    let reference_temperature = match (&role, reference) {
+        (MaterialRole::Fluid, _) => {
+            required_property(material, &["T_ref"], "K", "reference temperature")?
+        }
+        (MaterialRole::Solid, Some(default)) => {
+            optional_or(material, &["T_ref"], "K", "reference temperature", default)?
+        }
+        (MaterialRole::Solid, None) => {
+            optional_property(material, &["T_ref"], "K", "reference temperature")?
+        }
+    };
+
+    let leaked: &'static str = Box::leak(material.name.clone().into_boxed_str());
+    Material::new(
+        leaked,
+        &density,
+        &heat_capacity,
+        &conductivity,
+        &viscosity,
+        &expansion,
+        &reference_temperature,
+    )
+    .map_err(|error| LowerError::new(&material.name, error.to_string()))
+}
+
+fn required_property(
+    material: &physis_syntax::ast::Material,
+    names: &[&str],
+    target: &str,
+    what: &str,
+) -> Result<Quantity, LowerError> {
+    let binding = names
+        .iter()
+        .find_map(|name| {
+            material
+                .entries
+                .iter()
+                .find(|binding| &binding.name == name)
+        })
+        .ok_or_else(|| {
+            LowerError::new(
+                &material.name,
+                format!("`{what}` (`{}`) is required by the thermal solve", names[0]),
+            )
+        })?;
+    si_quantity(&binding.value, target, &material.name, what)
+}
+
+fn optional_property(
+    material: &physis_syntax::ast::Material,
+    names: &[&str],
+    target: &str,
+    what: &str,
+) -> Result<Quantity, LowerError> {
+    match names.iter().find_map(|name| {
+        material
+            .entries
+            .iter()
+            .find(|binding| &binding.name == name)
+    }) {
+        Some(binding) => si_quantity(&binding.value, target, &material.name, what),
+        None => Ok(Quantity::new(
+            0.0,
+            parse_unit(target).expect("material target units are valid"),
+        )),
+    }
+}
+
+fn optional_or(
+    material: &physis_syntax::ast::Material,
+    names: &[&str],
+    target: &str,
+    what: &str,
+    default: f64,
+) -> Result<Quantity, LowerError> {
+    match names.iter().find_map(|name| {
+        material
+            .entries
+            .iter()
+            .find(|binding| &binding.name == name)
+    }) {
+        Some(binding) => si_quantity(&binding.value, target, &material.name, what),
+        None => Ok(Quantity::new(
+            default,
+            parse_unit(target).expect("material target units are valid"),
+        )),
+    }
+}
+
+fn initial_scalar(field: &Field, declaration: &str) -> Result<f64, LowerError> {
+    if field.ty.name != "Scalar" || field.ty.marker.as_deref() != Some("Cell") {
+        return Err(LowerError::new(
+            declaration,
+            format!(
+                "field `{}` is not supported yet (only `Scalar<K> @Cell` temperatures)",
+                field.name
+            ),
+        ));
+    }
+    let init = field.init.as_ref().ok_or_else(|| {
+        LowerError::new(
+            declaration,
+            format!("field `{}` has no initial value", field.name),
+        )
+    })?;
+    scalar_in(init, field, "K", declaration)
+}
+
+fn scalar_in(
+    expr: &Expr,
+    field: &Field,
+    target: &str,
+    declaration: &str,
+) -> Result<f64, LowerError> {
+    let default = field.ty.unit.as_ref().map(|unit| unit.text.as_str());
+    let quantity = quantity_in(
+        expr,
+        default,
+        target,
+        declaration,
+        &format!("field `{}`", field.name),
+    )?;
+    Ok(quantity)
+}
+
+fn velocity_field(fields: &[&Field], domain: &str) -> Result<[f64; 2], LowerError> {
+    let velocity: Vec<&&Field> = fields
+        .iter()
+        .filter(|field| field.ty.name == "Vector")
+        .collect();
+    match velocity.as_slice() {
+        [] => Ok([0.0, 0.0]),
+        [field] => {
+            if field.ty.marker.as_deref() != Some("Edge") {
+                return Err(LowerError::new(
+                    &field.name,
+                    "only `Vector<m/s> @Edge` velocity fields are supported yet",
+                ));
+            }
+            if field.over.as_deref().is_some_and(|over| over != domain) {
+                return Err(LowerError::new(
+                    &field.name,
+                    format!(
+                        "vector fields over `{}` are not supported yet",
+                        field.over.as_deref().unwrap_or("?")
+                    ),
+                ));
+            }
+            let init = field.init.as_ref().ok_or_else(|| {
+                LowerError::new(
+                    domain,
+                    format!("field `{}` has no initial value", field.name),
+                )
+            })?;
+            let default = field.ty.unit.as_ref().map(|unit| unit.text.as_str());
+            vector_in(init, default, "m/s", &field.name, "initial velocity")
+        }
+        [_, extra, ..] => Err(LowerError::new(
+            &extra.name,
+            "multiple vector fields are not supported yet",
+        )),
+    }
+}
+
+fn lower_solve(
+    solve: &Solve,
+    domain: &str,
+    body: &str,
+) -> Result<(f64, CflControl, Vec<String>), LowerError> {
+    let duration = quantity_in(&solve.horizon, None, "s", &solve.name, "solve horizon")?;
+    if duration <= 0.0 {
+        return Err(LowerError::new(
+            &solve.name,
+            "the solve horizon must be positive",
+        ));
+    }
+
+    let mut cfl = None;
+    let mut notes = Vec::new();
+    for clause in &solve.clauses {
+        match clause {
+            SolveClause::Refine { target, .. } => {
+                if target != domain && target != body {
+                    return Err(LowerError::new(
+                        &solve.name,
+                        format!("refining unknown target `{target}` is not supported yet"),
+                    ));
+                }
+                notes.push(format!(
+                    "refine `{target}`: the reference grid is uniform, so refinement is not applied"
+                ));
+            }
+            SolveClause::Surrogate { target, .. } => {
+                return Err(LowerError::new(
+                    &solve.name,
+                    format!("surrogate `{target}` is not supported yet"),
+                ));
+            }
+            SolveClause::Setting { name, value } => match name.as_str() {
+                "timestep" => cfl = Some(cfl_control(value, &solve.name)?),
+                "sleep" => {
+                    if !matches!(value, Expr::Where(_)) {
+                        return Err(LowerError::new(
+                            &solve.name,
+                            "`sleep` must be a `where` guard (not supported otherwise yet)",
+                        ));
+                    }
+                    notes.push(
+                        "sleep: cells are not woken or suspended by the reference CPU solve"
+                            .to_string(),
+                    );
+                }
+                "target" => {
+                    let recognized = matches!(
+                        value,
+                        Expr::Call { callee, .. }
+                            if matches!(callee.as_ref(), Expr::Ident(name) if name == "gpu_auto")
+                    );
+                    if !recognized {
+                        return Err(LowerError::new(
+                            &solve.name,
+                            "only a `gpu_auto(...)` target is supported yet",
+                        ));
+                    }
+                    notes.push(
+                        "target: the reference CPU solve ignores the accelerator hint".to_string(),
+                    );
+                }
+                other => {
+                    return Err(LowerError::new(
+                        &solve.name,
+                        format!("setting `{other}` is not supported yet"),
+                    ));
+                }
+            },
+        }
+    }
+
+    let cfl = cfl.ok_or_else(|| {
+        LowerError::new(
+            &solve.name,
+            "a `timestep: local_cfl(max_courant: …)` setting is required",
+        )
+    })?;
+    Ok((duration, cfl, notes))
+}
+
+fn cfl_control(value: &Expr, declaration: &str) -> Result<CflControl, LowerError> {
+    let Expr::Call { callee, args } = value else {
+        return Err(LowerError::new(
+            declaration,
+            "`timestep` must be a `local_cfl(max_courant: …)` call",
+        ));
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return Err(LowerError::new(
+            declaration,
+            "`timestep` must call a named timestep strategy",
+        ));
+    };
+    if name != "local_cfl" {
+        return Err(LowerError::new(
+            declaration,
+            format!("timestep `{name}` is not supported yet (only `local_cfl`)"),
+        ));
+    }
+    let mut max_courant = None;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value } if name == "max_courant" => {
+                max_courant = Some(number(value).ok_or_else(|| {
+                    LowerError::new(declaration, "`max_courant` must be a number")
+                })?);
+            }
+            Argument::Named { name, .. } => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("`local_cfl` argument `{name}` is not supported yet"),
+                ));
+            }
+            Argument::Positional(_) => {
+                return Err(LowerError::new(
+                    declaration,
+                    "positional `local_cfl` arguments are not supported yet",
+                ));
+            }
+        }
+    }
+    let max_courant = max_courant
+        .ok_or_else(|| LowerError::new(declaration, "`local_cfl` needs `max_courant`"))?;
+    if !(max_courant.is_finite() && max_courant > 0.0) {
+        return Err(LowerError::new(
+            declaration,
+            "`max_courant` must be a positive number",
+        ));
+    }
+    Ok(CflControl::new(max_courant))
+}
+
+fn quantity_in(
+    expr: &Expr,
+    default_unit: Option<&str>,
+    target: &str,
+    declaration: &str,
+    what: &str,
+) -> Result<f64, LowerError> {
+    let (magnitude, unit_text) = match expr {
+        Expr::Quantity { value, unit } => (
+            number(value).ok_or_else(|| {
+                LowerError::new(declaration, format!("{what} must be a numeric quantity"))
+            })?,
+            unit.text.clone(),
+        ),
+        other => {
+            let magnitude = number(other).ok_or_else(|| {
+                LowerError::new(declaration, format!("{what} must be a numeric quantity"))
+            })?;
+            let unit_text = default_unit
+                .ok_or_else(|| LowerError::new(declaration, format!("{what} must carry a unit")))?;
+            (magnitude, unit_text.to_string())
+        }
+    };
+    let unit = parse_unit(&unit_text).map_err(|error| {
+        LowerError::new(
+            declaration,
+            format!("{what} has an unsupported unit `{unit_text}`: {error}"),
+        )
+    })?;
+    let target_unit = parse_unit(target).expect("lowering target units are valid");
+    Quantity::new(magnitude, unit)
+        .to_unit(&target_unit)
+        .map(|quantity| quantity.value())
+        .map_err(|error| {
+            LowerError::new(
+                declaration,
+                format!("{what} is not a `{target}` quantity: {error}"),
+            )
+        })
+}
+
+fn si_quantity(
+    expr: &Expr,
+    target: &str,
+    declaration: &str,
+    what: &str,
+) -> Result<Quantity, LowerError> {
+    let value = quantity_in(expr, None, target, declaration, &format!("`{what}`"))?;
+    Ok(Quantity::new(
+        value,
+        parse_unit(target).expect("material target units are valid"),
+    ))
+}
+
+fn length_in(
+    expr: &Expr,
+    default_unit: &str,
+    declaration: &str,
+    what: &str,
+) -> Result<f64, LowerError> {
+    let default = if default_unit.is_empty() {
+        None
+    } else {
+        Some(default_unit)
+    };
+    quantity_in(expr, default, "m", declaration, what)
+}
+
+fn point_in(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 2], LowerError> {
+    let (items, unit) = match expr {
+        Expr::Quantity { value, unit } => match value.as_ref() {
+            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+            _ => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("`{what}` must be a two-component quantity"),
+                ));
+            }
+        },
+        Expr::Tuple(items) => (items, None),
+        _ => {
+            return Err(LowerError::new(
+                declaration,
+                format!("`{what}` must be a two-component tuple"),
+            ));
+        }
+    };
+    if items.len() != 2 {
+        return Err(LowerError::new(
+            declaration,
+            format!("`{what}` must have exactly two components"),
+        ));
+    }
+    let default = unit.unwrap_or("m");
+    Ok([
+        quantity_in(&items[0], Some(default), "m", declaration, what)?,
+        quantity_in(&items[1], Some(default), "m", declaration, what)?,
+    ])
+}
+
+fn vector_in(
+    expr: &Expr,
+    default_unit: Option<&str>,
+    target: &str,
+    declaration: &str,
+    what: &str,
+) -> Result<[f64; 2], LowerError> {
+    let (items, unit) = match expr {
+        Expr::Quantity { value, unit } => match value.as_ref() {
+            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+            _ => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("{what} must be a two-component quantity"),
+                ));
+            }
+        },
+        Expr::Tuple(items) => (items, default_unit),
+        _ => {
+            return Err(LowerError::new(
+                declaration,
+                format!("{what} must be a two-component tuple"),
+            ));
+        }
+    };
+    if items.len() != 2 {
+        return Err(LowerError::new(
+            declaration,
+            format!("{what} must have exactly two components"),
+        ));
+    }
+    Ok([
+        quantity_in(&items[0], unit, target, declaration, what)?,
+        quantity_in(&items[1], unit, target, declaration, what)?,
+    ])
+}
+
+fn range_endpoints(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Binary {
+        op: BinOp::Range,
+        lhs,
+        rhs,
+    } = expr
+    else {
+        return None;
+    };
+    Some((lhs, rhs))
+}
+
+fn number(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Number(text) => text.parse().ok(),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-number(expr)?),
+        Expr::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => number(expr),
+        _ => None,
+    }
+}
+
+fn visit_stmt(statement: &Stmt, visit: &mut impl FnMut(&Expr)) {
+    match statement {
+        Stmt::Let { value, .. } => visit_expr(value, visit),
+        Stmt::Equation { lhs, rhs } => {
+            visit_expr(lhs, visit);
+            visit_expr(rhs, visit);
+        }
+        Stmt::Assign { target, value, .. } => {
+            visit_expr(target, visit);
+            visit_expr(value, visit);
+        }
+    }
+}
+
+fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::Tuple(items) => {
+            for item in items {
+                visit_expr(item, visit);
+            }
+        }
+        Expr::Quantity { value, .. } => visit_expr(value, visit),
+        Expr::Unary { expr, .. } => visit_expr(expr, visit),
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr(lhs, visit);
+            visit_expr(rhs, visit);
+        }
+        Expr::Call { callee, args } => {
+            visit_expr(callee, visit);
+            for argument in args {
+                match argument {
+                    Argument::Positional(value) => visit_expr(value, visit),
+                    Argument::Named { value, .. } => visit_expr(value, visit),
+                }
+            }
+        }
+        Expr::Member { base, .. } | Expr::Restrict { base, .. } => visit_expr(base, visit),
+        Expr::Grad(inner)
+        | Expr::Divergence(inner)
+        | Expr::Curl(inner)
+        | Expr::MaterialDerivative(inner)
+        | Expr::Abs(inner)
+        | Expr::Where(inner) => visit_expr(inner, visit),
+        Expr::Partial { expr, .. } => visit_expr(expr, visit),
+        Expr::Integral { integrand, .. } => visit_expr(integrand, visit),
+        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+    }
+}
+
+fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {
+    match expr {
+        Expr::Partial { var, expr } if var == "t" => {
+            if let Expr::Ident(name) = expr.as_ref() {
+                found.push(name.clone());
+            }
+        }
+        Expr::MaterialDerivative(inner) => {
+            if let Expr::Ident(name) = inner.as_ref() {
+                found.push(name.clone());
+            }
+        }
+        _ => {}
+    }
+}

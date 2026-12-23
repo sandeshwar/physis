@@ -1,0 +1,262 @@
+//! Acceptance tests for `physis run`: the reference hot-sphere program must
+//! lower to the finite-volume solver and report its conservation, checked
+//! modules that fail before stepping must exit without a run report, and the
+//! JSON report must carry the same numbers as the text report.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const EXE: &str = env!("CARGO_BIN_EXE_physis");
+
+fn example() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/hot_sphere_2d.phys")
+}
+
+fn physis(arguments: &[&str]) -> Output {
+    Command::new(EXE)
+        .args(arguments)
+        .output()
+        .expect("the physis binary runs")
+}
+
+fn run_example(extra: &[&str]) -> Output {
+    let file = example();
+    let mut arguments = vec!["run", file.to_str().expect("utf-8 path")];
+    arguments.extend_from_slice(extra);
+    physis(&arguments)
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Parses `key: value` from a report line, ignoring any parenthesised suffix.
+fn number_after(text: &str, key: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let value = line
+        .split_once(':')
+        .expect("report lines are `key: value`")
+        .1
+        .split('(')
+        .next()
+        .expect("value before the suffix")
+        .trim();
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` is not a number in {line:?}: {error}"))
+}
+
+fn relative_after(text: &str, key: &str) -> f64 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let (_, suffix) = line
+        .split_once("(relative ")
+        .unwrap_or_else(|| panic!("`{key}` line has no relative drift: {line}"));
+    suffix
+        .trim_end_matches(')')
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("relative drift is not a number in {line:?}: {error}"))
+}
+
+/// A uniquely named `.phys` file that removes itself.
+struct TempPhys {
+    path: PathBuf,
+}
+
+impl TempPhys {
+    fn new(source: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "physis-cli-acceptance-{}-{id}.phys",
+            std::process::id()
+        ));
+        fs::write(&path, source).expect("the fixture is writable");
+        Self { path }
+    }
+
+    fn run(&self) -> Output {
+        physis(&["run", self.path.to_str().expect("utf-8 path")])
+    }
+}
+
+impl Drop for TempPhys {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[test]
+fn hot_sphere_example_runs_and_conserves_energy() {
+    let output = run_example(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+
+    let simulated = number_after(&report, "simulated seconds:");
+    assert!(
+        (simulated - 5.0).abs() < 1e-9,
+        "the solve horizon is 5.0 s, got {simulated}\n{report}"
+    );
+    let energy = relative_after(&report, "energy drift:");
+    assert!(
+        energy < 1e-6,
+        "relative energy drift {energy} must stay below 1e-6\n{report}"
+    );
+
+    assert!(
+        report.lines().any(|line| line.starts_with("steps:")),
+        "the report names the step count:\n{report}"
+    );
+    assert!(
+        report.contains("sphere mean temperature:"),
+        "the report names the sphere mean:\n{report}"
+    );
+    assert!(
+        report.contains("water mean temperature:"),
+        "the report names the water mean:\n{report}"
+    );
+}
+
+#[test]
+fn a_dimensional_error_stops_before_any_stepping() {
+    let fixture = TempPhys::new(
+        "domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2mm..5cm]\n\
+         field T : Scalar<K> @Cell over Tank = 293.15<K>\n\
+         law Broken over Tank { 1<m> == 1<s> }\n",
+    );
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a checker error exits 1:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("error:"),
+        "the checker explains the failure:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        !stdout(&output).contains("elapsed"),
+        "no stepping happened, so no elapsed time is printed:\n{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn json_report_carries_the_same_drift_numbers() {
+    let text = run_example(&[]);
+    assert_eq!(text.status.code(), Some(0));
+    let report = stdout(&text);
+
+    let json = run_example(&["--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "--json must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(
+        body.trim_start().starts_with('{'),
+        "one JSON object:\n{body}"
+    );
+    assert!(body.trim_end().ends_with('}'), "one JSON object:\n{body}");
+
+    for (key, text_key) in [
+        ("energy_drift", "energy drift:"),
+        ("mass_drift", "mass drift:"),
+    ] {
+        let value = json_number(&body, key);
+        let expected = number_after(&report, text_key);
+        assert_eq!(value, expected, "`{key}` disagrees with the text report");
+    }
+    for (key, text_key) in [
+        ("energy_drift_relative", "energy drift:"),
+        ("mass_drift_relative", "mass drift:"),
+    ] {
+        let value = json_number(&body, key);
+        let expected = relative_after(&report, text_key);
+        assert_eq!(value, expected, "`{key}` disagrees with the text report");
+    }
+    assert_eq!(
+        json_number(&body, "simulated_seconds"),
+        number_after(&report, "simulated seconds:")
+    );
+}
+
+/// Reads `"key": <number>` from a flat JSON object.
+fn json_number(body: &str, key: &str) -> f64 {
+    let marker = format!("\"{key}\":");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("JSON has no `{key}`:\n{body}"))
+        + marker.len();
+    let value: String = body[start..]
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E'))
+        .collect();
+    value
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` is not a JSON number {value:?}: {error}"))
+}
+
+#[test]
+fn an_unsupported_timestep_exits_two_with_its_declaration() {
+    let source = fs::read_to_string(example()).expect("the example is readable");
+    let unsupported = source.replace(
+        "timestep : local_cfl(max_courant: 0.5)",
+        "timestep : global_dt(max_courant: 0.5)",
+    );
+    assert_ne!(source, unsupported, "the fixture changed the timestep line");
+    let fixture = TempPhys::new(&unsupported);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an unsupported setting exits 2:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("error: ThermalDrop:") && message.contains("not supported yet"),
+        "the error names the declaration and the gap:\n{message}"
+    );
+    assert!(
+        !stdout(&output).contains("elapsed"),
+        "nothing ran:\n{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn steps_flag_limits_the_run() {
+    let output = run_example(&["--steps", "1"]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = stdout(&output);
+    assert_eq!(number_after(&report, "steps:"), 1.0, "{report}");
+    assert!(
+        number_after(&report, "simulated seconds:") < 5.0,
+        "one step is shorter than the horizon:\n{report}"
+    );
+}
