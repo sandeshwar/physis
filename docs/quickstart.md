@@ -48,8 +48,8 @@ ok: 12 items
 errors. It checked names, units, dimensions, topological forms, frames,
 `conserves` claims, reaction stoichiometry, and the `couple` and `solve`
 interfaces. It does not mean the module can be simulated: `capillary_o2.phys`
-and `hot_sphere_3d.phys` check clean but are 3D modules outside the current
-`physis run` subset.
+checks clean but is a 3D `SoftVolume3D` module outside the current `physis run`
+subset.
 
 A semantic mistake instead prints one line per diagnostic and exits `1`:
 
@@ -190,9 +190,40 @@ Reaction runs stay on the CPU. Asking for `--backend gpu` prints `note: the GPU
 backend covers the thermal step only; the reaction solve continues on the CPU
 backend` and the solve still runs there.
 
-The two 3D examples, `capillary_o2.phys` and `hot_sphere_3d.phys`, check clean
-but `physis run` exits `2` because CLI lowering supports only 2D `Volume2D`
-domains (`SoftVolume3D` and `Volume3D` are rejected).
+### Run the 3D example
+
+```sh
+./target/debug/physis run examples/hot_sphere_3d.phys --backend cpu
+```
+
+The same hot-steel sphere in a `Volume3D` box takes the 3D conduction path: an
+80×80×80 grid, 2 steps over 5.0 simulated seconds, ending at
+598.3089873403553 K in the sphere and 293.15009736380546 K in the water, with
+zero mass and energy drift. The 3D path resolves the body with four cells
+across its diameter and integrates heat conduction only — momentum, buoyancy
+and advection are notes, and the body stays at its initial position, exactly as
+in the 2D conduction path. There is no 3D GPU path: a `--backend gpu` request
+prints a note and the solve stays on the CPU.
+
+Its stable lines are:
+
+<!-- quickstart-3d-run-output: docs_snippets.rs compares these lines -->
+
+```text
+grid: 80 x 80 x 80 cells (0.025 m per cell)
+backend: cpu
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.3089873403553 K
+water mean temperature: 293.15009736380546 K
+```
+
+The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`
+exits `2`: its `SoftVolume3D` tissue domain and `surrogate` solve clause are
+outside the lowering subset.
 
 ## 5. Write a minimal module that checks clean
 

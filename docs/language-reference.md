@@ -15,13 +15,14 @@ The short version of the current state:
   names and units, checks dimensions, topological forms and reference frames,
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
-- `physis run` lowers the supported two-dimensional subset onto the CPU
-  finite-volume solver in `physis-discir` and prints a run report: a coupled
-  incompressible-flow and thermal path when the module declares a momentum law,
-  a conduction-only thermal path otherwise, or a reaction–diffusion path when
-  it declares a `reaction`. The two 2D examples run end to end;
-  `capillary_o2.phys` and `hot_sphere_3d.phys` check but are not lowered
-  because they are 3D.
+- `physis run` lowers the supported subset onto the CPU finite-volume solver in
+  `physis-discir` and prints a run report: a coupled incompressible-flow and
+  thermal path when a 2D module declares a momentum law, a conduction-only
+  thermal path otherwise (2D, or 3D for a `Volume3D` domain), or a
+  reaction–diffusion path when it declares a `reaction`. The hot-sphere
+  examples run end to end in 2D and 3D; `capillary_o2.phys` checks but is not
+  lowered because its `SoftVolume3D` domain and `surrogate` clause are outside
+  the subset.
 - The Metal step in `physis-gpu` runs the conduction-only path with
   `--backend gpu`; the coupled flow and reaction paths stay on the CPU. The
   reaction kinetics, spatial SSA and bridge in `physis-reaction` are
@@ -824,21 +825,26 @@ cover.
   incompressible flow with Boussinesq buoyancy reading the temperature field
   and Brinkman no-slip on the body, operator-split as momentum prediction,
   penalization, pressure projection, then energy transport; without one it
-  runs the conduction-only path with a fixed initial velocity. A single
-  `reaction` declaration selects the reaction–diffusion path instead: one
-  tissue `Volume2D`, one Michaelis–Menten reaction consuming one substrate, and
-  a `∂(Vessel ∩ Tissue)` wall held at the reservoir concentration. `--grid`,
+  runs the conduction-only path with a fixed initial velocity. A `Volume3D`
+  domain instead takes the 3D conduction path: one `Volume3D` box, one
+  `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
+  cell-centred `Grid3D`. That path integrates heat conduction only — a
+  momentum law and the velocity field are notes, so there is no 3D flow,
+  buoyancy or advection. A single `reaction` declaration selects the
+  reaction–diffusion path instead: one tissue `Volume2D`, one
+  Michaelis–Menten reaction consuming one substrate, and a
+  `∂(Vessel ∩ Tissue)` wall held at the reservoir concentration. `--grid`,
   `--steps` and `--json` apply to all paths. Body motion is held fixed,
   `refine`, `sleep` and the accelerator `target` are advisory notes, and mass
-  is reported as constant because neither CPU path transports mass through the
+  is reported as constant because no CPU path transports mass through the
   closed domain. Populations, multiple domains, multiple bodies, general
-  interfaces, `surrogate` solve clauses and 3D (`Volume3D`, `SoftVolume3D`)
-  domains are rejected with status `2`.
+  interfaces, `surrogate` solve clauses and `SoftVolume3D` domains are rejected
+  with status `2`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
   double-single transport step, and `physis run --backend gpu` dispatches to it
-  for a conduction-only module. It does not cover the coupled flow path or the
-  reaction path: with an adapter present, `--backend gpu` on those prints a
-  note and keeps the CPU solver. See
+  for a 2D conduction-only module. It does not cover the coupled flow path, the
+  reaction path or the 3D path: with an adapter present, `--backend gpu` on
+  those prints a note and keeps the CPU solver. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability

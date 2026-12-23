@@ -271,6 +271,31 @@ fn quickstart_run_report_matches_cli() {
     );
 }
 
+/// The quickstart's 3D stable lines must match the 3D conduction run.
+#[test]
+fn quickstart_3d_run_report_matches_cli() {
+    let root = workspace_root();
+    let quickstart = root.join("docs/quickstart.md");
+    let expected = text_block_after(&quickstart, "<!-- quickstart-3d-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/quickstart.md 3D run");
+}
+
 /// Every documented `check <path>` command must print the `ok:` line below it.
 #[test]
 fn documented_check_commands_match_cli() {
@@ -347,8 +372,8 @@ fn documented_check_commands_match_cli() {
     );
 }
 
-/// The examples README pins the stable lines of both runnable programs and the
-/// status of the 3D program that only checks.
+/// The examples README pins the stable lines of the three runnable programs and
+/// the status of the 3D program that only checks.
 #[test]
 fn examples_readme_run_outputs_match_cli() {
     let root = workspace_root();
@@ -392,42 +417,50 @@ fn examples_readme_run_outputs_match_cli() {
     );
     assert_lines_present(&actual, &expected, "examples/README.md reaction run");
 
-    for (marker, example) in [
-        (
-            "<!-- examples-3d-body-run-output",
-            "examples/hot_sphere_3d.phys",
-        ),
-        (
-            "<!-- examples-3d-capillary-run-output",
-            "examples/capillary_o2.phys",
-        ),
-    ] {
-        let expected = text_block_after(&readme, marker);
-        let error_line = expected
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("error:"))
-            .unwrap_or_else(|| panic!("examples/README.md: {marker} documents no error line"));
-        let output = Command::new(EXE)
-            .args(["run", example])
-            .current_dir(&root)
-            .output()
-            .expect("the physis binary runs");
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{example} should be rejected by lowering"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(error_line),
-            "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
-        );
-    }
+    let expected = text_block_after(&readme, "<!-- examples-3d-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "examples/README.md 3D run");
+
+    let expected = text_block_after(&readme, "<!-- examples-3d-capillary-run-output");
+    let error_line = expected
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("error:"))
+        .expect("examples/README.md: the capillary block documents an error line");
+    let output = Command::new(EXE)
+        .args(["run", "examples/capillary_o2.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the SoftVolume3D example should be rejected by lowering"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(error_line),
+        "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
+    );
 }
 
-/// The architecture page pins the coupled report and the reaction report, and
-/// documents both 3D lowering errors.
+/// The architecture page pins the coupled, reaction and 3D reports, and the
+/// `SoftVolume3D` lowering error.
 #[test]
 fn architecture_outputs_match_cli() {
     let root = workspace_root();
@@ -471,28 +504,40 @@ fn architecture_outputs_match_cli() {
     );
     assert_lines_present(&actual, &expected, "docs/architecture.md reaction run");
 
-    for (example, domain) in [
-        ("examples/hot_sphere_3d.phys", "Volume3D"),
-        ("examples/capillary_o2.phys", "SoftVolume3D"),
-    ] {
-        let output = Command::new(EXE)
-            .args(["run", example])
-            .current_dir(&root)
-            .output()
-            .expect("the physis binary runs");
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{example} should be rejected by lowering"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(&format!(
-                "domain type `{domain}` is not supported yet (only `Volume2D`)"
-            )),
-            "docs/architecture.md: the {domain} error changed:\n{stderr}"
-        );
-    }
+    let expected = text_block_after(&page, "<!-- architecture-3d-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/architecture.md 3D run");
+
+    let output = Command::new(EXE)
+        .args(["run", "examples/capillary_o2.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the SoftVolume3D example should be rejected by lowering"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("domain type `SoftVolume3D` is not supported yet (only `Volume2D`)"),
+        "docs/architecture.md: the SoftVolume3D error changed:\n{stderr}"
+    );
 }
 
 /// The quickstart claims about `--steps`, `--grid`, `--json`, and an explicit
