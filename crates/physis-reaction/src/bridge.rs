@@ -1,0 +1,893 @@
+//! The stochastic-to-continuum bridge: 1D diffusion, the capillary-wall
+//! permeability condition, and a hybrid solver that switches per cell.
+//!
+//! ## Continuum side
+//!
+//! A cell-centred 1D grid of `n` cells, spacing `dx`, cross-section `area`,
+//! diffusivity `D`. Concentration vectors are `[cell][species]` and the network
+//! is evaluated cell by cell:
+//!
+//! ```text
+//! ∂cᵢ/∂t = D ∂²cᵢ/∂x² + Rᵢ(c)   with   D (cᵢ₊₁ − 2cᵢ + cᵢ₋₁) / dx²
+//! ```
+//!
+//! Time stepping is explicit (RK4) and CFL-checked against the diffusive bound
+//! `dt ≤ dx² / (2D)`; violating it is an error, not a warning.
+//!
+//! ## Capillary wall (blueprint 5.4)
+//!
+//! `couple CapillaryWall { flux(O2)|_M == permeability * (O2_blood - O2_tissue) }`
+//! becomes a wall flux in `mol/(m² s)` on the boundary cell, `J = p (c_out − c_in)`,
+//! entering the cell as `J / dx` in `mol/(m³ s)`. [`ContinuumBridge::wall_flux`]
+//! reports the exact `J` used by the last step.
+//!
+//! ## Hybrid switch
+//!
+//! [`HybridBridge`] keeps an integer molecule count per cell and species. A cell
+//! is *stochastic* when its total molecule count is below a threshold and
+//! *continuum* otherwise. Reactions in stochastic cells are simulated exactly
+//! with the Gillespie method over the step; reactions in continuum cells use the
+//! ODE rate, materialised into integer firings through a fractional residual.
+//! Diffusion is exact binomial hopping between two stochastic cells and a
+//! rounded deterministic flux on every other edge (the residual is carried, so
+//! no molecules are created or destroyed). Every update moves an integer number
+//! of molecules between two cells, so the total molecule count is conserved
+//! exactly across any sequence of region switches.
+
+use crate::network::{NetworkError, ReactionNetwork};
+use crate::rng::Rng;
+use crate::sampling::{binomial, exponential};
+
+/// Default molecule-count threshold below which a cell is treated stochastically.
+pub const DEFAULT_SWITCH_THRESHOLD: u64 = 64;
+
+/// Errors from the bridge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BridgeError {
+    /// The network rejected a state.
+    Network(NetworkError),
+    /// Grid parameters are not usable.
+    InvalidGrid(&'static str),
+    /// State shape does not match the grid and network.
+    ShapeMismatch {
+        /// Cells in the grid.
+        cells: usize,
+        /// Species in the network.
+        species: usize,
+    },
+    /// The requested step violates the explicit diffusion CFL bound.
+    CflViolated {
+        /// Requested step.
+        dt: f64,
+        /// Largest stable step for this grid.
+        max_dt: f64,
+    },
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Network(err) => write!(f, "network evaluation failed: {err}"),
+            Self::InvalidGrid(why) => write!(f, "invalid grid: {why}"),
+            Self::ShapeMismatch { cells, species } => {
+                write!(
+                    f,
+                    "state shape does not match {cells} cells x {species} species"
+                )
+            }
+            Self::CflViolated { dt, max_dt } => {
+                write!(f, "CFL violated: dt={dt:e} > max_dt={max_dt:e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+impl From<NetworkError> for BridgeError {
+    fn from(err: NetworkError) -> Self {
+        Self::Network(err)
+    }
+}
+
+/// Which wall of the 1D domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Cell `0`.
+    Left,
+    /// Last cell.
+    Right,
+}
+
+impl Side {
+    fn index(self, cells: usize) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => cells - 1,
+        }
+    }
+}
+
+/// Boundary condition on one wall.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wall {
+    /// Zero flux: nothing crosses.
+    Sealed,
+    /// Permeability-driven flux `p (outside − inside)` for every species,
+    /// blueprint 5.4's `CapillaryWall`.
+    Permeable {
+        /// Reservoir concentration outside the wall, per species, `mol/m³`.
+        outside: Vec<f64>,
+        /// Wall permeability per species, `m/s`.
+        permeability: Vec<f64>,
+    },
+}
+
+impl Wall {
+    /// Permeable wall with one outside concentration and one permeability for
+    /// all species.
+    #[must_use]
+    pub fn permeable(species: usize, outside: f64, permeability: f64) -> Self {
+        Self::Permeable {
+            outside: vec![outside; species],
+            permeability: vec![permeability; species],
+        }
+    }
+
+    fn check(&self, species: usize) -> Result<(), BridgeError> {
+        if let Self::Permeable {
+            outside,
+            permeability,
+        } = self
+        {
+            let ok = outside.len() == species
+                && permeability.len() == species
+                && outside.iter().all(|c| c.is_finite() && *c >= 0.0)
+                && permeability.iter().all(|p| p.is_finite() && *p >= 0.0);
+            if !ok {
+                return Err(BridgeError::InvalidGrid(
+                    "wall vectors must match the species count and be non-negative",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn flux(&self, species: usize, inside: f64) -> f64 {
+        match self {
+            Self::Sealed => 0.0,
+            Self::Permeable {
+                outside,
+                permeability,
+            } => permeability[species] * (outside[species] - inside),
+        }
+    }
+}
+
+/// 1D cell geometry and transport parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grid1D {
+    /// Number of cells, at least one.
+    pub cells: usize,
+    /// Cell width, `m`.
+    pub dx: f64,
+    /// Cross-sectional area, `m²`.
+    pub area: f64,
+    /// Diffusivity, `m²/s`.
+    pub diffusivity: f64,
+}
+
+impl Grid1D {
+    /// Builds a grid, validating the parameters.
+    pub fn new(cells: usize, dx: f64, area: f64, diffusivity: f64) -> Result<Self, BridgeError> {
+        let grid = Self {
+            cells,
+            dx,
+            area,
+            diffusivity,
+        };
+        grid.validate()?;
+        Ok(grid)
+    }
+
+    fn validate(&self) -> Result<(), BridgeError> {
+        if self.cells == 0 {
+            return Err(BridgeError::InvalidGrid("at least one cell is required"));
+        }
+        if !(self.dx.is_finite()
+            && self.dx > 0.0
+            && self.area.is_finite()
+            && self.area > 0.0
+            && self.diffusivity.is_finite()
+            && self.diffusivity >= 0.0)
+        {
+            return Err(BridgeError::InvalidGrid(
+                "dx and area must be positive and diffusivity non-negative",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Volume of a cell, `m³`.
+    #[must_use]
+    pub fn cell_volume(&self) -> f64 {
+        self.dx * self.area
+    }
+
+    /// Largest explicit stable step, `dx² / (2D)`.
+    #[must_use]
+    pub fn max_stable_dt(&self) -> f64 {
+        if self.diffusivity > 0.0 {
+            self.dx * self.dx / (2.0 * self.diffusivity)
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Checks `dt` against [`Self::max_stable_dt`].
+    pub fn check_dt(&self, dt: f64) -> Result<(), BridgeError> {
+        let max_dt = self.max_stable_dt();
+        if !(dt.is_finite() && dt > 0.0) || dt > max_dt {
+            return Err(BridgeError::CflViolated { dt, max_dt });
+        }
+        Ok(())
+    }
+}
+
+/// Continuum reaction–diffusion on a 1D grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinuumBridge {
+    net: ReactionNetwork,
+    grid: Grid1D,
+    /// Flat `[cell * species + s]` concentrations.
+    state: Vec<f64>,
+    walls: [Wall; 2],
+}
+
+impl ContinuumBridge {
+    /// Builds a bridge from `[cell][species]` initial concentrations.
+    pub fn new(
+        net: ReactionNetwork,
+        grid: Grid1D,
+        initial: &[Vec<f64>],
+        left: Wall,
+        right: Wall,
+    ) -> Result<Self, BridgeError> {
+        grid.validate()?;
+        if initial.len() != grid.cells {
+            return Err(BridgeError::ShapeMismatch {
+                cells: grid.cells,
+                species: net.species_count(),
+            });
+        }
+        let species = net.species_count();
+        left.check(species)?;
+        right.check(species)?;
+        let mut state = Vec::with_capacity(grid.cells * species);
+        for cell in initial {
+            if cell.len() != species {
+                return Err(BridgeError::ShapeMismatch {
+                    cells: grid.cells,
+                    species,
+                });
+            }
+            net.check_state(cell)?;
+            state.extend_from_slice(cell);
+        }
+        Ok(Self {
+            net,
+            grid,
+            state,
+            walls: [left, right],
+        })
+    }
+
+    /// The grid.
+    #[must_use]
+    pub fn grid(&self) -> Grid1D {
+        self.grid
+    }
+
+    /// The network.
+    #[must_use]
+    pub fn network(&self) -> &ReactionNetwork {
+        &self.net
+    }
+
+    /// Concentration of one species in one cell.
+    #[must_use]
+    pub fn concentration(&self, cell: usize, species: usize) -> f64 {
+        self.state[cell * self.net.species_count() + species]
+    }
+
+    /// Concentrations as `[cell][species]`.
+    #[must_use]
+    pub fn concentrations(&self) -> Vec<Vec<f64>> {
+        let species = self.net.species_count();
+        self.state.chunks(species).map(<[f64]>::to_vec).collect()
+    }
+
+    /// Total amount of each species in the domain, `mol`.
+    #[must_use]
+    pub fn species_totals(&self) -> Vec<f64> {
+        let species = self.net.species_count();
+        let volume = self.grid.cell_volume();
+        let mut totals = vec![0.0; species];
+        for cell in 0..self.grid.cells {
+            for (s, total) in totals.iter_mut().enumerate() {
+                *total += self.concentration(cell, s) * volume;
+            }
+        }
+        totals
+    }
+
+    /// Permeability flux `p (outside − inside)` at a wall for the current state,
+    /// in `mol/(m² s)`. Zero for a sealed wall.
+    #[must_use]
+    pub fn wall_flux(&self, side: Side, species: usize) -> f64 {
+        let wall = &self.walls[match side {
+            Side::Left => 0,
+            Side::Right => 1,
+        }];
+        wall.flux(
+            species,
+            self.concentration(side.index(self.grid.cells), species),
+        )
+    }
+
+    /// Largest step stable for both diffusion and the explicit wall coupling.
+    ///
+    /// Diffusion needs `dx²/(2D)`; a permeable wall injects at rate `p/dx`, so
+    /// the explicit stability limit for it is `dx/(2p)`. The smaller wins.
+    #[must_use]
+    pub fn max_stable_dt(&self) -> f64 {
+        let mut max_dt = self.grid.max_stable_dt();
+        let mut max_wall_rate: f64 = 0.0;
+        for wall in &self.walls {
+            if let Wall::Permeable { permeability, .. } = wall {
+                for p in permeability {
+                    max_wall_rate = max_wall_rate.max(*p);
+                }
+            }
+        }
+        if max_wall_rate > 0.0 {
+            max_dt = max_dt.min(self.grid.dx / (2.0 * max_wall_rate));
+        }
+        max_dt
+    }
+
+    fn check_dt(&self, dt: f64) -> Result<(), BridgeError> {
+        let max_dt = self.max_stable_dt();
+        if !(dt.is_finite() && dt > 0.0) || dt > max_dt {
+            return Err(BridgeError::CflViolated { dt, max_dt });
+        }
+        Ok(())
+    }
+
+    fn derivative(&self, state: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        let species = self.net.species_count();
+        let cells = self.grid.cells;
+        let mut cell_values = vec![0.0; species];
+        for cell in 0..cells {
+            let base = cell * species;
+            cell_values.copy_from_slice(&state[base..base + species]);
+            let rates = self.net.reaction_rates(&cell_values);
+            for (reaction, rate) in self.net.reactions().iter().zip(rates) {
+                for &(s, delta) in reaction.net() {
+                    out[base + s] += delta as f64 * rate;
+                }
+            }
+        }
+        for s in 0..species {
+            for cell in 0..cells.saturating_sub(1) {
+                let left = state[cell * species + s];
+                let right = state[(cell + 1) * species + s];
+                let flux = self.grid.diffusivity * (left - right) / self.grid.dx;
+                out[cell * species + s] -= flux / self.grid.dx;
+                out[(cell + 1) * species + s] += flux / self.grid.dx;
+            }
+        }
+        // Wall fluxes enter the boundary cell as J / dx.
+        for (side, wall) in [(Side::Left, &self.walls[0]), (Side::Right, &self.walls[1])] {
+            let index = side.index(cells);
+            for s in 0..species {
+                let j = wall.flux(s, state[index * species + s]);
+                out[index * species + s] += j / self.grid.dx;
+            }
+        }
+    }
+
+    /// Advances one explicit RK4 step of size `dt`, checking the diffusive CFL
+    /// bound first.
+    pub fn step(&mut self, dt: f64) -> Result<(), BridgeError> {
+        self.check_dt(dt)?;
+        let n = self.state.len();
+        let mut k1 = vec![0.0; n];
+        let mut k2 = vec![0.0; n];
+        let mut k3 = vec![0.0; n];
+        let mut k4 = vec![0.0; n];
+        self.derivative(&self.state, &mut k1);
+        let stage = |base: &[f64], k: &[f64], factor: f64| -> Vec<f64> {
+            base.iter()
+                .zip(k)
+                .map(|(x, kx)| x + factor * dt * kx)
+                .collect()
+        };
+        let s2 = stage(&self.state, &k1, 0.5);
+        self.derivative(&s2, &mut k2);
+        let s3 = stage(&self.state, &k2, 0.5);
+        self.derivative(&s3, &mut k3);
+        let s4 = stage(&self.state, &k3, 1.0);
+        self.derivative(&s4, &mut k4);
+        for i in 0..n {
+            self.state[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+        Ok(())
+    }
+
+    /// Advances to `t_end` in steps no larger than `dt`.
+    pub fn integrate(&mut self, t_end: f64, dt: f64) -> Result<(), BridgeError> {
+        self.check_dt(dt)?;
+        let mut time = 0.0;
+        while time < t_end {
+            let step = dt.min(t_end - time);
+            self.step(step)?;
+            time += step;
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of one hybrid step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridStep {
+    /// Total molecules before the step.
+    pub total_before: u64,
+    /// Total molecules after the step.
+    pub total_after: u64,
+    /// Cells treated stochastically during this step.
+    pub stochastic_cells: usize,
+    /// Cell classifications that changed relative to the previous step.
+    pub region_flips: usize,
+}
+
+/// Integer-count reaction–diffusion with per-cell stochastic/continuum switching.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridBridge {
+    net: ReactionNetwork,
+    grid: Grid1D,
+    /// `[cell][species]` integer counts.
+    counts: Vec<Vec<u64>>,
+    threshold: u64,
+    rng: Rng,
+    /// Fractional reaction events not yet materialised, `[cell][reaction]`.
+    reaction_residual: Vec<Vec<f64>>,
+    /// Fractional diffusive transfer per edge and species.
+    edge_residual: Vec<Vec<f64>>,
+    previous_regions: Vec<bool>,
+    flips: usize,
+    stochastic_events: usize,
+}
+
+impl HybridBridge {
+    /// Builds a hybrid bridge. `threshold` is the molecule count below which a
+    /// cell is stochastic; `seed` fixes the RNG stream.
+    pub fn new(
+        net: ReactionNetwork,
+        grid: Grid1D,
+        initial: &[Vec<u64>],
+        threshold: u64,
+        seed: u64,
+    ) -> Result<Self, BridgeError> {
+        grid.validate()?;
+        let species = net.species_count();
+        if initial.len() != grid.cells || initial.iter().any(|cell| cell.len() != species) {
+            return Err(BridgeError::ShapeMismatch {
+                cells: grid.cells,
+                species,
+            });
+        }
+        let reactions = net.reactions().len();
+        let previous_regions = initial
+            .iter()
+            .map(|cell| cell.iter().sum::<u64>() < threshold)
+            .collect();
+        Ok(Self {
+            counts: initial.to_vec(),
+            reaction_residual: vec![vec![0.0; reactions]; grid.cells],
+            edge_residual: vec![vec![0.0; species]; grid.cells.saturating_sub(1)],
+            previous_regions,
+            net,
+            grid,
+            threshold,
+            rng: Rng::from_seed(seed),
+            flips: 0,
+            stochastic_events: 0,
+        })
+    }
+
+    /// Counts as `[cell][species]`.
+    #[must_use]
+    pub fn counts(&self) -> &[Vec<u64>] {
+        &self.counts
+    }
+
+    /// Total molecules of every species across the domain.
+    #[must_use]
+    pub fn species_totals(&self) -> Vec<u64> {
+        let species = self.net.species_count();
+        let mut totals = vec![0_u64; species];
+        for cell in &self.counts {
+            for (s, count) in cell.iter().enumerate() {
+                totals[s] += count;
+            }
+        }
+        totals
+    }
+
+    /// Total molecules across all cells and species.
+    #[must_use]
+    pub fn total_molecules(&self) -> u64 {
+        self.species_totals().iter().sum()
+    }
+
+    /// How many region switches have happened so far.
+    #[must_use]
+    pub fn region_flips(&self) -> usize {
+        self.flips
+    }
+
+    /// Gillespie events fired inside stochastic cells so far.
+    #[must_use]
+    pub fn stochastic_events(&self) -> usize {
+        self.stochastic_events
+    }
+
+    fn is_stochastic(&self, cell: usize) -> bool {
+        self.counts[cell].iter().sum::<u64>() < self.threshold
+    }
+
+    fn cell_concentrations(&self, cell: usize) -> Vec<f64> {
+        let volume = self.grid.cell_volume();
+        self.counts[cell]
+            .iter()
+            .map(|n| *n as f64 / volume)
+            .collect()
+    }
+
+    fn react_stochastic(&mut self, cell: usize, dt: f64) -> Result<(), BridgeError> {
+        let volume = self.grid.cell_volume();
+        let mut remaining = dt;
+        loop {
+            let propensities = self.net.propensities(&self.counts[cell], volume)?;
+            let total: f64 = propensities.iter().sum();
+            if !(total.is_finite() && total > 0.0) {
+                return Ok(());
+            }
+            let wait = exponential(&mut self.rng, total);
+            if wait > remaining {
+                return Ok(());
+            }
+            remaining -= wait;
+            let mut threshold = self.rng.next_f64() * total;
+            let mut choice = propensities.len() - 1;
+            for (index, a) in propensities.iter().enumerate() {
+                if threshold < *a {
+                    choice = index;
+                    break;
+                }
+                threshold -= *a;
+            }
+            let mut updated = self.counts[cell].clone();
+            self.net.apply_event(&mut updated, choice)?;
+            self.counts[cell] = updated;
+            self.stochastic_events += 1;
+        }
+    }
+
+    fn react_continuum(&mut self, cell: usize, dt: f64) -> Result<(), BridgeError> {
+        let volume = self.grid.cell_volume();
+        let concentrations = self.cell_concentrations(cell);
+        let rates = self.net.reaction_rates(&concentrations);
+        for (reaction_index, (reaction, rate)) in self.net.reactions().iter().zip(rates).enumerate()
+        {
+            let expected = volume * rate * dt;
+            let residual = &mut self.reaction_residual[cell][reaction_index];
+            *residual += expected;
+            let mut firings = residual.floor().max(0.0) as u64;
+            if firings > 0 {
+                // Never consume more molecules than the cell holds.
+                for &(species, delta) in reaction.net() {
+                    if delta < 0 {
+                        let available = self.counts[cell][species] / delta.unsigned_abs();
+                        firings = firings.min(available);
+                    }
+                }
+            }
+            *residual -= firings as f64;
+            if firings == 0 {
+                continue;
+            }
+            for &(species, delta) in reaction.net() {
+                if delta >= 0 {
+                    self.counts[cell][species] += delta as u64 * firings;
+                } else {
+                    self.counts[cell][species] -= delta.unsigned_abs() * firings;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn diffuse(&mut self, dt: f64) {
+        let species = self.net.species_count();
+        let volume = self.grid.cell_volume();
+        let hop_probability =
+            1.0 - (-self.grid.diffusivity * dt / (self.grid.dx * self.grid.dx)).exp();
+        let mut transfers = vec![0_i64; (self.grid.cells) * species];
+        for cell in 0..self.grid.cells.saturating_sub(1) {
+            let stochastic_edge = self.is_stochastic(cell) && self.is_stochastic(cell + 1);
+            for s in 0..species {
+                if stochastic_edge {
+                    let forwards = binomial(&mut self.rng, self.counts[cell][s], hop_probability);
+                    let backwards =
+                        binomial(&mut self.rng, self.counts[cell + 1][s], hop_probability);
+                    transfers[cell * species + s] -= forwards as i64;
+                    transfers[(cell + 1) * species + s] += forwards as i64;
+                    transfers[(cell + 1) * species + s] -= backwards as i64;
+                    transfers[cell * species + s] += backwards as i64;
+                } else {
+                    let c_left = self.counts[cell][s] as f64 / volume;
+                    let c_right = self.counts[cell + 1][s] as f64 / volume;
+                    let flux = self.grid.diffusivity * (c_left - c_right) / self.grid.dx;
+                    let expected = flux * self.grid.area * dt;
+                    let residual = &mut self.edge_residual[cell][s];
+                    *residual += expected;
+                    let mut moved = residual.trunc() as i64;
+                    if moved > 0 {
+                        moved = moved.min(self.counts[cell][s] as i64);
+                    } else if moved < 0 {
+                        moved = moved.max(-(self.counts[cell + 1][s] as i64));
+                    }
+                    *residual -= moved as f64;
+                    transfers[cell * species + s] -= moved;
+                    transfers[(cell + 1) * species + s] += moved;
+                }
+            }
+        }
+        for cell in 0..self.grid.cells {
+            for s in 0..species {
+                let delta = transfers[cell * species + s];
+                if delta >= 0 {
+                    self.counts[cell][s] += delta as u64;
+                } else {
+                    self.counts[cell][s] -= delta.unsigned_abs().min(self.counts[cell][s]);
+                }
+            }
+        }
+    }
+
+    /// Advances one step of size `dt`.
+    ///
+    /// Regions are classified at the start of the step from the current counts;
+    /// flooding in from neighbours can therefore change a cell's class between
+    /// steps, and that is what the region-flip counter records.
+    pub fn step(&mut self, dt: f64) -> Result<HybridStep, BridgeError> {
+        self.grid.check_dt(dt)?;
+        let total_before = self.total_molecules();
+        let regions: Vec<bool> = (0..self.grid.cells)
+            .map(|c| self.is_stochastic(c))
+            .collect();
+        let flips = regions
+            .iter()
+            .zip(&self.previous_regions)
+            .filter(|(now, before)| now != before)
+            .count();
+        if flips > 0 {
+            self.flips += flips;
+        }
+        self.previous_regions = regions.clone();
+        let stochastic_cells = regions.iter().filter(|s| **s).count();
+
+        for (cell, &stochastic) in regions.iter().enumerate() {
+            if stochastic {
+                self.react_stochastic(cell, dt)?;
+            } else {
+                self.react_continuum(cell, dt)?;
+            }
+        }
+        self.diffuse(dt);
+        Ok(HybridStep {
+            total_before,
+            total_after: self.total_molecules(),
+            stochastic_cells,
+            region_flips: flips,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::reversible_pair;
+
+    fn capwall_net() -> ReactionNetwork {
+        reversible_pair(1.0, 0.5).unwrap()
+    }
+
+    #[test]
+    fn permeability_wall_flux_matches_blueprint_expression() {
+        // O2_tissue only, no reactions: the wall is the sole source.
+        let net = ReactionNetwork::new(["O2_tissue"]).unwrap();
+        let grid = Grid1D::new(1, 1e-4, 1.0, 0.0).unwrap();
+        let permeability = 2.0e-3;
+        let outside = 0.21;
+        let mut bridge = ContinuumBridge::new(
+            net,
+            grid,
+            &[vec![0.0]],
+            Wall::permeable(1, outside, permeability),
+            Wall::Sealed,
+        )
+        .unwrap();
+        let inside = bridge.concentration(0, 0);
+        let expected = permeability * (outside - inside);
+        let flux = bridge.wall_flux(Side::Left, 0);
+        assert!(
+            (flux - expected).abs() <= 1e-12 * expected.abs(),
+            "flux={flux} expected p*(outside-inside)={expected}"
+        );
+        assert_eq!(bridge.wall_flux(Side::Right, 0), 0.0);
+
+        // Explicit stability for the wall is dx/(2p); one step past it errors.
+        let max_dt = bridge.max_stable_dt();
+        assert!((max_dt - grid.dx / (2.0 * permeability)).abs() < 1e-18);
+        assert!(matches!(
+            bridge.step(max_dt * 1.5),
+            Err(BridgeError::CflViolated { .. })
+        ));
+
+        // The ODE is dA/dt = (p/dx)(outside − A) = λ(outside − A); the RK4 step
+        // must recover A(t) = outside·(1 − e^(−λt)) (4th-order local error ≈ 1e-5).
+        let dt = max_dt * 0.5;
+        let lambda = permeability / grid.dx;
+        bridge.step(dt).unwrap();
+        let expected_after = outside * (1.0 - (-lambda * dt).exp());
+        let rel = (bridge.concentration(0, 0) - expected_after).abs() / expected_after;
+        assert!(
+            rel < 1e-4,
+            "concentration={} analytic={expected_after} rel={rel:e}",
+            bridge.concentration(0, 0)
+        );
+
+        // The instantaneous rate of change equals the wall flux divided by dx.
+        let tiny = 1e-8;
+        let slope = bridge.concentration(0, 0);
+        bridge.step(tiny).unwrap();
+        let rate = (bridge.concentration(0, 0) - slope) / tiny;
+        let expected_rate = permeability * (outside - slope) / grid.dx;
+        assert!(
+            (rate - expected_rate).abs() / expected_rate < 1e-5,
+            "dA/dt={rate} expected J/dx={expected_rate}"
+        );
+
+        // Integrate to equilibrium: the tissue cell reaches the blood value and
+        // the wall flux decays to zero.
+        bridge.integrate(0.5, dt).unwrap();
+        let equilibrium = bridge.concentration(0, 0);
+        let rel = (equilibrium - outside).abs() / outside;
+        assert!(
+            rel < 1e-3,
+            "equilibrium O2={equilibrium} outside={outside} rel={rel:e}"
+        );
+        assert!(bridge.wall_flux(Side::Left, 0).abs() < 1e-5);
+
+        // A sealed wall never moves anything.
+        let net = ReactionNetwork::new(["O2_tissue"]).unwrap();
+        let mut sealed =
+            ContinuumBridge::new(net, grid, &[vec![1.0]], Wall::Sealed, Wall::Sealed).unwrap();
+        sealed.step(dt).unwrap();
+        assert_eq!(sealed.concentration(0, 0), 1.0);
+    }
+
+    #[test]
+    fn sealed_diffusion_conserves_total_and_cfl_is_enforced() {
+        let net = capwall_net();
+        let grid = Grid1D::new(8, 1e-3, 1.0, 5e-4).unwrap();
+        let mut initial = vec![vec![0.0, 0.0]; 8];
+        for cell in initial.iter_mut() {
+            cell[0] = 1.0;
+            cell[1] = 0.5;
+        }
+        let mut bridge =
+            ContinuumBridge::new(net, grid, &initial, Wall::Sealed, Wall::Sealed).unwrap();
+        let before = bridge.species_totals();
+        let max_dt = grid.max_stable_dt();
+        let err = bridge.step(max_dt * 1.01).unwrap_err();
+        match err {
+            BridgeError::CflViolated { dt, max_dt: bound } => {
+                assert!(dt > bound && (bound - max_dt).abs() < 1e-18);
+            }
+            other => panic!("expected CFL error, got {other:?}"),
+        }
+        bridge.integrate(1.0, max_dt).unwrap();
+        // A ⇌ B conserves the molecule total; diffusion only redistributes it.
+        let before_total: f64 = before.iter().sum();
+        let after_total: f64 = bridge.species_totals().iter().sum();
+        let rel = (after_total - before_total).abs() / before_total;
+        assert!(
+            rel < 1e-12,
+            "total drifted by {rel:e} (before={before_total}, after={after_total})"
+        );
+    }
+
+    fn hybrid(threshold: u64) -> HybridBridge {
+        // Cell 0 starts far below the threshold, its neighbours far above it;
+        // diffusion floods cell 0 until it crosses into the continuum region.
+        let net = reversible_pair(5.0, 1.0).unwrap();
+        let grid = Grid1D::new(6, 1e-3, 1.0, 1e-5).unwrap();
+        let mut initial = vec![vec![0_u64, 0_u64]; 6];
+        initial[0] = vec![20, 0];
+        for cell in initial.iter_mut().skip(1) {
+            *cell = vec![2100, 0];
+        }
+        HybridBridge::new(net, grid, &initial, threshold, 2024).unwrap()
+    }
+
+    #[test]
+    fn bridge_conserves_total_molecules_exactly_across_region_switch() {
+        let mut bridge = hybrid(1000);
+        let total = bridge.total_molecules();
+        assert!(bridge.is_stochastic(0), "cell 0 must start stochastic");
+        let dt = bridge.grid.max_stable_dt() * 0.1;
+        let mut flips = 0;
+        let mut stochastic_steps = 0;
+        for _ in 0..2000 {
+            let report = bridge.step(dt).unwrap();
+            flips += report.region_flips;
+            if report.stochastic_cells > 0 {
+                stochastic_steps += 1;
+            }
+            assert_eq!(
+                report.total_before, report.total_after,
+                "step lost molecules: {} -> {}",
+                report.total_before, report.total_after
+            );
+        }
+        assert_eq!(
+            bridge.total_molecules(),
+            total,
+            "total changed across the switch"
+        );
+        assert_eq!(bridge.region_flips(), flips);
+        assert!(
+            !bridge.is_stochastic(0),
+            "cell 0 should have flooded past the threshold"
+        );
+        assert!(
+            flips >= 1,
+            "expected cell 0 to switch region, flips={flips}"
+        );
+        assert!(
+            stochastic_steps > 1,
+            "stochastic region ran only {stochastic_steps} steps"
+        );
+        assert!(
+            bridge.stochastic_events() > 0,
+            "no Gillespie event fired in the stochastic region"
+        );
+        let totals = bridge.species_totals();
+        assert_eq!(totals[0] + totals[1], total);
+    }
+
+    #[test]
+    fn hybrid_rejects_bad_cfl() {
+        let mut bridge = hybrid(64);
+        let too_big = bridge.grid.max_stable_dt() * 2.0;
+        assert!(matches!(
+            bridge.step(too_big),
+            Err(BridgeError::CflViolated { .. })
+        ));
+    }
+}
