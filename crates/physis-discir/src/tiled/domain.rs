@@ -18,10 +18,12 @@ use super::report::{BucketTally, TiledRunReport};
 
 /// Halo cells the padded field carries on every side.
 ///
-/// Two, not one: the dense upwind reconstruction indexes one cell past a
-/// `y` face when the normal speed is negative, so reproducing it bit for bit
-/// at a brick boundary needs the second neighbour as well.
-const HALO: usize = 2;
+/// One layer is enough for the supported first-order [`AdvectionScheme::Upwind`]
+/// stencil: a face reads only its adjacent upstream cell (the upwind cell on
+/// the low side for positive speed, on the high side for negative speed). The
+/// second-order reconstruction, which is rejected here, would additionally
+/// need the next cell upstream and therefore two layers.
+const HALO: usize = 1;
 
 /// Which per-brick measure drives the schedule's buckets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

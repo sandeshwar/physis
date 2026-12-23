@@ -4,11 +4,11 @@
 //! and runs the existing [`AdvectionDiffusion`](crate::flux::AdvectionDiffusion)
 //! flux stencil brick by brick. Every brick is a `Grid2D`-shaped tile with the
 //! same cell size as the parent grid; before each substep a brick gathers a
-//! two-cell halo from its neighbours (or from the domain boundary condition)
+//! one-cell halo from its neighbours (or from the domain boundary condition)
 //! into its own padded field, so no interior array is shared between bricks.
-//! The halo is two cells deep because the dense upwind reconstruction reads one
-//! cell past a face for negative `y` speed; one layer would change that
-//! neighbour's contribution at a brick boundary. Only the fluxes on faces
+//! One layer suffices for the first-order upwind reconstruction: a face reads
+//! only its adjacent upstream cell. (The second-order reconstruction, rejected
+//! on this path, would need two layers.) Only the fluxes on faces
 //! between bricks are exchanged, through a face-keyed buffer using the global
 //! [`Cell`]/[`Face`](physis_space::advect::Face) convention of
 //! `physis_space::advect::FluxBuffer`: a shared face carries one `f64` that
