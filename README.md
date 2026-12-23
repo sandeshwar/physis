@@ -9,13 +9,13 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers two 2D examples onto
+semantically checks a module, and `physis run` lowers three examples onto
 finite-volume solvers. The hot-sphere module has a momentum law, so it runs the
 coupled incompressible-flow and thermal path on the CPU; a module without one
-falls back to the conduction-only thermal path, whose step can also run on
-Metal with `--backend gpu`. The reaction–diffusion path runs on the CPU. The
-two 3D examples (`capillary_o2.phys`, `hot_sphere_3d.phys`) check but are not
-lowered.
+takes the conduction-only thermal path, in 2D or in 3D, and the 2D step can
+also run on Metal with `--backend gpu`. The reaction–diffusion path runs on the
+CPU. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`) checks without
+being lowered.
 
 ## Status
 
@@ -41,9 +41,15 @@ lowered.
   steady-state warm-up steps, with `1.4963694108381566e-9 mol` of O₂ supplied
   through the capillary wall and `1.496369331101071e-9 mol` consumed by
   respiration.
-- `capillary_o2.phys` and `hot_sphere_3d.phys` check but are outside the
-  current run subset: they declare `SoftVolume3D` and `Volume3D` domains, and
-  `physis run` lowers only 2D `Volume2D` domains.
+- `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
+  path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
+  598.3089873403553 K in the sphere and 293.15009736380546 K in the water with
+  zero drift. Momentum, buoyancy and advection are not integrated in 3D, and
+  `--backend gpu` prints a note and stays on the CPU because there is no 3D
+  device path.
+- `capillary_o2.phys` checks but is outside the current run subset: it declares
+  a 3D `SoftVolume3D` tissue domain and a `surrogate` solve clause, and
+  `physis run` supports neither.
 - The Metal backend in `physis-gpu` measures **2.6e9 cell updates/s** on an
   Apple M4 Max (40-core GPU), 512×512, 100 iterations after warm-up
   ([ADR 0006](docs/adr/0006-gpu-compute-model.md)). Its double-single path costs
@@ -53,7 +59,7 @@ lowered.
   `physis-space` bricks with finite-permeability walls, and a 1D continuum
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with the wall held at the reservoir concentration.
-- `cargo test --workspace` passes **522 tests**. `cargo fmt --all --check` and
+- `cargo test --workspace` passes **535 tests**. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
 - `physis-mpm` implements 3D material point method with neo-Hookean
@@ -77,7 +83,11 @@ refinement trigger in `physis-space`, brick split/merge with conservative
 reflux, a finite-permeability wall in the spatial reaction solver, MPM damage
 and fracture energy, a conservation-bounded learned surrogate, an
 unsteady zoom runtime, an FFI host path that emits exactly the CLI's JSON, and
-the `xtask bench` baseline guard now wired into CI.
+the `xtask bench` baseline guard now wired into CI. The 3D run path landed in
+the same window: `hot_sphere_3d.phys` now runs the conduction-only 3D step on
+an 80×80×80 grid (598.3089873403553 K sphere), and `physis-mpm` gained a
+library-level two-way coupling of its particles to a 3D incompressible flow;
+neither the 3D momentum terms nor the MPM coupling are reachable from the CLI.
 
 ## 30-second check
 
@@ -95,7 +105,7 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## What this is not yet
 
-`physis run` is not a general physics engine. It has three lowered paths:
+`physis run` is not a general physics engine. It has four lowered paths:
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -104,17 +114,21 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   advection–diffusion;
 - a conduction-only 2D thermal path for the same geometry when no momentum law
   is declared; this is the only path the GPU backend implements;
+- a conduction-only 3D thermal path for one `Volume3D` domain and one
+  `Sphere3D` rigid body, with the same thermal laws and couple but no momentum,
+  buoyancy or advection;
 - a 2D reaction–diffusion path with one `Volume2D` tissue domain, one
   Michaelis–Menten reaction consuming one substrate, a reservoir field, and a
   permeable-wall couple.
 
 Body motion stays fixed, `refine`/`sleep`/`target` are advisory notes, and the
-GPU covers the pure thermal step only. Reaction runs are CPU-only, and so are
-coupled thermal–flow runs: `--backend gpu` prints a note and keeps the CPU
-solver. 3D, tiled and MPM execution are implemented in the library crates but
-are not reachable from the CLI, and extra bodies, populations, unsupported
-interfaces, `surrogate` solve clauses and the 3D models are rejected with
-status `2`. The precise list, with the commands used to verify it, is in
+GPU covers the pure 2D thermal step only. Reaction and coupled thermal–flow
+runs are CPU-only, and so are 3D runs: `--backend gpu` prints a note and keeps
+the CPU solver. Tiled and MPM execution are implemented in the library crates
+but are not reachable from the CLI, and extra bodies, populations, unsupported
+interfaces, `surrogate` solve clauses, `SoftVolume3D` domains and 3D flow are
+rejected with status `2` or reported as notes. The precise list, with the
+commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#runtime-limits). Semantic
 diagnostics also name a declaration rather than a source span because the AST
 does not retain spans.

@@ -1,15 +1,15 @@
 # Physis examples
 
 Four complete `.phys` programs adapted from the blueprint, plus a C embedding
-example. Two programs run end to end through `physis run`; the two 3D programs
-and the embedding example only check.
+example. Three programs run end to end through `physis run`; the 3D
+`SoftVolume3D` program and the embedding example only check.
 
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
-| `hot_sphere_3d.phys` | Example A, in 3D | not lowered | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
+| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -31,7 +31,7 @@ ok: 12 items
 stoichiometry and interface checker all accepted the file. It does not imply
 that `physis run` can lower it.
 
-## Run the two supported 2D programs
+## Run the supported programs
 
 The hot-sphere coupled run:
 
@@ -77,6 +77,31 @@ simulated seconds: 20.0
 max CFL: 0.9
 ```
 
+The 3D conduction run:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/hot_sphere_3d.phys --backend cpu
+```
+
+<!-- examples-3d-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 80 x 80 x 80 cells (0.025 m per cell)
+backend: cpu
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.3089873403553 K
+water mean temperature: 293.15009736380546 K
+```
+
+The 3D path is conduction only: momentum, buoyancy and advection are notes,
+the body stays at its initial position, and there is no 3D GPU path — a
+`--backend gpu` request prints `note: there is no 3D GPU path; the 3D thermal
+solve runs on the CPU backend` and reports `backend: cpu`.
+
 The reaction report has no `backend:` line; the run is on the CPU, and a
 `--backend gpu` request adds a note saying the reaction solve stays there.
 
@@ -86,17 +111,8 @@ whole is pinned in the quickstart. The full thermal report, with the grid notes,
 the CG counts and every advisory note, is in the
 [quickstart](../docs/quickstart.md#4-run-the-hot-sphere-example).
 
-The two 3D programs check but do not lower. The `Volume3D` body example:
-
-<!-- examples-3d-body-run-output: docs_snippets.rs checks this error line -->
-
-```text
-$ cargo run --quiet -p physis-cli -- run examples/hot_sphere_3d.phys
-error: Tank: domain type `Volume3D` is not supported yet (only `Volume2D`)
-exit: 2
-```
-
-and the `SoftVolume3D` tissue example:
+The 3D capillary program, `SoftVolume3D` tissue with a surrogate solve clause,
+checks but does not lower:
 
 <!-- examples-3d-capillary-run-output: docs_snippets.rs checks this error line -->
 
@@ -106,10 +122,10 @@ error: Tissue: domain type `SoftVolume3D` is not supported yet (only `Volume2D`)
 exit: 2
 ```
 
-The limits behind this split — body motion fixed in the flow run, GPU for the
-pure thermal step only, reaction and coupled flow runs on the CPU, and no 3D,
-tiled or MPM execution from the CLI — are listed in
-[Runtime limits](../docs/language-reference.md#runtime-limits).
+The limits behind this split — body motion fixed in every path, 3D conduction
+without momentum, GPU for the pure 2D thermal step only, reaction and coupled
+flow runs on the CPU, and no tiled or MPM execution from the CLI — are listed
+in [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example
 
