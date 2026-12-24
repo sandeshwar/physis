@@ -27,7 +27,7 @@ use std::f64::consts::PI;
 use crate::data::Sample;
 use crate::fft::Dct;
 use crate::field::Field;
-use crate::regime::{Regime, RegimeError};
+use crate::regime::{Regime, RegimeError, Truncation};
 use crate::runtime::Surrogate;
 
 /// Orthonormal cosine basis on an `nx * ny` lattice, truncated at `k_band`.
@@ -49,6 +49,8 @@ pub enum BasisError {
     Empty,
     /// The transform needs an even length; the lattice must be even.
     OddLength,
+    /// The transform needs a power-of-two length.
+    NotPowerOfTwo,
     /// The retained band does not leave room for the truncation.
     BandTooWide,
 }
@@ -58,6 +60,9 @@ impl std::fmt::Display for BasisError {
         match self {
             BasisError::Empty => write!(f, "a spectral basis needs at least one cell per axis"),
             BasisError::OddLength => write!(f, "the cosine transform needs an even cell count"),
+            BasisError::NotPowerOfTwo => {
+                write!(f, "the transform needs a power-of-two cell count")
+            }
             BasisError::BandTooWide => {
                 write!(
                     f,
@@ -204,6 +209,25 @@ impl SpectralBasis {
             return 0.0;
         }
         (total - inside) / total
+    }
+}
+
+impl Truncation for SpectralBasis {
+    fn nx(&self) -> usize {
+        self.nx
+    }
+
+    fn ny(&self) -> usize {
+        self.ny
+    }
+
+    fn k_band(&self) -> usize {
+        self.k_band
+    }
+
+    fn tail_fraction_of(&self, field: &Field) -> f64 {
+        let coefs = self.analysis(field);
+        self.tail_fraction(&coefs)
     }
 }
 

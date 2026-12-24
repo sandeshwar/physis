@@ -23,17 +23,20 @@ touched.
 ## Decision
 
 `crates/physis-surrogate` is a CPU reference for a single-step learned advance
-of a diffusing scalar on a 2D sub-domain with Neumann walls, with an exact
-conservation fix-up and a checked input regime.
+of a diffusing scalar on a 2D sub-domain with Neumann walls, plus a uniform
+advection–diffusion regime on a periodic lattice, with an exact conservation
+fix-up and a checked input regime.
 
 | Module | Contents |
 | --- | --- |
 | `fft` | `Complex`, in-place radix-2 `Fft`, and `Dct` — the even-symmetric transform implemented as one complex FFT of the field mirrored about the wall |
 | `field` | `Field`, the dense `nx * ny` state, convertible to and from `physis_discir::Scalar2D` |
-| `data` | `Solver` (the `physis-discir` finite-volume reference), `Rng` (SplitMix64), `smooth_field`, `Sample`, `Dataset` |
+| `data` | `Solver` (the `physis-discir` finite-volume reference, Neumann diffusion and periodic advection–diffusion), `Rng` (SplitMix64), `smooth_field`, `periodic_field`, `Sample`, `Dataset` |
 | `spectral` | `SpectralBasis` (orthonormal cosine analysis/synthesis), `SpectralOperator` (49 learned multipliers), analytic `measure` gradient, `diffusion_symbol` |
-| `train` | `TrainConfig`, `train` (full-batch gradient descent), `standard_setup` |
-| `regime` | `Regime` — the accepted inputs — and `RegimeError`, the documented precondition check |
+| `fourier` | `FourierBasis` — orthonormal periodic 2D DFT, truncated at signed wavenumbers, Hermitian pair indexing |
+| `advection` | `AdvectionOperator` (85 complex multipliers), `AdvectionPairs`, analytic complex `measure` gradient, `AdvectionTrainConfig`, `train_advection` |
+| `train` | `TrainConfig`, `train` (full-batch gradient descent), `standard_setup`, `AdvectionSetup`, `advection_setup` |
+| `regime` | `Regime` — the accepted inputs, velocity band included — and `RegimeError`, the documented precondition check |
 | `conservation` | `ExactSum` (Shewchuk expansion), `ConservationGuard`, `Correction` |
 | `runtime` | `Surrogate` trait, `SurrogateRuntime`, `StepAudit`, `RunReport` |
 
@@ -138,6 +141,110 @@ rises to ~1.4 % and stays under the 2 % bar. This is the calibration that makes
 the precondition meaningful: accepted ⇒ truncation error under the bar for this
 regime.
 
+### 3a. Advection–diffusion: the basis changes with the walls
+
+The brief asked for a uniform velocity field and suggested the cosine
+multiplier could be extended to `exp(-i k·u dt)` times diffusion. That
+extension is not sound for Neumann walls, and the measurements say so plainly:
+
+- With a uniform velocity on a Neumann box the finite-volume wall face carries
+  an upwind flux `u · phi` (there is an inlet and an outlet even though the
+  *diffusive* wall is Neumann). Measured at `u = 0.1 m/s`: the total changes by
+  `8.9` on `1024` every step, `0.87 %` per step, so the exact-total guard would
+  have to undo physics it never learned.
+- A least-squares diagonal multiplier in the cosine basis on that data is
+  barely better than doing nothing: worst held-out relative L2 `0.78 %` at
+  `u = 0.05` (identity baseline `0.85 %`) and `1.52 %` at `u = 0.1` (identity
+  `1.66 %`). Translation mixes cosine into sine, so a real diagonal cosine
+  multiplier cannot represent it.
+
+The advection regime therefore uses **periodic walls**. No open inlet/outlet
+boundary terms were added; the periodic net flux is zero, so the volume
+integral is conserved exactly and the existing `ConservationGuard` needs no
+change. The FVM step (uniform grid, second-order upwind, periodic) is
+circulant, so it is exactly diagonal in the complex Fourier basis — the only
+setting in which a *multiplier* is the right hypothesis class for uniform
+advection.
+
+**Basis and operator.** `FourierBasis` is the orthonormal 2D DFT on the
+cell-centred lattice, truncated at signed wavenumbers `|p|, |q| <= k_band = 6`.
+A real field has `X(-k) = conj(X(k))`, so `AdvectionOperator` stores one
+complex multiplier per conjugate pair (`85` parameters) with
+`m(-k) = conj(m(k))` and a real DC multiplier. Multipliers are clipped to
+modulus `1 - 2^-20`: the learned map may rotate a mode (advection) and contract
+it (diffusion), never amplify it. The multiplier target is the FVM's own step,
+`exp(-i k·u dt)` times diffusion up to the second-order upwind's numerical
+diffusion; the maximum gap to the continuous symbol is `1.4e-2` at rest and
+`8.3e-2` at `u = 0.12 m/s`, which is the discretisation, not a fit error.
+
+**Training.** `train_advection` is full-batch gradient descent on the mean
+squared L2 loss with the analytic complex gradient
+`weight * 2 conj(X) R / (M N)` (`weight = 2` for a conjugate pair, `1` for DC,
+so the coefficient sum is exactly the field Parseval sum). Each parameter takes
+the diagonal step `lr * gradient / curvature`, where curvature is the weighted
+mean input energy of that mode — the natural metric for a diagonal linear model
+and the reason `20` iterations at `lr = 0.5` converge to `1e-12` loss from the
+identity. `tests/advection.rs::the_analytic_gradient_matches_central_differences`
+checks the gradient against central differences of the field-space loss to
+`2e-4` relative.
+
+**Data and regimen.** 32×32 periodic fields of modes `|p|, |q| <= 6`, centred on
+1 with extreme deviation 0.45, `64` train / `32` held-out pairs from the same
+seed. The FVM step is `dt = 0.05 dx² / alpha = 0.0488 s` (diffusion number
+`0.4` at the checkerboard), leaving room for the upwind advection: the Heun
+step is stable when `cfl + diff <= 0.5`, so the shipped speed limit is
+`|u| <= 0.12 m/s` (`cfl = 0.234` on an axis, `0.166` per axis diagonally).
+The velocity is a single constant vector; a spatially varying velocity is out
+of scope and is not faked (it is not diagonal in any fixed basis).
+
+```text
+velocity            held-out worst rel L2   identity worst   max |m - analytic|
+[ 0.00,  0.00]          3.05e-9                 3.19e-3            1.37e-2
+[+0.03,  0.00]          4.41e-9                 4.63e-3            1.66e-2
+[ 0.00, +0.03]          4.55e-9                 4.78e-3            1.66e-2
+[+0.03, +0.03]          5.45e-9                 5.71e-3            3.06e-2
+[+0.06,  0.00]          6.86e-9                 7.19e-3            3.80e-2
+[ 0.00, -0.06]          7.24e-9                 7.59e-3            3.80e-2
+[+0.05, +0.05]          7.92e-9                 8.31e-3            5.84e-2
+[+0.10, +0.05]          1.16e-8                 1.22e-2            9.68e-2
+[-0.06, +0.06]          9.77e-9                 1.02e-2            7.32e-2
+[+0.12,  0.00]          1.24e-8                 1.30e-2            8.33e-2
+```
+
+Worst held-out error over the sweep is `1.24e-8` against the `2 %` bar; the
+identity baseline reaches `1.3 %` at the fastest velocity because the fields
+are dominated by the mean, so the learned operator is `10^6` better than the
+baseline rather than merely under the bar.
+
+**Conservation and trajectory.** At `u = [0.08, 0.04]` over 200 steps:
+`max_drift = 0.0` bitwise on every step (`max_field_residual < 1e-12`), largest
+`max |T|` ratio `0.996238`, worst fix-up `2.866e-4 %` of the range, and the
+200-step trajectory matches the solver to `2.801e-7` relative L2.
+
+**Speed at 64² and 256²** (`tests/advection.rs::speed_at_64_and_256`, one
+advection–diffusion step on the same held-out fields, single core):
+
+| Lattice | Profile | FVM | Surrogate | Ratio |
+| --- | --- | --- | --- | --- |
+| 64×64 | release | 307.1 µs | 86.3 µs | 0.281 |
+| 64×64 | debug | 6019 µs | 4105 µs | 0.682 |
+| 256×256 | release | 4768 µs | 3471 µs | 0.728 |
+| 256×256 | debug | 92670 µs | 71763 µs | 0.774 |
+
+The surrogate wins at both sizes, but the FVM catches up as the grid grows
+(`0.28` → `0.73` in release): the transform is `O(N² log N)` while the
+five-point stencil is `O(N²)` with a small constant, and this scalar FFT
+allocates a row vector per transform stage. The honest claim is therefore "a
+win of 3.6× at 64² and 1.4× at 256² in release, shrinking with size", not a
+scaling win.
+
+**Regime.** `Regime::advection(32, 32, 6, 0.12)` adds the speed band to the
+standard state bounds. A velocity above `0.12 m/s` is rejected at construction
+with `RegimeError::OutOfVelocity { velocity, limit }`; the diffusion
+`Regime::standard` has `max_speed = 0`, so it rejects any nonzero velocity too.
+State rejections (lattice, finiteness, amplitude, roughness) are unchanged and
+shared through the `Truncation` trait.
+
 ### 4. Where conservation is enforced, and why the reported residual is 0
 
 The walls are Neumann, so nothing crosses them and the volume integral of the
@@ -217,10 +324,22 @@ it is that one step is a fixed 49-multiplier pass whose cost does not depend on
 a stencil evaluation per face, which is what a batched GPU transform can
 exploit.
 
+The advection–diffusion regime (section 3a) is held to the same bar in
+`tests/advection.rs`:
+
+| Criterion | Target | Measured | Test |
+| --- | --- | --- | --- |
+| Held-out relative L2 per step, 10 velocities in `|u| <= 0.12` | < 2 % | **1.24e-8 worst** | `tests/advection.rs` |
+| 200-step drift at `[0.08, 0.04]` | exactly 0 | **0.0, bitwise, every step** | `tests/advection.rs` |
+| 200-step trajectory vs solver | bounded | **2.801e-7 relative L2** | `tests/advection.rs` |
+| Out-of-regime input / velocity | typed error | lattice, NaN, amplitude, roughness, `OutOfVelocity` | `tests/advection.rs` |
+| Analytic complex gradient | correct | matches central differences to 2e-4 relative | `tests/advection.rs` |
+| Speed at 64² / 256² (release) | measured | **0.281× / 0.728×** of FVM | `tests/advection.rs` |
+
 ### 7. Accepted regime (the "speed of sound" of the claim)
 
-`Regime::check` runs inside `SpectralOperator::step` before anything else, and
-returns a `RegimeError` naming the violation. The regime is:
+`Regime::check` runs inside the operator's `step` before anything else, and
+returns a `RegimeError` naming the violation. The diffusion regime is:
 
 - the training lattice (32×32 cells, unit square, Neumann walls);
 - fields whose values lie in `[0.5, 1.5]` (the amplitude band of the training
@@ -228,15 +347,29 @@ returns a `RegimeError` naming the violation. The regime is:
 - fields whose energy above `k_band = 6` is at most 1 % (smoothness — what the
   truncation can absorb);
 - finite values;
-- one step of the trained `dt`, with the trained diffusivity.
+- one step of the trained `dt`, with the trained diffusivity;
+- zero velocity (`max_speed = 0`).
 
-Outside that, the operator has no error bound and refuses to run. It is not
-general: it does not know advection, other diffusivities, other `dt`, other
-walls, 3D, or fields with structure below `2 dx`. Each of those would need its
-own data and its own band.
+The advection–diffusion regime is the same state band on a periodic 32×32
+lattice with `dt = 0.0488 s`, plus a speed limit `|u| <= 0.12 m/s`.
+`Regime::check_velocity` returns `RegimeError::OutOfVelocity` outside it.
+
+Outside those regimes, the operators have no error bound and refuse to run.
+They are not general: a spatially varying velocity, other diffusivities, other
+`dt`, mixed walls, 3D, or fields with structure below `2 dx` each need their
+own data and their own band. With Neumann walls and a uniform velocity there is
+no diagonal multiplier to train (section 3a), so that combination is
+deliberately not claimed.
 
 ## Alternatives rejected
 
+- **Uniform advection with Neumann walls and a diagonal cosine multiplier.**
+  Measured on the Neumann FVM data: the total carries a wall flux of `0.87 %`
+  per step at `u = 0.1 m/s`, and the best diagonal cosine fit gives `0.78 %`
+  worst held-out error at `u = 0.05` (identity `0.85 %`) and `1.52 %` at
+  `u = 0.1` (identity `1.66 %`) — no useful learning, and a conservation guard
+  that would have to remove the wall flux. A translation is not diagonal in the
+  Neumann cosine basis; the periodic Fourier basis is the honest setting.
 - **Plain DFT of the field (periodic basis), multipliers truncated at 6.**
   Measured on the same data: 2.6 % mean relative error with the analytic
   symbol, and 2.0 % mean (3.95 % worst) with least-squares-optimal diagonal
@@ -272,12 +405,20 @@ own data and its own band.
   should quote both.
 - The regime check is part of the value: it converts "does the surrogate work
   here?" into an error that the compiler or CLI can act on.
+- The advection–diffusion regime extends the same construction to a uniform
+  velocity. The basis changes with the walls: a translation is diagonal in the
+  periodic Fourier basis, not in the Neumann cosine basis, and the periodic
+  net flux is zero so the same exact-total guard applies unchanged. The
+  operator is `1.24e-8` worst held-out error across the velocity sweep, with
+  bitwise-zero drift over 200 steps and a 3.6× / 1.4× release speed-up at
+  64² / 256².
 - Deferred — what moving it into the GPU kernel (§6.4) would need:
   - **Transform** — a warp-tiled batched FFT over the sub-domain instead of the
     scalar `O(N log N)` loop here; the mirrored extension doubles the length, so
     the first saving is to fold the mirror into a real-to-real kernel.
-  - **Multipliers** — 49 constants in shared memory, keyed by `(p, q)`, applied
-    between the two transform stages in the same kernel.
+  - **Multipliers** — 49 real cosine constants or 85 complex Fourier constants
+    in shared memory, keyed by `(p, q)`, applied between the two transform
+    stages in the same kernel.
   - **Conservation** — the guard's expansion arithmetic has no device analogue
     yet. Either a single-CTA fix-up with double-double (compensated) sums,
     restating the zero claim as "compensated f64", or the fix-up stays on the
@@ -286,11 +427,12 @@ own data and its own band.
   - **Regime check** — finiteness and the amplitude band are one pass; the tail
     energy is available from the analysis stage the kernel already runs. The
     kernel should return a status bit for rejection instead of an error path.
-  - **Sub-domain boundaries** — the transform already encodes the Neumann wall.
-    A sub-domain coupled to an FVM neighbour needs the neighbour's wall flux
-    handed in as an inhomogeneity, which is the interface stencil of §6.2 and is
-    not in this crate.
-  - **Beyond one linear step** — advection, variable or temperature-dependent
-    diffusivity, other `dt`, Dirichlet or periodic walls, 3D, and multi-step
-    composition all break the diagonalization this operator relies on. Each
-    needs its own dataset and its own regime check.
+  - **Sub-domain boundaries** — the cosine transform encodes the Neumann wall
+    and the Fourier transform encodes the periodic one. A sub-domain coupled to
+    an FVM neighbour needs the neighbour's wall flux handed in as an
+    inhomogeneity, which is the interface stencil of §6.2 and is not in this
+    crate; a uniform-velocity cell inside a larger flow needs that interface too.
+  - **Beyond one linear step** — a spatially varying velocity, variable or
+    temperature-dependent diffusivity, other `dt`, Dirichlet or mixed walls,
+    3D, and multi-step composition all break the diagonalization this operator
+    relies on. Each needs its own dataset and its own regime check.
