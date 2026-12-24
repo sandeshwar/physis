@@ -9,10 +9,11 @@
 //!
 //! Both advective schemes (`Upwind`, `SecondOrderUpwind`) and both time
 //! integrators (`Euler`, `Heun`) are implemented, defaulting to the CPU
-//! solver's defaults. Every read clamps into the interior, which is the mirror
-//! ghost the CPU fills at a Neumann wall; the advective wall flux that can
-//! still cross a driven boundary is summed by a parallel balance pass so the
-//! host ledger sees the same `in`/`out` amounts the CPU ledger reports.
+//! solver's defaults. The state can use Neumann walls, Dirichlet walls (`cell
+//! ghost = 2 * wall - interior`, matching `physis-discir`) or periodic wrap on
+//! each side independently. The full wall flux — advective and, for Dirichlet,
+//! diffusive — is summed by a parallel balance pass so the host ledger sees the
+//! same `in`/`out` amounts the CPU ledger reports.
 //!
 //! # Layout and dispatches
 //!
@@ -55,10 +56,10 @@ const COUPLED_STAGE_WGSL: &str = include_str!("transport3d_coupled_stage.wgsl");
 const COUPLED_BALANCE_WGSL: &str = include_str!("transport3d_coupled_balance.wgsl");
 
 /// Bytes of the stage parameter block.
-const STAGE_PARAMS_BYTES: u64 = 112;
+const STAGE_PARAMS_BYTES: u64 = 192;
 
 /// Bytes of one balance parameter block.
-const BALANCE_PARAMS_BYTES: u64 = 144;
+const BALANCE_PARAMS_BYTES: u64 = 224;
 
 /// Bytes of one step's boundary totals: `(in, out)` as double-single pairs.
 const TOTALS_BYTES: u64 = 16;
@@ -85,6 +86,115 @@ impl AdvectionScheme3D {
             Self::Upwind => 0,
             Self::SecondOrderUpwind => 1,
         }
+    }
+}
+
+/// Boundary condition on one side of a 3D transport domain.
+///
+/// These match `physis_discir::grid3d::Bc`: [`Self::Neumann`] mirrors the
+/// adjacent interior cell, [`Self::Dirichlet`] puts the wall value on the
+/// boundary face so a cell ghost is `2 * wall - interior`, and
+/// [`Self::Periodic`] wraps to the opposite side.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum TransportBc3D {
+    /// Adiabatic/reflective wall (the default).
+    #[default]
+    Neumann,
+    /// Fixed wall value on the boundary face.
+    Dirichlet(f64),
+    /// Wrap around to the opposite side.
+    Periodic,
+}
+
+impl TransportBc3D {
+    fn code(self) -> u32 {
+        match self {
+            Self::Neumann => 0,
+            Self::Dirichlet(_) => 1,
+            Self::Periodic => 2,
+        }
+    }
+
+    fn wall(self) -> f64 {
+        match self {
+            Self::Dirichlet(value) => value,
+            Self::Neumann | Self::Periodic => 0.0,
+        }
+    }
+}
+
+/// Boundary conditions for all six sides of a 3D transport domain.
+///
+/// The side names match `physis_discir::grid3d::Bounds3D`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TransportBounds3D {
+    /// Low `x` side.
+    pub left: TransportBc3D,
+    /// High `x` side.
+    pub right: TransportBc3D,
+    /// Low `y` side.
+    pub bottom: TransportBc3D,
+    /// High `y` side.
+    pub top: TransportBc3D,
+    /// Low `z` side.
+    pub back: TransportBc3D,
+    /// High `z` side.
+    pub front: TransportBc3D,
+}
+
+impl TransportBounds3D {
+    /// Adiabatic/reflective walls on every side.
+    #[must_use]
+    pub fn neumann() -> Self {
+        Self::default()
+    }
+
+    /// Periodic in all three directions.
+    #[must_use]
+    pub fn periodic() -> Self {
+        Self {
+            left: TransportBc3D::Periodic,
+            right: TransportBc3D::Periodic,
+            bottom: TransportBc3D::Periodic,
+            top: TransportBc3D::Periodic,
+            back: TransportBc3D::Periodic,
+            front: TransportBc3D::Periodic,
+        }
+    }
+
+    /// The same prescribed value on every side.
+    #[must_use]
+    pub fn dirichlet(value: f64) -> Self {
+        let side = TransportBc3D::Dirichlet(value);
+        Self {
+            left: side,
+            right: side,
+            bottom: side,
+            top: side,
+            back: side,
+            front: side,
+        }
+    }
+
+    fn validate(self) -> Result<(), GpuError> {
+        let sides = [
+            self.left,
+            self.right,
+            self.bottom,
+            self.top,
+            self.back,
+            self.front,
+        ];
+        for side in sides {
+            if let TransportBc3D::Dirichlet(value) = side
+                && !value.is_finite()
+            {
+                return Err(GpuError::InvalidConfig(
+                    "Dirichlet wall value must be finite".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -130,6 +240,8 @@ pub struct TransportModel3D {
     pub scheme: AdvectionScheme3D,
     /// Time integrator.
     pub time: TimeScheme3D,
+    /// Boundary conditions of the transported state.
+    pub bounds: TransportBounds3D,
     /// Largest admissible local Courant number.
     pub max_courant: f64,
 }
@@ -160,6 +272,7 @@ impl TransportModel3D {
             diffusivity,
             scheme: AdvectionScheme3D::default(),
             time: TimeScheme3D::default(),
+            bounds: TransportBounds3D::neumann(),
             max_courant,
         }
     }
@@ -175,6 +288,13 @@ impl TransportModel3D {
     #[must_use]
     pub fn with_time(mut self, time: TimeScheme3D) -> Self {
         self.time = time;
+        self
+    }
+
+    /// Selects the boundary conditions of the transported state.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: TransportBounds3D) -> Self {
+        self.bounds = bounds;
         self
     }
 
@@ -197,7 +317,7 @@ impl TransportModel3D {
 /// This is the three-dimensional twin of [`crate::CoupledModel`]: a
 /// cell-centred temperature advected by a staggered (x-face, y-face, z-face)
 /// velocity field, with piecewise capacity/diffusivity, harmonically averaged
-/// conductivity `k = capacity * diffusivity`, Neumann walls and Heun.
+/// conductivity `k = capacity * diffusivity`, configurable boundaries and Heun.
 ///
 /// The face velocities are flat and halo-free, matching
 /// [`crate::PressureProjection3D`]:
@@ -232,6 +352,8 @@ pub struct CoupledModel3D {
     pub scheme: AdvectionScheme3D,
     /// Time integrator.
     pub time: TimeScheme3D,
+    /// Boundary conditions of the transported state.
+    pub bounds: TransportBounds3D,
     /// Largest admissible local Courant number.
     pub max_courant: f64,
 }
@@ -268,6 +390,7 @@ impl CoupledModel3D {
             diffusivity,
             scheme: AdvectionScheme3D::default(),
             time: TimeScheme3D::default(),
+            bounds: TransportBounds3D::neumann(),
             max_courant,
         }
     }
@@ -283,6 +406,13 @@ impl CoupledModel3D {
     #[must_use]
     pub fn with_time(mut self, time: TimeScheme3D) -> Self {
         self.time = time;
+        self
+    }
+
+    /// Selects the boundary conditions of the transported state.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: TransportBounds3D) -> Self {
+        self.bounds = bounds;
         self
     }
 }
@@ -321,6 +451,7 @@ struct UniformState3D {
     velocity: [f64; 3],
     scheme: AdvectionScheme3D,
     time: TimeScheme3D,
+    bounds: TransportBounds3D,
     pipelines: Pipelines3D,
     params_stage: wgpu::Buffer,
     stage1_groups: [wgpu::BindGroup; 3],
@@ -333,6 +464,7 @@ struct UniformState3D {
 struct CoupledState3D {
     scheme: AdvectionScheme3D,
     time: TimeScheme3D,
+    bounds: TransportBounds3D,
     diffusivity: Vec<f64>,
     stage1: wgpu::ComputePipeline,
     stage2: wgpu::ComputePipeline,
@@ -429,6 +561,7 @@ impl<'a> DsTransportSolver3D<'a> {
                 "velocity must be finite".to_owned(),
             ));
         }
+        model.bounds.validate()?;
         for z in 0..grid.nz() {
             for y in 0..grid.ny() {
                 for x in 0..grid.nx() {
@@ -571,6 +704,7 @@ impl<'a> DsTransportSolver3D<'a> {
                     velocity: model.velocity,
                     scheme: model.scheme,
                     time: model.time,
+                    bounds: model.bounds,
                 },
                 0.0,
             ),
@@ -682,6 +816,7 @@ impl<'a> DsTransportSolver3D<'a> {
                 velocity: model.velocity,
                 scheme: model.scheme,
                 time: model.time,
+                bounds: model.bounds,
                 pipelines,
                 params_stage,
                 stage1_groups,
@@ -718,7 +853,7 @@ impl<'a> DsTransportSolver3D<'a> {
     /// and advances it with [`Self::step`], which reproduces
     /// `physis-discir`'s `AdvectionDiffusion3D` step with a staggered
     /// `FaceVector3D` (direction-consistent second-order upwind, harmonic
-    /// conductivity, Neumann walls and Heun by default). [`Self::update_velocity`]
+    /// conductivity, configurable boundaries and Heun by default). [`Self::update_velocity`]
     /// re-uploads the projected velocity before the next step.
     pub fn new_coupled(
         device: &'a Device,
@@ -821,6 +956,7 @@ impl<'a> DsTransportSolver3D<'a> {
                 "velocity must be finite".to_owned(),
             ));
         }
+        model.bounds.validate()?;
         check_grid3d(device, grid, 12)?;
 
         let max_rate = coupled_max_rate3d(
@@ -946,6 +1082,7 @@ impl<'a> DsTransportSolver3D<'a> {
                     velocity: [0.0; 3],
                     scheme: model.scheme,
                     time: model.time,
+                    bounds: model.bounds,
                 },
                 0.0,
             ),
@@ -1058,6 +1195,7 @@ impl<'a> DsTransportSolver3D<'a> {
             mode: Mode3D::Coupled(Box::new(CoupledState3D {
                 scheme: model.scheme,
                 time: model.time,
+                bounds: model.bounds,
                 diffusivity: model.diffusivity,
                 stage1,
                 stage2,
@@ -1314,6 +1452,7 @@ impl<'a> DsTransportSolver3D<'a> {
                         velocity: state.velocity,
                         scheme: state.scheme,
                         time: state.time,
+                        bounds: state.bounds,
                     },
                     dt,
                 );
@@ -1331,6 +1470,7 @@ impl<'a> DsTransportSolver3D<'a> {
                         velocity: [0.0; 3],
                         scheme: state.scheme,
                         time: state.time,
+                        bounds: state.bounds,
                     },
                     dt,
                 );
@@ -1352,6 +1492,7 @@ impl<'a> DsTransportSolver3D<'a> {
                     velocity: state.velocity,
                     scheme: state.scheme,
                     time: state.time,
+                    bounds: state.bounds,
                 },
                 slot,
             ),
@@ -1364,6 +1505,7 @@ impl<'a> DsTransportSolver3D<'a> {
                     velocity: [0.0; 3],
                     scheme: state.scheme,
                     time: state.time,
+                    bounds: state.bounds,
                 },
                 slot,
             ),
@@ -1647,6 +1789,7 @@ struct ModelBits {
     velocity: [f64; 3],
     scheme: AdvectionScheme3D,
     time: TimeScheme3D,
+    bounds: TransportBounds3D,
 }
 
 /// Largest local CFL rate over a staggered velocity field, matching
@@ -2045,7 +2188,8 @@ fn stage_params_bytes(
     put_ds(&mut data, 72, model.velocity[1]);
     put_ds(&mut data, 80, model.velocity[2]);
     put_ds(&mut data, 88, dt);
-    data[96..100].copy_from_slice(&1.0_f32.to_le_bytes());
+    put_bounds(&mut data, 96, model.bounds);
+    data[176..180].copy_from_slice(&1.0_f32.to_le_bytes());
     data
 }
 
@@ -2076,8 +2220,27 @@ fn balance_params_bytes(
     put_ds(&mut data, 104, model.dx * model.dz);
     put_ds(&mut data, 112, model.dx * model.dy);
     put_ds(&mut data, 120, 0.0);
-    data[128..132].copy_from_slice(&1.0_f32.to_le_bytes());
+    put_bounds(&mut data, 128, model.bounds);
+    data[208..212].copy_from_slice(&1.0_f32.to_le_bytes());
     data
+}
+
+/// Writes the boundary block shared by the stage and balance uniforms.
+fn put_bounds(data: &mut [u8], offset: usize, bounds: TransportBounds3D) {
+    put_u32(data, offset, bounds.left.code());
+    put_u32(data, offset + 4, bounds.right.code());
+    put_u32(data, offset + 8, bounds.bottom.code());
+    put_u32(data, offset + 12, bounds.top.code());
+    put_u32(data, offset + 16, bounds.back.code());
+    put_u32(data, offset + 20, bounds.front.code());
+    put_u32(data, offset + 24, 0);
+    put_u32(data, offset + 28, 0);
+    put_ds(data, offset + 32, bounds.left.wall());
+    put_ds(data, offset + 40, bounds.right.wall());
+    put_ds(data, offset + 48, bounds.bottom.wall());
+    put_ds(data, offset + 56, bounds.top.wall());
+    put_ds(data, offset + 64, bounds.back.wall());
+    put_ds(data, offset + 72, bounds.front.wall());
 }
 
 #[cfg(test)]

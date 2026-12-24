@@ -6,12 +6,12 @@
 //! cleanly when no GPU adapter is available.
 
 use physis_discir::{
-    AdvectionDiffusion3D, AdvectionScheme, Bounds3D, CflControl3D, FaceVector3D,
+    AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds3D, CflControl3D, FaceVector3D,
     Grid3D as CpuGrid3D, Location3D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     AdvectionScheme3D, ConservationAudit3D, Device, DsTransportSolver3D, Grid3D, TimeScheme3D,
-    TransportModel3D,
+    TransportBc3D, TransportBounds3D, TransportModel3D,
 };
 
 const FLUID_CAPACITY: f64 = 4.0e6;
@@ -364,6 +364,155 @@ fn boundary_totals_match_the_cpu_ledger() {
     assert!(
         (gpu_out - cpu_out).abs() / scale < 1.0e-9,
         "outflow differs"
+    );
+}
+
+#[test]
+fn dirichlet_walls_match_the_cpu_reference() {
+    let Some((device, _guard)) = device_or_skip("dirichlet_walls_match_the_cpu_reference") else {
+        return;
+    };
+    let mut fixture = fixture(16, VELOCITY, false);
+    let cpu_bounds = Bounds3D {
+        left: Bc::Dirichlet(310.0),
+        right: Bc::Dirichlet(280.0),
+        bottom: Bc::Dirichlet(300.0),
+        top: Bc::Dirichlet(330.0),
+        back: Bc::Dirichlet(290.0),
+        front: Bc::Dirichlet(315.0),
+    };
+    let gpu_bounds = TransportBounds3D {
+        left: TransportBc3D::Dirichlet(310.0),
+        right: TransportBc3D::Dirichlet(280.0),
+        bottom: TransportBc3D::Dirichlet(300.0),
+        top: TransportBc3D::Dirichlet(330.0),
+        back: TransportBc3D::Dirichlet(290.0),
+        front: TransportBc3D::Dirichlet(315.0),
+    };
+    fixture.cpu_field.set_bounds(cpu_bounds);
+    let cpu_model = cpu_model(
+        &fixture,
+        AdvectionScheme::SecondOrderUpwind,
+        TimeScheme::Heun,
+    );
+    let mut solver = DsTransportSolver3D::new(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(
+            &fixture,
+            AdvectionScheme3D::SecondOrderUpwind,
+            TimeScheme3D::Heun,
+        )
+        .with_bounds(gpu_bounds),
+    )
+    .expect("solver");
+    let dt = solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+
+    let mut reference = fixture.cpu_field.clone();
+    let (mut cpu_in, mut cpu_out) = (0.0_f64, 0.0_f64);
+    for _ in 0..50 {
+        solver.step(dt).expect("step");
+        let step = reference.advance(&cpu_model, dt).expect("cpu step");
+        let balance = step.fluxes.boundary_balance(&fixture.cpu_grid, dt);
+        cpu_in += balance.inflow;
+        cpu_out += balance.outflow;
+        reference = step.state;
+    }
+    let out = solver.read_f64().expect("read");
+    let error = max_relative(&out, &reference, &fixture);
+    let (gpu_in, gpu_out) = solver.boundary_totals();
+    let scale = cpu_in.abs().max(cpu_out.abs()).max(1.0);
+    let ledger_error = (gpu_in - cpu_in).abs().max((gpu_out - cpu_out).abs()) / scale;
+    println!(
+        "Dirichlet 50-step max relative difference: {error:.3e}; boundary in/out GPU {gpu_in:.6e}/{gpu_out:.6e}, CPU {cpu_in:.6e}/{cpu_out:.6e}"
+    );
+    assert!(error < 1.0e-9, "Dirichlet walls drifted to {error:.3e}");
+    assert!(
+        ledger_error < 1.0e-9,
+        "Dirichlet boundary ledger differs by {ledger_error:.3e}"
+    );
+}
+
+#[test]
+fn periodic_box_matches_the_cpu_reference() {
+    let Some((device, _guard)) = device_or_skip("periodic_box_matches_the_cpu_reference") else {
+        return;
+    };
+    let mut fixture = fixture(16, VELOCITY, false);
+    fixture.cpu_field.set_bounds(Bounds3D::periodic());
+    let cpu_model = cpu_model(
+        &fixture,
+        AdvectionScheme::SecondOrderUpwind,
+        TimeScheme::Heun,
+    );
+    let mut solver = DsTransportSolver3D::new(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(
+            &fixture,
+            AdvectionScheme3D::SecondOrderUpwind,
+            TimeScheme3D::Heun,
+        )
+        .with_bounds(TransportBounds3D::periodic()),
+    )
+    .expect("solver");
+    let dt = solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+
+    let mut reference = fixture.cpu_field.clone();
+    for _ in 0..50 {
+        solver.step(dt).expect("step");
+        reference = reference.advance(&cpu_model, dt).expect("cpu step").state;
+    }
+    let out = solver.read_f64().expect("read");
+    let error = max_relative(&out, &reference, &fixture);
+    println!("Periodic 50-step max relative difference: {error:.3e}");
+    assert!(error < 1.0e-9, "Periodic box drifted to {error:.3e}");
+}
+
+#[test]
+fn periodic_box_conserves_energy() {
+    let Some((device, _guard)) = device_or_skip("periodic_box_conserves_energy") else {
+        return;
+    };
+    let fixture = fixture(16, VELOCITY, false);
+    let mut solver = DsTransportSolver3D::new(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(
+            &fixture,
+            AdvectionScheme3D::SecondOrderUpwind,
+            TimeScheme3D::Heun,
+        )
+        .with_bounds(TransportBounds3D::periodic()),
+    )
+    .expect("solver");
+    let dt = solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+    let volume = solver.cell_volume();
+    let initial = solver.read_f64().expect("read");
+    let mut audit =
+        ConservationAudit3D::new(fixture.gpu_grid, volume, &fixture.gpu_capacity, &initial);
+
+    let steps = 200_u32;
+    let census = steps / 8;
+    for _ in 0..8 {
+        for _ in 0..census {
+            solver.step(dt).expect("step");
+        }
+        let out = solver.read_f64().expect("read");
+        let (inflow, outflow) = solver.boundary_totals();
+        audit.record(&out, inflow, outflow);
+    }
+    let drift = audit.max_relative_drift();
+    let (inflow, outflow) = solver.boundary_totals();
+    println!(
+        "Periodic 200-step energy drift: {drift:.3e} (boundary in/out {inflow:.3e}/{outflow:.3e})"
+    );
+    assert!(
+        drift < 1.0e-12,
+        "periodic box energy drifted by {drift:.3e}"
     );
 }
 

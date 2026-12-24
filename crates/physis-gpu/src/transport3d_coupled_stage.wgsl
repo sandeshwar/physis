@@ -7,10 +7,12 @@
 // `Scalar3D::advance` with a staggered `FaceVector3D`, including commit
 // 1618310's direction-consistent upwind faces: for a positive face speed the
 // upstream cell is `(i - 1, j, k)` and the far cell `(i - 2, j, k)`; for a
-// negative face speed they are `(i, j, k)` and `(i + 1, j, k)`. Every far read
-// clamps into the interior, the mirror ghost the CPU fills at a Neumann wall,
-// so the diffusive wall flux vanishes identically and any advective wall flux
-// is summed by the companion balance pass.
+// negative face speed they are `(i, j, k)` and `(i + 1, j, k)`. State reads
+// resolve the configured boundary condition: Neumann mirrors the adjacent
+// interior cell, Dirichlet puts the wall on the boundary face (cell ghost
+// `2w - interior`), and periodic wraps to the opposite side. Capacity and
+// conductivity still clamp into the interior, and the full wall flux is
+// summed by the companion balance pass.
 //
 // The face velocities are flat and halo-free, matching `PressureProjection3D`:
 //   x: `i + (nx + 1) * (j + ny * k)`     for `i in 0..=nx`
@@ -33,6 +35,14 @@ struct CoupledStageParams3D {
     pad2: vec2<f32>,
     pad3: vec2<f32>,
     dt: vec2<f32>,
+    // Boundary codes: 0 = Neumann, 1 = Dirichlet, 2 = periodic.
+    // `bc_xy` holds (left, right, bottom, top); `bc_z` holds (back, front).
+    bc_xy: vec4<u32>,
+    bc_z: vec4<u32>,
+    // Double-single wall values for (left, right), (bottom, top), (back, front).
+    wall_x: vec4<f32>,
+    wall_y: vec4<f32>,
+    wall_z: vec4<f32>,
     // `one` is exactly 1.0 at runtime; lights up `ds_opaque_sub`.
     control: vec4<f32>,
 };
@@ -71,6 +81,109 @@ fn slot(x: i32, y: i32, z: i32) -> u32 {
     return ((u32(z) + 1u) * params.shape.y + (u32(y) + 1u)) * params.shape.x + (u32(x) + 1u);
 }
 
+fn to_ds(value: vec2<f32>) -> Ds {
+    return Ds(value.x, value.y);
+}
+
+const BC_NEUMANN: u32 = 0u;
+const BC_DIRICHLET: u32 = 1u;
+const BC_PERIODIC: u32 = 2u;
+
+fn wrap(index: i32, count: i32) -> i32 {
+    let m = index % count;
+    if (m < 0) {
+        return m + count;
+    }
+    return m;
+}
+
+fn resolve_axis(index: i32, count: i32, low: u32, high: u32) -> i32 {
+    if (index == -1 && low == BC_PERIODIC) {
+        return count - 1;
+    }
+    if (index == count && high == BC_PERIODIC) {
+        return 0;
+    }
+    if (index >= -1 && index <= count) {
+        return index;
+    }
+    if (index < 0) {
+        if (low == BC_PERIODIC) {
+            return wrap(index, count);
+        }
+        return -1;
+    }
+    if (high == BC_PERIODIC) {
+        return wrap(index, count);
+    }
+    return count;
+}
+
+fn wall_left() -> Ds {
+    return Ds(params.wall_x.x, params.wall_x.y);
+}
+
+fn wall_right() -> Ds {
+    return Ds(params.wall_x.z, params.wall_x.w);
+}
+
+fn wall_bottom() -> Ds {
+    return Ds(params.wall_y.x, params.wall_y.y);
+}
+
+fn wall_top() -> Ds {
+    return Ds(params.wall_y.z, params.wall_y.w);
+}
+
+fn wall_back() -> Ds {
+    return Ds(params.wall_z.x, params.wall_z.y);
+}
+
+fn wall_front() -> Ds {
+    return Ds(params.wall_z.z, params.wall_z.w);
+}
+
+fn state_at(x: i32, y: i32, z: i32, one: f32) -> Ds {
+    let nx = i32(params.dims.x);
+    let ny = i32(params.dims.y);
+    let nz = i32(params.dims.z);
+    let rx = resolve_axis(x, nx, params.bc_xy.x, params.bc_xy.y);
+    let ry = resolve_axis(y, ny, params.bc_xy.z, params.bc_xy.w);
+    let rz = resolve_axis(z, nz, params.bc_z.x, params.bc_z.y);
+    let ix = clamp(rx, 0, nx - 1);
+    let iy = clamp(ry, 0, ny - 1);
+    let iz = clamp(rz, 0, nz - 1);
+    var value = to_ds(state[slot(ix, iy, iz)]);
+    if (rx == -1) {
+        if (params.bc_xy.x == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_left(), 2.0), value, one);
+        }
+    } else if (rx == nx) {
+        if (params.bc_xy.y == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_right(), 2.0), value, one);
+        }
+    }
+    if (ry == -1) {
+        if (params.bc_xy.z == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_bottom(), 2.0), value, one);
+        }
+    } else if (ry == ny) {
+        if (params.bc_xy.w == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_top(), 2.0), value, one);
+        }
+    }
+    if (rz == -1) {
+        if (params.bc_z.x == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_back(), 2.0), value, one);
+        }
+    } else if (rz == nz) {
+        if (params.bc_z.y == BC_DIRICHLET) {
+            value = ds_sub(ds_mul_f32(wall_front(), 2.0), value, one);
+        }
+    }
+    return value;
+}
+
 fn clamp_x(x: i32) -> i32 {
     return clamp(x, 0, i32(params.dims.x) - 1);
 }
@@ -81,14 +194,6 @@ fn clamp_y(y: i32) -> i32 {
 
 fn clamp_z(z: i32) -> i32 {
     return clamp(z, 0, i32(params.dims.z) - 1);
-}
-
-fn to_ds(value: vec2<f32>) -> Ds {
-    return Ds(value.x, value.y);
-}
-
-fn state_at(x: i32, y: i32, z: i32) -> Ds {
-    return to_ds(state[slot(clamp_x(x), clamp_y(y), clamp_z(z))]);
 }
 
 fn capacity_at(x: i32, y: i32, z: i32) -> Ds {
@@ -158,14 +263,14 @@ fn face_x(i: i32, j: i32, k: i32, one: f32) -> Ds {
     let speed = speed_x_at(i, j, k);
     let upstream = non_negative(speed);
     let near_i = select(i, i - 1, upstream);
-    var phi = state_at(near_i, j, k);
+    var phi = state_at(near_i, j, k, one);
     if (params.dims.w == 1u) {
         let far_i = select(i + 1, i - 2, upstream);
-        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(far_i, j, k), 0.5), one);
+        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(far_i, j, k, one), 0.5), one);
     }
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(near_i, j, k));
     let gradient = ds_mul(
-        ds_sub(state_at(i, j, k), state_at(i - 1, j, k), one),
+        ds_sub(state_at(i, j, k, one), state_at(i - 1, j, k, one), one),
         inv_dx(),
     );
     let face_k = harmonic(conductivity_at(i - 1, j, k), conductivity_at(i, j, k), one);
@@ -177,14 +282,14 @@ fn face_y(i: i32, j: i32, k: i32, one: f32) -> Ds {
     let speed = speed_y_at(i, j, k);
     let upstream = non_negative(speed);
     let near_j = select(j, j - 1, upstream);
-    var phi = state_at(i, near_j, k);
+    var phi = state_at(i, near_j, k, one);
     if (params.dims.w == 1u) {
         let far_j = select(j + 1, j - 2, upstream);
-        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(i, far_j, k), 0.5), one);
+        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(i, far_j, k, one), 0.5), one);
     }
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, near_j, k));
     let gradient = ds_mul(
-        ds_sub(state_at(i, j, k), state_at(i, j - 1, k), one),
+        ds_sub(state_at(i, j, k, one), state_at(i, j - 1, k, one), one),
         inv_dy(),
     );
     let face_k = harmonic(conductivity_at(i, j - 1, k), conductivity_at(i, j, k), one);
@@ -196,14 +301,14 @@ fn face_z(i: i32, j: i32, k: i32, one: f32) -> Ds {
     let speed = speed_z_at(i, j, k);
     let upstream = non_negative(speed);
     let near_k = select(k, k - 1, upstream);
-    var phi = state_at(i, j, near_k);
+    var phi = state_at(i, j, near_k, one);
     if (params.dims.w == 1u) {
         let far_k = select(k + 1, k - 2, upstream);
-        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(i, j, far_k), 0.5), one);
+        phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(i, j, far_k, one), 0.5), one);
     }
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, j, near_k));
     let gradient = ds_mul(
-        ds_sub(state_at(i, j, k), state_at(i, j, k - 1), one),
+        ds_sub(state_at(i, j, k, one), state_at(i, j, k - 1, one), one),
         inv_dz(),
     );
     let face_k = harmonic(conductivity_at(i, j, k - 1), conductivity_at(i, j, k), one);
