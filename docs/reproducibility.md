@@ -103,8 +103,8 @@ are described below.
 | README: `physis fmt hot_sphere_2d.phys` | 0.01 |
 | quickstart: check the formatted module | 0.01 |
 | quickstart: hot-sphere CPU run | 8.24 |
-| examples: reaction CPU run (`cargo run`) | 4.27 |
-| quickstart: reaction `--backend gpu` stays on the CPU | 4.01 |
+| examples: reaction CPU run (`cargo run`) | 4.10 |
+| quickstart: reaction `--backend gpu` small-grid host note | 3.96 |
 | quickstart: hot-sphere `--steps 1` | 0.05 |
 | quickstart: hot-sphere `--grid 48` | 1.67 |
 | quickstart: hot-sphere `--json --steps 1` | 0.05 |
@@ -124,6 +124,12 @@ list; the difference is almost entirely the test stage (552.22 s serial versus
 `--steps 1`; the adapter check and the coupled-run fallback note are what it
 verifies. The full thermal CPU run is the 8.24 s documented one.
 
+The reaction GPU route is measured separately at 256² in release, since the
+stage table only exercises the 31×31 host path. With `--grid 256` the device
+run takes 494.97 s against 654.57 s for the CPU reference (196,738 warm-up +
+11,651 steps each), 1.32× faster; penetration depth, supplied and consumed O₂
+agree to `1.5e-8` relative. That pair is not a fresh-build stage.
+
 ### Output checked by the run
 
 - All three example checks print their documented counts: `ok: 12 items`,
@@ -132,8 +138,9 @@ verifies. The full thermal CPU run is the 8.24 s documented one.
   report block, including all `note:` lines and the drift/temperature values.
   Only `elapsed:` is exempt.
 - The reaction run matches the stable lines in `examples/README.md`.
-- `--steps 1`, `--grid 48`, `--json`, and an explicit `--backend gpu` on the
-  reaction module behave as the quickstart says.
+- `--steps 1`, `--grid 48`, `--json`, `--grid` on the reaction path, and an
+  explicit `--backend gpu` on the small reaction module (which keeps diffusion
+  on the host and says why) behave as the quickstart says.
 - The reader's `minimal.phys` checks as `ok: 4 items` and formats cleanly.
 - `physis run examples/capillary_o2.phys` exits `2` with the documented
   `SoftVolume3D` error.

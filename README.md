@@ -14,13 +14,16 @@ onto the finite-volume and material-point solvers. The hot-sphere module has a m
 runs the coupled incompressible-flow and thermal path; a module without one
 takes the conduction-only thermal path, in 2D or in 3D. The 2D conduction path
 can also step on a brick decomposition with `--tiles BX BY`; coupled, 3D and
-reaction runs reject that flag. Both 2D paths can run on Metal with
+reaction runs reject that flag. Both 2D thermal paths can run on Metal with
 `--backend gpu`: the thermal step is on the device, and a coupled run also puts
 the pressure projection on the device when the grid has at least 65,536 cells
 (256×256). Below that threshold the projection stays on the host and the run
-prints a note. Momentum prediction and Brinkman penalization remain host steps
-either way. The reaction–diffusion path runs on the CPU. Only the 3D
-`SoftVolume3D` example (`capillary_o2.phys`) checks without being lowered.
+prints a note. A reaction–diffusion run also puts its diffusion step on the
+device at 65,536 cells or more and keeps it on the host below with a note; the
+capillary wall exchange, Michaelis–Menten uptake and conservation ledger stay
+on the host with one readback per step. Momentum prediction and Brinkman
+penalization remain host steps either way. Only the 3D `SoftVolume3D` example
+(`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
@@ -69,11 +72,17 @@ sphere mean temperature: 598.9964007489531 K
 water mean temperature: 293.1517366815351 K
 ```
 
-- `physis run examples/tissue_oxygen_2d.phys` runs the reaction–diffusion path
-  on the CPU: a 31×31 grid, 171 steps over 20.0 simulated seconds after 3942
-  steady-state warm-up steps, with `1.4942020171648122e-9 mol` of O₂ supplied
-  through the capillary wall and `1.4942019373283121e-9 mol` consumed by
-  respiration.
+- `physis run examples/tissue_oxygen_2d.phys --backend cpu` runs the
+  reaction–diffusion path on the CPU: a 31×31 grid, 171 steps over 20.0
+  simulated seconds after 3942 steady-state warm-up steps, with
+  `1.4942020171648122e-9 mol` of O₂ supplied through the capillary wall and
+  `1.4942019373283121e-9 mol` consumed by respiration. At 961 cells
+  `--backend gpu` keeps diffusion on the host and says so in a note; from
+  65,536 cells the diffusion step moves to the device while the wall exchange,
+  Michaelis–Menten uptake and ledger stay on the host. At 256², selected with
+  `--grid 256`, the device run is 1.32× faster than the CPU reference (495 s
+  against 655 s over the full tissue horizon) and agrees with it to `1.5e-8`
+  relative in penetration depth and in supplied and consumed O₂.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
   598.3089873403553 K in the sphere and 293.15009736380546 K in the water with
@@ -193,11 +202,15 @@ Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
 under its declared `gravity`. `refine`/`sleep`/`target` are advisory notes. The
 GPU runs the 2D thermal step for both the conduction-only and coupled paths;
 a coupled GPU run also projects pressure on the device at 65,536 cells or more
-and keeps it on the host below, saying which in a note. Momentum prediction and
-Brinkman penalization stay on the host. Reaction runs and the 3D paths stay on
-the CPU: `--backend gpu` prints a note and keeps the CPU solver. `--tiles BX BY`
-runs the 2D conduction path on the brick decomposition; coupled, 3D and
-reaction runs are rejected with status `2` and a message naming the lowering.
+and keeps it on the host below, saying which in a note. A reaction run puts its
+diffusion step on the device at 65,536 cells or more, keeps it on the host
+below with a note, and always keeps the capillary wall exchange,
+Michaelis–Menten uptake and conservation ledger on the host (one readback per
+step). Momentum prediction and Brinkman penalization stay on the host. The 3D
+and MPM paths stay on the CPU: `--backend gpu` prints a note and keeps the CPU
+solver. `--tiles BX BY` runs the 2D conduction path on the brick decomposition;
+coupled, 3D and reaction runs are rejected with status `2` and a message naming
+the lowering.
 `SoftVolume3D` domains and 3D flow are
 rejected with status `2` or reported as notes. The precise list, with the
 commands used to verify it, is in
@@ -236,7 +249,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D, 3D, tiled), coupled incompressible flow, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D thermal step (conduction-only or coupled) and, at ≥ 65,536 cells, the coupled pressure projection for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D thermal step (conduction-only or coupled), the coupled pressure projection at ≥ 65,536 cells, and the reaction diffusion step at ≥ 65,536 cells for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks, 2–4 bucket local time schedule, sleep/wake, refinement trigger, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA with permeable walls, 1D reaction–diffusion bridge; supplies the tissue network for `physis run` |
 | `physis-scale` | Cell upscaling, effective-tensor bounds, on-demand zoom and an unsteady zoom runtime |

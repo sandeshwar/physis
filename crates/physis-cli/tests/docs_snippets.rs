@@ -619,9 +619,32 @@ fn documented_run_flags_match_cli() {
         .expect("the physis binary runs");
     assert_eq!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let quickstart = root.join("docs/quickstart.md");
+    let expected = text_block_after(&quickstart, "<!-- quickstart-reaction-gpu-note");
+    assert_lines_present(
+        &stderr,
+        &expected,
+        "docs/quickstart.md small-grid reaction GPU note",
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/tissue_oxygen_2d.phys",
+            "--backend",
+            "cpu",
+            "--grid",
+            "32",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
     assert!(
-        stderr.contains("keeps diffusion on the host"),
-        "a GPU request on a small reaction module must explain why it stays on the CPU:\n{stderr}"
+        String::from_utf8_lossy(&output.stdout).contains("grid: 32 x 32 cells"),
+        "--grid 32 should override the reaction path's adaptive grid"
     );
 }
 

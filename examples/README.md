@@ -7,7 +7,7 @@ embedding example only check.
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
-| `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
+| `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU/GPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
 | `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense or `--tiles`) | a momentum-free thermal module, the same fluid-solid couple, and a brick-decomposition run at `--tiles 4 4` |
@@ -108,6 +108,12 @@ simulated seconds: 20.0
 max CFL: 0.9
 ```
 
+At 961 cells the grid is below the 65,536-cell threshold, so `--backend gpu`
+keeps diffusion on the host and prints a note; from 256² the diffusion step
+moves to the device. `--grid 256` selects the 256×256 tissue grid used for that
+measurement: the device run is 1.32× faster than the CPU reference (495 s
+against 655 s over the full horizon) and agrees to `1.5e-8` relative.
+
 The 3D conduction run:
 
 ```sh
@@ -162,8 +168,11 @@ the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
 exact messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
 
-The reaction report has no `backend:` line; the run is on the CPU, and a
-`--backend gpu` request adds a note saying the reaction solve stays there.
+The reaction report has no `backend:` line on the host path. A `--backend gpu`
+request below 65,536 cells adds a note saying diffusion stays on the host; at
+65,536 cells or more the diffusion step runs on the device, the note says so,
+and `--json` reports `backend: gpu (metal)`. The capillary wall exchange,
+Michaelis–Menten uptake and conservation ledger stay on the host either way.
 
 The soft-body MPM run:
 
@@ -213,11 +222,11 @@ exit: 2
 
 The limits behind this split — body motion released only by a declared body
 `gravity`, 3D conduction without momentum, the GPU running the 2D thermal step
-(and, at ≥ 65,536 cells, the coupled pressure projection; reaction and 3D stay
-on the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
-coupled, 3D and reaction modules), and the limits of the MPM path (one
-`SoftBody<Material>` box, no fluid coupling, no damage integration) — are
-listed in
+(and, at ≥ 65,536 cells, the coupled pressure projection and the reaction
+diffusion step; 3D stays on the CPU), tiled execution for the 2D conduction
+path only (`--tiles` rejects coupled, 3D and reaction modules), and the limits
+of the MPM path (one `SoftBody<Material>` box, no fluid coupling, no damage
+integration) — are listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example
