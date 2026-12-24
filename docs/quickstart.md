@@ -296,7 +296,7 @@ The GPU run's stable lines:
 <!-- quickstart-3d-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
 
 ```text
-note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold)
 grid: 80 x 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 2

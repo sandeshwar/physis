@@ -213,14 +213,22 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 }
             }
         }
-        (lower::Config::Flow3D(_), BackendRequest::Gpu) => {
-            eprintln!(
-                "note: the 3D coupled thermal–flow solve stays on the CPU backend: device \
-                 pressure projection is not implemented in 3D yet"
-            );
-            Resolution::Cpu { note: None }
+        (lower::Config::Flow3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
+        (lower::Config::Flow3D(flow), _) => {
+            if gpu::coupled3d_uses_device(flow) {
+                match backend::resolve(backend, physis_gpu::Device::new) {
+                    Ok(resolution) => resolution,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                }
+            } else {
+                Resolution::Cpu {
+                    note: Some(gpu::coupled3d_note(flow)),
+                }
+            }
         }
-        (lower::Config::Flow3D(_), _) => Resolution::Cpu { note: None },
         (lower::Config::Mpm(_), BackendRequest::Gpu) => {
             eprintln!(
                 "note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend"
@@ -257,6 +265,10 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         (lower::Config::Thermal3D(thermal), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::thermal3d_note(thermal));
             gpu::execute_gpu_3d(thermal, steps, device)
+        }
+        (lower::Config::Flow3D(flow), Resolution::Gpu(device)) => {
+            eprintln!("note: {}", gpu::coupled3d_note(flow));
+            gpu::execute_coupled_3d(flow, steps, device)
         }
         _ => simulate::execute(&config, steps),
     };

@@ -18,8 +18,9 @@ reaction runs reject that flag. The thermal step runs on Metal with `--backend
 gpu` in both 2D paths and on the 3D conduction path. A 2D coupled run also
 puts the pressure projection on the device when the grid has at least 65,536
 cells (256×256). Below that threshold the projection stays on the host and the
-run prints a note; the 3D coupled thermal–flow path stays on the CPU because
-device pressure projection is not implemented in 3D yet. A reaction–diffusion
+run prints a note; the 3D coupled path uses the same device projection and
+thermal diffusion at 32,768 cells or more and stays on the host below with a
+note. A reaction–diffusion
 run also puts its diffusion step on the device at 65,536 cells or more and
 keeps it on the host below with a note; the capillary wall exchange,
 Michaelis–Menten uptake and conservation ledger stay on the host with one
@@ -95,14 +96,14 @@ water mean temperature: 293.1517366815351 K
   `3.8952375049298194e-16`), sphere `598.3089873403524 K` and water
   `293.15009736380557 K`, agreeing with the CPU sphere mean to `4.8e-15`
   relative. At 96³ the GPU run takes 0.091 s against 0.340 s for the CPU
-  (release). A 3D *coupled flow* run still stays on the CPU because device
-  pressure projection is not implemented in 3D yet. The GPU report's stable
+  (release). A 3D coupled flow run uses the device projection and thermal
+  diffusion at 32,768 cells or more. The GPU report's stable
   lines are pinned below.
 
 <!-- readme-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
-note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold)
 grid: 80 x 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 2
@@ -178,13 +179,11 @@ an 80×80×80 grid (598.3089873403553 K sphere), and `physis-mpm` gained a
 library-level two-way coupling of its particles to a 3D incompressible flow.
 The 3D momentum terms and the MPM fluid coupling are not reachable from the
 default 80×80×80 run, but a `SoftBody<Material>` declaration now selects the
-MPM path for a gravity-released soft block. A coarser 3D `--grid` within the
-coupled solver's 64,000-cell budget takes the CPU 3D coupled flow path; a 3D
-momentum law above that budget becomes a note and the run stays conduction
-only.
-The 3D conduction thermal step now also runs on the Metal device; a 3D coupled
-thermal–flow run still stays on the CPU because device pressure projection is
-not implemented in 3D yet.
+MPM path for a gravity-released soft block. A 3D `--grid` above the coupled solver's
+64,000-cell default budget takes the coupled path; the default 80×80×80 grid
+stays conduction-only with a note. A gravity-declared body translates and
+rotates through the grid; a body without gravity is held. Above 32,768 cells
+the coupled path puts the projection and thermal diffusion on the Metal device.
 The tiled path is reachable from the CLI for 2D conduction only:
 `physis run --tiles BX BY` steps the brick decomposition, and the new
 `examples/conduction_2d.phys` runs at `--tiles 4 4` with 16 bricks and 30
@@ -237,13 +236,14 @@ a note. A reaction run puts its diffusion step on the device at 65,536 cells
 or more, keeps it on the host below with a note, and always keeps the capillary
 wall exchange, Michaelis–Menten uptake and conservation ledger on the host (one
 readback per step). Momentum prediction and Brinkman penalization stay on the
-host. The 3D coupled thermal–flow path and the MPM path stay on the CPU:
-`--backend gpu` prints a note and keeps the CPU solver. `--tiles BX BY` runs
+host. The 3D coupled path puts its projection and thermal diffusion on the
+device at 32,768 cells or more and keeps them on the host below with a note;
+`Config::Mpm` stays on the CPU with a note. `--tiles BX BY` runs
 the 2D conduction path on the brick decomposition; coupled, 3D and reaction
 runs are rejected with status `2` and a message naming the lowering.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
-grid above the coupled solver's 64,000-cell budget is reported as a note and
-the run stays conduction-only. The precise list, with the
+default grid above the coupled solver's 64,000-cell budget is reported as a note
+and the run stays conduction-only (an explicit `--grid` runs the coupled solve). The precise list, with the
 commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#runtime-limits). Semantic
 diagnostics also name a declaration rather than a source span because the AST
