@@ -130,8 +130,8 @@ fn zoom_changes_the_answer_by_more_than_one_percent() {
     let before = relative_l2(&coarse_only, &fine_ref, 16);
     let after = relative_l2(&report.solution, &fine_ref, 16);
     println!(
-        "coarse vs zoom relative difference {:.3e}; fine l2 {:.3e} -> {:.3e}; {} steps",
-        change, before, after, report.zoom_steps
+        "coarse vs zoom relative difference {:.3e}; fine l2 {:.3e} -> {:.3e}; {} steps; continuity {:.3e}",
+        change, before, after, report.zoom_steps, report.flux_continuity
     );
     assert!(change > 1e-2, "zoom made no difference: {change:.3e}");
     // With the true local medium in the cell law the coarse model also tracks

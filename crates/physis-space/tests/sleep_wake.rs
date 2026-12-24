@@ -124,6 +124,17 @@ fn a_front_wakes_the_sleeping_half_and_mass_is_untouched() {
         "the front did not cross into the sleeping half"
     );
     let drift = (after.mass_end - mass_before).abs() / mass_before;
+    println!(
+        "sleep/wake run: {} intervals, {} skipped, {} sleeps, {} wakes; \
+         final mass {:.15} against {}, relative drift {:.3e}",
+        after.stats.intervals,
+        after.stats.skipped_tile_steps,
+        after.stats.sleeps,
+        after.stats.wakes,
+        after.mass_end,
+        INJECTED,
+        drift
+    );
     assert!(
         drift < 1e-12,
         "waking changed the conserved total: {drift:e}"

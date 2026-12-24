@@ -7,7 +7,7 @@
 //! last-bit difference between that exact total and the stored `f64` nodes.
 
 use physis_discir::Grid3D;
-use physis_mpm::{Mpm, MpmConfig, NeoHookean, Particle, Walls, block};
+use physis_mpm::{Mpm, MpmConfig, NeoHookean, Particle, STENCIL, Walls, block};
 
 /// Deterministic uniform samples, so the test needs no RNG dependency.
 fn samples(count: usize, seed: u64) -> Vec<f64> {
@@ -70,6 +70,15 @@ fn every_transfer_conserves_mass_bit_for_bit() {
         40
     );
     assert!(worst_gap < 1e-15, "node mass gap {worst_gap:e}");
+
+    let cubic_nodes = 4 * 4 * 4;
+    let ratio = cubic_nodes as f64 / STENCIL as f64;
+    println!(
+        "cubic B-spline stencil work: {ratio:.3}x the quadratic stencil \
+         ({cubic_nodes} vs {STENCIL} nodes)"
+    );
+    assert_eq!(STENCIL, 27);
+    assert!((ratio - 2.4).abs() < 0.05);
 }
 
 #[test]

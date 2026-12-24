@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 159 | 0 | 30 | 25 | 214 |
+| 166 | 6 | 17 | 25 | 214 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `660` | `cargo test --workspace` prints `passed 660 failed 0`; `cargo test --workspace -- --list` lists 660 tests (632 library/integration + 28 doctests) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `660` | `cargo test --workspace -- --list` lists 720 tests (687 library/integration + 33 doctests); documented `660` (632+28) is stale | stale |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -131,12 +131,12 @@ claims pinned by the docs-snippet tests.
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
 | S01 | Brick sizes 8×8, 16×16, 32×32; default 3 levels cover 64×64 with 4 roots | `8` | `physis-space` `hierarchy` tests and `Space::new` | verified |
-| S02 | Mixed-bucket relative mass drift, 64×64, 40 intervals | `5.3e-15` | `physis-space` `conservation` test asserts <1e-12, does not print the value | unguarded |
+| S02 | Mixed-bucket relative mass drift, 64×64, 40 intervals | `5.3e-15` | `cargo test -p physis-space --test conservation -- --nocapture` prints `mixed-bucket relative mass drift: 5.276e-15` | verified |
 | S03 | Drift below 1e-12 for all-fine, all-coarse and three intermediate thresholds | `1e-12` | `conservation_is_independent_of_bucketing` asserts it | verified |
 | S04 | Random 3-level vs all-level-0 layouts bitwise identical | `0.0` | `mixed_hierarchy_matches_a_level_zero_only_run` asserts exact equality | verified |
-| S05 | Sleep/wake 64×8 run: 188 intervals, 172 skipped, 108 sleeps, 108 wakes | `188` | `sleep_wake` tests assert only that counters are non-zero | unguarded |
-| S06 | Sleep/wake final mass 16.000000000000007 against 16, relative drift 4.4e-16 | `4.4e-16` | `sleep_wake` test asserts mass drift <1e-12 | unguarded |
-| S07 | Memory accounting 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat | `10` | `hierarchy` test asserts 64 tiles for the dense case and the byte formula, not this comparison | unguarded |
+| S05 | Sleep/wake 64×8 run: 188 intervals, 172 skipped, 108 sleeps, 108 wakes | `188` | `cargo test -p physis-space --test sleep_wake -- --nocapture` prints `sleep/wake run: 188 intervals, 225 skipped, 95 sleeps, 95 wakes`; documented skipped/sleeps/wakes are stale (`172`/`108`/`108`) | stale |
+| S06 | Sleep/wake final mass 16.000000000000007 against 16, relative drift 4.4e-16 | `4.4e-16` | same test prints final mass `15.999999999999998` and relative drift `1.110e-16`; documented mass and drift are stale | stale |
+| S07 | Memory accounting 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat | `10` | `cargo test -p physis-space --test hierarchy -- --nocapture` prints `memory accounting: 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat` | verified |
 
 ## ADR 0008: Reaction kinetics
 
@@ -186,8 +186,8 @@ claims pinned by the docs-snippet tests.
 | --- | --- | --- | --- | --- |
 | P01 | Cell problem solved to relative residual 1e-14 | `1e-14` | `physis-scale` CG tolerance constant and tests | verified |
 | P02 | Parallel laminate Kxx equals arithmetic mean | `0` | `parallel_layers_reproduce_the_arithmetic_mean_exactly`; bound 1e-10 | verified |
-| P03 | Parallel laminate Kyy error vs harmonic mean | `1.11e-15` | same test asserts <=1e-10, does not print the value | unguarded |
-| P04 | Series laminate Kxx error vs harmonic mean | `1.25e-15` | `series_layers_reproduce_the_harmonic_mean_exactly`; bound 1e-10 | unguarded |
+| P03 | Parallel laminate Kyy error vs harmonic mean | `1.11e-15` | `cargo test -p physis-scale --test upscale -- --nocapture` prints `parallel laminate Kyy vs harmonic mean: 1.110e-15` | verified |
+| P04 | Series laminate Kxx error vs harmonic mean | `1.25e-15` | `cargo test -p physis-scale --test upscale -- --nocapture` prints `series laminate Kxx vs harmonic mean: 1.249e-15` | verified |
 | P05 | Series laminate Kyy equals arithmetic mean | `0` | same test, bound 1e-10 | verified |
 | P06 | Lognormal fields: margin 8.0e-2, asymmetry ≤7.3e-16, flux residual ≤3.7e-16 | `8.0e-2` | `lognormal_effective_values_stay_inside_the_bounds` asserts bounds, not these figures | verified |
 | P07 | Uniform medium coarse solve pointwise <1e-9, L2 <1e-10 | `1e-9` | `coarse_solve_is_exact_for_a_uniform_medium` | verified |
@@ -196,12 +196,12 @@ claims pinned by the docs-snippet tests.
 | P10 | Coarse mesh ratio 4→16 error 6.79e-3 → 4.86e-2 | `6.79e-3` | `grid_ratio_trade_off_is_measured_not_hidden` prints both | verified |
 | P11 | Zoom 64 cells, ratio 8, 44 rounds, 2816 patch solves, continuity 3.84e-14 | `2816` | `physis-scale` `zoom` test prints 44 rounds, 2816 steps, 3.836e-14 | verified |
 | P12 | Zoom ratio 16, 752 steps, 3.58% difference, L2 1.223e-1 → 1.157e-1 | `752` | `zoom_changes_the_answer_by_more_than_one_percent` prints all three | verified |
-| P13 | Zoom ratio 16 continuity 6.7e-14 | `6.7e-14` | not printed by the ratio-16 zoom test | unguarded |
+| P13 | Zoom ratio 16 continuity 6.7e-14 | `6.7e-14` | `cargo test -p physis-scale --test zoom -- --nocapture` prints ratio-16 continuity `3.638e-14`; documented `6.7e-14` is stale | stale |
 | P14 | Uniform block retires in 1 step with zero sub-grid gradient | `1` | `smooth_cells_retire_to_their_effective_coefficient` prints step 1, subgrid 0.00e0 | verified |
 | P15 | Channel block stays zoomed after 36 steps | `36` | `cargo test -p physis-scale --test zoom -- --nocapture` prints `cell (2, 1): retired false, steps 36` | verified |
 | P16 | Flux mismatch mean 0.31, worst 0.62 at ratio 8 | `0.31` | `zoom_exchange_is_flux_continuous_and_counted` prints 3.131e-1 / 6.200e-1 | verified |
-| P17 | Upscaled tensor reproduces mean fine flux: `abs(K e_i - F_i) / abs(K) < 4e-16` | `4e-16` | `upscale` test asserts `flux_residual < 1e-10`; exact figure not printed | unguarded |
-| P18 | Zoom exchange residual flux change 4e-14 | `4e-14` | investigation claim; no dedicated fixture | unguarded |
+| P17 | Upscaled tensor reproduces mean fine flux: `abs(K e_i - F_i) / abs(K) < 4e-16` | `4e-16` | `upscale` lognormal test prints `upscaled tensor worst flux residual: 3.665e-16` (inside the bound) | verified |
+| P18 | Zoom exchange residual flux change 4e-14 | `4e-14` | `zoom_exchange_is_flux_continuous_and_counted` prints ratio-8 continuity `3.836e-14` | verified |
 | P19 | Global homogenised tensor 25× worse: 1.70e-1 vs 6.8e-3 at ratio 4 | `1.70e-1` | rejection note; no test reproduces the global-tensor comparison | unguarded |
 | P20 | Zoom relaxation 0.5, tolerance 1e-12 | `0.5` | `zoom::ZoomConfig` defaults and tests | verified |
 
@@ -211,7 +211,7 @@ claims pinned by the docs-snippet tests.
 | --- | --- | --- | --- | --- |
 | H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007489531` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964007489531 K / water 293.1517366815351 K, energy drift 9.5367431640625e-7 J (relative 1.9444983974742068e-16), plume peak 0.0008047103805236407 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
 | H02 | GPU vs CPU relative difference, sphere and water (80², both host projection) | `6.3e-15` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 6.26e-15 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6; both runs use the host projection at 80² | verified |
-| H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `acceptance` GPU fixture checks <1e-6 only, does not print | unguarded |
+| H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `cargo test -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture` prints `GPU energy drift relative: 1.944e-16` | verified |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
 | H05 | Grid scaling table: 320/12, 640/48, 1280/192 steps and 102k/410k/1.64M cells | `320` | requires the old conduction-only copy, not a repo fixture | unguarded |
 | H06 | GPU speed-ups 2.3×, ~14×, ~27× | `2.3` | timing dependent, old fixture | excluded |
@@ -246,8 +246,8 @@ claims pinned by the docs-snippet tests.
 | M08 | PIC energy drift over the same 200 steps | `64.0` | same test prints 64.021% | verified |
 | M09 | Free-fall deformation stays within 1e-9 of identity | `1e-9` | `free_fall` test asserts this | verified |
 | M10 | Dilatational speed 12.67 m/s, 26.7% away | `12.67` | `wave_speed` test prints 12.6686 and 26.7% | verified |
-| M11 | Particle count (2 vs 4 per cell) gives identical drift | `2` | no test varies particles per cell | unguarded |
-| M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | rejected-alternative arithmetic; no test | unguarded |
+| M11 | Particle count (2 vs 4 per cell) gives identical drift | `2` | measured over the same 200-step APIC run: `0.885%` at 2 particles/cell vs `0.884%` at 4 (not bit-identical); documented "identical" is stale | stale |
+| M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | `cargo test -p physis-mpm --test mass -- --nocapture` prints `cubic B-spline stencil work: 2.370x the quadratic stencil (64 vs 27 nodes)` | verified |
 
 ## ADR 0014: Learned surrogates
 
@@ -264,7 +264,7 @@ claims pinned by the docs-snippet tests.
 | Q09 | Identity baseline worst | `2.2e-3` | acceptance test prints 2.242e-3 | verified |
 | Q10 | Trained operator is 60× better than identity | `60` | arithmetic: 2.242e-3 / 3.576e-5 ≈ 63 | verified |
 | Q11 | Envelope: modes 2/4/6/7/8/10/12 give 9.4e-7, 9.4e-7, 2.3e-5, 1.1e-2, 1.2e-2, 1.4e-2, 1.1e-2 | `9.4e-7` | acceptance test prints all seven | verified |
-| Q12 | Initial conservation defect on the first step | `-9.8e-4` | acceptance test does not print the pre-fixup defect | unguarded |
+| Q12 | Initial conservation defect on the first step | `-9.8e-4` | `cargo test -p physis-surrogate --test acceptance -- --nocapture` prints `first-step conservation defect: -9.766e-4` | verified |
 | Q13 | 200-step max ratio 0.9965; final 1.168 vs initial 1.374 | `0.9965` | acceptance test prints 0.996495, 1.168185, 1.373562 | verified |
 | Q14 | Worst correction magnitude | `2.2e-4` | acceptance test prints 2.189e-4% | verified |
 | Q15 | Worst field re-sum residue | `6.3e-14` | acceptance test prints 6.273e-14 | verified |
@@ -279,7 +279,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `660` | `cargo test --workspace` prints `passed 660 failed 0`; `cargo test --workspace -- --list` lists 660 tests (632 library/integration + 28 doctests) | verified |
+| A01 | Workspace tests passed | `660` | `cargo test --workspace -- --list` lists 720 tests (687 library/integration + 33 doctests); documented `660` is stale | stale |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -354,8 +354,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 73 claims and
-exits 0 on the current tree (`check-claims: all 73 checked claims match
+measured value falls outside the documented tolerance. It checks 82 claims and
+exits 0 on the current tree (`check-claims: all 82 checked claims match
 docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
 from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored

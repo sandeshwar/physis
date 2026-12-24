@@ -175,4 +175,33 @@ fn dense_level_zero_report_counts_every_cell_once() {
     assert_eq!(report.tiles, 64);
     assert_eq!(report.cells, (DOMAIN * DOMAIN) as usize);
     assert_eq!(space.total(), 0.0);
+
+    // Three level-2 quadrants, three level-1 bricks and four level-0 bricks
+    // cover the same domain with 10 tiles instead of 64.
+    let mut hierarchical = Space::new(3).unwrap();
+    for tile in [[0, 0], [1, 0], [0, 1]] {
+        hierarchical.alloc(2, tile).unwrap();
+    }
+    for tile in [[2, 2], [3, 2], [2, 3]] {
+        hierarchical.alloc(1, tile).unwrap();
+    }
+    for tile in [[6, 6], [7, 6], [6, 7], [7, 7]] {
+        hierarchical.alloc(0, tile).unwrap();
+    }
+    let sparse = hierarchical.memory();
+    println!(
+        "memory accounting: {} tiles / {} KB hierarchical vs {} tiles / {} KB flat \
+         for the same {}x{} domain",
+        sparse.tiles,
+        (sparse.bytes + 500) / 1000,
+        report.tiles,
+        (report.bytes + 500) / 1000,
+        DOMAIN,
+        DOMAIN
+    );
+    assert_eq!(sparse.tiles, 10);
+    assert_eq!(sparse.cells, (DOMAIN * DOMAIN) as usize);
+    assert!(sparse.bytes < report.bytes);
+    assert_eq!((sparse.bytes + 500) / 1000, 33);
+    assert_eq!((report.bytes + 500) / 1000, 37);
 }
