@@ -691,6 +691,56 @@ fn gpu_coupled_run_outputs_match_cli() {
     }
 }
 
+/// The 3D GPU thermal run's pinned lines in README, quickstart, examples and
+/// architecture. Adapter-dependent numbers skip cleanly when no adapter exists.
+#[test]
+fn gpu_3d_thermal_run_outputs_match_cli() {
+    if physis_gpu::Device::new().is_err() {
+        eprintln!("skipping gpu_3d_thermal_run_outputs_match_cli: no GPU adapter");
+        return;
+    }
+
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_3d.phys", "--backend", "gpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D GPU run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the 3D thermal step runs on the device"),
+        "the 3D GPU run must name the device transport:\n{stderr}"
+    );
+    let actual = format!(
+        "{}\n{}",
+        stderr.trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+    assert!(
+        actual.lines().any(|line| line == "backend: gpu (metal)"),
+        "the 3D GPU run must report the Metal backend:\n{actual}"
+    );
+
+    for (path, marker) in [
+        ("README.md", "<!-- readme-3d-gpu-run-output"),
+        ("docs/quickstart.md", "<!-- quickstart-3d-gpu-run-output"),
+        ("examples/README.md", "<!-- examples-3d-gpu-run-output"),
+        (
+            "docs/architecture.md",
+            "<!-- architecture-3d-gpu-run-output",
+        ),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
 /// The tiled conduction run's stable lines, pinned in the quickstart, the
 /// examples README and the architecture page.
 #[test]

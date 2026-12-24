@@ -81,8 +81,10 @@ against the mixed path (device thermal step, host projection), the device
 projection makes the coupled run 4.5× faster at 256² and 25.8× faster at 512².
 Momentum prediction and Brinkman penalization stay on the host either way. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
-laws and no momentum law); the reaction path puts its diffusion step on the
-device at 65,536 cells or more and keeps the 3D path on the CPU.
+laws and no momentum law) and for the 3D conduction path. The reaction path
+puts its diffusion step on the device at 65,536 cells or more. A 3D coupled
+thermal–flow run stays on the CPU because device pressure projection is not
+implemented in 3D yet.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -264,10 +266,16 @@ The same hot-steel sphere in a `Volume3D` box takes the 3D conduction path: an
 zero mass and energy drift. The 3D path resolves the body with four cells
 across its diameter and integrates heat conduction only — momentum, buoyancy
 and advection are notes, and the body stays at its initial position, exactly as
-in the 2D conduction path. There is no 3D GPU path: a `--backend gpu` request
-prints a note and the solve stays on the CPU.
+in the 2D conduction path.
 
-Its stable lines are:
+With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
+the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
+`4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
+the GPU run takes 0.091 s against 0.340 s for the CPU (release). A 3D *coupled
+flow* run stays on the CPU because device pressure projection is not
+implemented in 3D yet.
+
+Its stable CPU lines are:
 
 <!-- quickstart-3d-run-output: docs_snippets.rs compares these lines -->
 
@@ -281,6 +289,23 @@ mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
 sphere mean temperature: 598.3089873403553 K
 water mean temperature: 293.15009736380546 K
+```
+
+The GPU run's stable lines:
+
+<!-- quickstart-3d-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
+
+```text
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+grid: 80 x 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
+sphere mean temperature: 598.3089873403524 K
+water mean temperature: 293.15009736380557 K
 ```
 
 The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`

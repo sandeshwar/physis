@@ -9,7 +9,7 @@ embedding example only check.
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU/GPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
-| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
+| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense or `--tiles`) | a momentum-free thermal module, the same fluid-solid couple, and a brick-decomposition run at `--tiles 4 4` |
 | `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
@@ -134,10 +134,30 @@ sphere mean temperature: 598.3089873403553 K
 water mean temperature: 293.15009736380546 K
 ```
 
-The 3D path is conduction only: momentum, buoyancy and advection are notes,
-the body stays at its initial position, and there is no 3D GPU path — a
-`--backend gpu` request prints `note: there is no 3D GPU path; the 3D thermal
-solve runs on the CPU backend` and reports `backend: cpu`.
+The 3D path is conduction only on the 80×80×80 grid: momentum, buoyancy and
+advection are notes, and the body stays at its initial position. With
+`--backend gpu` the 3D thermal step runs on the Metal device (`backend: gpu
+(metal)`), agrees with the CPU sphere mean to `4.8e-15` relative, and keeps the
+relative energy drift at `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for
+the CPU (release). A 3D coupled flow run stays on the CPU because device
+pressure projection is not implemented in 3D yet.
+
+The stable GPU lines:
+
+<!-- examples-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
+
+```text
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+grid: 80 x 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
+sphere mean temperature: 598.3089873403524 K
+water mean temperature: 293.15009736380557 K
+```
 
 The tiled 2D conduction run:
 
@@ -221,13 +241,13 @@ exit: 2
 ```
 
 The limits behind this split — body motion released only by a declared body
-`gravity`, 3D conduction without momentum, the GPU running the 2D thermal step
-(and, at ≥ 65,536 cells, the coupled pressure projection and the reaction
-diffusion step; 3D stays on the CPU), tiled execution for the 2D conduction
-path only (`--tiles` rejects coupled, 3D and reaction modules), and the limits
-of the MPM path (one `SoftBody<Material>` box, no fluid coupling, no damage
-integration) — are listed in
-[Runtime limits](../docs/language-reference.md#runtime-limits).
+`gravity`, 3D conduction without momentum on the default grid, the GPU running
+the 2D and 3D conduction thermal steps (and, at ≥ 65,536 cells, the coupled 2D
+pressure projection and the reaction diffusion step; 3D coupled flow stays on
+the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
+coupled, 3D and reaction modules), and the limits of the MPM path (one
+`SoftBody<Material>` box, no fluid coupling, no damage integration) — are
+listed in [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example
 
