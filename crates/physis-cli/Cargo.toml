@@ -9,6 +9,10 @@ publish.workspace = true
 name = "physis"
 path = "src/main.rs"
 
+[features]
+default = ["surrogate"]
+surrogate = ["dep:physis-surrogate"]
+
 [dependencies]
 clap.workspace = true
 physis-core.workspace = true
@@ -18,6 +22,7 @@ physis-gpu.workspace = true
 physis-mpm.workspace = true
 physis-syntax.workspace = true
 physis-physir.workspace = true
+physis-surrogate = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -180,60 +180,70 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     // thermal run whose grid is below the device threshold (or whose wall needs
     // a Dirichlet face) stays on the host and says why, without requiring an
     // adapter.
-    let resolution = match (&config, backend) {
-        (lower::Config::Reaction(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
-        (lower::Config::Reaction(reaction), _) => {
-            if gpu::reaction_uses_device(reaction) {
-                match backend::resolve(backend, physis_gpu::Device::new) {
-                    Ok(resolution) => resolution,
-                    Err(message) => {
-                        eprintln!("error: {message}");
-                        return 3;
+    #[cfg(feature = "surrogate")]
+    let surrogate_resolution = simulate::resolve_surrogate(&config);
+    #[cfg(feature = "surrogate")]
+    let surrogate_run = matches!(surrogate_resolution, simulate::SurrogateResolution::Run);
+    #[cfg(not(feature = "surrogate"))]
+    let surrogate_run = false;
+    let resolution = if surrogate_run {
+        Resolution::Cpu { note: None }
+    } else {
+        match (&config, backend) {
+            (lower::Config::Reaction(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
+            (lower::Config::Reaction(reaction), _) => {
+                if gpu::reaction_uses_device(reaction) {
+                    match backend::resolve(backend, physis_gpu::Device::new) {
+                        Ok(resolution) => resolution,
+                        Err(message) => {
+                            eprintln!("error: {message}");
+                            return 3;
+                        }
+                    }
+                } else {
+                    Resolution::Cpu {
+                        note: Some(gpu::reaction_note(reaction)),
                     }
                 }
-            } else {
-                Resolution::Cpu {
-                    note: Some(gpu::reaction_note(reaction)),
-                }
             }
-        }
-        (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
-        (lower::Config::Thermal3D(thermal), _) => {
-            if gpu::thermal3d_uses_device(thermal) {
-                match backend::resolve(backend, physis_gpu::Device::new) {
-                    Ok(resolution) => resolution,
-                    Err(message) => {
-                        eprintln!("error: {message}");
-                        return 3;
+            (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
+            (lower::Config::Thermal3D(thermal), _) => {
+                if gpu::thermal3d_uses_device(thermal) {
+                    match backend::resolve(backend, physis_gpu::Device::new) {
+                        Ok(resolution) => resolution,
+                        Err(message) => {
+                            eprintln!("error: {message}");
+                            return 3;
+                        }
+                    }
+                } else {
+                    Resolution::Cpu {
+                        note: Some(gpu::thermal3d_note(thermal)),
                     }
                 }
-            } else {
-                Resolution::Cpu {
-                    note: Some(gpu::thermal3d_note(thermal)),
-                }
             }
-        }
-        (lower::Config::Flow3D(_), BackendRequest::Gpu) => {
-            eprintln!(
-                "note: the 3D coupled thermal–flow solve stays on the CPU backend: device \
+            (lower::Config::Flow3D(_), BackendRequest::Gpu) => {
+                eprintln!(
+                    "note: the 3D coupled thermal–flow solve stays on the CPU backend: device \
                  pressure projection is not implemented in 3D yet"
-            );
-            Resolution::Cpu { note: None }
-        }
-        (lower::Config::Flow3D(_), _) => Resolution::Cpu { note: None },
-        (lower::Config::Mpm(_), BackendRequest::Gpu) => {
-            eprintln!(
-                "note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend"
-            );
-            Resolution::Cpu { note: None }
-        }
-        (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
-        (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
-            match backend::resolve(backend, physis_gpu::Device::new) {
-                Ok(resolution) => resolution,
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    return 3;
+                );
+                Resolution::Cpu { note: None }
+            }
+            (lower::Config::Flow3D(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Mpm(_), BackendRequest::Gpu) => {
+                eprintln!(
+                    "note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend"
+                );
+                Resolution::Cpu { note: None }
+            }
+            (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
+                match backend::resolve(backend, physis_gpu::Device::new) {
+                    Ok(resolution) => resolution,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
                 }
             }
         }
@@ -267,6 +277,32 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             return 2;
         }
     };
+    #[cfg(feature = "surrogate")]
+    if outcome.surrogate.is_none()
+        && let simulate::SurrogateResolution::Fallback(reason) = &surrogate_resolution
+    {
+        let target = match &config {
+            lower::Config::Thermal(thermal) => thermal
+                .surrogate
+                .as_ref()
+                .map(|clause| clause.target.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        outcome.surrogate = Some(simulate::SurrogateOutcome {
+            target,
+            ran: false,
+            fallback: Some(reason.clone()),
+            audit: None,
+        });
+    }
+    if let Some(note) = outcome
+        .surrogate
+        .as_ref()
+        .and_then(|surrogate| surrogate.fallback.as_ref())
+    {
+        eprintln!("note: {note}");
+    }
     outcome.elapsed = started.elapsed();
 
     if json {
@@ -316,6 +352,9 @@ fn run_tiled(
     };
     if backend == BackendRequest::Gpu {
         eprintln!("note: --tiles steps on the CPU tiled path; the GPU backend is not used");
+    }
+    if thermal.surrogate.is_some() {
+        eprintln!("note: --tiles runs the tiled FVM reference; the declared surrogate is not used");
     }
 
     let mut outcome = match simulate::execute_tiled(thermal, bricks, steps) {
@@ -367,6 +406,11 @@ fn run_amr(
     };
     if backend == BackendRequest::Gpu {
         eprintln!("note: --amr steps on the CPU adaptive path; the GPU backend is not used");
+    }
+    if thermal.surrogate.is_some() {
+        eprintln!(
+            "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
+        );
     }
 
     let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {

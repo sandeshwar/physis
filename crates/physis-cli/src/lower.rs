@@ -181,6 +181,17 @@ pub struct MpmCase {
     pub notes: Vec<String>,
 }
 
+/// A `solve` block's `surrogate <target> via learned_operator(...)` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurrogateClause {
+    /// Law or reaction the learned operator stands in for.
+    pub target: String,
+    /// Declared error bound, when the clause gives one.
+    pub error_bound: Option<f64>,
+    /// Whether the clause asks for exact conservation on every step.
+    pub enforce_conservation: bool,
+}
+
 /// Conjugate heat conduction on a fluid/solid grid.
 #[derive(Debug)]
 pub struct ThermalConfig {
@@ -205,6 +216,9 @@ pub struct ThermalConfig {
     pub mass: f64,
     /// Properties accepted but not integrated by the reference solver.
     pub notes: Vec<String>,
+    /// The `surrogate` clause the solve requested, if any.
+    #[allow(dead_code)]
+    pub surrogate: Option<SurrogateClause>,
 }
 
 impl ThermalConfig {
@@ -733,8 +747,16 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         )
     })?;
 
-    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, Some(&body.name))?;
+    let (duration, cfl, solve_notes, surrogate) =
+        lower_solve(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
+    if let Some(clause) = &surrogate {
+        notes.push(format!(
+            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+             this MPM soft-body solve falls back to the FVM reference",
+            clause.target
+        ));
+    }
     let dt = MpmRunConfig::stable_dt(&grid, &elasticity, &particles, cfl.max_courant);
     if !(dt.is_finite() && dt > 0.0) {
         return Err(LowerError::new(
@@ -1156,7 +1178,8 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         ));
     }
 
-    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, Some(&body.name))?;
+    let (duration, cfl, solve_notes, surrogate) =
+        lower_solve(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
 
     // Fields that neither phase evolves are carried but not used; say so.
@@ -1243,6 +1266,13 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
 
         let fluid_density = fluid_material.density();
         let fluid_dynamic_viscosity = fluid_material.dynamic_viscosity();
+        if let Some(clause) = &surrogate {
+            notes.push(format!(
+                "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+                 this 2D coupled thermal–flow solve falls back to the FVM reference",
+                clause.target
+            ));
+        }
         return Ok(Config::Flow(Box::new(FlowThermalConfig {
             grid,
             sphere_centre: body_shape.centre,
@@ -1279,6 +1309,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         duration,
         mass,
         notes,
+        surrogate,
     })))
 }
 
@@ -1580,8 +1611,16 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         ));
     }
 
-    let (duration, cfl, solve_notes) = lower_solve3d(solve, &domain.name, Some(&body.name))?;
+    let (duration, cfl, solve_notes, surrogate) =
+        lower_solve3d(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
+    if let Some(clause) = &surrogate {
+        notes.push(format!(
+            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+             this 3D thermal solve falls back to the FVM reference",
+            clause.target
+        ));
+    }
 
     for field in &fields {
         if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
@@ -2164,8 +2203,15 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         }
     }
 
-    let (duration, cfl, solve_notes) = lower_solve(solve, &tissue.name, None)?;
+    let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &tissue.name, None)?;
     notes.extend(solve_notes);
+    if let Some(clause) = &surrogate {
+        notes.push(format!(
+            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+             this reaction–diffusion solve falls back to the FVM reference",
+            clause.target
+        ));
+    }
 
     Ok(Config::Reaction(Box::new(ReactionConfig {
         grid,
@@ -3404,25 +3450,25 @@ fn lower_solve(
     solve: &Solve,
     domain: &str,
     body: Option<&str>,
-) -> Result<(f64, CflControl, Vec<String>), LowerError> {
-    let (duration, max_courant, notes) = lower_solve_settings(solve, domain, body)?;
-    Ok((duration, CflControl::new(max_courant), notes))
+) -> Result<(f64, CflControl, Vec<String>, Option<SurrogateClause>), LowerError> {
+    let (duration, max_courant, notes, surrogate) = lower_solve_settings(solve, domain, body)?;
+    Ok((duration, CflControl::new(max_courant), notes, surrogate))
 }
 
 fn lower_solve3d(
     solve: &Solve,
     domain: &str,
     body: Option<&str>,
-) -> Result<(f64, CflControl3D, Vec<String>), LowerError> {
-    let (duration, max_courant, notes) = lower_solve_settings(solve, domain, body)?;
-    Ok((duration, CflControl3D::new(max_courant), notes))
+) -> Result<(f64, CflControl3D, Vec<String>, Option<SurrogateClause>), LowerError> {
+    let (duration, max_courant, notes, surrogate) = lower_solve_settings(solve, domain, body)?;
+    Ok((duration, CflControl3D::new(max_courant), notes, surrogate))
 }
 
 fn lower_solve_settings(
     solve: &Solve,
     domain: &str,
     body: Option<&str>,
-) -> Result<(f64, f64, Vec<String>), LowerError> {
+) -> Result<(f64, f64, Vec<String>, Option<SurrogateClause>), LowerError> {
     let duration = quantity_in(&solve.horizon, None, "s", &solve.name, "solve horizon")?;
     if duration <= 0.0 {
         return Err(LowerError::new(
@@ -3433,6 +3479,7 @@ fn lower_solve_settings(
 
     let mut cfl = None;
     let mut notes = Vec::new();
+    let mut surrogate = None;
     for clause in &solve.clauses {
         match clause {
             SolveClause::Refine { target, .. } => {
@@ -3446,11 +3493,14 @@ fn lower_solve_settings(
                     "refine `{target}`: the reference grid is uniform, so refinement is not applied"
                 ));
             }
-            SolveClause::Surrogate { target, .. } => {
-                return Err(LowerError::new(
-                    &solve.name,
-                    format!("surrogate `{target}` is not supported yet"),
-                ));
+            SolveClause::Surrogate { target, via } => {
+                if surrogate.is_some() {
+                    return Err(LowerError::new(
+                        &solve.name,
+                        "multiple `surrogate` clauses are not supported yet",
+                    ));
+                }
+                surrogate = Some(surrogate_clause(target, via, &solve.name)?);
             }
             SolveClause::Setting { name, value } => match name.as_str() {
                 "timestep" => {
@@ -3500,7 +3550,88 @@ fn lower_solve_settings(
             "a `timestep: local_cfl(max_courant: …)` setting is required",
         )
     })?;
-    Ok((duration, max_courant, notes))
+    Ok((duration, max_courant, notes, surrogate))
+}
+
+/// Parses `learned_operator(error_bound: …, enforce_conservation: …)`.
+fn surrogate_clause(
+    target: &str,
+    via: &Expr,
+    declaration: &str,
+) -> Result<SurrogateClause, LowerError> {
+    let Expr::Call { callee, args } = via else {
+        return Err(LowerError::new(
+            declaration,
+            "a `surrogate` clause must call `learned_operator(...)`",
+        ));
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return Err(LowerError::new(
+            declaration,
+            "`surrogate` must call a named operator constructor",
+        ));
+    };
+    if name != "learned_operator" {
+        return Err(LowerError::new(
+            declaration,
+            format!("surrogate operator `{name}` is not supported yet (only `learned_operator`)"),
+        ));
+    }
+    let mut error_bound = None;
+    let mut enforce_conservation = true;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value } if name == "error_bound" => {
+                let magnitude = number(value).or_else(|| match value {
+                    Expr::Quantity { value, .. } => number(value),
+                    _ => None,
+                });
+                let bound = magnitude.ok_or_else(|| {
+                    LowerError::new(declaration, "`error_bound` must be a number")
+                })?;
+                if !(bound.is_finite() && bound > 0.0) {
+                    return Err(LowerError::new(
+                        declaration,
+                        "`error_bound` must be a positive number",
+                    ));
+                }
+                error_bound = Some(bound);
+            }
+            Argument::Named { name, value } if name == "enforce_conservation" => {
+                let Expr::Bool(flag) = value else {
+                    return Err(LowerError::new(
+                        declaration,
+                        "`enforce_conservation` must be `true` or `false`",
+                    ));
+                };
+                enforce_conservation = *flag;
+            }
+            Argument::Named { name, .. } => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("`learned_operator` argument `{name}` is not supported yet"),
+                ));
+            }
+            Argument::Positional(_) => {
+                return Err(LowerError::new(
+                    declaration,
+                    "positional `learned_operator` arguments are not supported yet",
+                ));
+            }
+        }
+    }
+    if !enforce_conservation {
+        return Err(LowerError::new(
+            declaration,
+            "the learned operator always enforces exact conservation; \
+             `enforce_conservation: false` is not supported",
+        ));
+    }
+    Ok(SurrogateClause {
+        target: target.to_string(),
+        error_bound,
+        enforce_conservation,
+    })
 }
 
 fn cfl_control(value: &Expr, declaration: &str) -> Result<CflControl, LowerError> {
