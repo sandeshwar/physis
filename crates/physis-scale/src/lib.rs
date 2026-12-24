@@ -31,17 +31,34 @@
 //! layers, harmonic for series) because the two-point flux scheme with
 //! harmonic face conductances reproduces them exactly; the design and the
 //! deferred work are in `docs/adr/0010-renormalisation.md`.
+//!
+//! The three-dimensional analogues live in [`field3d`], [`tensor3d`],
+//! [`cell3d`], [`grid3d`], [`coarse3d`] and [`zoom3d`]: same contract, 3x3
+//! tensors, six boundary sides, and a steady zoom whose unsteady runtime is
+//! deferred.
 
 pub mod cell;
+pub mod cell3d;
+pub mod coarse3d;
 pub mod field;
+pub mod field3d;
 pub mod grid;
+pub mod grid3d;
 pub mod linalg;
 pub mod runtime;
 pub mod tensor;
+pub mod tensor3d;
 pub mod zoom;
+pub mod zoom3d;
 
 pub use cell::{CELL_TOLERANCE, EffectiveMedium, UpscaleError, harmonic_pair, upscale};
+pub use cell3d::{EffectiveMedium3, upscale3d, upscale3d_with_tolerance};
+pub use coarse3d::{Model3, ModelError3};
 pub use field::{FieldError, FineField};
+pub use field3d::{FieldError3, FineField3D};
 pub use grid::{Edge, Sides, Solution, SolveError, Steady};
+pub use grid3d::{IsotropicProblem3, Sides3, Solution3, SolveError3, Steady3, relative_l2_3d};
 pub use tensor::{Bounds, BoundsViolation, Tensor};
+pub use tensor3d::{Bounds3, Tensor3, eigenvalues3};
 pub use zoom::{CellZoom, Model, Patch, ZoomConfig, ZoomError, ZoomReport, relative_l2};
+pub use zoom3d::{CellZoom3, Patch3, ZoomConfig3, ZoomReport3, level_for3};
