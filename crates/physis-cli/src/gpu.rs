@@ -87,7 +87,14 @@ fn device_diffusion_min_cells() -> usize {
 /// The fixed-concentration limit (`p -> infinity`) needs a Dirichlet face the
 /// device transport kernel does not implement, so that case stays on the host.
 pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
-    config.permeability.is_finite()
+    let mobile_species = config
+        .species_fields
+        .iter()
+        .filter(|field| field.diffusivity > 0.0)
+        .count();
+    config.network.reactions().len() == 1
+        && mobile_species == 1
+        && config.permeability.is_finite()
         && config.grid.nx() * config.grid.ny() >= device_diffusion_min_cells()
 }
 
@@ -96,7 +103,16 @@ pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
 pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
     let cells = config.grid.nx() * config.grid.ny();
     let threshold = device_diffusion_min_cells();
-    if !config.permeability.is_finite() {
+    let mobile_species = config
+        .species_fields
+        .iter()
+        .filter(|field| field.diffusivity > 0.0)
+        .count();
+    if config.network.reactions().len() > 1 || mobile_species > 1 {
+        "multiple reactions or diffusing species keep the reaction diffusion step on the CPU \
+         backend; the device kernel transports a single diffusing species"
+            .to_owned()
+    } else if !config.permeability.is_finite() {
         "the fixed-concentration vessel wall needs a Dirichlet diffusion step the device kernel \
          does not implement; the reaction solve runs on the CPU backend"
             .to_owned()

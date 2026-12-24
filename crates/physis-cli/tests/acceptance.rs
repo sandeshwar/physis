@@ -1493,6 +1493,131 @@ fn the_2d_examples_keep_their_reference_numbers() {
     assert_eq!(number_after(&report, "max CFL:"), 0.9, "\n{report}");
 }
 
+fn relative_element_drift(report: &str, element: &str) -> f64 {
+    let key = format!("element {element}:");
+    let line = report
+        .lines()
+        .find(|line| line.starts_with(&key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{report}"));
+    let (_, tail) = line
+        .split_once("relative drift ")
+        .expect("the element line carries a relative drift");
+    tail.trim_end_matches(')')
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` drift is not a number in {line:?}: {error}"))
+}
+
+#[test]
+fn tissue_example_reports_products_and_conserves_elements() {
+    let output = physis(&[
+        "run",
+        example_reaction().to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 2D reaction run failed:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(report.contains("Glucose total:"), "\n{report}");
+    for product in ["CO2 total:", "H2O total:", "ATP total:"] {
+        assert!(
+            report.contains(product),
+            "missing `{product}` in:\n{report}"
+        );
+    }
+    assert!(
+        report.contains("stoichiometry: atoms balance"),
+        "missing the stoichiometry check in:\n{report}"
+    );
+    for element in ["C", "H", "O"] {
+        let drift = relative_element_drift(&report, element);
+        assert!(
+            drift < 1e-12,
+            "element {element} relative drift {drift:e} exceeds 1e-12:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn multiple_reactions_share_species_products_and_conserve_elements() {
+    let source = r#"
+domain Tissue : Volume2D<mm> [box: (0..1, 0..1), adaptive: 5um..40um]
+domain Vessel : Volume2D<mm> [box: (-0.1..0, 0..1), adaptive: 5um..40um]
+
+species A in Tissue { formula: C2H4, D: 2.0e-9<m²/s> }
+species B in Tissue { formula: C2H4, D: 2.0e-9<m²/s> }
+species Carbon in Tissue { formula: C }
+species O2_tissue in Tissue { formula: O2, D: 2.0e-9<m²/s> }
+species O2_blood in Vessel { formula: O2 }
+
+field O2_blood : Scalar<mol/m³> @Cell over Vessel = 0.01<mol/m³>
+field A : Scalar<mol/m³> @Cell over Tissue = 1.0<mol/m³>
+field B : Scalar<mol/m³> @Cell over Tissue = 0.0<mol/m³>
+field Carbon : Scalar<mol/m³> @Cell over Tissue = 1.0<mol/m³>
+field O2_tissue : Scalar<mol/m³> @Cell over Tissue = 0.0<mol/m³>
+
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate : mass_action(k: 1.0<1/s>)
+}
+reaction Reverse over Tissue conserves atoms {
+    B -> A
+    rate : mass_action(k: 0.5<1/s>)
+}
+reaction Respire over Tissue conserves atoms {
+    Carbon + O2_tissue -> CO2
+    rate : michaelis_menten(Vmax: 5.0e-4<mol/(m³*s)>, Km: 0.1<mol/m³>, substrate: O2_tissue)
+}
+
+couple CapillaryWall on M = ∂(Vessel ∩ Tissue) {
+    let permeability : Scalar<m/s> = 5.0e-3<m/s>
+    flux(O2_tissue)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
+}
+
+solve TissueMetabolism for 0.5<s> {
+    timestep : local_cfl(max_courant: 0.9)
+}
+"#;
+    let fixture = TempPhys::new(source);
+    let output = fixture.run_with(&["--backend", "cpu", "--grid", "4"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the multi-reaction run failed:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("CO2 total:"),
+        "products are tracked:\n{report}"
+    );
+    assert!(
+        report.contains("stoichiometry: atoms balance across 3 reaction(s)"),
+        "all three reactions are in the network:\n{report}"
+    );
+    let a = value_after(&report, "A total:");
+    let b = value_after(&report, "B total:");
+    let ratio = b / a;
+    let analytic = 1.0 / 0.5;
+    let relative = (ratio - analytic).abs() / analytic;
+    assert!(
+        relative < 1e-3,
+        "B/A={ratio} analytic={analytic} relative error={relative:e}:\n{report}"
+    );
+    for element in ["C", "H", "O"] {
+        let drift = relative_element_drift(&report, element);
+        assert!(
+            drift < 1e-12,
+            "element {element} relative drift {drift:e} exceeds 1e-12:\n{report}"
+        );
+    }
+}
+
 #[test]
 fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
     use physis_discir::flow::{

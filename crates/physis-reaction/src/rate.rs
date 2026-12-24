@@ -321,6 +321,21 @@ impl RateLaw {
             Self::PowerLaw(law) => law.validate(substrates),
         }
     }
+
+    /// Characteristic first-order rate constant, in `1/s`.
+    ///
+    /// Explicit reaction integrators use this to bound their substep: a step
+    /// `h` with `rate_scale() · h <= 0.1` keeps explicit stages well inside the
+    /// stability region for the linearised kinetics.
+    #[must_use]
+    pub fn rate_scale(&self) -> f64 {
+        match self {
+            Self::MassAction(law) => law.rate_constant,
+            Self::MichaelisMenten(law) => law.vmax / law.km,
+            Self::Arrhenius(law) => law.rate_constant(),
+            Self::PowerLaw(law) => law.rate_constant,
+        }
+    }
 }
 
 impl From<MassAction> for RateLaw {

@@ -399,6 +399,83 @@ mod tests {
     }
 
     #[test]
+    fn two_reaction_reversible_network_conserves_elements_and_reaches_equilibrium() {
+        use crate::elements::{Formula, element_totals, relative_drift};
+        use crate::network::ReactionSpec;
+
+        // 2 A ⇌ B with A = C and B = C2: two reactions, a product species, and
+        // a balance that is per element (carbon) rather than per molecule.
+        let (k1, k2) = (0.8, 0.3);
+        let mut net = ReactionNetwork::new(["A", "B"]).unwrap();
+        net.add_reaction(
+            ReactionSpec::new("dimerise", [("A", 2.0)], [("B", 1.0)]).with_law(MassAction::new(k1)),
+        )
+        .unwrap();
+        net.add_reaction(
+            ReactionSpec::new("dissociate", [("B", 1.0)], [("A", 2.0)])
+                .with_law(MassAction::new(k2)),
+        )
+        .unwrap();
+
+        let formulas = [Formula::parse("C").unwrap(), Formula::parse("C2").unwrap()];
+        let initial = [2.0, 0.0];
+        let cfg = Rk4Config::with_tolerance(1e-12, 1e-12);
+        let trajectory = integrate(&net, &initial, 40.0, &cfg).unwrap();
+        let final_state = trajectory.final_state();
+        let before = element_totals(&formulas, &initial);
+        let after = element_totals(&formulas, final_state);
+        let drift = relative_drift(&before, &after);
+        assert!(
+            drift["C"] < 1e-12,
+            "carbon relative drift {} exceeds 1e-12",
+            drift["C"]
+        );
+
+        // 2 k1 A² = k2 B and A + 2 B = 2, so the positive root is analytic.
+        let [a, b] = [final_state[0], final_state[1]];
+        let analytic_a = (-k2 + (k2 * k2 + 16.0 * k1 * k2).sqrt()) / (4.0 * k1);
+        let analytic_b = (2.0 - analytic_a) / 2.0;
+        let rel_a = (a - analytic_a).abs() / analytic_a;
+        let rel_b = (b - analytic_b).abs() / analytic_b;
+        assert!(
+            rel_a < 1e-3 && rel_b < 1e-3,
+            "A={a} analytic={analytic_a} (rel {rel_a:e}); B={b} analytic={analytic_b} (rel {rel_b:e})"
+        );
+    }
+
+    #[test]
+    fn blueprint_respiration_tracks_products_and_conserves_elements() {
+        use crate::elements::{Formula, element_totals, relative_drift};
+        use crate::network::aerobic_respiration;
+
+        let net = aerobic_respiration().unwrap();
+        let initial = [1.0, 60.0, 0.0, 0.0, 0.0];
+        let cfg = Rk4Config::with_tolerance(1e-12, 1e-12);
+        let trajectory = integrate(&net, &initial, 0.1, &cfg).unwrap();
+        let final_state = trajectory.final_state();
+        assert!(final_state[2] > 0.0, "CO2 must be produced");
+        assert!(final_state[3] > 0.0, "H2O must be produced");
+        assert!(final_state[4] > 0.0, "ATP must be produced");
+        let formulas = [
+            Formula::parse("C6H12O6").unwrap(),
+            Formula::parse("O2").unwrap(),
+            Formula::parse("CO2").unwrap(),
+            Formula::parse("H2O").unwrap(),
+            Formula::default(),
+        ];
+        let before = element_totals(&formulas, &initial);
+        let after = element_totals(&formulas, final_state);
+        let drift = relative_drift(&before, &after);
+        for element in ["C", "H", "O"] {
+            assert!(
+                drift[element] < 1e-12,
+                "{element} relative drift {} exceeds 1e-12",
+                drift[element]
+            );
+        }
+    }
+
+    #[test]
     fn rk4_converges_with_fourth_order() {
         let net = decay(1.0);
         let t_end = 1.0_f64;

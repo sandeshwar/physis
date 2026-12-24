@@ -19,7 +19,7 @@ use physis_discir::{
 };
 
 use physis_mpm::Mpm;
-use physis_reaction::Wall;
+use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
 
 use crate::lower::{
     Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig, Thermal3DConfig,
@@ -184,8 +184,24 @@ pub struct MpmOutcome {
     pub transfer_gap: f64,
 }
 
-/// Oxygen figures from a reaction run.
-#[derive(Debug, Clone, Copy)]
+/// Element totals before and after the accounting horizon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementReport {
+    /// Element symbol, e.g. `C`, `H`, `O` or `P`.
+    pub element: String,
+    /// Total amount at the start of the accounting horizon, including the
+    /// element content of any species supplied through the capillary wall.
+    pub before: f64,
+    /// Total amount at the end of the run.
+    pub after: f64,
+    /// Element amount supplied through the capillary wall during accounting.
+    pub supplied: f64,
+    /// `|after - before| / max(|before|, |after|)`.
+    pub relative_drift: f64,
+}
+
+/// Oxygen, product and element figures from a reaction run.
+#[derive(Debug, Clone)]
 pub struct ReactionOutcome {
     /// Total O₂ in the tissue after the steady-state warm-up.
     pub o2_initial: f64,
@@ -209,9 +225,19 @@ pub struct ReactionOutcome {
     /// Distance from the wall where O₂ falls to `1/e` of the vessel value.
     pub penetration_depth: f64,
     /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`.
-    pub analytic_depth: f64,
+    pub analytic_depth: Option<f64>,
     /// Steps advanced before accounting to reach steady state.
     pub warmup_steps: usize,
+    /// Species names in network order.
+    pub species_names: Vec<String>,
+    /// Total moles of every species in the tissue at the end of the run.
+    pub species_totals: Vec<f64>,
+    /// Per-element totals before and after accounting, for known formulas.
+    pub elements: Vec<ElementReport>,
+    /// Largest element relative drift over the run.
+    pub element_drift: f64,
+    /// Whether every reaction balances every known element.
+    pub stoichiometry_balanced: bool,
 }
 
 /// Advances the configuration by at most `step_cap` steps.
@@ -1381,20 +1407,46 @@ pub(crate) fn run_reaction<D>(
 where
     D: FnMut(&Scalar2D, &AdvectionDiffusion, f64) -> ReactionDiffusion,
 {
-    let model = AdvectionDiffusion::uniform(&config.grid, [0.0, 0.0], config.diffusivity)
-        .with_time(TimeScheme::Euler);
-    let mut state = config.initial.clone();
+    let grid = config.grid.clone();
+    let models: Vec<Option<AdvectionDiffusion>> = config
+        .species_fields
+        .iter()
+        .map(|field| {
+            if field.diffusivity > 0.0 {
+                Some(
+                    AdvectionDiffusion::uniform(&grid, [0.0, 0.0], field.diffusivity)
+                        .with_time(TimeScheme::Euler),
+                )
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut state: Vec<Scalar2D> = config
+        .species_fields
+        .iter()
+        .map(|field| field.initial.clone())
+        .collect();
     let mut bounds = Bounds::neumann();
     if !config.permeability.is_finite() {
         bounds.left = Bc::Dirichlet(config.wall_value);
     }
-    state.set_bounds(bounds);
+    for field in &mut state {
+        field.set_bounds(bounds);
+    }
 
-    let dt = config
-        .cfl
-        .stable_dt(&model)
-        .ok_or_else(|| "the reaction grid has no stable time step".to_string())?;
-    let cfl_rate = config.cfl.local_cfl(&model, 1.0).max_abs();
+    let mut dt = f64::INFINITY;
+    let mut cfl_rate: f64 = 0.0;
+    for model in models.iter().flatten() {
+        if let Some(limit) = config.cfl.stable_dt(model) {
+            dt = dt.min(limit);
+        }
+        cfl_rate = cfl_rate.max(config.cfl.local_cfl(model, 1.0).max_abs());
+    }
+    if !dt.is_finite() {
+        return Err("the reaction grid has no stable time step".to_string());
+    }
 
     // Reach the reaction–diffusion steady state before accounting, so the
     // conserved balance is `supplied = consumed` rather than dominated by the
@@ -1403,9 +1455,12 @@ where
     let warmup_limit = 400_000;
     let mut warmup_steps = 0;
     loop {
-        let (diffused, balance) = diffuse(&state, &model, dt)?;
-        let (next, _, _) = react_after_diffusion(&state, diffused, balance, config, dt)?;
-        let change = max_change(&state, &next, &config.region);
+        let (next, _, _) = advance_reaction_step(config, &state, &models, &mut diffuse, dt)?;
+        let change = max_change(
+            &state[config.substrate],
+            &next[config.substrate],
+            &config.region,
+        );
         state = next;
         warmup_steps += 1;
         if change <= warmup_tolerance || warmup_steps >= warmup_limit {
@@ -1413,7 +1468,8 @@ where
         }
     }
 
-    let o2_initial = state.volume_integral();
+    let initial_totals = species_totals(&state);
+    let o2_initial = initial_totals[config.substrate];
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon.max(1.0);
     let mut time = 0.0;
@@ -1427,9 +1483,8 @@ where
             break;
         }
         let step = dt.min(horizon - time);
-        let (diffused, balance) = diffuse(&state, &model, step)?;
         let (next, step_balance, step_consumed) =
-            react_after_diffusion(&state, diffused, balance, config, step)?;
+            advance_reaction_step(config, &state, &models, &mut diffuse, step)?;
         supplied.add(step_balance.inflow - step_balance.outflow);
         consumed += step_consumed;
         max_courant = max_courant.max(cfl_rate * step);
@@ -1438,7 +1493,8 @@ where
         steps += 1;
     }
 
-    let o2_final = state.volume_integral();
+    let final_totals = species_totals(&state);
+    let o2_final = final_totals[config.substrate];
     let supplied_total = supplied.value();
     let balance = (o2_initial + supplied_total - consumed) - o2_final;
     let balance_relative = if supplied_total.abs() > 0.0 {
@@ -1447,14 +1503,39 @@ where
         0.0
     };
 
-    let (min_tissue, mean_tissue) = tissue_statistics(&state, &config.region);
-    let penetration_depth = penetration_depth(&state, config.wall_value);
-    let wall_area = config.grid.face_area_x() * config.grid.ny() as f64;
+    let (min_tissue, mean_tissue) = tissue_statistics(&state[config.substrate], &config.region);
+    let penetration_depth = penetration_depth(&state[config.substrate], config.wall_value);
+    let wall_area = grid.face_area_x() * grid.ny() as f64;
     let wall_flux = if time > 0.0 {
         supplied_total / (wall_area * time)
     } else {
         0.0
     };
+
+    let species_names = config.network.species().to_vec();
+    let supply_element =
+        supplied_element_content(&config.formulas[config.substrate], supplied_total);
+    let mut before = element_totals(&config.formulas, &initial_totals);
+    for (element, amount) in &supply_element {
+        *before.entry(element.clone()).or_insert(0.0) += amount;
+    }
+    let after = element_totals(&config.formulas, &final_totals);
+    let drifts = relative_drift(&before, &after);
+    let elements: Vec<ElementReport> = drifts
+        .iter()
+        .map(|(element, drift)| ElementReport {
+            element: element.clone(),
+            before: before.get(element).copied().unwrap_or(0.0),
+            after: after.get(element).copied().unwrap_or(0.0),
+            supplied: supply_element.get(element).copied().unwrap_or(0.0),
+            relative_drift: *drift,
+        })
+        .collect();
+    let element_drift = elements
+        .iter()
+        .map(|report| report.relative_drift)
+        .fold(0.0_f64, f64::max);
+    let stoichiometry_balanced = element_imbalance(&config.network, &config.formulas).is_empty();
 
     let conservation = ConservationReport {
         mass_initial: o2_initial,
@@ -1486,6 +1567,11 @@ where
             penetration_depth,
             analytic_depth: config.analytic_depth,
             warmup_steps,
+            species_names,
+            species_totals: final_totals,
+            elements,
+            element_drift,
+            stoichiometry_balanced,
         }),
         flow: None,
         flow3d: None,
@@ -1493,50 +1579,104 @@ where
     })
 }
 
-/// Applies the capillary wall exchange and the Michaelis–Menten uptake to a
-/// freshly diffused state. `before` is the state the diffusion started from;
-/// the wall law uses its boundary value and the reaction acts on `next`.
-fn react_after_diffusion(
-    before: &Scalar2D,
-    mut next: Scalar2D,
-    mut balance: FluxBalance,
+/// Sums the per-cell concentration fields into total moles per species.
+fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
+    state.iter().map(Scalar2D::volume_integral).collect()
+}
+
+fn supplied_element_content(
+    formula: &Formula,
+    supplied: f64,
+) -> std::collections::BTreeMap<String, f64> {
+    formula
+        .atoms()
+        .iter()
+        .map(|(element, count)| (element.clone(), f64::from(*count) * supplied))
+        .collect()
+}
+
+/// One operator-split step: diffuse every mobile species, apply the capillary
+/// wall exchange to the primary substrate, then react all species together.
+fn advance_reaction_step<D>(
     config: &ReactionConfig,
+    state: &[Scalar2D],
+    models: &[Option<AdvectionDiffusion>],
+    diffuse: &mut D,
     dt: f64,
-) -> Result<(Scalar2D, FluxBalance, f64), String> {
+) -> Result<(Vec<Scalar2D>, FluxBalance, f64), String>
+where
+    D: FnMut(&Scalar2D, &AdvectionDiffusion, f64) -> ReactionDiffusion,
+{
+    let mut next = Vec::with_capacity(state.len());
+    let mut primary_balance = FluxBalance::default();
+    for (index, field) in state.iter().enumerate() {
+        match &models[index] {
+            Some(model) => {
+                let (advanced, balance) = diffuse(field, model, dt)?;
+                if index == config.substrate {
+                    primary_balance = balance;
+                }
+                next.push(advanced);
+            }
+            None => next.push(field.clone()),
+        }
+    }
+
     if config.permeability.is_finite() {
         // Per boundary face on the vessel wall (x = 0), the capillary flux
         // `J = p (c_blood - c_inner)` passes through the face in series with
         // the half-cell diffusive resistance, so the shared `Wall::face_flux`
         // carries the same `J = p (c_out - c_in)` law as the 1D bridge and its
         // `p -> infinity` limit is the fixed-concentration face condition.
-        let grid = before.grid();
+        let grid = state[config.substrate].grid();
         let wall = Wall::permeable(1, config.wall_value, config.permeability);
         let cell_conductance = 2.0 * config.diffusivity / grid.dx();
         let face_area = grid.face_area_x();
         let volume = grid.volume();
         for j in 0..grid.ny() {
-            let inside = before.value(0, j as isize);
+            let inside = state[config.substrate].value(0, j as isize);
             let flux = wall.face_flux(0, inside, cell_conductance);
             let exchanged = flux * face_area * dt;
             if exchanged >= 0.0 {
-                balance.inflow += exchanged;
+                primary_balance.inflow += exchanged;
             } else {
-                balance.outflow -= exchanged;
+                primary_balance.outflow -= exchanged;
             }
-            let updated = next.value(0, j as isize) + exchanged / volume;
-            next.set_value(0, j, updated);
+            let updated = next[config.substrate].value(0, j as isize) + exchanged / volume;
+            next[config.substrate].set_value(0, j, updated);
         }
     }
 
+    let consumed = if config.network.reactions().len() == 1
+        && matches!(
+            config.network.reactions()[0].law(),
+            RateLaw::MichaelisMenten(_)
+        ) {
+        react_single_michaelis_menten(config, &mut next, dt)?
+    } else {
+        react_network(config, &mut next, dt)?
+    };
+
+    Ok((next, primary_balance, consumed))
+}
+
+/// The single-reaction Michaelis–Menten path: the implicit Euler update on the
+/// substrate, with the other species advanced by the same event extent.
+fn react_single_michaelis_menten(
+    config: &ReactionConfig,
+    next: &mut [Scalar2D],
+    dt: f64,
+) -> Result<f64, String> {
     let reaction = &config.network.reactions()[config.reaction_index];
     let expanded = reaction.expanded_substrates();
     let mut values = vec![0.0; expanded.len()];
     let reactions_per_substrate = -config.substrate_delta as f64;
     let volume = config.grid.volume();
+    let net: Vec<(usize, i64)> = reaction.net().to_vec();
     let mut consumed = 0.0;
 
     for (i, j) in config.region.cells() {
-        let old = next.value(i as isize, j as isize);
+        let old = next[config.substrate].value(i as isize, j as isize);
         if old <= 0.0 {
             continue;
         }
@@ -1557,10 +1697,88 @@ fn react_after_diffusion(
         let discriminant = a * a + 4.0 * config.km * old;
         let updated = (0.5 * (-a + discriminant.sqrt())).clamp(0.0, old);
         consumed += (old - updated) * volume;
-        next.set_value(i, j, updated);
+        let extent = (old - updated) / reactions_per_substrate;
+        next[config.substrate].set_value(i, j, updated);
+        for &(species, delta) in &net {
+            if species == config.substrate {
+                continue;
+            }
+            let current = next[species].value(i as isize, j as isize);
+            next[species].set_value(i, j, (current + extent * delta as f64).max(0.0));
+        }
     }
 
-    Ok((next, balance, consumed))
+    Ok(consumed)
+}
+
+/// The general path for a multi-reaction network: every cell advances the
+/// whole network with sub-stepped RK4.
+fn react_network(config: &ReactionConfig, next: &mut [Scalar2D], dt: f64) -> Result<f64, String> {
+    let network = &config.network;
+    let species_count = network.species_count();
+    let volume = config.grid.volume();
+    let scale = network
+        .reactions()
+        .iter()
+        .map(|reaction| reaction.law().rate_scale())
+        .fold(0.0_f64, f64::max);
+    let target = if scale.is_finite() && scale > 0.0 {
+        0.1 / scale
+    } else {
+        dt
+    };
+    let substeps = ((dt / target).ceil() as usize).clamp(1, 10_000);
+    let h = dt / substeps as f64;
+    let mut cell = vec![0.0; species_count];
+    let mut consumed = 0.0;
+
+    for (i, j) in config.region.cells() {
+        for species in 0..species_count {
+            cell[species] = next[species].value(i as isize, j as isize);
+        }
+        let before_primary = cell[config.substrate];
+        rk4_network(network, &mut cell, h, substeps)?;
+        for species in 0..species_count {
+            next[species].set_value(i, j, cell[species]);
+        }
+        consumed += (before_primary - cell[config.substrate]) * volume;
+    }
+
+    Ok(consumed)
+}
+
+fn rk4_network(
+    network: &physis_reaction::ReactionNetwork,
+    state: &mut [f64],
+    h: f64,
+    substeps: usize,
+) -> Result<(), String> {
+    let count = state.len();
+    let derivative = |values: &[f64]| -> Result<Vec<f64>, String> {
+        network
+            .derivatives(values)
+            .map_err(|error| format!("reaction network derivative failed: {error}"))
+    };
+    let mut stage = vec![0.0; count];
+    for _ in 0..substeps {
+        let k1 = derivative(state)?;
+        for i in 0..count {
+            stage[i] = (state[i] + 0.5 * h * k1[i]).max(0.0);
+        }
+        let k2 = derivative(&stage)?;
+        for i in 0..count {
+            stage[i] = (state[i] + 0.5 * h * k2[i]).max(0.0);
+        }
+        let k3 = derivative(&stage)?;
+        for i in 0..count {
+            stage[i] = (state[i] + h * k3[i]).max(0.0);
+        }
+        let k4 = derivative(&stage)?;
+        for i in 0..count {
+            state[i] = (state[i] + h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])).max(0.0);
+        }
+    }
+    Ok(())
 }
 
 fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
@@ -1951,7 +2169,10 @@ impl Report<'_> {
 
     fn fmt_reaction(&self, f: &mut fmt::Formatter<'_>, config: &ReactionConfig) -> fmt::Result {
         let outcome = self.outcome;
-        let oxygen = outcome.reaction.expect("a reaction run has oxygen figures");
+        let oxygen = outcome
+            .reaction
+            .as_ref()
+            .expect("a reaction run has oxygen figures");
         writeln!(
             f,
             "grid: {} x {} cells ({:?} m per cell)",
@@ -1975,11 +2196,50 @@ impl Report<'_> {
         )?;
         writeln!(f, "min tissue O2: {:?} mol/m³", oxygen.min_tissue)?;
         writeln!(f, "mean tissue O2: {:?} mol/m³", oxygen.mean_tissue)?;
+        match oxygen.analytic_depth {
+            Some(lambda) => writeln!(
+                f,
+                "penetration depth: {:?} m (analytic lambda {:?} m)",
+                oxygen.penetration_depth, lambda
+            )?,
+            None => writeln!(f, "penetration depth: {:?} m", oxygen.penetration_depth)?,
+        }
+        let mut participating = vec![false; config.network.species_count()];
+        for reaction in config.network.reactions() {
+            for &(species, _) in reaction.net() {
+                participating[species] = true;
+            }
+        }
+        for (index, name) in oxygen.species_names.iter().enumerate() {
+            if index == config.substrate || !participating[index] {
+                continue;
+            }
+            writeln!(f, "{name} total: {:?} mol", oxygen.species_totals[index])?;
+        }
         writeln!(
             f,
-            "penetration depth: {:?} m (analytic lambda {:?} m)",
-            oxygen.penetration_depth, oxygen.analytic_depth
+            "stoichiometry: {}",
+            if oxygen.stoichiometry_balanced {
+                format!(
+                    "atoms balance across {} reaction(s)",
+                    config.network.reactions().len()
+                )
+            } else {
+                "elements do not balance across the reaction network".to_string()
+            }
         )?;
+        for element in &oxygen.elements {
+            writeln!(
+                f,
+                "element {}: before {:?} mol, after {:?} mol \
+                 (supplied {:?} mol, relative drift {:?})",
+                element.element,
+                element.before,
+                element.after,
+                element.supplied,
+                element.relative_drift
+            )?;
+        }
         write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
     }
 }
@@ -2435,7 +2695,10 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
             ));
         }
         Config::Reaction(config) => {
-            let oxygen = outcome.reaction.expect("a reaction run has oxygen figures");
+            let oxygen = outcome
+                .reaction
+                .as_ref()
+                .expect("a reaction run has oxygen figures");
             out.push_str(&format!(
                 "  \"o2_initial\": {},\n",
                 json_number(oxygen.o2_initial)
@@ -2476,11 +2739,48 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"penetration_depth\": {},\n",
                 json_number(oxygen.penetration_depth)
             ));
-            out.push_str(&format!(
-                "  \"analytic_lambda\": {},\n",
-                json_number(oxygen.analytic_depth)
-            ));
+            let analytic_lambda = oxygen
+                .analytic_depth
+                .map_or_else(|| "null".to_string(), json_number);
+            out.push_str(&format!("  \"analytic_lambda\": {analytic_lambda},\n"));
             out.push_str(&format!("  \"warmup_steps\": {},\n", oxygen.warmup_steps));
+            out.push_str("  \"species_totals\": {");
+            for (index, (name, total)) in oxygen
+                .species_names
+                .iter()
+                .zip(&oxygen.species_totals)
+                .enumerate()
+            {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{}: {}", json_string(name), json_number(*total)));
+            }
+            out.push_str("},\n");
+            out.push_str(&format!(
+                "  \"stoichiometry_balanced\": {},\n",
+                oxygen.stoichiometry_balanced
+            ));
+            out.push_str(&format!(
+                "  \"element_drift\": {},\n",
+                json_number(oxygen.element_drift)
+            ));
+            out.push_str("  \"elements\": [");
+            for (index, element) in oxygen.elements.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!(
+                    "{{\"element\": {}, \"before\": {}, \"after\": {}, \
+                     \"supplied\": {}, \"relative_drift\": {}}}",
+                    json_string(&element.element),
+                    json_number(element.before),
+                    json_number(element.after),
+                    json_number(element.supplied),
+                    json_number(element.relative_drift)
+                ));
+            }
+            out.push_str("],\n");
             out.push_str(&format!(
                 "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
                 config.grid.nx(),
