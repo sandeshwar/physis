@@ -26,8 +26,8 @@ use crate::lower::{
     FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
 };
 use crate::simulate::{
-    CoupledFlow, CoupledThermal, FlowOutcome3D, HostFlow, Outcome, clamp_coupled_dt3d,
-    conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
+    CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
+    clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -156,6 +156,7 @@ pub fn execute_gpu(
     config: &ThermalConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let lane = |error: physis_gpu::GpuError| format!("GPU solver failed: {error}");
     let nx = config.grid.nx();
@@ -219,11 +220,29 @@ pub fn execute_gpu(
             census_totals.push(energy(&latest, &capacity, grid, volume));
             read_step = steps;
         }
+        if sink.due(steps) {
+            let values = solver.read_f64().map_err(lane)?;
+            sink.record(
+                steps,
+                time,
+                &FinalField::TwoD {
+                    name: "temperature".to_owned(),
+                    field: scalar2d_from_gpu(
+                        &config.temperature,
+                        config.grid.clone(),
+                        &grid,
+                        &values,
+                    ),
+                },
+            )?;
+        }
     }
     if read_step != steps {
         latest = solver.read_f64().map_err(lane)?;
         census_totals.push(energy(&latest, &capacity, grid, volume));
     }
+
+    let final_field = scalar2d_from_gpu(&config.temperature, config.grid.clone(), &grid, &latest);
 
     let energy_final = census_totals.last().copied().unwrap_or(energy_initial);
     let (energy_in, energy_out) = solver.boundary_totals();
@@ -257,7 +276,39 @@ pub fn execute_gpu(
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::TwoD {
+            name: "temperature".to_owned(),
+            field: final_field,
+        }),
     })
+}
+
+/// Rebuilds a host 2D scalar field from a device readback.
+fn scalar2d_from_gpu(
+    template: &Scalar2D,
+    lattice: Grid2D,
+    grid: &GpuGrid,
+    values: &[f64],
+) -> Scalar2D {
+    let mut field = template.clone();
+    for (i, j) in lattice.iter_cells() {
+        field.set_value(i, j, values[grid.index(i as u32, j as u32)]);
+    }
+    field
+}
+
+/// Rebuilds a host 3D scalar field from a device readback.
+fn scalar3d_from_gpu(
+    template: &Scalar3D,
+    lattice: Grid3D,
+    grid: &GpuGrid3D,
+    values: &[f64],
+) -> Scalar3D {
+    let mut field = template.clone();
+    for (i, j, k) in lattice.iter_cells() {
+        field.set_value(i, j, k, values[grid.index(i as u32, j as u32, k as u32)]);
+    }
+    field
 }
 
 /// `sum(capacity * temperature * volume)` over the interior, Kahan-compensated.
@@ -389,6 +440,7 @@ pub fn execute_gpu_3d(
     config: &Thermal3DConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let lane = |error: physis_gpu::GpuError| format!("GPU 3D solver failed: {error}");
     let nx = config.grid.nx();
@@ -453,11 +505,29 @@ pub fn execute_gpu_3d(
             census_totals.push(energy3d(&latest, &capacity, grid, volume));
             read_step = steps;
         }
+        if sink.due(steps) {
+            let values = solver.read_f64().map_err(lane)?;
+            sink.record(
+                steps,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: scalar3d_from_gpu(
+                        &config.temperature,
+                        config.grid.clone(),
+                        &grid,
+                        &values,
+                    ),
+                },
+            )?;
+        }
     }
     if read_step != steps {
         latest = solver.read_f64().map_err(lane)?;
         census_totals.push(energy3d(&latest, &capacity, grid, volume));
     }
+
+    let final_field = scalar3d_from_gpu(&config.temperature, config.grid.clone(), &grid, &latest);
 
     let energy_final = census_totals.last().copied().unwrap_or(energy_initial);
     let (energy_in, energy_out) = solver.boundary_totals();
@@ -491,6 +561,10 @@ pub fn execute_gpu_3d(
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: final_field,
+        }),
     })
 }
 
@@ -1037,6 +1111,10 @@ fn finish_coupled_3d_gpu(
         }),
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: temperature.clone(),
+        }),
     }
 }
 
@@ -1046,11 +1124,12 @@ pub fn execute_coupled_3d(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     if config.body_gravity == [0.0, 0.0, 0.0] {
-        execute_coupled_3d_held(config, step_cap, device)
+        execute_coupled_3d_held(config, step_cap, device, sink)
     } else {
-        execute_coupled_3d_free(config, step_cap, device)
+        execute_coupled_3d_free(config, step_cap, device, sink)
     }
 }
 
@@ -1058,6 +1137,7 @@ fn execute_coupled_3d_held(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d_gpu(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
@@ -1146,6 +1226,16 @@ fn execute_coupled_3d_held(
             .max_pressure_iterations
             .max(flow_step.pressure_iterations);
         stats.total_pressure_iterations += flow_step.pressure_iterations;
+        if sink.due(stats.steps) {
+            sink.record(
+                stats.steps,
+                stats.time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let report = ledger.finish(None, Some((&temperature, &capacity)));
@@ -1178,6 +1268,7 @@ fn execute_coupled_3d_free(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let mut body = RigidBody3D::new(
         config.sphere_centre,
@@ -1375,6 +1466,16 @@ fn execute_coupled_3d_free(
             .max_pressure_iterations
             .max(step.flow.pressure_iterations);
         stats.total_pressure_iterations += step.flow.pressure_iterations;
+        if sink.due(stats.steps) {
+            sink.record(
+                stats.steps,
+                stats.time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let report = ledger.finish(None, Some((&temperature, &capacity)));
@@ -1412,6 +1513,7 @@ pub fn execute_reaction(
     config: &ReactionConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let lane = |error: physis_gpu::GpuError| format!("GPU reaction solver failed: {error}");
     let nx = config.grid.nx();
@@ -1460,7 +1562,7 @@ pub fn execute_reaction(
     };
 
     let backend = format!("gpu ({})", device.info().backend).to_lowercase();
-    crate::simulate::run_reaction(config, step_cap, &backend, diffuse)
+    crate::simulate::run_reaction(config, step_cap, &backend, sink, diffuse)
 }
 
 /// Runs the coupled thermal–flow configuration on the GPU by at most
@@ -1483,12 +1585,14 @@ pub fn execute_coupled(
     config: &FlowThermalConfig,
     step_cap: Option<u32>,
     device: &Device,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     if device_projection_wins(&config.grid) {
         let stepper = DeviceFlow::new(device);
         crate::simulate::execute_coupled(
             config,
             step_cap,
+            sink,
             |flow, capacity, diffusivity, region| {
                 CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
             },
@@ -1498,6 +1602,7 @@ pub fn execute_coupled(
         crate::simulate::execute_coupled(
             config,
             step_cap,
+            sink,
             |flow, capacity, diffusivity, region| {
                 CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
             },

@@ -10,6 +10,7 @@ use physis_syntax::{ParseError, format, parse};
 use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
+mod export;
 mod gpu;
 mod lower;
 mod simulate;
@@ -63,6 +64,21 @@ enum Command {
         /// Run a 3D reaction module on the 3D spatial compartment solver
         #[arg(long)]
         spatial: bool,
+        /// Write the final scalar field as a VTK XML image (.vti)
+        #[arg(long, value_name = "PATH")]
+        vti: Option<PathBuf>,
+        /// Write the final 2D scalar field as a PNG heatmap
+        #[arg(long, value_name = "PATH")]
+        png: Option<PathBuf>,
+        /// Pixel size of the PNG heatmap, e.g. 512x512
+        #[arg(long, value_name = "WxH")]
+        png_size: Option<String>,
+        /// Write a .vti frame series indexed by a .pvd in this directory
+        #[arg(long, value_name = "DIR")]
+        pvd: Option<PathBuf>,
+        /// Write a PVD frame every N steps (default: the final frame only)
+        #[arg(long, value_name = "N")]
+        pvd_every: Option<usize>,
     },
 }
 
@@ -82,19 +98,40 @@ fn main() -> ExitCode {
             amr_max_level,
             mpm,
             spatial,
-        } => run(
-            file,
-            RunOptions {
-                steps: *steps,
-                json: *json,
-                backend: *backend,
-                grid: *grid,
-                tiles: tiles.clone(),
-                amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
-                mpm: *mpm,
-                spatial: *spatial,
-            },
-        ),
+            vti,
+            png,
+            png_size,
+            pvd,
+            pvd_every,
+        } => {
+            let parsed_size = match png_size.as_deref().map(parse_pixel_size).transpose() {
+                Ok(size) => size,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            run(
+                file,
+                RunOptions {
+                    steps: *steps,
+                    json: *json,
+                    backend: *backend,
+                    grid: *grid,
+                    tiles: tiles.clone(),
+                    amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
+                    mpm: *mpm,
+                    spatial: *spatial,
+                    export: export::ExportOptions {
+                        vti: vti.clone(),
+                        png: png.clone(),
+                        png_size: parsed_size,
+                        pvd: pvd.clone(),
+                        pvd_every: *pvd_every,
+                    },
+                },
+            )
+        }
     };
     ExitCode::from(status)
 }
@@ -108,6 +145,7 @@ struct RunOptions {
     amr_max_level: Option<u8>,
     mpm: bool,
     spatial: bool,
+    export: export::ExportOptions,
 }
 
 fn run(path: &Path, options: RunOptions) -> u8 {
@@ -120,6 +158,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         amr_max_level,
         mpm,
         spatial,
+        export,
     } = options;
     let started = Instant::now();
     let source = match read_source(path) {
@@ -183,6 +222,26 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         );
         return 2;
     }
+
+    if let Err(error) = validate_export(&config, &export) {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    if export.requested() && (tiles.is_some() || amr_max_level.is_some()) {
+        eprintln!("error: export flags are not supported with --tiles or --amr");
+        return 2;
+    }
+    let mut exporter = if export.requested() {
+        match export::Exporter::new(export) {
+            Ok(exporter) => Some(exporter),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
 
     if let Some(tiles) = tiles.as_deref() {
         return run_tiled(&config, tiles, steps, json, backend, started);
@@ -286,26 +345,33 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         eprintln!("note: {note}");
     }
 
+    let export_enabled = exporter.is_some();
+    let mut no_frames = simulate::NoFrames;
+    let sink: &mut dyn simulate::FrameSink = match exporter.as_mut() {
+        Some(exporter) => exporter,
+        None => &mut no_frames,
+    };
     let outcome = match (&config, &resolution) {
         (lower::Config::Thermal(thermal), Resolution::Gpu(device)) => {
-            gpu::execute_gpu(thermal, steps, device)
+            gpu::execute_gpu(thermal, steps, device, sink)
         }
         (lower::Config::Flow(flow), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::projection_note(&flow.grid));
-            gpu::execute_coupled(flow, steps, device)
+            gpu::execute_coupled(flow, steps, device, sink)
         }
         (lower::Config::Reaction(reaction), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::reaction_note(reaction));
-            gpu::execute_reaction(reaction, steps, device)
+            gpu::execute_reaction(reaction, steps, device, sink)
         }
         (lower::Config::Thermal3D(thermal), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::thermal3d_note(thermal));
-            gpu::execute_gpu_3d(thermal, steps, device)
+            gpu::execute_gpu_3d(thermal, steps, device, sink)
         }
         (lower::Config::Flow3D(flow), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::coupled3d_note(flow));
-            gpu::execute_coupled_3d(flow, steps, device)
+            gpu::execute_coupled_3d(flow, steps, device, sink)
         }
+        _ if export_enabled => simulate::execute_with_sink(&config, steps, sink),
         _ => simulate::execute(&config, steps),
     };
     let mut outcome = match outcome {
@@ -343,6 +409,20 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     }
     outcome.elapsed = started.elapsed();
 
+    if let Some(exporter) = exporter.as_mut() {
+        match exporter.finish(outcome.field.as_ref(), outcome.simulated_seconds) {
+            Ok(files) => {
+                for (path, bytes) in files {
+                    eprintln!("export: {} ({bytes} bytes)", path.display());
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
+        }
+    }
+
     if json {
         print!("{}", simulate::to_json(&outcome, &config));
     } else {
@@ -355,6 +435,50 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         );
     }
     0
+}
+
+fn validate_export(config: &lower::Config, options: &export::ExportOptions) -> Result<(), String> {
+    if options.png_size.is_some() && options.png.is_none() {
+        return Err("--png-size requires --png".to_owned());
+    }
+    if options.pvd_every.is_some() && options.pvd.is_none() {
+        return Err("--pvd-every requires --pvd".to_owned());
+    }
+    if options.pvd_every == Some(0) {
+        return Err("--pvd-every needs a positive step count".to_owned());
+    }
+    if !options.requested() {
+        return Ok(());
+    }
+    let is_3d = match config {
+        lower::Config::Thermal(_) | lower::Config::Flow(_) | lower::Config::Reaction(_) => false,
+        lower::Config::Thermal3D(_)
+        | lower::Config::Flow3D(_)
+        | lower::Config::ReactionSpatial3D(_) => true,
+        lower::Config::Mpm(_) => {
+            return Err("MPM particle runs have no lattice field to export".to_owned());
+        }
+    };
+    if is_3d && options.png.is_some() {
+        return Err("--png needs a 2D field; this run lowers to a 3D field".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_pixel_size(text: &str) -> Result<(u32, u32), String> {
+    let (width, height) = text
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("--png-size expects WxH, got `{text}`"))?;
+    let width = width
+        .parse::<u32>()
+        .map_err(|_| format!("--png-size width is not a number in `{text}`"))?;
+    let height = height
+        .parse::<u32>()
+        .map_err(|_| format!("--png-size height is not a number in `{text}`"))?;
+    if width == 0 || height == 0 {
+        return Err(format!("--png-size needs positive sides, got `{text}`"));
+    }
+    Ok((width, height))
 }
 
 /// Runs a lowered configuration on the tiled brick decomposition.
