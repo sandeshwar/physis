@@ -21,7 +21,7 @@
 //!   fallback and is what reproduces the 2D solver cell for cell.
 //! - **Diffusion** is an explicit three-point stencil per direction with the
 //!   no-slip mirror ghost in the transverse directions.
-//! - **Pressure** is a matrix-free Jacobi-preconditioned conjugate-gradient
+//! - **Pressure** is a matrix-free multigrid-preconditioned conjugate-gradient
 //!   Poisson solve over the fluid cells only; its iterations
 //!   are reported on [`FlowStep3D`]. Each step warm-starts from the previous
 //!   pressure potential. The projection is accepted when the relative CG
@@ -2775,8 +2775,14 @@ mod momentum3d {
     }
 }
 
-/// Pressure projection: a matrix-free Jacobi-preconditioned conjugate-gradient
+/// Pressure projection: a matrix-free multigrid-preconditioned conjugate-gradient
 /// solve of the 3D Poisson equation for the kinematic pressure.
+///
+/// The preconditioner is a symmetric V-cycle: two Gauss-Seidel sweeps on each
+/// level, trilinear restriction and prolongation, and a fixed-sweep coarse
+/// solve two grid coarsenings below the fine grid. The hierarchy coarsens the
+/// masked seven-point stencil by averaging the body mask, so a coarse cell is
+/// fluid when any of its eight fine children is fluid.
 ///
 /// With `φ = p / ρ₀` and the discrete cell Laplacian `L = div(grad)`, the
 /// correction `u ← u* - dt grad φ` with `-L φ = (1/dt) div u*` leaves
@@ -2794,6 +2800,16 @@ mod pressure3d {
     /// Iterations between exact-residual restarts of the conjugate-gradient loop.
     const RESTART_INTERVAL: usize = 256;
 
+    /// Number of grid coarsenings in the multigrid hierarchy.
+    const COARSE_LEVELS: usize = 2;
+
+    /// Gauss-Seidel sweeps before and after each coarse-grid correction.
+    const PRE_SWEEPS: usize = 2;
+    const POST_SWEEPS: usize = 2;
+
+    /// Symmetric Gauss-Seidel sweeps on the coarsest grid.
+    const COARSE_SWEEPS: usize = 12;
+
     /// Six axis neighbours in west, east, south, north, back, front order.
     const NEIGHBOURS: [(isize, isize, isize); 6] = [
         (-1, 0, 0),
@@ -2803,6 +2819,305 @@ mod pressure3d {
         (0, 0, -1),
         (0, 0, 1),
     ];
+
+    /// One level of the geometric multigrid hierarchy: the masked seven-point
+    /// stencil on the fine grid or a coarsened copy of it.
+    struct Level {
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        wrap: [bool; 3],
+        fluid: Vec<bool>,
+        diagonal: Vec<f64>,
+        links: Vec<[(usize, f64); 6]>,
+    }
+
+    impl Level {
+        fn build(
+            dims: [usize; 3],
+            dx: f64,
+            dy: f64,
+            dz: f64,
+            wrap: [bool; 3],
+            fluid: Vec<bool>,
+        ) -> Self {
+            let [nx, ny, nz] = dims;
+            let count = nx * ny * nz;
+            let (inv_dx2, inv_dy2, inv_dz2) = (1.0 / (dx * dx), 1.0 / (dy * dy), 1.0 / (dz * dz));
+            let index = |i: usize, j: usize, k: usize| i + nx * (j + ny * k);
+
+            // Seven-point stencil with the body faces removed: a face touching
+            // a solid cell is a wall (zero velocity), so it contributes nothing
+            // to the cell's divergence or to its potential equation.
+            let mut diagonal = vec![0.0; count];
+            let mut links: Vec<[(usize, f64); 6]> = vec![[(0, 0.0); 6]; count];
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let idx = index(i, j, k);
+                        if !fluid[idx] {
+                            diagonal[idx] = 1.0;
+                            continue;
+                        }
+                        let mut sum = 0.0;
+                        let mut stencil = [(0usize, 0.0f64); 6];
+                        for (slot, (di, dj, dk)) in NEIGHBOURS.into_iter().enumerate() {
+                            let (axis, weight) = match (di, dj, dk) {
+                                (-1, 0, 0) | (1, 0, 0) => (0, inv_dx2),
+                                (0, -1, 0) | (0, 1, 0) => (1, inv_dy2),
+                                _ => (2, inv_dz2),
+                            };
+                            let (base, delta, length) = match axis {
+                                0 => (i, di, nx),
+                                1 => (j, dj, ny),
+                                _ => (k, dk, nz),
+                            };
+                            let raw = base as isize + delta;
+                            let along = if raw < 0 || raw >= length as isize {
+                                if wrap[axis] {
+                                    Some(raw.rem_euclid(length as isize) as usize)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(raw as usize)
+                            };
+                            let Some(along) = along else {
+                                continue;
+                            };
+                            let (ni, nj, nk) = match axis {
+                                0 => (along, j, k),
+                                1 => (i, along, k),
+                                _ => (i, j, along),
+                            };
+                            let neighbour = index(ni, nj, nk);
+                            if fluid[neighbour] {
+                                stencil[slot] = (neighbour, weight);
+                                sum += weight;
+                            }
+                        }
+                        links[idx] = stencil;
+                        diagonal[idx] = sum;
+                    }
+                }
+            }
+            Self {
+                nx,
+                ny,
+                nz,
+                dx,
+                dy,
+                dz,
+                wrap,
+                fluid,
+                diagonal,
+                links,
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.nx * self.ny * self.nz
+        }
+
+        fn index(&self, i: usize, j: usize, k: usize) -> usize {
+            i + self.nx * (j + self.ny * k)
+        }
+
+        fn apply(&self, input: &[f64], out: &mut [f64]) {
+            for idx in 0..self.len() {
+                let mut value = self.diagonal[idx] * input[idx];
+                for &(neighbour, weight) in &self.links[idx] {
+                    if weight != 0.0 {
+                        value -= weight * input[neighbour];
+                    }
+                }
+                out[idx] = value;
+            }
+        }
+
+        fn smooth_forward(&self, x: &mut [f64], b: &[f64]) {
+            for idx in 0..self.len() {
+                if !self.fluid[idx] {
+                    continue;
+                }
+                let mut value = b[idx];
+                for &(neighbour, weight) in &self.links[idx] {
+                    if weight != 0.0 {
+                        value += weight * x[neighbour];
+                    }
+                }
+                x[idx] = value / self.diagonal[idx];
+            }
+        }
+
+        fn smooth_backward(&self, x: &mut [f64], b: &[f64]) {
+            for idx in (0..self.len()).rev() {
+                if !self.fluid[idx] {
+                    continue;
+                }
+                let mut value = b[idx];
+                for &(neighbour, weight) in &self.links[idx] {
+                    if weight != 0.0 {
+                        value += weight * x[neighbour];
+                    }
+                }
+                x[idx] = value / self.diagonal[idx];
+            }
+        }
+
+        /// Coarsens by a factor of two on every axis. A coarse cell is fluid
+        /// when any of its eight fine children is fluid.
+        fn coarsen(&self) -> Option<Level> {
+            if self.nx < 4 || self.ny < 4 || self.nz < 4 {
+                return None;
+            }
+            if !self.nx.is_multiple_of(2)
+                || !self.ny.is_multiple_of(2)
+                || !self.nz.is_multiple_of(2)
+            {
+                return None;
+            }
+            let (nx, ny, nz) = (self.nx / 2, self.ny / 2, self.nz / 2);
+            let mut fluid = vec![false; nx * ny * nz];
+            for k in 0..self.nz {
+                for j in 0..self.ny {
+                    for i in 0..self.nx {
+                        if self.fluid[self.index(i, j, k)] {
+                            fluid[i / 2 + nx * (j / 2 + ny * (k / 2))] = true;
+                        }
+                    }
+                }
+            }
+            Some(Level::build(
+                [nx, ny, nz],
+                self.dx * 2.0,
+                self.dy * 2.0,
+                self.dz * 2.0,
+                self.wrap,
+                fluid,
+            ))
+        }
+    }
+
+    /// Trilinear interpolation weights of fine cell `i` on the coarse axis.
+    fn axis_weights(i: usize, nc: usize, periodic: bool) -> [(usize, f64); 2] {
+        if i.is_multiple_of(2) {
+            let upper = i / 2;
+            if upper == 0 {
+                if periodic {
+                    [(0, 0.75), (nc - 1, 0.25)]
+                } else {
+                    [(0, 1.0), (0, 0.0)]
+                }
+            } else {
+                [(upper - 1, 0.25), (upper, 0.75)]
+            }
+        } else {
+            let lower = i / 2;
+            let upper = lower + 1;
+            if upper < nc {
+                [(lower, 0.75), (upper, 0.25)]
+            } else if periodic {
+                [(lower, 0.75), (0, 0.25)]
+            } else {
+                [(lower, 1.0), (0, 0.0)]
+            }
+        }
+    }
+
+    /// Restricts the fine residual with the transpose of trilinear
+    /// prolongation, scaled by the eight fine cells of a coarse cell.
+    fn restrict(fine: &Level, coarse: &Level, residual: &[f64], out: &mut [f64]) {
+        for k in 0..fine.nz {
+            for j in 0..fine.ny {
+                for i in 0..fine.nx {
+                    let idx = fine.index(i, j, k);
+                    if !fine.fluid[idx] {
+                        continue;
+                    }
+                    let value = residual[idx];
+                    if value == 0.0 {
+                        continue;
+                    }
+                    let wx = axis_weights(i, coarse.nx, fine.wrap[0]);
+                    let wy = axis_weights(j, coarse.ny, fine.wrap[1]);
+                    let wz = axis_weights(k, coarse.nz, fine.wrap[2]);
+                    for &(ci, wxi) in &wx {
+                        for &(cj, wyj) in &wy {
+                            for &(ck, wzk) in &wz {
+                                let weight = wxi * wyj * wzk;
+                                if weight != 0.0 {
+                                    out[coarse.index(ci, cj, ck)] += value * weight * 0.125;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the trilinearly interpolated coarse correction to the fine error.
+    fn prolongate(fine: &Level, coarse: &Level, correction: &[f64], x: &mut [f64]) {
+        for k in 0..fine.nz {
+            for j in 0..fine.ny {
+                for i in 0..fine.nx {
+                    let idx = fine.index(i, j, k);
+                    if !fine.fluid[idx] {
+                        continue;
+                    }
+                    let wx = axis_weights(i, coarse.nx, fine.wrap[0]);
+                    let wy = axis_weights(j, coarse.ny, fine.wrap[1]);
+                    let wz = axis_weights(k, coarse.nz, fine.wrap[2]);
+                    let mut value = 0.0;
+                    for &(ci, wxi) in &wx {
+                        for &(cj, wyj) in &wy {
+                            for &(ck, wzk) in &wz {
+                                let weight = wxi * wyj * wzk;
+                                if weight != 0.0 {
+                                    value += weight * correction[coarse.index(ci, cj, ck)];
+                                }
+                            }
+                        }
+                    }
+                    x[idx] += value;
+                }
+            }
+        }
+    }
+
+    /// Symmetric multigrid V-cycle solving `A x ≈ b` in place.
+    fn v_cycle(levels: &[Level], level: usize, b: &[f64], x: &mut [f64]) {
+        let fine = &levels[level];
+        if level + 1 == levels.len() {
+            for _ in 0..COARSE_SWEEPS {
+                fine.smooth_forward(x, b);
+                fine.smooth_backward(x, b);
+            }
+            return;
+        }
+        for _ in 0..PRE_SWEEPS {
+            fine.smooth_forward(x, b);
+        }
+        let mut ax = vec![0.0; fine.len()];
+        fine.apply(x, &mut ax);
+        let mut residual = vec![0.0; fine.len()];
+        for idx in 0..fine.len() {
+            residual[idx] = b[idx] - ax[idx];
+        }
+        let coarse = &levels[level + 1];
+        let mut coarse_rhs = vec![0.0; coarse.len()];
+        restrict(fine, coarse, &residual, &mut coarse_rhs);
+        let mut coarse_error = vec![0.0; coarse.len()];
+        v_cycle(levels, level + 1, &coarse_rhs, &mut coarse_error);
+        prolongate(fine, coarse, &coarse_error, x);
+        for _ in 0..POST_SWEEPS {
+            fine.smooth_backward(x, b);
+        }
+    }
 
     /// A completed 3D Poisson solve.
     pub(super) struct PoissonSolution3D {
@@ -2828,7 +3143,6 @@ mod pressure3d {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
         let count = nx * ny * nz;
-        let (inv_dx2, inv_dy2, inv_dz2) = (1.0 / (dx * dx), 1.0 / (dy * dy), 1.0 / (dz * dz));
         let wrap = [
             bounds.left == crate::grid::Bc::Periodic && bounds.right == crate::grid::Bc::Periodic,
             bounds.bottom == crate::grid::Bc::Periodic && bounds.top == crate::grid::Bc::Periodic,
@@ -2838,72 +3152,18 @@ mod pressure3d {
         let index = |i: usize, j: usize, k: usize| i + nx * (j + ny * k);
         let is_fluid = |i: usize, j: usize, k: usize| solid.is_none_or(|r| !r.contains(i, j, k));
 
-        // Seven-point stencil with the body faces removed: a face touching a
-        // solid cell is a wall (zero velocity), so it contributes nothing to the
-        // cell's divergence or to its potential equation.
-        let mut diagonal = vec![0.0; count];
-        let mut links: Vec<[(usize, f64); 6]> = vec![[(0, 0.0); 6]; count];
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let idx = index(i, j, k);
-                    if !is_fluid(i, j, k) {
-                        diagonal[idx] = 1.0;
-                        continue;
-                    }
-                    let mut sum = 0.0;
-                    let mut stencil = [(0usize, 0.0f64); 6];
-                    for (slot, (di, dj, dk)) in NEIGHBOURS.into_iter().enumerate() {
-                        let (axis, weight) = match (di, dj, dk) {
-                            (-1, 0, 0) | (1, 0, 0) => (0, inv_dx2),
-                            (0, -1, 0) | (0, 1, 0) => (1, inv_dy2),
-                            _ => (2, inv_dz2),
-                        };
-                        let (base, delta, length) = match axis {
-                            0 => (i, di, nx),
-                            1 => (j, dj, ny),
-                            _ => (k, dk, nz),
-                        };
-                        let raw = base as isize + delta;
-                        let along = if raw < 0 || raw >= length as isize {
-                            if wrap[axis] {
-                                Some(raw.rem_euclid(length as isize) as usize)
-                            } else {
-                                None
-                            }
-                        } else {
-                            Some(raw as usize)
-                        };
-                        let Some(along) = along else {
-                            continue;
-                        };
-                        let (ni, nj, nk) = match axis {
-                            0 => (along, j, k),
-                            1 => (i, along, k),
-                            _ => (i, j, along),
-                        };
-                        if is_fluid(ni, nj, nk) {
-                            stencil[slot] = (index(ni, nj, nk), weight);
-                            sum += weight;
-                        }
-                    }
-                    links[idx] = stencil;
-                    diagonal[idx] = sum;
-                }
-            }
+        let mut fluid = vec![false; count];
+        for (i, j, k) in grid.iter_cells() {
+            fluid[index(i, j, k)] = is_fluid(i, j, k);
         }
-
-        let apply = |input: &[f64], out: &mut [f64]| {
-            for idx in 0..count {
-                let mut value = diagonal[idx] * input[idx];
-                for &(neighbour, weight) in &links[idx] {
-                    if weight != 0.0 {
-                        value -= weight * input[neighbour];
-                    }
-                }
-                out[idx] = value;
-            }
-        };
+        let mut levels = vec![Level::build([nx, ny, nz], dx, dy, dz, wrap, fluid)];
+        while levels.len() <= COARSE_LEVELS {
+            let Some(coarse) = levels.last().unwrap().coarsen() else {
+                break;
+            };
+            levels.push(coarse);
+        }
+        let apply = |input: &[f64], out: &mut [f64]| levels[0].apply(input, out);
 
         let mut fluid_count = 0usize;
         let mut sum = KahanSum::new();
@@ -2946,15 +3206,12 @@ mod pressure3d {
             }
         }
 
-        // Jacobi preconditioner: the diagonal of the seven-point stencil.
-        let inverse_diagonal: Vec<f64> = diagonal
-            .iter()
-            .map(|&value| 1.0 / value.max(f64::MIN_POSITIVE))
-            .collect();
+        // Symmetric multigrid V-cycle preconditioner: two Gauss-Seidel sweeps
+        // on each level, trilinear restriction and prolongation, and a
+        // fixed-sweep coarse solve.
         let precondition = |r: &[f64], out: &mut [f64]| {
-            for idx in 0..count {
-                out[idx] = r[idx] * inverse_diagonal[idx];
-            }
+            out.fill(0.0);
+            v_cycle(&levels, 0, r, out);
         };
 
         let mut ap = vec![0.0; count];
