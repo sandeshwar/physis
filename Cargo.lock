@@ -726,6 +726,7 @@ dependencies = [
  "physis-core",
  "physis-discir",
  "physis-gpu",
+ "physis-io",
  "physis-mpm",
  "physis-physir",
  "physis-reaction",

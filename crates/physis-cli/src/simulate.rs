@@ -20,8 +20,8 @@ use physis_discir::tiled::{TiledDomain, TiledRunReport};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
-    FluxBalance, HeatCapacity, HeatCapacity3D, KahanSum, Region, Region3D, Scalar2D, Scalar3D,
-    TimeScheme,
+    FluxBalance, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region, Region3D, Scalar2D,
+    Scalar3D, TimeScheme,
 };
 #[cfg(feature = "surrogate")]
 use physis_surrogate::Field as SurrogateField;
@@ -82,6 +82,66 @@ pub struct Outcome {
     pub mpm: Option<MpmOutcome>,
     /// How a declared `surrogate` clause was resolved.
     pub surrogate: Option<SurrogateOutcome>,
+    /// Final scalar field of the run, when the solver can export one.
+    pub field: Option<FinalField>,
+}
+
+/// A scalar field a run can hand to the exporters.
+#[derive(Debug)]
+pub enum FinalField {
+    /// A 2D scalar field and the array name it should carry.
+    TwoD {
+        /// Array name written into the exported file.
+        name: String,
+        /// The field itself.
+        field: Scalar2D,
+    },
+    /// A 3D scalar field and the array name it should carry.
+    ThreeD {
+        /// Array name written into the exported file.
+        name: String,
+        /// The field itself.
+        field: Scalar3D,
+    },
+}
+
+impl FinalField {
+    /// The array name the exporters should use.
+    #[allow(dead_code)]
+    pub fn name(&self) -> &str {
+        match self {
+            FinalField::TwoD { name, .. } | FinalField::ThreeD { name, .. } => name,
+        }
+    }
+}
+
+/// Callback for capturing intermediate fields while a run advances.
+///
+/// The solver calls [`FrameSink::due`] after every step and only clones the
+/// field when the sink says the step should be written, so a run without a
+/// series pays one predicate per step.
+pub trait FrameSink {
+    /// Whether the field after `step` should be recorded.
+    fn due(&self, step: usize) -> bool;
+    /// Records the field at `step` and `time`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when writing the frame failed.
+    fn record(&mut self, step: usize, time: f64, field: &FinalField) -> Result<(), String>;
+}
+
+/// The sink used by runs that do not export a time series.
+pub struct NoFrames;
+
+impl FrameSink for NoFrames {
+    fn due(&self, _step: usize) -> bool {
+        false
+    }
+
+    fn record(&mut self, _step: usize, _time: f64, _field: &FinalField) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// How a declared `surrogate` clause was resolved for a run.
@@ -422,13 +482,28 @@ pub struct ReactionSpatial3DOutcome {
 /// Returns a message when the solver rejects a step (a malformed `dt`, a grid
 /// mismatch, or a non-positive coefficient).
 pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String> {
+    execute_with_sink(config, step_cap, &mut NoFrames)
+}
+
+/// Advances the configuration by at most `step_cap` steps, reporting
+/// intermediate fields to `sink`.
+///
+/// # Errors
+///
+/// Returns a message when the solver rejects a step (a malformed `dt`, a grid
+/// mismatch, or a non-positive coefficient) or the sink rejects a frame.
+pub fn execute_with_sink(
+    config: &Config,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     match config {
-        Config::Thermal(config) => execute_thermal(config, step_cap),
-        Config::Thermal3D(config) => execute_thermal3d(config, step_cap),
-        Config::Flow(config) => execute_flow(config, step_cap),
-        Config::Flow3D(config) => execute_flow3d(config, step_cap),
-        Config::Reaction(config) => execute_reaction(config, step_cap),
-        Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(config, step_cap),
+        Config::Thermal(config) => execute_thermal(config, step_cap, sink),
+        Config::Thermal3D(config) => execute_thermal3d(config, step_cap, sink),
+        Config::Flow(config) => execute_flow(config, step_cap, sink),
+        Config::Flow3D(config) => execute_flow3d(config, step_cap, sink),
+        Config::Reaction(config) => execute_reaction(config, step_cap, sink),
+        Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(config, step_cap, sink),
         Config::Mpm(config) => execute_mpm(config, step_cap),
     }
 }
@@ -630,12 +705,17 @@ impl CoupledThermal for CpuThermal {
     }
 }
 
-fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+fn execute_flow(
+    config: &FlowThermalConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     let temperature = config.temperature.clone();
     let capacity = config.capacity.clone();
     execute_coupled(
         config,
         step_cap,
+        sink,
         move |_, _, _, _| Ok(CpuThermal::new(temperature.clone(), &capacity)),
         HostFlow,
     )
@@ -646,6 +726,7 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
 pub(crate) fn execute_coupled<T, F, S>(
     config: &FlowThermalConfig,
     step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
     make_thermal: F,
     mut flow_stepper: S,
 ) -> Result<Outcome, String>
@@ -918,6 +999,16 @@ where
         max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
         max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
         total_pressure_iterations += flow_step.pressure_iterations;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::TwoD {
+                    name: "temperature".to_owned(),
+                    field: thermal.temperature().clone(),
+                },
+            )?;
+        }
     }
 
     let mut conservation = thermal.conservation(&capacity)?;
@@ -971,6 +1062,10 @@ where
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::TwoD {
+            name: "temperature".to_owned(),
+            field: thermal.temperature().clone(),
+        }),
     })
 }
 
@@ -1062,7 +1157,11 @@ pub(crate) fn conservation_3d(
 /// A body that declares gravity is released through [`Flow3DBody`], which
 /// integrates its translation and rotation and re-rasterises the body mask; a
 /// body without gravity is held at its initial position.
-fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+fn execute_flow3d(
+    config: &FlowThermal3DConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     if config.sphere.is_empty() {
         return Err(format!(
             "the body covers no cell of the {}x{}x{} grid",
@@ -1072,9 +1171,9 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
         ));
     }
     if config.body_gravity == [0.0, 0.0, 0.0] {
-        execute_flow3d_held(config, step_cap)
+        execute_flow3d_held(config, step_cap, sink)
     } else {
-        execute_flow3d_free(config, step_cap)
+        execute_flow3d_free(config, step_cap, sink)
     }
 }
 
@@ -1082,6 +1181,7 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
 fn execute_flow3d_held(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
@@ -1151,6 +1251,16 @@ fn execute_flow3d_held(
         max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
         max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
         total_pressure_iterations += flow_step.pressure_iterations;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let report = ledger.finish(None, Some((&temperature, &capacity)));
@@ -1197,6 +1307,10 @@ fn execute_flow3d_held(
         }),
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: temperature,
+        }),
     })
 }
 
@@ -1204,6 +1318,7 @@ fn execute_flow3d_held(
 fn execute_flow3d_free(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let body = RigidBody3D::new(
         config.sphere_centre,
@@ -1317,6 +1432,16 @@ fn execute_flow3d_free(
         max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
         max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
         total_pressure_iterations += flow_step.pressure_iterations;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let mut report = ledger.finish(None, Some((&temperature, &capacity)));
@@ -1365,6 +1490,10 @@ fn execute_flow3d_free(
         }),
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: temperature,
+        }),
     })
 }
 
@@ -1513,22 +1642,30 @@ pub(crate) fn plume_profile3d(
 }
 
 #[cfg(feature = "surrogate")]
-fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+fn execute_thermal(
+    config: &ThermalConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     if let Some(clause) = &config.surrogate {
         return match plan_surrogate_thermal(config, clause) {
-            Ok(plan) => match run_surrogate_thermal(config, &plan, step_cap) {
+            Ok(plan) => match run_surrogate_thermal(config, &plan, step_cap, sink) {
                 Ok((outcome, _)) => Ok(outcome),
-                Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason),
+                Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason, sink),
             },
-            Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason),
+            Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason, sink),
         };
     }
-    execute_thermal_fvm(config, step_cap)
+    execute_thermal_fvm(config, step_cap, sink)
 }
 
 #[cfg(not(feature = "surrogate"))]
-fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
-    execute_thermal_fvm(config, step_cap)
+fn execute_thermal(
+    config: &ThermalConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    execute_thermal_fvm(config, step_cap, sink)
 }
 
 /// Runs the reference FVM when the learned operator cannot cover the problem.
@@ -1538,8 +1675,9 @@ fn execute_thermal_fallback(
     step_cap: Option<u32>,
     clause: &SurrogateClause,
     reason: String,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    let mut outcome = execute_thermal_fvm(config, step_cap)?;
+    let mut outcome = execute_thermal_fvm(config, step_cap, sink)?;
     outcome.surrogate = Some(SurrogateOutcome {
         target: clause.target.clone(),
         ran: false,
@@ -1661,6 +1799,7 @@ fn run_surrogate_thermal(
     config: &ThermalConfig,
     plan: &SurrogatePlan,
     step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
 ) -> Result<(Outcome, SurrogateField), String> {
     let setup = standard_setup(&TrainConfig::default())
         .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
@@ -1699,6 +1838,18 @@ fn run_surrogate_thermal(
             zero_drift_steps += 1;
         }
         current = next;
+        let step = index + 1;
+        if sink.due(step) {
+            let time = (step as f64 * plan.dt).min(config.duration);
+            sink.record(
+                step,
+                time,
+                &FinalField::TwoD {
+                    name: "temperature".to_owned(),
+                    field: current.to_scalar2d(&config.grid),
+                },
+            )?;
+        }
     }
 
     let final_scalar = current.to_scalar2d(&config.grid);
@@ -1746,11 +1897,19 @@ fn run_surrogate_thermal(
                 max_abs_ratio,
             }),
         }),
+        field: Some(FinalField::TwoD {
+            name: "temperature".to_owned(),
+            field: final_scalar,
+        }),
     };
     Ok((outcome, current))
 }
 
-fn execute_thermal_fvm(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+fn execute_thermal_fvm(
+    config: &ThermalConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     let model =
         AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
             .with_capacity(config.capacity.field().clone())
@@ -1779,6 +1938,16 @@ fn execute_thermal_fvm(config: &ThermalConfig, step_cap: Option<u32>) -> Result<
         temperature = advance.state;
         time = (time + advance.coarse_dt).min(horizon);
         steps += 1;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::TwoD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let mut conservation = ledger.finish(None, Some((&temperature, &config.capacity)));
@@ -1803,6 +1972,10 @@ fn execute_thermal_fvm(config: &ThermalConfig, step_cap: Option<u32>) -> Result<
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::TwoD {
+            name: "temperature".to_owned(),
+            field: temperature,
+        }),
     })
 }
 
@@ -1975,7 +2148,11 @@ pub fn execute_tiled(
 
 /// Runs the conduction-only 3D thermal configuration on the CPU by at most
 /// `step_cap` steps.
-fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+fn execute_thermal3d(
+    config: &Thermal3DConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
     let mut velocity = FaceVector3D::zero(&config.grid);
     velocity.set_bounds(Bounds3D::neumann());
     let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
@@ -2009,6 +2186,16 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         temperature = advance.state;
         time = (time + dt).min(horizon);
         steps += 1;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: temperature.clone(),
+                },
+            )?;
+        }
     }
 
     let report = ledger.finish(None, Some((&temperature, &config.capacity)));
@@ -2042,6 +2229,10 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: temperature,
+        }),
     })
 }
 
@@ -2123,6 +2314,7 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
             transfer_gap,
         }),
         surrogate: None,
+        field: None,
     })
 }
 
@@ -2155,8 +2347,12 @@ fn cpu_diffuse(state: &Scalar2D, model: &AdvectionDiffusion, dt: f64) -> Reactio
 
 /// Runs the reaction–diffusion configuration on the CPU by at most `step_cap`
 /// steps.
-fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
-    run_reaction(config, step_cap, "cpu", cpu_diffuse)
+fn execute_reaction(
+    config: &ReactionConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    run_reaction(config, step_cap, "cpu", sink, cpu_diffuse)
 }
 
 /// Runs the reaction–diffusion solve with a pluggable diffusion step.
@@ -2169,6 +2365,7 @@ pub(crate) fn run_reaction<D>(
     config: &ReactionConfig,
     step_cap: Option<u32>,
     backend: &str,
+    sink: &mut dyn FrameSink,
     mut diffuse: D,
 ) -> Result<Outcome, String>
 where
@@ -2258,6 +2455,16 @@ where
         state = next;
         time = (time + step).min(horizon);
         steps += 1;
+        if sink.due(steps) {
+            sink.record(
+                steps,
+                time,
+                &FinalField::TwoD {
+                    name: config.network.species()[config.substrate].clone(),
+                    field: state[config.substrate].clone(),
+                },
+            )?;
+        }
     }
 
     let final_totals = species_totals(&state);
@@ -2345,6 +2552,10 @@ where
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::TwoD {
+            name: config.network.species()[config.substrate].clone(),
+            field: state[config.substrate].clone(),
+        }),
     })
 }
 
@@ -2357,6 +2568,7 @@ where
 fn execute_reaction_spatial3d(
     config: &ReactionSpatial3DConfig,
     step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     const SEED: u64 = 0x5A11;
     let grid = config.grid.clone();
@@ -2405,6 +2617,37 @@ fn execute_reaction_spatial3d(
     solver.reset_statistics();
 
     let totals_start = solver.species_totals();
+    let snapshot = |solver: &SpatialSsa3| -> Result<Scalar3D, String> {
+        let nx = grid.cells_x();
+        let ny = grid.cells_y();
+        let nz = grid.cells_z();
+        let spacing = grid.spacing();
+        let lattice = Grid3D::new(
+            0.0,
+            0.0,
+            0.0,
+            nx as f64 * spacing,
+            ny as f64 * spacing,
+            nz as f64 * spacing,
+            nx,
+            ny,
+            nz,
+        )
+        .map_err(|error| format!("could not build the export lattice: {error}"))?;
+        let mut field = Scalar3D::cell(lattice);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let cell = grid.cell_of((z * ny + y) * nx + x);
+                    let molecules = solver
+                        .mean_counts(cell)
+                        .map_or(0.0, |means| means[config.substrate]);
+                    field.set_value(x, y, z, molecules / (AVOGADRO * volume));
+                }
+            }
+        }
+        Ok(field)
+    };
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon.max(1.0);
     let mut steps = Vec::new();
@@ -2420,6 +2663,17 @@ fn execute_reaction_spatial3d(
                 .map_err(|error| format!("spatial 3D step failed: {error}"))?,
         );
         time += step;
+        let step_count = steps.len();
+        if sink.due(step_count) {
+            sink.record(
+                step_count,
+                time,
+                &FinalField::ThreeD {
+                    name: config.network.species()[config.substrate].clone(),
+                    field: snapshot(&solver)?,
+                },
+            )?;
+        }
     }
     let report = SpatialRunReport {
         steps,
@@ -2554,6 +2808,10 @@ fn execute_reaction_spatial3d(
         flow3d: None,
         mpm: None,
         surrogate: None,
+        field: Some(FinalField::ThreeD {
+            name: config.network.species()[config.substrate].clone(),
+            field: snapshot(&solver)?,
+        }),
     })
 }
 
@@ -4532,7 +4790,8 @@ mod surrogate_tests {
         let config = smooth_config(&initial);
         let clause = config.surrogate.as_ref().unwrap();
         let plan = plan_surrogate_thermal(&config, clause).unwrap();
-        let (outcome, final_field) = run_surrogate_thermal(&config, &plan, Some(200)).unwrap();
+        let (outcome, final_field) =
+            run_surrogate_thermal(&config, &plan, Some(200), &mut NoFrames).unwrap();
         let audit = outcome.surrogate.as_ref().unwrap().audit.unwrap();
         assert_eq!(audit.steps, 200);
         assert_eq!(audit.max_drift, 0.0);
