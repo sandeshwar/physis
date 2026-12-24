@@ -2222,6 +2222,145 @@ fn tiled_conduction_separates_mass_drift_from_the_temperature_integral() {
     );
 }
 
+/// The adaptive conduction run reports the splits, merges, cell layout and
+/// every ledger entry the AMR driver measured.
+#[test]
+fn amr_conduction_run_reports_splits_merges_and_conservation() {
+    let output = run_conduction(&["--amr"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the adaptive conduction run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("backend: cpu (amr)"),
+        "the adaptive path names itself:\n{report}"
+    );
+    assert_eq!(number_after(&report, "steps:"), 3.0);
+    assert!((number_after(&report, "simulated seconds:") - 5.0).abs() < 1e-9);
+    assert_eq!(number_after(&report, "amr splits:"), 4.0);
+    assert_eq!(number_after(&report, "amr merges:"), 0.0);
+    assert!(
+        report.contains("amr bricks: 268 (16 x 16 base bricks, up to level 1)"),
+        "the report names the adaptive layout:\n{report}"
+    );
+    assert!(
+        report.contains("amr cells per level: [16128, 1024]"),
+        "the report carries the cells per level:\n{report}"
+    );
+    assert!(
+        report.contains("amr register residual: 0.0 (relative 0.0)"),
+        "the closing flush left no register mass:\n{report}"
+    );
+    assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
+    assert!(
+        relative_after(&report, "temperature integral drift:") < 1e-12,
+        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+    );
+    assert!(
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
+    );
+    assert!(
+        report.contains("rather than a speedup"),
+        "the report must not imply a speedup:\n{report}"
+    );
+}
+
+/// `--amr-max-level` lets the driver split finer than the default level.
+#[test]
+fn amr_max_level_controls_how_far_bricks_split() {
+    let output = run_conduction(&["--amr", "--amr-max-level", "2"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the deeper adaptive run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert_eq!(number_after(&report, "amr splits:"), 16.0);
+    assert_eq!(number_after(&report, "amr merges:"), 0.0);
+    assert!(
+        report.contains("amr cells per level: [16128, 256, 3072]"),
+        "the deeper run reports three levels:\n{report}"
+    );
+    assert!(
+        relative_after(&report, "temperature integral drift:") < 1e-12,
+        "the deeper run stays conservative:\n{report}"
+    );
+
+    let json = run_conduction(&["--amr", "--amr-max-level", "2", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the adaptive JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    for expected in [
+        "\"backend\": \"cpu (amr)\"",
+        "\"splits\": 16",
+        "\"merges\": 0",
+        "\"cells_per_level\": [16128, 256, 3072]",
+        "\"register_residual\": 0.0",
+        "\"max_level\": 2",
+    ] {
+        assert!(
+            body.contains(expected),
+            "the adaptive JSON report is missing {expected}:\n{body}"
+        );
+    }
+}
+
+/// `--amr` only carries the 2D conduction path; the coupled, 3D and reaction
+/// lowerings are rejected with exit code 2 and the path they lower to.
+#[test]
+fn amr_rejects_unsupported_paths_with_exit_two() {
+    let coupled = run_example(&["--amr", "--steps", "1"]);
+    assert_eq!(
+        coupled.status.code(),
+        Some(2),
+        "a coupled thermal–flow run must be rejected:\nstderr:\n{}",
+        stderr(&coupled)
+    );
+    let message = stderr(&coupled);
+    assert!(
+        message.contains("--amr only supports the 2D conduction thermal path"),
+        "{message}"
+    );
+    assert!(message.contains("2D coupled thermal–flow run"), "{message}");
+
+    let three_d = run_example_3d(&["--amr", "--grid", "32", "--steps", "1"]);
+    assert_eq!(
+        three_d.status.code(),
+        Some(2),
+        "a 3D run must be rejected:\nstderr:\n{}",
+        stderr(&three_d)
+    );
+    let message = stderr(&three_d);
+    assert!(
+        message.contains("--amr only supports the 2D conduction thermal path"),
+        "{message}"
+    );
+    assert!(message.contains("3D coupled thermal–flow run"), "{message}");
+
+    let reaction = run_tissue(&["--amr", "--steps", "1"]);
+    assert_eq!(
+        reaction.status.code(),
+        Some(2),
+        "a reaction–diffusion run must be rejected:\nstderr:\n{}",
+        stderr(&reaction)
+    );
+    let message = stderr(&reaction);
+    assert!(
+        message.contains("--amr only supports the 2D conduction thermal path"),
+        "{message}"
+    );
+    assert!(message.contains("reaction–diffusion run"), "{message}");
+}
+
 fn example_soft_block() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/soft_block_2d.phys")
 }
