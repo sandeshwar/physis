@@ -180,13 +180,15 @@ the body (`lower.rs:62`).
 A `Volume3D` domain selects `lower_thermal3d`. It accepts the same shape of
 module as the 2D path with three-dimensional types: one `Volume3D` box and
 `adaptive` range, one `RigidBody<Material>` with a `Sphere3D` and a `pos`
-(`vel`/`omega` are dropped, `lower.rs:1952`), scalar temperature fields on the
-fluid and the body, one energy law per phase, a temperature-continuity couple,
-and the same `solve` setting. It lowers to a cell-centred `Grid3D`. Above the
-coupled solver's 64,000-cell budget (including the default 80×80×80 grid) a
-momentum law and the velocity field become notes and the step is
-conduction-only; a coarser grid within the budget takes the CPU 3D coupled
-flow path. The `Sphere3D` becomes a `Region3D` mask.
+(`vel`/`omega`/`gravity` are parsed), scalar temperature fields on the fluid
+and the body, one energy law per phase, a temperature-continuity couple, and
+the same `solve` setting. It lowers to a cell-centred `Grid3D`. A default grid
+above the coupled solver's 64,000-cell budget (including the default 80³ grid)
+turns the momentum law and velocity field into notes and stays conduction-only;
+an explicit `--grid` runs the coupled solve. Above 32,768 cells the coupled
+path puts the projection and thermal diffusion on the device; a body that
+declares `gravity` translates and rotates through the grid, while a body
+without gravity is held. The `Sphere3D` becomes a `Region3D` mask.
 
 The grid is built by `choose_grid3d` (`lower.rs:1785`) with the same
 coarsest-adaptive-first rule, but the target is `BODY_CELLS_3D_ACROSS = 4`
@@ -438,9 +440,13 @@ the 3D conduction path when an adapter is present; `auto` falls back to the
 CPU without one and an explicit `gpu` exits 3. For a reaction run it resolves
 to the device only when the grid has at least 65,536 cells and the wall is
 finite-permeability; otherwise the run stays on the host and a note says why.
-The 3D coupled thermal–flow path and `Config::Mpm` stay on the CPU with a
-printed note: the 3D coupled path has no device pressure projection yet and
-there are no MPM kernels. A copy of `hot_sphere_2d.phys` with the
+`execute_coupled_3d` handles `Config::Flow3D`: host prediction and Brinkman
+penalization, a device `PressureProjection3D` at **32,768 cells or more**, and
+a host-advection/device-diffusion Heun thermal step through
+`DsTransportSolver3D`. Below that threshold the 3D coupled run stays on the
+host with a note. A gravity-declared body moves through `Flow3DBody`.
+`Config::Mpm` has no device kernels and stays on the CPU with a printed note.
+A copy of `hot_sphere_2d.phys` with the
 `FluidMomentum` law removed still reaches the uniform-velocity path: the run
 reports `grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu`
 reports `backend: gpu (metal)` and an energy residual of
@@ -672,13 +678,14 @@ faster (and 25.8× faster at 512²) than the mixed path.
 Each row was checked in the code, not in an ADR or the README. Momentum is no
 longer a gap in 2D: a momentum law now lowers to `Config::Flow` and the CLI
 integrates it, so the old "never constructed by the CLI" row is gone. In 3D a
-momentum law lowers to `Config::Flow3D` and runs on the CPU when the grid is
-within the coupled solver's 64,000-cell budget; above that budget it is a note
-and the run is conduction only.
+momentum law lowers to `Config::Flow3D`; the default grid above the coupled
+solver's 64,000-cell budget is a note and the run is conduction only, while an
+explicit `--grid` runs the coupled solve. A gravity-declared body translates
+and rotates through the grid.
 
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
-| Body motion and interface traction | `vel`/`omega` are parsed; body is a static `Region` mask | `body_geometry` drops `vel`/`omega` (`lower.rs:1869`); the couple lowers temperature continuity only; no position update exists in `discir` | The two `note:` lines appear in every coupled run; `rg -n '"vel" \| "omega"' crates/physis-cli/src/lower.rs` → one arm that discards them |
+| Body motion and interface traction | `vel`/`omega` are parsed; a gravity-declared 3D body moves through `Flow3DBody` and a 2D gravity body through `RigidBody2D` | A body without `gravity` is held at its initial position; the 2D and 3D couple lowers temperature continuity only | The body note states whether motion is integrated; `acceptance.rs::the_3d_coupled_run_raises_a_plume_and_conserves_energy` and `a_3d_gravity_declared_body_settles_like_the_library` |
 | Tiled execution outside 2D conduction | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain`; the CLI wires the 2D conduction path through `--tiles BX BY` | Coupled, 3D and reaction runs reject `--tiles` with exit code `2`; there is no tiled GPU path | `rg -n "run_tiled\|execute_tiled" crates/physis-cli/src` shows the 2D-conduction dispatch; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two`; a tiled run prints `backend: cpu (tiled)` and the `tiling:` note |
 | Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
 | MPM fluid coupling and damage | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow; the CLI now lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the lowering note says the MPM body is not coupled to a fluid solve; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
@@ -686,7 +693,7 @@ and the run is conduction only.
 | Finite-permeability wall in the CLI reaction path | `physis_reaction::Wall` and `bridge::Wall` | The CLI integrates `J = p (c_blood - c_wall)` per boundary face; an undeclared permeability is the `p → ∞` fixed-concentration limit | The wall note in every tissue run states the integrated `p` and `c_blood`; `acceptance.rs::tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit` |
 | Reaction GPU host steps | `physis-gpu` runs the zero-velocity diffusion step at ≥ 65,536 cells; the capillary wall exchange, implicit Michaelis–Menten uptake and conservation ledger stay on the host | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the device diffusion route pays one host readback per step for the uptake and ledger | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` compares the forced-device run with the CPU reference; a `--grid 256 --backend gpu` run prints the device note |
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
-| 3D coupled flow on the GPU | `physis-discir` has `IncompressibleFlow3D`; the CLI lowers a coarse 3D momentum law to `Config::Flow3D` and `physis-gpu` has the 3D thermal transport plus a library `PressureProjection3D` | 3D coupled flow runs on the CPU only: the CLI does not wire `PressureProjection3D`, so a `--backend gpu` request keeps the CPU solve and says why | `rg -n PressureProjection3D crates/physis-cli` → no matches; `--grid 16 --backend gpu` prints "device pressure projection is not implemented in 3D yet" and `backend: cpu`; `--grid 80` is above the 64,000-cell budget and prints "momentum is not integrated in the 3D reference solve" |
+| 3D coupled flow on the GPU | `physis-discir` has `IncompressibleFlow3D` and `Flow3DBody`; the CLI lowers a 3D momentum law to `Config::Flow3D` and `physis-gpu` has `DsTransportSolver3D` plus `PressureProjection3D` | The 3D momentum prediction and Brinkman penalization stay on the host; the projection runs on the device at ≥ 32,768 cells and the thermal diffusion runs on the device there while the staggered advection flux stays on the host | `gpu::execute_coupled_3d` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal`; a `--grid 96 --backend gpu` run prints the device-projection and device-diffusion note, while `--grid 16` prints the host note |
 
 The same evidence says `physis-io` export and `physis-scale` zoom are
 crate-level features: neither crate is a dependency of `physis-cli`.
@@ -795,14 +802,14 @@ water mean temperature: 293.15009736380546 K
 With `--backend gpu` the 3D conduction thermal step runs on the Metal device,
 agreeing with the CPU sphere mean to `4.8e-15` relative and keeping the
 relative energy drift at `3.9e-16`; at 96³ the GPU run takes 0.091 s against
-0.340 s for the CPU (release). A 3D *coupled flow* run stays on the CPU
-because device pressure projection is not implemented in 3D yet. The GPU
+0.340 s for the CPU (release). A 3D coupled flow run uses the device projection and thermal diffusion at
+32,768 cells or more and stays on the host below with a note. The GPU
 report's stable lines:
 
 <!-- architecture-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
-note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold)
 grid: 80 x 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 2

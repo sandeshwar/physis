@@ -17,11 +17,14 @@
 //! `Grid3D`/`Region3D`, piecewise `HeatCapacity3D`, and `AdvectionDiffusion3D`
 //! with `CflControl3D`. A declared momentum law lifts the 3D path to
 //! [`IncompressibleFlow3D`] with Boussinesq buoyancy and Brinkman no-slip on
-//! the held sphere; without one it stays conduction only.
+//! the sphere; a body that declares `gravity` translates and rotates through
+//! the grid, while a body without gravity is held. Without a momentum law the
+//! run stays conduction only.
 //!
-//! Everything the numerical core does not integrate — rigid-body motion,
-//! interface tractions, and the `refine`/`sleep`/`target` hints — is reported
-//! as an advisory note instead of being silently replaced by a default.
+//! Everything the numerical core does not integrate — interface tractions,
+//! rigid-body motion when no gravity is declared, and the
+//! `refine`/`sleep`/`target` hints — is reported as an advisory note instead of
+//! being silently replaced by a default.
 //! Declarations outside the supported subset fail with
 //! `error: <declaration>: <what is not supported yet>`.
 //!
@@ -64,12 +67,15 @@ const BODY_CELLS_3D_ACROSS: f64 = 4.0;
 /// same coarse body as the conduction path rather than refining further.
 const FLOW_BODY_CELLS_3D_ACROSS: f64 = 4.0;
 
-/// Largest 3D grid the reference coupled solver runs on.
+/// Largest 3D grid the default coupled solver selects without an explicit
+/// `--grid`.
 ///
-/// The explicit projection costs `O(cells · CG iterations)` per step: the
-/// 80³ grid of `examples/hot_sphere_3d.phys` takes about half a minute for two
-/// steps in a debug build, so larger grids stay on the conduction-only path
-/// with a note instead. A coarser grid (or `--grid`) selects the coupled path.
+/// The host projection costs `O(cells · CG iterations)` per step: the 80³ grid
+/// of `examples/hot_sphere_3d.phys` takes about half a minute for two steps in
+/// a debug build, so a default grid above the budget stays on the
+/// conduction-only path with a note. An explicit `--grid` overrides the
+/// budget for a gravity-released body, and above the device threshold the
+/// coupled run uses the device projection instead of the host solve.
 const FLOW_3D_CELL_BUDGET: usize = 64_000;
 
 /// The source spells buoyancy through the free symbol `g`, which carries no
@@ -232,9 +238,9 @@ impl ThermalConfig {
 ///
 /// This path has no momentum projection, so the fluid is at rest and heat
 /// moves by conduction alone. It is used for modules without a momentum law,
-/// and for momentum modules whose grid exceeds the reference solver's coupled
-/// budget; declared velocities and momentum laws are advisory notes rather
-/// than silently applied.
+/// and for momentum modules whose default grid exceeds the coupled solver's
+/// 64,000-cell budget; declared velocities and momentum laws are advisory
+/// notes rather than silently applied.
 #[derive(Debug)]
 pub struct Thermal3DConfig {
     /// Grid the module's domain box is discretised on.
@@ -317,26 +323,40 @@ pub struct FlowThermalConfig {
 /// The momentum law lowers to an [`IncompressibleFlow3D`] with Boussinesq
 /// buoyancy reading the temperature field and a Brinkman penalty on the
 /// `Sphere3D`; the energy law is the piecewise 3D advection–diffusion model the
-/// conduction path integrates, advected by the projected velocity. The body is
-/// held at its initial position: rigid-body motion is not integrated in 3D.
+/// conduction path integrates, advected by the projected velocity. A body that
+/// declares `gravity` is released, translating and rotating through the grid
+/// with its region re-rasterised each step; a body without `gravity` is held at
+/// its initial position.
 ///
 /// [`IncompressibleFlow3D`]: physis_discir::flow3d::IncompressibleFlow3D
 #[derive(Debug)]
 pub struct FlowThermal3DConfig {
     /// Grid the module's domain box is discretised on.
     pub grid: Grid3D,
-    /// Cells occupied by the held rigid body.
+    /// Cells occupied by the rigid body at its initial position.
     pub sphere: Region3D,
     /// Centre of the body in metres.
     pub sphere_centre: [f64; 3],
     /// Radius of the body in metres.
     pub sphere_radius: f64,
+    /// Density of the solid body in kg/m³.
+    pub sphere_density: f64,
+    /// Declared initial velocity of the body in m/s.
+    pub body_velocity: [f64; 3],
+    /// Declared initial angular velocity of the body in rad/s.
+    pub body_angular_velocity: [f64; 3],
+    /// Gravity acting on the body in m/s²; zero when the body declares none.
+    pub body_gravity: [f64; 3],
     /// Initial temperature field.
     pub temperature: Scalar3D,
     /// Piecewise volumetric heat capacity.
     pub capacity: HeatCapacity3D,
     /// Piecewise thermal diffusivity `k / (rho cp)`.
     pub diffusivity: Scalar3D,
+    /// Volumetric heat capacity of the solid, J/(m³·K), for re-rasterising.
+    pub solid_material: Material,
+    /// The fluid's material, for re-rasterising as the body moves.
+    pub fluid_material: Material,
     /// Declared initial velocity in m/s.
     pub velocity: [f64; 3],
     /// Kinematic viscosity `mu / rho0` in m²/s.
@@ -1390,17 +1410,47 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let geometry = domain_geometry3d(domain)?;
     let body_shape = body_geometry3d(body)?;
 
-    // Rigid-body motion is never integrated in 3D; a momentum law still selects
-    // the coupled flow path when the grid fits the reference solver's budget.
     let coupled = resolves_momentum(&laws);
-    let mut notes = vec![format!(
-        "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
-         the body stays at its initial position",
-        body.name
-    )];
+    let mut notes = Vec::new();
 
     let grid = choose_grid3d(domain, &geometry, &body_shape, cells, coupled)?;
-    let coupled = coupled && grid.nx() * grid.ny() * grid.nz() <= FLOW_3D_CELL_BUDGET;
+    // The 64,000-cell budget guards the default host-coupled 3D solve. An
+    // explicit `--grid` is a request for that resolution for a gravity-released
+    // body, which can use the device projection above the threshold; a held
+    // body above the budget stays on the conduction-only path.
+    let coupled = coupled
+        && (grid.nx() * grid.ny() * grid.nz() <= FLOW_3D_CELL_BUDGET
+            || (cells.is_some() && body_shape.gravity != [0.0, 0.0, 0.0]));
+    if !coupled {
+        notes.push(format!(
+            "body `{}`: rigid-body motion (translation/rotation through the grid) is not \
+             integrated; the body stays at its initial position",
+            body.name
+        ));
+    } else if body_shape.gravity == [0.0, 0.0, 0.0] {
+        notes.push(format!(
+            "body `{}`: no gravity is declared, so the body is held at its initial position; \
+             free translation and rotation are integrated when the body declares `gravity` \
+             (initial omega = {:?} rad/s)",
+            body.name, body_shape.angular_velocity
+        ));
+    } else {
+        notes.push(format!(
+            "body `{}`: translation and rotation through the grid are integrated from the \
+             immersed-interface traction and the body's net weight (initial omega = {:?} rad/s)",
+            body.name, body_shape.angular_velocity
+        ));
+        notes.push(format!(
+            "body `{}`: gravity {:?} m/s² acts on the solid; the net weight uses the solid \
+             density and the displaced fluid density",
+            body.name, body_shape.gravity
+        ));
+        notes.push(format!(
+            "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
+             comes to rest on the floor instead of leaving the domain",
+            body.name
+        ));
+    }
     let sphere = Region3D::sphere(&grid, body_shape.centre, body_shape.radius);
     if sphere.is_empty() {
         return Err(LowerError::new(
@@ -1525,10 +1575,14 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     if coupled {
+        let motion = if body_shape.gravity == [0.0, 0.0, 0.0] {
+            "the body is held because no gravity is declared"
+        } else {
+            "body motion and rotation are integrated from the immersed-interface traction"
+        };
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-             the interface traction is integrated from the Brinkman penalization force (body \
-             motion and rotation are not integrated)",
+             the interface traction is integrated from the Brinkman penalization force ({motion})",
             couple.name
         ));
     } else {
@@ -1736,9 +1790,15 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             sphere,
             sphere_centre: body_shape.centre,
             sphere_radius: body_shape.radius,
+            sphere_density: solid_material.density(),
+            body_velocity: body_shape.velocity,
+            body_angular_velocity: body_shape.angular_velocity,
+            body_gravity: body_shape.gravity,
             temperature,
             capacity,
             diffusivity,
+            solid_material,
+            fluid_material,
             velocity,
             kinematic_viscosity: fluid_dynamic_viscosity / fluid_density,
             density: fluid_density,
@@ -3027,6 +3087,9 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
 struct BodyGeometry3D {
     centre: [f64; 3],
     radius: f64,
+    velocity: [f64; 3],
+    angular_velocity: [f64; 3],
+    gravity: [f64; 3],
 }
 
 fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
@@ -3041,6 +3104,9 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
     }
     let mut shape = None;
     let mut position = None;
+    let mut velocity = None;
+    let mut angular_velocity = None;
+    let mut gravity = None;
     for member in &body.entries {
         let Member::Property(binding) = member else {
             continue;
@@ -3048,7 +3114,33 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
         match binding.name.as_str() {
             "shape" => shape = Some(&binding.value),
             "pos" => position = Some(&binding.value),
-            "vel" | "omega" => {}
+            "vel" => {
+                velocity = Some(vector3_in(
+                    &binding.value,
+                    None,
+                    "m/s",
+                    &body.name,
+                    "`vel`",
+                )?)
+            }
+            "omega" => {
+                angular_velocity = Some(vector3_in(
+                    &binding.value,
+                    None,
+                    "rad/s",
+                    &body.name,
+                    "`omega`",
+                )?)
+            }
+            "gravity" => {
+                gravity = Some(vector3_in(
+                    &binding.value,
+                    None,
+                    "m/s^2",
+                    &body.name,
+                    "`gravity`",
+                )?)
+            }
             other => {
                 return Err(LowerError::new(
                     &body.name,
@@ -3104,7 +3196,13 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
 
     let position = position.ok_or_else(|| LowerError::new(&body.name, "the body needs a `pos`"))?;
     let centre = point_in3d(position, &body.name, "pos")?;
-    Ok(BodyGeometry3D { centre, radius })
+    Ok(BodyGeometry3D {
+        centre,
+        radius,
+        velocity: velocity.unwrap_or([0.0; 3]),
+        angular_velocity: angular_velocity.unwrap_or([0.0; 3]),
+        gravity: gravity.unwrap_or([0.0; 3]),
+    })
 }
 
 fn point_in3d(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 3], LowerError> {

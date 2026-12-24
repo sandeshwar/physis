@@ -18,7 +18,8 @@ The short version of the current state:
 - `physis run` lowers the supported subset onto the numerical solvers in
   `physis-discir`, `physis-mpm` and `physis-reaction` and prints a run report:
   a coupled incompressible-flow and thermal path when a module declares a
-  momentum law (2D, or 3D within the coupled solver's 64,000-cell budget), a
+  momentum law (2D, or 3D; the default 3D grid is capped at the coupled solver's
+  64,000-cell budget and an explicit `--grid` overrides it), a
   conduction-only thermal path otherwise (including 3D above that budget), a
   reaction–diffusion path when it declares a `reaction`,
   or a material-point (MPM) path when it declares a `SoftBody<Material>`. The
@@ -901,11 +902,13 @@ cover.
   run is conduction-only with a fixed initial velocity. A `Volume3D` domain
   instead takes the 3D path: one `Volume3D` box, one `Sphere3D` rigid body, the
   same fluid/solid thermal laws and couple, on a cell-centred `Grid3D`. A
-  momentum law within the coupled solver's 64,000-cell budget lowers to the CPU
-  3D coupled flow path; above that budget (including the default 80³ example
-  grid) the run stays conduction-only and the momentum law and velocity field
-  are notes. The 3D coupled path keeps its pressure projection on the CPU and
-  integrates no body motion. A single `reaction` declaration selects the
+  momentum law lowers to the 3D coupled flow path; the default grid above the
+  coupled solver's 64,000-cell budget (including the 80³ example) stays
+  conduction-only, while an explicit `--grid` runs the coupled solve. A body
+  that declares `gravity` translates and rotates through the grid; a body
+  without gravity is held. The coupled path puts the projection and thermal
+  diffusion on the device at 32,768 cells or more and keeps them on the host
+  below with a note. A single `reaction` declaration selects the
   reaction–diffusion path
   instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
   substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
@@ -946,8 +949,9 @@ cover.
   reference (495 s against 655 s) and agrees to `1.5e-8` relative. The 3D
   conduction thermal step also runs on the device at 65,536 cells or more,
   agreeing with the CPU sphere mean to `4.8e-15` relative with a `3.9e-16`
-  relative energy drift; the 3D coupled flow path stays on the CPU and prints
-  a note because device pressure projection is not implemented in 3D yet. See
+  relative energy drift; the 3D coupled flow path uses the device projection and
+  thermal diffusion at 32,768 cells or more and stays on the host below with a
+  note. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability

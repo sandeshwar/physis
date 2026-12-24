@@ -83,8 +83,8 @@ Momentum prediction and Brinkman penalization stay on the host either way. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
 laws and no momentum law) and for the 3D conduction path. The reaction path
 puts its diffusion step on the device at 65,536 cells or more. A 3D coupled
-thermal–flow run stays on the CPU because device pressure projection is not
-implemented in 3D yet.
+thermal–flow run uses the device pressure projection and thermal diffusion at
+32,768 cells or more and stays on the host below, with a note.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -272,8 +272,8 @@ With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
 the GPU run takes 0.091 s against 0.340 s for the CPU (release). A 3D *coupled
-flow* run stays on the CPU because device pressure projection is not
-implemented in 3D yet.
+flow* run uses the device pressure projection and thermal diffusion at 32,768
+cells or more and stays on the host below, with a note.
 
 Its stable CPU lines are:
 
@@ -296,7 +296,7 @@ The GPU run's stable lines:
 <!-- quickstart-3d-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
 
 ```text
-note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold)
 grid: 80 x 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 2

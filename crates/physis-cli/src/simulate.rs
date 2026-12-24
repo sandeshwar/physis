@@ -13,12 +13,15 @@ use std::time::Duration;
 
 use physis_discir::amr::{AmrConfig, AmrDomain, AmrRunReport, Indicator};
 use physis_discir::flow::{FlowBounds, FlowConfig, FlowStep, IncompressibleFlow, RigidBody2D};
-use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
+use physis_discir::flow3d::{
+    Flow3DBody, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, RigidBody3D,
+};
 use physis_discir::tiled::{TiledDomain, TiledRunReport};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
-    FluxBalance, HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    FluxBalance, HeatCapacity, HeatCapacity3D, KahanSum, Region, Region3D, Scalar2D, Scalar3D,
+    TimeScheme,
 };
 #[cfg(feature = "surrogate")]
 use physis_surrogate::Field as SurrogateField;
@@ -266,6 +269,25 @@ pub struct FlowOutcome3D {
     pub max_divergence: f64,
     /// Largest residual slip on a face touching the body, m/s.
     pub max_slip_speed: f64,
+    /// Final body centre, m.
+    pub body_position: [f64; 3],
+    /// Final body velocity, m/s.
+    pub body_velocity: [f64; 3],
+    /// Final body angular velocity, rad/s.
+    pub body_angular_velocity: [f64; 3],
+    /// Final net force on the body, N.
+    pub body_force: [f64; 3],
+    /// Final torque about the body centre, N·m.
+    pub body_torque: [f64; 3],
+    /// Path length the body travelled, m.
+    pub body_travel: f64,
+    /// Whether the body was held at its initial position.
+    pub body_held: bool,
+    /// Worst per-step relative residual of the body + fluid momentum budget.
+    pub momentum_residual: f64,
+    /// Worst per-step relative residual of the body + fluid angular-momentum
+    /// budget.
+    pub angular_momentum_residual: f64,
 }
 
 /// MPM figures from a soft-body run.
@@ -929,9 +951,8 @@ fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, S
     (capacity, diffusivity)
 }
 
-/// Runs the coupled 3D thermal–flow configuration on the CPU by at most
-/// `step_cap` steps.
-fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+/// The 3D flow configuration shared by the host and device paths.
+fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
     let mut flow_config = FlowConfig3D::new(config.kinematic_viscosity)
         .with_density(config.density)
         .with_brinkman(config.brinkman)
@@ -940,15 +961,63 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
     if let Some(buoyancy) = config.buoyancy {
         flow_config = flow_config.with_buoyancy(buoyancy);
     }
-    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config)
-        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
-    if config.velocity != [0.0, 0.0, 0.0] {
-        let velocity = config.velocity;
-        flow.set_velocity_fn(|_, _, _| velocity);
-    }
+    flow_config
+}
 
-    let sphere = &config.sphere;
-    if sphere.is_empty() {
+/// Rebuilds the piecewise volumetric heat capacity and thermal diffusivity for
+/// the moving 3D body, so the material rasterisation follows it.
+pub(crate) fn phase_fields_3d(
+    config: &FlowThermal3DConfig,
+    region: &Region3D,
+) -> (HeatCapacity3D, Scalar3D) {
+    let grid = &config.grid;
+    let fluid = region.complement();
+    let mut capacity = HeatCapacity3D::zeroed(grid);
+    capacity.assign(region, &config.solid_material);
+    capacity.assign(&fluid, &config.fluid_material);
+    let mut conductivity = Scalar3D::cell(grid.clone());
+    for (i, j, k) in fluid.cells() {
+        conductivity.set_value(i, j, k, config.fluid_material.conductivity());
+    }
+    for (i, j, k) in region.cells() {
+        conductivity.set_value(i, j, k, config.solid_material.conductivity());
+    }
+    let mut diffusivity = Scalar3D::cell(grid.clone());
+    for (i, j, k) in grid.iter_cells() {
+        let heat_capacity = capacity.at(i as isize, j as isize, k as isize);
+        let value = conductivity.value(i as isize, j as isize, k as isize) / heat_capacity;
+        diffusivity.set_value(i, j, k, value);
+    }
+    (capacity, diffusivity)
+}
+
+/// Turns a 3D conservation report into the shared report type.
+pub(crate) fn conservation_3d(
+    config: &FlowThermal3DConfig,
+    report: physis_discir::ConservationReport3D,
+) -> ConservationReport {
+    ConservationReport {
+        mass_initial: config.mass,
+        mass_final: config.mass,
+        mass_in: 0.0,
+        mass_out: 0.0,
+        mass_drift: 0.0,
+        energy_initial: report.energy_initial,
+        energy_final: report.energy_final,
+        energy_in: report.energy_in,
+        energy_out: report.energy_out,
+        energy_drift: report.energy_drift,
+    }
+}
+
+/// Runs the coupled 3D thermal–flow configuration on the CPU by at most
+/// `step_cap` steps.
+///
+/// A body that declares gravity is released through [`Flow3DBody`], which
+/// integrates its translation and rotation and re-rasterises the body mask; a
+/// body without gravity is held at its initial position.
+fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    if config.sphere.is_empty() {
         return Err(format!(
             "the body covers no cell of the {}x{}x{} grid",
             config.grid.nx(),
@@ -956,7 +1025,26 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
             config.grid.nz()
         ));
     }
+    if config.body_gravity == [0.0, 0.0, 0.0] {
+        execute_flow3d_held(config, step_cap)
+    } else {
+        execute_flow3d_free(config, step_cap)
+    }
+}
 
+/// Runs a held 3D coupled thermal–flow run (the body declares no gravity).
+fn execute_flow3d_held(
+    config: &FlowThermal3DConfig,
+    step_cap: Option<u32>,
+) -> Result<Outcome, String> {
+    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
+        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    if config.velocity != [0.0, 0.0, 0.0] {
+        let velocity = config.velocity;
+        flow.set_velocity_fn(|_, _, _| velocity);
+    }
+
+    let sphere = &config.sphere;
     let mut temperature = config.temperature.clone();
     let capacity = config.capacity.clone();
     let diffusivity = config.diffusivity.clone();
@@ -1020,18 +1108,6 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
     }
 
     let report = ledger.finish(None, Some((&temperature, &capacity)));
-    let conservation = ConservationReport {
-        mass_initial: config.mass,
-        mass_final: config.mass,
-        mass_in: 0.0,
-        mass_out: 0.0,
-        mass_drift: 0.0,
-        energy_initial: report.energy_initial,
-        energy_final: report.energy_final,
-        energy_in: report.energy_in,
-        energy_out: report.energy_out,
-        energy_drift: report.energy_drift,
-    };
     let sphere_mean = mean_temperature3d(&temperature, sphere);
     let water_mean = mean_temperature3d(&temperature, &sphere.complement());
     let plume = plume_profile3d(&flow, sphere, config.sphere_centre, config.sphere_radius);
@@ -1041,7 +1117,7 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
         steps,
         simulated_seconds: time,
         max_courant,
-        conservation,
+        conservation: conservation_3d(config, report),
         sphere_mean,
         water_mean,
         elapsed: Duration::ZERO,
@@ -1056,6 +1132,182 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
             plume_edge_velocity: plume.edge,
             max_divergence,
             max_slip_speed,
+            body_position: config.sphere_centre,
+            body_velocity: [0.0; 3],
+            body_angular_velocity: [0.0; 3],
+            body_force: [0.0; 3],
+            body_torque: [0.0; 3],
+            body_travel: 0.0,
+            body_held: true,
+            momentum_residual: 0.0,
+            angular_momentum_residual: 0.0,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_pressure_iterations as f64 / steps as f64
+            },
+            max_pressure_iterations,
+        }),
+        mpm: None,
+        surrogate: None,
+    })
+}
+
+/// Runs a 3D coupled thermal–flow run with a gravity-released body.
+fn execute_flow3d_free(
+    config: &FlowThermal3DConfig,
+    step_cap: Option<u32>,
+) -> Result<Outcome, String> {
+    let body = RigidBody3D::new(
+        config.sphere_centre,
+        config.body_velocity,
+        config.sphere_radius,
+        config.sphere_density,
+        config.density,
+        config.body_gravity,
+    )
+    .map_err(|error| format!("the body could not be built: {error}"))?;
+    let mut body = body;
+    body.angular_velocity = config.body_angular_velocity;
+    let mut coupled = Flow3DBody::new(config.grid.clone(), flow_config_3d(config), body)
+        .map_err(|error| format!("the coupled 3D flow could not be built: {error}"))?;
+    if config.velocity != [0.0, 0.0, 0.0] {
+        let velocity = config.velocity;
+        coupled.flow_mut().set_velocity_fn(|_, _, _| velocity);
+    }
+
+    let mut region = coupled.region().clone();
+    let mut temperature = config.temperature.clone();
+    let mut capacity = config.capacity.clone();
+    let mut diffusivity = config.diffusivity.clone();
+    let mut ledger = ConservationLedger3D::new();
+    ledger.begin_energy(&temperature, &capacity);
+    let mut material_swap_energy = KahanSum::new();
+
+    let max_acceleration = config
+        .buoyancy
+        .map(|buoyancy| {
+            let deviation = buoyancy.acceleration(temperature.max_abs());
+            deviation[0].hypot(deviation[1]).hypot(deviation[2])
+        })
+        .unwrap_or(0.0);
+
+    let cell = config.grid.dx().min(config.grid.dy()).min(config.grid.dz());
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+    let mut max_velocity: f64 = 0.0;
+    let mut max_divergence: f64 = 0.0;
+    let mut max_slip_speed: f64 = 0.0;
+    let mut max_pressure_iterations = 0usize;
+    let mut total_pressure_iterations = 0usize;
+    let mut momentum_residual: f64 = 0.0;
+    let mut angular_momentum_residual: f64 = 0.0;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let pre_step_model = coupled.flow().thermal_model(capacity.field(), &diffusivity);
+        let mut dt = clamp_coupled_dt3d(
+            coupled.flow(),
+            &pre_step_model,
+            &config.cfl,
+            max_acceleration,
+            remaining,
+        )?;
+        // Keep the body from crossing more than a CFL share of a cell in one
+        // step, so the mask is re-rasterised smoothly rather than jumping.
+        let body_speed = coupled
+            .body()
+            .velocity
+            .iter()
+            .fold(0.0_f64, |speed, v| speed.hypot(*v));
+        if body_speed > 0.0 {
+            dt = dt.min(config.cfl.max_courant * cell / body_speed);
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err("the coupled time step with a moving body became invalid".to_owned());
+        }
+
+        let step = coupled
+            .step(&config.cfl, dt, Some(&temperature))
+            .map_err(|error| format!("flow step failed: {error}"))?;
+        let flow_step = step.flow;
+        momentum_residual = momentum_residual.max(step.momentum_residual_relative());
+        angular_momentum_residual = angular_momentum_residual.max(step.angular_residual_relative());
+
+        let model = coupled.flow().thermal_model(capacity.field(), &diffusivity);
+        let energy_step = temperature
+            .advance(&model, flow_step.dt)
+            .map_err(|error| format!("energy step failed: {error}"))?;
+        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
+        temperature = energy_step.state;
+
+        let next_region = coupled.region().clone();
+        if next_region != region {
+            let solid_mean = mean_temperature3d(&temperature, &region);
+            let energy_before = capacity.energy(&temperature);
+            for (i, j, k) in next_region.cells() {
+                temperature.set_value(i, j, k, solid_mean);
+            }
+            let (next_capacity, next_diffusivity) = phase_fields_3d(config, &next_region);
+            let energy_after = next_capacity.energy(&temperature);
+            material_swap_energy.add(energy_after - energy_before);
+            capacity = next_capacity;
+            diffusivity = next_diffusivity;
+            region = next_region;
+        }
+
+        time = (time + flow_step.dt).min(horizon);
+        steps += 1;
+        max_courant = max_courant.max(flow_step.courant);
+        max_velocity = max_velocity.max(flow_step.max_speed);
+        max_divergence = max_divergence.max(flow_step.max_divergence);
+        max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
+        max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
+        total_pressure_iterations += flow_step.pressure_iterations;
+    }
+
+    let mut report = ledger.finish(None, Some((&temperature, &capacity)));
+    report.energy_drift -= material_swap_energy.value();
+    let sphere_mean = mean_temperature3d(&temperature, &region);
+    let water_mean = mean_temperature3d(&temperature, &region.complement());
+    let body = *coupled.body();
+    let plume = plume_profile3d(coupled.flow(), &region, body.centre, config.sphere_radius);
+
+    Ok(Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation: conservation_3d(config, report),
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+        flow3d: Some(FlowOutcome3D {
+            max_velocity,
+            mean_upward_velocity: plume.mean,
+            plume_cells: plume.cells,
+            plume_peak_velocity: plume.peak,
+            plume_peak_offset: plume.peak_offset,
+            plume_edge_velocity: plume.edge,
+            max_divergence,
+            max_slip_speed,
+            body_position: body.centre,
+            body_velocity: body.velocity,
+            body_angular_velocity: body.angular_velocity,
+            body_force: body.force,
+            body_torque: body.torque,
+            body_travel: body.travelled,
+            body_held: false,
+            momentum_residual,
+            angular_momentum_residual,
             mean_pressure_iterations: if steps == 0 {
                 0.0
             } else {
@@ -1070,17 +1322,17 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
 
 /// Vertical velocity in the column of fluid above the body.
 #[derive(Clone, Copy, Debug)]
-struct Plume {
+pub(crate) struct Plume {
     /// Mean cell-centred upward velocity over the whole column, m/s.
-    mean: f64,
+    pub(crate) mean: f64,
     /// Number of cells in the column.
-    cells: usize,
+    pub(crate) cells: usize,
     /// Fastest cell-centred upward velocity in the column, m/s.
-    peak: f64,
+    pub(crate) peak: f64,
     /// Distance of the peak from the body's axis, in m.
-    peak_offset: f64,
+    pub(crate) peak_offset: f64,
     /// Mean upward velocity over the column's outer band at the peak's row.
-    edge: f64,
+    pub(crate) edge: f64,
 }
 
 /// Measures the column of fluid above the body: `|x - x_c| < 2R` and
@@ -1154,7 +1406,7 @@ fn plume_profile(
 /// Measures the 3D column of fluid above the body:
 /// `|x - x_c| < 2R`, `|z - z_c| < 2R` and `1R < y - y_c < 4R`, mirroring the
 /// 2D plume column and its return-flow edge band.
-fn plume_profile3d(
+pub(crate) fn plume_profile3d(
     flow: &IncompressibleFlow3D,
     sphere: &Region3D,
     centre: [f64; 3],
@@ -2313,7 +2565,7 @@ fn mean_temperature(temperature: &Scalar2D, region: &Region) -> f64 {
     total.value() / count as f64
 }
 
-fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
+pub(crate) fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
     let count = region.count();
     if count == 0 {
         return f64::NAN;
@@ -2643,8 +2895,38 @@ impl Report<'_> {
         writeln!(f, "max slip speed on body: {:?} m/s", flow.max_slip_speed)?;
         writeln!(
             f,
-            "body centre: ({:?}, {:?}, {:?}) m (held; rigid-body motion is not integrated in 3D)",
-            config.sphere_centre[0], config.sphere_centre[1], config.sphere_centre[2]
+            "body centre: ({:?}, {:?}, {:?}) m{}",
+            flow.body_position[0],
+            flow.body_position[1],
+            flow.body_position[2],
+            if flow.body_held {
+                " (held; declare `gravity` to release translation and rotation)"
+            } else {
+                ""
+            }
+        )?;
+        writeln!(
+            f,
+            "body velocity: ({:?}, {:?}, {:?}) m/s",
+            flow.body_velocity[0], flow.body_velocity[1], flow.body_velocity[2]
+        )?;
+        writeln!(
+            f,
+            "body angular velocity: ({:?}, {:?}, {:?}) rad/s",
+            flow.body_angular_velocity[0],
+            flow.body_angular_velocity[1],
+            flow.body_angular_velocity[2]
+        )?;
+        writeln!(
+            f,
+            "body torque: ({:?}, {:?}, {:?}) N·m",
+            flow.body_torque[0], flow.body_torque[1], flow.body_torque[2]
+        )?;
+        writeln!(f, "body distance travelled: {:?} m", flow.body_travel)?;
+        writeln!(
+            f,
+            "body + fluid momentum residual: {:?} (relative)",
+            flow.momentum_residual
         )?;
         writeln!(
             f,
@@ -3354,6 +3636,49 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
             out.push_str(&format!(
                 "  \"max_slip_speed\": {},\n",
                 json_number(flow.max_slip_speed)
+            ));
+            out.push_str(&format!(
+                "  \"body_position\": [{}, {}, {}],\n",
+                json_number(flow.body_position[0]),
+                json_number(flow.body_position[1]),
+                json_number(flow.body_position[2])
+            ));
+            out.push_str(&format!(
+                "  \"body_velocity\": [{}, {}, {}],\n",
+                json_number(flow.body_velocity[0]),
+                json_number(flow.body_velocity[1]),
+                json_number(flow.body_velocity[2])
+            ));
+            out.push_str(&format!(
+                "  \"body_angular_velocity\": [{}, {}, {}],\n",
+                json_number(flow.body_angular_velocity[0]),
+                json_number(flow.body_angular_velocity[1]),
+                json_number(flow.body_angular_velocity[2])
+            ));
+            out.push_str(&format!(
+                "  \"body_net_force\": [{}, {}, {}],\n",
+                json_number(flow.body_force[0]),
+                json_number(flow.body_force[1]),
+                json_number(flow.body_force[2])
+            ));
+            out.push_str(&format!(
+                "  \"body_torque\": [{}, {}, {}],\n",
+                json_number(flow.body_torque[0]),
+                json_number(flow.body_torque[1]),
+                json_number(flow.body_torque[2])
+            ));
+            out.push_str(&format!(
+                "  \"body_distance_travelled\": {},\n",
+                json_number(flow.body_travel)
+            ));
+            out.push_str(&format!("  \"body_held\": {},\n", flow.body_held));
+            out.push_str(&format!(
+                "  \"momentum_residual\": {},\n",
+                json_number(flow.momentum_residual)
+            ));
+            out.push_str(&format!(
+                "  \"angular_momentum_residual\": {},\n",
+                json_number(flow.angular_momentum_residual)
             ));
             out.push_str(&format!(
                 "  \"operator_split\": {},\n",

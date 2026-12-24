@@ -157,6 +157,30 @@ fn tuple_after(text: &str, key: &str) -> [f64; 2] {
     [first, second]
 }
 
+/// Parses the three-component tuple after `key:`, e.g.
+/// `body velocity: (0.0, -0.25, 0.0) m/s`.
+fn tuple3_after(text: &str, key: &str) -> [f64; 3] {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    let inside = line
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(tuple, _)| tuple)
+        .unwrap_or_else(|| panic!("`{key}` line has no tuple: {line}"));
+    let parts: Vec<f64> = inside
+        .split(',')
+        .map(|part| {
+            part.trim().parse().unwrap_or_else(|error| {
+                panic!("`{key}` component is not a number in {line:?}: {error}")
+            })
+        })
+        .collect();
+    assert_eq!(parts.len(), 3, "`{key}` needs three components: {line}");
+    [parts[0], parts[1], parts[2]]
+}
+
 /// A uniquely named `.phys` file that removes itself.
 struct TempPhys {
     path: PathBuf,
@@ -1505,8 +1529,8 @@ fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
         "the report names the 3D body slip:\n{report}"
     );
 
-    // An explicit GPU request on the coupled path keeps the CPU solve and
-    // says why: 3D device projection is not implemented yet.
+    // An explicit GPU request on the coupled path stays on the host below the
+    // device threshold and says why.
     let gpu = fixture.run_with(&["--backend", "gpu", "--grid", "16"]);
     assert_eq!(
         gpu.status.code(),
@@ -1515,8 +1539,8 @@ fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
         stderr(&gpu)
     );
     assert!(
-        stderr(&gpu).contains("device pressure projection is not implemented in 3D yet"),
-        "the 3D coupled GPU request must explain the fallback:\n{}",
+        stderr(&gpu).contains("keeps the pressure projection and thermal step on the host"),
+        "the 3D coupled GPU request must explain the host fallback:\n{}",
         stderr(&gpu)
     );
     assert!(
@@ -1549,6 +1573,199 @@ fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
             < 1e-15,
         "2D plume mean moved:\n{two_d}"
     );
+}
+
+/// A dense sphere settling in a quiescent 3D box, matching the
+/// `physis-discir` `flow3d_body_settling` test.
+const SETTLING_3D_SOURCE: &str = r"
+domain Tank : Volume3D<m> [box: (0..0.1, 0..0.1, 0..0.1), adaptive: 1mm..5mm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 0.5<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 1003.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0, 0)<m/s>
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field Theta : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 10<mm>), pos: (0.05, 0.05, 0.05)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    gravity: (0, -9.81, 0)<m/s^2>,
+    field Theta_s : Scalar<K> @Cell over self = 293.15<K>
+}
+
+law FluidMomentum(m: Water) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂Theta/∂t + v · ∇Theta) == ∇ · (m.k * ∇Theta)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DTheta_s/Dt) == ∇ · (m.k * ∇Theta_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    v|_S == Sphere.vel + Sphere.omega × (x - Sphere.pos)
+    let traction : Vector<Pa> = sigma · n_out
+    Sphere.ext_force += ∫_S traction dA
+    Sphere.ext_torque += ∫_S ((x - Sphere.pos) × traction) dA
+    Theta|_S == Sphere.Theta_s|_S
+    (-Water.k * ∇Theta · n_out)|_S == (-Steel.k * ∇Sphere.Theta_s · n_out)|_S
+}
+
+solve Settle for 0.8<s> {
+    timestep : local_cfl(max_courant: 1.0)
+}
+";
+
+#[test]
+fn a_3d_gravity_declared_body_settles_like_the_library() {
+    let fixture = TempPhys::new(SETTLING_3D_SOURCE);
+    let output = fixture.run_with(&["--backend", "cpu", "--grid", "20", "--steps", "120"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D settling run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let velocity = tuple3_after(&report, "body velocity:")[1];
+    let centre = tuple3_after(&report, "body centre:")[1];
+    let travelled = value_after(&report, "body distance travelled:");
+    let residual = value_after(&report, "body + fluid momentum residual:");
+
+    let stokes = 2.0 * (1003.0 - 998.0) * 9.81 * 0.01 * 0.01 / (9.0 * 0.5);
+    let reynolds = 998.0 * velocity.abs() * 2.0 * 0.01 / 0.5;
+    let corrected = if reynolds > 0.1 {
+        stokes / (1.0 + 0.15 * reynolds.powf(0.687))
+    } else {
+        stokes
+    };
+    let error = (velocity.abs() - corrected).abs() / corrected;
+    println!(
+        "measured 3D settling speed {:.4e} m/s vs Stokes {:.4e} m/s (Re {:.3e}), \
+         {:.2}% off; momentum residual {:.3e}",
+        velocity.abs(),
+        stokes,
+        reynolds,
+        100.0 * error,
+        residual
+    );
+
+    assert!(
+        velocity < 0.0,
+        "the dense sphere must settle: {velocity} m/s\n{report}"
+    );
+    assert!(
+        centre < 0.05,
+        "the centre must move down: {centre} m\n{report}"
+    );
+    assert!(
+        travelled > 0.0,
+        "the body must travel: {travelled} m\n{report}"
+    );
+    assert!(
+        error < 0.10,
+        "settling speed {velocity:e} is {:.2}% off Stokes {corrected:e}",
+        100.0 * error
+    );
+    assert!(
+        reynolds < 0.1,
+        "Re = {reynolds:e} must stay in the Stokes regime"
+    );
+    assert!(
+        residual < 1e-10,
+        "body + fluid momentum residual {residual:e} must stay below 1e-10"
+    );
+    assert!(
+        report.contains("body torque:"),
+        "the report names the body torque:\n{report}"
+    );
+    assert!(
+        report.contains("body angular velocity:"),
+        "the report names the angular velocity:\n{report}"
+    );
+}
+
+/// A 3D coupled run at `--grid 96` puts the projection and thermal diffusion
+/// on the device and agrees with the CPU reference.
+#[test]
+fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
+    if !has_adapter() {
+        eprintln!(
+            "skipping a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal: no adapter"
+        );
+        return;
+    }
+    let source = SETTLING_3D_SOURCE.replace(
+        "field v : Vector<m/s> @Edge over Tank = (0, 0, 0)",
+        "field v : Vector<m/s> @Edge over Tank = (0.01, 0, 0)",
+    );
+    let fixture = TempPhys::new(&source);
+    let cpu = fixture.run_with(&["--backend", "cpu", "--grid", "96", "--steps", "1"]);
+    let gpu = fixture.run_with(&["--backend", "gpu", "--grid", "96", "--steps", "1"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the 3D CPU run failed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the 3D GPU run failed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let cpu_report = stdout(&cpu);
+    let gpu_report = stdout(&gpu);
+    assert!(
+        gpu_report
+            .lines()
+            .any(|line| line == "backend: gpu (metal)"),
+        "the 3D GPU run must report the Metal backend:\n{gpu_report}"
+    );
+    assert!(
+        stderr(&gpu).contains("the 3D coupled pressure projection runs on the device"),
+        "the 3D GPU run must name the device projection:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("the 3D thermal diffusion step runs on the device"),
+        "the 3D GPU run must name the device thermal step:\n{}",
+        stderr(&gpu)
+    );
+
+    for key in ["body centre:", "body velocity:"] {
+        let cpu_tuple = tuple3_after(&cpu_report, key);
+        let gpu_tuple = tuple3_after(&gpu_report, key);
+        for index in 0..3 {
+            let relative =
+                (gpu_tuple[index] - cpu_tuple[index]).abs() / cpu_tuple[index].abs().max(1.0e-6);
+            assert!(
+                relative < 1e-6,
+                "`{key}` component {index} disagrees by {relative:e}: CPU {cpu_tuple:?}, GPU {gpu_tuple:?}"
+            );
+        }
+    }
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let cpu_value = value_after(&cpu_report, key);
+        let gpu_value = value_after(&gpu_report, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e}: CPU {cpu_value}, GPU {gpu_value}"
+        );
+    }
 }
 
 #[test]

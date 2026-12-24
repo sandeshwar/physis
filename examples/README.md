@@ -139,15 +139,15 @@ advection are notes, and the body stays at its initial position. With
 `--backend gpu` the 3D thermal step runs on the Metal device (`backend: gpu
 (metal)`), agrees with the CPU sphere mean to `4.8e-15` relative, and keeps the
 relative energy drift at `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for
-the CPU (release). A 3D coupled flow run stays on the CPU because device
-pressure projection is not implemented in 3D yet.
+the CPU (release). A 3D coupled flow run uses the device projection and thermal diffusion at
+32,768 cells or more.
 
 The stable GPU lines:
 
 <!-- examples-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
-note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold)
 grid: 80 x 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 2
