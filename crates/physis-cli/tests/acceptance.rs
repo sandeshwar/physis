@@ -974,9 +974,154 @@ fn the_3d_hot_sphere_example_runs_conduction_only() {
         "relative energy drift {energy} must stay below 1e-9\n{report}"
     );
     assert!(
-        stderr(&output).contains("buoyancy is advisory"),
-        "3D buoyancy is an advisory note:\n{}",
+        stderr(&output).contains("beyond the coupled 3D reference solver's budget"),
+        "the 3D example explains why it stays conduction only:\n{}",
         stderr(&output)
+    );
+}
+
+/// A small `Volume3D` tank with the hot-sphere laws, scaled down so the coupled
+/// reference solve fits in the test time on a coarse grid.
+const COUPLED_3D_SOURCE: &str = r"
+domain Tank : Volume3D<m> [box: (0..0.6, 0..0.6, 0..0.6), adaptive: 1mm..5cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0, 0)<m/s>
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 8<cm>), pos: (0.3, 0.3, 0.3)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidMomentum(m: Water) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    let f_buoy : Vector<N/m³> = m.rho0 * g * (1.0 - m.beta * (T - m.T_ref))
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma + f_buoy
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    v|_S == Sphere.vel + Sphere.omega × (x - Sphere.pos)
+    let traction : Vector<Pa> = sigma · n_out
+    Sphere.ext_force += ∫_S traction dA
+    Sphere.ext_torque += ∫_S ((x - Sphere.pos) × traction) dA
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 0.5<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+";
+
+#[test]
+fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
+    let fixture = TempPhys::new(COUPLED_3D_SOURCE);
+    let output = fixture.run_with(&["--backend", "cpu", "--grid", "16"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D coupled run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert_eq!(grid_dimensions(&report), [16, 16, 16], "\n{report}");
+
+    let mean = value_after(&report, "mean upward velocity above sphere:");
+    assert!(
+        mean > 0.0,
+        "the 3D buoyant plume must rise, got mean upward velocity {mean:e} m/s\n{report}"
+    );
+    let peak = value_after(&report, "peak upward velocity above sphere:");
+    assert!(
+        peak > 0.0,
+        "the 3D plume core must rise, got peak upward velocity {peak:e} m/s\n{report}"
+    );
+    let divergence = value_after(&report, "max |div v| after projection:");
+    assert!(
+        divergence < 1e-10,
+        "post-projection divergence {divergence:e} 1/s must stay below 1e-10\n{report}"
+    );
+    let drift = relative_after(&report, "energy drift:");
+    assert!(
+        drift < 1e-9,
+        "3D coupled energy drift {drift:e} must stay below 1e-9\n{report}"
+    );
+    assert!(
+        report.contains("pressure CG iterations per step: mean"),
+        "the report names the 3D pressure iterations:\n{report}"
+    );
+    assert!(
+        report.contains("operator split: momentum prediction"),
+        "the report states the 3D split order:\n{report}"
+    );
+    assert!(
+        report.contains("max slip speed on body:"),
+        "the report names the 3D body slip:\n{report}"
+    );
+
+    // An explicit GPU request has no 3D path to use, so it says so and stays on
+    // the CPU.
+    let gpu = fixture.run_with(&["--backend", "gpu", "--grid", "16"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the 3D GPU request must still run on the CPU:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("there is no 3D GPU path"),
+        "the 3D GPU request must explain the fallback:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stdout(&gpu).lines().any(|line| line == "backend: cpu"),
+        "the 3D GPU request reports the CPU backend:\n{}",
+        stdout(&gpu)
+    );
+
+    // The 2D coupled reference does not move when the 3D path is added.
+    let reference = physis(&[
+        "run",
+        example().to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(
+        reference.status.code(),
+        Some(0),
+        "the 2D coupled run failed:\n{}",
+        stderr(&reference)
+    );
+    let two_d = stdout(&reference);
+    assert_eq!(number_after(&two_d, "steps:"), 51.0, "\n{two_d}");
+    assert!(
+        (value_after(&two_d, "max velocity:") - 0.001975237404356006).abs() < 1e-15,
+        "2D max velocity moved:\n{two_d}"
+    );
+    assert!(
+        (value_after(&two_d, "mean upward velocity above sphere:") - 0.00015520229269625665).abs()
+            < 1e-15,
+        "2D plume mean moved:\n{two_d}"
     );
 }
 

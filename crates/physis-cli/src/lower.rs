@@ -13,21 +13,25 @@
 //! - `solve … for <duration>` and `timestep: local_cfl(max_courant: …)` to
 //!   the run horizon and [`CflControl`].
 //!
-//! A `Volume3D` domain with a `Sphere3D` body takes the conduction-only 3D
-//! twin: `Grid3D`/`Region3D`, piecewise `HeatCapacity3D`, and
-//! `AdvectionDiffusion3D` with `CflControl3D`. Momentum (and therefore
-//! buoyancy) is not integrated in 3D yet.
+//! A `Volume3D` domain with a `Sphere3D` body takes the 3D twin: a
+//! `Grid3D`/`Region3D`, piecewise `HeatCapacity3D`, and `AdvectionDiffusion3D`
+//! with `CflControl3D`. A declared momentum law lifts the 3D path to
+//! [`IncompressibleFlow3D`] with Boussinesq buoyancy and Brinkman no-slip on
+//! the held sphere; without one it stays conduction only.
 //!
-//! Everything the numerical core does not integrate — momentum, body motion,
+//! Everything the numerical core does not integrate — rigid-body motion,
 //! interface tractions, and the `refine`/`sleep`/`target` hints — is reported
 //! as an advisory note instead of being silently replaced by a default.
 //! Declarations outside the supported subset fail with
 //! `error: <declaration>: <what is not supported yet>`.
+//!
+//! [`IncompressibleFlow3D`]: physis_discir::flow3d::IncompressibleFlow3D
 
 use std::fmt;
 
 use physis_core::{Quantity, parse_unit};
 use physis_discir::flow::{Brinkman, Buoyancy};
+use physis_discir::flow3d::{Brinkman3D, Buoyancy3D};
 use physis_discir::{
     CflControl, CflControl3D, FaceVector2D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
@@ -54,9 +58,25 @@ const FLOW_BODY_CELLS_ACROSS: f64 = 4.0;
 /// still sets `N` cells per axis on all axes.
 const BODY_CELLS_3D_ACROSS: f64 = 4.0;
 
+/// Body resolution the 3D coupled flow path uses. The 3D projection costs
+/// `O(cells · CG iterations)` per step, so the coupled path starts from the
+/// same coarse body as the conduction path rather than refining further.
+const FLOW_BODY_CELLS_3D_ACROSS: f64 = 4.0;
+
+/// Largest 3D grid the reference coupled solver runs on.
+///
+/// The explicit projection costs `O(cells · CG iterations)` per step: the
+/// 80³ grid of `examples/hot_sphere_3d.phys` takes about half a minute for two
+/// steps in a debug build, so larger grids stay on the conduction-only path
+/// with a note instead. A coarser grid (or `--grid`) selects the coupled path.
+const FLOW_3D_CELL_BUDGET: usize = 64_000;
+
 /// The source spells buoyancy through the free symbol `g`, which carries no
 /// unit; the reference solver pins it to standard gravity.
 const STANDARD_GRAVITY: [f64; 2] = [0.0, -9.81];
+
+/// Standard gravity for the 3D coupled path, pointing down the `y` axis.
+const STANDARD_GRAVITY_3D: [f64; 3] = [0.0, -9.81, 0.0];
 
 /// Brinkman penalty time for the immersed no-slip body, in seconds.
 const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
@@ -97,6 +117,8 @@ pub enum Config {
     /// Coupled incompressible flow and thermal transport with a buoyant
     /// Boussinesq force and an immersed no-slip body.
     Flow(Box<FlowThermalConfig>),
+    /// Coupled incompressible flow and thermal transport on a 3D grid.
+    Flow3D(Box<FlowThermal3DConfig>),
     /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
     Reaction(Box<ReactionConfig>),
 }
@@ -109,6 +131,7 @@ impl Config {
             Self::Thermal(config) => &config.notes,
             Self::Thermal3D(config) => &config.notes,
             Self::Flow(config) => &config.notes,
+            Self::Flow3D(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
         }
     }
@@ -149,9 +172,11 @@ impl ThermalConfig {
 
 /// Conduction-only heat transport on a 3D fluid/solid grid.
 ///
-/// The 3D reference solve has no momentum projection, so the fluid is at rest
-/// and heat moves by conduction alone. Declared velocities and momentum laws
-/// are advisory notes rather than silently applied.
+/// This path has no momentum projection, so the fluid is at rest and heat
+/// moves by conduction alone. It is used for modules without a momentum law,
+/// and for momentum modules whose grid exceeds the reference solver's coupled
+/// budget; declared velocities and momentum laws are advisory notes rather
+/// than silently applied.
 #[derive(Debug)]
 pub struct Thermal3DConfig {
     /// Grid the module's domain box is discretised on.
@@ -221,6 +246,51 @@ pub struct FlowThermalConfig {
     pub brinkman: Brinkman,
     /// CFL control lowered from the `timestep` setting.
     pub cfl: CflControl,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Total material mass in kg; the flow solve transports no mass.
+    pub mass: f64,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
+}
+
+/// Coupled incompressible flow and thermal transport on a 3D fluid/solid grid.
+///
+/// The momentum law lowers to an [`IncompressibleFlow3D`] with Boussinesq
+/// buoyancy reading the temperature field and a Brinkman penalty on the
+/// `Sphere3D`; the energy law is the piecewise 3D advection–diffusion model the
+/// conduction path integrates, advected by the projected velocity. The body is
+/// held at its initial position: rigid-body motion is not integrated in 3D.
+///
+/// [`IncompressibleFlow3D`]: physis_discir::flow3d::IncompressibleFlow3D
+#[derive(Debug)]
+pub struct FlowThermal3DConfig {
+    /// Grid the module's domain box is discretised on.
+    pub grid: Grid3D,
+    /// Cells occupied by the held rigid body.
+    pub sphere: Region3D,
+    /// Centre of the body in metres.
+    pub sphere_centre: [f64; 3],
+    /// Radius of the body in metres.
+    pub sphere_radius: f64,
+    /// Initial temperature field.
+    pub temperature: Scalar3D,
+    /// Piecewise volumetric heat capacity.
+    pub capacity: HeatCapacity3D,
+    /// Piecewise thermal diffusivity `k / (rho cp)`.
+    pub diffusivity: Scalar3D,
+    /// Declared initial velocity in m/s.
+    pub velocity: [f64; 3],
+    /// Kinematic viscosity `mu / rho0` in m²/s.
+    pub kinematic_viscosity: f64,
+    /// Reference density in kg/m³.
+    pub density: f64,
+    /// Boussinesq coupling, when the momentum law reads the temperature.
+    pub buoyancy: Option<Buoyancy3D>,
+    /// Immersed no-slip penalty on the body.
+    pub brinkman: Brinkman3D,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl3D,
     /// Simulated horizon in seconds.
     pub duration: f64,
     /// Total material mass in kg; the flow solve transports no mass.
@@ -801,15 +871,17 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let geometry = domain_geometry3d(domain)?;
     let body_shape = body_geometry3d(body)?;
 
-    // The 3D reference solve is conduction only, so no body motion is integrated.
-    let coupled = false;
+    // Rigid-body motion is never integrated in 3D; a momentum law still selects
+    // the coupled flow path when the grid fits the reference solver's budget.
+    let coupled = resolves_momentum(&laws);
     let mut notes = vec![format!(
         "body `{}`: rigid-body motion (translation/rotation through the grid) is not integrated; \
          the body stays at its initial position",
         body.name
     )];
 
-    let grid = choose_grid3d(domain, &geometry, &body_shape, cells)?;
+    let grid = choose_grid3d(domain, &geometry, &body_shape, cells, coupled)?;
+    let coupled = coupled && grid.nx() * grid.ny() * grid.nz() <= FLOW_3D_CELL_BUDGET;
     let sphere = Region3D::sphere(&grid, body_shape.centre, body_shape.radius);
     if sphere.is_empty() {
         return Err(LowerError::new(
@@ -824,8 +896,8 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     }
     let fluid = sphere.complement();
 
-    // Classify laws exactly as the 2D path does; a momentum law is accepted
-    // here but stays advisory because the 3D solve is conduction only.
+    // Classify laws exactly as the 2D path does. A momentum law selects the
+    // coupled flow path; without one the 3D solve stays conduction only.
     let mut fluid_law: Option<&Law> = None;
     let mut solid_law: Option<&Law> = None;
     let mut fluid_temperature: Option<&Field> = None;
@@ -936,8 +1008,8 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     if coupled {
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-             the interface traction is integrated from the Brinkman penalization force (its \
-             torque is measured, rotation is not integrated)",
+             the interface traction is integrated from the Brinkman penalization force (body \
+             motion and rotation are not integrated)",
             couple.name
         ));
     } else {
@@ -1001,18 +1073,19 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         diffusivity.set_value(i, j, k, value);
     }
 
-    if let Some(momentum_law) = momentum_law {
+    let velocity = velocity_field3d(&fields, &domain.name)?;
+    if velocity != [0.0, 0.0, 0.0] && !coupled {
         notes.push(format!(
-            "law `{}`: momentum is not integrated in the 3D reference solve; the run is \
-             conduction only and buoyancy is advisory",
-            momentum_law.name
+            "advection uses the fixed initial velocity ({velocity:?} m/s); it is not updated by the momentum law"
         ));
     }
     let velocity_name = fields
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    if let Some(name) = velocity_name {
+    if let Some(name) = velocity_name
+        && !coupled
+    {
         notes.push(format!(
             "field `{name}`: the 3D conduction solve does not advect; the declared velocity is \
              not applied"
@@ -1024,7 +1097,18 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
 
     for field in &fields {
         if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
-            if field.ty.name == "Scalar" && field.ty.marker.as_deref() == Some("Cell") {
+            if coupled && field.ty.name == "Scalar" && field.ty.marker.as_deref() == Some("Cell") {
+                notes.push(format!(
+                    "field `{}`: its initial value is not used; the pressure is the \
+                     projection potential (zero-mean gauge)",
+                    field.name
+                ));
+            } else if coupled {
+                notes.push(format!(
+                    "field `{}` is not used by the 3D coupled thermal-flow solve",
+                    field.name
+                ));
+            } else if field.ty.name == "Scalar" && field.ty.marker.as_deref() == Some("Cell") {
                 notes.push(format!(
                     "field `{}`: its initial value is not used by the 3D conduction solve",
                     field.name
@@ -1041,6 +1125,105 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let mass = grid.volume()
         * (sphere.count() as f64 * solid_material.density()
             + fluid.count() as f64 * fluid_material.density());
+
+    if let Some(momentum_law) = momentum_law
+        && !coupled
+    {
+        notes.push(format!(
+            "law `{}`: momentum is not integrated in the 3D reference solve; the run is \
+             conduction only and buoyancy is advisory",
+            momentum_law.name
+        ));
+        notes.push(format!(
+            "law `{}`: the {}x{}x{} grid has {} cells, beyond the coupled 3D reference solver's \
+             budget of {FLOW_3D_CELL_BUDGET}, so the run stays conduction only; pass a coarser \
+             `--grid` to run the coupled 3D solve",
+            momentum_law.name,
+            grid.nx(),
+            grid.ny(),
+            grid.nz(),
+            grid.nx() * grid.ny() * grid.nz()
+        ));
+    }
+
+    if let Some(momentum_law) = momentum_law
+        && coupled
+    {
+        let buoyancy = if references_name(momentum_law, &fluid_temperature.name) {
+            Some(Buoyancy3D::new(
+                STANDARD_GRAVITY_3D,
+                fluid_material.thermal_expansion(),
+                fluid_material.reference_temperature(),
+            ))
+        } else {
+            None
+        };
+        notes.push(format!(
+            "law `{}`: incompressible momentum with buoyancy, Brinkman no-slip on `{}` and a \
+             pressure projection is integrated on the staggered 3D grid",
+            momentum_law.name, body.name
+        ));
+        match &buoyancy {
+            Some(buoyancy) => notes.push(format!(
+                "buoyancy: Boussinesq -beta (T - T_ref) g with beta {:e} 1/K, T_ref {:?} K, \
+                 g {:?} m/s² (the declared `g` carries no unit; standard gravity is used)",
+                buoyancy.beta, buoyancy.t_ref, buoyancy.gravity
+            )),
+            None => notes.push(
+                "buoyancy: the momentum law does not read the temperature field, so no buoyant \
+                 force is applied"
+                    .to_string(),
+            ),
+        }
+        notes.push(format!(
+            "immersed no-slip: Brinkman penalty time {:e} s on the faces touching the body",
+            BRINKMAN_PENALTY_TIME
+        ));
+        notes.push(
+            "operator split per step: momentum prediction (advection, viscosity, buoyancy) -> \
+             Brinkman penalization -> pressure projection -> energy advection–diffusion with the \
+             projected velocity"
+                .to_string(),
+        );
+        notes.push(format!(
+            "grid: the 3D coupled flow path resolves the body with {FLOW_BODY_CELLS_3D_ACROSS} \
+             cells across its diameter ({}x{}x{} cells); `--grid` overrides it",
+            grid.nx(),
+            grid.ny(),
+            grid.nz()
+        ));
+        notes.push(format!(
+            "advection uses the projected velocity; the declared initial velocity {:?} m/s only \
+             seeds the first step",
+            velocity
+        ));
+        notes.push(
+            "mass: the flow transports no mass through the closed tank; the material mass total is constant"
+                .to_string(),
+        );
+
+        let fluid_density = fluid_material.density();
+        let fluid_dynamic_viscosity = fluid_material.dynamic_viscosity();
+        return Ok(Config::Flow3D(Box::new(FlowThermal3DConfig {
+            grid,
+            sphere,
+            sphere_centre: body_shape.centre,
+            sphere_radius: body_shape.radius,
+            temperature,
+            capacity,
+            diffusivity,
+            velocity,
+            kinematic_viscosity: fluid_dynamic_viscosity / fluid_density,
+            density: fluid_density,
+            buoyancy,
+            brinkman: Brinkman3D::new(BRINKMAN_PENALTY_TIME),
+            cfl,
+            duration,
+            mass,
+            notes,
+        })));
+    }
+
     notes.push(
         "mass: the 3D conduction solve transports no mass through the closed tank; the material \
          mass total is constant"
@@ -1847,6 +2030,7 @@ fn choose_grid3d(
     geometry: &DomainGeometry3D,
     body: &BodyGeometry3D,
     cells: Option<usize>,
+    coupled_flow: bool,
 ) -> Result<Grid3D, LowerError> {
     if let Some(cells) = cells {
         if cells == 0 {
@@ -1877,7 +2061,12 @@ fn choose_grid3d(
     // enough that the body spans the target number of cells. All three axes
     // share one cell size, as in 2D.
     let mut cell = geometry.cell_max;
-    let wanted = 2.0 * body.radius / BODY_CELLS_3D_ACROSS;
+    let across = if coupled_flow {
+        FLOW_BODY_CELLS_3D_ACROSS
+    } else {
+        BODY_CELLS_3D_ACROSS
+    };
+    let wanted = 2.0 * body.radius / across;
     if wanted < cell {
         cell = wanted.max(geometry.cell_min);
     }
@@ -2399,6 +2588,45 @@ fn velocity_field(fields: &[&Field], domain: &str) -> Result<[f64; 2], LowerErro
     }
 }
 
+fn velocity_field3d(fields: &[&Field], domain: &str) -> Result<[f64; 3], LowerError> {
+    let velocity: Vec<&&Field> = fields
+        .iter()
+        .filter(|field| field.ty.name == "Vector")
+        .collect();
+    match velocity.as_slice() {
+        [] => Ok([0.0, 0.0, 0.0]),
+        [field] => {
+            if field.ty.marker.as_deref() != Some("Edge") {
+                return Err(LowerError::new(
+                    &field.name,
+                    "only `Vector<m/s> @Edge` velocity fields are supported yet",
+                ));
+            }
+            if field.over.as_deref().is_some_and(|over| over != domain) {
+                return Err(LowerError::new(
+                    &field.name,
+                    format!(
+                        "vector fields over `{}` are not supported yet",
+                        field.over.as_deref().unwrap_or("?")
+                    ),
+                ));
+            }
+            let init = field.init.as_ref().ok_or_else(|| {
+                LowerError::new(
+                    domain,
+                    format!("field `{}` has no initial value", field.name),
+                )
+            })?;
+            let default = field.ty.unit.as_ref().map(|unit| unit.text.as_str());
+            vector3_in(init, default, "m/s", &field.name, "initial velocity")
+        }
+        [_, extra, ..] => Err(LowerError::new(
+            &extra.name,
+            "multiple vector fields are not supported yet",
+        )),
+    }
+}
+
 fn lower_solve(
     solve: &Solve,
     domain: &str,
@@ -2688,6 +2916,44 @@ fn vector_in(
     Ok([
         quantity_in(&items[0], unit, target, declaration, what)?,
         quantity_in(&items[1], unit, target, declaration, what)?,
+    ])
+}
+
+fn vector3_in(
+    expr: &Expr,
+    default_unit: Option<&str>,
+    target: &str,
+    declaration: &str,
+    what: &str,
+) -> Result<[f64; 3], LowerError> {
+    let (items, unit) = match expr {
+        Expr::Quantity { value, unit } => match value.as_ref() {
+            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+            _ => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("{what} must be a three-component quantity"),
+                ));
+            }
+        },
+        Expr::Tuple(items) => (items, default_unit),
+        _ => {
+            return Err(LowerError::new(
+                declaration,
+                format!("{what} must be a three-component tuple"),
+            ));
+        }
+    };
+    if items.len() != 3 {
+        return Err(LowerError::new(
+            declaration,
+            format!("{what} must have exactly three components"),
+        ));
+    }
+    Ok([
+        quantity_in(&items[0], unit, target, declaration, what)?,
+        quantity_in(&items[1], unit, target, declaration, what)?,
+        quantity_in(&items[2], unit, target, declaration, what)?,
     ])
 }
 
