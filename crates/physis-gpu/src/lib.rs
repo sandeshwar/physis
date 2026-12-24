@@ -18,11 +18,19 @@
 //! piecewise cell properties, two-level local time stepping and Neumann walls,
 //! all in double-single. `docs/adr/0011-gpu-run.md` records what runs on the
 //! device, what stays on the host, and the readback cost.
+//!
+//! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
+//! conjugate-gradient solve of the cell-centred pressure Poisson equation over
+//! the 2D flow's fluid mask, plus the staggered velocity update
+//! `u ← u* − dt ∇φ`. It agrees with `physis-discir`'s `flow::project_velocity`
+//! to round-off; the convergence is checked on the device against the same
+//! `1e-11` relative residual and the host is only synced at chunk boundaries.
 
 mod audit;
 mod device;
 mod ds_stencil;
 pub mod float_float;
+mod projection;
 mod stencil;
 mod support;
 mod transport;
@@ -31,6 +39,10 @@ pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
 pub use ds_stencil::DsStencilSolver;
 pub use float_float::{Ds, PrimitiveCheck, probe_primitives};
+pub use projection::{
+    ConvergenceSample, PressureProjection, PressureSolution, ProjectionBc, ProjectionBounds,
+    ProjectionConfig, ProjectionOutcome,
+};
 pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
