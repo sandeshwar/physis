@@ -7,7 +7,9 @@
 //! seven modes per axis, 64 training pairs and 32 held-out pairs from a fixed
 //! seed.
 
+use crate::advection::{AdvectionOperator, AdvectionTrainConfig, train_advection};
 use crate::data::{Dataset, Sample, Solver};
+use crate::fourier::FourierBasis;
 use crate::regime::{Regime, RegimeError};
 use crate::spectral::{SpectralBasis, SpectralOperator};
 
@@ -25,6 +27,12 @@ pub const TRAIN_SAMPLES: usize = 64;
 pub const HELD_OUT_SAMPLES: usize = 32;
 /// Seed of the whole setup.
 pub const SEED: u64 = 20_261_223;
+/// Largest speed, in m/s, the advection regime accepts.
+///
+/// With `dt = 0.05 dx^2 / alpha` and `dx = 1/32` this is `cfl = 0.234` along
+/// an axis and `cfl = 0.166` per axis on a diagonal; the Heun step for the
+/// second-order upwind advection is stable whenever `cfl + diff <= 0.5`.
+pub const MAX_SPEED: f64 = 0.12;
 
 /// Gradient-descent settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +142,53 @@ pub fn standard_setup(config: &TrainConfig) -> Result<Setup, RegimeError> {
     let mut operator = SpectralOperator::new(basis, regime);
     let training = train(&mut operator, &dataset.train, config);
     Ok(Setup {
+        solver,
+        regime,
+        operator,
+        dataset,
+        training,
+    })
+}
+
+/// Everything the advection–diffusion acceptance tests need.
+#[derive(Clone, Debug)]
+pub struct AdvectionSetup {
+    /// The reference solver (also the data source).
+    pub solver: Solver,
+    /// The accepted input regime, including the speed band.
+    pub regime: Regime,
+    /// The trained operator.
+    pub operator: AdvectionOperator,
+    /// Training and held-out pairs.
+    pub dataset: Dataset,
+    /// Training history.
+    pub training: TrainingReport,
+}
+
+/// Builds and trains the advection–diffusion operator for one velocity.
+///
+/// # Errors
+///
+/// Returns [`RegimeError`] if the velocity lies outside the speed band or a
+/// generated field leaves the state regime.
+pub fn advection_setup(
+    velocity: [f64; 2],
+    config: &AdvectionTrainConfig,
+) -> Result<AdvectionSetup, RegimeError> {
+    let solver = Solver::advection_diffusion(LATTICE, LATTICE, 1.0, velocity, ALPHA);
+    let regime = Regime::advection(LATTICE, LATTICE, K_BAND, MAX_SPEED);
+    let dataset = Dataset::generate(
+        &solver,
+        &regime,
+        K_DATA,
+        TRAIN_SAMPLES,
+        HELD_OUT_SAMPLES,
+        SEED,
+    )?;
+    let basis = FourierBasis::new(LATTICE, LATTICE, K_BAND).expect("valid lattice");
+    let mut operator = AdvectionOperator::new(basis, regime, velocity)?;
+    let training = train_advection(&mut operator, &dataset.train, config);
+    Ok(AdvectionSetup {
         solver,
         regime,
         operator,

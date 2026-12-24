@@ -1,11 +1,12 @@
 //! The accepted input regime, and the check that enforces it.
 //!
-//! The surrogate is trained on, and only claims, one narrow setting:
+//! The surrogate is trained on, and only claims, a narrow setting:
 //!
 //! - the same lattice as the training data (`nx * ny` cells, unit square,
-//!   Neumann walls — mirror ghosts, no boundary exchange);
-//! - one fixed coarse step `dt` of pure diffusion with the training
-//!   diffusivity;
+//!   periodic or Neumann walls depending on the regime);
+//! - one fixed coarse step `dt` of diffusion with the training diffusivity,
+//!   plus, in the advection regime, a uniform velocity whose speed lies inside
+//!   the trained band;
 //! - smooth temperature fields: at least 99 % of the L2 energy inside the
 //!   retained band `p, q <= k_band`, and every value inside the training
 //!   amplitude band `[0.5, 1.5]`.
@@ -14,12 +15,27 @@
 //! run: [`Regime::check`] returns a [`RegimeError`] that names what was
 //! violated. This is the "speed of sound" of the claim: a spectral operator
 //! truncated at `k_band` cannot represent shorter waves, and its multipliers
-//! were only fitted on fields of this amplitude.
+//! were only fitted on fields of this amplitude and velocity.
 
 use crate::field::Field;
-use crate::spectral::SpectralBasis;
 
-/// Why a state is outside the surrogate's accepted regime.
+/// What a spectral basis exposes to the regime check.
+///
+/// Both the Neumann cosine basis ([`crate::spectral::SpectralBasis`]) and the
+/// periodic Fourier basis ([`crate::fourier::FourierBasis`]) implement this,
+/// so the shape, finiteness, amplitude and smoothness checks are shared.
+pub trait Truncation {
+    /// Cells along `x`.
+    fn nx(&self) -> usize;
+    /// Cells along `y`.
+    fn ny(&self) -> usize;
+    /// Highest retained mode index.
+    fn k_band(&self) -> usize;
+    /// Fraction of `field`'s L2 energy above the retained band.
+    fn tail_fraction_of(&self, field: &Field) -> f64;
+}
+
+/// Why a state or a velocity is outside the surrogate's accepted regime.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegimeError {
     /// The state is on a different lattice than the one the operator was built for.
@@ -47,6 +63,13 @@ pub enum RegimeError {
         /// Largest admissible fraction.
         limit: f64,
     },
+    /// The requested advection velocity is faster than the trained band.
+    OutOfVelocity {
+        /// Rejected velocity.
+        velocity: [f64; 2],
+        /// Largest admissible speed.
+        limit: f64,
+    },
 }
 
 impl std::fmt::Display for RegimeError {
@@ -72,6 +95,14 @@ impl std::fmt::Display for RegimeError {
                 tail_fraction * 100.0,
                 limit * 100.0
             ),
+            RegimeError::OutOfVelocity { velocity, limit } => write!(
+                f,
+                "velocity [{}, {}] has speed {:.3} above the trained limit {:.3}",
+                velocity[0],
+                velocity[1],
+                (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt(),
+                limit
+            ),
         }
     }
 }
@@ -86,10 +117,14 @@ pub struct Regime {
     k_band: usize,
     amplitude: (f64, f64),
     max_tail_fraction: f64,
+    max_speed: f64,
 }
 
 impl Regime {
     /// The regime the shipped operator is trained and accepted on.
+    ///
+    /// `max_speed = 0`, so this is the pure-diffusion regime: it accepts only
+    /// the zero velocity.
     ///
     /// # Panics
     ///
@@ -102,6 +137,25 @@ impl Regime {
             k_band,
             amplitude: (0.5, 1.5),
             max_tail_fraction: 0.01,
+            max_speed: 0.0,
+        }
+    }
+
+    /// The advection–diffusion regime: the standard state bounds plus a
+    /// velocity speed limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either axis is zero or `max_speed` is not positive.
+    pub fn advection(nx: usize, ny: usize, k_band: usize, max_speed: f64) -> Self {
+        assert!(nx > 0 && ny > 0, "a regime needs a non-empty lattice");
+        assert!(
+            max_speed > 0.0 && max_speed.is_finite(),
+            "an advection regime needs a positive finite speed limit"
+        );
+        Self {
+            max_speed,
+            ..Self::standard(nx, ny, k_band)
         }
     }
 
@@ -120,9 +174,31 @@ impl Regime {
         self.k_band
     }
 
+    /// Largest admissible advection speed, or `0` for the diffusion regime.
+    pub fn max_speed(&self) -> f64 {
+        self.max_speed
+    }
+
     /// Whether `basis` is the lattice and band this regime describes.
-    pub fn matches(&self, basis: &SpectralBasis) -> bool {
+    pub fn matches(&self, basis: &impl Truncation) -> bool {
         self.nx == basis.nx() && self.ny == basis.ny() && self.k_band == basis.k_band()
+    }
+
+    /// Checks a uniform velocity against the trained speed band.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegimeError::OutOfVelocity`] when the speed is non-finite or
+    /// exceeds [`Regime::max_speed`].
+    pub fn check_velocity(&self, velocity: [f64; 2]) -> Result<(), RegimeError> {
+        let speed = (velocity[0] * velocity[0] + velocity[1] * velocity[1]).sqrt();
+        if !speed.is_finite() || speed > self.max_speed {
+            return Err(RegimeError::OutOfVelocity {
+                velocity,
+                limit: self.max_speed,
+            });
+        }
+        Ok(())
     }
 
     /// Checks a state against the regime.
@@ -131,7 +207,7 @@ impl Regime {
     ///
     /// Returns [`RegimeError`] naming the first violated condition: lattice
     /// shape, finiteness, amplitude band, or smoothness (energy above band).
-    pub fn check(&self, field: &Field, basis: &SpectralBasis) -> Result<(), RegimeError> {
+    pub fn check(&self, field: &Field, basis: &impl Truncation) -> Result<(), RegimeError> {
         if (field.nx(), field.ny()) != (self.nx, self.ny) {
             return Err(RegimeError::GridMismatch {
                 expected: (self.nx, self.ny),
@@ -149,8 +225,7 @@ impl Regime {
                 band: self.amplitude,
             });
         }
-        let coefs = basis.analysis(field);
-        let tail = basis.tail_fraction(&coefs);
+        let tail = basis.tail_fraction_of(field);
         if tail > self.max_tail_fraction {
             return Err(RegimeError::TooRough {
                 tail_fraction: tail,

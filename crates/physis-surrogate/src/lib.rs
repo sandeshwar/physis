@@ -13,14 +13,19 @@
 //! - [`data::Solver`] — the reference finite-volume solver; [`data::Dataset`]
 //!   holds pairs of smooth initial fields and their one-step images, produced
 //!   from a fixed seed.
-//! - [`spectral::SpectralOperator`] — the learned operator: an orthonormal
-//!   cosine (even-symmetric Fourier) analysis, one multiplier per mode below
-//!   `k_band`, synthesis. Transform, multiply, inverse — a truncated Fourier
-//!   multiplier in the basis the Neumann walls live in.
+//! - [`spectral::SpectralOperator`] — the learned diffusion operator: an
+//!   orthonormal cosine (even-symmetric Fourier) analysis, one multiplier per
+//!   mode below `k_band`, synthesis. Transform, multiply, inverse — a
+//!   truncated Fourier multiplier in the basis the Neumann walls live in.
+//! - [`fourier::FourierBasis`] — the orthonormal periodic Fourier basis, the
+//!   basis a uniform velocity is diagonal in.
+//! - [`advection::AdvectionOperator`] — the learned advection–diffusion
+//!   operator: one complex multiplier per signed mode, contracting or rotating
+//!   a mode by `exp(-i k · u dt)` times diffusion.
 //! - [`train::train`] — full-batch gradient descent on the L2 loss with the
-//!   analytic gradient.
-//! - [`regime::Regime`] — the accepted inputs, and the check that rejects
-//!   everything else with an error.
+//!   analytic gradient; [`train::advection_setup`] is the advective setup.
+//! - [`regime::Regime`] — the accepted inputs, velocity band included, and the
+//!   check that rejects everything else with an error.
 //! - [`conservation::ConservationGuard`] — the fix-up that makes the step's
 //!   total exactly unchanged, and the expansion arithmetic that proves it.
 //! - [`runtime::SurrogateRuntime`] — the composable `step`/`run` interface the
@@ -37,21 +42,39 @@
 //! assert_eq!(report.max_drift, 0.0);
 //! ```
 //!
+//! ```no_run
+//! use physis_surrogate::advection::AdvectionTrainConfig;
+//! use physis_surrogate::runtime::SurrogateRuntime;
+//! use physis_surrogate::train::advection_setup;
+//!
+//! let setup = advection_setup([0.06, 0.03], &AdvectionTrainConfig::default()).unwrap();
+//! let state = setup.dataset.held_out[0].input.clone();
+//! let mut runtime = SurrogateRuntime::new(setup.operator);
+//! let report = runtime.run(&state, 200).unwrap();
+//! assert_eq!(report.max_drift, 0.0);
+//! ```
+//!
 //! The measured acceptance numbers are in `docs/adr/0014-learned-surrogates.md`.
 
+pub mod advection;
 pub mod conservation;
 pub mod data;
 pub mod fft;
 pub mod field;
+pub mod fourier;
 pub mod regime;
 pub mod runtime;
 pub mod spectral;
 pub mod train;
 
+pub use advection::{AdvectionOperator, AdvectionPairs, AdvectionTrainConfig, train_advection};
 pub use conservation::{ConservationGuard, Correction, ExactSum};
-pub use data::{Dataset, Rng, Sample, Solver};
+pub use data::{Dataset, Rng, Sample, Solver, periodic_field};
 pub use field::{Field, FieldError};
-pub use regime::{Regime, RegimeError};
+pub use fourier::FourierBasis;
+pub use regime::{Regime, RegimeError, Truncation};
 pub use runtime::{RunReport, StepAudit, Surrogate, SurrogateRuntime};
 pub use spectral::{BasisError, SpectralBasis, SpectralOperator};
-pub use train::{TrainConfig, TrainingReport, train};
+pub use train::{
+    AdvectionSetup, TrainConfig, TrainingReport, advection_setup, standard_setup, train,
+};
