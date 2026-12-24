@@ -43,7 +43,8 @@ enum Command {
         /// Execution backend: prefer a GPU with `auto`, or require one with `gpu`
         #[arg(long, value_enum, default_value_t = BackendRequest::Auto)]
         backend: BackendRequest,
-        /// Cells per axis, overriding the grid chosen from the adaptive range
+        /// Cells per axis (the longest box axis on the 3D spatial solver),
+        /// overriding the grid chosen from the adaptive range
         #[arg(long)]
         grid: Option<usize>,
         /// Decompose the 2D thermal grid into BX by BY square bricks and step
@@ -59,6 +60,9 @@ enum Command {
         /// Run the MPM path (automatic when a `SoftBody` is declared)
         #[arg(long)]
         mpm: bool,
+        /// Run a 3D reaction module on the 3D spatial compartment solver
+        #[arg(long)]
+        spatial: bool,
     },
 }
 
@@ -77,6 +81,7 @@ fn main() -> ExitCode {
             amr,
             amr_max_level,
             mpm,
+            spatial,
         } => run(
             file,
             RunOptions {
@@ -87,6 +92,7 @@ fn main() -> ExitCode {
                 tiles: tiles.clone(),
                 amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
                 mpm: *mpm,
+                spatial: *spatial,
             },
         ),
     };
@@ -101,6 +107,7 @@ struct RunOptions {
     tiles: Option<Vec<usize>>,
     amr_max_level: Option<u8>,
     mpm: bool,
+    spatial: bool,
 }
 
 fn run(path: &Path, options: RunOptions) -> u8 {
@@ -112,6 +119,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         tiles,
         amr_max_level,
         mpm,
+        spatial,
     } = options;
     let started = Instant::now();
     let source = match read_source(path) {
@@ -168,6 +176,14 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         eprintln!("note: {note}");
     }
 
+    if spatial && !matches!(config, lower::Config::ReactionSpatial3D(_)) {
+        eprintln!(
+            "error: --spatial only supports the 3D spatial reaction solver; this module lowers to {}",
+            config_kind(&config)
+        );
+        return 2;
+    }
+
     if let Some(tiles) = tiles.as_deref() {
         return run_tiled(&config, tiles, steps, json, backend, started);
     }
@@ -205,6 +221,16 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                         note: Some(gpu::reaction_note(reaction)),
                     }
                 }
+            }
+            (lower::Config::ReactionSpatial3D(_), BackendRequest::Cpu) => {
+                Resolution::Cpu { note: None }
+            }
+            (lower::Config::ReactionSpatial3D(_), _) => {
+                eprintln!(
+                    "note: the 3D spatial reaction solve runs on the CPU backend; \
+                     the spatial SSA has no GPU path"
+                );
+                Resolution::Cpu { note: None }
             }
             (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
             (lower::Config::Thermal3D(thermal), _) => {
@@ -443,6 +469,7 @@ fn config_kind(config: &lower::Config) -> &'static str {
         lower::Config::Flow(_) => "a 2D coupled thermal–flow run",
         lower::Config::Flow3D(_) => "a 3D coupled thermal–flow run",
         lower::Config::Reaction(_) => "a reaction–diffusion run",
+        lower::Config::ReactionSpatial3D(_) => "a 3D spatial reaction run",
         lower::Config::Mpm(_) => "an MPM soft-body run",
     }
 }
