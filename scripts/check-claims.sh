@@ -144,6 +144,7 @@ check_sed P10 scale 'fixed medium, grid ratio 4: coarse l2 = ([-0-9.eE+]+)' 0.02
 check_sed P11 scale 'zoom: 64 cells, 44 rounds, ([0-9]+) steps' 0.01 rel
 check_sed P12 scale 'fine l2 [^;]*; ([0-9]+) steps' 0.01 rel
 check_sed P14 scale 'cell \(1, 1\): retired true, steps ([0-9]+)' 0 abs
+check_sed P15 scale 'cell \(2, 1\): retired false, steps ([0-9]+)' 0 abs
 check_sed P16 scale 'mean face mismatch ([-0-9.eE+]+)' 0.02 rel
 
 # ADR 0014 surrogate measurements

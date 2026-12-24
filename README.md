@@ -59,7 +59,7 @@ being lowered.
   `physis-space` bricks with finite-permeability walls, and a 1D continuum
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with the wall held at the reservoir concentration.
-- `cargo test --workspace` passes **538 tests** (514 library/integration plus 24
+- `cargo test --workspace` passes **557 tests** (532 library/integration plus 25
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.

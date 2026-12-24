@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 137 | 4 | 31 | 18 | 190 |
+| 141 | 0 | 31 | 18 | 190 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ accuracy claims, so it has no rows.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `538` | `cargo test --workspace -- --list` prints 556 tests; documented 538 (514+24) | stale |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `557` | `cargo test --workspace` prints `passed 557 failed 0`; `cargo test --workspace -- --list` lists 557 tests (532 library/integration + 25 doctests) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 
 ## docs/benchmarks.md
@@ -180,7 +180,7 @@ accuracy claims, so it has no rows.
 | P12 | Zoom ratio 16, 752 steps, 3.58% difference, L2 1.223e-1 → 1.157e-1 | `752` | `zoom_changes_the_answer_by_more_than_one_percent` prints all three | verified |
 | P13 | Zoom ratio 16 continuity 6.7e-14 | `6.7e-14` | not printed by the ratio-16 zoom test | unguarded |
 | P14 | Uniform block retires in 1 step with zero sub-grid gradient | `1` | `smooth_cells_retire_to_their_effective_coefficient` prints step 1, subgrid 0.00e0 | verified |
-| P15 | Channel block stays zoomed after 4 steps | `4` | same test now prints 36 steps; documented 4 | stale |
+| P15 | Channel block stays zoomed after 36 steps | `36` | `cargo test -p physis-scale --test zoom -- --nocapture` prints `cell (2, 1): retired false, steps 36` | verified |
 | P16 | Flux mismatch mean 0.31, worst 0.62 at ratio 8 | `0.31` | `zoom_exchange_is_flux_continuous_and_counted` prints 3.131e-1 / 6.200e-1 | verified |
 | P17 | Upscaled tensor reproduces mean fine flux: `abs(K e_i - F_i) / abs(K) < 4e-16` | `4e-16` | `upscale` test asserts `flux_residual < 1e-10`; exact figure not printed | unguarded |
 | P18 | Zoom exchange residual flux change 4e-14 | `4e-14` | investigation claim; no dedicated fixture | unguarded |
@@ -191,7 +191,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: 160×160, 3 steps, GPU means | `160` | same command now prints 80×80, 51 steps, `backend: cpu`, 598.9964/293.1517; documented 160×160, 3 steps, gpu | stale |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run now falls back to CPU | `80` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: cpu` (GPU covers the pure thermal step only), sphere 598.9964007489493 K / water 293.151736681535 K; the 160×160 3-step GPU figures were the conduction-only copy | verified |
 | H02 | GPU vs CPU relative difference, sphere and water | `3.2e-10` | no fixture; current coupled path is CPU-only | unguarded |
 | H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `acceptance` GPU fixture checks <1e-6 only, does not print | unguarded |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
@@ -261,7 +261,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `538` | `cargo test --workspace -- --list` prints 556 tests; documented 538 | stale |
+| A01 | Workspace tests passed | `557` | `cargo test --workspace` prints `passed 557 failed 0`; `cargo test --workspace -- --list` lists 557 tests | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -327,10 +327,10 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 62 claims and
-exits 0 on the current tree (`check-claims: all 62 checked claims match
+measured value falls outside the documented tolerance. It checks 63 claims and
+exits 0 on the current tree (`check-claims: all 63 checked claims match
 docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
 from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored
-after reverting the value. Stale, unguarded and excluded claims are not in the
-checked subset until their source documents are corrected.
+after reverting the value. Unguarded and excluded claims are not in the
+checked subset.

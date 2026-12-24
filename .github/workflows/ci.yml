@@ -26,6 +26,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Check documented claims
+        if: runner.os == 'macOS'
+        run: ./scripts/check-claims.sh
 
   bench:
     name: benchmark baseline (macos)
