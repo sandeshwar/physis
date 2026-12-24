@@ -32,23 +32,32 @@ pub(crate) fn cell_bounds(bounds: FlowBounds) -> Bounds {
     }
 }
 
+/// Wall motion passed alongside the boundary layout: the domain bounds plus the
+/// tangential `x` velocity of a moving top lid (zero for a stationary wall).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WallMotion {
+    pub bounds: FlowBounds,
+    pub lid_velocity: f64,
+}
+
 /// Velocity at `x` face `(i, j)`, resolving the staggered boundary conditions.
 ///
 /// `i` runs over the stored faces `0..=nx`, `j` over the cell-centred `y`
 /// samples `0..ny`. Outside that range the wall or the periodic wrap is applied
 /// logically, without touching the ghost layer of the field.
-pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j: isize) -> f64 {
+pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: isize) -> f64 {
+    let bounds = walls.bounds;
     let nx = grid.nx() as isize;
     let ny = grid.ny() as isize;
     let jj = if j < 0 {
         match bounds.bottom {
             FlowBc::Periodic => j + ny,
-            FlowBc::NoSlip => return -u_at(u, grid, bounds, i, 0),
+            FlowBc::NoSlip => return -u_at(u, grid, walls, i, 0),
         }
     } else if j >= ny {
         match bounds.top {
             FlowBc::Periodic => j - ny,
-            FlowBc::NoSlip => return -u_at(u, grid, bounds, i, ny - 1),
+            FlowBc::NoSlip => return 2.0 * walls.lid_velocity - u_at(u, grid, walls, i, ny - 1),
         }
     } else {
         j
@@ -165,7 +174,8 @@ pub(crate) fn v_face_range(grid: &Grid2D, bounds: FlowBounds) -> (usize, usize) 
 
 /// Discrete Laplacian of the `x` velocity on the faces it evolves, `0`
 /// elsewhere (the pinned or duplicated faces).
-pub(crate) fn laplacian_u(u: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Scalar2D {
+pub(crate) fn laplacian_u(u: &Scalar2D, grid: &Grid2D, walls: WallMotion) -> Scalar2D {
+    let bounds = walls.bounds;
     let ny = grid.ny();
     let (dx, dy) = (grid.dx(), grid.dy());
     let (i0, i1) = u_face_range(grid, bounds);
@@ -173,11 +183,11 @@ pub(crate) fn laplacian_u(u: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Sc
     for j in 0..ny {
         for i in i0..=i1 {
             let (ii, jj) = (i as isize, j as isize);
-            let lap_x = (u_at(u, grid, bounds, ii + 1, jj) - 2.0 * u_at(u, grid, bounds, ii, jj)
-                + u_at(u, grid, bounds, ii - 1, jj))
+            let lap_x = (u_at(u, grid, walls, ii + 1, jj) - 2.0 * u_at(u, grid, walls, ii, jj)
+                + u_at(u, grid, walls, ii - 1, jj))
                 / (dx * dx);
-            let lap_y = (u_at(u, grid, bounds, ii, jj + 1) - 2.0 * u_at(u, grid, bounds, ii, jj)
-                + u_at(u, grid, bounds, ii, jj - 1))
+            let lap_y = (u_at(u, grid, walls, ii, jj + 1) - 2.0 * u_at(u, grid, walls, ii, jj)
+                + u_at(u, grid, walls, ii, jj - 1))
                 / (dy * dy);
             out.set(i, j, [lap_x + lap_y]);
         }
@@ -212,16 +222,16 @@ pub(crate) fn advective_tendency(
     u: &Scalar2D,
     v: &Scalar2D,
     grid: &Grid2D,
-    bounds: FlowBounds,
+    walls: WallMotion,
 ) -> (Scalar2D, Scalar2D) {
+    let bounds = walls.bounds;
     let (nx, ny) = (grid.nx(), grid.ny());
     let mut uc = Scalar2D::cell(grid.clone());
     let mut vc = Scalar2D::cell(grid.clone());
     for j in 0..ny {
         for i in 0..nx {
             let (ii, jj) = (i as isize, j as isize);
-            let centred_u =
-                0.5 * (u_at(u, grid, bounds, ii, jj) + u_at(u, grid, bounds, ii + 1, jj));
+            let centred_u = 0.5 * (u_at(u, grid, walls, ii, jj) + u_at(u, grid, walls, ii + 1, jj));
             let centred_v =
                 0.5 * (v_at(v, grid, bounds, ii, jj) + v_at(v, grid, bounds, ii, jj + 1));
             uc.set_value(i, j, centred_u);
