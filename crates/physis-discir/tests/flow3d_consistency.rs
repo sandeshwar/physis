@@ -18,12 +18,11 @@
 //! 2. the temperature transport, compared with both solvers transporting the
 //!    same field with the same prescribed divergence-free velocity.
 //!
-//! The temperature in the coupled run is held fixed because the crate's 3D
-//! scalar transport ([`physis_discir::advection3d`]) is outside this module:
-//! it predates the 2D direction fix and picks the downwind cell for negative
-//! face speeds, so it does not reduce cell for cell to the 2D flux at present.
-//! Carrying that transport into this comparison would measure that difference,
-//! not the flow solver's.
+//! The temperature is held fixed in the coupled-flow comparison so that it
+//! isolates the velocity field; the transported temperature is compared
+//! separately below. Both codes use the same direction-consistent upwind face
+//! rule — the 2D fix and its 3D twin — so the scalar transport reduces cell
+//! for cell, bitwise.
 
 use physis_discir::flow::{Brinkman, Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::flow3d::{
@@ -272,9 +271,9 @@ fn one_cell_deep_box_reproduces_the_2d_flow() {
         velocity_relative < 1e-2,
         "velocity differs by {velocity_relative:e}"
     );
-    assert!(
-        temperature_relative < 1e-2,
-        "temperature differs by {temperature_relative:e}"
+    assert_eq!(
+        temperature_difference, 0.0,
+        "3D temperature transport must reduce bitwise to 2D (max |ΔT| = {temperature_difference:e} K)"
     );
     assert!(
         spurious_w < 1e-12,

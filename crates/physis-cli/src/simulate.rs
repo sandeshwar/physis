@@ -10,13 +10,16 @@ use std::fmt;
 use std::time::Duration;
 
 use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow, RigidBody2D};
+use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
 use physis_discir::{
-    AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, ConservationLedger,
-    ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance, HeatCapacity, KahanSum,
-    Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, CflControl3D,
+    ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance,
+    HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
-use crate::lower::{Config, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig};
+use crate::lower::{
+    Config, FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
+};
 
 /// The operator split the coupled thermal–flow path applies each step.
 pub const FLOW_SPLIT: &str = "momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> \
@@ -45,6 +48,8 @@ pub struct Outcome {
     pub reaction: Option<ReactionOutcome>,
     /// Flow figures, for a coupled thermal–flow run.
     pub flow: Option<FlowOutcome>,
+    /// 3D flow figures, for a coupled thermal–flow run on a 3D grid.
+    pub flow3d: Option<FlowOutcome3D>,
 }
 
 /// Velocity and pressure figures from a coupled run.
@@ -92,6 +97,32 @@ pub struct FlowOutcome {
     pub momentum_residual: f64,
 }
 
+/// Velocity and pressure figures from a coupled 3D run.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowOutcome3D {
+    /// Largest face speed after any step, m/s.
+    pub max_velocity: f64,
+    /// Mean cell-centred upward velocity in the column above the body, m/s.
+    pub mean_upward_velocity: f64,
+    /// Cells the plume average was taken over.
+    pub plume_cells: usize,
+    /// Fastest cell-centred upward velocity in the column, m/s.
+    pub plume_peak_velocity: f64,
+    /// Distance of that peak from the body's axis, in m.
+    pub plume_peak_offset: f64,
+    /// Mean upward velocity over the outer band of the column at the height of
+    /// the peak, m/s; the return flow makes this negative.
+    pub plume_edge_velocity: f64,
+    /// Mean conjugate-gradient iterations per pressure projection.
+    pub mean_pressure_iterations: f64,
+    /// Largest conjugate-gradient iteration count in one projection.
+    pub max_pressure_iterations: usize,
+    /// Largest `|div v|` immediately after a projection, 1/s.
+    pub max_divergence: f64,
+    /// Largest residual slip on a face touching the body, m/s.
+    pub max_slip_speed: f64,
+}
+
 /// Oxygen figures from a reaction run.
 #[derive(Debug, Clone, Copy)]
 pub struct ReactionOutcome {
@@ -130,6 +161,7 @@ pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String
         Config::Thermal(config) => execute_thermal(config, step_cap),
         Config::Thermal3D(config) => execute_thermal3d(config, step_cap),
         Config::Flow(config) => execute_flow(config, step_cap),
+        Config::Flow3D(config) => execute_flow3d(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap),
     }
 }
@@ -160,6 +192,34 @@ pub(crate) fn clamp_coupled_dt(
     if max_acceleration.is_finite() && max_acceleration > 0.0 {
         let grid = flow.grid();
         let cell = grid.dx().min(grid.dy());
+        let speed = flow.velocity().max_speed();
+        let budget = 2.0 * max_acceleration * cfl.max_courant * cell;
+        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * max_acceleration);
+        limit = limit.min(accelerated);
+    }
+    Ok(limit)
+}
+
+/// The 3D twin of [`clamp_coupled_dt`]: the tighter of the 3D momentum,
+/// thermal and buoyant-acceleration stability limits.
+///
+/// # Errors
+///
+/// Returns a message when the request is not a positive finite number.
+pub(crate) fn clamp_coupled_dt3d(
+    flow: &IncompressibleFlow3D,
+    thermal: &AdvectionDiffusion3D,
+    cfl: &CflControl3D,
+    max_acceleration: f64,
+    requested: f64,
+) -> Result<f64, String> {
+    let mut limit = flow
+        .clamp_dt(cfl, requested)
+        .map_err(|error| format!("coupled time step rejected: {error}"))?;
+    limit = limit.min(cfl.stable_dt(thermal).unwrap_or(f64::INFINITY));
+    if max_acceleration.is_finite() && max_acceleration > 0.0 {
+        let grid = flow.grid();
+        let cell = grid.dx().min(grid.dy()).min(grid.dz());
         let speed = flow.velocity().max_speed();
         let budget = 2.0 * max_acceleration * cfl.max_courant * cell;
         let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * max_acceleration);
@@ -439,6 +499,7 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
             },
             max_pressure_iterations,
         }),
+        flow3d: None,
     })
 }
 
@@ -463,6 +524,143 @@ fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, S
         diffusivity.set_value(i, j, conductivity.value(ii, jj) / capacity.at(ii, jj));
     }
     (capacity, diffusivity)
+}
+
+/// Runs the coupled 3D thermal–flow configuration on the CPU by at most
+/// `step_cap` steps.
+fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let mut flow_config = FlowConfig3D::new(config.kinematic_viscosity)
+        .with_density(config.density)
+        .with_brinkman(config.brinkman)
+        .with_bounds(FlowBounds3D::no_slip())
+        .with_pressure_tolerance(1.0e-12);
+    if let Some(buoyancy) = config.buoyancy {
+        flow_config = flow_config.with_buoyancy(buoyancy);
+    }
+    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config)
+        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    if config.velocity != [0.0, 0.0, 0.0] {
+        let velocity = config.velocity;
+        flow.set_velocity_fn(|_, _, _| velocity);
+    }
+
+    let sphere = &config.sphere;
+    if sphere.is_empty() {
+        return Err(format!(
+            "the body covers no cell of the {}x{}x{} grid",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.nz()
+        ));
+    }
+
+    let mut temperature = config.temperature.clone();
+    let capacity = config.capacity.clone();
+    let diffusivity = config.diffusivity.clone();
+    let mut ledger = ConservationLedger3D::new();
+    ledger.begin_energy(&temperature, &capacity);
+
+    // The hottest cell drives the largest buoyant acceleration; the field only
+    // cools, so this bound stays valid for the whole run.
+    let max_acceleration = config
+        .buoyancy
+        .map(|buoyancy| {
+            let deviation = buoyancy.acceleration(temperature.max_abs());
+            deviation[0].hypot(deviation[1]).hypot(deviation[2])
+        })
+        .unwrap_or(0.0);
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+    let mut max_velocity: f64 = 0.0;
+    let mut max_divergence: f64 = 0.0;
+    let mut max_slip_speed: f64 = 0.0;
+    let mut max_pressure_iterations = 0usize;
+    let mut total_pressure_iterations = 0usize;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let pre_step_model = flow.thermal_model(capacity.field(), &diffusivity);
+        let dt = clamp_coupled_dt3d(
+            &flow,
+            &pre_step_model,
+            &config.cfl,
+            max_acceleration,
+            remaining,
+        )?;
+
+        let flow_step = flow
+            .step(&config.cfl, dt, Some(&temperature), Some(sphere))
+            .map_err(|error| format!("flow step failed: {error}"))?;
+
+        let model = flow.thermal_model(capacity.field(), &diffusivity);
+        let energy_step = temperature
+            .advance(&model, flow_step.dt)
+            .map_err(|error| format!("energy step failed: {error}"))?;
+        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
+        temperature = energy_step.state;
+
+        time = (time + flow_step.dt).min(horizon);
+        steps += 1;
+        max_courant = max_courant.max(flow_step.courant);
+        max_velocity = max_velocity.max(flow_step.max_speed);
+        max_divergence = max_divergence.max(flow_step.max_divergence);
+        max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
+        max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
+        total_pressure_iterations += flow_step.pressure_iterations;
+    }
+
+    let report = ledger.finish(None, Some((&temperature, &capacity)));
+    let conservation = ConservationReport {
+        mass_initial: config.mass,
+        mass_final: config.mass,
+        mass_in: 0.0,
+        mass_out: 0.0,
+        mass_drift: 0.0,
+        energy_initial: report.energy_initial,
+        energy_final: report.energy_final,
+        energy_in: report.energy_in,
+        energy_out: report.energy_out,
+        energy_drift: report.energy_drift,
+    };
+    let sphere_mean = mean_temperature3d(&temperature, sphere);
+    let water_mean = mean_temperature3d(&temperature, &sphere.complement());
+    let plume = plume_profile3d(&flow, sphere, config.sphere_centre, config.sphere_radius);
+
+    Ok(Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+        flow3d: Some(FlowOutcome3D {
+            max_velocity,
+            mean_upward_velocity: plume.mean,
+            plume_cells: plume.cells,
+            plume_peak_velocity: plume.peak,
+            plume_peak_offset: plume.peak_offset,
+            plume_edge_velocity: plume.edge,
+            max_divergence,
+            max_slip_speed,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_pressure_iterations as f64 / steps as f64
+            },
+            max_pressure_iterations,
+        }),
+    })
 }
 
 /// Vertical velocity in the column of fluid above the body.
@@ -548,6 +746,67 @@ fn plume_profile(
     }
 }
 
+/// Measures the 3D column of fluid above the body:
+/// `|x - x_c| < 2R`, `|z - z_c| < 2R` and `1R < y - y_c < 4R`, mirroring the
+/// 2D plume column and its return-flow edge band.
+fn plume_profile3d(
+    flow: &IncompressibleFlow3D,
+    sphere: &Region3D,
+    centre: [f64; 3],
+    radius: f64,
+) -> Plume {
+    let grid = flow.grid();
+    let mut sum = KahanSum::new();
+    let mut cells = 0usize;
+    let mut peak = f64::NEG_INFINITY;
+    let mut peak_offset = f64::NAN;
+    let mut peak_row = 0usize;
+    let mut samples: Vec<(usize, f64, f64)> = Vec::new();
+    for (i, j, k) in sphere.complement().cells() {
+        let [x, y, z] = grid.cell_center(i, j, k);
+        let planar = (x - centre[0]).hypot(z - centre[2]);
+        if planar >= 2.0 * radius || y <= centre[1] + radius || y >= centre[1] + 4.0 * radius {
+            continue;
+        }
+        let upward = 0.5
+            * (flow.velocity().y_at(i as isize, j as isize, k as isize)
+                + flow.velocity().y_at(i as isize, j as isize + 1, k as isize));
+        sum.add(upward);
+        cells += 1;
+        samples.push((j, planar, upward));
+        if upward > peak {
+            peak = upward;
+            peak_offset = planar;
+            peak_row = j;
+        }
+    }
+    // Incompressibility forces the return flow down around the rising core, so
+    // the outer band of the peak's own row must carry a downward mean.
+    let mut edge = KahanSum::new();
+    let mut edge_cells = 0usize;
+    for (j, offset, upward) in &samples {
+        if *j == peak_row && *offset >= 1.5 * radius {
+            edge.add(*upward);
+            edge_cells += 1;
+        }
+    }
+    Plume {
+        mean: if cells == 0 {
+            f64::NAN
+        } else {
+            sum.value() / cells as f64
+        },
+        cells,
+        peak,
+        peak_offset,
+        edge: if edge_cells == 0 {
+            f64::NAN
+        } else {
+            edge.value() / edge_cells as f64
+        },
+    }
+}
+
 fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
     let model =
         AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
@@ -597,6 +856,7 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
         elapsed: Duration::ZERO,
         reaction: None,
         flow: None,
+        flow3d: None,
     })
 }
 
@@ -665,6 +925,7 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         elapsed: Duration::ZERO,
         reaction: None,
         flow: None,
+        flow3d: None,
     })
 }
 
@@ -766,6 +1027,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
             warmup_steps,
         }),
         flow: None,
+        flow3d: None,
     })
 }
 
@@ -910,6 +1172,7 @@ impl fmt::Display for Report<'_> {
             Config::Thermal(config) => self.fmt_thermal(f, config),
             Config::Thermal3D(config) => self.fmt_thermal3d(f, config),
             Config::Flow(config) => self.fmt_flow(f, config),
+            Config::Flow3D(config) => self.fmt_flow3d(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
         }
     }
@@ -1048,6 +1311,73 @@ impl Report<'_> {
             f,
             "momentum residual: {:?} (worst, body + fluid, relative, per step)",
             flow.momentum_residual
+        )?;
+        writeln!(
+            f,
+            "mass drift: {:?} (relative {:?})",
+            conservation.mass_drift,
+            conservation.mass_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            conservation.energy_drift,
+            conservation.energy_drift_relative()
+        )?;
+        writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
+        writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
+    fn fmt_flow3d(&self, f: &mut fmt::Formatter<'_>, config: &FlowThermal3DConfig) -> fmt::Result {
+        let outcome = self.outcome;
+        let conservation = &outcome.conservation;
+        let flow = outcome.flow3d.expect("a coupled 3D run has flow figures");
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.nz(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "operator split: {FLOW_SPLIT}")?;
+        writeln!(f, "max velocity: {:?} m/s", flow.max_velocity)?;
+        writeln!(
+            f,
+            "mean upward velocity above sphere: {:?} m/s ({} cells; column mean over |x - x_c| < 2R, |z - z_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)",
+            flow.mean_upward_velocity, flow.plume_cells
+        )?;
+        writeln!(
+            f,
+            "peak upward velocity above sphere: {:?} m/s ({:.2} R off the axis)",
+            flow.plume_peak_velocity,
+            flow.plume_peak_offset / config.sphere_radius
+        )?;
+        writeln!(
+            f,
+            "return flow at the column edge: {:?} m/s (mean over |x - x_c|, |z - z_c| >= 1.5R at the peak's height)",
+            flow.plume_edge_velocity
+        )?;
+        writeln!(
+            f,
+            "pressure CG iterations per step: mean {:?}, max {}",
+            flow.mean_pressure_iterations, flow.max_pressure_iterations
+        )?;
+        writeln!(
+            f,
+            "max |div v| after projection: {:?} 1/s",
+            flow.max_divergence
+        )?;
+        writeln!(f, "max slip speed on body: {:?} m/s", flow.max_slip_speed)?;
+        writeln!(
+            f,
+            "body centre: ({:?}, {:?}, {:?}) m (held; rigid-body motion is not integrated in 3D)",
+            config.sphere_centre[0], config.sphere_centre[1], config.sphere_centre[2]
         )?;
         writeln!(
             f,
@@ -1288,6 +1618,83 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 config.grid.nx(),
                 config.grid.ny(),
                 json_number(config.grid.dx())
+            ));
+        }
+        Config::Flow3D(config) => {
+            let flow = outcome.flow3d.expect("a coupled 3D run has flow figures");
+            out.push_str(&format!(
+                "  \"mass_drift\": {},\n",
+                json_number(conservation.mass_drift)
+            ));
+            out.push_str(&format!(
+                "  \"mass_drift_relative\": {},\n",
+                json_number(conservation.mass_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift\": {},\n",
+                json_number(conservation.energy_drift)
+            ));
+            out.push_str(&format!(
+                "  \"energy_drift_relative\": {},\n",
+                json_number(conservation.energy_drift_relative())
+            ));
+            out.push_str(&format!(
+                "  \"sphere_mean_temperature\": {},\n",
+                json_number(outcome.sphere_mean)
+            ));
+            out.push_str(&format!(
+                "  \"water_mean_temperature\": {},\n",
+                json_number(outcome.water_mean)
+            ));
+            out.push_str(&format!(
+                "  \"max_velocity\": {},\n",
+                json_number(flow.max_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"mean_upward_velocity_above_sphere\": {},\n",
+                json_number(flow.mean_upward_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"peak_upward_velocity_above_sphere\": {},\n",
+                json_number(flow.plume_peak_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"peak_upward_velocity_offset\": {},\n",
+                json_number(flow.plume_peak_offset)
+            ));
+            out.push_str(&format!(
+                "  \"return_flow_at_column_edge\": {},\n",
+                json_number(flow.plume_edge_velocity)
+            ));
+            out.push_str(&format!("  \"plume_cells\": {},\n", flow.plume_cells));
+            out.push_str(&format!(
+                "  \"pressure_iterations_mean\": {},\n",
+                json_number(flow.mean_pressure_iterations)
+            ));
+            out.push_str(&format!(
+                "  \"pressure_iterations_max\": {},\n",
+                flow.max_pressure_iterations
+            ));
+            out.push_str(&format!(
+                "  \"max_divergence\": {},\n",
+                json_number(flow.max_divergence)
+            ));
+            out.push_str(&format!(
+                "  \"max_slip_speed\": {},\n",
+                json_number(flow.max_slip_speed)
+            ));
+            out.push_str(&format!(
+                "  \"operator_split\": {},\n",
+                json_string(FLOW_SPLIT)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                config.grid.nz(),
+                json_number(config.grid.dx()),
+                json_number(config.grid.dy()),
+                json_number(config.grid.dz())
             ));
         }
         Config::Reaction(config) => {

@@ -127,6 +127,7 @@ pub fn execute_gpu(
         elapsed: Duration::ZERO,
         reaction: None,
         flow: None,
+        flow3d: None,
     })
 }
 
