@@ -496,6 +496,89 @@ upwind and second-order upwind, so the CLI should pass the same scheme it
 passes to the CPU reference. That wiring is a `physis-cli` change outside this
 worktree's scope.
 
+## 2D pressure projection: coarse-grid V-cycle
+
+The 2D projection's Jacobi-PCG iterations grew roughly linearly with the grid
+(256 cold iterations at 64², 1280 at 256², and the 512² solve did not reach
+`1e-11` in 25,000 iterations). `PressureProjection` now wraps the same masked
+five-point operator in the geometric V-cycle the 3D projection uses:
+
+- On each visit to a level, `smooth_x` applies four damped-Jacobi sweeps
+  (`ω = 0.8`) before and after the coarse correction, with the same Kahan
+  compensation as the CG iterate.
+- `restrict_residual` averages the residual `b - A x` over each coarse cell's
+  four children and writes the coarse right-hand side. Both the fine and
+  coarse levels use the masked five-point Laplacian; a coarse cell is fluid
+  when any child is fluid, and its spacing is `2h`.
+- The coarsest level (2 cells side when the dimensions are even) is solved
+  with the existing Jacobi-PCG kernels: `rhs_sum_partial`, `mean_finalize`,
+  `center_rhs_partial`, `bnorm_finalize`, `restart_*`, `apply_*`, `update_*`,
+  `direction` and `gauge_*`.
+- `prolongate_add` adds the piecewise-constant coarse correction back and
+  `clear_x` resets coarse corrections between cycles.
+- The outer loop checks the exact fine residual `b - A x` against the unchanged
+  `1e-11` relative tolerance (two V-cycles per host sync). A residual plateau
+  is treated as the double-single precision floor: the exact residual of the
+  iterate matches an `f64` recomputation, and the floor scales with the grid
+  the way the 3D V-cycle's does. `ProjectionConfig::with_coarse_correction(false)`
+  runs the Jacobi-PCG recurrence alone for comparison; grids without a coarse
+  hierarchy also fall back to it.
+
+`iterations` in `PressureSolution` / `ProjectionOutcome` now counts V-cycles
+when the correction is enabled and Jacobi-PCG iterations otherwise.
+
+### Agreement
+
+`crates/physis-gpu/tests/projection_coarse.rs` compares coarse-on and
+coarse-off solves of the same 48² body-in-fluid problem (cold solve,
+`dt = 1e-3`, tolerance `1e-11`):
+
+| Check | Result |
+| --- | --- |
+| Iterations, coarse vs Jacobi-only | **22 vs 256** |
+| Pressure max relative difference | **1.60e-12** |
+| Velocity max relative difference | **7.40e-11** |
+| Post-projection `max abs(div u)` | **1.18e-11 1/s** |
+
+The existing `projection` agreement tests pass unchanged at 64² body-in-fluid
+(20 V-cycles vs the CPU IC(0)'s 152 iterations; pressure / velocity /
+divergence `1.89e-12 / 9.65e-11 / 2.09e-11`), warm-started 64² (16 vs 134
+iterations) and periodic 32² (6 vs 43 iterations).
+
+### Measured before/after
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Same body-in-fluid fixture as the 48² test (disk `r = 0.14`,
+`dt = 1e-3`, tolerance `1e-11`), cold solve, best of three; the CPU column is
+`physis-discir`'s IC(0) `project_velocity` on the same predictor. The 256² and
+512² V-cycle stops on its precision plateau (residual `~3e-11` / `~1e-10`)
+just as the 3D V-cycle does; the Jacobi-only 512² solve did not converge to
+`1e-11` within the 25,000-iteration budget.
+
+| Grid | Solver | Iterations | Wall clock |
+| --- | --- | --- | --- |
+| 256² | Jacobi-only | 1280 | 0.22 s |
+| 256² | V-cycle | **26–36** | **0.10–0.12 s** |
+| 256² | CPU IC(0) | 848 | — |
+| 512² | Jacobi-only | 25000 (budget) | 4.2–4.7 s |
+| 512² | V-cycle | **34–48** | **0.13–0.19 s** |
+| 512² | CPU IC(0) | 3587 | — |
+
+At 256² the 1280 → ~30-cycle cut is only a ~2× wall-clock win because each
+V-cycle is dispatch-bound on the coarse levels; at 512² the Jacobi-only solve
+does not converge in budget, so the V-cycle is 25× faster and cuts iterations
+by over 500×.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test projection_coarse -- --nocapture
+cargo test -p physis-gpu --test projection -- --nocapture
+cargo test -p physis-gpu
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p xtask -- bench --check
+```
+
 ## 3D pressure projection
 
 `physis-discir`'s 3D flow (`crates/physis-discir/src/flow3d.rs`) projected on
