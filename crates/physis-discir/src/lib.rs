@@ -59,6 +59,7 @@ pub mod grid3d;
 pub mod kahan;
 pub mod material;
 pub mod tiled;
+pub mod tiled3d;
 pub mod timestep;
 
 pub use advection3d::{
