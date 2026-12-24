@@ -182,9 +182,11 @@ module as the 2D path with three-dimensional types: one `Volume3D` box and
 `adaptive` range, one `RigidBody<Material>` with a `Sphere3D` and a `pos`
 (`vel`/`omega` are dropped, `lower.rs:1952`), scalar temperature fields on the
 fluid and the body, one energy law per phase, a temperature-continuity couple,
-and the same `solve` setting. It lowers to a cell-centred `Grid3D` and a
-conduction-only step: a momentum law and the velocity field become notes, and
-the `Sphere3D` becomes a `Region3D` mask.
+and the same `solve` setting. It lowers to a cell-centred `Grid3D`. Above the
+coupled solver's 64,000-cell budget (including the default 80×80×80 grid) a
+momentum law and the velocity field become notes and the step is
+conduction-only; a coarser grid within the budget takes the CPU 3D coupled
+flow path. The `Sphere3D` becomes a `Region3D` mask.
 
 The grid is built by `choose_grid3d` (`lower.rs:1785`) with the same
 coarsest-adaptive-first rule, but the target is `BODY_CELLS_3D_ACROSS = 4`
@@ -396,10 +398,11 @@ and reports `backend: cpu (mpm)`.
 
 ## Stage 4b: `physis-gpu` — thermal and reaction diffusion on Metal
 
-`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has three entry points.
+`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has four entry points.
 `execute_gpu` handles `Config::Thermal`: it copies the lowered state into the
 haloed GPU grid, builds a `TransportModel`, computes the energy baseline and
-loops over `DsTransportSolver::step`. `execute_coupled` handles `Config::Flow`:
+loops over `DsTransportSolver::step`. `execute_gpu_3d` handles
+`Config::Thermal3D` with the 3D double-single transport solver. `execute_coupled` handles `Config::Flow`:
 it plugs a `CoupledGpu` energy step into `simulate::execute_coupled`. The
 momentum prediction and Brinkman penalization are host steps; the pressure
 projection runs on the device when the grid has at least **65,536 cells**
@@ -430,13 +433,14 @@ against 655 s over the full tissue horizon), despite the one host readback per
 step, and agrees with it to **1.5e-8** relative in penetration depth and in
 supplied and consumed O₂.
 
-`main.rs` resolves `auto` or `gpu` to the device for both 2D thermal paths when
-an adapter is present; `auto` falls back to the CPU without one and an explicit
-`gpu` exits 3. For a reaction run it resolves to the device only when the grid
-has at least 65,536 cells and the wall is finite-permeability; otherwise the
-run stays on the host and a note says why. `Config::Thermal3D` and
-`Config::Mpm` stay on the CPU with a printed note because there are no 3D or
-MPM kernels. A copy of `hot_sphere_2d.phys` with the
+`main.rs` resolves `auto` or `gpu` to the device for the 2D thermal paths and
+the 3D conduction path when an adapter is present; `auto` falls back to the
+CPU without one and an explicit `gpu` exits 3. For a reaction run it resolves
+to the device only when the grid has at least 65,536 cells and the wall is
+finite-permeability; otherwise the run stays on the host and a note says why.
+The 3D coupled thermal–flow path and `Config::Mpm` stay on the CPU with a
+printed note: the 3D coupled path has no device pressure projection yet and
+there are no MPM kernels. A copy of `hot_sphere_2d.phys` with the
 `FluidMomentum` law removed still reaches the uniform-velocity path: the run
 reports `grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu`
 reports `backend: gpu (metal)` and an energy residual of
@@ -667,8 +671,10 @@ faster (and 25.8× faster at 512²) than the mixed path.
 
 Each row was checked in the code, not in an ADR or the README. Momentum is no
 longer a gap in 2D: a momentum law now lowers to `Config::Flow` and the CLI
-integrates it, so the old "never constructed by the CLI" row is gone. In 3D
-momentum is still a note, because the 3D reference solve is conduction only.
+integrates it, so the old "never constructed by the CLI" row is gone. In 3D a
+momentum law lowers to `Config::Flow3D` and runs on the CPU when the grid is
+within the coupled solver's 64,000-cell budget; above that budget it is a note
+and the run is conduction only.
 
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
@@ -680,7 +686,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Finite-permeability wall in the CLI reaction path | `physis_reaction::Wall` and `bridge::Wall` | The CLI integrates `J = p (c_blood - c_wall)` per boundary face; an undeclared permeability is the `p → ∞` fixed-concentration limit | The wall note in every tissue run states the integrated `p` and `c_blood`; `acceptance.rs::tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit` |
 | Reaction GPU host steps | `physis-gpu` runs the zero-velocity diffusion step at ≥ 65,536 cells; the capillary wall exchange, implicit Michaelis–Menten uptake and conservation ledger stay on the host | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the device diffusion route pays one host readback per step for the uptake and ledger | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` compares the forced-device run with the CPU reference; a `--grid 256 --backend gpu` run prints the device note |
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
-| 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
+| 3D coupled flow on the GPU | `physis-discir` has `IncompressibleFlow3D`; the CLI lowers a coarse 3D momentum law to `Config::Flow3D` and `physis-gpu` has the 3D thermal transport plus a library `PressureProjection3D` | 3D coupled flow runs on the CPU only: the CLI does not wire `PressureProjection3D`, so a `--backend gpu` request keeps the CPU solve and says why | `rg -n PressureProjection3D crates/physis-cli` → no matches; `--grid 16 --backend gpu` prints "device pressure projection is not implemented in 3D yet" and `backend: cpu`; `--grid 80` is above the 64,000-cell budget and prints "momentum is not integrated in the 3D reference solve" |
 
 The same evidence says `physis-io` export and `physis-scale` zoom are
 crate-level features: neither crate is a dependency of `physis-cli`.
@@ -692,7 +698,7 @@ reaction lowerings.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 591 passed, 0 failed | `cargo test --workspace` (below) |
+| Workspace tests | 660 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -704,6 +710,8 @@ reaction lowerings.
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
+| 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
+| 3D GPU speed at 96³ | 0.091 s GPU against 0.340 s CPU (release) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
 | MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys --backend cpu` |
@@ -725,7 +733,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 591 failed 0
+passed 660 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
@@ -784,13 +792,26 @@ sphere mean temperature: 598.3089873403553 K
 water mean temperature: 293.15009736380546 K
 ```
 
-With `--backend gpu` the 3D run notes that there is no 3D device path and
-stays on the CPU; the rest of the report is identical:
+With `--backend gpu` the 3D conduction thermal step runs on the Metal device,
+agreeing with the CPU sphere mean to `4.8e-15` relative and keeping the
+relative energy drift at `3.9e-16`; at 96³ the GPU run takes 0.091 s against
+0.340 s for the CPU (release). A 3D *coupled flow* run stays on the CPU
+because device pressure projection is not implemented in 3D yet. The GPU
+report's stable lines:
+
+<!-- architecture-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
-$ ./target/debug/physis run examples/hot_sphere_3d.phys --backend gpu 2>&1 | rg '^note: there is no 3D|^backend:'
-note: there is no 3D GPU path; the 3D thermal solve runs on the CPU backend
-backend: cpu
+note: the 3D thermal step runs on the device (512000 cells, at or above the 65536 cell threshold); the 3D coupled thermal–flow path stays on the CPU because device pressure projection is not implemented in 3D yet
+grid: 80 x 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
+sphere mean temperature: 598.3089873403524 K
+water mean temperature: 293.15009736380557 K
 ```
 
 The `SoftVolume3D` capillary example checks but does not lower:

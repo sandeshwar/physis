@@ -17,9 +17,10 @@ The short version of the current state:
   `couple`/`solve` interfaces.
 - `physis run` lowers the supported subset onto the numerical solvers in
   `physis-discir`, `physis-mpm` and `physis-reaction` and prints a run report:
-  a coupled incompressible-flow and thermal path when a 2D module declares a
-  momentum law, a conduction-only thermal path otherwise (2D, or 3D for a
-  `Volume3D` domain), a reaction–diffusion path when it declares a `reaction`,
+  a coupled incompressible-flow and thermal path when a module declares a
+  momentum law (2D, or 3D within the coupled solver's 64,000-cell budget), a
+  conduction-only thermal path otherwise (including 3D above that budget), a
+  reaction–diffusion path when it declares a `reaction`,
   or a material-point (MPM) path when it declares a `SoftBody<Material>`. The
   hot-sphere, conduction, tissue, 3D and soft-block examples run end to end;
   `capillary_o2.phys` checks but is not lowered because its `SoftVolume3D`
@@ -28,18 +29,18 @@ The short version of the current state:
   decomposition. Coupled, 3D and reaction runs reject the flag with exit code
   `2` and an error naming the lowering; the flag also requires two brick counts
   that divide the grid evenly.
-- The Metal step in `physis-gpu` runs the 2D thermal step with
-  `--backend gpu`, both in the coupled flow path and in the conduction-only
-  path; a coupled run also puts the pressure projection on the device at
-  65,536 cells or more and keeps it on the host below, stating which in a
-  note. A reaction run puts its diffusion step on the device at 65,536 cells
-  or more and keeps it on the host below with a note; the capillary wall
+- The Metal step in `physis-gpu` runs the thermal step with
+  `--backend gpu`: the 2D coupled and conduction-only paths and the 3D
+  conduction path; a coupled 2D run also puts the pressure projection on the
+  device at 65,536 cells or more and keeps it on the host below, stating which
+  in a note. A reaction run puts its diffusion step on the device at 65,536
+  cells or more and keeps it on the host below with a note; the capillary wall
   exchange, Michaelis–Menten uptake and conservation ledger stay on the host
-  with one readback per step. Momentum prediction and the 3D path stay on the
-  CPU. The reaction kinetics, spatial SSA and bridge in `physis-reaction` are
-  implemented and tested; `physis run` uses the Michaelis–Menten network and
-  integrates the declared finite-permeability wall (an undeclared permeability
-  is the fixed-concentration `p → ∞` limit).
+  with one readback per step. Momentum prediction and the 3D coupled flow path
+  stay on the CPU. The reaction kinetics, spatial SSA and bridge in
+  `physis-reaction` are implemented and tested; `physis run` uses the
+  Michaelis–Menten network and integrates the declared finite-permeability wall
+  (an undeclared permeability is the fixed-concentration `p → ∞` limit).
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
 ## Module structure
@@ -898,11 +899,14 @@ cover.
   distance are reported. A body without `gravity` is held at its initial
   position; rotation is not integrated either way. Without a momentum law the
   run is conduction-only with a fixed initial velocity. A `Volume3D` domain
-  instead takes the 3D conduction path: one `Volume3D` box, one `Sphere3D`
-  rigid body, the same fluid/solid thermal laws and couple, on a cell-centred
-  `Grid3D`. That path integrates heat conduction only — a momentum law and the
-  velocity field are notes, so there is no 3D flow, buoyancy, advection or body
-  motion. A single `reaction` declaration selects the reaction–diffusion path
+  instead takes the 3D path: one `Volume3D` box, one `Sphere3D` rigid body, the
+  same fluid/solid thermal laws and couple, on a cell-centred `Grid3D`. A
+  momentum law within the coupled solver's 64,000-cell budget lowers to the CPU
+  3D coupled flow path; above that budget (including the default 80³ example
+  grid) the run stays conduction-only and the momentum law and velocity field
+  are notes. The 3D coupled path keeps its pressure projection on the CPU and
+  integrates no body motion. A single `reaction` declaration selects the
+  reaction–diffusion path
   instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
   substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
   concentration. `--grid`, `--steps` and `--json` apply to all paths (for the
@@ -939,9 +943,11 @@ cover.
   exchange, implicit Michaelis–Menten uptake and conservation ledger stay on
   the host with one readback per step, and a fixed-concentration wall stays
   entirely on the host. At 256² the device run is 1.32× faster than the CPU
-  reference (495 s against 655 s) and agrees to `1.5e-8` relative. The 3D path
-  stays on the CPU; with an adapter present, `--backend gpu` on it prints a
-  note and keeps the CPU solver. See
+  reference (495 s against 655 s) and agrees to `1.5e-8` relative. The 3D
+  conduction thermal step also runs on the device at 65,536 cells or more,
+  agreeing with the CPU sphere mean to `4.8e-15` relative with a `3.9e-16`
+  relative energy drift; the 3D coupled flow path stays on the CPU and prints
+  a note because device pressure projection is not implemented in 3D yet. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability

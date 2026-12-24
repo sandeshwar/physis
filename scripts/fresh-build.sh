@@ -285,10 +285,10 @@ extract_text_block "$WORK/examples/README.md" "<!-- examples-reaction-run-output
     "$TMPROOT/reaction-run.txt"
 require_documented_lines "examples reaction run" "$TMPROOT/reaction-run.txt"
 
-stage "quickstart: reaction --backend gpu stays on the CPU" \
+stage "quickstart: reaction --backend gpu keeps diffusion on the host" \
     "$BIN" run examples/tissue_oxygen_2d.phys --backend gpu
 require_line "reaction --backend gpu" \
-    "the GPU backend covers the thermal step only; the reaction solve continues on the CPU backend"
+    "the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins"
 
 stage "quickstart: hot-sphere --steps 1" \
     "$BIN" run examples/hot_sphere_2d.phys --backend cpu --steps 1
@@ -338,8 +338,22 @@ elif [ "$STAGE_STATUS" -ne 0 ]; then
     fail_stage "hot-sphere --backend gpu" 0 "$STAGE_STATUS" \
         "$BIN run examples/hot_sphere_2d.phys --backend gpu --steps 1"
 else
+    require_line "hot-sphere --backend gpu" "backend: gpu (metal)"
     require_line "hot-sphere --backend gpu" \
-        "the coupled thermal–flow solve continues on the CPU backend"
+        "the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins"
+fi
+
+try_stage "quickstart: 3D hot-sphere --backend gpu" \
+    "$BIN" run examples/hot_sphere_3d.phys --backend gpu --steps 1
+if [ "$STAGE_STATUS" -eq 3 ]; then
+    require_line "3D hot-sphere --backend gpu" "no usable GPU adapter"
+    skip "3D hot-sphere --backend gpu" "no Metal adapter (exit 3)"
+elif [ "$STAGE_STATUS" -ne 0 ]; then
+    fail_stage "3D hot-sphere --backend gpu" 0 "$STAGE_STATUS" \
+        "$BIN run examples/hot_sphere_3d.phys --backend gpu --steps 1"
+else
+    require_line "3D hot-sphere --backend gpu" "backend: gpu (metal)"
+    require_line "3D hot-sphere --backend gpu" "the 3D thermal step runs on the device"
 fi
 
 # --- optional host paths ---------------------------------------------------

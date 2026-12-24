@@ -22,14 +22,14 @@ Status vocabulary:
 `scripts/check-claims.sh` covers the **verified** subset that has a cheap,
 deterministic, printed reproduction. Stale claims are deliberately not in the
 script until the docs owner corrects the source text. `docs/language-reference.md`
-contains language-spec and example-input literals but no measured performance or
-accuracy claims, so it has no rows.
+has no separate rows: its 3D GPU figures mirror the README and architecture
+claims pinned by the docs-snippet tests.
 
 ## Totals
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 157 | 0 | 30 | 23 | 210 |
+| 159 | 0 | 30 | 25 | 214 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ accuracy claims, so it has no rows.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `591` | `cargo test --workspace` prints `passed 591 failed 0`; `cargo test --workspace -- --list` lists 591 tests (566 library/integration + 25 doctests) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `660` | `cargo test --workspace` prints `passed 660 failed 0`; `cargo test --workspace -- --list` lists 660 tests (632 library/integration + 28 doctests) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -66,6 +66,8 @@ accuracy claims, so it has no rows.
 | R29 | Reaction diffusion device threshold and small-grid host note | `961` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note at 961 cells; `DEVICE_DIFFUSION_MIN_CELLS` is 65,536; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | R30 | Reaction GPU vs CPU at 256²: 1.32× faster, 495 s against 655 s (release) | `1.32` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | R31 | Reaction GPU agreement with CPU at 256² (depth, supplied, consumed) | `1.5e-8` | same `--grid 256` runs in `--json`: depth relative 1.49e-8, supplied and consumed 1.43e-8; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` bounds the forced-device example at 1e-6 | verified |
+| R32 | 3D conduction GPU path: `backend: gpu (metal)`, sphere 598.3089873403524 K, water 293.15009736380557 K, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement at sphere mean | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu` prints these lines; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
+| R33 | 3D GPU speed at 96³: 0.091 s GPU against 0.340 s CPU | `0.091` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
 
 ## docs/benchmarks.md
 
@@ -277,7 +279,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `591` | `cargo test --workspace` prints `passed 591 failed 0`; `cargo test --workspace -- --list` lists 591 tests | verified |
+| A01 | Workspace tests passed | `660` | `cargo test --workspace` prints `passed 660 failed 0`; `cargo test --workspace -- --list` lists 660 tests (632 library/integration + 28 doctests) | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -300,6 +302,8 @@ accuracy claims, so it has no rows.
 | A21 | Tiled conduction run: 128×128, 3 steps, 16 bricks, 30 skipped brick-steps, zero energy drift | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; pinned in `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
 | A22 | Reaction diffusion threshold: device at ≥ 65,536 cells, host note at 961 cells | `65536` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note, `--grid 256 --backend gpu` prints the device note; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | A23 | Reaction GPU 256² result: 196,738 warm-up + 11,651 steps, 495 s vs 655 s (1.32×), agreement 1.5e-8 | `495` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
+| A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
+| A25 | 3D GPU speed at 96³: 0.091 s GPU against 0.340 s CPU | `0.091` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
@@ -312,7 +316,8 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
   architecture A12/A13).
 - GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 41–68×
   range is the coupled thermal step alone and G30/G31 compare the device
-  projection against the mixed path end to end).
+  projection against the mixed path end to end) and the 96³ 3D GPU/CPU wall
+  times (R33, A25).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18), reaction solver
   costs (ADR 0008 K09), and the 256² reaction CPU/GPU wall times (R30, A23).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).
