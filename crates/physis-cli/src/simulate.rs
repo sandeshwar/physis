@@ -9,7 +9,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use physis_discir::flow::{FlowBounds, FlowConfig, IncompressibleFlow, RigidBody2D};
+use physis_discir::flow::{FlowBounds, FlowConfig, FlowStep, IncompressibleFlow, RigidBody2D};
 use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, CflControl3D,
@@ -235,9 +235,9 @@ pub(crate) fn clamp_coupled_dt3d(
 
 /// The energy-equation backend of the coupled thermal–flow loop.
 ///
-/// Momentum prediction, Brinkman penalization and the pressure projection stay
-/// on the CPU reference solver; only the temperature step is pluggable so the
-/// GPU path can reuse the same loop, step clamp and body bookkeeping.
+/// The momentum step is pluggable through [`CoupledFlow`]; the energy step is
+/// pluggable here so the GPU path can reuse the same loop, step clamp, body
+/// bookkeeping and conservation ledger.
 pub(crate) trait CoupledThermal {
     /// Backend label printed in the report, e.g. `cpu` or `gpu (metal)`.
     fn backend(&self) -> String;
@@ -263,6 +263,45 @@ pub(crate) trait CoupledThermal {
     ) -> Result<(), String>;
     /// The conservation record for the run so far.
     fn conservation(&mut self, capacity: &HeatCapacity) -> Result<ConservationReport, String>;
+}
+
+/// The momentum-step backend of the coupled thermal–flow loop.
+///
+/// The reference path runs [`IncompressibleFlow::step`] on the host, which
+/// predicts and projects with the IC(0) pressure solve. The GPU path splits
+/// the same step into [`IncompressibleFlow::predict_velocity`], a device
+/// [`physis_gpu::PressureProjection`] and the velocity update, so the coupled
+/// loop itself — step clamp, body bookkeeping and energy ledger — is shared.
+pub(crate) trait CoupledFlow {
+    /// Advances the momentum equations by one projected step and reports the
+    /// same diagnostics a host [`IncompressibleFlow::step`] would.
+    fn advance(
+        &mut self,
+        flow: &mut IncompressibleFlow,
+        cfl: &CflControl,
+        dt: f64,
+        temperature: &Scalar2D,
+        region: &Region,
+        pivot: [f64; 2],
+    ) -> Result<FlowStep, String>;
+}
+
+/// The host momentum step: prediction and IC(0) pressure projection together.
+pub(crate) struct HostFlow;
+
+impl CoupledFlow for HostFlow {
+    fn advance(
+        &mut self,
+        flow: &mut IncompressibleFlow,
+        cfl: &CflControl,
+        dt: f64,
+        temperature: &Scalar2D,
+        region: &Region,
+        _pivot: [f64; 2],
+    ) -> Result<FlowStep, String> {
+        flow.step(cfl, dt, Some(temperature), Some(region))
+            .map_err(|error| format!("flow step failed: {error}"))
+    }
 }
 
 /// The CPU reference energy step and its running conservation ledger.
@@ -332,20 +371,26 @@ impl CoupledThermal for CpuThermal {
 fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
     let temperature = config.temperature.clone();
     let capacity = config.capacity.clone();
-    execute_coupled(config, step_cap, move |_, _, _, _| {
-        Ok(CpuThermal::new(temperature.clone(), &capacity))
-    })
+    execute_coupled(
+        config,
+        step_cap,
+        move |_, _, _, _| Ok(CpuThermal::new(temperature.clone(), &capacity)),
+        HostFlow,
+    )
 }
 
-/// Runs the coupled thermal–flow configuration with a pluggable energy step.
-pub(crate) fn execute_coupled<T, F>(
+/// Runs the coupled thermal–flow configuration with a pluggable momentum step
+/// and a pluggable energy step.
+pub(crate) fn execute_coupled<T, F, S>(
     config: &FlowThermalConfig,
     step_cap: Option<u32>,
     make_thermal: F,
+    mut flow_stepper: S,
 ) -> Result<Outcome, String>
 where
     T: CoupledThermal,
     F: FnOnce(&IncompressibleFlow, &HeatCapacity, &Scalar2D, &Region) -> Result<T, String>,
+    S: CoupledFlow,
 {
     let mut flow_config = FlowConfig::new(config.kinematic_viscosity)
         .with_density(config.density)
@@ -461,9 +506,14 @@ where
         let body_angular_before = carried_inertia * body.angular_velocity;
         let region_before = region.clone();
 
-        let flow_step = flow
-            .step(&config.cfl, dt, Some(thermal.temperature()), Some(&region))
-            .map_err(|error| format!("flow step failed: {error}"))?;
+        let flow_step = flow_stepper.advance(
+            &mut flow,
+            &config.cfl,
+            dt,
+            thermal.temperature(),
+            &region,
+            body.centre,
+        )?;
 
         thermal.advance(&flow, &capacity, &diffusivity, flow_step.dt)?;
 

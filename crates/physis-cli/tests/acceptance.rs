@@ -760,6 +760,67 @@ fn has_adapter() -> bool {
 }
 
 #[test]
+fn gpu_device_projection_matches_the_cpu_at_256() {
+    if !has_adapter() {
+        eprintln!("skipping gpu_device_projection_matches_the_cpu_at_256: no adapter");
+        return;
+    }
+
+    // Above the threshold the coupled run projects on the device.
+    let gpu = run_example(&["--backend", "gpu", "--grid", "256", "--steps", "2"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the 256x256 device run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("pressure projection runs on the device"),
+        "the 256x256 run must name the device projection:\n{}",
+        stderr(&gpu)
+    );
+
+    let cpu = run_example(&["--backend", "cpu", "--grid", "256", "--steps", "2"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the CPU reference run must succeed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    let gpu_report = stdout(&gpu);
+    let cpu_report = stdout(&cpu);
+    for key in [
+        "sphere mean temperature:",
+        "water mean temperature:",
+        "mean upward velocity above sphere:",
+        "peak upward velocity above sphere:",
+        "return flow at the column edge:",
+    ] {
+        let gpu_value = value_after(&gpu_report, key);
+        let cpu_value = value_after(&cpu_report, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+
+    // The 80x80 example stays on the host projection and says so.
+    let small = run_example(&["--backend", "gpu", "--steps", "1"]);
+    assert_eq!(
+        small.status.code(),
+        Some(0),
+        "the small GPU run must succeed:\nstderr:\n{}",
+        stderr(&small)
+    );
+    assert!(
+        stderr(&small).contains("keeps the pressure projection on the host"),
+        "the 80x80 run must explain why it stays on the host:\n{}",
+        stderr(&small)
+    );
+}
+
+#[test]
 fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
     if !has_adapter() {
         eprintln!("skipping gpu_backend_runs_the_example_and_agrees_with_the_cpu: no adapter");
