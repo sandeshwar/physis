@@ -727,6 +727,93 @@ fn tissue_oxygen_json_carries_depth_and_conservation() {
         json_number(&body, "o2_supplied") > 0.0 && json_number(&body, "o2_consumed") > 0.0,
         "JSON carries supplied and consumed oxygen:\n{body}"
     );
+    let wall_flux = json_number(&body, "o2_wall_flux");
+    assert_eq!(
+        wall_flux,
+        quantity_after(&report, "O2 wall flux:"),
+        "JSON and text wall fluxes agree"
+    );
+    assert!(wall_flux > 0.0, "the wall flux must be positive:\n{body}");
+}
+
+fn tissue_with_declaration(declaration: &str) -> String {
+    let source = fs::read_to_string(tissue_example()).expect("the example is readable");
+    let declared = "let permeability : Scalar<m/s> = 5.0e-3<m/s>";
+    assert!(
+        source.contains(declared),
+        "the example's permeability changed"
+    );
+    source.replace(declared, declaration)
+}
+
+fn run_tissue_source(source: &str, extra: &[&str]) -> Output {
+    let fixture = TempPhys::new(source);
+    fixture.run_with(extra)
+}
+
+#[test]
+fn tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit() {
+    let base = run_tissue_source(
+        &tissue_with_declaration("let permeability : Scalar<m/s> = 5.0e-3<m/s>"),
+        &["--json"],
+    );
+    assert_eq!(base.status.code(), Some(0), "{}", stderr(&base));
+    let base_body = stdout(&base);
+    let base_flux = json_number(&base_body, "o2_wall_flux");
+
+    let low = run_tissue_source(
+        &tissue_with_declaration("let permeability : Scalar<m/s> = 5.0e-4<m/s>"),
+        &["--json"],
+    );
+    assert_eq!(low.status.code(), Some(0), "{}", stderr(&low));
+    let low_flux = json_number(&stdout(&low), "o2_wall_flux");
+
+    let high = run_tissue_source(
+        &tissue_with_declaration("let permeability : Scalar<m/s> = 5.0e-2<m/s>"),
+        &["--json"],
+    );
+    assert_eq!(high.status.code(), Some(0), "{}", stderr(&high));
+    let high_flux = json_number(&stdout(&high), "o2_wall_flux");
+
+    assert!(
+        low_flux < base_flux && base_flux < high_flux,
+        "wall flux must increase monotonically with permeability: \
+         0.1x={low_flux:e}, 1x={base_flux:e}, 10x={high_flux:e}"
+    );
+    eprintln!("wall flux: p*0.1={low_flux:e}, p={base_flux:e}, p*10={high_flux:e} mol/(m² s)");
+
+    let large = run_tissue_source(
+        &tissue_with_declaration("let permeability : Scalar<m/s> = 1.0e3<m/s>"),
+        &["--json"],
+    );
+    assert_eq!(large.status.code(), Some(0), "{}", stderr(&large));
+    let large_depth = json_number(&stdout(&large), "penetration_depth");
+
+    // The `p -> infinity` limit is today's fixed-concentration face condition:
+    // omit the permeability so the couple falls back to the Dirichlet reservoir.
+    let fixed = fs::read_to_string(tissue_example()).expect("the example is readable");
+    let fixed_source = fixed.replace("    let permeability : Scalar<m/s> = 5.0e-3<m/s>\n", "");
+    assert_ne!(
+        fixed_source, fixed,
+        "the example no longer declares `permeability`"
+    );
+    let fixed_run = run_tissue_source(&fixed_source, &["--json"]);
+    assert_eq!(fixed_run.status.code(), Some(0), "{}", stderr(&fixed_run));
+    let fixed_json = stdout(&fixed_run);
+    let fixed_depth = json_number(&fixed_json, "penetration_depth");
+
+    let gap = (large_depth - fixed_depth).abs() / fixed_depth;
+    eprintln!(
+        "large-permeability depth {large_depth:e} m vs fixed-concentration {fixed_depth:e} m \
+         (gap {:.3}%)",
+        100.0 * gap
+    );
+    assert!(
+        gap < 0.01,
+        "large permeability must recover the fixed-concentration depth within 1%: \
+         {large_depth:e} m vs {fixed_depth:e} m ({:.3}%)",
+        100.0 * gap
+    );
 }
 
 #[test]

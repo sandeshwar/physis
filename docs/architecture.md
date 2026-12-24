@@ -735,24 +735,24 @@ The reaction run:
 <!-- architecture-reaction-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-note: couple `CapillaryWall`: the permeable wall is realised as a fixed-concentration reservoir (the infinite-permeability limit) held at `0.01` on the x = 0 face; a finite permeability is not integrated
+note: couple `CapillaryWall`: the permeable wall is integrated as `J = p (c_blood - c_wall)` per boundary face with p = 0.005 m/s and c_blood = 0.01 mol/m³ on the x = 0 face
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
 note: products of `AerobicRespiration` (CO2, H2O, ATP) are not tracked by the reference solve
-note: couple `CapillaryWall`: the declared permeability 0.005 m/s only sets the reservoir; the wall concentration is fixed
 note: target: the reference CPU solve ignores the accelerator hint
 grid: 31 x 31 cells (3.2258064516129034e-5 m per cell)
 steps: 171
 simulated seconds: 20.0
 max CFL: 0.9
 steady-state warm-up steps: 3942
-O2 total before: 2.617816324414572e-9 mol
-O2 total after: 2.617816404151657e-9 mol
-O2 supplied through wall: 1.4963694108381566e-9 mol
-O2 consumed by respiration: 1.496369331101071e-9 mol
-O2 conservation residual: 4.1359030627651384e-25 mol (relative 2.76395857387148e-16)
-min tissue O2: 0.0004312884279945514 mol/m³
-mean tissue O2: 0.002617816404151657 mol/m³
-penetration depth: 0.00026445422268242525 m (analytic lambda 0.00025819888974716116 m)
+O2 total before: 2.6138414416897335e-9 mol
+O2 total after: 2.613841521526234e-9 mol
+O2 supplied through wall: 1.4942020171648122e-9 mol
+O2 consumed by respiration: 1.4942019373283121e-9 mol
+O2 wall flux: 7.47101008582406e-8 mol/(m² s)
+O2 conservation residual: -4.1359030627651384e-25 mol (relative 2.767967795019342e-16)
+min tissue O2: 0.0004306222187829417 mol/m³
+mean tissue O2: 0.002613841521526234 mol/m³
+penetration depth: 0.00026406140421257493 m (analytic lambda 0.00025819888974716116 m)
 ```
 
 The `elapsed` line (present in the real output, omitted from each block above)

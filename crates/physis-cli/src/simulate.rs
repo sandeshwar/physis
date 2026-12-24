@@ -17,6 +17,8 @@ use physis_discir::{
     HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
+use physis_reaction::Wall;
+
 use crate::lower::{
     Config, FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
 };
@@ -139,6 +141,9 @@ pub struct ReactionOutcome {
     pub supplied: f64,
     /// O₂ removed by the Michaelis–Menten reaction.
     pub consumed: f64,
+    /// Mean O₂ flux through the capillary wall over the accounting horizon,
+    /// `mol/(m² s)`.
+    pub wall_flux: f64,
     /// `initial + supplied - consumed - final`.
     pub balance: f64,
     /// The same residual relative to the supplied amount.
@@ -1142,7 +1147,9 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
         .with_time(TimeScheme::Euler);
     let mut state = config.initial.clone();
     let mut bounds = Bounds::neumann();
-    bounds.left = Bc::Dirichlet(config.wall_value);
+    if !config.permeability.is_finite() {
+        bounds.left = Bc::Dirichlet(config.wall_value);
+    }
     state.set_bounds(bounds);
 
     let dt = config
@@ -1201,6 +1208,12 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
 
     let (min_tissue, mean_tissue) = tissue_statistics(&state, &config.region);
     let penetration_depth = penetration_depth(&state, config.wall_value);
+    let wall_area = config.grid.face_area_x() * config.grid.ny() as f64;
+    let wall_flux = if time > 0.0 {
+        supplied_total / (wall_area * time)
+    } else {
+        0.0
+    };
 
     let conservation = ConservationReport {
         mass_initial: o2_initial,
@@ -1224,6 +1237,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
             o2_final,
             supplied: supplied_total,
             consumed,
+            wall_flux,
             balance,
             balance_relative,
             min_tissue,
@@ -1248,8 +1262,33 @@ fn react_diffuse(
     let advance = state
         .advance(model, dt)
         .map_err(|error| format!("solver step failed: {error}"))?;
-    let balance = advance.fluxes.boundary_balance(state.grid(), dt);
+    let mut balance = advance.fluxes.boundary_balance(state.grid(), dt);
     let mut next = advance.state;
+
+    if config.permeability.is_finite() {
+        // Per boundary face on the vessel wall (x = 0), the capillary flux
+        // `J = p (c_blood - c_inner)` passes through the face in series with
+        // the half-cell diffusive resistance, so the shared `Wall::face_flux`
+        // carries the same `J = p (c_out - c_in)` law as the 1D bridge and its
+        // `p -> infinity` limit is the fixed-concentration face condition.
+        let grid = state.grid();
+        let wall = Wall::permeable(1, config.wall_value, config.permeability);
+        let cell_conductance = 2.0 * config.diffusivity / grid.dx();
+        let face_area = grid.face_area_x();
+        let volume = grid.volume();
+        for j in 0..grid.ny() {
+            let inside = state.value(0, j as isize);
+            let flux = wall.face_flux(0, inside, cell_conductance);
+            let exchanged = flux * face_area * dt;
+            if exchanged >= 0.0 {
+                balance.inflow += exchanged;
+            } else {
+                balance.outflow -= exchanged;
+            }
+            let updated = next.value(0, j as isize) + exchanged / volume;
+            next.set_value(0, j, updated);
+        }
+    }
 
     let reaction = &config.network.reactions()[config.reaction_index];
     let expanded = reaction.expanded_substrates();
@@ -1627,6 +1666,7 @@ impl Report<'_> {
         writeln!(f, "O2 total after: {:?} mol", oxygen.o2_final)?;
         writeln!(f, "O2 supplied through wall: {:?} mol", oxygen.supplied)?;
         writeln!(f, "O2 consumed by respiration: {:?} mol", oxygen.consumed)?;
+        writeln!(f, "O2 wall flux: {:?} mol/(m² s)", oxygen.wall_flux)?;
         writeln!(
             f,
             "O2 conservation residual: {:?} mol (relative {:?})",
@@ -1939,6 +1979,10 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
             out.push_str(&format!(
                 "  \"o2_consumed\": {},\n",
                 json_number(oxygen.consumed)
+            ));
+            out.push_str(&format!(
+                "  \"o2_wall_flux\": {},\n",
+                json_number(oxygen.wall_flux)
             ));
             out.push_str(&format!(
                 "  \"o2_conservation_residual\": {},\n",
