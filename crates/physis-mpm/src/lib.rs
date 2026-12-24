@@ -24,6 +24,11 @@
 //! Every step returns a [`solver::StepReport`] so drift is measured, not
 //! assumed. The acceptance figures (free fall, wave speed, mass, energy) are
 //! in the integration tests and in `docs/adr/0013-material-point-method.md`.
+//! The material regimes are additionally exercised on bars along `z` (both
+//! `PlasticConfig::axis` and `FractureConfig::axis` select the loading and
+//! axial-reporting axis) in `tests/material_3d.rs`: 3D elastic wave speed, J2
+//! uniaxial yield, damage fracture energy and the APIC resampling energy
+//! bound.
 //!
 //! ```no_run
 //! use physis_discir::Grid3D;

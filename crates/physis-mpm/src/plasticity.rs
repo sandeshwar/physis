@@ -470,6 +470,11 @@ pub struct PlasticConfig {
     pub walls: Walls,
     /// Optional displacement-controlled grips.
     pub grips: Option<Grips>,
+    /// Loading and axial-reporting axis: `0` = x, `1` = y, `2` = z.
+    ///
+    /// Grips and the axial stress fields of the report are aligned with this
+    /// axis. It defaults to `0` so an x-bar is unchanged.
+    pub axis: usize,
 }
 
 impl PlasticConfig {
@@ -481,6 +486,7 @@ impl PlasticConfig {
             scheme: TransferScheme::Apic,
             walls: Walls::open(),
             grips: None,
+            axis: 0,
         }
     }
 }
@@ -492,9 +498,9 @@ pub struct PlasticReport {
     pub step: usize,
     /// Time at the end of the step (s).
     pub time: f64,
-    /// Mean axial (Kirchhoff) stress over the body (Pa).
+    /// Mean axial (Kirchhoff) stress over the body along the loading axis (Pa).
     pub mean_axial_stress: f64,
-    /// Largest axial (Kirchhoff) stress of any particle (Pa).
+    /// Largest axial Kirchhoff stress along the loading axis (Pa).
     pub max_axial_stress: f64,
     /// Mean von Mises equivalent stress over the body (Pa).
     pub mean_equivalent_stress: f64,
@@ -771,12 +777,13 @@ impl PlasticBody {
         let Some(grips) = self.config.grips else {
             return;
         };
+        let axis = self.config.axis.min(2);
         let mut work = Kahan::new();
         for node in 0..self.grid.node_count() {
             let position = self.grid.position(node);
-            let target = if position[0] <= grips.low_x {
+            let target = if position[axis] <= grips.low_x {
                 Some(grips.left_velocity)
-            } else if position[0] >= grips.high_x {
+            } else if position[axis] >= grips.high_x {
                 Some(grips.right_velocity)
             } else {
                 None
@@ -784,10 +791,10 @@ impl PlasticBody {
             let Some(target) = target else {
                 continue;
             };
-            let natural = self.grid.velocity(node)[0];
+            let natural = self.grid.velocity(node)[axis];
             let mass = self.grid.mass(node);
             work.add(mass * (target - natural) * target);
-            self.grid.velocity_mut(node)[0] = target;
+            self.grid.velocity_mut(node)[axis] = target;
         }
         self.external_work += work.value();
     }
@@ -847,6 +854,7 @@ impl PlasticBody {
     /// Snapshot of the current state without advancing time.
     pub fn report(&self) -> PlasticReport {
         let [kinetic, elastic, gravitational, dissipated] = self.energies();
+        let axis = self.config.axis.min(2);
         let mut axial_total = Kahan::new();
         let mut equivalent_total = Kahan::new();
         let mut volume_total = Kahan::new();
@@ -858,9 +866,10 @@ impl PlasticBody {
             if let Some(stress) = self.material.stress(state, &particle.deformation) {
                 let deviator = deviatoric(&stress);
                 let equivalent = (1.5 * deviator.frobenius_squared()).sqrt();
-                axial_total.add(stress.rows[0][0] * particle.rest_volume);
+                let axial = stress.rows[axis][axis];
+                axial_total.add(axial * particle.rest_volume);
                 equivalent_total.add(equivalent * particle.rest_volume);
-                max_axial = max_axial.max(stress.rows[0][0]);
+                max_axial = max_axial.max(axial);
             }
             volume_total.add(particle.rest_volume);
             plastic_total.add(state.equivalent_plastic_strain);
