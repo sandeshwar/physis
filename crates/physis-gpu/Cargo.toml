@@ -9,6 +9,7 @@ publish.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+physis-discir.workspace = true
 naga = { version = "=31.0.1", features = ["wgsl-in"] }
 
 [lints]
