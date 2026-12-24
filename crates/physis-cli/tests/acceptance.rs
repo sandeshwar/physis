@@ -1570,3 +1570,186 @@ fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
         "measured Jeffery period {measured:.5} s is {percent:.2}% off the analytic {analytic:.5} s"
     );
 }
+
+/// The hot-sphere case without the momentum law: a 2D conduction thermal run
+/// that both the dense CPU path and `--tiles` support.
+const THERMAL_SOURCE: &str = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 5mm..5cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0.2, 0)<m/s>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Circle2D(radius: 5<cm>), pos: (0.5, 0.5)<m>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 0.2<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#;
+
+#[test]
+fn tiled_thermal_run_matches_the_dense_drift_and_reports_the_decomposition() {
+    let fixture = TempPhys::new(THERMAL_SOURCE);
+    let dense = fixture.run_with(&["--backend", "cpu", "--grid", "64", "--steps", "3"]);
+    assert_eq!(
+        dense.status.code(),
+        Some(0),
+        "the dense thermal run must succeed:\nstderr:\n{}",
+        stderr(&dense)
+    );
+    let tiled = fixture.run_with(&["--grid", "64", "--tiles", "4", "4", "--steps", "3"]);
+    assert_eq!(
+        tiled.status.code(),
+        Some(0),
+        "the tiled thermal run must succeed:\nstderr:\n{}",
+        stderr(&tiled)
+    );
+
+    let dense_report = stdout(&dense);
+    let tiled_report = stdout(&tiled);
+    let dense_drift = number_after(&dense_report, "energy drift:");
+    let tiled_drift = number_after(&tiled_report, "energy drift:");
+    assert!(
+        (tiled_drift - dense_drift).abs() < 1e-9,
+        "tiled energy drift {tiled_drift:e} must match dense {dense_drift:e}\n\
+         dense:\n{dense_report}\ntiled:\n{tiled_report}"
+    );
+    let dense_relative = relative_after(&dense_report, "energy drift:");
+    let tiled_relative = relative_after(&tiled_report, "energy drift:");
+    assert!(
+        (tiled_relative - dense_relative).abs() < 1e-9,
+        "tiled relative drift {tiled_relative:e} must match dense {dense_relative:e}"
+    );
+    assert_eq!(
+        number_after(&dense_report, "steps:"),
+        number_after(&tiled_report, "steps:"),
+        "both paths must take the same number of steps"
+    );
+
+    assert!(
+        tiled_report.contains("bricks: 16 (4 x 4 of 16 x 16 cells, level 1)"),
+        "the report names the brick decomposition:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("level distribution:"),
+        "the report carries the level distribution:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("skipped brick-steps:"),
+        "the report counts skipped brick-steps:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("not a speedup"),
+        "the report must not imply a speedup:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("backend: cpu (tiled)"),
+        "the tiled path names itself:\n{tiled_report}"
+    );
+}
+
+#[test]
+fn tiled_json_carries_the_same_tiling_fields() {
+    let fixture = TempPhys::new(THERMAL_SOURCE);
+    let output = fixture.run_with(&[
+        "--grid", "64", "--tiles", "4", "4", "--steps", "2", "--json",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the tiled JSON run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    for expected in [
+        "\"backend\": \"cpu (tiled)\"",
+        "\"bricks\": 16",
+        "\"level_distribution\"",
+        "\"skipped_brick_steps\"",
+        "\"energy_drift\"",
+        "\"note\": \"a brick decomposition for adaptivity, not a speedup",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the tiled JSON report is missing {expected}:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn tiled_rejects_unsupported_combinations_with_exit_two() {
+    let coupled = run_example(&["--tiles", "2", "2", "--steps", "1"]);
+    assert_eq!(
+        coupled.status.code(),
+        Some(2),
+        "a coupled thermal–flow run must be rejected:\nstderr:\n{}",
+        stderr(&coupled)
+    );
+    let message = stderr(&coupled);
+    assert!(
+        message.contains("--tiles only supports the 2D conduction thermal path"),
+        "{message}"
+    );
+    assert!(message.contains("coupled thermal–flow"), "{message}");
+
+    let three_d = {
+        let file = example_3d();
+        physis(&[
+            "run",
+            file.to_str().expect("utf-8 path"),
+            "--grid",
+            "32",
+            "--tiles",
+            "2",
+            "2",
+            "--steps",
+            "1",
+        ])
+    };
+    assert_eq!(
+        three_d.status.code(),
+        Some(2),
+        "a 3D run must be rejected:\nstderr:\n{}",
+        stderr(&three_d)
+    );
+    assert!(stderr(&three_d).contains("3D"), "{}", stderr(&three_d));
+
+    let fixture = TempPhys::new(THERMAL_SOURCE);
+    let uneven = fixture.run_with(&["--grid", "64", "--tiles", "3", "3", "--steps", "1"]);
+    assert_eq!(
+        uneven.status.code(),
+        Some(2),
+        "an uneven decomposition must be rejected:\nstderr:\n{}",
+        stderr(&uneven)
+    );
+    assert!(
+        stderr(&uneven).contains("do not tile a"),
+        "{}",
+        stderr(&uneven)
+    );
+}
