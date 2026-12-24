@@ -179,6 +179,7 @@ pub fn execute_gpu(
         reaction: None,
         flow: None,
         flow3d: None,
+        mpm: None,
     })
 }
 

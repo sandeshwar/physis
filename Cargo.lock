@@ -726,6 +726,7 @@ dependencies = [
  "physis-core",
  "physis-discir",
  "physis-gpu",
+ "physis-mpm",
  "physis-physir",
  "physis-reaction",
  "physis-syntax",
@@ -749,6 +750,7 @@ version = "0.1.0"
 dependencies = [
  "physis-core",
  "physis-discir",
+ "physis-mpm",
  "physis-physir",
  "physis-reaction",
  "physis-syntax",

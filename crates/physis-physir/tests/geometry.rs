@@ -180,3 +180,74 @@ domain Tank : Volume3D<m> [box: (0<s>..2<s>, 0<s>..2<s>, 0<s>..2<s>)]
         DiagnosticKind::DimensionMismatch { .. }
     )));
 }
+
+#[test]
+fn a_soft_box_body_inside_the_domain_checks_clean() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Steel { rho: 7850.0<kg/m³>, E: 200.0<GPa>, nu: 0.3 }
+body Block : SoftBody<Steel> {
+    shape: Box2D(size: (0.2, 0.2)<m>), pos: (0.5, 0.5)<m>
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_soft_box_that_escapes_the_domain_is_an_error() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Steel { rho: 7850.0<kg/m³>, E: 200.0<GPa>, nu: 0.3 }
+body Block : SoftBody<Steel> {
+    shape: Box2D(size: (0.4, 0.2)<m>), pos: (0.9, 0.5)<m>
+}
+"#;
+    assert!(diagnostics(source).iter().any(|diagnostic| matches!(
+        &diagnostic.kind,
+        DiagnosticKind::BodyOutsideDomain { body, domain }
+            if body == "Block" && domain == "Tank"
+    )));
+}
+
+#[test]
+fn a_soft_body_without_a_material_is_an_error() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+body Block : SoftBody {
+    shape: Box2D(size: (0.2, 0.2)<m>), pos: (0.5, 0.5)<m>
+}
+"#;
+    assert!(diagnostics(source).iter().any(|diagnostic| matches!(
+        &diagnostic.kind,
+        DiagnosticKind::MissingBodyMaterial { body } if body == "Block"
+    )));
+}
+
+#[test]
+fn a_soft_body_without_a_shape_is_an_error() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Steel { rho: 7850.0<kg/m³>, E: 200.0<GPa>, nu: 0.3 }
+body Block : SoftBody<Steel> {
+    pos: (0.5, 0.5)<m>
+}
+"#;
+    assert!(diagnostics(source).iter().any(|diagnostic| matches!(
+        &diagnostic.kind,
+        DiagnosticKind::MissingBodyShape { body } if body == "Block"
+    )));
+}
+
+#[test]
+fn a_soft_body_naming_an_unknown_material_is_an_error() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+body Block : SoftBody<Unobtainium> {
+    shape: Box2D(size: (0.2, 0.2)<m>), pos: (0.5, 0.5)<m>
+}
+"#;
+    assert!(diagnostics(source).iter().any(|diagnostic| matches!(
+        &diagnostic.kind,
+        DiagnosticKind::UndefinedReference { name } if name == "Unobtainium"
+    )));
+}

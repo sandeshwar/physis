@@ -48,8 +48,8 @@ pub(crate) fn domain_space(name: &str) -> Option<Space> {
 /// The space a body shape name denotes, or `None` for an unknown name.
 pub(crate) fn shape_space(name: &str) -> Option<Space> {
     match name {
-        "Circle2D" => Some(Space::Plane),
-        "Sphere3D" => Some(Space::Volume),
+        "Circle2D" | "Box2D" => Some(Space::Plane),
+        "Sphere3D" | "Box3D" => Some(Space::Volume),
         _ => None,
     }
 }
@@ -77,6 +77,20 @@ impl DomainBox {
             .zip(center)
             .all(|((lo, hi), center)| {
                 center - radius >= lo - TOLERANCE && center + radius <= hi + TOLERANCE
+            })
+    }
+
+    /// Whether an axis-aligned box centred at `center` with `half_extents`
+    /// stays inside this box on every axis.
+    pub(crate) fn contains_box(&self, center: &[f64], half_extents: &[f64]) -> bool {
+        const TOLERANCE: f64 = 1e-9;
+        self.lo
+            .iter()
+            .zip(&self.hi)
+            .zip(center)
+            .zip(half_extents)
+            .all(|(((lo, hi), center), half)| {
+                center - half >= lo - TOLERANCE && center + half <= hi + TOLERANCE
             })
     }
 }

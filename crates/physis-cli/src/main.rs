@@ -50,6 +50,9 @@ enum Command {
         /// it with the tiled schedule
         #[arg(long, num_args = 2, value_names = ["BX", "BY"])]
         tiles: Option<Vec<usize>>,
+        /// Run the MPM path (automatic when a `SoftBody` is declared)
+        #[arg(long)]
+        mpm: bool,
     },
 }
 
@@ -65,7 +68,8 @@ fn main() -> ExitCode {
             backend,
             grid,
             tiles,
-        } => run(file, *steps, *json, *backend, *grid, tiles.as_deref()),
+            mpm,
+        } => run(file, *steps, *json, *backend, *grid, tiles.as_deref(), *mpm),
     };
     ExitCode::from(status)
 }
@@ -77,6 +81,7 @@ fn run(
     backend: BackendRequest,
     grid: Option<usize>,
     tiles: Option<&[usize]>,
+    mpm: bool,
 ) -> u8 {
     let started = Instant::now();
     let source = match read_source(path) {
@@ -104,6 +109,22 @@ fn run(
     }
     if failed {
         return 1;
+    }
+
+    if mpm && !lower::has_soft_body(&items) {
+        let found = items.iter().find_map(|item| match item {
+            physis_syntax::Item::Body(body) => {
+                Some(format!("body `{}` is a `{}`", body.name, body.ty.name))
+            }
+            _ => None,
+        });
+        match found {
+            Some(description) => {
+                eprintln!("error: --mpm only applies to a `SoftBody` declaration; {description}")
+            }
+            None => eprintln!("error: --mpm requires a `SoftBody` declaration"),
+        }
+        return 2;
     }
 
     let config = match lower::lower_with_grid(&items, grid) {
@@ -147,6 +168,13 @@ fn run(
             Resolution::Cpu { note: None }
         }
         (lower::Config::Flow3D(_), _) => Resolution::Cpu { note: None },
+        (lower::Config::Mpm(_), BackendRequest::Gpu) => {
+            eprintln!(
+                "note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend"
+            );
+            Resolution::Cpu { note: None }
+        }
+        (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
         (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
             match backend::resolve(backend, physis_gpu::Device::new) {
                 Ok(resolution) => resolution,
@@ -259,6 +287,7 @@ fn config_kind(config: &lower::Config) -> &'static str {
         lower::Config::Flow(_) => "a 2D coupled thermal–flow run",
         lower::Config::Flow3D(_) => "a 3D coupled thermal–flow run",
         lower::Config::Reaction(_) => "a reaction–diffusion run",
+        lower::Config::Mpm(_) => "an MPM soft-body run",
     }
 }
 

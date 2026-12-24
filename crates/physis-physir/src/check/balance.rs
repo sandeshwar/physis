@@ -147,34 +147,106 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
         ));
         return diagnostics;
     };
-    let Some(radius_expr) = named_argument(args, "radius") else {
-        diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::MissingShapeArgument {
-                body: body.name.clone(),
-                shape: shape.to_string(),
-                argument: "radius".to_string(),
-            },
-            format!(
-                "`{shape}` in body `{}` needs a `radius` argument",
-                body.name
-            ),
-        ));
-        return diagnostics;
-    };
-    let Some(radius) = length_value(radius_expr) else {
-        diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::DimensionMismatch {
-                left: Dimension::base(Base::Length),
-                right: Dimension::dimensionless(),
-            },
-            format!(
-                "`{shape}(radius: …)` in body `{}` must be a length",
-                body.name
-            ),
-        ));
-        return diagnostics;
+    let is_box = matches!(shape, "Box2D" | "Box3D");
+    // The region size: a radius for circles/spheres, or one extent per axis
+    // for boxes (a scalar `size` on a box means the same extent on every axis).
+    let region = if is_box {
+        let Some(size_expr) = named_argument(args, "size") else {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::MissingShapeArgument {
+                    body: body.name.clone(),
+                    shape: shape.to_string(),
+                    argument: "size".to_string(),
+                },
+                format!("`{shape}` in body `{}` needs a `size` argument", body.name),
+            ));
+            return diagnostics;
+        };
+        let extents = length_components(size_expr)
+            .or_else(|| length_value(size_expr).map(|value| vec![value; space.components()]));
+        let Some(extents) = extents else {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::DimensionMismatch {
+                    left: Dimension::base(Base::Length),
+                    right: Dimension::dimensionless(),
+                },
+                format!(
+                    "`{shape}(size: …)` in body `{}` must be a length or length vector",
+                    body.name
+                ),
+            ));
+            return diagnostics;
+        };
+        if extents.len() != space.components() {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::ShapeArity {
+                    body: body.name.clone(),
+                    shape: shape.to_string(),
+                    expected: space.components(),
+                    found: extents.len(),
+                },
+                format!(
+                    "`size` of body `{}` has {} component(s) but `{shape}` needs {}",
+                    body.name,
+                    extents.len(),
+                    space.components()
+                ),
+            ));
+            return diagnostics;
+        }
+        if extents.iter().any(|extent| *extent <= 0.0) {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::Dimensional {
+                    detail: format!(
+                        "`size` of body `{}` must be positive on every axis",
+                        body.name
+                    ),
+                },
+                format!(
+                    "`size` of body `{}` must be positive on every axis",
+                    body.name
+                ),
+            ));
+            return diagnostics;
+        }
+        Region::Box {
+            half_extents: extents.into_iter().map(|extent| 0.5 * extent).collect(),
+        }
+    } else {
+        let Some(radius_expr) = named_argument(args, "radius") else {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::MissingShapeArgument {
+                    body: body.name.clone(),
+                    shape: shape.to_string(),
+                    argument: "radius".to_string(),
+                },
+                format!(
+                    "`{shape}` in body `{}` needs a `radius` argument",
+                    body.name
+                ),
+            ));
+            return diagnostics;
+        };
+        let Some(radius) = length_value(radius_expr) else {
+            diagnostics.push(error(
+                &body.name,
+                DiagnosticKind::DimensionMismatch {
+                    left: Dimension::base(Base::Length),
+                    right: Dimension::dimensionless(),
+                },
+                format!(
+                    "`{shape}(radius: …)` in body `{}` must be a length",
+                    body.name
+                ),
+            ));
+            return diagnostics;
+        };
+        Region::Sphere { radius }
     };
     let Some(pos) = body_property(body, "pos") else {
         return diagnostics;
@@ -208,7 +280,14 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
         return diagnostics;
     }
     for (domain, bounds) in world.boxes() {
-        if bounds.space != space || bounds.contains_sphere(&center, radius) {
+        if bounds.space != space {
+            continue;
+        }
+        let inside = match &region {
+            Region::Sphere { radius } => bounds.contains_sphere(&center, *radius),
+            Region::Box { half_extents } => bounds.contains_box(&center, half_extents),
+        };
+        if inside {
             continue;
         }
         let spans = bounds
@@ -223,6 +302,17 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
             .map(|value| format!("{value}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let extent = match &region {
+            Region::Sphere { radius } => format!("radius {radius} m"),
+            Region::Box { half_extents } => format!(
+                "half-extents ({}) m",
+                half_extents
+                    .iter()
+                    .map(|value| format!("{value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
         diagnostics.push(error(
             &body.name,
             DiagnosticKind::BodyOutsideDomain {
@@ -230,9 +320,62 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
                 domain: domain.clone(),
             },
             format!(
-                "body `{}` does not fit inside the box of domain `{domain}`: `{shape}` (radius {radius} m) at ({center}) m escapes the {} box ({spans})",
+                "body `{}` does not fit inside the box of domain `{domain}`: `{shape}` ({extent}) at ({center}) m escapes the {} box ({spans})",
                 body.name,
                 bounds.space.label()
+            ),
+        ));
+    }
+    diagnostics
+}
+
+enum Region {
+    Sphere { radius: f64 },
+    Box { half_extents: Vec<f64> },
+}
+
+/// Checks a body declaration's type, material argument and mandatory shape.
+///
+/// The geometry checks catch a malformed shape; this catches a `SoftBody` that
+/// omits the `shape` property or the `<Material>` argument entirely, or names
+/// a material that is not declared.
+pub(crate) fn check_body_declaration(world: &World, body: &Body) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    if body.ty.name != "SoftBody" {
+        return diagnostics;
+    }
+    match body.ty.arg.as_deref() {
+        None => diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::MissingBodyMaterial {
+                body: body.name.clone(),
+            },
+            format!(
+                "`SoftBody` body `{}` needs a material argument, as in `SoftBody<Steel>`",
+                body.name
+            ),
+        )),
+        Some(material) if !world.materials.contains(material) => diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::UndefinedReference {
+                name: material.to_string(),
+            },
+            format!(
+                "`SoftBody` body `{}` names unknown material `{material}`",
+                body.name
+            ),
+        )),
+        Some(_) => {}
+    }
+    if body_property(body, "shape").is_none() {
+        diagnostics.push(error(
+            &body.name,
+            DiagnosticKind::MissingBodyShape {
+                body: body.name.clone(),
+            },
+            format!(
+                "`SoftBody` body `{}` needs a `shape` property, as in `shape: Box2D(size: …)`",
+                body.name
             ),
         ));
     }
