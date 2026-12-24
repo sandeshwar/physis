@@ -166,6 +166,7 @@ fn example_programs_check_clean() {
         "examples/capillary_o2.phys",
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
+        "examples/soft_block_2d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -223,6 +224,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/capillary_o2.phys",
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
+        "examples/soft_block_2d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -374,7 +376,7 @@ fn documented_check_commands_match_cli() {
     );
 }
 
-/// The examples README pins the stable lines of the three runnable programs and
+/// The examples README pins the stable lines of the runnable programs and
 /// the status of the 3D program that only checks.
 #[test]
 fn examples_readme_run_outputs_match_cli() {
@@ -700,6 +702,38 @@ fn tiled_conduction_run_matches_cli() {
         ("docs/quickstart.md", "<!-- quickstart-tiled-run-output"),
         ("examples/README.md", "<!-- examples-tiled-run-output"),
         ("docs/architecture.md", "<!-- architecture-tiled-run-output"),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// The MPM soft-body run's stable lines, pinned in the quickstart, the
+/// examples README and the architecture page.
+#[test]
+fn mpm_soft_block_run_matches_docs() {
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args(["run", "examples/soft_block_2d.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "MPM run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("docs/quickstart.md", "<!-- quickstart-mpm-run-output"),
+        ("examples/README.md", "<!-- examples-mpm-run-output"),
+        ("docs/architecture.md", "<!-- architecture-mpm-run-output"),
     ] {
         let expected = text_block_after(&root.join(path), marker);
         assert_lines_present(&actual, &expected, path);

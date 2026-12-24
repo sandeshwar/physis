@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 149 | 0 | 30 | 21 | 200 |
+| 154 | 0 | 30 | 21 | 205 |
 
 ## README.md
 
@@ -52,12 +52,17 @@ accuracy claims, so it has no rows.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `580` | `cargo test --workspace` prints `passed 580 failed 0`; `cargo test --workspace -- --list` lists 580 tests (555 library/integration + 25 doctests) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `591` | `cargo test --workspace` prints `passed 591 failed 0`; `cargo test --workspace -- --list` lists 591 tests (566 library/integration + 25 doctests) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
 | R22 | Tiled conduction example skipped brick-steps | `30` | same run and test | verified |
 | R23 | Tiled conduction example energy drift | `0.0` | same run and test | verified |
+| R24 | `physis check` soft_block_2d reports ok items | `4` | `physis check examples/soft_block_2d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R25 | MPM soft-block particles | `64` | `physis run examples/soft_block_2d.phys`; `docs_snippets.rs::mpm_soft_block_run_matches_docs` | verified |
+| R26 | MPM soft-block final centre-of-mass height | `0.24987722237812182` | same run and test | verified |
+| R27 | MPM soft-block centre-of-mass vertical velocity | `-0.0490595760974307` | same run and test | verified |
+| R28 | MPM soft-block relative mass drift | `1.1314374773249987e-15` | same run and test | verified |
 
 ## docs/benchmarks.md
 
@@ -269,7 +274,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `580` | `cargo test --workspace` prints `passed 580 failed 0`; `cargo test --workspace -- --list` lists 580 tests | verified |
+| A01 | Workspace tests passed | `591` | `cargo test --workspace` prints `passed 591 failed 0`; `cargo test --workspace -- --list` lists 591 tests | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -284,7 +289,7 @@ accuracy claims, so it has no rows.
 | A13 | Double-single overhead 1.30–1.56× at about 1e-13 | `1e-13` | accuracy verified (1.263e-13); ratio hardware dependent | excluded |
 | A14 | Census buckets: 8 readbacks per run | `8` | `crates/physis-cli/src/gpu.rs` `CENSUS_BUCKETS` | verified |
 | A15 | Fourteen crates: 12 libraries + CLI + xtask | `14` | `Cargo.toml` workspace members | verified |
-| A16 | Five libraries never execute on `physis run` | `5` | architecture table and `rg` checks listed on the page | verified |
+| A16 | Three libraries never execute on `physis run` | `3` | architecture table and `rg` checks listed on the page | verified |
 | A17 | Body cells across: 4 (flow), 8 (conduction 2D), 4 (3D) | `4` | `lower.rs` constants and resulting grids | verified |
 | A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |

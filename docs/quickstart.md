@@ -44,6 +44,8 @@ $ ./target/debug/physis check examples/hot_sphere_3d.phys
 ok: 12 items
 $ ./target/debug/physis check examples/conduction_2d.phys
 ok: 10 items
+$ ./target/debug/physis check examples/soft_block_2d.phys
+ok: 4 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -309,6 +311,38 @@ was refused; `--tiles` also requires two brick counts and a decomposition that
 divides the grid evenly. The exact rejection lines are pinned in the
 [architecture page](architecture.md#the-tiled-conduction-run).
 
+### Run the soft-body example
+
+```sh
+./target/debug/physis run examples/soft_block_2d.phys
+```
+
+A `SoftBody<Material>` declaration selects the MPM path. The example lowers the
+steel block to 64 material points on an 8×8×4 background grid and releases it
+under gravity; the report names `backend: cpu (mpm)` and reports the centre of
+mass and its velocity. Its stable lines are:
+
+<!-- quickstart-mpm-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 8 x 8 x 4 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Steel)
+particles: 64
+steps: 1172
+simulated seconds: 0.005003110589566113
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.24999999999999958 m
+centre of mass height: 0.24987722237812182 m
+centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
+not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
+
+The MPM path is not coupled to a fluid solve, and damage stays off because no
+damage declaration is integrated. `--backend gpu` prints a note that there is
+no GPU path for MPM and keeps the solve on the CPU.
+
 ## 5. Write a minimal module that checks clean
 
 Save this as `minimal.phys`:
@@ -344,9 +378,9 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the five reference programs and the C
+- [Examples](../examples/README.md) for the six reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the four lowered paths,
+- [Architecture](architecture.md) for the crate map, the five lowered paths,
   the tiled conduction mode and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal

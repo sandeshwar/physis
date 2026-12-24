@@ -1,8 +1,8 @@
 # Physis examples
 
-Five complete `.phys` programs adapted from the blueprint, plus a C embedding
-example. Four programs run end to end through `physis run`; the 3D
-`SoftVolume3D` program and the embedding example only check.
+Six complete `.phys` programs, plus a C embedding example. Five programs run
+end to end through `physis run`; the 3D `SoftVolume3D` program and the
+embedding example only check.
 
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
@@ -11,6 +11,7 @@ example. Four programs run end to end through `physis run`; the 3D
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
 | `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense or `--tiles`) | a momentum-free thermal module, the same fluid-solid couple, and a brick-decomposition run at `--tiles 4 4` |
+| `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -28,6 +29,8 @@ $ cargo run --quiet -p physis-cli -- check examples/hot_sphere_3d.phys
 ok: 12 items
 $ cargo run --quiet -p physis-cli -- check examples/conduction_2d.phys
 ok: 10 items
+$ cargo run --quiet -p physis-cli -- check examples/soft_block_2d.phys
+ok: 4 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -162,6 +165,35 @@ exact messages in the
 The reaction report has no `backend:` line; the run is on the CPU, and a
 `--backend gpu` request adds a note saying the reaction solve stays there.
 
+The soft-body MPM run:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/soft_block_2d.phys
+```
+
+<!-- examples-mpm-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 8 x 8 x 4 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Steel)
+particles: 64
+steps: 1172
+simulated seconds: 0.005003110589566113
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.24999999999999958 m
+centre of mass height: 0.24987722237812182 m
+centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
+not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
+
+`SoftBody<Steel>` lowers to 64 material points, releases the block under
+gravity, and reports the mass total against its declared value. The path is
+not coupled to a fluid solve, and damage stays off because no damage
+declaration is integrated; `--backend gpu` prints a note and keeps the solve on
+the CPU.
+
 The `elapsed` line is wall-clock time and the pressure CG iteration counts depend
 on the solver's convergence, so both are excluded from this list; the run as a
 whole is pinned in the quickstart. The full thermal report, with the grid notes,
@@ -183,7 +215,8 @@ The limits behind this split — body motion released only by a declared body
 `gravity`, 3D conduction without momentum, the GPU running the 2D thermal step
 (and, at ≥ 65,536 cells, the coupled pressure projection; reaction and 3D stay
 on the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
-coupled, 3D and reaction modules), and no MPM execution from the CLI — are
+coupled, 3D and reaction modules), and the limits of the MPM path (one
+`SoftBody<Material>` box, no fluid coupling, no damage integration) — are
 listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
