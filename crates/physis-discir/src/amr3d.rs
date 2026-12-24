@@ -4,11 +4,21 @@
 //!
 //! This is the 3D counterpart of [`crate::amr`]. [`AmrDomain3D`] owns a sparse
 //! cubic patch hierarchy and, at the start of every interval, splits the
-//! bricks whose gradient indicator exceeds a threshold and merges groups of
-//! eight children whose indicator has fallen below a lower threshold. A
-//! level-`l` brick holds `8 x 8 x 8` cells of size `2^-l` base cells, so a
-//! split replaces one brick with its eight octants and doubles the local
-//! resolution.
+//! bricks whose indicator exceeds a threshold and merges groups of eight
+//! children whose indicator has fallen below a lower threshold. A level-`l`
+//! brick holds `8 x 8 x 8` cells of size `2^-l` base cells, so a split
+//! replaces one brick with its eight octants and doubles the local resolution.
+//!
+//! # Indicators
+//!
+//! Two per-brick measures can trigger adaptation:
+//!
+//! - [`Indicator::Gradient`] is the largest physical gradient in the brick,
+//!   in value per base cell. It is cheap and follows a moving front directly.
+//! - [`Indicator::FluxResidual`] evaluates the actual
+//!   [`AdvectionDiffusion3D`] flux stencil on the brick's own cells at the
+//!   brick's own resolution and takes the largest flux divergence. A resolved
+//!   solution has a small residual; an unresolved front has a large one.
 //!
 //! # Conservative interface
 //!
@@ -53,6 +63,22 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use physis_space::Key3;
+
+use crate::advection3d::{AdvectionDiffusion3D, face_fluxes3d};
+use crate::field3d::{FaceVector3D, Scalar3D};
+use crate::flux::AdvectionScheme;
+use crate::grid3d::{Bounds3D, Grid3D, Location3D};
+
+/// Which per-brick measure drives split and merge decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Indicator {
+    /// Largest value difference per base cell inside the brick.
+    #[default]
+    Gradient,
+    /// Largest flux divergence of the [`AdvectionDiffusion3D`] model inside the
+    /// brick, evaluated at the brick's own resolution.
+    FluxResidual,
+}
 
 /// Cells per brick side, at every refinement level.
 pub const BRICK_SIDE: usize = 8;
@@ -1072,12 +1098,17 @@ pub struct AmrConfig3D {
     pub max_level: u8,
     /// Advection velocity in base cells per unit time.
     pub velocity: [f64; 3],
+    /// Diffusivity in base cells² per unit time, used by the flux-residual
+    /// indicator.
+    pub diffusivity: f64,
     /// Coarse interval; a level-`l` brick steps `dt / 2^l`.
     pub dt: f64,
     /// Split a brick whose indicator exceeds this.
     pub refine_threshold: f64,
     /// Merge eight children whose peak indicator stays below this.
     pub merge_threshold: f64,
+    /// Which indicator drives adaptation.
+    pub indicator: Indicator,
     /// Constant volumetric capacity used for the reported energy total.
     pub capacity: f64,
 }
@@ -1088,9 +1119,11 @@ impl Default for AmrConfig3D {
             bricks: [8, 2, 2],
             max_level: 1,
             velocity: [0.6, 0.0, 0.0],
+            diffusivity: 0.0,
             dt: 1.0,
             refine_threshold: 0.06,
             merge_threshold: 0.02,
+            indicator: Indicator::Gradient,
             capacity: 1.0,
         }
     }
@@ -1167,9 +1200,12 @@ impl AmrDomain3D {
         counts
     }
 
-    /// Per-brick gradient indicators for the next adaptation decision.
+    /// Per-brick indicators for the next adaptation decision.
     pub fn indicators(&self) -> BTreeMap<Key3, f64> {
-        self.patch.gradients()
+        match self.config.indicator {
+            Indicator::Gradient => self.patch.gradients(),
+            Indicator::FluxResidual => flux_residuals(&self.patch, &self.config),
+        }
     }
 
     /// Splits bricks above `refine_threshold` and merges groups of eight
@@ -1472,4 +1508,80 @@ pub fn linf_error3d(reference: &Patch3D, other: &Patch3D) -> f64 {
 fn relative(drift: f64, initial: f64) -> f64 {
     let scale = initial.abs().max(f64::MIN_POSITIVE);
     drift.abs() / scale
+}
+
+/// Largest flux divergence of the `AdvectionDiffusion3D` model in each brick.
+fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> {
+    let side = BRICK_SIDE;
+    let padded = side + 2;
+    let view = DenseView::of(patch);
+    let mut out = BTreeMap::new();
+    for (key, _) in patch.bricks() {
+        let level = key.level();
+        let h = cell_size(level);
+        let tile = key.tile();
+        let base_x = i64::from(tile[0]) * side as i64;
+        let base_y = i64::from(tile[1]) * side as i64;
+        let base_z = i64::from(tile[2]) * side as i64;
+        let x0 = (base_x - 1) as f64 * h;
+        let y0 = (base_y - 1) as f64 * h;
+        let z0 = (base_z - 1) as f64 * h;
+        let Ok(grid) = Grid3D::new(
+            x0,
+            y0,
+            z0,
+            x0 + padded as f64 * h,
+            y0 + padded as f64 * h,
+            z0 + padded as f64 * h,
+            padded,
+            padded,
+            padded,
+        ) else {
+            continue;
+        };
+        let mut state = Scalar3D::cell(grid.clone());
+        for pz in 0..padded {
+            for py in 0..padded {
+                for px in 0..padded {
+                    let x = (base_x + px as i64 - 1) as f64 * h + 0.5 * h;
+                    let y = (base_y + py as i64 - 1) as f64 * h + 0.5 * h;
+                    let z = (base_z + pz as i64 - 1) as f64 * h + 0.5 * h;
+                    let value = view
+                        .lookup([x, y, z])
+                        .and_then(|id| view.get(id))
+                        .unwrap_or(0.0);
+                    state.set_value(px, py, pz, value);
+                }
+            }
+        }
+        state.set_bounds(Bounds3D::neumann());
+        let model = AdvectionDiffusion3D::from_fields(
+            FaceVector3D::uniform(&grid, config.velocity),
+            Scalar3D::constant(grid.clone(), Location3D::Cell, config.diffusivity),
+        )
+        .with_capacity(Scalar3D::constant(
+            grid.clone(),
+            Location3D::Cell,
+            config.capacity,
+        ))
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_bounds(Bounds3D::neumann());
+        let fluxes = face_fluxes3d(&state, &model);
+        let mut peak = 0.0f64;
+        for k in 0..side {
+            for j in 0..side {
+                for i in 0..side {
+                    let ix = i + 1;
+                    let iy = j + 1;
+                    let iz = k + 1;
+                    let divergence = (fluxes.x_at(ix + 1, iy, iz) - fluxes.x_at(ix, iy, iz)) / h
+                        + (fluxes.y_at(ix, iy + 1, iz) - fluxes.y_at(ix, iy, iz)) / h
+                        + (fluxes.z_at(ix, iy, iz + 1) - fluxes.z_at(ix, iy, iz)) / h;
+                    peak = peak.max(divergence.abs());
+                }
+            }
+        }
+        out.insert(*key, peak);
+    }
+    out
 }

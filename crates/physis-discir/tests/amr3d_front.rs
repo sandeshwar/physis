@@ -2,7 +2,7 @@
 //! the AMR driver splits bricks at the front and merges them behind it, and
 //! the tiled solver sleeps the bricks the front has not reached.
 
-use physis_discir::amr3d::{AmrConfig3D, AmrDomain3D, Patch3D, compare_front3d};
+use physis_discir::amr3d::{AmrConfig3D, AmrDomain3D, Indicator, Patch3D, compare_front3d};
 use physis_discir::tiled3d::TiledDomain3D;
 use physis_discir::*;
 
@@ -56,6 +56,43 @@ fn front_refines_and_merges_conservatively_and_beats_the_flat_grid() {
         comparison.l1_adaptive,
         comparison.l1_unrefined
     );
+}
+
+#[test]
+fn flux_residual_indicator_drives_the_same_conservative_refinement() {
+    let config = AmrConfig3D {
+        bricks: [8, 2, 1],
+        indicator: Indicator::FluxResidual,
+        // The residual is a flux divergence (value per unit time), so the
+        // thresholds are larger than the gradient thresholds.
+        refine_threshold: 0.25,
+        merge_threshold: 0.05,
+        diffusivity: 0.02,
+        ..AmrConfig3D::default()
+    };
+
+    let mut domain = AmrDomain3D::adaptive(config, front).expect("the patch is valid");
+    let report = domain.run(50);
+    println!("flux-residual indicator:\n{report}");
+
+    assert!(
+        report.splits > 0,
+        "the flux residual never triggered a split"
+    );
+    assert!(
+        report.mass_drift_relative() < 1e-12,
+        "mass drift {:e}",
+        report.mass_drift_relative()
+    );
+    assert!(
+        report.energy_drift_relative() < 1e-12,
+        "energy drift {:e}",
+        report.energy_drift_relative()
+    );
+    assert_eq!(report.register_residual, 0.0);
+    let indicators = domain.indicators();
+    let max = indicators.values().copied().fold(0.0f64, f64::max);
+    assert!(max > 0.0, "the flux residual vanished");
 }
 
 #[test]
