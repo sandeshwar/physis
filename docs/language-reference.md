@@ -25,9 +25,11 @@ The short version of the current state:
   the subset.
 - The Metal step in `physis-gpu` runs the 2D thermal step with
   `--backend gpu`, both in the coupled flow path and in the conduction-only
-  path; momentum prediction, pressure projection, reaction and 3D stay on the
-  CPU. The reaction kinetics, spatial SSA and bridge in `physis-reaction` are
-  implemented and tested; `physis run` uses the Michaelis–Menten network and a
+  path; a coupled run also puts the pressure projection on the device at
+  65,536 cells or more and keeps it on the host below, stating which in a
+  note. Momentum prediction, reaction and 3D stay on the CPU. The reaction
+  kinetics, spatial SSA and bridge in `physis-reaction` are implemented and
+  tested; `physis run` uses the Michaelis–Menten network and a
   fixed-concentration wall.
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
@@ -845,14 +847,18 @@ cover.
   Populations, multiple domains, multiple bodies, general interfaces,
   `surrogate` solve clauses and `SoftVolume3D` domains are rejected with
   status `2`.
-- **GPU integration.** `physis-gpu` has a working Metal five-point stencil and
-  double-single transport and coupled-transport steps, and `physis run --backend
-  gpu` dispatches a 2D module's thermal step to it, by itself or inside the
-  coupled flow solve. The momentum prediction and pressure projection remain on
-  the CPU and dominate the wall clock, so the coupled GPU run is not faster end
-  to end until the projection moves to the device. The reaction and 3D paths
-  stay on the CPU: with an adapter present, `--backend gpu` on those prints a
-  note and keeps the CPU solver. See
+- **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
+  double-single transport and coupled-transport steps, and a double-single
+  Jacobi-preconditioned pressure projection. `physis run --backend gpu`
+  dispatches a 2D module's thermal step to it, by itself or inside the coupled
+  flow solve. A coupled run projects pressure on the device when the grid has
+  at least 65,536 cells (256×256) and keeps the host projection below, stating
+  the choice in a `note:` line: at 80×80 the device solve is dispatch-bound and
+  2.3× slower, while measured end to end in release it is 4.5× faster at 256²
+  and 25.8× faster at 512² than the mixed path (device thermal step, host
+  projection). Momentum prediction and Brinkman penalization stay on the CPU.
+  The reaction and 3D paths also stay on the CPU: with an adapter present,
+  `--backend gpu` on those prints a note and keeps the CPU solver. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability
