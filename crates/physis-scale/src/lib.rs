@@ -46,6 +46,7 @@ pub mod grid;
 pub mod grid3d;
 pub mod linalg;
 pub mod runtime;
+pub mod runtime3d;
 pub mod tensor;
 pub mod tensor3d;
 pub mod zoom;
