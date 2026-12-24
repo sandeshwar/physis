@@ -1,5 +1,7 @@
 //! The 3D compartment Gillespie solver and its hybrid seam.
 
+mod tau;
+
 use std::collections::{BTreeSet, HashMap};
 
 use physis_space::{Cell3, Key3, Space3};
@@ -337,6 +339,14 @@ pub enum SpatialError3 {
         /// Largest stable step.
         max_dt: f64,
     },
+    /// A tau-leap could not avoid negative populations within the attempt
+    /// budget.
+    LeapRejected {
+        /// Time reached before the failure.
+        time: f64,
+        /// Smallest leap attempted.
+        tau: f64,
+    },
 }
 
 impl std::fmt::Display for SpatialError3 {
@@ -367,6 +377,9 @@ impl std::fmt::Display for SpatialError3 {
             Self::EmptyNetwork => write!(f, "the network declares no species"),
             Self::CflViolated { dt, max_dt } => {
                 write!(f, "CFL violated: dt={dt:e} > max_dt={max_dt:e}")
+            }
+            Self::LeapRejected { time, tau } => {
+                write!(f, "tau-leap rejected at t={time} down to tau={tau:e}")
             }
         }
     }
