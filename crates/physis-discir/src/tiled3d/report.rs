@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use physis_space::schedule::WorkReport;
+
 use crate::tiled::{Bucket, BucketTally};
 
 /// Summary of a 3D tiled run: totals, bucket usage and wall clock.
@@ -25,6 +27,8 @@ pub struct TiledRunReport3D {
     pub intervals: u32,
     /// Fine substep length.
     pub dt: f64,
+    /// Number of time-step buckets (`2..=4`).
+    pub bucket_levels: u8,
     /// Unweighted volume integral of the scalar at the start of the run.
     pub scalar_start: f64,
     /// Unweighted volume integral of the scalar at the end of the run.
@@ -33,6 +37,8 @@ pub struct TiledRunReport3D {
     pub energy_end: f64,
     /// Brick-steps taken per bucket.
     pub steps: BucketTally,
+    /// Measured bucketed work versus the all-finest counterfactual.
+    pub work: WorkReport,
     /// Largest number of bricks in the fine bucket in one interval.
     pub max_fine_bricks: usize,
     /// Largest number of bricks in the coarse bucket in one interval.
@@ -105,6 +111,32 @@ impl TiledRunReport3D {
             self.elapsed.as_secs_f64() * 1e9 / steps as f64
         }
     }
+
+    /// Brick-steps avoided by bucketing, against the all-finest run.
+    pub fn saved_tile_steps(&self) -> u64 {
+        self.work.saved_tile_steps()
+    }
+
+    /// Fraction of all-finest brick-steps that bucketing avoided.
+    pub fn saved_fraction(&self) -> f64 {
+        self.work.saved_fraction()
+    }
+
+    /// Share of the finest-equivalent brick-steps executed in each bucket.
+    pub fn bucket_distribution(&self) -> Vec<f64> {
+        let levels = usize::from(self.bucket_levels);
+        let weighted: Vec<f64> = self.work.bucket_steps[..levels]
+            .iter()
+            .enumerate()
+            .map(|(bucket, &steps)| (steps as f64) * (1u64 << bucket) as f64)
+            .collect();
+        let total: f64 = weighted.iter().sum();
+        if total == 0.0 {
+            vec![0.0; levels]
+        } else {
+            weighted.into_iter().map(|share| share / total).collect()
+        }
+    }
 }
 
 impl fmt::Display for TiledRunReport3D {
@@ -166,6 +198,18 @@ impl fmt::Display for TiledRunReport3D {
             self.sleeps,
             self.wakes
         )?;
+        write!(
+            f,
+            "  buckets {} levels, work saved {:.1}% ({} of {} brick-steps)",
+            self.bucket_levels,
+            100.0 * self.saved_fraction(),
+            self.saved_tile_steps(),
+            self.work.all_finest_tile_steps
+        )?;
+        for (bucket, share) in self.bucket_distribution().iter().enumerate() {
+            write!(f, ", b{bucket} {:.1}%", 100.0 * share)?;
+        }
+        writeln!(f)?;
         write!(f, "  wall clock {:.3} ms", self.elapsed.as_secs_f64() * 1e3)
     }
 }

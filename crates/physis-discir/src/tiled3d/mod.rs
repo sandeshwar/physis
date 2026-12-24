@@ -15,9 +15,10 @@
 //! both bricks read, so the transfer is antisymmetric by construction and
 //! total mass is conserved exactly however the domain is cut.
 //!
-//! Per-brick activity (max gradient or local CFL) drives the two-level buckets
-//! and the sleep threshold of [`Schedule3`](physis_space::Schedule3); the
-//! bookkeeping is reported in [`TiledRunReport3D`].
+//! Per-brick activity (max gradient or local CFL) drives the 2–4 time-step
+//! buckets and the sleep threshold of [`Schedule3`](physis_space::Schedule3);
+//! the bookkeeping is reported in [`TiledRunReport3D`], including the work
+//! saved against an all-finest run.
 //!
 //! # Cost
 //!
