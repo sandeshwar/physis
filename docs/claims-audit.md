@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 144 | 0 | 30 | 21 | 195 |
+| 149 | 0 | 30 | 21 | 200 |
 
 ## README.md
 
@@ -52,8 +52,12 @@ accuracy claims, so it has no rows.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `561` | `cargo test --workspace` prints `passed 561 failed 0`; `cargo test --workspace -- --list` lists 561 tests (536 library/integration + 25 doctests) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `580` | `cargo test --workspace` prints `passed 580 failed 0`; `cargo test --workspace -- --list` lists 580 tests (555 library/integration + 25 doctests) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
+| R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
+| R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
+| R22 | Tiled conduction example skipped brick-steps | `30` | same run and test | verified |
+| R23 | Tiled conduction example energy drift | `0.0` | same run and test | verified |
 
 ## docs/benchmarks.md
 
@@ -265,7 +269,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `561` | `cargo test --workspace` prints `passed 561 failed 0`; `cargo test --workspace -- --list` lists 561 tests | verified |
+| A01 | Workspace tests passed | `580` | `cargo test --workspace` prints `passed 580 failed 0`; `cargo test --workspace -- --list` lists 580 tests | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -285,6 +289,7 @@ accuracy claims, so it has no rows.
 | A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |
 | A20 | O2 wall flux through the capillary wall | `7.47101008582406e-8` | `physis run examples/tissue_oxygen_2d.phys --backend cpu` prints `O2 wall flux: 7.47101008582406e-8 mol/(m² s)`; pinned in `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
+| A21 | Tiled conduction run: 128×128, 3 steps, 16 bricks, 30 skipped brick-steps, zero energy drift | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; pinned in `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
@@ -334,8 +339,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 64 claims and
-exits 0 on the current tree (`check-claims: all 64 checked claims match
+measured value falls outside the documented tolerance. It checks 68 claims and
+exits 0 on the current tree (`check-claims: all 68 checked claims match
 docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
 from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored

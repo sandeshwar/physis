@@ -2,10 +2,11 @@
 
 This page follows one source file through the workspace as it exists on `main`:
 the crates that touch it, the checks that can reject it, the configuration the
-CLI builds from it, the four numerical paths that can advance it, and the
-report that comes out. It is written against the code, not the ADRs; where the
-prose and the code disagree, the code wins. Every command and output block
-below was executed on this worktree with the debug binary built from it.
+CLI builds from it, the four lowered numerical paths that can advance it (plus
+the tiled 2D conduction mode), and the report that comes out. It is written
+against the code, not the ADRs; where the prose and the code disagree, the code
+wins. Every command and output block below was executed on this worktree with
+the debug binary built from it.
 
 Three diagrams accompany the text:
 
@@ -21,12 +22,12 @@ light or dark theme.
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
 There are fourteen crates: twelve library crates, the `physis-cli` driver on top
-of them, and the `xtask` repository task runner. Five of the libraries
-(`physis-space`, `physis-scale`, `physis-io`, `physis-mpm` and
-`physis-surrogate`) never execute on `physis run`; the diagram draws them
-dashed. `physis-space` is linked into the CLI binary transitively — through
-`physis-discir`'s tiled module and `physis-reaction`'s spatial solver — but no
-CLI code calls either entry point, so it is compiled, not run.
+of them, and the `xtask` repository task runner. Four of the libraries
+(`physis-scale`, `physis-io`, `physis-mpm` and `physis-surrogate`) never
+execute on `physis run`; the diagram draws them dashed. `physis-space` is
+linked into the CLI binary and now runs through `physis-discir`'s tiled module
+when `--tiles BX BY` is passed for the 2D conduction path; `physis-reaction`'s
+spatial solver still does not run from the CLI.
 
 | Crate | Role | Depends on | On the `physis run` path? |
 | --- | --- | --- | --- |
@@ -34,10 +35,10 @@ CLI code calls either entry point, so it is compiled, not run.
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction` | yes |
-| `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps) |
+| `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps; tiled 2D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection at ≥ 65,536 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
-| `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | linked, not executed |
+| `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | yes, via `discir::tiled::TiledDomain` for `--tiles` on 2D conduction |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate CPU-only embed path) |
@@ -248,7 +249,9 @@ builds an `IncompressibleFlow`.
   same `Grid2D` and runs the upwind stencil per brick with one halo layer; a
   shared face is exchanged through a face-keyed buffer, so mass is conserved
   however the domain is cut. Bricks are placed in the schedule's fine and
-  coarse buckets by activity and sleep when quiet. The CLI does not call it.
+  coarse buckets by activity and sleep when quiet. The CLI calls it for
+  `--tiles BX BY` on the 2D conduction lowering; coupled, 3D and reaction
+  lowerings reject the flag with exit code `2`.
 - **Conservation ledger.** `ConservationLedger` (`conservation.rs:87`)
   accumulates boundary in/out per step and reports
   `drift = (final − initial) − (in − out)`, with every sum through a
@@ -283,8 +286,53 @@ The 3D conduction path (`execute_thermal3d`) is the same flux-form step on the
 mask, and the same Heun update and Kahan ledger. The conduction-only diffusion
 limit allows a 4.4519675925925934 s first step at `max_courant = 0.5`, so the
 5 s horizon takes two steps. Momentum, buoyancy and advection are not
-integrated there. The tiled bricks remain the only part of this crate the CLI
-does not call.
+integrated there. The tiled bricks are now called by the CLI for the 2D
+conduction path when `--tiles BX BY` is passed; no other lowering uses them.
+
+### The tiled conduction run
+
+Passing `--tiles BX BY` routes the 2D conduction lowering to
+`discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`. The
+brick counts must divide the grid evenly. The new fifth example,
+`examples/conduction_2d.phys`, lowers to 128×128 cells and at `--tiles 4 4`
+becomes 16 bricks of 32×32 cells. Its stable tiled report lines are:
+
+<!-- architecture-tiled-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu (tiled)
+steps: 3
+simulated seconds: 5.0
+energy drift: 0.0 (relative 0.0)
+bricks: 16 (4 x 4 of 32 x 32 cells, level 2)
+level distribution: fine 6.2% / coarse 62.5% / asleep 31.2%
+brick-steps: fine 6, coarse 30, skipped 30 (coarse is intervals, not substeps)
+skipped brick-steps: 30
+tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x slower at 4k cells
+```
+
+The `tiling:` line is the honest speed story: the brick decomposition is
+measured about 1.5× slower than the dense grid at 4,000 cells; its value is
+adaptivity and skipped work. The tiled report omits `max CFL`, temperature and
+`operator split` lines. Every other lowering is rejected with exit code `2`:
+
+<!-- architecture-tiled-rejection-output: docs_snippets.rs checks these error lines -->
+
+```text
+$ ./target/debug/physis run examples/hot_sphere_2d.phys --tiles 2 2; echo "exit: $?"
+error: --tiles only supports the 2D conduction thermal path; this module lowers to a 2D coupled thermal–flow run
+exit: 2
+$ ./target/debug/physis run examples/hot_sphere_3d.phys --tiles 2 2; echo "exit: $?"
+error: --tiles only supports the 2D conduction thermal path; this module lowers to a 3D thermal run
+exit: 2
+$ ./target/debug/physis run examples/tissue_oxygen_2d.phys --tiles 2 2; echo "exit: $?"
+error: --tiles only supports the 2D conduction thermal path; this module lowers to a reaction–diffusion run
+exit: 2
+```
+
+`--tiles` also rejects a decomposition that does not evenly divide the grid and
+a missing `BY` brick count.
 
 ## Stage 4b: `physis-gpu` — the thermal step on Metal
 
@@ -533,7 +581,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
 | Body motion and interface traction | `vel`/`omega` are parsed; body is a static `Region` mask | `body_geometry` drops `vel`/`omega` (`lower.rs:1869`); the couple lowers temperature continuity only; no position update exists in `discir` | The two `note:` lines appear in every coupled run; `rg -n '"vel" \| "omega"' crates/physis-cli/src/lower.rs` → one arm that discards them |
-| Tiled execution | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain` | No CLI code constructs a `TiledDomain`; the run steps one uniform `Grid2D`; `advance_local` is time sub-cycling, not tile scheduling | `rg -n TiledDomain crates/physis-cli` → no matches; `crates/physis-cli/Cargo.toml` lists no direct `physis-space` (it arrives through `discir` and `reaction`) |
+| Tiled execution outside 2D conduction | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain`; the CLI wires the 2D conduction path through `--tiles BX BY` | Coupled, 3D and reaction runs reject `--tiles` with exit code `2`; there is no tiled GPU path | `rg -n "run_tiled\|execute_tiled" crates/physis-cli/src` shows the 2D-conduction dispatch; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two`; a tiled run prints `backend: cpu (tiled)` and the `tiling:` note |
 | Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
 | MPM | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow | No CLI path, no body syntax for material points; `xtask` and the crate tests are the only callers | `rg -ni mpm crates/physis-cli` → no matches; not in `crates/physis-cli/Cargo.toml` |
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
@@ -542,15 +590,17 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
 | 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
 
-The same evidence says `physis-io` export, `physis-scale` zoom and the
-`physis-space` sleep/wake schedule are crate-level features: none of the three
-crates is a dependency of `physis-cli`.
+The same evidence says `physis-io` export and `physis-scale` zoom are
+crate-level features: neither crate is a dependency of `physis-cli`.
+`physis-space` is reachable through `discir::tiled` on the 2D conduction path,
+but its sleep/wake schedule is only exercised there, not by the coupled, 3D or
+reaction lowerings.
 
 ## Numbers in this page, and where they came from
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 561 passed, 0 failed | `cargo test --workspace` (below) |
+| Workspace tests | 580 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -562,6 +612,7 @@ crates is a dependency of `physis-cli`.
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
+| Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
@@ -579,7 +630,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 561 failed 0
+passed 580 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
@@ -602,6 +653,8 @@ $ ./target/debug/physis check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
+$ ./target/debug/physis check examples/conduction_2d.phys
+ok: 10 items
 ```
 
 The 3D conduction run:

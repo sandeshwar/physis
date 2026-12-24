@@ -1,7 +1,7 @@
 # Physis examples
 
-Four complete `.phys` programs adapted from the blueprint, plus a C embedding
-example. Three programs run end to end through `physis run`; the 3D
+Five complete `.phys` programs adapted from the blueprint, plus a C embedding
+example. Four programs run end to end through `physis run`; the 3D
 `SoftVolume3D` program and the embedding example only check.
 
 | File | Blueprint | `physis run` | Demonstrates |
@@ -10,6 +10,7 @@ example. Three programs run end to end through `physis run`; the 3D
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
 | `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
+| `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense or `--tiles`) | a momentum-free thermal module, the same fluid-solid couple, and a brick-decomposition run at `--tiles 4 4` |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -25,6 +26,8 @@ $ cargo run --quiet -p physis-cli -- check examples/capillary_o2.phys
 ok: 8 items
 $ cargo run --quiet -p physis-cli -- check examples/hot_sphere_3d.phys
 ok: 12 items
+$ cargo run --quiet -p physis-cli -- check examples/conduction_2d.phys
+ok: 10 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -127,6 +130,35 @@ the body stays at its initial position, and there is no 3D GPU path — a
 `--backend gpu` request prints `note: there is no 3D GPU path; the 3D thermal
 solve runs on the CPU backend` and reports `backend: cpu`.
 
+The tiled 2D conduction run:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/conduction_2d.phys --tiles 4 4 --backend cpu
+```
+
+<!-- examples-tiled-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu (tiled)
+steps: 3
+simulated seconds: 5.0
+energy drift: 0.0 (relative 0.0)
+bricks: 16 (4 x 4 of 32 x 32 cells, level 2)
+level distribution: fine 6.2% / coarse 62.5% / asleep 31.2%
+brick-steps: fine 6, coarse 30, skipped 30 (coarse is intervals, not substeps)
+skipped brick-steps: 30
+tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x slower at 4k cells
+```
+
+`--tiles BX BY` runs the 2D conduction path on `BX x BY` bricks and takes the
+same number of steps as the dense path with the same energy drift. The tiling
+note is deliberate: tiling is measured about 1.5× slower at 4,000 cells, and
+the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
+`--tiles` with exit code `2` and an `error:` line naming the lowering; see the
+exact messages in the
+[architecture page](../docs/architecture.md#the-tiled-conduction-run).
+
 The reaction report has no `backend:` line; the run is on the CPU, and a
 `--backend gpu` request adds a note saying the reaction solve stays there.
 
@@ -150,7 +182,9 @@ exit: 2
 The limits behind this split — body motion released only by a declared body
 `gravity`, 3D conduction without momentum, the GPU running the 2D thermal step
 (and, at ≥ 65,536 cells, the coupled pressure projection; reaction and 3D stay
-on the CPU), and no tiled or MPM execution from the CLI — are listed in
+on the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
+coupled, 3D and reaction modules), and no MPM execution from the CLI — are
+listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example
