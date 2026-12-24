@@ -26,6 +26,7 @@
 //! exactly.
 
 use crate::field::Field;
+use crate::field3d::Field3D;
 
 /// Exact sum of `f64` terms as a non-overlapping expansion.
 ///
@@ -73,13 +74,18 @@ impl ExactSum {
         std::mem::swap(&mut self.parts, &mut self.scratch);
     }
 
-    /// Adds every value of a field exactly.
-    pub fn of_field(field: &Field) -> Self {
+    /// Adds every value of a slice exactly.
+    pub fn of_values(values: &[f64]) -> Self {
         let mut sum = Self::new();
-        for &value in field.values() {
+        for &value in values {
             sum.add(value);
         }
         sum
+    }
+
+    /// Adds every value of a field exactly.
+    pub fn of_field(field: &Field) -> Self {
+        Self::of_values(field.values())
     }
 
     /// The exact expansion of `self - other`.
@@ -157,15 +163,41 @@ impl ConservationGuard {
             (predicted.nx(), predicted.ny()),
             "conservation compares fields of different shapes"
         );
-        let target = ExactSum::of_field(before);
-        let current = ExactSum::of_field(predicted);
+        self.correct_values(before.values(), predicted.values_mut())
+    }
+
+    /// Rescales a 3D prediction so its total equals `before`'s total.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the two fields have different shapes.
+    pub fn correct_3d(&mut self, before: &Field3D, predicted: &mut Field3D) -> Correction {
+        assert_eq!(
+            (before.nx(), before.ny(), before.nz()),
+            (predicted.nx(), predicted.ny(), predicted.nz()),
+            "conservation compares fields of different shapes"
+        );
+        self.correct_values(before.values(), predicted.values_mut())
+    }
+
+    /// The shared expansion ledger over two flat cell buffers.
+    fn correct_values(&mut self, before: &[f64], predicted: &mut [f64]) -> Correction {
+        assert_eq!(
+            before.len(),
+            predicted.len(),
+            "conservation compares fields with different cell counts"
+        );
+        let target = ExactSum::of_values(before);
+        let current = ExactSum::of_values(predicted);
         let defect = current.difference(&target);
         let cells = predicted.len() as f64;
 
         let shift = -defect.value() / cells;
-        predicted.shift(shift);
+        for value in predicted.iter_mut() {
+            *value += shift;
+        }
 
-        let corrected = ExactSum::of_field(predicted);
+        let corrected = ExactSum::of_values(predicted);
         let residual = target.difference(&corrected);
         let mut ledger = corrected.clone();
         for &part in residual.parts() {
@@ -179,7 +211,12 @@ impl ConservationGuard {
         let drift = excess.value();
 
         self.passes += 1;
-        let range = predicted.range().max(f64::MIN_POSITIVE);
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &value in predicted.iter() {
+            min = min.min(value);
+            max = max.max(value);
+        }
+        let range = (max - min).max(f64::MIN_POSITIVE);
         Correction {
             defect: defect.value(),
             shift,

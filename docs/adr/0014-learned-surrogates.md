@@ -39,6 +39,7 @@ fix-up and a checked input regime.
 | `regime` | `Regime` — the accepted inputs, velocity band included — and `RegimeError`, the documented precondition check |
 | `conservation` | `ExactSum` (Shewchuk expansion), `ConservationGuard`, `Correction` |
 | `runtime` | `Surrogate` trait, `SurrogateRuntime`, `StepAudit`, `RunReport` |
+| `field3d`, `fourier3d`, `advection3d`, `regime3d`, `data3d`, `train3d`, `runtime3d` | the 3D periodic analogue: `Field3D`, `FourierBasis3D` (3D DFT, Hermitian pairs), `AdvectionOperator3D`, `Regime3D`/`RegimeError3D`, `Solver3D`/`Dataset3D`, `Setup3D`, `Surrogate3D`/`SurrogateRuntime3D` |
 
 ### 1. Training data comes from the solver, not from the model
 
@@ -245,6 +246,92 @@ with `RegimeError::OutOfVelocity { velocity, limit }`; the diffusion
 State rejections (lattice, finiteness, amplitude, roughness) are unchanged and
 shared through the `Truncation` trait.
 
+### 3b. Three dimensions: the periodic cube
+
+The 2D advection operator lifts to 3D without changing any of the argument.
+On a periodic cube a uniform velocity and uniform diffusivity are translation
+invariant, so the 3D FVM step (`AdvectionDiffusion3D` with the seven-point
+stencil and periodic walls) is circulant and exactly diagonal in the 3D complex
+Fourier basis. A real field satisfies `X(-k) = conj(X(k))`, so the operator
+stores one complex multiplier per conjugate pair with `m(-k) = conj(m(k))` and
+a real DC multiplier — a real (Hermitian-symmetric) multiplier, not a separate
+real/imaginary network.
+
+**Basis and operator.** `FourierBasis3D` is the orthonormal 3D DFT on an
+`n³` cell-centred cube truncated at `|p|, |q|, |r| <= k_band = 4`. The
+transform is separable (one length-`n` FFT per lattice line along `x`, then `y`,
+then `z`; synthesis in reverse). The retained cube has `(2 k_band + 1)³ = 729`
+modes, so `AdvectionOperator3D` has `365` independent complex multipliers.
+Multipliers are clipped to modulus `1 - 2^-20`, exactly as in 2D: the learned
+map may rotate and contract a mode, never amplify it.
+
+**Data and training.** The shipped setup is a `16³` cube on `[0, 1]³`,
+`k_band = 4 = k_data`, `alpha = 1e-3 m²/s`, and the same `dt` fraction as 2D:
+`dt = 0.05 dx² / alpha = 0.1953 s` at `dx = 1/16` (diffusion number `0.6` at
+the 3D checkerboard, inside Heun's interval). The speed limit is
+`|u| <= 0.06 m/s` (`cfl = 0.1875` per axis, `0.325` diagonally). Fields are
+built directly in the Fourier basis: one random-phase coefficient per conjugate
+pair for `|p|, |q|, |r| <= 4` with amplitudes decaying as `1/(1 + p² + q² + r²)`,
+synthesized by the same transform, rescaled to an extreme deviation of `0.45`
+from the mean, and centred on `1`. `64` train / `32` held-out pairs come from
+two disjoint SplitMix64 streams seeded from `SEED_3D = 20_261_223`. Training is
+the same diagonally preconditioned full-batch descent: `20` iterations at
+`lr = 0.5`, loss `6.25e-5 → 9.10e-13` at rest, last gradient norm `1.9e-6`.
+(The floor is the clipped DC multiplier, as in 2D.) The analytic gradient is
+checked against central differences in
+`tests/three_d.rs::the_analytic_gradient_matches_central_differences_3d`.
+
+**Held-out error and conservation.** Across a 10-velocity sweep inside
+`|u| <= 0.06` (axis, face-diagonal and body-diagonal directions), one step
+against the FVM after the conservation fix-up:
+
+| velocity (m/s) | held-out worst rel L2 | identity worst | max abs m - analytic |
+| --- | --- | --- | --- |
+| `[0.00, 0.00, 0.00]` | `8.50e-9` | `8.91e-3` | `5.43e-2` |
+| `[+0.03, 0.00, 0.00]` | `1.32e-8` | `1.38e-2` | `7.03e-2` |
+| `[0.00, +0.03, 0.00]` | `1.32e-8` | `1.38e-2` | `7.03e-2` |
+| `[0.00, 0.00, +0.03]` | `1.32e-8` | `1.38e-2` | `7.03e-2` |
+| `[+0.03, +0.03, +0.03]` | `1.95e-8` | `2.05e-2` | `2.04e-1` |
+| `[+0.04, 0.00, 0.00]` | `1.55e-8` | `1.63e-2` | `1.00e-1` |
+| `[0.00, +0.04, 0.00]` | `1.55e-8` | `1.63e-2` | `1.00e-1` |
+| `[0.00, 0.00, +0.04]` | `1.55e-8` | `1.63e-2` | `1.00e-1` |
+| `[+0.03, +0.03, 0.00]` | `1.67e-8` | `1.75e-2` | `1.30e-1` |
+| `[+0.06, 0.00, 0.00]` | `2.05e-8` | `2.15e-2` | `1.63e-1` |
+
+Worst held-out error over the sweep is `2.05e-8` against the 2 % bar. The
+largest gap to the continuous symbol is on the highest wavenumbers, where
+second-order upwind's numerical diffusion and dispersion dominate; the
+operator fits the FVM step itself, not the continuum limit.
+
+At `[0.04, 0.02, 0.01]` over 200 steps: `max_drift = 0.0` bitwise on every step
+(`max_field_residual < 1e-12`), `max_abs_ratio = 0.9827`, worst fix-up
+`1.453e-3 %` of range, and the 200-step trajectory matches the solver to
+`8.92e-8` relative L2. The same `ConservationGuard` ledger is used, through a
+3D entry point that shares the exact expansion code with the 2D path.
+
+**Regime typing.** `Regime3D::periodic(16, 16, 16, 4, 0.06)` returns
+`RegimeError3D::OutOfSize { expected, found }` for a field on a different
+lattice, `RegimeError3D::OutOfVelocity { velocity, limit }` for a velocity
+outside the speed band, and the same `NonFinite`, `OutOfAmplitude` and
+`TooRough` rejections as 2D.
+
+**Speed at the trained size and one size up.** One held-out step, single core:
+
+| Lattice | Profile | FVM | Surrogate | Ratio |
+| --- | --- | --- | --- | --- |
+| 16³ (trained) | release | 571.6 µs | 108.8 µs | 0.190 |
+| 16³ (trained) | debug | 12 607 µs | 5 743 µs | 0.456 |
+| 32³ (one size up) | release | 4 283 µs | 1 246 µs | 0.291 |
+| 32³ (one size up) | debug | 92 478 µs | 47 757 µs | 0.516 |
+
+The surrogate is faster at both sizes, but the ratio moves towards 1 with size
+(`0.190 → 0.291` in release): a 3D FFT is `O(N³ log N)` while the seven-point
+stencil is `O(N³)` with a small constant. The honest claim is "5.3× faster at
+16³ and 3.4× faster at 32³ in release", not a scaling win. The timing includes
+the regime's tail-energy analysis, so each `step` runs two 3D analyses and one
+synthesis; a kernel that fuses the tail check into the operator's own analysis
+would remove one transform.
+
 ### 4. Where conservation is enforced, and why the reported residual is 0
 
 The walls are Neumann, so nothing crosses them and the volume integral of the
@@ -335,6 +422,12 @@ The advection–diffusion regime (section 3a) is held to the same bar in
 | Out-of-regime input / velocity | typed error | lattice, NaN, amplitude, roughness, `OutOfVelocity` | `tests/advection.rs` |
 | Analytic complex gradient | correct | matches central differences to 2e-4 relative | `tests/advection.rs` |
 | Speed at 64² / 256² (release) | measured | **0.281× / 0.728×** of FVM | `tests/advection.rs` |
+| 3D held-out relative L2 per step, 10 velocities in `|u| <= 0.06` | < 2 % | **2.05e-8 worst** | `tests/three_d.rs` |
+| 3D 200-step drift at `[0.04, 0.02, 0.01]` | exactly 0 | **0.0, bitwise, every step** | `tests/three_d.rs` |
+| 3D 200-step trajectory vs solver | bounded | **8.92e-8 relative L2** | `tests/three_d.rs` |
+| 3D out-of-regime input / velocity | typed error | `OutOfSize`, `OutOfVelocity`, NaN, amplitude, roughness | `tests/three_d.rs` |
+| 3D analytic complex gradient | correct | matches central differences to 2e-4 relative | `tests/three_d.rs` |
+| 3D speed at 16³ / 32³ (release) | measured | **0.190× / 0.291×** of FVM | `tests/three_d.rs` |
 
 ### 7. Accepted regime (the "speed of sound" of the claim)
 
@@ -354,12 +447,18 @@ The advection–diffusion regime is the same state band on a periodic 32×32
 lattice with `dt = 0.0488 s`, plus a speed limit `|u| <= 0.12 m/s`.
 `Regime::check_velocity` returns `RegimeError::OutOfVelocity` outside it.
 
+The 3D regime is `Regime3D::periodic(16, 16, 16, 4, 0.06)` on the periodic
+unit cube with `dt = 0.1953 s`, a speed limit `|u| <= 0.06 m/s`, and the same
+amplitude and tail-energy bounds. A wrong lattice returns the typed
+`RegimeError3D::OutOfSize`; a velocity outside the band returns
+`RegimeError3D::OutOfVelocity`.
+
 Outside those regimes, the operators have no error bound and refuse to run.
 They are not general: a spatially varying velocity, other diffusivities, other
-`dt`, mixed walls, 3D, or fields with structure below `2 dx` each need their
-own data and their own band. With Neumann walls and a uniform velocity there is
-no diagonal multiplier to train (section 3a), so that combination is
-deliberately not claimed.
+`dt`, mixed walls, 3D lattices other than the trained 16³ cube, or fields with
+structure below `2 dx` each need their own data and their own band. With
+Neumann walls and a uniform velocity there is no diagonal multiplier to train
+(section 3a), so that combination is deliberately not claimed.
 
 ## Alternatives rejected
 
@@ -412,6 +511,10 @@ deliberately not claimed.
   operator is `1.24e-8` worst held-out error across the velocity sweep, with
   bitwise-zero drift over 200 steps and a 3.6× / 1.4× release speed-up at
   64² / 256².
+- The same periodic construction lifts to a 3D cube: 365 Hermitian-pair complex
+  multipliers at `16³`, `2.05e-8` worst held-out error, bitwise-zero drift over
+  200 steps, typed `OutOfSize`/`OutOfVelocity` rejections, and a `5.3×` / `3.4×`
+  release speed-up at `16³` / `32³` that narrows as `N³ log N` overtakes `N³`.
 - Deferred — what moving it into the GPU kernel (§6.4) would need:
   - **Transform** — a warp-tiled batched FFT over the sub-domain instead of the
     scalar `O(N log N)` loop here; the mirrored extension doubles the length, so
@@ -434,5 +537,6 @@ deliberately not claimed.
     crate; a uniform-velocity cell inside a larger flow needs that interface too.
   - **Beyond one linear step** — a spatially varying velocity, variable or
     temperature-dependent diffusivity, other `dt`, Dirichlet or mixed walls,
-    3D, and multi-step composition all break the diagonalization this operator
-    relies on. Each needs its own dataset and its own regime check.
+    3D lattices other than the trained periodic cube, and multi-step
+    composition all break the diagonalization this operator relies on. Each
+    needs its own dataset and its own regime check.
