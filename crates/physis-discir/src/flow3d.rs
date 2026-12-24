@@ -20,7 +20,9 @@
 //!   it drives. [`AdvectionScheme::Upwind`] is available for a first-order
 //!   fallback and is what reproduces the 2D solver cell for cell.
 //! - **Diffusion** is an explicit three-point stencil per direction with the
-//!   no-slip mirror ghost in the transverse directions.
+//!   no-slip mirror ghost in the transverse directions. [`FlowConfig3D::lid_velocity`]
+//!   moves the `z = z_max` lid tangentially by mirroring its ghost across the
+//!   moving wall; zero keeps the stationary no-slip wall.
 //! - **Pressure** is a matrix-free multigrid-preconditioned conjugate-gradient
 //!   Poisson solve over the fluid cells only; its iterations
 //!   are reported on [`FlowStep3D`]. Each step warm-starts from the previous
@@ -261,6 +263,13 @@ pub struct FlowConfig3D {
     pub brinkman: Option<Brinkman3D>,
     /// Boundary conditions.
     pub bounds: FlowBounds3D,
+    /// Tangential velocity of the `z = z_max` lid, in m/s.
+    ///
+    /// The `x` and `y` components mirror their ghosts across the moving wall,
+    /// so a nonzero value drives a lid-driven cavity; the normal `z` component
+    /// is ignored. Zero is a stationary no-slip wall, and the velocity is
+    /// ignored when the `z = z_max` side is periodic.
+    pub lid_velocity: [f64; 3],
     /// Momentum advection reconstruction.
     pub advection: AdvectionScheme,
     /// Relative tolerance of the pressure Poisson solve.
@@ -280,6 +289,7 @@ impl FlowConfig3D {
             buoyancy: None,
             brinkman: None,
             bounds: FlowBounds3D::no_slip(),
+            lid_velocity: [0.0; 3],
             advection: AdvectionScheme::SecondOrderUpwind,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
@@ -313,6 +323,12 @@ impl FlowConfig3D {
     /// Sets the boundary conditions.
     pub fn with_bounds(mut self, bounds: FlowBounds3D) -> Self {
         self.bounds = bounds;
+        self
+    }
+
+    /// Sets the tangential velocity of the `z = z_max` lid, in m/s.
+    pub fn with_lid_velocity(mut self, lid_velocity: [f64; 3]) -> Self {
+        self.lid_velocity = lid_velocity;
         self
     }
 
@@ -886,15 +902,19 @@ impl IncompressibleFlow3D {
         let mut v = self.velocity.y.clone();
         let mut w = self.velocity.z.clone();
         momentum3d::enforce_velocity_bounds(&mut u, &mut v, &mut w, &grid, bounds);
+        let walls = momentum3d::WallMotion3D {
+            bounds,
+            lid_velocity: self.config.lid_velocity,
+        };
 
         let (adv_cell_u, adv_cell_v, adv_cell_w) =
-            momentum3d::advective_tendency(&u, &v, &w, &grid, bounds, self.config.advection);
+            momentum3d::advective_tendency(&u, &v, &w, &grid, walls, self.config.advection);
         let adv_u = momentum3d::face_interp_x(&adv_cell_u, &grid);
         let adv_v = momentum3d::face_interp_y(&adv_cell_v, &grid);
         let adv_w = momentum3d::face_interp_z(&adv_cell_w, &grid);
-        let lap_u = momentum3d::laplacian_u(&u, &grid, bounds);
-        let lap_v = momentum3d::laplacian_v(&v, &grid, bounds);
-        let lap_w = momentum3d::laplacian_w(&w, &grid, bounds);
+        let lap_u = momentum3d::laplacian_u(&u, &grid, walls);
+        let lap_v = momentum3d::laplacian_v(&v, &grid, walls);
+        let lap_w = momentum3d::laplacian_w(&w, &grid, walls);
 
         let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region));
 
@@ -2139,6 +2159,15 @@ mod momentum3d {
     use crate::grid::Bc;
     use crate::grid3d::{Bounds3D, Grid3D};
 
+    /// Wall motion passed alongside the boundary layout: the domain bounds plus
+    /// the tangential velocity of the `z = z_max` lid (zero for a stationary
+    /// lid).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct WallMotion3D {
+        pub bounds: FlowBounds3D,
+        pub lid_velocity: [f64; 3],
+    }
+
     /// Cell-centred boundary conditions: a no-slip wall becomes a zero-gradient
     /// (mirror) cell ghost, a periodic side wraps.
     pub(super) fn cell_bounds(bounds: FlowBounds3D) -> Bounds3D {
@@ -2161,23 +2190,24 @@ mod momentum3d {
     pub(super) fn u_at(
         u: &Scalar3D,
         grid: &Grid3D,
-        bounds: FlowBounds3D,
+        walls: WallMotion3D,
         i: isize,
         j: isize,
         k: isize,
     ) -> f64 {
+        let bounds = walls.bounds;
         let nx = grid.nx() as isize;
         let ny = grid.ny() as isize;
         let nz = grid.nz() as isize;
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => j + ny,
-                FlowBc3D::NoSlip => return -u_at(u, grid, bounds, i, 0, k),
+                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, 0, k),
             }
         } else if j >= ny {
             match bounds.top {
                 FlowBc3D::Periodic => j - ny,
-                FlowBc3D::NoSlip => return -u_at(u, grid, bounds, i, ny - 1, k),
+                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, ny - 1, k),
             }
         } else {
             j
@@ -2185,12 +2215,14 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
-                FlowBc3D::NoSlip => return -u_at(u, grid, bounds, i, j, 0),
+                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
                 FlowBc3D::Periodic => k - nz,
-                FlowBc3D::NoSlip => return -u_at(u, grid, bounds, i, j, nz - 1),
+                FlowBc3D::NoSlip => {
+                    return 2.0 * walls.lid_velocity[0] - u_at(u, grid, walls, i, j, nz - 1);
+                }
             }
         } else {
             k
@@ -2215,23 +2247,24 @@ mod momentum3d {
     pub(super) fn v_at(
         v: &Scalar3D,
         grid: &Grid3D,
-        bounds: FlowBounds3D,
+        walls: WallMotion3D,
         i: isize,
         j: isize,
         k: isize,
     ) -> f64 {
+        let bounds = walls.bounds;
         let nx = grid.nx() as isize;
         let ny = grid.ny() as isize;
         let nz = grid.nz() as isize;
         let ii = if i < 0 {
             match bounds.left {
                 FlowBc3D::Periodic => i + nx,
-                FlowBc3D::NoSlip => return -v_at(v, grid, bounds, 0, j, k),
+                FlowBc3D::NoSlip => return -v_at(v, grid, walls, 0, j, k),
             }
         } else if i >= nx {
             match bounds.right {
                 FlowBc3D::Periodic => i - nx,
-                FlowBc3D::NoSlip => return -v_at(v, grid, bounds, nx - 1, j, k),
+                FlowBc3D::NoSlip => return -v_at(v, grid, walls, nx - 1, j, k),
             }
         } else {
             i
@@ -2239,12 +2272,14 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
-                FlowBc3D::NoSlip => return -v_at(v, grid, bounds, i, j, 0),
+                FlowBc3D::NoSlip => return -v_at(v, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
                 FlowBc3D::Periodic => k - nz,
-                FlowBc3D::NoSlip => return -v_at(v, grid, bounds, i, j, nz - 1),
+                FlowBc3D::NoSlip => {
+                    return 2.0 * walls.lid_velocity[1] - v_at(v, grid, walls, i, j, nz - 1);
+                }
             }
         } else {
             k
@@ -2269,23 +2304,24 @@ mod momentum3d {
     pub(super) fn w_at(
         w: &Scalar3D,
         grid: &Grid3D,
-        bounds: FlowBounds3D,
+        walls: WallMotion3D,
         i: isize,
         j: isize,
         k: isize,
     ) -> f64 {
+        let bounds = walls.bounds;
         let nx = grid.nx() as isize;
         let ny = grid.ny() as isize;
         let nz = grid.nz() as isize;
         let ii = if i < 0 {
             match bounds.left {
                 FlowBc3D::Periodic => i + nx,
-                FlowBc3D::NoSlip => return -w_at(w, grid, bounds, 0, j, k),
+                FlowBc3D::NoSlip => return -w_at(w, grid, walls, 0, j, k),
             }
         } else if i >= nx {
             match bounds.right {
                 FlowBc3D::Periodic => i - nx,
-                FlowBc3D::NoSlip => return -w_at(w, grid, bounds, nx - 1, j, k),
+                FlowBc3D::NoSlip => return -w_at(w, grid, walls, nx - 1, j, k),
             }
         } else {
             i
@@ -2293,12 +2329,12 @@ mod momentum3d {
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => j + ny,
-                FlowBc3D::NoSlip => return -w_at(w, grid, bounds, i, 0, k),
+                FlowBc3D::NoSlip => return -w_at(w, grid, walls, i, 0, k),
             }
         } else if j >= ny {
             match bounds.top {
                 FlowBc3D::Periodic => j - ny,
-                FlowBc3D::NoSlip => return -w_at(w, grid, bounds, i, ny - 1, k),
+                FlowBc3D::NoSlip => return -w_at(w, grid, walls, i, ny - 1, k),
             }
         } else {
             j
@@ -2413,7 +2449,8 @@ mod momentum3d {
     }
 
     /// Discrete Laplacian of the `x` velocity on the faces it evolves.
-    pub(super) fn laplacian_u(u: &Scalar3D, grid: &Grid3D, bounds: FlowBounds3D) -> Scalar3D {
+    pub(super) fn laplacian_u(u: &Scalar3D, grid: &Grid3D, walls: WallMotion3D) -> Scalar3D {
+        let bounds = walls.bounds;
         let (ny, nz) = (grid.ny(), grid.nz());
         let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
         let (i0, i1) = u_face_range(grid, bounds);
@@ -2426,7 +2463,7 @@ mod momentum3d {
                         j,
                         k,
                         [laplacian_at(
-                            |ii, jj, kk| u_at(u, grid, bounds, ii, jj, kk),
+                            |ii, jj, kk| u_at(u, grid, walls, ii, jj, kk),
                             i as isize,
                             j as isize,
                             k as isize,
@@ -2442,7 +2479,8 @@ mod momentum3d {
     }
 
     /// Discrete Laplacian of the `y` velocity on the faces it evolves.
-    pub(super) fn laplacian_v(v: &Scalar3D, grid: &Grid3D, bounds: FlowBounds3D) -> Scalar3D {
+    pub(super) fn laplacian_v(v: &Scalar3D, grid: &Grid3D, walls: WallMotion3D) -> Scalar3D {
+        let bounds = walls.bounds;
         let (nx, nz) = (grid.nx(), grid.nz());
         let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
         let (j0, j1) = v_face_range(grid, bounds);
@@ -2455,7 +2493,7 @@ mod momentum3d {
                         j,
                         k,
                         [laplacian_at(
-                            |ii, jj, kk| v_at(v, grid, bounds, ii, jj, kk),
+                            |ii, jj, kk| v_at(v, grid, walls, ii, jj, kk),
                             i as isize,
                             j as isize,
                             k as isize,
@@ -2471,7 +2509,8 @@ mod momentum3d {
     }
 
     /// Discrete Laplacian of the `z` velocity on the faces it evolves.
-    pub(super) fn laplacian_w(w: &Scalar3D, grid: &Grid3D, bounds: FlowBounds3D) -> Scalar3D {
+    pub(super) fn laplacian_w(w: &Scalar3D, grid: &Grid3D, walls: WallMotion3D) -> Scalar3D {
+        let bounds = walls.bounds;
         let (nx, ny) = (grid.nx(), grid.ny());
         let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
         let (k0, k1) = w_face_range(grid, bounds);
@@ -2484,7 +2523,7 @@ mod momentum3d {
                         j,
                         k,
                         [laplacian_at(
-                            |ii, jj, kk| w_at(w, grid, bounds, ii, jj, kk),
+                            |ii, jj, kk| w_at(w, grid, walls, ii, jj, kk),
                             i as isize,
                             j as isize,
                             k as isize,
@@ -2523,9 +2562,10 @@ mod momentum3d {
         v: &Scalar3D,
         w: &Scalar3D,
         grid: &Grid3D,
-        bounds: FlowBounds3D,
+        walls: WallMotion3D,
         scheme: AdvectionScheme,
     ) -> (Scalar3D, Scalar3D, Scalar3D) {
+        let bounds = walls.bounds;
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         let mut uc = Scalar3D::cell(grid.clone());
         let mut vc = Scalar3D::cell(grid.clone());
@@ -2538,22 +2578,22 @@ mod momentum3d {
                         i,
                         j,
                         k,
-                        0.5 * (u_at(u, grid, bounds, ii, jj, kk)
-                            + u_at(u, grid, bounds, ii + 1, jj, kk)),
+                        0.5 * (u_at(u, grid, walls, ii, jj, kk)
+                            + u_at(u, grid, walls, ii + 1, jj, kk)),
                     );
                     vc.set_value(
                         i,
                         j,
                         k,
-                        0.5 * (v_at(v, grid, bounds, ii, jj, kk)
-                            + v_at(v, grid, bounds, ii, jj + 1, kk)),
+                        0.5 * (v_at(v, grid, walls, ii, jj, kk)
+                            + v_at(v, grid, walls, ii, jj + 1, kk)),
                     );
                     wc.set_value(
                         i,
                         j,
                         k,
-                        0.5 * (w_at(w, grid, bounds, ii, jj, kk)
-                            + w_at(w, grid, bounds, ii, jj, kk + 1)),
+                        0.5 * (w_at(w, grid, walls, ii, jj, kk)
+                            + w_at(w, grid, walls, ii, jj, kk + 1)),
                     );
                 }
             }
@@ -2563,9 +2603,9 @@ mod momentum3d {
         vc.set_bounds(centre);
         wc.set_bounds(centre);
         (
-            tendency(&uc, u, v, w, grid, bounds, scheme),
-            tendency(&vc, u, v, w, grid, bounds, scheme),
-            tendency(&wc, u, v, w, grid, bounds, scheme),
+            tendency(&uc, u, v, w, grid, walls, scheme),
+            tendency(&vc, u, v, w, grid, walls, scheme),
+            tendency(&wc, u, v, w, grid, walls, scheme),
         )
     }
 
@@ -2576,7 +2616,7 @@ mod momentum3d {
         v: &Scalar3D,
         w: &Scalar3D,
         grid: &Grid3D,
-        bounds: FlowBounds3D,
+        walls: WallMotion3D,
         scheme: AdvectionScheme,
     ) -> Scalar3D {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
@@ -2587,7 +2627,7 @@ mod momentum3d {
             for j in 0..ny {
                 for i in 0..=nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
-                    let speed = u_at(u, grid, bounds, ii, jj, kk);
+                    let speed = u_at(u, grid, walls, ii, jj, kk);
                     let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::X);
                     fx.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
                 }
@@ -2597,7 +2637,7 @@ mod momentum3d {
             for j in 0..=ny {
                 for i in 0..nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
-                    let speed = v_at(v, grid, bounds, ii, jj, kk);
+                    let speed = v_at(v, grid, walls, ii, jj, kk);
                     let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::Y);
                     fy.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
                 }
@@ -2607,7 +2647,7 @@ mod momentum3d {
             for j in 0..ny {
                 for i in 0..nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
-                    let speed = w_at(w, grid, bounds, ii, jj, kk);
+                    let speed = w_at(w, grid, walls, ii, jj, kk);
                     let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::Z);
                     fz.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
                 }
