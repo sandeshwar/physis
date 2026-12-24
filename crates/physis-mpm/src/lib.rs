@@ -47,14 +47,18 @@ pub mod grid;
 pub mod mat3;
 pub mod material;
 pub mod particle;
+pub mod plasticity;
 pub mod solver;
 pub mod sum;
 pub mod transfer;
+pub mod viscoelastic;
 
 pub use grid::{NodeGrid, Wall, Walls};
 pub use mat3::Mat3;
 pub use material::{MaterialError, NeoHookean};
 pub use particle::{BodyError, Particle, block};
+pub use plasticity::{J2Plasticity, PlasticBody, PlasticConfig, PlasticState};
 pub use solver::{Mpm, MpmConfig, StepError, StepReport};
 pub use sum::{ExactSum, Kahan};
 pub use transfer::{STENCIL, ScatterAudit, Stencil, TransferScheme, gather, scatter, stencil};
+pub use viscoelastic::{Viscoelastic, ViscoelasticBody, ViscoelasticState};
