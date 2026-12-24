@@ -6,15 +6,65 @@
 
 use std::time::Duration;
 
-use physis_discir::flow::IncompressibleFlow;
-use physis_discir::{ConservationReport, HeatCapacity, KahanSum, Region, Scalar2D};
-use physis_gpu::{CoupledModel, Device, DsTransportSolver, Grid as GpuGrid, TransportModel};
+use physis_discir::flow::{FlowAngularImpulse, FlowImpulse, FlowStep, IncompressibleFlow};
+use physis_discir::{
+    AdvectionDiffusion, CflControl, ConservationReport, FaceVector2D, Grid2D, HeatCapacity,
+    KahanSum, Region, Scalar2D,
+};
+use physis_gpu::{
+    CoupledModel, Device, DsTransportSolver, Grid as GpuGrid, PressureProjection, ProjectionBounds,
+    ProjectionConfig, TransportModel,
+};
 
 use crate::lower::{FlowThermalConfig, ThermalConfig};
-use crate::simulate::{CoupledThermal, Outcome};
+use crate::simulate::{CoupledFlow, CoupledThermal, HostFlow, Outcome};
 
 /// Number of census readbacks the GPU path takes over a run.
 const CENSUS_BUCKETS: usize = 8;
+
+/// Cells at or above which a coupled GPU run puts the pressure projection on
+/// the device.
+///
+/// The device solve is a Jacobi-preconditioned CG in double-single: it needs
+/// more iterations than the host IC(0) solve and pays a fixed dispatch and
+/// host-sync cost per step. At 80x80 that overhead makes it slower than the
+/// host projection, while from 256x256 (65,536 cells) the device wins; the
+/// selection is made per grid so a small run does not silently take the
+/// slower path.
+pub(crate) const DEVICE_PROJECTION_MIN_CELLS: usize = 256 * 256;
+
+/// Whether a coupled run on `grid` should put the pressure projection on the
+/// device.
+pub(crate) fn device_projection_wins(grid: &Grid2D) -> bool {
+    grid.nx() * grid.ny() >= device_projection_min_cells()
+}
+
+/// A `note:` line stating which pressure-projection path a coupled GPU run
+/// will take and why.
+pub(crate) fn projection_note(grid: &Grid2D) -> String {
+    let cells = grid.nx() * grid.ny();
+    let threshold = device_projection_min_cells();
+    if cells >= threshold {
+        format!(
+            "the coupled pressure projection runs on the device \
+             ({cells} cells, at or above the {threshold} cell threshold)"
+        )
+    } else {
+        format!(
+            "the coupled run keeps the pressure projection on the host because \
+             {cells} cells is below the {threshold} cell threshold where the device solve wins"
+        )
+    }
+}
+
+/// Cell count below which the host projection is kept. `PHYSIS_GPU_PROJECTION_MIN_CELLS`
+/// overrides it so a measurement can force either path on the same grid.
+fn device_projection_min_cells() -> usize {
+    std::env::var("PHYSIS_GPU_PROJECTION_MIN_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEVICE_PROJECTION_MIN_CELLS)
+}
 
 /// Advances the thermal configuration on the GPU by at most `step_cap` steps.
 ///
@@ -160,12 +210,15 @@ fn gpu_region_mean(field: &[f64], grid: GpuGrid, region: &Region) -> f64 {
 /// Runs the coupled thermal–flow configuration on the GPU by at most
 /// `step_cap` steps.
 ///
-/// The momentum prediction, Brinkman penalization and pressure projection stay
-/// on the CPU reference solver; the energy equation advances through the
-/// double-single coupled kernel with the projected staggered velocity. The
-/// step length is clamped with [`crate::simulate::clamp_coupled_dt`], exactly
-/// as on the CPU path, and the conservation ledger is closed from census
-/// readbacks of the double-single state.
+/// The energy equation always advances through the double-single coupled
+/// kernel. For the momentum step, the prediction and Brinkman penalization are
+/// host steps from [`IncompressibleFlow::predict_velocity`]; the pressure
+/// projection runs on the device through [`PressureProjection`] when the grid
+/// is large enough for it to win (see [`DEVICE_PROJECTION_MIN_CELLS`]), and
+/// otherwise stays on the host reference solver. The step length is clamped
+/// with [`crate::simulate::clamp_coupled_dt`], exactly as on the CPU path, and
+/// the conservation ledger is closed from census readbacks of the
+/// double-single state.
 ///
 /// # Errors
 ///
@@ -175,9 +228,293 @@ pub fn execute_coupled(
     step_cap: Option<u32>,
     device: &Device,
 ) -> Result<Outcome, String> {
-    crate::simulate::execute_coupled(config, step_cap, |flow, capacity, diffusivity, region| {
-        CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
-    })
+    if device_projection_wins(&config.grid) {
+        let stepper = DeviceFlow::new(device);
+        crate::simulate::execute_coupled(
+            config,
+            step_cap,
+            |flow, capacity, diffusivity, region| {
+                CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
+            },
+            stepper,
+        )
+    } else {
+        crate::simulate::execute_coupled(
+            config,
+            step_cap,
+            |flow, capacity, diffusivity, region| {
+                CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
+            },
+            HostFlow,
+        )
+    }
+}
+
+/// The device momentum step: host prediction, device pressure projection and
+/// the velocity update back onto the staggered grid.
+struct DeviceFlow<'a> {
+    device: &'a Device,
+    region: Option<Region>,
+    projection: Option<PressureProjection<'a>>,
+    warm_start: Option<Vec<f64>>,
+}
+
+impl<'a> DeviceFlow<'a> {
+    fn new(device: &'a Device) -> Self {
+        Self {
+            device,
+            region: None,
+            projection: None,
+            warm_start: None,
+        }
+    }
+}
+
+impl CoupledFlow for DeviceFlow<'_> {
+    fn advance(
+        &mut self,
+        flow: &mut IncompressibleFlow,
+        cfl: &CflControl,
+        dt: f64,
+        temperature: &Scalar2D,
+        region: &Region,
+        pivot: [f64; 2],
+    ) -> Result<FlowStep, String> {
+        let grid = flow.grid().clone();
+        let (nx, ny) = (grid.nx(), grid.ny());
+        let density = flow.config().density;
+        let tolerance = flow.config().pressure_tolerance;
+        let max_iterations = flow.config().pressure_max_iterations.max(25_000);
+
+        let prediction = flow
+            .predict_velocity(cfl, dt, Some(temperature), Some(region))
+            .map_err(|error| format!("flow step failed: {error}"))?;
+        let velocity_before = flow.velocity().clone();
+        let momentum_before = flow.momentum();
+        let angular_before = flow.angular_momentum();
+        let momentum_pred = face_momentum(&prediction.velocity, &grid, density);
+        let angular_pred = face_angular_momentum(&prediction.velocity, &grid, pivot, density);
+
+        if self.region.as_ref() != Some(region) {
+            let gpu_grid = GpuGrid::new(
+                u32::try_from(nx).map_err(|_| "grid too large for the GPU".to_owned())?,
+                u32::try_from(ny).map_err(|_| "grid too large for the GPU".to_owned())?,
+            )
+            .map_err(|error| format!("GPU grid rejected: {error}"))?;
+            let mask = body_mask(&grid, region);
+            let config = ProjectionConfig::new(grid.dx(), grid.dy())
+                .with_bounds(ProjectionBounds::no_slip())
+                .with_tolerance(tolerance)
+                .with_max_iterations(max_iterations)
+                .with_checkpoint(64);
+            let projection = PressureProjection::new(self.device, gpu_grid, config, Some(&mask))
+                .map_err(|error| format!("GPU pressure projection setup failed: {error}"))?;
+            self.projection = Some(projection);
+            self.region = Some(region.clone());
+            self.warm_start = None;
+        }
+
+        let velocity_x = flatten_x(&prediction.velocity, nx, ny);
+        let velocity_y = flatten_y(&prediction.velocity, nx, ny);
+        let projection = self
+            .projection
+            .as_mut()
+            .expect("the projection is built above");
+        let outcome = projection
+            .project(
+                &velocity_x,
+                &velocity_y,
+                prediction.dt,
+                self.warm_start.as_deref(),
+            )
+            .map_err(|error| format!("GPU pressure projection failed: {error}"))?;
+        if outcome.residual > tolerance && outcome.iterations >= max_iterations {
+            return Err(format!(
+                "GPU pressure projection failed: {} iterations left residual {:e}",
+                outcome.iterations, outcome.residual
+            ));
+        }
+
+        let mut x_face = Scalar2D::x_face(grid.clone());
+        let mut y_face = Scalar2D::y_face(grid.clone());
+        for j in 0..ny {
+            for i in 0..=nx {
+                x_face.set(i, j, [outcome.velocity_x[j * (nx + 1) + i]]);
+            }
+        }
+        for j in 0..=ny {
+            for i in 0..nx {
+                y_face.set(i, j, [outcome.velocity_y[j * nx + i]]);
+            }
+        }
+        flow.set_velocity(FaceVector2D {
+            x: x_face,
+            y: y_face,
+        });
+        self.warm_start = Some(outcome.pressure);
+
+        let projected = flow.velocity();
+        let momentum_after = flow.momentum();
+        let angular_after = flow.angular_momentum();
+        let divergence = projected.divergence();
+        let mut max_divergence: f64 = 0.0;
+        for (i, j) in grid.iter_cells() {
+            if !region.contains(i, j) {
+                max_divergence = max_divergence.max(divergence.value(i as isize, j as isize).abs());
+            }
+        }
+        let courant = {
+            let mut model =
+                AdvectionDiffusion::uniform(&grid, [0.0, 0.0], flow.config().kinematic_viscosity);
+            model.velocity = velocity_before;
+            cfl.local_cfl(&model, prediction.dt).max_abs()
+        };
+
+        Ok(FlowStep {
+            dt: prediction.dt,
+            pressure_iterations: outcome.iterations,
+            pressure_residual: outcome.residual,
+            max_divergence,
+            courant,
+            max_speed: projected.max_speed(),
+            slip_speed: slip_speed(projected, &grid, region),
+            impulse: FlowImpulse {
+                advective: [
+                    momentum_pred[0] - momentum_before[0] - prediction.drag[0],
+                    momentum_pred[1] - momentum_before[1] - prediction.drag[1],
+                ],
+                viscous: [0.0; 2],
+                pressure: [
+                    momentum_after[0] - momentum_pred[0],
+                    momentum_after[1] - momentum_pred[1],
+                ],
+                body: [0.0; 2],
+                buoyancy: [0.0; 2],
+                drag: prediction.drag,
+            },
+            angular_impulse: FlowAngularImpulse {
+                advective: angular_pred - angular_before - prediction.penalty_torque,
+                viscous: 0.0,
+                pressure: angular_after - angular_pred,
+                body: 0.0,
+                buoyancy: 0.0,
+                inflow: 0.0,
+                outflow: 0.0,
+                enforcement: 0.0,
+            },
+            penalty_torque: prediction.penalty_torque,
+            body_pressure_impulse: [0.0; 2],
+            inflow: [0.0; 2],
+            outflow: [0.0; 2],
+        })
+    }
+}
+
+/// Row-major `j * nx + i` cell mask of the immersed body.
+fn body_mask(grid: &Grid2D, region: &Region) -> Vec<bool> {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let mut mask = vec![false; nx * ny];
+    for j in 0..ny {
+        for i in 0..nx {
+            mask[j * nx + i] = region.contains(i, j);
+        }
+    }
+    mask
+}
+
+fn flatten_x(velocity: &FaceVector2D, nx: usize, ny: usize) -> Vec<f64> {
+    let mut values = Vec::with_capacity((nx + 1) * ny);
+    for j in 0..ny {
+        for i in 0..=nx {
+            values.push(velocity.x_at(i as isize, j as isize));
+        }
+    }
+    values
+}
+
+fn flatten_y(velocity: &FaceVector2D, nx: usize, ny: usize) -> Vec<f64> {
+    let mut values = Vec::with_capacity(nx * (ny + 1));
+    for j in 0..=ny {
+        for i in 0..nx {
+            values.push(velocity.y_at(i as isize, j as isize));
+        }
+    }
+    values
+}
+
+/// Face-weighted total momentum `∫ ρ v dV`, matching the host ledger.
+fn face_momentum(velocity: &FaceVector2D, grid: &Grid2D, density: f64) -> [f64; 2] {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let volume = grid.volume();
+    let mut x = 0.0;
+    for j in 0..ny {
+        for i in 0..=nx {
+            let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+            x += weight * volume * velocity.x_at(i as isize, j as isize);
+        }
+    }
+    let mut y = 0.0;
+    for j in 0..=ny {
+        for i in 0..nx {
+            let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+            y += weight * volume * velocity.y_at(i as isize, j as isize);
+        }
+    }
+    [density * x, density * y]
+}
+
+/// Face-weighted angular momentum about `pivot`, matching the host ledger.
+fn face_angular_momentum(
+    velocity: &FaceVector2D,
+    grid: &Grid2D,
+    pivot: [f64; 2],
+    density: f64,
+) -> f64 {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let volume = grid.volume();
+    let [x0, y0] = grid.origin();
+    let mut sum = 0.0;
+    for j in 0..ny {
+        let y = y0 + (j as f64 + 0.5) * grid.dy();
+        for i in 0..=nx {
+            let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+            sum += weight * volume * (-(y - pivot[1])) * velocity.x_at(i as isize, j as isize);
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+            let x = x0 + (i as f64 + 0.5) * grid.dx();
+            sum += weight * volume * (x - pivot[0]) * velocity.y_at(i as isize, j as isize);
+        }
+    }
+    density * sum
+}
+
+/// Largest speed on a face touching the immersed body, matching the host
+/// Brinkman slip diagnostic.
+fn slip_speed(velocity: &FaceVector2D, grid: &Grid2D, region: &Region) -> f64 {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let mut slip: f64 = 0.0;
+    for j in 0..ny {
+        for i in 0..=nx {
+            let west = i > 0 && region.contains(i - 1, j);
+            let east = i < nx && region.contains(i, j);
+            if west || east {
+                slip = slip.max(velocity.x_at(i as isize, j as isize).abs());
+            }
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            let south = j > 0 && region.contains(i, j - 1);
+            let north = j < ny && region.contains(i, j);
+            if south || north {
+                slip = slip.max(velocity.y_at(i as isize, j as isize).abs());
+            }
+        }
+    }
+    slip
 }
 
 /// The GPU energy step and its live host mirror of the temperature field.

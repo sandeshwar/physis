@@ -156,6 +156,7 @@ fn run(
             gpu::execute_gpu(thermal, steps, device)
         }
         (lower::Config::Flow(flow), Resolution::Gpu(device)) => {
+            eprintln!("note: {}", gpu::projection_note(&flow.grid));
             gpu::execute_coupled(flow, steps, device)
         }
         _ => simulate::execute(&config, steps),
