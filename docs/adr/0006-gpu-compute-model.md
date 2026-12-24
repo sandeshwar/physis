@@ -676,6 +676,87 @@ into `IncompressibleFlow3D` is only needed if the host flow itself must see
 them; the device thermal step reads the shared handle directly. The predictor
 entry point, warm-start pressure and cell-count gate are unchanged.
 
+## 3D transport: Dirichlet and periodic boundaries
+
+The 3D transport kernels previously implemented Neumann walls only: every
+state read clamped into the interior, and only the advective wall flux was
+summed by the balance pass. The kernels now resolve a per-side boundary
+condition for the transported state, matching
+`physis_discir::grid3d::Bounds3D`:
+
+- `TransportBc3D::Neumann` mirrors the adjacent interior cell;
+- `TransportBc3D::Dirichlet(wall)` puts the wall on the boundary face, so a
+  cell ghost is `2 * wall - interior` and the diffusive wall flux is included
+  in the balance ledger;
+- `TransportBc3D::Periodic` wraps to the opposite side, including the
+  second-order upwind far cell and the two opposite wall faces.
+
+`TransportBounds3D` holds the six sides independently and defaults to
+Neumann, so existing solvers and tests are unchanged.
+`TransportModel3D::with_bounds` and `CoupledModel3D::with_bounds` select the
+boundary conditions; the stage and balance kernels carry them in their
+uniform blocks as codes plus double-single wall values. Capacity and
+conductivity still clamp into the interior, matching `capacity_at` and
+`conductivity_at` in `physis-discir`; only the state obeys the configured
+boundaries, exactly as `Scalar3D::advance` documents. The staggered velocity
+faces are read directly from their flat arrays, as on the CPU.
+
+The balance pass already evaluates the full face flux from `state_at`, so
+Dirichlet diffusive flux and the periodic seam are accounted for without a
+new dispatch: for a periodic pair the low and high wall faces have equal and
+opposite outward flux and the net ledger contribution cancels to round-off.
+
+### Agreement and conservation
+
+`crates/physis-gpu/tests/transport3d.rs` and
+`crates/physis-gpu/tests/coupled_transport3d.rs` compare against
+`AdvectionDiffusion3D` with the same per-side bounds on both sides. The
+Dirichlet fixture uses different wall temperatures on each side
+(`280`–`330 K`) and a piecewise-capacity cube; the periodic fixture uses
+`Bounds3D::periodic()` with the same driven flow.
+
+| Check | Result |
+| --- | --- |
+| Scalar Dirichlet, 16³, 50 steps, max relative difference | **5.473e-14** |
+| Scalar Dirichlet, boundary in/out vs `FaceFluxes3D::boundary_balance` | matches to `< 1e-9` relative |
+| Scalar periodic, 16³, 50 steps, max relative difference | **6.991e-14** |
+| Scalar periodic, 16³, 200 steps, max relative energy drift | **7.669e-16** |
+| Coupled Dirichlet, 12³, 20 steps, max relative difference | **6.632e-14** |
+| Coupled Dirichlet, boundary in/out vs CPU ledger | matches to `< 1e-9` relative |
+| Coupled periodic, 12³, 20 steps, max relative difference | **7.301e-14** |
+| Coupled periodic, 16³, 200 steps, max relative energy drift | **7.309e-16** |
+
+The periodic energy drift uses `ConservationAudit3D`, folding in the solver's
+boundary totals; the in/out totals are equal (`1.649e9` scalar, `2.947e8`
+coupled) so the net seam flux is zero to double-single round-off. The
+existing Neumann tests are unchanged and still pass at their previous
+numbers.
+
+The 2D transport kernels were **not** extended: `transport_stage.wgsl`,
+`transport_coarse.wgsl` and `transport_coupled.wgsl` use a two-level
+fine/coarse schedule with tiled workgroup staging, so matching Dirichlet
+semantics there means threading ghost handling through the fine stage, the
+coarse update and the coupled body-mask path. That is a separate change; the
+2D path remains Neumann-only.
+
+### What the CLI needs
+
+`physis-cli` should map the flow configuration's `Bounds3D` to
+`TransportBounds3D` and call `.with_bounds(...)` on the `TransportModel3D` or
+`CoupledModel3D` it already builds. Periodic flow configurations should pass
+`TransportBounds3D::periodic()`; a fixed-temperature wall maps to
+`TransportBc3D::Dirichlet(wall)` per side. The solver returns the same
+`boundary_totals()` as before, so the existing `ConservationAudit3D` wiring is
+unchanged.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test transport3d -- --nocapture
+cargo test -p physis-gpu --test coupled_transport3d -- --nocapture
+cargo test -p physis-gpu
+```
+
 ## 3D pressure projection: coarse-grid V-cycle
 
 The 3D projection's Jacobi-PCG iterations grew roughly linearly with the grid

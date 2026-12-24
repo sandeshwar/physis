@@ -10,12 +10,12 @@
 use std::f64::consts::PI;
 
 use physis_discir::{
-    AdvectionDiffusion3D, AdvectionScheme, Bounds3D, CflControl3D, FaceVector3D,
+    AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds3D, CflControl3D, FaceVector3D,
     Grid3D as CpuGrid3D, Location3D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, Device, DsTransportSolver3D, Grid3D,
-    TimeScheme3D,
+    TimeScheme3D, TransportBc3D, TransportBounds3D,
 };
 
 const FLUID_CAPACITY: f64 = 4.0e6;
@@ -329,6 +329,136 @@ fn euler_and_upwind_match_the_cpu_reference() {
     assert!(
         error < 1.0e-9,
         "3D coupled Euler/upwind drifted to {error:.3e}"
+    );
+}
+
+#[test]
+fn coupled_dirichlet_walls_match_the_cpu_reference() {
+    let Some((device, _guard)) = device_or_skip("coupled_dirichlet_walls_match_the_cpu_reference")
+    else {
+        return;
+    };
+    let mut fixture = fixture(12);
+    fixture.cpu_field.set_bounds(Bounds3D {
+        left: Bc::Dirichlet(310.0),
+        right: Bc::Dirichlet(280.0),
+        bottom: Bc::Dirichlet(300.0),
+        top: Bc::Dirichlet(330.0),
+        back: Bc::Dirichlet(290.0),
+        front: Bc::Dirichlet(315.0),
+    });
+    let gpu_bounds = TransportBounds3D {
+        left: TransportBc3D::Dirichlet(310.0),
+        right: TransportBc3D::Dirichlet(280.0),
+        bottom: TransportBc3D::Dirichlet(300.0),
+        top: TransportBc3D::Dirichlet(330.0),
+        back: TransportBc3D::Dirichlet(290.0),
+        front: TransportBc3D::Dirichlet(315.0),
+    };
+    let model = cpu_model(&fixture, &fixture.initial_velocity.cpu);
+    let mut solver = DsTransportSolver3D::new_coupled(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(&fixture).with_bounds(gpu_bounds),
+    )
+    .expect("coupled solver");
+    let dt = 0.9 * solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+
+    let mut reference = fixture.cpu_field.clone();
+    let (mut cpu_in, mut cpu_out) = (0.0_f64, 0.0_f64);
+    for _ in 0..20 {
+        solver.step(dt).expect("step");
+        let step = reference.advance(&model, dt).expect("cpu step");
+        let balance = step.fluxes.boundary_balance(&fixture.cpu_grid, dt);
+        cpu_in += balance.inflow;
+        cpu_out += balance.outflow;
+        reference = step.state;
+    }
+    let out = solver.read_f64().expect("read");
+    let error = max_relative(&out, &reference, &fixture);
+    let (gpu_in, gpu_out) = solver.boundary_totals();
+    let scale = cpu_in.abs().max(cpu_out.abs()).max(1.0);
+    let ledger_error = (gpu_in - cpu_in).abs().max((gpu_out - cpu_out).abs()) / scale;
+    println!(
+        "20-step 3D coupled Dirichlet GPU vs CPU f64: {error:.3e}; boundary in/out GPU {gpu_in:.6e}/{gpu_out:.6e}, CPU {cpu_in:.6e}/{cpu_out:.6e}"
+    );
+    assert!(
+        error < 1.0e-9,
+        "3D coupled Dirichlet drifted to {error:.3e}"
+    );
+    assert!(
+        ledger_error < 1.0e-9,
+        "3D coupled Dirichlet boundary ledger differs by {ledger_error:.3e}"
+    );
+}
+
+#[test]
+fn coupled_periodic_box_matches_the_cpu_reference() {
+    let Some((device, _guard)) = device_or_skip("coupled_periodic_box_matches_the_cpu_reference")
+    else {
+        return;
+    };
+    let mut fixture = fixture(12);
+    fixture.cpu_field.set_bounds(Bounds3D::periodic());
+    let model = cpu_model(&fixture, &fixture.initial_velocity.cpu);
+    let mut solver = DsTransportSolver3D::new_coupled(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(&fixture).with_bounds(TransportBounds3D::periodic()),
+    )
+    .expect("coupled solver");
+    let dt = 0.9 * solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+
+    let mut reference = fixture.cpu_field.clone();
+    for _ in 0..20 {
+        solver.step(dt).expect("step");
+        reference = reference.advance(&model, dt).expect("cpu step").state;
+    }
+    let out = solver.read_f64().expect("read");
+    let error = max_relative(&out, &reference, &fixture);
+    println!("20-step 3D coupled periodic GPU vs CPU f64: {error:.3e}");
+    assert!(error < 1.0e-9, "3D coupled periodic drifted to {error:.3e}");
+}
+
+#[test]
+fn coupled_periodic_box_conserves_energy() {
+    let Some((device, _guard)) = device_or_skip("coupled_periodic_box_conserves_energy") else {
+        return;
+    };
+    let fixture = fixture(16);
+    let mut solver = DsTransportSolver3D::new_coupled(
+        &device,
+        fixture.gpu_grid,
+        gpu_model(&fixture).with_bounds(TransportBounds3D::periodic()),
+    )
+    .expect("coupled solver");
+    let dt = 0.9 * solver.stable_dt();
+    solver.upload_state(&fixture.gpu_field).expect("upload");
+    let volume = solver.cell_volume();
+    let initial = solver.read_f64().expect("read");
+    let mut audit =
+        ConservationAudit3D::new(fixture.gpu_grid, volume, &fixture.gpu_capacity, &initial);
+
+    let steps = 200_u32;
+    let census = steps / 8;
+    for _ in 0..8 {
+        for _ in 0..census {
+            solver.step(dt).expect("step");
+        }
+        let out = solver.read_f64().expect("read");
+        let (inflow, outflow) = solver.boundary_totals();
+        audit.record(&out, inflow, outflow);
+    }
+    let drift = audit.max_relative_drift();
+    let (inflow, outflow) = solver.boundary_totals();
+    println!(
+        "200-step 3D coupled periodic energy drift: {drift:.3e} (boundary in/out {inflow:.3e}/{outflow:.3e})"
+    );
+    assert!(
+        drift < 1.0e-12,
+        "3D coupled periodic energy drifted by {drift:.3e}"
     );
 }
 

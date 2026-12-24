@@ -2,9 +2,10 @@
 //!
 //! This is the three-dimensional twin of [`crate::Grid`]: `nx * ny * nz`
 //! interior cells, padded by one ghost layer per axis, indexed
-//! `(x + 1) + (y + 1) * stride_x + (z + 1) * stride_x * stride_y`. The ghost
-//! layer is never read by the transport kernels — every read clamps into the
-//! interior, which is the mirror value a Neumann wall fills on the CPU side.
+//! `(x + 1) + (y + 1) * stride_x + (z + 1) * stride_x * stride_y`. The transport
+//! kernels resolve boundary conditions from the halo contract instead of
+//! reading the uploaded ghost layer: Neumann mirrors the interior, Dirichlet
+//! uses `2w - interior`, and periodic wraps.
 
 use crate::device::GpuError;
 

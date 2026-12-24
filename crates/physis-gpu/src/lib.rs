@@ -22,8 +22,9 @@
 //! [`DsTransportSolver3D`] is its three-dimensional twin over [`Grid3D`]: the
 //! 7-point flux form of `physis_discir::advection3d::AdvectionDiffusion3D`
 //! (capacity from the upwind cell, harmonically averaged conductivity,
-//! direction-consistent upwind reconstruction, Neumann walls, Euler or Heun),
-//! again in double-single with a batched submission and a `f64` census audit.
+//! direction-consistent upwind reconstruction, Neumann/Dirichlet/periodic
+//! boundaries, Euler or Heun), again in double-single with a batched
+//! submission and a `f64` census audit.
 //!
 //! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
 //! conjugate-gradient solve of the cell-centred pressure Poisson equation over
@@ -74,7 +75,8 @@ pub use stencil::{
 pub use transport::{CoupledModel, DsTransportSolver, GpuTiming, LocalStep, TransportModel};
 pub use transport3d::{
     AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, DsTransportSolver3D, GpuTiming3D,
-    LocalStep3D, TimeScheme3D, TransportModel3D, conserved_energy3d, conserved_mass3d,
+    LocalStep3D, TimeScheme3D, TransportBc3D, TransportBounds3D, TransportModel3D,
+    conserved_energy3d, conserved_mass3d,
 };
 pub use velocity3d::{FaceVelocityHost3D, StaggeredVelocity3D};
 
