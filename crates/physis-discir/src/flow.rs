@@ -252,6 +252,37 @@ impl std::fmt::Display for FlowError {
 
 impl std::error::Error for FlowError {}
 
+/// The momentum predictor of one flow step, before the pressure projection.
+#[derive(Clone, Debug)]
+pub struct MomentumPrediction {
+    /// Step length actually taken, in seconds.
+    pub dt: f64,
+    /// Predicted face velocity `u*` after advection, viscosity, buoyancy and
+    /// Brinkman penalization.
+    pub velocity: FaceVector2D,
+    /// Momentum the Brinkman penalty removed from the fluid, kg·m/s.
+    pub drag: [f64; 2],
+    /// Torque impulse the penalty delivered, kg·m²/s.
+    pub penalty_torque: f64,
+}
+
+struct PredictionData {
+    dt: f64,
+    u: Scalar2D,
+    v: Scalar2D,
+    adv_u: Scalar2D,
+    adv_v: Scalar2D,
+    lap_u: Scalar2D,
+    lap_v: Scalar2D,
+    buoy_u: Scalar2D,
+    buoy_v: Scalar2D,
+    mask: Option<brinkman::FaceMask>,
+    u_pred: Scalar2D,
+    v_pred: Scalar2D,
+    drag: [f64; 2],
+    penalty_torque: f64,
+}
+
 /// Diagnostics from one [`IncompressibleFlow::step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowStep {
@@ -502,23 +533,45 @@ impl IncompressibleFlow {
         })
     }
 
-    /// Advances the flow by one step.
+    /// Advances the momentum predictor by one step without the pressure
+    /// projection, returning the predicted staggered velocity.
     ///
-    /// `temperature` is required when buoyancy is configured; `body` is the
-    /// solid region for Brinkman penalization (ignored when no [`Brinkman`]
-    /// penalty is configured).
+    /// This is the first half of [`IncompressibleFlow::step`]: advection,
+    /// explicit viscosity, Boussinesq buoyancy and Brinkman penalization. It
+    /// exists so an off-device projection (for example the GPU pressure solve
+    /// in `physis-gpu`) can run on the predicted velocity without duplicating
+    /// the momentum operator on the host.
     ///
     /// # Errors
     ///
     /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
     /// solid region on another grid.
-    pub fn step(
-        &mut self,
+    pub fn predict_velocity(
+        &self,
         cfl: &CflControl,
         dt_requested: f64,
         temperature: Option<&Scalar2D>,
         body: Option<&Region>,
-    ) -> Result<FlowStep, FlowError> {
+    ) -> Result<MomentumPrediction, FlowError> {
+        let data = self.predict_data(cfl, dt_requested, temperature, body)?;
+        Ok(MomentumPrediction {
+            dt: data.dt,
+            velocity: FaceVector2D {
+                x: data.u_pred,
+                y: data.v_pred,
+            },
+            drag: data.drag,
+            penalty_torque: data.penalty_torque,
+        })
+    }
+
+    fn predict_data(
+        &self,
+        cfl: &CflControl,
+        dt_requested: f64,
+        temperature: Option<&Scalar2D>,
+        body: Option<&Region>,
+    ) -> Result<PredictionData, FlowError> {
         let dt = self.clamp_dt(cfl, dt_requested)?;
         let grid = self.grid.clone();
         let bounds = self.config.bounds;
@@ -526,7 +579,6 @@ impl IncompressibleFlow {
         let nu = self.config.kinematic_viscosity;
         let rho = self.config.density;
         let body_force = self.config.body_force;
-        let centre = momentum::cell_bounds(bounds);
 
         if let Some(body) = body
             && !body.matches(&grid)
@@ -613,6 +665,67 @@ impl IncompressibleFlow {
             }
         }
         momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
+
+        Ok(PredictionData {
+            dt,
+            u,
+            v,
+            adv_u,
+            adv_v,
+            lap_u,
+            lap_v,
+            buoy_u,
+            buoy_v,
+            mask,
+            u_pred,
+            v_pred,
+            drag,
+            penalty_torque,
+        })
+    }
+
+    /// Advances the flow by one step.
+    ///
+    /// `temperature` is required when buoyancy is configured; `body` is the
+    /// solid region for Brinkman penalization (ignored when no [`Brinkman`]
+    /// penalty is configured).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
+    /// solid region on another grid.
+    pub fn step(
+        &mut self,
+        cfl: &CflControl,
+        dt_requested: f64,
+        temperature: Option<&Scalar2D>,
+        body: Option<&Region>,
+    ) -> Result<FlowStep, FlowError> {
+        let PredictionData {
+            dt,
+            u,
+            v,
+            adv_u,
+            adv_v,
+            lap_u,
+            lap_v,
+            buoy_u,
+            buoy_v,
+            mask,
+            u_pred,
+            v_pred,
+            drag,
+            penalty_torque,
+        } = self.predict_data(cfl, dt_requested, temperature, body)?;
+        let grid = self.grid.clone();
+        let bounds = self.config.bounds;
+        let (nx, ny) = (grid.nx(), grid.ny());
+        let nu = self.config.kinematic_viscosity;
+        let rho = self.config.density;
+        let body_force = self.config.body_force;
+        let centre = momentum::cell_bounds(bounds);
+        let (u0, u1) = momentum::u_face_range(&grid, bounds);
+        let (jv0, jv1) = momentum::v_face_range(&grid, bounds);
 
         let predicted = FaceVector2D {
             x: u_pred.clone(),
@@ -863,6 +976,118 @@ impl IncompressibleFlow {
         };
         cfl.local_cfl(&model, dt).max_abs()
     }
+}
+
+/// The result of one pressure projection of a predicted staggered velocity.
+#[derive(Clone, Debug)]
+pub struct Projection {
+    /// Corrected face velocity.
+    pub velocity: FaceVector2D,
+    /// Kinematic pressure potential `φ = p / ρ` with zero mean over the fluid
+    /// cells.
+    pub pressure: Scalar2D,
+    /// Conjugate-gradient iterations used.
+    pub iterations: usize,
+    /// Final relative residual of the Poisson solve.
+    pub residual: f64,
+}
+
+/// Projects a predicted staggered velocity onto the divergence-free space.
+///
+/// This is the pressure-projection stage of [`IncompressibleFlow::step`] in
+/// isolation: it solves `-L φ = -(1/dt) div(u*)` on the fluid cells and returns
+/// `u* - dt ∇φ`, keeping every face that touches the immersed body at its
+/// predicted value and re-applying the velocity boundary conditions. Exposing
+/// it separately lets a GPU momentum projection call the identical operator,
+/// so the device and host paths can be checked against each other.
+///
+/// `initial_pressure` is a warm-start potential on the cell-centred grid, in
+/// the same flat row-major layout `pressure::solve_with_initial` expects.
+///
+/// # Errors
+///
+/// Rejects a non-positive or non-finite step, or a solid region on another
+/// grid.
+#[allow(clippy::too_many_arguments)]
+pub fn project_velocity(
+    predicted: &FaceVector2D,
+    dt: f64,
+    bounds: FlowBounds,
+    body: Option<&Region>,
+    tolerance: f64,
+    max_iterations: usize,
+    initial_pressure: Option<&[f64]>,
+) -> Result<Projection, FlowError> {
+    if !dt.is_finite() {
+        return Err(FlowError::NonFiniteDt);
+    }
+    if dt <= 0.0 {
+        return Err(FlowError::NonPositiveDt);
+    }
+    let grid = predicted.x.grid().clone();
+    if let Some(body) = body
+        && !body.matches(&grid)
+    {
+        return Err(FlowError::SolidGridMismatch);
+    }
+    let centre = momentum::cell_bounds(bounds);
+    let (nx, ny) = (grid.nx(), grid.ny());
+
+    let mut u_pred = predicted.x.clone();
+    let mut v_pred = predicted.y.clone();
+    momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
+
+    let predicted_velocity = FaceVector2D {
+        x: u_pred.clone(),
+        y: v_pred.clone(),
+    };
+    let divergence = predicted_velocity.divergence();
+    let mut rhs = Scalar2D::cell(grid.clone());
+    rhs.set_bounds(centre);
+    for j in 0..ny {
+        for i in 0..nx {
+            rhs.set_value(i, j, -divergence.value(i as isize, j as isize) / dt);
+        }
+    }
+
+    let poisson = pressure::solve_with_initial(
+        &rhs,
+        initial_pressure,
+        tolerance,
+        max_iterations,
+        centre,
+        body,
+    );
+    let gradient = poisson.pressure.gradient();
+    let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
+    let mut u_new = u_pred.clone();
+    let mut v_new = v_pred.clone();
+    for j in 0..ny {
+        for i in 0..=nx {
+            if mask.as_ref().is_some_and(|mask| mask.u_at(&grid, i, j)) {
+                continue;
+            }
+            let (ii, jj) = (i as isize, j as isize);
+            u_new.set(i, j, [u_pred.value(ii, jj) - dt * gradient.x.value(ii, jj)]);
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            if mask.as_ref().is_some_and(|mask| mask.v_at(&grid, i, j)) {
+                continue;
+            }
+            let (ii, jj) = (i as isize, j as isize);
+            v_new.set(i, j, [v_pred.value(ii, jj) - dt * gradient.y.value(ii, jj)]);
+        }
+    }
+    momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
+
+    Ok(Projection {
+        velocity: FaceVector2D { x: u_new, y: v_new },
+        pressure: poisson.pressure,
+        iterations: poisson.iterations,
+        residual: poisson.residual,
+    })
 }
 
 /// Normal momentum flux magnitudes crossing the domain boundary over `dt`.
