@@ -40,6 +40,8 @@ Modules:
 | `grid` | `NodeGrid` over `physis_discir::Grid3D`: node mass, momentum, force, velocity; `Walls` (`Open`, `FreeSlip`, `NoSlip`) applied to boundary node velocities |
 | `transfer` | quadratic B-spline stencil (27 nodes), particle-to-grid scatter, grid-to-particle gather |
 | `material` | `NeoHookean` in Lamé parameters: Kirchhoff stress, strain energy, wave speeds |
+| `viscoelastic` | `Viscoelastic` standard linear solid (relaxation time `τ`), `ViscoelasticBody` |
+| `plasticity` | `J2Plasticity` return mapping with linear isotropic hardening, `PlasticBody`, energy ledger |
 | `solver` | `Mpm` step, `MpmConfig`, `StepReport` |
 | `sum` | `Kahan` (Neumaier) and `ExactSum` (Shewchuk expansion) accumulators |
 
@@ -158,6 +160,62 @@ Details behind the numbers:
   removed — PIC, same 200 steps, loses **64.0 %**. (Particle *count* at fixed
   dx does not matter: 2 and 4 particles per cell gave identical drift.)
 
+### 6. Viscoelasticity and J2 plasticity
+
+Both models are opt-in additions built beside the unchanged elastic core. They
+replace the constitutive evaluation on each particle and reuse the same
+transfer, exact mass ledger and leapfrog step.
+
+- **Viscoelasticity** is a standard linear solid: equilibrium neo-Hookean
+  spring with fraction `r` of the stiffness in parallel with a neo-Hookean
+  Maxwell branch relaxing with time constant `τ`. The particle carries the
+  Maxwell overstress `q`; the solver integrates
+  `q̇ + q/τ = (1 − r) dτ₀(F)/dt` with the exact exponential integrator, so a
+  fixed strain leaves `q(t) = q(0⁺) e^{-t/τ}` (stress relaxes to the
+  equilibrium value) and a held load creeps to the equilibrium neo-Hookean
+  strain. Setting `τ = ∞` disables relaxation and selects the instantaneous
+  stress bit-for-bit.
+- **Plasticity** is rate-independent J2 (von Mises) plasticity with linear
+  isotropic hardening `H`. Each particle carries the multiplicative split
+  `F = F_e F_p` (the return map works on `b_e = F C_p⁻¹ Fᵀ`, so it is
+  rotation-invariant), the equivalent plastic strain `α`, and the plastic work
+  `D_p = ∫ (σ_y + H α) dα`. The return is a radial return in Kirchhoff stress,
+  iterated on `b_e` so the final equivalent stress lands on `σ_y + H α`.
+
+Measured acceptance, `cargo test -p physis-mpm`, debug profile, 2026-12-24:
+
+| Criterion | Target | Measured | Test |
+| --- | --- | --- | --- |
+| Viscoelastic fixed-strain relaxation vs `exp(−t/τ)` | < 2 % | **1.4e-12 %** (200 steps, `r = 0.5`) | `tests/viscoelastic.rs` |
+| Creep strain at `t = 10τ` vs equilibrium strain | < 2 % | **−0.34 %** (equilibrium `2.003e-3`) | `tests/viscoelastic.rs` |
+| `τ = ∞` reproduces the elastic path | bitwise / 1e-14 | **bit-identical** over 50 steps (particles and energies) | `tests/viscoelastic.rs` |
+| Uniaxial tension first yield at `σ_y = 1000 Pa` | < 2 % | **+0.000 %** (1000.001 Pa) | `tests/plasticity.rs` |
+| Residual axial strain after unloading vs `exp(α) − 1` | < 2 % | **0.000 %** (0.019815 vs 0.019815) | `tests/plasticity.rs` |
+| Plastic ledger creation | never positive | **−1.3e-8 J/m³** material point; **−1.74e-5 J** MPM bar (max residual) | `tests/plasticity.rs` |
+
+Details:
+
+- **Relaxation / creep** — `E = 1e4 Pa`, `ν = 0.3`, `r = 0.5`, `τ = 0.05 s`.
+  The relaxation run holds a 0.1 % uniaxial strain for 200 steps
+  (`dt = τ/50`); the overstress ratio matches the exponential. The creep run
+  imposes a constant nominal uniaxial stress of 10 Pa with zero lateral stress
+  (solved by nested bisection) and reaches `2.003e-3` equilibrium strain at
+  `t = 10τ`; the retarded time is `τ/r = 2τ`, so the remaining 0.34 % is the
+  expected `e^{-5}` tail. In the elastic limit the solver's 50-step bar
+  trajectory and energies are bit-for-bit identical to `Mpm`.
+- **J2 yield and unloading** — `E = 1e5 Pa`, `ν = 0.3`, `σ_y = 1000 Pa`,
+  `H = 50 Pa`. A strain-driven uniaxial path with zero lateral stress first
+  yields at 1000.001 Pa (0.000 % from `σ_y`), and after pulling to 3 % strain
+  and unloading to zero stress the residual axial strain is 0.019815, exactly
+  `exp(α) − 1` and 0.92 % from the small-strain estimate
+  `ε_total − σ_y/E = 0.020`. The MPM bar (dx = 0.02 m, grips at the end
+  layers) peaks at a mean equivalent stress of 1000.98 Pa, accumulates
+  `α = 0.0211`, and unloads to `log(F_xx) = 0.0197` against `α = 0.0187`
+  (5 % transfer difference). The mechanical ledger
+  `K + ψ(F_e) + V_g − W_ext + D_p` never goes positive: the largest creation
+  residual is −1.74e-5 J (dissipated 1.44e-2 J), so the reported energy is
+  bounded by what the grips supplied.
+
 ## Alternatives rejected
 
 - **Cubic B-spline transfer (4 nodes/axis, 64 per particle)**: smoother and with
@@ -195,9 +253,10 @@ Details behind the numbers:
   - **Fracture** — §6.2 pairs MPM with fracture. A particle-splitting or
     damage-variable model needs a separation criterion and a way to re-seed
     particles along a crack; neither is in this crate.
-  - **Plasticity / viscoelasticity** — tissue is not purely elastic. The
-    splittable parts are the `F` update (`F = Fᵉ Fᵖ`) and a yield/relaxation
-    step; the transfer and solver need no change.
+  - **Anisotropic tissue mechanics** — the J2 and standard-linear-solid models
+    here are isotropic. Fibre-reinforced viscoelasticity and anisotropic yield
+    (e.g. Holzapfel–Ogden tissue laws) need a directional material frame per
+    particle and are not in this crate.
   - **GPU** — `physis-gpu` owns the device kernels; the scatter/gather pair is
     the natural first kernel (sorted particle-to-node pairs), with the exact
     mass ledger either emulated in `f64` or relaxed to compensated `f32` sums
