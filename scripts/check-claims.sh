@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Re-run the deterministic, printed subset of docs/claims-audit.md and fail if
+# any documented value no longer matches the tree.
+#
+# Expected values are read from the "Documented value" column of the audit
+# table, so editing a claim to a wrong value makes this script exit non-zero.
+# Hardware-dependent and unguarded claims are intentionally not checked here;
+# see the audit page for their status.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+AUDIT=docs/claims-audit.md
+CACHE="$(mktemp -d)"
+trap 'rm -rf "$CACHE"' EXIT
+
+fail=0
+checked=0
+
+doc_value() {
+    local id="$1"
+    local row
+    row="$(grep -E "^\| ${id} \|" "$AUDIT" | head -n1)"
+    if [ -z "$row" ]; then
+        echo "check-claims: row $id not found in $AUDIT" >&2
+        exit 2
+    fi
+    printf '%s\n' "$row" \
+        | awk -F'|' '{gsub(/^ +| +$/, "", $4); print $4}' \
+        | tr -d '`' \
+        | grep -oE '[-+]?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?' \
+        | head -n1
+}
+
+run_cached() {
+    local name="$1"
+    local command="$2"
+    local out="$CACHE/$name"
+    if ! eval "$command" >"$out" 2>&1; then
+        echo "check-claims: command failed: $command" >&2
+        tail -n 20 "$out" >&2
+        fail=1
+    fi
+}
+
+# check_sed ID CACHE_NAME SED_PATTERN TOLERANCE abs|rel
+check_sed() {
+    local id="$1"
+    local name="$2"
+    local pattern="$3"
+    local tolerance="$4"
+    local kind="$5"
+    local doc measured
+    doc="$(doc_value "$id")"
+    measured="$(sed -nE "s#.*${pattern}.*#\\1#p" "$CACHE/$name" | tail -n1)"
+    checked=$((checked + 1))
+    if [ -z "$measured" ]; then
+        echo "FAIL $id: no value matched in command output (documented $doc)" >&2
+        fail=1
+        return
+    fi
+    if ! awk -v d="$doc" -v m="$measured" -v t="$tolerance" -v k="$kind" '
+        BEGIN {
+            diff = d - m; if (diff < 0) diff = -diff
+            if (k == "rel") {
+                base = d < 0 ? -d : d
+                ok = diff <= t * base + 1e-300
+            } else {
+                ok = diff <= t
+            }
+            exit(ok ? 0 : 1)
+        }'; then
+        echo "STALE $id: documented $doc, tree produces $measured (tolerance $tolerance $kind)" >&2
+        fail=1
+    fi
+}
+
+cargo build --quiet -p physis-cli
+
+run_cached bench "cargo run --quiet -p xtask -- bench"
+
+run_cached check2d "./target/debug/physis check examples/hot_sphere_2d.phys"
+run_cached checktissue "./target/debug/physis check examples/tissue_oxygen_2d.phys"
+run_cached checkcap "./target/debug/physis check examples/capillary_o2.phys"
+run_cached check3d "./target/debug/physis check examples/hot_sphere_3d.phys"
+
+run_cached cli2d "./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu"
+run_cached cli3d "./target/debug/physis run examples/hot_sphere_3d.phys --backend cpu"
+run_cached clitissue "./target/debug/physis run examples/tissue_oxygen_2d.phys --backend cpu"
+
+run_cached mpm "cargo test --quiet -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture"
+run_cached scale "cargo test --quiet -p physis-scale --test coarse --test zoom -- --nocapture"
+run_cached surrogate "cargo test --quiet -p physis-surrogate --test acceptance -- --nocapture"
+run_cached io "cargo test --quiet -p physis-io --test export -- --nocapture"
+run_cached gpumetal "cargo test --quiet -p physis-gpu --test metal_stencil -- --nocapture"
+run_cached gputs "cargo test --quiet -p physis-gpu --test transport -- --nocapture"
+run_cached gpuds "cargo test --quiet -p physis-gpu --test ds_precision -- --nocapture"
+
+# docs/benchmarks.md baselines (deterministic CPU metrics from xtask bench)
+check_sed B01 bench '"advection_2d_order": ([^,]+)' 0.2 abs
+check_sed B02 bench '"advection_3d_order": ([^,]+)' 0.2 abs
+check_sed B03 bench '"hot_sphere_energy_drift": ([^,]+)' 1e-12 abs
+check_sed B04 bench '"tissue_oxygen_drift": ([^,]+)' 1e-12 abs
+check_sed B05 bench '"mpm_wave_speed_error": ([^,]+)' 0.01 abs
+check_sed B06 bench '"ssa_diffusion_length": ([^,]+)' 0.10 rel
+
+# README.md and docs/architecture.md CLI numbers
+check_sed R01 check2d 'ok: ([0-9]+) items' 0 abs
+check_sed R02 checktissue 'ok: ([0-9]+) items' 0 abs
+check_sed R03 checkcap 'ok: ([0-9]+) items' 0 abs
+check_sed R04 check3d 'ok: ([0-9]+) items' 0 abs
+
+check_sed R06 cli2d 'steps: ([0-9]+)' 0 abs
+check_sed R08 cli2d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R09 cli2d 'water mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R10 cli2d 'peak upward velocity above sphere: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R14 cli3d 'grid: (80) x 80 x 80' 0 abs
+check_sed R12 clitissue 'O2 supplied through wall: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R13 clitissue 'O2 consumed by respiration: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R15 cli3d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A03 cli2d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A04 cli2d 'peak upward velocity above sphere: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A05 cli2d 'pressure CG iterations per step: mean ([-0-9.eE+]+)' 1e-9 rel
+check_sed A08 cli3d 'grid: (80) x 80 x 80' 0 abs
+check_sed A09 cli3d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A10 clitissue 'grid: (31) x 31' 0 abs
+check_sed A11 clitissue 'penetration depth: ([-0-9.eE+]+)' 1e-9 rel
+
+# ADR 0013 MPM measurements
+check_sed M01 mpm 'worst relative error = ([-0-9.eE+]+)' 0.05 rel
+check_sed M02 mpm '\|x\| travelled = ([-0-9.eE+]+) m' 0.02 rel
+check_sed M03 mpm 'relative error = ([-0-9.eE+]+)' 0.05 rel
+check_sed M04 mpm 'worst stored-node gap ([-0-9.eE+]+)' 1e-12 abs
+check_sed M05 mpm 'APIC +drift ([0-9.]+)%' 0.02 rel
+check_sed M06 mpm 'half dt: ([0-9.]+)%' 0.02 rel
+check_sed M07 mpm 'double cells: ([0-9.]+)%' 0.02 rel
+check_sed M08 mpm 'PIC +drift ([0-9.]+)%' 0.02 rel
+check_sed M10 mpm 'dilatational sqrt\(\(λ\+2μ\)/ρ\) = ([0-9.]+) m/s' 0.02 rel
+
+# ADR 0010 renormalisation measurements
+check_sed P08 scale 'scale ratio H/l = 4:.*coarse l2 = ([-0-9.eE+]+)' 0.02 rel
+check_sed P09 scale 'scale ratio H/l = 16:.*coarse l2 = ([-0-9.eE+]+)' 0.02 rel
+check_sed P10 scale 'fixed medium, grid ratio 4: coarse l2 = ([-0-9.eE+]+)' 0.02 rel
+check_sed P11 scale 'zoom: 64 cells, 44 rounds, ([0-9]+) steps' 0.01 rel
+check_sed P12 scale 'fine l2 [^;]*; ([0-9]+) steps' 0.01 rel
+check_sed P14 scale 'cell \(1, 1\): retired true, steps ([0-9]+)' 0 abs
+check_sed P16 scale 'mean face mismatch ([-0-9.eE+]+)' 0.02 rel
+
+# ADR 0014 surrogate measurements
+check_sed Q01 surrogate 'loss ([-0-9.eE+]+) ->' 0.02 rel
+check_sed Q05 surrogate 'max \|gap\| ([-0-9.eE+]+)' 0.02 rel
+check_sed Q06 surrogate 'per step: mean ([-0-9.eE+]+)' 0.02 rel
+check_sed Q07 surrogate 'worst ([-0-9.eE+]+) \(relative' 0.02 rel
+check_sed Q09 surrogate 'identity baseline worst ([-0-9.eE+]+)' 0.02 rel
+check_sed Q11 surrogate 'modes <=  2: accepted, rel L2 ([-0-9.eE+]+)' 0.02 rel
+check_sed Q13 surrogate 'max\|T\| ratio ([-0-9.]+)' 0.01 rel
+check_sed Q14 surrogate 'worst fix-up ([-0-9.eE+]+) %' 0.05 rel
+check_sed Q15 surrogate 'worst field re-sum residue ([-0-9.eE+]+)' 0.05 rel
+check_sed Q16 surrogate 'trajectory vs solver rel L2 ([-0-9.eE+]+)' 0.05 rel
+
+# ADR 0012 export sizes
+check_sed I01 io 'hotspot\.vti: ([0-9]+) bytes' 0 abs
+check_sed I02 io 'hotspot-64\.png: ([0-9]+) bytes' 0 abs
+check_sed I03 io 'hotspot-512\.png: ([0-9]+) bytes' 0 abs
+check_sed I04 io 'frame-64\^3\.vti: ([0-9]+) bytes' 0 abs
+check_sed I05 io 'series-of-10\.pvd: ([0-9]+) bytes' 0 abs
+check_sed I06 io '10-frame series: ([0-9]+) bytes total' 0 abs
+check_sed I07 io 'velocity-64\^3\.vti: ([0-9]+) bytes' 0 abs
+
+# ADR 0006 / 0009 GPU precision measurements
+check_sed G05 gpumetal 'max relative error after 50 steps: ([-0-9.eE+]+)' 0.05 rel
+check_sed G18 gputs '500-step double-single vs f64 reference: ([-0-9.eE+]+)' 0.05 rel
+check_sed G19 gputs '200-step mixed-bucket double-single vs f64 reference: ([-0-9.eE+]+)' 0.05 rel
+check_sed D11 gpuds 'double-single after 500 steps: ([-0-9.eE+]+)' 0.05 rel
+
+if [ "$fail" -ne 0 ]; then
+    echo "check-claims: FAILED ($checked claims checked)" >&2
+    exit 1
+fi
+echo "check-claims: all $checked checked claims match $AUDIT"
