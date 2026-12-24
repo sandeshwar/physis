@@ -296,6 +296,106 @@ cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend g
 cargo test -p physis-cli --test acceptance gpu_device_projection_matches_the_cpu_at_256
 ```
 
+## 3D transport path
+
+The thermal solve had a 3D CPU reference (`AdvectionDiffusion3D`) but only a
+2D GPU path. `physis-gpu` now owns the 3D twin:
+
+- `Grid3D` is a haloed `(nx + 2) × (ny + 2) × (nz + 2)` cell-centred grid with
+  the same layout as `physis-discir`'s `Scalar3D`.
+- `TransportModel3D` carries the cell spacing, uniform velocity, haloed
+  piecewise `capacity`/`diffusivity`, a `max_courant` and the CPU solver's
+  scheme/time choices (`AdvectionScheme3D::{Upwind, SecondOrderUpwind}` and
+  `TimeScheme3D::{Euler, Heun}`, defaulting to `SecondOrderUpwind`/`Heun`).
+- `DsTransportSolver3D` uploads an `f64` haloed field, steps it in
+  double-single, batches up to 32 steps into one submission, and reads the
+  field back as `f64`; `ConservationAudit3D` sums the capacity-weighted energy
+  with Kahan compensation at census readbacks and folds in the solver's
+  cumulative boundary totals.
+- `transport3d_stage.wgsl` is the 7-point flux kernel. It reproduces
+  `face_fluxes3d` and `Scalar3D::advance` exactly: advective flux
+  `capacity_upwind * u * phi` with the direction-consistent upwind
+  reconstruction from commit 1618310, harmonically averaged conductivity
+  `k = capacity * diffusivity`, Neumann walls by clamping every read into the
+  interior, and the same `phi - dt * div(F) / capacity` update.
+- `transport3d_balance.wgsl` reproduces `FaceFluxes3D::boundary_balance`: it
+  sums the outward time-averaged wall flux (Euler: `F1`; Heun:
+  `0.5 * (F1 + F2)`) in one 256-thread workgroup with a grid-stride loop over
+  the six walls and a workgroup-memory reduction, so it scales as `O(nz^2)`.
+- Spacing, velocity, step length and face areas are uploaded as double-single
+  scalars, so the step matches the `f64` CPU model to the double-single
+  resolution.
+
+A Heun step is three dispatches (stage 1, boundary balance, stage 2) and an
+Euler step is two (stage, boundary balance). The stage kernels use an
+`8×8×4` workgroup (256 invocations) over the interior cells. Three double-single
+state planes rotate through `predicted` and `half` so a stage never writes a
+plane it reads; the balance pass runs before stage 2 overwrites the base state.
+
+### Agreement and drift
+
+`crates/physis-gpu/tests/transport3d.rs` compares the device against
+`physis-discir`'s `AdvectionDiffusion3D` on the same data: a piecewise-capacity,
+piecewise-diffusivity cube with Neumann walls. All tests skip cleanly without
+an adapter.
+
+| Check | Result |
+| --- | --- |
+| 50 steps, 24³ smooth field, velocity `(0.2, -0.1, 0.05)`, Heun/2nd-order, max relative difference | **1.347e-13** |
+| 500 steps, 20³ hot sphere, diffusion only, census every 63 steps, max relative energy drift | **2.018e-14** |
+| 20 steps, 16³, Euler/Upwind, Euler/2nd-order, Heun/Upwind, max relative difference | 3.687e-14, 3.841e-14, 5.755e-14 |
+| 5 steps, 12³ driven flow, boundary `in`/`out` vs `FaceFluxes3D::boundary_balance` | 6.202930e7 / 6.349082e7 on both sides |
+| One step, 12³ uniform field, worst change | 1.137e-13 |
+
+The default agreement fixture is the same piecewise capacity (`4.0e6` fluid /
+`4.5e6` solid) and diffusivity (`1.0e-3` / `1.0e-2`) the 2D coupled tests use,
+so the material-interface treatment is exercised on every run.
+
+### Measured throughput
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal, `--release`.
+Fixture: a 400 K steel sphere (radius 0.15) in 300 K water with the piecewise
+capacity and diffusivity above, conduction only, Heun/2nd-order, 20 steps,
+best of five runs at each size. The CPU column is
+`AdvectionDiffusion3D::advance` on the identical field and `dt`; the GPU wall
+column covers the state upload, all steps and the final census readback, and
+the GPU-only column comes from timestamp queries around the two stage passes.
+
+| Grid | Cells | CPU wall | CPU throughput | GPU wall (best) | GPU throughput | GPU-only | Speed-up |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 64³ | 262,144 | 0.6598 s | 7.95e6 cells/s | 0.009147 s | **5.73e8 cells/s** | 6.79e8 cells/s | **72x** |
+| 128³ | 2,097,152 | 5.2066 s | 8.06e6 cells/s | 0.026053 s | **1.61e9 cells/s** | 1.98e9 cells/s | **200x** |
+
+The host-device gap is 0.071 ms/step at 64³ and 0.245 ms/step at 128³, mostly
+the final readback; the stage arithmetic dominates. Agreement against the CPU
+after the timed 20 steps was 5.08e-14 (64³) and 8.83e-14 (128³); the audited
+energy drift was zero to the printed precision for both (the 500-step fixture
+above is the drift check).
+
+Commands:
+
+```text
+cargo test -p physis-gpu
+cargo test -p physis-gpu --test transport3d -- --nocapture
+cargo run --release -p physis-gpu --example transport3d_throughput -- \
+    --sizes 64,128 --steps 20 --repeat 5
+cargo run --release -p xtask -- bench --check
+```
+
+`cargo run --release -p xtask -- bench --check` passes with
+`gpu_f32_throughput` = 8.07e9 cells/s, inside the ±30% band of the saved
+7.42e9 baseline (the untouched `f32` stencil), so no baseline was re-saved.
+
+### What the CLI needs
+
+The GPU crate exposes everything the 3D thermal lane needs but does not wire
+it: `physis-cli` can build a `TransportModel3D` from `AdvectionDiffusion3D`'s
+fields (copying the haloed `Scalar3D` capacity and diffusivity and scaling the
+velocity to the uniform face value), clamp `dt` with `CflControl3D`, call
+`DsTransportSolver3D::step`, read back at the `run / 8` census intervals, and
+close a `ConservationAudit3D` with the solver's `boundary_totals()`. That is a
+`physis-cli` change and is left outside this worktree's scope.
+
 ## What this Metal path cannot do
 
 ### Precision: no `f64` in shaders
@@ -342,10 +442,11 @@ Blueprint 6.3 is therefore unimplemented.
   `workgroupBarrier()`) is used inside the transport stage kernel to fuse the
   face fluxes and the update; a halo exchange across tiles still needs ordered
   dispatches.
-- Workgroup size is fixed at 8x8 here; the adapter allows up to 1024
-  invocations per workgroup, but larger tiles need a different kernel.
+- Workgroup size is fixed at 8x8 for the 2D stencil kernels (8x8x4 for the 3D
+  transport stage); the adapter allows up to 1024 invocations per workgroup,
+  but larger tiles need a different kernel.
 - 65535 workgroups per axis caps one dispatch at about 524,280 cells per axis
-  with 8x8 groups; larger domains need multiple dispatches or 3D tiling.
+  with 8x8 groups; larger domains need multiple dispatches.
 - No multi-GPU halo exchange (MPI/NVLink schedules from 6.4) and no
   FNO/PINO surrogate fusion; the kernel is hand-written WGSL, not generated
   from DiscIR yet.

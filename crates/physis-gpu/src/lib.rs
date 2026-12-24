@@ -19,6 +19,12 @@
 //! all in double-single. `docs/adr/0011-gpu-run.md` records what runs on the
 //! device, what stays on the host, and the readback cost.
 //!
+//! [`DsTransportSolver3D`] is its three-dimensional twin over [`Grid3D`]: the
+//! 7-point flux form of `physis_discir::advection3d::AdvectionDiffusion3D`
+//! (capacity from the upwind cell, harmonically averaged conductivity,
+//! direction-consistent upwind reconstruction, Neumann walls, Euler or Heun),
+//! again in double-single with a batched submission and a `f64` census audit.
+//!
 //! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
 //! conjugate-gradient solve of the cell-centred pressure Poisson equation over
 //! the 2D flow's fluid mask, plus the staggered velocity update
@@ -30,15 +36,18 @@ mod audit;
 mod device;
 mod ds_stencil;
 pub mod float_float;
+mod grid3d;
 mod projection;
 mod stencil;
 mod support;
 mod transport;
+mod transport3d;
 
 pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
 pub use ds_stencil::DsStencilSolver;
 pub use float_float::{Ds, PrimitiveCheck, probe_primitives};
+pub use grid3d::Grid3D;
 pub use projection::{
     ConvergenceSample, PressureProjection, PressureSolution, ProjectionBc, ProjectionBounds,
     ProjectionConfig, ProjectionOutcome,
@@ -48,6 +57,10 @@ pub use stencil::{
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
 };
 pub use transport::{CoupledModel, DsTransportSolver, GpuTiming, LocalStep, TransportModel};
+pub use transport3d::{
+    AdvectionScheme3D, ConservationAudit3D, DsTransportSolver3D, GpuTiming3D, LocalStep3D,
+    TimeScheme3D, TransportModel3D, conserved_energy3d, conserved_mass3d,
+};
 
 /// Entry point for compiling and dispatching kernels on the GPU.
 #[derive(Debug, Default)]
