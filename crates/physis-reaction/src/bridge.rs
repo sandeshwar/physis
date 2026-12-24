@@ -203,6 +203,34 @@ impl Wall {
             ),
         }
     }
+
+    /// Net inward flux through a wall face whose inner side is separated from
+    /// the cell centre by the half-cell diffusive conductance
+    /// `cell_conductance = 2 D / dx`, in `mol/(m² s)`.
+    ///
+    /// The wall law [`Self::flux`] is in series with the half-cell conductance,
+    /// so the flux-continuous face concentration is
+    /// `(g·inside + p·outside) / (g + p)` and [`Self::flux`] evaluated there
+    /// gives `J`. As `p → ∞` this reduces to the fixed-concentration face
+    /// condition `g (outside − inside)`; as `p → 0` it is a sealed wall.
+    #[must_use]
+    pub fn face_flux(&self, species: usize, inside: f64, cell_conductance: f64) -> f64 {
+        match self {
+            Self::Sealed => 0.0,
+            Self::Permeable {
+                outside,
+                permeability,
+            } => {
+                let p = permeability[species];
+                if p.is_infinite() {
+                    return cell_conductance * (outside[species] - inside);
+                }
+                let face =
+                    (cell_conductance * inside + p * outside[species]) / (cell_conductance + p);
+                self.flux(species, face)
+            }
+        }
+    }
 }
 
 /// 1D cell geometry and transport parameters.
@@ -755,6 +783,30 @@ mod tests {
 
     fn capwall_net() -> ReactionNetwork {
         reversible_pair(1.0, 0.5).unwrap()
+    }
+
+    #[test]
+    fn face_flux_limits_are_sealed_and_fixed_concentration() {
+        let outside = 2.0;
+        let inside = 0.5;
+        let g = 3.0;
+        assert_eq!(Wall::Sealed.face_flux(0, inside, g), 0.0);
+        let zero = Wall::permeable(1, outside, 0.0);
+        assert_eq!(zero.face_flux(0, inside, g), 0.0);
+
+        let p = 4.0;
+        let wall = Wall::permeable(1, outside, p);
+        let face = (g * inside + p * outside) / (g + p);
+        let expected = p * (outside - face);
+        assert!((wall.face_flux(0, inside, g) - expected).abs() < 1e-12);
+
+        let big = Wall::permeable(1, outside, 1.0e6);
+        let limit = g * (outside - inside);
+        let gap = (big.face_flux(0, inside, g) - limit).abs() / limit;
+        assert!(
+            gap < 1.0e-4,
+            "p -> infinity must recover g (outside - inside), gap {gap:e}"
+        );
     }
 
     #[test]

@@ -311,6 +311,11 @@ pub struct ReactionConfig {
     pub diffusivity: f64,
     /// Fixed concentration held at the vessel wall, `mol/m³`.
     pub wall_value: f64,
+    /// Declared capillary-wall permeability, `m/s`.
+    ///
+    /// `f64::INFINITY` when the couple omits `permeability`, which is the
+    /// fixed-concentration (`p → ∞`) limit.
+    pub permeability: f64,
     /// Cells the reaction acts in.
     pub region: Region,
     /// The reaction network built from the module's species and reaction.
@@ -1428,6 +1433,12 @@ fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
     }
 
     let permeability = couple_permeability(couple)?;
+    if permeability.is_nan() || permeability < 0.0 {
+        return Err(LowerError::new(
+            &couple.name,
+            "`permeability` must be a non-negative rate",
+        ));
+    }
 
     let (reactants, products) = reaction_stoichiometry(reaction)?;
     let consumed_per_firing = reactants
@@ -1485,12 +1496,19 @@ fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
     let region = Region::full(&grid);
 
     let mut notes = vec![
-        format!(
-            "couple `{}`: the permeable wall is realised as a fixed-concentration reservoir \
-             (the infinite-permeability limit) held at `{}` on the x = 0 face; a finite \
-             permeability is not integrated",
-            couple.name, wall_value
-        ),
+        if permeability.is_finite() {
+            format!(
+                "couple `{}`: the permeable wall is integrated as `J = p (c_blood - c_wall)` \
+                 per boundary face with p = {} m/s and c_blood = {} mol/m³ on the x = 0 face",
+                couple.name, permeability, wall_value
+            )
+        } else {
+            format!(
+                "couple `{}`: no `permeability` is declared, so the wall is held at the \
+                 reservoir concentration {} mol/m³ on the x = 0 face (the `p -> infinity` limit)",
+                couple.name, wall_value
+            )
+        },
         format!(
             "reaction `{}`: diffusion and reaction are operator-split (diffuse, then consume); \
              the splitting error is first order in dt",
@@ -1501,13 +1519,6 @@ fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
             reaction.name
         ),
     ];
-    if permeability.is_finite() {
-        notes.push(format!(
-            "couple `{}`: the declared permeability {} m/s only sets the reservoir; the wall \
-             concentration is fixed",
-            couple.name, permeability
-        ));
-    }
     if initial_value != 0.0 {
         notes.push(format!(
             "field `{}` starts at {} mol/m³; the solver warms up to the reaction–diffusion \
@@ -1524,6 +1535,7 @@ fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
         initial,
         diffusivity,
         wall_value,
+        permeability,
         region,
         network,
         reaction_index,
