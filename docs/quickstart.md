@@ -42,6 +42,8 @@ $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
 $ ./target/debug/physis check examples/hot_sphere_3d.phys
 ok: 12 items
+$ ./target/debug/physis check examples/conduction_2d.phys
+ok: 10 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -269,6 +271,44 @@ The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`
 exits `2`: its `SoftVolume3D` tissue domain and `surrogate` solve clause are
 outside the lowering subset.
 
+### Run the tiled conduction example
+
+```sh
+./target/debug/physis run examples/conduction_2d.phys --tiles 4 4
+```
+
+`examples/conduction_2d.phys` is the fifth reference example: the hot-steel
+disk reduced to 2D conduction only. It runs on the dense 128×128 path in 3
+steps with zero energy drift, and `--tiles 4 4` runs the same horizon on the
+brick decomposition. The stable tiled report lines are:
+
+<!-- quickstart-tiled-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu (tiled)
+steps: 3
+simulated seconds: 5.0
+energy drift: 0.0 (relative 0.0)
+bricks: 16 (4 x 4 of 32 x 32 cells, level 2)
+level distribution: fine 6.2% / coarse 62.5% / asleep 31.2%
+brick-steps: fine 6, coarse 30, skipped 30 (coarse is intervals, not substeps)
+skipped brick-steps: 30
+tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x slower at 4k cells
+```
+
+The tiled path reports its own `backend: cpu (tiled)` and has no `max CFL`,
+temperature or `operator split` lines. Its honest speed story is in the
+`tiling:` line: at this size the brick decomposition is measured about 1.5×
+slower than the dense grid, and the win is adaptivity and skipped work, not raw
+speed.
+
+`--tiles` is only wired for the 2D conduction lowering. Coupled, 3D and
+reaction modules exit `2` and print one `error:` line naming the lowering that
+was refused; `--tiles` also requires two brick counts and a decomposition that
+divides the grid evenly. The exact rejection lines are pinned in the
+[architecture page](architecture.md#the-tiled-conduction-run).
+
 ## 5. Write a minimal module that checks clean
 
 Save this as `minimal.phys`:
@@ -304,10 +344,10 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the four reference programs and the C
+- [Examples](../examples/README.md) for the five reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the three lowered paths
-  and what is not wired yet.
+- [Architecture](architecture.md) for the crate map, the four lowered paths,
+  the tiled conduction mode and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal
   step.

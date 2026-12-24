@@ -165,6 +165,7 @@ fn example_programs_check_clean() {
         "examples/tissue_oxygen_2d.phys",
         "examples/capillary_o2.phys",
         "examples/hot_sphere_3d.phys",
+        "examples/conduction_2d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -221,6 +222,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/tissue_oxygen_2d.phys",
         "examples/capillary_o2.phys",
         "examples/hot_sphere_3d.phys",
+        "examples/conduction_2d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -661,6 +663,90 @@ fn gpu_coupled_run_outputs_match_cli() {
     ] {
         let expected = text_block_after(&root.join(path), marker);
         assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// The tiled conduction run's stable lines, pinned in the quickstart, the
+/// examples README and the architecture page.
+#[test]
+fn tiled_conduction_run_matches_cli() {
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--tiles",
+            "4",
+            "4",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "tiled conduction run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("docs/quickstart.md", "<!-- quickstart-tiled-run-output"),
+        ("examples/README.md", "<!-- examples-tiled-run-output"),
+        ("docs/architecture.md", "<!-- architecture-tiled-run-output"),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// `--tiles` rejects coupled, 3D and reaction modules with the error lines
+/// pinned in the architecture page.
+#[test]
+fn tiled_rejections_match_docs() {
+    let root = workspace_root();
+    let expected = text_block_after(
+        &root.join("docs/architecture.md"),
+        "<!-- architecture-tiled-rejection-output",
+    );
+    let lines: Vec<&str> = expected
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("error:"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "the architecture page pins three --tiles rejections:\n{expected}"
+    );
+
+    for (relative, expected_line) in [
+        ("examples/hot_sphere_2d.phys", lines[0]),
+        ("examples/hot_sphere_3d.phys", lines[1]),
+        ("examples/tissue_oxygen_2d.phys", lines[2]),
+    ] {
+        let output = Command::new(EXE)
+            .args(["run", relative, "--tiles", "2", "2", "--steps", "1"])
+            .current_dir(&root)
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{relative}: --tiles must reject the module:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_line),
+            "{relative}: documented error `{expected_line}` is missing from:\n{stderr}"
+        );
     }
 }
 

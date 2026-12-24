@@ -19,10 +19,14 @@ The short version of the current state:
   `physis-discir` and prints a run report: a coupled incompressible-flow and
   thermal path when a 2D module declares a momentum law, a conduction-only
   thermal path otherwise (2D, or 3D for a `Volume3D` domain), or a
-  reaction–diffusion path when it declares a `reaction`. The hot-sphere
-  examples run end to end in 2D and 3D; `capillary_o2.phys` checks but is not
-  lowered because its `SoftVolume3D` domain and `surrogate` clause are outside
-  the subset.
+  reaction–diffusion path when it declares a `reaction`. The hot-sphere,
+  conduction, tissue and 3D examples run end to end; `capillary_o2.phys` checks
+  but is not lowered because its `SoftVolume3D` domain and `surrogate` clause
+  are outside the subset.
+- `--tiles BX BY` runs the 2D conduction path on a `BX x BY` brick
+  decomposition. Coupled, 3D and reaction runs reject the flag with exit code
+  `2` and an error naming the lowering; the flag also requires two brick counts
+  that divide the grid evenly.
 - The Metal step in `physis-gpu` runs the 2D thermal step with
   `--backend gpu`, both in the coupled flow path and in the conduction-only
   path; a coupled run also puts the pressure projection on the device at
@@ -841,12 +845,16 @@ cover.
   motion. A single `reaction` declaration selects the reaction–diffusion path
   instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
   substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
-  concentration. `--grid`, `--steps` and `--json` apply to all paths. `refine`,
-  `sleep` and the accelerator `target` are advisory notes, and mass is reported
-  as constant because no path transports mass through the closed domain.
-  Populations, multiple domains, multiple bodies, general interfaces,
-  `surrogate` solve clauses and `SoftVolume3D` domains are rejected with
-  status `2`.
+  concentration. `--grid`, `--steps` and `--json` apply to all paths, and
+  `--tiles BX BY` applies to the 2D conduction path only: it steps the same
+  `Grid2D` as a brick decomposition, reports bricks, level distribution and
+  skipped brick-steps, and rejects coupled, 3D and reaction lowerings with
+  status `2`. Tiling is measured about 1.5× slower at 4,000 cells; the win is
+  adaptivity and skipped work. `refine`, `sleep` and the accelerator `target`
+  are advisory notes, and mass is reported as constant because no path
+  transports mass through the closed domain. Populations, multiple domains,
+  multiple bodies, general interfaces, `surrogate` solve clauses and
+  `SoftVolume3D` domains are rejected with status `2`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, and a double-single
   Jacobi-preconditioned pressure projection. `physis run --backend gpu`

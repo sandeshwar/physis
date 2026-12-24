@@ -9,24 +9,27 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers three examples onto
-finite-volume solvers. The hot-sphere module has a momentum law, so it runs the
-coupled incompressible-flow and thermal path; a module without one takes the
-conduction-only thermal path, in 2D or in 3D. Both 2D paths can run on Metal
-with `--backend gpu`: the thermal step is on the device, and a coupled run also
-puts the pressure projection on the device when the grid has at least 65,536
-cells (256×256). Below that threshold the projection stays on the host and the
-run prints a note. Momentum prediction and Brinkman penalization remain host
-steps either way. The reaction–diffusion path runs on the CPU. Only the 3D
+semantically checks a module, and `physis run` lowers four reference examples
+onto finite-volume solvers. The hot-sphere module has a momentum law, so it
+runs the coupled incompressible-flow and thermal path; a module without one
+takes the conduction-only thermal path, in 2D or in 3D. The 2D conduction path
+can also step on a brick decomposition with `--tiles BX BY`; coupled, 3D and
+reaction runs reject that flag. Both 2D paths can run on Metal with
+`--backend gpu`: the thermal step is on the device, and a coupled run also puts
+the pressure projection on the device when the grid has at least 65,536 cells
+(256×256). Below that threshold the projection stays on the host and the run
+prints a note. Momentum prediction and Brinkman penalization remain host steps
+either way. The reaction–diffusion path runs on the CPU. Only the 3D
 `SoftVolume3D` example (`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
-- `physis check` accepts all four reference examples:
+- `physis check` accepts all five reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
-  `examples/capillary_o2.phys` (`ok: 8 items`) and
-  `examples/hot_sphere_3d.phys` (`ok: 12 items`). It checks names, units,
+  `examples/capillary_o2.phys` (`ok: 8 items`),
+  `examples/hot_sphere_3d.phys` (`ok: 12 items`) and
+  `examples/conduction_2d.phys` (`ok: 10 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -76,6 +79,13 @@ water mean temperature: 293.1517366815351 K
   zero drift. Momentum, buoyancy and advection are not integrated in 3D, and
   `--backend gpu` prints a note and stays on the CPU because there is no 3D
   device path.
+- `physis run examples/conduction_2d.phys --tiles 4 4` runs the 2D conduction
+  path on a 4×4 brick decomposition: a 128×128 grid in 3 steps, 16 bricks of
+  32×32 cells, 30 skipped brick-steps, and zero energy drift. The report states
+  the honest speed story: tiling is measured about 1.5× slower at 4,000 cells
+  and the win is adaptivity and skipped work, not raw speed. `--tiles` rejects
+  coupled, 3D and reaction runs with exit code `2` and a message naming the
+  lowering it refused.
 - `capillary_o2.phys` checks but is outside the current run subset: it declares
   a 3D `SoftVolume3D` tissue domain and a `surrogate` solve clause, and
   `physis run` supports neither.
@@ -89,7 +99,7 @@ water mean temperature: 293.1517366815351 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **561 tests** (536 library/integration plus 25
+- `cargo test --workspace` passes **580 tests** (555 library/integration plus 25
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
@@ -121,6 +131,10 @@ the same window: `hot_sphere_3d.phys` now runs the conduction-only 3D step on
 an 80×80×80 grid (598.3089873403553 K sphere), and `physis-mpm` gained a
 library-level two-way coupling of its particles to a 3D incompressible flow;
 neither the 3D momentum terms nor the MPM coupling are reachable from the CLI.
+The tiled path is reachable from the CLI for 2D conduction only:
+`physis run --tiles BX BY` steps the brick decomposition, and the new
+`examples/conduction_2d.phys` runs at `--tiles 4 4` with 16 bricks and 30
+skipped brick-steps.
 
 ## 30-second check
 
@@ -160,9 +174,11 @@ GPU runs the 2D thermal step for both the conduction-only and coupled paths;
 a coupled GPU run also projects pressure on the device at 65,536 cells or more
 and keeps it on the host below, saying which in a note. Momentum prediction and
 Brinkman penalization stay on the host. Reaction runs and the 3D paths stay on
-the CPU: `--backend gpu` prints a note and keeps the CPU solver. Tiled and MPM
-execution are implemented in the library crates but are not reachable from the
-CLI, and extra bodies, populations, unsupported
+the CPU: `--backend gpu` prints a note and keeps the CPU solver. `--tiles BX BY`
+runs the 2D conduction path on the brick decomposition; coupled, 3D and
+reaction runs are rejected with status `2` and a message naming the lowering.
+MPM execution is implemented in the library crates but is not reachable from
+the CLI, and extra bodies, populations, unsupported
 interfaces, `surrogate` solve clauses, `SoftVolume3D` domains and 3D flow are
 rejected with status `2` or reported as notes. The precise list, with the
 commands used to verify it, is in
@@ -178,15 +194,15 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the four reference programs and the C
+- [Examples](examples/README.md): the five reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the four lowered paths,
-  the conservation story and the not-wired table.
+  the tiled conduction mode, the conservation story and the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all four example programs, and the documented check/run output
+documentation, all five example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
