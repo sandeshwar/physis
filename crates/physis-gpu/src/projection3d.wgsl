@@ -13,6 +13,14 @@
 // iterations and reads the scalar block only at chunk boundaries, where the
 // recursive residual is confirmed against `b - A x` and the convergence flag is
 // evaluated on the device.
+//
+// The geometric V-cycle reuses these kernels on every coarsened level:
+// `smooth_x` applies a damped-Jacobi sweep, `restrict_residual` averages the
+// eight fine residuals of a coarse cell and `prolongate_add` adds the
+// piecewise-constant coarse correction back. The coarsest level runs the same
+// Jacobi-PCG recurrence through `restart_*`, `apply_*`, `update_*`,
+// `direction` and `gauge_*`; `clear_x` resets the coarse corrections between
+// cycles.
 
 struct ProjectionParams {
     // (nx, ny, nz, cells)
@@ -96,6 +104,18 @@ var<storage, read_write> control: array<u32>;
 // otherwise cap the achievable residual. The effective potential is `x + xc`.
 @group(0) @binding(16)
 var<storage, read_write> xc: array<vec2<f32>>;
+
+// Transfer buffers for the geometric V-cycle. On level `l` these bind the
+// right-hand side and iterate of level `l + 1` (the coarsest level binds a
+// dummy buffer, since it has no coarser neighbour).
+@group(0) @binding(17)
+var<storage, read_write> coarse_b: array<vec2<f32>>;
+
+@group(0) @binding(18)
+var<storage, read_write> coarse_x: array<vec2<f32>>;
+
+@group(0) @binding(19)
+var<storage, read_write> coarse_xc: array<vec2<f32>>;
 
 const WG: u32 = 256u;
 
@@ -292,6 +312,126 @@ fn stencil_at(i: i32, j: i32, k: i32, from_x: bool) -> Ds {
         }
     }
     return ds_norm(value, one);
+}
+
+// One damped-Jacobi smoothing sweep of the V-cycle:
+// `x <- x + omega * D^-1 (b - A x)`, keeping the Kahan compensation.
+@compute @workgroup_size(256)
+fn smooth_x(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let one = params.one;
+    let nx = params.dims.x;
+    let ny = params.dims.y;
+    let total = params.dims.w;
+    let stride = nwg.x * WG;
+    let omega = Ds(0.8, 0.0);
+    for (var k = gid.x; k < total; k = k + stride) {
+        if (fluid[k] == 0u) {
+            continue;
+        }
+        let i = i32(k % nx);
+        let rem = k / nx;
+        let j = i32(rem % ny);
+        let kz = i32(rem / ny);
+        let ax = stencil_at(i, j, kz, true);
+        let residual = ds_norm(ds_sub(to_ds(b[k]), ax, one), one);
+        let delta = ds_mul(ds_mul(residual, to_ds(inv_diag[k])), omega);
+        let old_x = to_ds(x[k]);
+        let xv = ds_norm(ds_add(old_x, delta, one), one);
+        let lost = ds_add(ds_sub(old_x, xv, one), delta, one);
+        let xcv = ds_add(to_ds(xc[k]), lost, one);
+        x[k] = from_ds(xv);
+        xc[k] = from_ds(xcv);
+    }
+}
+
+// Restricts the fine residual `b - A x` onto the cells of the 2x coarser
+// level as the 8-child average, writing the coarse right-hand side.
+@compute @workgroup_size(256)
+fn restrict_residual(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let one = params.one;
+    let f_nx = params.dims.x;
+    let f_ny = params.dims.y;
+    let c_nx = f_nx / 2u;
+    let c_ny = f_ny / 2u;
+    let c_nz = params.dims.z / 2u;
+    let total = c_nx * c_ny * c_nz;
+    let stride = nwg.x * WG;
+    for (var k = gid.x; k < total; k = k + stride) {
+        let ci = i32(k % c_nx);
+        let rem = k / c_nx;
+        let cj = i32(rem % c_ny);
+        let ck = i32(rem / c_ny);
+        var sum = Ds(0.0, 0.0);
+        for (var dk = 0; dk < 2; dk = dk + 1) {
+            for (var dj = 0; dj < 2; dj = dj + 1) {
+                for (var di = 0; di < 2; di = di + 1) {
+                    let fi = ci * 2 + di;
+                    let fj = cj * 2 + dj;
+                    let fk = ck * 2 + dk;
+                    let idx = cell_index(fi, fj, fk);
+                    if (fluid[idx] != 0u) {
+                        let ax = stencil_at(fi, fj, fk, true);
+                        let rv = ds_norm(ds_sub(to_ds(b[idx]), ax, one), one);
+                        sum = ds_norm(ds_add(sum, rv, one), one);
+                    }
+                }
+            }
+        }
+        coarse_b[k] = from_ds(ds_mul_f32(sum, 0.125));
+    }
+}
+
+// Adds the piecewise-constant prolongation of the coarse correction to the
+// fine iterate.
+@compute @workgroup_size(256)
+fn prolongate_add(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let one = params.one;
+    let nx = params.dims.x;
+    let ny = params.dims.y;
+    let total = params.dims.w;
+    let stride = nwg.x * WG;
+    let c_nx = nx / 2u;
+    let c_ny = ny / 2u;
+    for (var k = gid.x; k < total; k = k + stride) {
+        if (fluid[k] == 0u) {
+            continue;
+        }
+        let i = k % nx;
+        let rem = k / nx;
+        let j = rem % ny;
+        let kz = rem / ny;
+        let ck = ((kz / 2u) * c_ny + (j / 2u)) * c_nx + (i / 2u);
+        let correction = ds_add(to_ds(coarse_x[ck]), to_ds(coarse_xc[ck]), one);
+        let old_x = to_ds(x[k]);
+        let xv = ds_norm(ds_add(old_x, correction, one), one);
+        let lost = ds_add(ds_sub(old_x, xv, one), correction, one);
+        let xcv = ds_add(to_ds(xc[k]), lost, one);
+        x[k] = from_ds(xv);
+        xc[k] = from_ds(xcv);
+    }
+}
+
+// Clears a coarse iterate before it is used as a correction in the V-cycle.
+@compute @workgroup_size(256)
+fn clear_x(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let total = params.dims.w;
+    let stride = nwg.x * WG;
+    for (var k = gid.x; k < total; k = k + stride) {
+        x[k] = vec2<f32>(0.0, 0.0);
+        xc[k] = vec2<f32>(0.0, 0.0);
+    }
 }
 
 // One thread per cell, workgroup-strided: builds `b = -div(u)/dt` from the

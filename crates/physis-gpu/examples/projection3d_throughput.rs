@@ -9,6 +9,8 @@
 //! ```text
 //! cargo run --release -p physis-gpu --example projection3d_throughput -- \
 //!     --sizes 32,64 --steps 5 --repeat 3
+//! cargo run --release -p physis-gpu --example projection3d_throughput -- \
+//!     --sizes 32,64 --steps 5 --repeat 3 --jacobi
 //! ```
 
 use std::error::Error;
@@ -38,23 +40,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         let cells = f64::from(n) * f64::from(n) * f64::from(n);
 
         let cpu = cpu_iters(&fixture)?;
-        let gpu = build_projection(&device, &fixture)?;
-        let outcome = {
+        let gpu = build_projection(&device, &fixture, !options.jacobi)?;
+        let cold = {
             let mut gpu = gpu;
-            gpu.project(
+            let start = Instant::now();
+            let outcome = gpu.project(
                 &fixture.velocity_x,
                 &fixture.velocity_y,
                 &fixture.velocity_z,
                 DT,
                 None,
-            )?
+            )?;
+            (outcome.iterations, start.elapsed().as_secs_f64())
         };
-        let cold_iters = outcome.iterations;
+        let (cold_iters, cold_seconds) = cold;
+        let solver_name = if options.jacobi { "Jacobi" } else { "V-cycle" };
 
         let mut best = f64::INFINITY;
         let mut best_run = None;
         for _ in 0..options.repeat {
-            let run = measure(&device, &fixture, options.steps, options.thermal)?;
+            let run = measure(
+                &device,
+                &fixture,
+                options.steps,
+                options.thermal,
+                !options.jacobi,
+            )?;
             if run.total < best {
                 best = run.total;
                 best_run = Some(run);
@@ -64,8 +75,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let steps = f64::from(options.steps);
         println!("\n  === {n}^3 ({} cells) ===", n * n * n);
         println!(
-            "  cold solve iterations: gpu (Jacobi) {}, cpu (IC(0)) {}",
-            cold_iters, cpu
+            "  cold solve: gpu ({solver_name}) {} iters in {:.1} ms, cpu (IC(0)) {}",
+            cold_iters,
+            cold_seconds * 1.0e3,
+            cpu
         );
         println!(
             "  warm coupled step: {:.6} s total  ({:.3e} cells/s)  mean {:.1} iters, {:.1} syncs/step",
@@ -91,6 +104,7 @@ struct Options {
     steps: u32,
     repeat: u32,
     thermal: bool,
+    jacobi: bool,
 }
 
 impl Options {
@@ -100,6 +114,7 @@ impl Options {
             steps: 5,
             repeat: 3,
             thermal: true,
+            jacobi: false,
         };
         let mut args = args.peekable();
         while let Some(flag) = args.next() {
@@ -120,6 +135,7 @@ impl Options {
                     options.repeat = value()?.parse().map_err(|_| "bad --repeat".to_owned())?;
                 }
                 "--no-thermal" => options.thermal = false,
+                "--jacobi" => options.jacobi = true,
                 other => return Err(format!("unknown option {other}")),
             }
         }
@@ -257,6 +273,7 @@ fn fixture(n: u32) -> Fixture {
 fn build_projection<'a>(
     device: &'a Device,
     fixture: &Fixture,
+    coarse: bool,
 ) -> Result<PressureProjection3D<'a>, Box<dyn Error>> {
     Ok(PressureProjection3D::new(
         device,
@@ -265,7 +282,8 @@ fn build_projection<'a>(
             .with_bounds(ProjectionBounds3D::no_slip())
             .with_tolerance(TOLERANCE)
             .with_max_iterations(MAX_ITERATIONS)
-            .with_checkpoint(64),
+            .with_checkpoint(64)
+            .with_coarse_correction(coarse),
         Some(&fixture.body_mask),
     )?)
 }
@@ -329,8 +347,9 @@ fn measure(
     fixture: &Fixture,
     steps: u32,
     thermal: bool,
+    coarse: bool,
 ) -> Result<Run, Box<dyn Error>> {
-    let mut projection = build_projection(device, fixture)?;
+    let mut projection = build_projection(device, fixture, coarse)?;
     let mut transport = if thermal {
         let model = TransportModel3D::new(
             fixture.grid.dx(),

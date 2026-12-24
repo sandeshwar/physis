@@ -24,6 +24,19 @@
 //! rather than to its square root); [`PressureSolution3D::iterations`] and
 //! [`PressureSolution3D::convergence`] report the cost.
 //!
+//! # Coarse-grid correction
+//!
+//! A geometric V-cycle wraps the Jacobi-PCG solve. On each cycle the fine
+//! residual is smoothed by damped Jacobi, restricted by an 8-child average to
+//! a 2x coarser masked seven-point Laplacian, and the coarse correction is
+//! prolongated piecewise-constantly back and smoothed again, recursively until
+//! the grid is 4 cells wide in every direction. The coarsest level is solved
+//! with the same Jacobi-PCG kernels as the fine solve. The V-cycle keeps the
+//! same `1e-11` relative exact-residual criterion and only replaces the
+//! iterations, not the converged problem. [`ProjectionConfig3D::with_coarse_correction`]
+//! turns it off for comparison; without a coarse hierarchy the solver falls
+//! back to the fine Jacobi-PCG recurrence.
+//!
 //! # Velocity update
 //!
 //! [`PressureProjection3D::project`] also subtracts `dt ∇φ` on the staggered
@@ -58,6 +71,15 @@ const CONTROL_SLOTS: usize = 2;
 
 /// Iterations between exact-residual restarts, matching the 2D device solve.
 const RESTART_INTERVAL: usize = 4096;
+
+/// Damped-Jacobi smoothing sweeps before and after each coarse correction.
+const V_SMOOTH_SWEEPS: u32 = 4;
+
+/// Jacobi-PCG iterations used to solve the coarsest V-cycle level.
+const COARSEST_ITERATIONS: usize = 2;
+
+/// V-cycles recorded between host residual checks.
+const V_CYCLE_CHUNK: usize = 2;
 
 /// Boundary conditions on the six sides of the 3D pressure grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +156,13 @@ pub struct ProjectionConfig3D {
     pub max_iterations: usize,
     /// Iterations between host syncs / exact-residual checks.
     pub checkpoint: usize,
+    /// Whether to apply the geometric V-cycle coarse-grid correction.
+    pub coarse_correction: bool,
 }
 
 impl ProjectionConfig3D {
     /// Defaults for a cell size: no-slip walls, `1e-11` tolerance, 4000
-    /// iterations and a 64-iteration checkpoint.
+    /// iterations, a 64-iteration checkpoint and coarse-grid correction on.
     #[must_use]
     pub fn new(dx: f64, dy: f64, dz: f64) -> Self {
         Self {
@@ -149,7 +173,18 @@ impl ProjectionConfig3D {
             tolerance: 1.0e-11,
             max_iterations: 4000,
             checkpoint: 64,
+            coarse_correction: true,
         }
+    }
+
+    /// Enables or disables the V-cycle coarse-grid correction.
+    ///
+    /// With the correction disabled the solver runs the Jacobi-preconditioned
+    /// CG recurrence alone, which is the comparison baseline.
+    #[must_use]
+    pub fn with_coarse_correction(mut self, coarse_correction: bool) -> Self {
+        self.coarse_correction = coarse_correction;
+        self
     }
 
     /// Sets the boundary conditions.
@@ -187,7 +222,8 @@ pub struct PressureSolution3D {
     /// Kinematic pressure potential with zero mean over the fluid cells,
     /// row-major `i + nx * (j + ny * k)`.
     pub pressure: Vec<f64>,
-    /// CG iterations taken.
+    /// Solver iterations taken: V-cycles with the coarse correction enabled,
+    /// Jacobi-PCG iterations otherwise.
     pub iterations: usize,
     /// Final relative residual.
     pub residual: f64,
@@ -208,7 +244,8 @@ pub struct ProjectionOutcome3D {
     pub velocity_z: Vec<f64>,
     /// Kinematic pressure potential with zero mean over the fluid cells.
     pub pressure: Vec<f64>,
-    /// CG iterations taken.
+    /// Solver iterations taken: V-cycles with the coarse correction enabled,
+    /// Jacobi-PCG iterations otherwise.
     pub iterations: usize,
     /// Final relative residual.
     pub residual: f64,
@@ -216,6 +253,234 @@ pub struct ProjectionOutcome3D {
     pub host_syncs: usize,
     /// Residual samples at each host sync.
     pub convergence: Vec<ConvergenceSample>,
+}
+
+/// One level of the geometric V-cycle: the masked seven-point Laplacian and
+/// its Jacobi diagonal on a grid (the fine grid or one of its 2x coarsenings).
+struct LevelData {
+    nx: u32,
+    ny: u32,
+    nz: u32,
+    cells: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    fluid: Vec<bool>,
+    diag: Vec<f64>,
+    inv_diag: Vec<f64>,
+    fluid_count: u32,
+}
+
+fn level_groups(cells: usize) -> u32 {
+    u32::try_from(cells.div_ceil(WORKGROUP as usize))
+        .unwrap_or(MAX_GROUPS)
+        .clamp(1, MAX_GROUPS)
+}
+
+fn build_level(dims: [u32; 3], spacing: [f64; 3], wrap: [bool; 3], fluid: Vec<bool>) -> LevelData {
+    let [nx, ny, nz] = dims;
+    let [dx, dy, dz] = spacing;
+    let cells = (nx as usize) * (ny as usize) * (nz as usize);
+    let inv_dx2 = 1.0 / (dx * dx);
+    let inv_dy2 = 1.0 / (dy * dy);
+    let inv_dz2 = 1.0 / (dz * dz);
+    let nxu = nx as usize;
+    let nyu = ny as usize;
+    let nzu = nz as usize;
+    let is_fluid = |i: usize, j: usize, k: usize| fluid[i + nxu * (j + nyu * k)];
+    let mut diag = vec![0.0_f64; cells];
+    let mut inv_diag = vec![0.0_f64; cells];
+    let mut fluid_count = 0_u32;
+    for k in 0..nzu {
+        for j in 0..nyu {
+            for i in 0..nxu {
+                let index = i + nxu * (j + nyu * k);
+                if !is_fluid(i, j, k) {
+                    diag[index] = 1.0;
+                    inv_diag[index] = 1.0;
+                    continue;
+                }
+                fluid_count += 1;
+                let mut sum = 0.0;
+                let west = if i > 0 {
+                    is_fluid(i - 1, j, k)
+                } else {
+                    wrap[0] && is_fluid(nxu - 1, j, k)
+                };
+                let east = if i + 1 < nxu {
+                    is_fluid(i + 1, j, k)
+                } else {
+                    wrap[0] && is_fluid(0, j, k)
+                };
+                let south = if j > 0 {
+                    is_fluid(i, j - 1, k)
+                } else {
+                    wrap[1] && is_fluid(i, nyu - 1, k)
+                };
+                let north = if j + 1 < nyu {
+                    is_fluid(i, j + 1, k)
+                } else {
+                    wrap[1] && is_fluid(i, 0, k)
+                };
+                let back = if k > 0 {
+                    is_fluid(i, j, k - 1)
+                } else {
+                    wrap[2] && is_fluid(i, j, nzu - 1)
+                };
+                let front = if k + 1 < nzu {
+                    is_fluid(i, j, k + 1)
+                } else {
+                    wrap[2] && is_fluid(i, j, 0)
+                };
+                if west {
+                    sum += inv_dx2;
+                }
+                if east {
+                    sum += inv_dx2;
+                }
+                if south {
+                    sum += inv_dy2;
+                }
+                if north {
+                    sum += inv_dy2;
+                }
+                if back {
+                    sum += inv_dz2;
+                }
+                if front {
+                    sum += inv_dz2;
+                }
+                diag[index] = sum;
+                inv_diag[index] = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            }
+        }
+    }
+    LevelData {
+        nx,
+        ny,
+        nz,
+        cells,
+        dx,
+        dy,
+        dz,
+        fluid,
+        diag,
+        inv_diag,
+        fluid_count,
+    }
+}
+
+/// A coarse cell is fluid when any of its eight fine children is fluid.
+fn coarsen_mask(fine: &LevelData) -> Vec<bool> {
+    let c_nx = (fine.nx / 2) as usize;
+    let c_ny = (fine.ny / 2) as usize;
+    let c_nz = (fine.nz / 2) as usize;
+    let f_nx = fine.nx as usize;
+    let f_ny = fine.ny as usize;
+    let mut mask = vec![false; c_nx * c_ny * c_nz];
+    for ck in 0..c_nz {
+        for cj in 0..c_ny {
+            for ci in 0..c_nx {
+                let mut any = false;
+                for dk in 0..2 {
+                    for dj in 0..2 {
+                        for di in 0..2 {
+                            let index =
+                                (2 * ci + di) + f_nx * ((2 * cj + dj) + f_ny * (2 * ck + dk));
+                            any |= fine.fluid[index];
+                        }
+                    }
+                }
+                mask[ci + c_nx * (cj + c_ny * ck)] = any;
+            }
+        }
+    }
+    mask
+}
+
+fn write_level_params(
+    device: &Device,
+    buffer: &wgpu::Buffer,
+    data: &LevelData,
+    bounds: ProjectionBounds3D,
+    tolerance: f64,
+) {
+    let mut bytes = [0_u8; PARAMS_BYTES as usize];
+    write_u32(&mut bytes, 0, data.nx);
+    write_u32(&mut bytes, 4, data.ny);
+    write_u32(&mut bytes, 8, data.nz);
+    write_u32(&mut bytes, 12, data.cells as u32);
+    let wrap_x = bounds.left == ProjectionBc::Periodic && bounds.right == ProjectionBc::Periodic;
+    let wrap_y = bounds.bottom == ProjectionBc::Periodic && bounds.top == ProjectionBc::Periodic;
+    let wrap_z = bounds.back == ProjectionBc::Periodic && bounds.front == ProjectionBc::Periodic;
+    write_u32(&mut bytes, 16, u32::from(wrap_x));
+    write_u32(&mut bytes, 20, u32::from(wrap_y));
+    write_u32(&mut bytes, 24, u32::from(wrap_z));
+    write_u32(&mut bytes, 28, level_groups(data.cells));
+    write_u32(
+        &mut bytes,
+        32,
+        u32::from(bounds.left == ProjectionBc::NoSlip),
+    );
+    write_u32(
+        &mut bytes,
+        36,
+        u32::from(bounds.right == ProjectionBc::NoSlip),
+    );
+    write_u32(
+        &mut bytes,
+        40,
+        u32::from(bounds.bottom == ProjectionBc::NoSlip),
+    );
+    write_u32(
+        &mut bytes,
+        44,
+        u32::from(bounds.top == ProjectionBc::NoSlip),
+    );
+    write_u32(
+        &mut bytes,
+        48,
+        u32::from(bounds.back == ProjectionBc::NoSlip),
+    );
+    write_u32(
+        &mut bytes,
+        52,
+        u32::from(bounds.front == ProjectionBc::NoSlip),
+    );
+    write_u32(&mut bytes, 56, data.fluid_count);
+    write_ds(&mut bytes, 64, Ds::from_f64(1.0 / data.dx));
+    write_ds(&mut bytes, 72, Ds::from_f64(1.0 / data.dy));
+    write_ds(&mut bytes, 80, Ds::from_f64(1.0 / data.dz));
+    write_ds(&mut bytes, 88, Ds::from_f64(1.0 / (data.dx * data.dx)));
+    write_ds(&mut bytes, 96, Ds::from_f64(1.0 / (data.dy * data.dy)));
+    write_ds(&mut bytes, 104, Ds::from_f64(1.0 / (data.dz * data.dz)));
+    write_ds(&mut bytes, 112, Ds::from_f64(1.0));
+    write_ds(&mut bytes, 120, Ds::from_f64(1.0));
+    write_ds(&mut bytes, 128, Ds::from_f64(tolerance * tolerance));
+    bytes[136..140].copy_from_slice(&1.0_f32.to_le_bytes());
+    device.queue().write_buffer(buffer, 0, &bytes);
+}
+
+struct CoarseBuffers3D {
+    params: wgpu::Buffer,
+    fluid: wgpu::Buffer,
+    diag: wgpu::Buffer,
+    inv_diag: wgpu::Buffer,
+    b: wgpu::Buffer,
+    x: wgpu::Buffer,
+    xc: wgpu::Buffer,
+    r: wgpu::Buffer,
+    z: wgpu::Buffer,
+    p: wgpu::Buffer,
+    ap: wgpu::Buffer,
+    partials: wgpu::Buffer,
+    scalars: wgpu::Buffer,
+    control: wgpu::Buffer,
+}
+
+struct CoarseLevel3D {
+    groups: u32,
+    bind_group: wgpu::BindGroup,
 }
 
 struct Pipelines3D {
@@ -236,6 +501,10 @@ struct Pipelines3D {
     gauge_partial: wgpu::ComputePipeline,
     gauge_finalize: wgpu::ComputePipeline,
     gauge_subtract: wgpu::ComputePipeline,
+    smooth_x: wgpu::ComputePipeline,
+    restrict_residual: wgpu::ComputePipeline,
+    prolongate_add: wgpu::ComputePipeline,
+    clear_x: wgpu::ComputePipeline,
     update_u: wgpu::ComputePipeline,
     update_v: wgpu::ComputePipeline,
     update_w: wgpu::ComputePipeline,
@@ -266,6 +535,7 @@ pub struct PressureProjection3D<'a> {
     fluid_host: Vec<bool>,
     pipelines: Pipelines3D,
     buffers: ProjectionBuffers3D,
+    coarse: Vec<CoarseLevel3D>,
 }
 
 impl<'a> PressureProjection3D<'a> {
@@ -322,94 +592,45 @@ impl<'a> PressureProjection3D<'a> {
                 body.len()
             )));
         }
-        let groups = u32::try_from(cells.div_ceil(WORKGROUP as usize))
-            .unwrap_or(MAX_GROUPS)
-            .clamp(1, MAX_GROUPS);
-
-        let mut fluid = vec![0_u32; cells];
-        let mut diag = vec![0.0_f64; cells];
-        let mut inv_diag = vec![0.0_f64; cells];
-        let inv_dx2 = 1.0 / (config.dx * config.dx);
-        let inv_dy2 = 1.0 / (config.dy * config.dy);
-        let inv_dz2 = 1.0 / (config.dz * config.dz);
-        let wrap_x = config.bounds.left == ProjectionBc::Periodic
-            && config.bounds.right == ProjectionBc::Periodic;
-        let wrap_y = config.bounds.bottom == ProjectionBc::Periodic
-            && config.bounds.top == ProjectionBc::Periodic;
-        let wrap_z = config.bounds.back == ProjectionBc::Periodic
-            && config.bounds.front == ProjectionBc::Periodic;
-        let nxu = nx as usize;
-        let nyu = ny as usize;
-        let nzu = nz as usize;
-        let is_fluid = |i: usize, j: usize, k: usize| {
-            let index = i + nxu * (j + nyu * k);
-            body.is_none_or(|body| !body[index])
-        };
-        let mut fluid_count = 0_u32;
-        for k in 0..nzu {
-            for j in 0..nyu {
-                for i in 0..nxu {
-                    let index = i + nxu * (j + nyu * k);
-                    if !is_fluid(i, j, k) {
-                        diag[index] = 1.0;
-                        inv_diag[index] = 1.0;
-                        continue;
-                    }
-                    fluid[index] = 1;
-                    fluid_count += 1;
-                    let mut sum = 0.0;
-                    let west = if i > 0 {
-                        is_fluid(i - 1, j, k)
-                    } else {
-                        wrap_x && is_fluid(nxu - 1, j, k)
-                    };
-                    let east = if i + 1 < nxu {
-                        is_fluid(i + 1, j, k)
-                    } else {
-                        wrap_x && is_fluid(0, j, k)
-                    };
-                    let south = if j > 0 {
-                        is_fluid(i, j - 1, k)
-                    } else {
-                        wrap_y && is_fluid(i, nyu - 1, k)
-                    };
-                    let north = if j + 1 < nyu {
-                        is_fluid(i, j + 1, k)
-                    } else {
-                        wrap_y && is_fluid(i, 0, k)
-                    };
-                    let back = if k > 0 {
-                        is_fluid(i, j, k - 1)
-                    } else {
-                        wrap_z && is_fluid(i, j, nzu - 1)
-                    };
-                    let front = if k + 1 < nzu {
-                        is_fluid(i, j, k + 1)
-                    } else {
-                        wrap_z && is_fluid(i, j, 0)
-                    };
-                    if west {
-                        sum += inv_dx2;
-                    }
-                    if east {
-                        sum += inv_dx2;
-                    }
-                    if south {
-                        sum += inv_dy2;
-                    }
-                    if north {
-                        sum += inv_dy2;
-                    }
-                    if back {
-                        sum += inv_dz2;
-                    }
-                    if front {
-                        sum += inv_dz2;
-                    }
-                    diag[index] = sum;
-                    inv_diag[index] = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-                }
+        let groups = level_groups(cells);
+        let wrap = [
+            config.bounds.left == ProjectionBc::Periodic
+                && config.bounds.right == ProjectionBc::Periodic,
+            config.bounds.bottom == ProjectionBc::Periodic
+                && config.bounds.top == ProjectionBc::Periodic,
+            config.bounds.back == ProjectionBc::Periodic
+                && config.bounds.front == ProjectionBc::Periodic,
+        ];
+        let mut fluid_mask = vec![true; cells];
+        if let Some(body) = body {
+            for (index, mask) in fluid_mask.iter_mut().enumerate() {
+                *mask = !body[index];
             }
+        }
+        let fine_data = build_level(
+            [nx, ny, nz],
+            [config.dx, config.dy, config.dz],
+            wrap,
+            fluid_mask,
+        );
+        let fluid_count = fine_data.fluid_count;
+        let mut level_data = vec![fine_data];
+        loop {
+            let last = level_data.last().expect("at least one level");
+            if last.nx < 4 || last.ny < 4 || last.nz < 4 {
+                break;
+            }
+            if last.nx % 2 != 0 || last.ny % 2 != 0 || last.nz % 2 != 0 {
+                break;
+            }
+            let mask = coarsen_mask(last);
+            let next = build_level(
+                [last.nx / 2, last.ny / 2, last.nz / 2],
+                [last.dx * 2.0, last.dy * 2.0, last.dz * 2.0],
+                wrap,
+                mask,
+            );
+            level_data.push(next);
         }
 
         let wgpu_device = device.wgpu_device();
@@ -438,6 +659,9 @@ impl<'a> PressureProjection3D<'a> {
                 storage_entry(14, false),
                 storage_entry(15, false),
                 storage_entry(16, false),
+                storage_entry(17, false),
+                storage_entry(18, false),
+                storage_entry(19, false),
             ],
         );
         let pipeline = |entry: &str| {
@@ -467,22 +691,54 @@ impl<'a> PressureProjection3D<'a> {
             gauge_partial: pipeline("gauge_partial"),
             gauge_finalize: pipeline("gauge_finalize"),
             gauge_subtract: pipeline("gauge_subtract"),
+            smooth_x: pipeline("smooth_x"),
+            restrict_residual: pipeline("restrict_residual"),
+            prolongate_add: pipeline("prolongate_add"),
+            clear_x: pipeline("clear_x"),
             update_u: pipeline("update_u"),
             update_v: pipeline("update_v"),
             update_w: pipeline("update_w"),
         };
 
-        let pair_len = (cells * 8) as u64;
-        let pair = |label: &str| {
+        let pair = |pairs: usize, label: &str| {
             wgpu_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: pair_len,
+                size: (pairs * 8) as u64,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
+        let partials_buffer = |label: &str| {
+            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: u64::from(2 * MAX_GROUPS) * 8,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let scalar_buffer = |label: &str| {
+            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (SCALAR_SLOTS * 8) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let control_buffer = |label: &str| {
+            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (CONTROL_SLOTS * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+
         let velocity = StaggeredVelocity3D::zeros(device, grid);
         let params = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis projection3d params"),
@@ -496,48 +752,137 @@ impl<'a> PressureProjection3D<'a> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let diag_buffer = pair("physis projection3d diagonal");
-        let inv_diag_buffer = pair("physis projection3d inverse diagonal");
-        let b = pair("physis projection3d rhs");
-        let x = pair("physis projection3d pressure");
-        let xc = pair("physis projection3d pressure compensation");
-        let r = pair("physis projection3d residual");
-        let z = pair("physis projection3d preconditioned residual");
-        let p = pair("physis projection3d direction");
-        let ap = pair("physis projection3d operator");
-        let partials = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis projection3d partials"),
-            size: u64::from(2 * MAX_GROUPS) * 8,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let scalars = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis projection3d scalars"),
-            size: (SCALAR_SLOTS * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let control = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis projection3d control"),
-            size: (CONTROL_SLOTS * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
+        let diag_buffer = pair(cells, "physis projection3d diagonal");
+        let inv_diag_buffer = pair(cells, "physis projection3d inverse diagonal");
+        let b = pair(cells, "physis projection3d rhs");
+        let x = pair(cells, "physis projection3d pressure");
+        let xc = pair(cells, "physis projection3d pressure compensation");
+        let r = pair(cells, "physis projection3d residual");
+        let z = pair(cells, "physis projection3d preconditioned residual");
+        let p = pair(cells, "physis projection3d direction");
+        let ap = pair(cells, "physis projection3d operator");
+        let partials = partials_buffer("physis projection3d partials");
+        let scalars = scalar_buffer("physis projection3d scalars");
+        let control = control_buffer("physis projection3d control");
+
+        let fluid_u32: Vec<u32> = level_data[0]
+            .fluid
+            .iter()
+            .map(|&value| u32::from(value))
+            .collect();
+        device
+            .queue()
+            .write_buffer(&fluid_buffer, 0, &u32_bytes(&fluid_u32));
+        device
+            .queue()
+            .write_buffer(&diag_buffer, 0, &interleave(&level_data[0].diag));
+        device
+            .queue()
+            .write_buffer(&inv_diag_buffer, 0, &interleave(&level_data[0].inv_diag));
+
+        let dummy = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis projection3d dummy"),
+            size: 8,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        device
-            .queue()
-            .write_buffer(&fluid_buffer, 0, &u32_bytes(&fluid));
-        device
-            .queue()
-            .write_buffer(&diag_buffer, 0, &interleave(&diag));
-        device
-            .queue()
-            .write_buffer(&inv_diag_buffer, 0, &interleave(&inv_diag));
+        let mut coarse_buffers = Vec::new();
+        for (index, data) in level_data.iter().enumerate().skip(1) {
+            let label = format!("physis projection3d level {index}");
+            let params = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{label} params")),
+                size: PARAMS_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let fluid = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{label} fluid")),
+                size: (data.cells * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let diag = pair(data.cells, &format!("{label} diagonal"));
+            let inv_diag = pair(data.cells, &format!("{label} inverse diagonal"));
+            let b = pair(data.cells, &format!("{label} rhs"));
+            let x = pair(data.cells, &format!("{label} iterate"));
+            let xc = pair(data.cells, &format!("{label} compensation"));
+            let r = pair(data.cells, &format!("{label} residual"));
+            let z = pair(data.cells, &format!("{label} preconditioned"));
+            let p = pair(data.cells, &format!("{label} direction"));
+            let ap = pair(data.cells, &format!("{label} operator"));
+            let partials = partials_buffer(&format!("{label} partials"));
+            let scalars = scalar_buffer(&format!("{label} scalars"));
+            let control = control_buffer(&format!("{label} control"));
+            write_level_params(device, &params, data, config.bounds, config.tolerance);
+            let fluid_u32: Vec<u32> = data.fluid.iter().map(|&value| u32::from(value)).collect();
+            device
+                .queue()
+                .write_buffer(&fluid, 0, &u32_bytes(&fluid_u32));
+            device
+                .queue()
+                .write_buffer(&diag, 0, &interleave(&data.diag));
+            device
+                .queue()
+                .write_buffer(&inv_diag, 0, &interleave(&data.inv_diag));
+            coarse_buffers.push(CoarseBuffers3D {
+                params,
+                fluid,
+                diag,
+                inv_diag,
+                b,
+                x,
+                xc,
+                r,
+                z,
+                p,
+                ap,
+                partials,
+                scalars,
+                control,
+            });
+        }
 
+        let coarse: Vec<CoarseLevel3D> = coarse_buffers
+            .iter()
+            .enumerate()
+            .map(|(index, level)| {
+                let next = coarse_buffers.get(index + 1);
+                let bind_group = wgpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("physis projection3d coarse bind group"),
+                    layout: &layout,
+                    entries: &[
+                        bind(0, &level.params),
+                        bind(1, &level.fluid),
+                        bind(2, &level.diag),
+                        bind(3, &level.inv_diag),
+                        bind(4, &level.b),
+                        bind(5, &level.x),
+                        bind(6, &level.r),
+                        bind(7, &level.z),
+                        bind(8, &level.p),
+                        bind(9, &level.ap),
+                        bind(10, &dummy),
+                        bind(11, &dummy),
+                        bind(12, &dummy),
+                        bind(13, &level.partials),
+                        bind(14, &level.scalars),
+                        bind(15, &level.control),
+                        bind(16, &level.xc),
+                        bind(17, next.map_or(&dummy, |coarse| &coarse.b)),
+                        bind(18, next.map_or(&dummy, |coarse| &coarse.x)),
+                        bind(19, next.map_or(&dummy, |coarse| &coarse.xc)),
+                    ],
+                });
+                let data = &level_data[index + 1];
+                CoarseLevel3D {
+                    groups: level_groups(data.cells),
+                    bind_group,
+                }
+            })
+            .collect();
+
+        let first_coarse = coarse_buffers.first();
         let bind_group = wgpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("physis projection3d bind group"),
             layout: &layout,
@@ -559,6 +904,9 @@ impl<'a> PressureProjection3D<'a> {
                 bind(14, &scalars),
                 bind(15, &control),
                 bind(16, &xc),
+                bind(17, first_coarse.map_or(&dummy, |level| &level.b)),
+                bind(18, first_coarse.map_or(&dummy, |level| &level.x)),
+                bind(19, first_coarse.map_or(&dummy, |level| &level.xc)),
             ],
         });
 
@@ -572,7 +920,7 @@ impl<'a> PressureProjection3D<'a> {
             cells,
             groups,
             fluid_count,
-            fluid_host: fluid.iter().map(|&value| value != 0).collect(),
+            fluid_host: level_data[0].fluid.clone(),
             pipelines,
             buffers: ProjectionBuffers3D {
                 params,
@@ -584,6 +932,7 @@ impl<'a> PressureProjection3D<'a> {
                 control,
                 bind_group,
             },
+            coarse,
         })
     }
 
@@ -641,7 +990,7 @@ impl<'a> PressureProjection3D<'a> {
             .write_buffer(&self.buffers.b, 0, &interleave(rhs));
         self.upload_guess(initial)?;
         self.encode_rhs_summary()?;
-        let cg = self.run_cg()?;
+        let cg = self.run_solver()?;
         let pressure = self.read_pressure()?;
         Ok(PressureSolution3D {
             pressure,
@@ -768,7 +1117,7 @@ impl<'a> PressureProjection3D<'a> {
             .write_buffer(self.buffers.velocity.z_buffer(), 0, &interleave(&vz));
         self.upload_guess(initial)?;
         self.encode_rhs_from_velocity()?;
-        let cg = self.run_cg()?;
+        let cg = self.run_solver()?;
         self.encode_velocity_update()?;
         Ok(cg)
     }
@@ -1054,6 +1403,157 @@ impl<'a> PressureProjection3D<'a> {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.buffers.bind_group, &[]);
         pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    fn level_bind_group(&self, level: usize) -> &wgpu::BindGroup {
+        if level == 0 {
+            &self.buffers.bind_group
+        } else {
+            &self.coarse[level - 1].bind_group
+        }
+    }
+
+    fn level_groups(&self, level: usize) -> u32 {
+        if level == 0 {
+            self.groups
+        } else {
+            self.coarse[level - 1].groups
+        }
+    }
+
+    fn pass_level(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        level: usize,
+        groups: u32,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("physis projection3d level pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, self.level_bind_group(level), &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    fn encode_coarsest_cg(&self, encoder: &mut wgpu::CommandEncoder, level: usize) {
+        let groups = self.level_groups(level);
+        self.pass_level(encoder, &self.pipelines.rhs_sum_partial, level, groups);
+        self.pass_level(encoder, &self.pipelines.mean_finalize, level, 1);
+        self.pass_level(encoder, &self.pipelines.center_rhs_partial, level, groups);
+        self.pass_level(encoder, &self.pipelines.bnorm_finalize, level, 1);
+        self.pass_level(encoder, &self.pipelines.restart_apply, level, groups);
+        self.pass_level(encoder, &self.pipelines.restart_finalize, level, 1);
+        for _ in 0..COARSEST_ITERATIONS {
+            self.pass_level(encoder, &self.pipelines.apply_partial, level, groups);
+            self.pass_level(encoder, &self.pipelines.apply_finalize, level, 1);
+            self.pass_level(encoder, &self.pipelines.update_partial, level, groups);
+            self.pass_level(encoder, &self.pipelines.update_finalize, level, 1);
+            self.pass_level(encoder, &self.pipelines.direction, level, groups);
+        }
+        self.pass_level(encoder, &self.pipelines.gauge_partial, level, groups);
+        self.pass_level(encoder, &self.pipelines.gauge_finalize, level, 1);
+        self.pass_level(encoder, &self.pipelines.gauge_subtract, level, groups);
+    }
+
+    fn encode_vcycle(&self, encoder: &mut wgpu::CommandEncoder, level: usize) {
+        if level == self.coarse.len() {
+            self.encode_coarsest_cg(encoder, level);
+            return;
+        }
+        let groups = self.level_groups(level);
+        for _ in 0..V_SMOOTH_SWEEPS {
+            self.pass_level(encoder, &self.pipelines.smooth_x, level, groups);
+        }
+        let coarse_groups = self.level_groups(level + 1);
+        self.pass_level(
+            encoder,
+            &self.pipelines.restrict_residual,
+            level,
+            coarse_groups,
+        );
+        self.pass_level(encoder, &self.pipelines.clear_x, level + 1, coarse_groups);
+        self.encode_vcycle(encoder, level + 1);
+        self.pass_level(encoder, &self.pipelines.prolongate_add, level, groups);
+        for _ in 0..V_SMOOTH_SWEEPS {
+            self.pass_level(encoder, &self.pipelines.smooth_x, level, groups);
+        }
+    }
+
+    fn run_solver(&mut self) -> Result<CgOutcome, GpuError> {
+        if self.config.coarse_correction && !self.coarse.is_empty() {
+            self.run_vcycle()
+        } else {
+            self.run_cg()
+        }
+    }
+
+    fn run_vcycle(&mut self) -> Result<CgOutcome, GpuError> {
+        let config = self.config;
+        let mut syncs = 0usize;
+        let mut iterations = 0usize;
+        let mut convergence = Vec::new();
+
+        let mut encoder = self.encoder();
+        self.encode_verify(&mut encoder);
+        let report = self.submit_and_read(encoder, &mut syncs)?;
+        convergence.push(ConvergenceSample {
+            iterations: 0,
+            residual: report.exact_residual,
+        });
+        let mut previous = report.exact_residual;
+        let mut stalls = 0usize;
+        if report.exact_done {
+            let mut encoder = self.encoder();
+            self.encode_gauge(&mut encoder);
+            self.device.queue().submit(Some(encoder.finish()));
+            return Ok(CgOutcome {
+                iterations,
+                residual: report.exact_residual,
+                host_syncs: syncs,
+                convergence,
+            });
+        }
+
+        while iterations < config.max_iterations {
+            let chunk = V_CYCLE_CHUNK.min(config.max_iterations - iterations);
+            let mut encoder = self.encoder();
+            for _ in 0..chunk {
+                self.encode_vcycle(&mut encoder, 0);
+            }
+            iterations += chunk;
+            self.encode_verify(&mut encoder);
+            let report = self.submit_and_read(encoder, &mut syncs)?;
+            convergence.push(ConvergenceSample {
+                iterations,
+                residual: report.exact_residual,
+            });
+            if report.exact_done {
+                break;
+            }
+            if report.exact_residual >= 0.999 * previous {
+                stalls += 1;
+                if stalls >= 3 {
+                    break;
+                }
+            } else {
+                stalls = 0;
+            }
+            previous = report.exact_residual;
+        }
+        let residual = convergence
+            .last()
+            .map_or(f64::INFINITY, |sample| sample.residual);
+        let mut encoder = self.encoder();
+        self.encode_gauge(&mut encoder);
+        self.device.queue().submit(Some(encoder.finish()));
+        Ok(CgOutcome {
+            iterations,
+            residual,
+            host_syncs: syncs,
+            convergence,
+        })
     }
 
     fn run_cg(&mut self) -> Result<CgOutcome, GpuError> {

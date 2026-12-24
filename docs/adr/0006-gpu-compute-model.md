@@ -676,6 +676,100 @@ into `IncompressibleFlow3D` is only needed if the host flow itself must see
 them; the device thermal step reads the shared handle directly. The predictor
 entry point, warm-start pressure and cell-count gate are unchanged.
 
+## 3D pressure projection: coarse-grid V-cycle
+
+The 3D projection's Jacobi-PCG iterations grew roughly linearly with the grid
+(256 cold iterations at 32³, 512 at 64³). `PressureProjection3D` now wraps the
+same operator in a geometric V-cycle:
+
+- On each visit to a level, `smooth_x` applies four damped-Jacobi sweeps
+  (`ω = 0.8`) before and after the coarse correction, with the same Kahan
+  compensation as the CG iterate.
+- `restrict_residual` averages the residual `b - A x` over each coarse cell's
+  eight children and writes the coarse right-hand side. Both the fine and
+  coarse levels use the masked seven-point Laplacian; a coarse cell is fluid
+  when any child is fluid, and its spacing is `2h`.
+- The coarsest level (at least 4 cells side when the dimensions are even) is
+  solved with the existing Jacobi-PCG kernels: `rhs_sum_partial`,
+  `mean_finalize`, `center_rhs_partial`, `bnorm_finalize`, `restart_*`,
+  `apply_*`, `update_*`, `direction` and `gauge_*`. Two Jacobi-PCG iterations
+  per visit are enough for a correction on the dispatch-bound 4³ grid.
+- `prolongate_add` adds the piecewise-constant coarse correction back and
+  `clear_x` resets coarse corrections between cycles.
+- The outer loop checks the exact fine residual `b - A x` against the unchanged
+  `1e-11` relative tolerance (two V-cycles per host sync) and runs until it
+  passes. `ProjectionConfig3D::with_coarse_correction(false)` runs the
+  Jacobi-PCG recurrence alone for comparison; grids without a coarse hierarchy
+  also fall back to it.
+
+`iterations` in `PressureSolution3D` / `ProjectionOutcome3D` now counts
+V-cycles when the correction is enabled and Jacobi-PCG iterations otherwise.
+
+### Agreement
+
+`crates/physis-gpu/tests/projection3d_coarse.rs` compares coarse-on and
+coarse-off solves of the same 24³ body-in-fluid problem:
+
+| Check | Result |
+| --- | --- |
+| Iterations, coarse vs Jacobi-only | **16 vs 192** |
+| Pressure max relative difference | **1.32e-12** |
+| Velocity max relative difference | **1.18e-10** |
+| Post-projection `max abs(div u)` | **1.28e-21 1/s** |
+
+The existing `projection3d` agreement tests still pass unchanged: 32³ body in
+fluid pressure/velocity/divergence `1.27e-12 / 5.25e-11 / 1.48e-21`, periodic
+24³ `1.82e-12 / 1.59e-12 / 5.86e-23`; the periodic solve drops from 128 to 12
+iterations.
+
+### Measured before/after
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Same body-in-fluid fixture as the projection throughput run
+(sphere `r = 0.16`, `dt = 1e-10`, tolerance `1e-11`), 5 warm coupled steps,
+best of five; cold solve is one `project` with no warm start.
+
+| Grid | Metric | Jacobi-only | V-cycle | Ratio |
+| --- | --- | --- | --- | --- |
+| 32³ | cold iterations | 256 | **16** | 16x fewer |
+| 32³ | cold solve wall | 68.5 ms | **49.1 ms** | 1.39x |
+| 32³ | warm iterations / coupled step | 204.8 | **11.2** | 18x fewer |
+| 32³ | projection, 5 steps | 0.1664 s | **0.1243 s** | 1.34x |
+| 64³ | cold iterations | 512 | **16** | 32x fewer |
+| 64³ | cold solve wall | 101.6 ms | **63.4 ms** | 1.60x |
+| 64³ | warm iterations / coupled step | 460.8 | **11.2** | 41x fewer |
+| 64³ | projection, 5 steps | 0.4064 s | **0.1707 s** | 2.38x |
+
+The iteration cut is much larger than the wall-clock cut: each V-cycle is
+roughly 60 device passes (eight smooths and the transfers on each level plus
+the coarsest Jacobi-PCG), and the coarse levels are dispatch-bound on Metal, so
+the fixed per-dispatch cost dominates at 32³. At 64³ the saved arithmetic
+shows through at 2.4x. This is not a two-level solve with a tight coarse PCG;
+that variant spent more time in the coarse PCG than it saved and was rejected.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test projection3d_coarse -- --nocapture
+cargo test -p physis-gpu --test projection3d -- --nocapture
+cargo run --release -p physis-gpu --example projection3d_throughput -- \
+    --sizes 32,64 --steps 5 --repeat 5 --jacobi
+cargo run --release -p physis-gpu --example projection3d_throughput -- \
+    --sizes 32,64 --steps 5 --repeat 5
+cargo test -p physis-gpu
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p xtask -- bench --check
+```
+
+### What the CPU path would need
+
+`physis-discir`'s `flow3d` still solves with its IC(0)-preconditioned PCG and
+does not have a coarse hierarchy. Mirroring this correction on the CPU path
+needs the same cell-centred 2× coarsening (mask and seven-point diagonal),
+restriction/prolongation of the f64 residual, and a coarsest solve; the CPU
+solve is already at 211/563 iterations at 32³/64³, so the payoff is smaller
+there. No `physis-discir` change is included in this worktree.
+
 ## What this Metal path cannot do
 
 ### Precision: no `f64` in shaders
