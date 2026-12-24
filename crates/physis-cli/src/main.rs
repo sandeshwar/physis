@@ -46,6 +46,10 @@ enum Command {
         /// Cells per axis, overriding the grid chosen from the adaptive range
         #[arg(long)]
         grid: Option<usize>,
+        /// Decompose the 2D thermal grid into BX by BY square bricks and step
+        /// it with the tiled schedule
+        #[arg(long, num_args = 2, value_names = ["BX", "BY"])]
+        tiles: Option<Vec<usize>>,
     },
 }
 
@@ -60,7 +64,8 @@ fn main() -> ExitCode {
             json,
             backend,
             grid,
-        } => run(file, *steps, *json, *backend, *grid),
+            tiles,
+        } => run(file, *steps, *json, *backend, *grid, tiles.as_deref()),
     };
     ExitCode::from(status)
 }
@@ -71,6 +76,7 @@ fn run(
     json: bool,
     backend: BackendRequest,
     grid: Option<usize>,
+    tiles: Option<&[usize]>,
 ) -> u8 {
     let started = Instant::now();
     let source = match read_source(path) {
@@ -109,6 +115,10 @@ fn run(
     };
     for note in config.notes() {
         eprintln!("note: {note}");
+    }
+
+    if let Some(tiles) = tiles {
+        return run_tiled(&config, tiles, steps, json, backend, started);
     }
 
     // The GPU backend implements the thermal and coupled thermal–flow steps.
@@ -182,6 +192,74 @@ fn run(
         );
     }
     0
+}
+
+/// Runs a lowered configuration on the tiled brick decomposition.
+///
+/// The tiled path only carries the 2D conduction thermal model; every other
+/// lowering (coupled flow, 3D, reaction) is rejected with exit code 2 instead
+/// of being silently stepped on the dense grid.
+fn run_tiled(
+    config: &lower::Config,
+    tiles: &[usize],
+    steps: Option<u32>,
+    json: bool,
+    backend: BackendRequest,
+    started: Instant,
+) -> u8 {
+    let thermal = match config {
+        lower::Config::Thermal(thermal) => thermal,
+        other => {
+            eprintln!(
+                "error: --tiles only supports the 2D conduction thermal path; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            return 2;
+        }
+    };
+    let bricks = match tiles {
+        [bx, by] => [*bx, *by],
+        _ => {
+            eprintln!("error: --tiles takes two brick counts, BX and BY");
+            return 2;
+        }
+    };
+    if backend == BackendRequest::Gpu {
+        eprintln!("note: --tiles steps on the CPU tiled path; the GPU backend is not used");
+    }
+
+    let mut outcome = match simulate::execute_tiled(thermal, bricks, steps) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    outcome.elapsed = started.elapsed();
+
+    if json {
+        print!("{}", simulate::tiled_to_json(&outcome, thermal));
+    } else {
+        println!(
+            "{}",
+            simulate::TiledReport {
+                outcome: &outcome,
+                config: thermal,
+            }
+        );
+    }
+    0
+}
+
+fn config_kind(config: &lower::Config) -> &'static str {
+    match config {
+        lower::Config::Thermal(_) => "the 2D conduction thermal path",
+        lower::Config::Thermal3D(_) => "a 3D thermal run",
+        lower::Config::Flow(_) => "a 2D coupled thermal–flow run",
+        lower::Config::Flow3D(_) => "a 3D coupled thermal–flow run",
+        lower::Config::Reaction(_) => "a reaction–diffusion run",
+    }
 }
 
 fn check(path: &Path) -> u8 {

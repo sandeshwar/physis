@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use physis_discir::flow::{FlowBounds, FlowConfig, FlowStep, IncompressibleFlow, RigidBody2D};
 use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
+use physis_discir::tiled::{TiledDomain, TiledRunReport};
 use physis_discir::{
-    AdvectionDiffusion, AdvectionDiffusion3D, Bc, Bounds, Bounds3D, CflControl, CflControl3D,
-    ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D, FluxBalance,
-    HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
+    CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
+    FluxBalance, HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
 use physis_reaction::Wall;
@@ -53,6 +54,24 @@ pub struct Outcome {
     /// 3D flow figures, for a coupled thermal–flow run on a 3D grid.
     pub flow3d: Option<FlowOutcome3D>,
 }
+
+/// A completed `--tiles` run.
+#[derive(Debug)]
+pub struct TiledOutcome {
+    /// Everything [`TiledDomain::run`] measured.
+    pub report: TiledRunReport,
+    /// Simulated seconds covered by the coarse intervals.
+    pub simulated_seconds: f64,
+    /// Wall-clock duration of parse, check, lowering and stepping.
+    pub elapsed: Duration,
+}
+
+/// Honest statement about what brick tiling costs on one CPU thread.
+pub const TILING_NOTE: &str = "a brick decomposition for adaptivity, not a speedup: \
+     measured about 1.5x slower at 4k cells";
+
+/// Fine substeps per tiled interval, matching `physis_space::advect::SUBSTEPS`.
+const TILED_SUBSTEPS: u32 = 2;
 
 /// Velocity and pressure figures from a coupled run.
 #[derive(Debug, Clone, Copy)]
@@ -1071,6 +1090,61 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
     })
 }
 
+/// Runs the 2D conduction thermal configuration on the tiled brick
+/// decomposition by at most `step_cap` coarse intervals.
+///
+/// The tiled path only carries the nearest-neighbour upwind reconstruction
+/// (its [`TiledError::UnsupportedScheme`](physis_discir::tiled::TiledError::UnsupportedScheme))
+/// and an explicit Euler substep, so the model is rebuilt with
+/// [`AdvectionScheme::Upwind`] and [`TimeScheme::Euler`] and the same velocity,
+/// diffusivity, capacity and Neumann bounds the dense thermal path uses.
+/// The schedule runs two fine substeps per interval, so `dt` is the fine
+/// substep length and one interval covers the dense path's coarse step.
+///
+/// # Errors
+///
+/// Returns a message when the CFL control rejects the step or the tiled
+/// domain rejects the decomposition or model.
+pub fn execute_tiled(
+    config: &ThermalConfig,
+    bricks: [usize; 2],
+    step_cap: Option<u32>,
+) -> Result<TiledOutcome, String> {
+    let model =
+        AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
+            .with_capacity(config.capacity.field().clone())
+            .with_scheme(AdvectionScheme::Upwind)
+            .with_time(TimeScheme::Euler)
+            .with_bounds(Bounds::neumann());
+
+    let horizon = config.duration;
+    let stable_coarse = config
+        .cfl
+        .clamp_dt(horizon, &model)
+        .map_err(|error| format!("tiled step rejected: {error}"))?;
+    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
+    let intervals = match step_cap {
+        Some(cap) => cap.min(needed),
+        None => needed,
+    };
+    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
+        stable_coarse
+    } else {
+        horizon / intervals.max(1) as f64
+    };
+
+    let mut domain = TiledDomain::from_field(&config.temperature, bricks, model)
+        .map_err(|error| format!("tiled solver rejected the run: {error}"))?;
+    domain.schedule_mut().config_mut().dt = coarse_dt / TILED_SUBSTEPS as f64;
+    let report = domain.run(intervals);
+
+    Ok(TiledOutcome {
+        report,
+        simulated_seconds: intervals as f64 * coarse_dt,
+        elapsed: Duration::ZERO,
+    })
+}
+
 /// Runs the conduction-only 3D thermal configuration on the CPU by at most
 /// `step_cap` steps.
 fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
@@ -1681,6 +1755,169 @@ impl Report<'_> {
         )?;
         write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
     }
+}
+
+/// A `--tiles` run report as the text the CLI prints.
+pub struct TiledReport<'a> {
+    pub outcome: &'a TiledOutcome,
+    pub config: &'a ThermalConfig,
+}
+
+impl fmt::Display for TiledReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let report = &self.outcome.report;
+        let levels = report.level_distribution();
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: cpu (tiled)")?;
+        writeln!(f, "steps: {}", report.intervals)?;
+        writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
+        writeln!(
+            f,
+            "mass drift: {:?} (relative {:?})",
+            report.mass_drift(),
+            report.mass_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            report.energy_drift(),
+            report.energy_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "bricks: {} ({} x {} of {} x {} cells, level {})",
+            report.bricks,
+            report.bricks_xy[0],
+            report.bricks_xy[1],
+            report.brick_side,
+            report.brick_side,
+            report.level
+        )?;
+        writeln!(
+            f,
+            "level distribution: fine {:.1}% / coarse {:.1}% / asleep {:.1}%",
+            levels[0] * 100.0,
+            levels[1] * 100.0,
+            levels[2] * 100.0
+        )?;
+        writeln!(
+            f,
+            "brick-steps: fine {}, coarse {}, skipped {} (coarse is intervals, not substeps)",
+            report.steps.fine_brick_steps,
+            report.steps.coarse_brick_steps,
+            report.steps.skipped_brick_steps
+        )?;
+        writeln!(
+            f,
+            "skipped brick-steps: {}",
+            report.steps.skipped_brick_steps
+        )?;
+        writeln!(
+            f,
+            "peak fine/coarse/asleep bricks: {}/{}/{}, sleeps {}, wakes {}",
+            report.max_fine_bricks,
+            report.max_coarse_bricks,
+            report.max_asleep_bricks,
+            report.sleeps,
+            report.wakes
+        )?;
+        writeln!(f, "tiling: {TILING_NOTE}")?;
+        write!(f, "elapsed: {:?} s", self.outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// The same tiled report as one JSON object.
+pub fn tiled_to_json(outcome: &TiledOutcome, config: &ThermalConfig) -> String {
+    let report = &outcome.report;
+    let levels = report.level_distribution();
+    let mut out = String::from("{\n");
+    out.push_str("  \"backend\": \"cpu (tiled)\",\n");
+    out.push_str(&format!("  \"steps\": {},\n", report.intervals));
+    out.push_str(&format!(
+        "  \"simulated_seconds\": {},\n",
+        json_number(outcome.simulated_seconds)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str(&format!(
+        "  \"mass_drift\": {},\n",
+        json_number(report.mass_drift())
+    ));
+    out.push_str(&format!(
+        "  \"mass_drift_relative\": {},\n",
+        json_number(report.mass_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift\": {},\n",
+        json_number(report.energy_drift())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift_relative\": {},\n",
+        json_number(report.energy_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+        config.grid.nx(),
+        config.grid.ny(),
+        json_number(config.grid.dx())
+    ));
+    out.push_str("  \"tiling\": {\n");
+    out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
+    out.push_str(&format!(
+        "    \"bricks_xy\": [{}, {}],\n",
+        report.bricks_xy[0], report.bricks_xy[1]
+    ));
+    out.push_str(&format!("    \"brick_side\": {},\n", report.brick_side));
+    out.push_str(&format!("    \"level\": {},\n", report.level));
+    out.push_str(&format!("    \"intervals\": {},\n", report.intervals));
+    out.push_str(&format!("    \"dt\": {},\n", json_number(report.dt)));
+    out.push_str(&format!(
+        "    \"fine_brick_steps\": {},\n",
+        report.steps.fine_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"coarse_brick_steps\": {},\n",
+        report.steps.coarse_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"skipped_brick_steps\": {},\n",
+        report.steps.skipped_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"level_distribution\": {{\"fine\": {}, \"coarse\": {}, \"asleep\": {}}},\n",
+        json_number(levels[0]),
+        json_number(levels[1]),
+        json_number(levels[2])
+    ));
+    out.push_str(&format!(
+        "    \"max_fine_bricks\": {},\n",
+        report.max_fine_bricks
+    ));
+    out.push_str(&format!(
+        "    \"max_coarse_bricks\": {},\n",
+        report.max_coarse_bricks
+    ));
+    out.push_str(&format!(
+        "    \"max_asleep_bricks\": {},\n",
+        report.max_asleep_bricks
+    ));
+    out.push_str(&format!("    \"sleeps\": {},\n", report.sleeps));
+    out.push_str(&format!("    \"wakes\": {},\n", report.wakes));
+    out.push_str(&format!(
+        "    \"elapsed_seconds\": {},\n",
+        json_number(report.elapsed.as_secs_f64())
+    ));
+    out.push_str(&format!("    \"note\": {}\n", json_string(TILING_NOTE)));
+    out.push_str("  }\n}\n");
+    out
 }
 
 /// The same report as one JSON object.
