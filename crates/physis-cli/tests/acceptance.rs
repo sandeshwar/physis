@@ -2492,3 +2492,169 @@ fn mpm_on_a_rigid_body_exits_two_with_a_clear_message() {
     );
     assert!(message.contains("RigidBody"), "{message}");
 }
+
+/// A 32x32 conduction case whose initial field lies inside the learned
+/// operator's accepted regime, with the coarse step the operator was trained
+/// for (`max_courant: 0.8` at `dx = 1/32`, `alpha = 1e-3`).
+const SURROGATE_CONDUCTION: &str = r#"domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Circle2D(radius: 0.125<m>), pos: (0.5, 0.5)<m>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateConduction for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.8)
+}
+"#;
+
+fn report_line(report: &str, prefix: &str) -> String {
+    report
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("report has no `{prefix}` line:\n{report}"))
+        .to_owned()
+}
+
+#[test]
+fn surrogate_inside_regime_runs_and_reports_every_step() {
+    let case = TempPhys::new(SURROGATE_CONDUCTION);
+    let output = case.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "200"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the surrogate run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("solver: surrogate (learned_operator)"),
+        "the report must name the solver that ran:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate conservation: 200/200 steps audited, max drift 0.0 (bitwise)"),
+        "the report must carry the per-step conservation audit:\n{report}"
+    );
+    assert!(report.contains("steps: 200"), "{report}");
+
+    let json = case.run_with(&[
+        "--grid",
+        "32",
+        "--backend",
+        "cpu",
+        "--steps",
+        "200",
+        "--json",
+    ]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the JSON surrogate run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(
+        body.contains("\"solver\": \"surrogate (learned_operator)\""),
+        "{body}"
+    );
+    assert!(body.contains("\"max_drift\": 0.0"), "{body}");
+    assert!(body.contains("\"max_drift_bits\": 0"), "{body}");
+    assert!(body.contains("\"zero_drift_steps\": 200"), "{body}");
+}
+
+#[test]
+fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
+    let case = TempPhys::new(SURROGATE_CONDUCTION);
+    let fallback = case.run_with(&["--grid", "64", "--backend", "cpu", "--steps", "25"]);
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "the fallback run must succeed:\nstderr:\n{}",
+        stderr(&fallback)
+    );
+    assert!(
+        stderr(&fallback).contains(
+            "note: surrogate `FluidThermal`: state is 64x64 but the surrogate was trained on 32x32"
+        ),
+        "the fallback must say why:\n{}",
+        stderr(&fallback)
+    );
+    let report = stdout(&fallback);
+    assert!(
+        report.contains("solver: fvm (reference finite-volume)"),
+        "the report must name the FVM:\n{report}"
+    );
+    assert!(!report.contains("solver: surrogate"), "{report}");
+
+    let plain_source = SURROGATE_CONDUCTION.replace(
+        "    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)\n",
+        "",
+    );
+    let plain = TempPhys::new(&plain_source);
+    let plain_output = plain.run_with(&["--grid", "64", "--backend", "cpu", "--steps", "25"]);
+    assert_eq!(
+        plain_output.status.code(),
+        Some(0),
+        "the plain run must succeed:\nstderr:\n{}",
+        stderr(&plain_output)
+    );
+    let plain_report = stdout(&plain_output);
+    for key in [
+        "steps:",
+        "simulated seconds:",
+        "max CFL:",
+        "mass drift:",
+        "energy drift:",
+        "sphere mean temperature:",
+        "water mean temperature:",
+    ] {
+        assert_eq!(
+            report_line(&report, key),
+            report_line(&plain_report, key),
+            "the fallback must produce the FVM numbers for `{key}`"
+        );
+    }
+
+    let moving_source = SURROGATE_CONDUCTION.replace("= (0, 0)<m/s>", "= (0.05, 0)<m/s>");
+    let moving = TempPhys::new(&moving_source);
+    let moving_output = moving.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "5"]);
+    assert_eq!(moving_output.status.code(), Some(0));
+    assert!(
+        stderr(&moving_output)
+            .contains("the learned operator covers pure diffusion (zero velocity)"),
+        "a moving Neumann solve must fall back:\n{}",
+        stderr(&moving_output)
+    );
+    assert!(
+        stdout(&moving_output).contains("solver: fvm (reference finite-volume)"),
+        "{}",
+        stdout(&moving_output)
+    );
+}

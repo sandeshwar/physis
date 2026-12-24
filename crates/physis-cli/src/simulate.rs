@@ -6,6 +6,8 @@
 //! `physis_gpu::DsTransportSolver`), reads the field back at census intervals
 //! and accumulates the conservation totals in `f64` on the host.
 
+#![allow(unexpected_cfgs)]
+
 use std::fmt;
 use std::time::Duration;
 
@@ -18,10 +20,24 @@ use physis_discir::{
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
     FluxBalance, HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
+#[cfg(feature = "surrogate")]
+use physis_surrogate::Field as SurrogateField;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::data::STABILITY_FRACTION;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::regime::Regime;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::runtime::SurrogateRuntime;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::spectral::SpectralBasis;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::train::{ALPHA, K_BAND, LATTICE, TrainConfig, standard_setup};
 
 use physis_mpm::Mpm;
 use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
 
+#[cfg(feature = "surrogate")]
+use crate::lower::SurrogateClause;
 use crate::lower::{
     Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig, Thermal3DConfig,
     ThermalConfig,
@@ -58,6 +74,66 @@ pub struct Outcome {
     pub flow3d: Option<FlowOutcome3D>,
     /// MPM figures, for a soft-body run.
     pub mpm: Option<MpmOutcome>,
+    /// How a declared `surrogate` clause was resolved.
+    pub surrogate: Option<SurrogateOutcome>,
+}
+
+/// How a declared `surrogate` clause was resolved for a run.
+#[derive(Clone, Debug)]
+pub struct SurrogateOutcome {
+    /// The law or reaction the solve named.
+    pub target: String,
+    /// Whether the learned operator ran.
+    pub ran: bool,
+    /// Why the solve fell back to the FVM reference, when it did.
+    pub fallback: Option<String>,
+    /// Per-step conservation audit, for a surrogate run.
+    pub audit: Option<SurrogateAudit>,
+}
+
+/// The per-step conservation audit of a surrogate run.
+#[derive(Clone, Copy, Debug)]
+pub struct SurrogateAudit {
+    /// Steps the learned operator took.
+    pub steps: usize,
+    /// Coarse step length, in seconds.
+    pub step_seconds: f64,
+    /// Largest exact drift across the run; must be `0.0`.
+    pub max_drift: f64,
+    /// Steps whose exact drift was bitwise zero.
+    pub zero_drift_steps: usize,
+    /// Largest correction applied, as a percentage of the field's range.
+    pub max_shift_percent_of_range: f64,
+    /// Spread of the initial field; zero when the audit runs on a constant field.
+    pub field_range: f64,
+    /// Largest exact residue of a naive re-sum after correction.
+    pub max_field_residual: f64,
+    /// Largest `max |field|` over the run, relative to the initial one.
+    pub max_abs_ratio: f64,
+}
+
+/// The accepted-regime verdict for a `surrogate` clause.
+#[cfg(feature = "surrogate")]
+#[derive(Clone, Debug)]
+pub enum SurrogateResolution {
+    /// No `surrogate` clause was declared for a covered solve.
+    NotRequested,
+    /// The problem is inside the learned operator's accepted regime.
+    Run,
+    /// The problem is outside the accepted regime; the string says why.
+    Fallback(String),
+}
+
+/// A `surrogate` clause that passed the regime check.
+#[cfg(feature = "surrogate")]
+#[derive(Clone, Debug)]
+pub struct SurrogatePlan {
+    /// The law or reaction the solve named.
+    pub target: String,
+    /// Coarse step length of the learned operator, in seconds.
+    pub dt: f64,
+    /// The state the learned operator starts from.
+    pub initial: SurrogateField,
 }
 
 /// A completed `--amr` run.
@@ -826,6 +902,7 @@ where
         }),
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -987,6 +1064,7 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
             max_pressure_iterations,
         }),
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -1134,7 +1212,244 @@ fn plume_profile3d(
     }
 }
 
+#[cfg(feature = "surrogate")]
 fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    if let Some(clause) = &config.surrogate {
+        return match plan_surrogate_thermal(config, clause) {
+            Ok(plan) => match run_surrogate_thermal(config, &plan, step_cap) {
+                Ok((outcome, _)) => Ok(outcome),
+                Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason),
+            },
+            Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason),
+        };
+    }
+    execute_thermal_fvm(config, step_cap)
+}
+
+#[cfg(not(feature = "surrogate"))]
+fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    execute_thermal_fvm(config, step_cap)
+}
+
+/// Runs the reference FVM when the learned operator cannot cover the problem.
+#[cfg(feature = "surrogate")]
+fn execute_thermal_fallback(
+    config: &ThermalConfig,
+    step_cap: Option<u32>,
+    clause: &SurrogateClause,
+    reason: String,
+) -> Result<Outcome, String> {
+    let mut outcome = execute_thermal_fvm(config, step_cap)?;
+    outcome.surrogate = Some(SurrogateOutcome {
+        target: clause.target.clone(),
+        ran: false,
+        fallback: Some(reason),
+        audit: None,
+    });
+    Ok(outcome)
+}
+
+/// Resolves a configuration's `surrogate` clause against the shipped operator's
+/// accepted regime, so the caller can avoid dispatching a surrogate solve to
+/// the GPU backend.
+#[cfg(feature = "surrogate")]
+pub fn resolve_surrogate(config: &Config) -> SurrogateResolution {
+    match config {
+        Config::Thermal(thermal) => match &thermal.surrogate {
+            Some(clause) => match plan_surrogate_thermal(thermal, clause) {
+                Ok(_) => SurrogateResolution::Run,
+                Err(reason) => SurrogateResolution::Fallback(reason),
+            },
+            None => SurrogateResolution::NotRequested,
+        },
+        _ => SurrogateResolution::NotRequested,
+    }
+}
+
+/// Checks whether a 2D conduction problem lies inside the learned regime.
+#[cfg(feature = "surrogate")]
+fn plan_surrogate_thermal(
+    config: &ThermalConfig,
+    clause: &SurrogateClause,
+) -> Result<SurrogatePlan, String> {
+    let label = format!("surrogate `{}`", clause.target);
+    let initial = SurrogateField::from_scalar2d(&config.temperature);
+    let basis = SpectralBasis::new(LATTICE, LATTICE, K_BAND)
+        .map_err(|error| format!("{label}: the learned basis could not be built: {error}"))?;
+    let regime = Regime::standard(LATTICE, LATTICE, K_BAND);
+    if let Err(error) = regime.check(&initial, &basis) {
+        return Err(format!(
+            "{label}: {error}; falling back to the FVM reference"
+        ));
+    }
+    if config.velocity != [0.0, 0.0] {
+        return Err(format!(
+            "{label}: the learned operator covers pure diffusion (zero velocity), but the solve \
+             has velocity [{}, {}] m/s; falling back to the FVM reference",
+            config.velocity[0], config.velocity[1]
+        ));
+    }
+    let trained_dx = 1.0 / LATTICE as f64;
+    let dx = config.grid.dx();
+    let dy = config.grid.dy();
+    if (dx - trained_dx).abs() > 1e-12 || (dy - trained_dx).abs() > 1e-12 {
+        return Err(format!(
+            "{label}: the learned operator was trained on a unit-square 32x32 lattice \
+             (dx = {trained_dx} m), but this grid has dx = {dx} m, dy = {dy} m; falling back \
+             to the FVM reference"
+        ));
+    }
+    let mut diffusivity_min = f64::INFINITY;
+    let mut diffusivity_max = f64::NEG_INFINITY;
+    let mut capacity_min = f64::INFINITY;
+    let mut capacity_max = f64::NEG_INFINITY;
+    for (i, j) in config.grid.iter_cells() {
+        let diffusivity = config.diffusivity.value(i as isize, j as isize);
+        diffusivity_min = diffusivity_min.min(diffusivity);
+        diffusivity_max = diffusivity_max.max(diffusivity);
+        let capacity = config.capacity.at(i as isize, j as isize);
+        capacity_min = capacity_min.min(capacity);
+        capacity_max = capacity_max.max(capacity);
+    }
+    let tolerance = 1e-12 * ALPHA.max(1.0);
+    if (diffusivity_max - diffusivity_min).abs() > tolerance {
+        return Err(format!(
+            "{label}: the learned operator was trained for a uniform diffusivity of {ALPHA} \
+             m²/s, but this solve is piecewise in [{diffusivity_min}, {diffusivity_max}] m²/s; \
+             falling back to the FVM reference"
+        ));
+    }
+    if (diffusivity_min - ALPHA).abs() > tolerance {
+        return Err(format!(
+            "{label}: the learned operator was trained at diffusivity {ALPHA} m²/s, but this \
+             solve has {diffusivity_min} m²/s; falling back to the FVM reference"
+        ));
+    }
+    if (capacity_max - capacity_min).abs() > 1e-12 * capacity_max.max(1.0) {
+        return Err(format!(
+            "{label}: the learned operator assumes a uniform volumetric heat capacity, but this \
+             solve is piecewise in [{capacity_min}, {capacity_max}] J/(m³·K); falling back to \
+             the FVM reference"
+        ));
+    }
+    let model =
+        AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
+            .with_capacity(config.capacity.field().clone())
+            .with_bounds(Bounds::neumann());
+    let trained_dt = STABILITY_FRACTION * trained_dx * trained_dx / ALPHA;
+    let stable_dt = config.cfl.stable_dt(&model).ok_or_else(|| {
+        format!("{label}: the solve has no finite CFL step; falling back to the FVM reference")
+    })?;
+    if (stable_dt - trained_dt).abs() > 1e-9 * trained_dt {
+        return Err(format!(
+            "{label}: the learned operator's coarse step is {trained_dt} s, but the solve's CFL \
+             step is {stable_dt} s (set `max_courant: 0.8` for the trained step); falling back \
+             to the FVM reference"
+        ));
+    }
+    Ok(SurrogatePlan {
+        target: clause.target.clone(),
+        dt: trained_dt,
+        initial,
+    })
+}
+
+/// Advances a 2D conduction problem with the learned operator and audits every
+/// step, returning the outcome and the final state.
+#[cfg(feature = "surrogate")]
+fn run_surrogate_thermal(
+    config: &ThermalConfig,
+    plan: &SurrogatePlan,
+    step_cap: Option<u32>,
+) -> Result<(Outcome, SurrogateField), String> {
+    let setup = standard_setup(&TrainConfig::default())
+        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
+    let raw_steps = config.duration / plan.dt;
+    let natural = if (raw_steps - raw_steps.round()).abs() < 1e-9 {
+        raw_steps.round() as usize
+    } else {
+        raw_steps.ceil() as usize
+    };
+    let steps = match step_cap {
+        Some(cap) => natural.min(cap as usize),
+        None => natural,
+    };
+    let mut runtime = SurrogateRuntime::new(setup.operator);
+    let mut current = plan.initial.clone();
+    let initial_max = current.max_abs().max(f64::MIN_POSITIVE);
+    let field_range = current.range();
+    let mut max_abs_ratio = 0.0_f64;
+    let mut max_drift = 0.0_f64;
+    let mut max_shift = 0.0_f64;
+    let mut max_residual = 0.0_f64;
+    let mut zero_drift_steps = 0usize;
+    for index in 0..steps {
+        let (next, audit) = runtime.step(index, &current).map_err(|error| {
+            format!(
+                "surrogate `{}` rejected a state at step {index}: {error}; falling back to the \
+                 FVM reference",
+                plan.target
+            )
+        })?;
+        max_abs_ratio = max_abs_ratio.max(audit.max_abs / initial_max);
+        max_drift = max_drift.max(audit.correction.drift.abs());
+        max_shift = max_shift.max(audit.correction.shift_percent_of_range);
+        max_residual = max_residual.max(audit.correction.field_residual.abs());
+        if audit.correction.drift.to_bits() == 0.0_f64.to_bits() {
+            zero_drift_steps += 1;
+        }
+        current = next;
+    }
+
+    let final_scalar = current.to_scalar2d(&config.grid);
+    let mut ledger = ConservationLedger::new();
+    ledger.begin_energy(&config.temperature, &config.capacity);
+    let mut conservation = ledger.finish(None, Some((&final_scalar, &config.capacity)));
+    conservation.mass_initial = config.mass;
+    conservation.mass_final = config.mass;
+    conservation.mass_drift = 0.0;
+    let model =
+        AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
+            .with_capacity(config.capacity.field().clone())
+            .with_bounds(Bounds::neumann());
+    let max_courant = config.cfl.local_cfl(&model, plan.dt).max_abs();
+    let sphere_mean = mean_temperature(&final_scalar, &config.sphere);
+    let water_mean = mean_temperature(&final_scalar, &config.sphere.complement());
+    let simulated_seconds = (steps as f64 * plan.dt).min(config.duration);
+
+    let outcome = Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+        flow3d: None,
+        mpm: None,
+        surrogate: Some(SurrogateOutcome {
+            target: plan.target.clone(),
+            ran: true,
+            fallback: None,
+            audit: Some(SurrogateAudit {
+                steps,
+                step_seconds: plan.dt,
+                max_drift,
+                zero_drift_steps,
+                max_shift_percent_of_range: max_shift,
+                field_range,
+                max_field_residual: max_residual,
+                max_abs_ratio,
+            }),
+        }),
+    };
+    Ok((outcome, current))
+}
+
+fn execute_thermal_fvm(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
     let model =
         AdvectionDiffusion::from_fields(config.velocity_field(), config.diffusivity.clone())
             .with_capacity(config.capacity.field().clone())
@@ -1185,6 +1500,7 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
         flow: None,
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -1422,6 +1738,7 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         flow: None,
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -1501,6 +1818,7 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
             mass_drift_relative,
             transfer_gap,
         }),
+        surrogate: None,
     })
 }
 
@@ -1721,6 +2039,7 @@ where
         flow: None,
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -2006,6 +2325,35 @@ fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
     total.value() / count as f64
 }
 
+/// Prints which solver ran and, for surrogate steps, the conservation audit.
+fn fmt_surrogate(f: &mut fmt::Formatter<'_>, surrogate: &SurrogateOutcome) -> fmt::Result {
+    writeln!(f, "surrogate target: {}", surrogate.target)?;
+    if let Some(audit) = &surrogate.audit
+        && surrogate.ran
+    {
+        writeln!(f, "solver: surrogate (learned_operator)")?;
+        writeln!(f, "surrogate step: {:?} s", audit.step_seconds)?;
+        writeln!(
+            f,
+            "surrogate conservation: {}/{} steps audited, max drift {:?} (bitwise), worst \
+             correction {}, worst field residue {:?}, max |T| ratio {:?}",
+            audit.zero_drift_steps,
+            audit.steps,
+            audit.max_drift,
+            if audit.field_range > 0.0 {
+                format!("{:?} % of range", audit.max_shift_percent_of_range)
+            } else {
+                "n/a (uniform field)".to_owned()
+            },
+            audit.max_field_residual,
+            audit.max_abs_ratio
+        )?;
+    } else {
+        writeln!(f, "solver: fvm (reference finite-volume)")?;
+    }
+    Ok(())
+}
+
 /// A run report as the text the CLI prints.
 pub struct Report<'a> {
     pub outcome: &'a Outcome,
@@ -2131,6 +2479,9 @@ impl Report<'_> {
             config.grid.dx()
         )?;
         writeln!(f, "backend: {}", outcome.backend)?;
+        if let Some(surrogate) = &outcome.surrogate {
+            fmt_surrogate(f, surrogate)?;
+        }
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
@@ -2712,6 +3063,41 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
         "  \"backend\": {},\n",
         json_string(&outcome.backend)
     ));
+    if let Some(surrogate) = &outcome.surrogate {
+        let solver = if surrogate.ran {
+            "surrogate (learned_operator)"
+        } else {
+            "fvm (reference finite-volume)"
+        };
+        out.push_str(&format!("  \"solver\": {},\n", json_string(solver)));
+        out.push_str(&format!(
+            "  \"surrogate_target\": {},\n",
+            json_string(&surrogate.target)
+        ));
+        if let Some(audit) = &surrogate.audit {
+            out.push_str(&format!(
+                "  \"surrogate_audit\": {{\"steps\": {}, \"step_seconds\": {}, \
+                 \"max_drift\": {}, \"max_drift_bits\": {}, \"zero_drift_steps\": {}, \
+                 \"max_shift_percent_of_range\": {}, \"field_range\": {}, \
+                 \"max_field_residual\": {}, \"max_abs_ratio\": {}}},\n",
+                audit.steps,
+                json_number(audit.step_seconds),
+                json_number(audit.max_drift),
+                audit.max_drift.to_bits(),
+                audit.zero_drift_steps,
+                json_number(audit.max_shift_percent_of_range),
+                json_number(audit.field_range),
+                json_number(audit.max_field_residual),
+                json_number(audit.max_abs_ratio)
+            ));
+        }
+        if let Some(fallback) = &surrogate.fallback {
+            out.push_str(&format!(
+                "  \"surrogate_fallback\": {},\n",
+                json_string(fallback)
+            ));
+        }
+    }
     out.push_str(&format!("  \"steps\": {},\n", outcome.steps));
     out.push_str(&format!(
         "  \"simulated_seconds\": {},\n",
@@ -3213,6 +3599,75 @@ mod tests {
         assert!((passive - flow_limit).abs() <= 1e-12 * flow_limit);
         println!(
             "coupled clamp: flow {flow_limit:e}, buoyant {acceleration_limit:e}, applied {dt:e}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "surrogate"))]
+mod surrogate_tests {
+    use super::*;
+    use physis_core::{Quantity, parse_unit};
+    use physis_discir::{Grid2D, HeatCapacity, Location, Material, Region};
+    use physis_surrogate::train::{TrainConfig, standard_setup};
+
+    fn test_material() -> Material {
+        let quantity = |value: f64, unit: &str| Quantity::new(value, parse_unit(unit).unwrap());
+        Material::new(
+            "SurrogateTest",
+            &quantity(1.0, "kg/m^3"),
+            &quantity(1.0, "J/(kg*K)"),
+            &quantity(ALPHA, "W/(m*K)"),
+            &quantity(1.0e-3, "Pa*s"),
+            &quantity(0.0, "1/K"),
+            &quantity(1.0, "K"),
+        )
+        .unwrap()
+    }
+
+    fn smooth_config(initial: &SurrogateField) -> ThermalConfig {
+        let grid = Grid2D::new(0.0, 0.0, 1.0, 1.0, LATTICE, LATTICE).unwrap();
+        let material = test_material();
+        let dx = 1.0 / LATTICE as f64;
+        let trained_dt = STABILITY_FRACTION * dx * dx / ALPHA;
+        ThermalConfig {
+            grid: grid.clone(),
+            sphere: Region::disk(&grid, [0.5, 0.5], 0.125),
+            temperature: initial.to_scalar2d(&grid),
+            capacity: HeatCapacity::uniform(&grid, &material),
+            diffusivity: Scalar2D::constant(grid, Location::Cell, ALPHA),
+            velocity: [0.0, 0.0],
+            cfl: CflControl::new(0.8),
+            duration: 200.0 * trained_dt,
+            mass: 0.0,
+            notes: Vec::new(),
+            surrogate: Some(SurrogateClause {
+                target: "FluidThermal".to_owned(),
+                error_bound: Some(1.0e-3),
+                enforce_conservation: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn surrogate_trajectory_matches_reference_fvm() {
+        let setup = standard_setup(&TrainConfig::default()).unwrap();
+        let initial = setup.dataset.held_out[0].input.clone();
+        let config = smooth_config(&initial);
+        let clause = config.surrogate.as_ref().unwrap();
+        let plan = plan_surrogate_thermal(&config, clause).unwrap();
+        let (outcome, final_field) = run_surrogate_thermal(&config, &plan, Some(200)).unwrap();
+        let audit = outcome.surrogate.as_ref().unwrap().audit.unwrap();
+        assert_eq!(audit.steps, 200);
+        assert_eq!(audit.max_drift, 0.0);
+        assert_eq!(audit.max_drift.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(audit.zero_drift_steps, 200);
+
+        let reference = setup.solver.run(&initial, 200);
+        let relative = final_field.relative_error(&reference);
+        println!("200-step surrogate vs FVM trajectory: relative L2 {relative:.3e}");
+        assert!(
+            relative < 1.0e-6,
+            "trajectory differs from the FVM by {relative:e}"
         );
     }
 }

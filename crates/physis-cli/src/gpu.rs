@@ -245,6 +245,7 @@ pub fn execute_gpu(
         flow: None,
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
@@ -431,6 +432,7 @@ pub fn execute_gpu_3d(
         flow: None,
         flow3d: None,
         mpm: None,
+        surrogate: None,
     })
 }
 
