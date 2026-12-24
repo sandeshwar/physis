@@ -31,6 +31,10 @@
 //! `u ← u* − dt ∇φ`. It agrees with `physis-discir`'s `flow::project_velocity`
 //! to round-off; the convergence is checked on the device against the same
 //! `1e-11` relative residual and the host is only synced at chunk boundaries.
+//!
+//! [`PressureProjection3D`] is its 3D twin: the masked seven-point Poisson
+//! solve over a [`Grid3D`] fluid mask and the staggered velocity update on the
+//! three face families, matching `physis_discir::flow3d`'s CPU projection.
 
 mod audit;
 mod device;
@@ -38,6 +42,7 @@ mod ds_stencil;
 pub mod float_float;
 mod grid3d;
 mod projection;
+mod projection3d;
 mod stencil;
 mod support;
 mod transport;
@@ -51,6 +56,10 @@ pub use grid3d::Grid3D;
 pub use projection::{
     ConvergenceSample, PressureProjection, PressureSolution, ProjectionBc, ProjectionBounds,
     ProjectionConfig, ProjectionOutcome,
+};
+pub use projection3d::{
+    PressureProjection3D, PressureSolution3D, ProjectionBounds3D, ProjectionConfig3D,
+    ProjectionOutcome3D,
 };
 pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,

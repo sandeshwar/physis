@@ -396,6 +396,101 @@ velocity to the uniform face value), clamp `dt` with `CflControl3D`, call
 close a `ConservationAudit3D` with the solver's `boundary_totals()`. That is a
 `physis-cli` change and is left outside this worktree's scope.
 
+## 3D pressure projection
+
+`physis-discir`'s 3D flow (`crates/physis-discir/src/flow3d.rs`) projected on
+the host with Jacobi-PCG. `physis-gpu` now owns the device twin of that
+projection:
+
+- `PressureProjection3D` solves the masked seven-point Poisson equation
+  `-L φ = -(1/dt) div u*` in double-single over a `Grid3D` cell mask, with the
+  same Jacobi-preconditioned conjugate-gradient recurrence, the same `1e-11`
+  relative-residual tolerance, on-device convergence flag, exact-residual
+  checkpoints and zero-mean gauge as the 2D `PressureProjection`.
+- `projection3d.wgsl` is the 3D lift of `projection.wgsl`: the seven-point
+  difference stencil with periodic wraparound and fluid-mask links, the RHS
+  divergence, the two-dot reduction, the Kahan-compensated pressure iterate and
+  the gauge pass, plus one dispatch per face family updating
+  `u ← u* − dt ∇φ` and preserving the body-face and wall/periodic conditions.
+- `ProjectionConfig3D` / `ProjectionBounds3D` carry `dx, dy, dz`, the six
+  sides (no-slip walls or periodic pairs), the tolerance and iteration budget;
+  the staggered face arrays are flat (`i + (nx + 1) * (j + ny * k)` for `x`,
+  `i + nx * (j + (ny + 1) * k)` for `y`, `i + nx * (j + ny * k)` for `z`).
+- The iteration budget is `4000` by default, as in 2D, with a `64`-iteration
+  checkpoint; a solve needs more iterations than the CPU's IC(0) and can be
+  given a larger budget (the throughput run uses 25,000).
+
+### Agreement
+
+`crates/physis-gpu/tests/projection3d.rs` drives the device projection and
+`flow3d`'s CPU projection on the same predictor: a 32³ cube with a sphere body
+(`r = 0.16`) and a divergence-rich face field that vanishes on the walls and on
+every face touching the body. The predictor is scaled to `1e-10` so the CPU
+step's explicit momentum increment (`~ dt u²`) rounds away in `f64`, leaving
+the projection alone; the pressure still saturates the solve because the RHS
+divides by the same `dt = 1e-10`. Both sides use tolerance `1e-11`.
+
+| Check | Result |
+| --- | --- |
+| Pressure, max relative difference (zero-mean) | **5.94e-14** |
+| Velocity, max relative difference | **1.62e-11** |
+| Post-projection `max abs(div u)` over fluid | **3.11e-21 1/s** |
+| Cold-solve iterations, GPU (Jacobi) / CPU (IC(0)) | **256 / 211** |
+| Periodic 24³, pressure / velocity / divergence | 3.08e-14 / 5.75e-14 / 2.08e-21 |
+| Periodic 24³, GPU / CPU iterations | 128 / 72 |
+
+The periodic case exercises the wrap links in the stencil and the opposite-face
+tie in the velocity update.
+
+### Throughput
+
+`crates/physis-gpu/examples/projection3d_throughput.rs` measures a coupled
+step on the device: the warm-started 3D projection followed by the existing
+`DsTransportSolver3D` thermal step, on the same body-in-fluid cube (sphere
+`r = 0.16`, `dt = 1e-10`, tolerance `1e-11`). The predictor is scaled by
+`1 + 1e-4 (step + 1)` each step so the warm start has work to do. Best of three
+runs, `--steps 5`, `--release`, Apple M4 Max / Metal:
+
+| Grid | Cells | Coupled step (5 steps) | Coupled throughput | Projection | Thermal | Mean warm iterations / syncs |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32³ | 32,768 | 0.161 s | **1.02e6 cells/s** | 0.160 s | 0.00012 s | 204.8 / 8.2 |
+| 64³ | 262,144 | 0.397 s | **3.30e6 cells/s** | 0.394 s | 0.00014 s | 460.8 / 13.2 |
+
+The projection dominates: each Jacobi CG iteration is five dispatches
+(`apply_partial`, `apply_finalize`, `update_partial`, `update_finalize`,
+`direction`) plus a checkpoint verify every 64 iterations, and at 32³ the
+dispatch and host-sync overhead is comparable to the arithmetic. The cold
+solve iteration counts at these sizes are GPU 256 / CPU 211 at 32³ and GPU
+512 / CPU 563 at 64³ (the 64³ CPU solve pays for its IC(0) preconditioner and
+`RESTART_INTERVAL` restarts).
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test projection3d -- --nocapture
+cargo run --release -p physis-gpu --example projection3d_throughput -- \
+    --sizes 32,64 --steps 5 --repeat 3
+cargo run -p xtask -- bench --check
+```
+
+### What the CLI needs
+
+`physis-gpu` exposes the 3D projection (`PressureProjection3D`) and the 3D
+thermal transport (`DsTransportSolver3D`), but the 3D momentum prediction is
+still host-only. `physis-cli` needs:
+
+- a public predictor entry point for `IncompressibleFlow3D` (the 2D analogue is
+  `IncompressibleFlow::predict_velocity`), so the CLI can hand the predicted
+  staggered faces to the device without stepping the full CPU flow;
+- a 3D device flow path analogous to `DeviceFlow` in
+  `crates/physis-cli/src/gpu.rs`: extract the predicted `FaceVector3D` into
+  flat face arrays, call `PressureProjection3D`, write the corrected velocity
+  back into the flow and hand it to the thermal step, carrying the previous
+  pressure as the warm start;
+- the same cell-count gate the 2D path uses (`DEVICE_PROJECTION_MIN_CELLS`,
+  65,536); the 3D crossover is dispatch-bound and will need measuring on the
+  CLI fixture.
+
 ## What this Metal path cannot do
 
 ### Precision: no `f64` in shaders
