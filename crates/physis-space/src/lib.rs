@@ -29,10 +29,16 @@
 //! `docs/adr/0007-sparse-space-ir.md`.
 
 pub mod advect;
+pub mod advect3d;
 pub mod key;
+pub mod key3d;
 pub mod refine;
 pub mod schedule;
+pub mod schedule3d;
 pub mod space;
+pub mod space3d;
 
 pub use key::{Cell, Key};
+pub use key3d::{Cell3, Key3};
 pub use space::{MAX_LEVEL, MemoryReport, Space, SpaceError, TILE_SIDE, Tile};
+pub use space3d::{MAX_LEVEL_3D, MemoryReport3, Space3, SpaceError3, TILE_SIDE_3D, Tile3};

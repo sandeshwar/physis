@@ -404,15 +404,7 @@ impl Schedule {
     /// `dt * fine_activity / activity`, and buckets are powers of two below
     /// that, which is the local CFL condition.
     pub fn bucket_for_activity(&self, activity: f64) -> usize {
-        let levels = usize::from(self.buckets);
-        if self.config.fine_activity <= 0.0 || activity >= self.config.fine_activity {
-            return 0;
-        }
-        if activity.is_nan() || activity <= 0.0 {
-            return levels - 1;
-        }
-        let doublings = (self.config.fine_activity / activity).log2().ceil();
-        (doublings as usize).min(levels - 1)
+        bucket_for_activity(self.config.fine_activity, activity, self.buckets)
     }
 
     pub fn is_asleep(&self, key: Key) -> bool {
@@ -579,6 +571,23 @@ pub fn max_gradient(space: &Space, _key: Key, tile: &Tile) -> f64 {
         }
     }
     activity
+}
+
+/// Bucket a brick with `activity` uses under a `buckets`-level schedule.
+///
+/// This is the local CFL rule shared by the 2D and 3D schedules: activity at
+/// or above `fine_activity` stays in bucket 0, and each halving of activity
+/// moves the brick one bucket coarser, clamped to `buckets - 1`.
+pub fn bucket_for_activity(fine_activity: f64, activity: f64, buckets: u8) -> usize {
+    let levels = usize::from(buckets);
+    if fine_activity <= 0.0 || activity >= fine_activity {
+        return 0;
+    }
+    if activity.is_nan() || activity <= 0.0 {
+        return levels - 1;
+    }
+    let doublings = (fine_activity / activity).log2().ceil();
+    (doublings as usize).min(levels - 1)
 }
 
 /// Activity that ignores the values themselves and only reports motion, for
