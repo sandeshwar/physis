@@ -32,10 +32,14 @@ The short version of the current state:
   `--backend gpu`, both in the coupled flow path and in the conduction-only
   path; a coupled run also puts the pressure projection on the device at
   65,536 cells or more and keeps it on the host below, stating which in a
-  note. Momentum prediction, reaction and 3D stay on the CPU. The reaction
-  kinetics, spatial SSA and bridge in `physis-reaction` are implemented and
-  tested; `physis run` uses the Michaelis–Menten network and a
-  fixed-concentration wall.
+  note. A reaction run puts its diffusion step on the device at 65,536 cells
+  or more and keeps it on the host below with a note; the capillary wall
+  exchange, Michaelis–Menten uptake and conservation ledger stay on the host
+  with one readback per step. Momentum prediction and the 3D path stay on the
+  CPU. The reaction kinetics, spatial SSA and bridge in `physis-reaction` are
+  implemented and tested; `physis run` uses the Michaelis–Menten network and
+  integrates the declared finite-permeability wall (an undeclared permeability
+  is the fixed-concentration `p → ∞` limit).
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
 ## Module structure
@@ -901,7 +905,9 @@ cover.
   motion. A single `reaction` declaration selects the reaction–diffusion path
   instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
   substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
-  concentration. `--grid`, `--steps` and `--json` apply to all paths, and
+  concentration. `--grid`, `--steps` and `--json` apply to all paths (for the
+  reaction path `--grid N` overrides the analytic-depth grid with an `N × N`
+  grid, so `--grid 256` reaches the device diffusion path), and
   `--tiles BX BY` applies to the 2D conduction path only: it steps the same
   `Grid2D` as a brick decomposition, reports bricks, level distribution and
   skipped brick-steps, and rejects coupled, 3D and reaction lowerings with
@@ -928,13 +934,21 @@ cover.
   2.3× slower, while measured end to end in release it is 4.5× faster at 256²
   and 25.8× faster at 512² than the mixed path (device thermal step, host
   projection). Momentum prediction and Brinkman penalization stay on the CPU.
-  The reaction and 3D paths also stay on the CPU: with an adapter present,
-  `--backend gpu` on those prints a note and keeps the CPU solver. See
+  A reaction run puts its zero-velocity diffusion step on the device at 65,536
+  cells or more and keeps it on the host below with a note; the capillary wall
+  exchange, implicit Michaelis–Menten uptake and conservation ledger stay on
+  the host with one readback per step, and a fixed-concentration wall stays
+  entirely on the host. At 256² the device run is 1.32× faster than the CPU
+  reference (495 s against 655 s) and agrees to `1.5e-8` relative. The 3D path
+  stays on the CPU; with an adapter present, `--backend gpu` on it prints a
+  note and keeps the CPU solver. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability
   walls, and a 1D continuum bridge with a capillary wall. `physis run` consumes
-  a `reaction` and a `∂(Vessel ∩ Tissue)` couple on the CPU, but realises the
-  wall as a fixed-concentration reservoir rather than a finite-permeability
-  flux; `capillary_o2.phys` still checks without running because its
+  a `reaction` and a `∂(Vessel ∩ Tissue)` couple, integrates the declared
+  finite-permeability wall `J = p (c_blood - c_wall)` per boundary face (an
+  undeclared permeability is the `p → ∞` fixed-concentration limit), and keeps
+  the wall exchange, uptake and conservation ledger on the host;
+  `capillary_o2.phys` still checks without running because its
   `SoftVolume3D` domain is outside the lowering subset.

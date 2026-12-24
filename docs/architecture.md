@@ -37,7 +37,7 @@ does not run from the CLI.
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps; tiled 2D conduction) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection at ≥ 65,536 cells) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection and reaction diffusion at ≥ 65,536 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
 | `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | yes, via `discir::tiled::TiledDomain` for `--tiles` on 2D conduction |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
@@ -202,7 +202,9 @@ permeability is integrated as a finite-permeability wall
 `J = p (c_blood - c_wall)` per boundary face (an undeclared permeability is the
 fixed-concentration `p → ∞` limit). The grid is
 sized from the first-order reaction–diffusion length `√(D·Km/(n·Vmax))`, at
-`λ/8` clamped into the domain's `adaptive` range (`lower.rs:1233`).
+`λ/8` clamped into the domain's `adaptive` range (`lower.rs:1233`); `--grid N`
+overrides it with an `N × N` grid, so `--grid 256` reaches the device diffusion
+path.
 
 A `surrogate` solve clause is rejected: `surrogate` lowering does not exist
 (`lower.rs:2360`), so the 3D `capillary_o2.phys` that uses one cannot run even
@@ -392,9 +394,9 @@ no GPU path: `--backend gpu` prints
 `note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend`
 and reports `backend: cpu (mpm)`.
 
-## Stage 4b: `physis-gpu` — the thermal step on Metal
+## Stage 4b: `physis-gpu` — thermal and reaction diffusion on Metal
 
-`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has two entry points.
+`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has three entry points.
 `execute_gpu` handles `Config::Thermal`: it copies the lowered state into the
 haloed GPU grid, builds a `TransportModel`, computes the energy baseline and
 loops over `DsTransportSolver::step`. `execute_coupled` handles `Config::Flow`:
@@ -405,6 +407,16 @@ projection runs on the device when the grid has at least **65,536 cells**
 line. The device runs the energy advection–diffusion step each step against
 the projected staggered velocity before the field is read back.
 
+`execute_reaction` handles `Config::Reaction`: it builds a zero-velocity,
+unit-capacity double-single transport model with an unreachable substep
+threshold, which makes the kernel take one explicit Euler diffusion step
+matching the CPU reference. It uploads the state, steps, reads back, and lets
+the host apply the capillary wall exchange, the implicit Michaelis–Menten
+uptake and the conservation ledger before the next step. Diffusion runs on the
+device at **65,536 cells or more** and stays on the host below with a note; the
+fixed-concentration `p → ∞` wall also stays on the host because the device
+kernel implements no Dirichlet face.
+
 The threshold is a measured crossover, not a guess. The device solve is a
 Jacobi-preconditioned double-single CG, while the host solve uses an
 IC(0)-preconditioned CG warm-started from the previous potential; the device
@@ -412,13 +424,19 @@ needs more iterations and pays a fixed dispatch and host-sync cost per step.
 At 80×80 (6,400 cells) the device projection is dispatch-bound and **2.3×
 slower** than the host solve. Measured end to end in release against the mixed
 path (device thermal step, host projection), the device projection makes the
-coupled run **4.5× faster at 256²** and **25.8× faster at 512²**.
+coupled run **4.5× faster at 256²** and **25.8× faster at 512²**. At 256² the
+reaction diffusion path is **1.32× faster** than the CPU reference (495 s
+against 655 s over the full tissue horizon), despite the one host readback per
+step, and agrees with it to **1.5e-8** relative in penetration depth and in
+supplied and consumed O₂.
 
-`main.rs` resolves `auto` or `gpu` to the device for both 2D paths when an
-adapter is present; `auto` falls back to the CPU without one and an explicit
-`gpu` exits 3. `Config::Reaction`, `Config::Thermal3D` and `Config::Mpm` stay
-on the CPU with a printed note, because the GPU implements only 2D thermal
-transport and has no reaction solver, 3D kernels or MPM path. A copy of `hot_sphere_2d.phys` with the
+`main.rs` resolves `auto` or `gpu` to the device for both 2D thermal paths when
+an adapter is present; `auto` falls back to the CPU without one and an explicit
+`gpu` exits 3. For a reaction run it resolves to the device only when the grid
+has at least 65,536 cells and the wall is finite-permeability; otherwise the
+run stays on the host and a note says why. `Config::Thermal3D` and
+`Config::Mpm` stay on the CPU with a printed note because there are no 3D or
+MPM kernels. A copy of `hot_sphere_2d.phys` with the
 `FluidMomentum` law removed still reaches the uniform-velocity path: the run
 reports `grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu`
 reports `backend: gpu (metal)` and an energy residual of
@@ -525,11 +543,15 @@ inward and outward channels, with per-step inflow/outflow counters so the
 molecule balance holds exactly.
 
 Attach points: the CLI uses `ReactionNetwork` + `MichaelisMenten` during
-lowering and then runs its own operator split in `simulate.rs:480` (diffuse with
-`discir`, then consume with an implicit positive root), not the crate's RK4 or
-bridge. The CLI's wall is a fixed-concentration reservoir, the `p → ∞` limit;
-it does not call `set_wall`. The bridge, the spatial SSA and the stochastic
-solvers are crate-level only.
+lowering and then runs its own operator split in `simulate.rs` (diffuse, then
+consume with an implicit positive root), not the crate's RK4 or bridge. The
+CLI integrates the declared finite-permeability wall `J = p (c_blood - c_wall)`
+per boundary face in series with the half-cell diffusive resistance, and an
+undeclared permeability is the `p → ∞` fixed-concentration limit; it does not
+call `set_wall`. The diffusion step is the host finite-volume advance in
+`physis-discir` below 65,536 cells and `physis-gpu`'s double-single transport
+kernel at or above it. The bridge, the spatial SSA and the stochastic solvers
+are crate-level only.
 
 ### `physis-io`
 
@@ -611,29 +633,35 @@ about the discrete fluxes and the census arithmetic, not about sum order.
 ![GPU and host responsibilities](diagrams/gpu-host.svg)
 
 Host: parse, check, lower; in the coupled path, run the momentum prediction,
-Brinkman penalization and (below 65,536 cells) the pressure projection; compute
+Brinkman penalization and (below 65,536 cells) the pressure projection; in the
+reaction path, run the capillary wall exchange, the implicit Michaelis–Menten
+uptake, the conservation ledger and (below 65,536 cells) diffusion; compute
 the CFL mask and `stable_dt` in `f64`; upload state, velocity and material
 values; run the step loop; read the field back at census intervals (`run / 8`
 steps, at least one) and at the end; accumulate energy, drift and phase means.
 At 65,536 cells or more the host uploads the predicted face velocities,
 receives the projected velocity and warm-start pressure from the device, and
-uploads the projected velocity to the thermal solver.
+uploads the projected velocity to the thermal solver. A reaction run reads the
+diffused field back once per step for the host uptake and ledger.
 
 Device: assemble face fluxes, update fine and coarse cells, combine them and
 total the wall balance, all in double-single arithmetic; in the coupled path
 the kernel reads the projected staggered velocity for upwind advection and the
 body mask for zero-speed penalized faces. From 65,536 cells the device also
 runs the Jacobi-preconditioned double-single pressure projection over the
-predicted face velocities.
+predicted face velocities, and the reaction path runs its zero-velocity
+diffusion step on the same transport kernel.
 
-Both 2D thermal paths reach the device, conduction-only and coupled.
-`main.rs` keeps `Config::Reaction`, `Config::Thermal3D` and `Config::Mpm` on
-`simulate::execute` with a printed note when `--backend gpu` was requested, so
-the reaction, 3D and MPM runs report `backend: cpu`; the coupled run reports
-`backend: gpu (metal)`. A coupled run projects pressure on the device at
-65,536 cells or more and keeps it on the host below, stating the choice in a
-note: at 80×80 the device solve is dispatch-bound and 2.3× slower, while end to
-end from 256² it is 4.5× faster (and 25.8× faster at 512²) than the mixed path.
+Both 2D thermal paths reach the device, conduction-only and coupled, and the
+reaction path reaches it from 65,536 cells. Below that threshold, or for a
+reaction run whose wall needs a Dirichlet face, a `--backend gpu` request
+prints a note and keeps the host solve. `main.rs` keeps `Config::Thermal3D`
+and `Config::Mpm` on `simulate::execute` with a printed note, so the 3D and
+MPM runs report `backend: cpu`; the coupled run reports `backend: gpu (metal)`.
+A coupled run projects pressure on the device at 65,536 cells or more and
+keeps it on the host below, stating the choice in a note: at 80×80 the device
+solve is dispatch-bound and 2.3× slower, while end to end from 256² it is 4.5×
+faster (and 25.8× faster at 512²) than the mixed path.
 
 ## What is not wired yet
 
@@ -650,7 +678,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | MPM fluid coupling and damage | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow; the CLI now lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the lowering note says the MPM body is not coupled to a fluid solve; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
 | Finite-permeability wall in the CLI reaction path | `physis_reaction::Wall` and `bridge::Wall` | The CLI integrates `J = p (c_blood - c_wall)` per boundary face; an undeclared permeability is the `p → ∞` fixed-concentration limit | The wall note in every tissue run states the integrated `p` and `c_blood`; `acceptance.rs::tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit` |
-| Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
+| Reaction GPU host steps | `physis-gpu` runs the zero-velocity diffusion step at ≥ 65,536 cells; the capillary wall exchange, implicit Michaelis–Menten uptake and conservation ledger stay on the host | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the device diffusion route pays one host readback per step for the uptake and ledger | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` compares the forced-device run with the CPU reference; a `--grid 256 --backend gpu` run prints the device note |
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
 | 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
 
@@ -678,8 +706,10 @@ reaction lowerings.
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
 | MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
-| Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys` |
+| Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys --backend cpu` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
+| Reaction diffusion threshold | 65,536 cells (256×256); 961 cells prints the host note | `DEVICE_DIFFUSION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run examples/tissue_oxygen_2d.phys --backend gpu` |
+| Reaction GPU result at 256² | 196,738 warm-up + 11,651 steps, 1.32× faster (495 s GPU vs 655 s CPU, release), depth/supplied/consumed agree to 1.5e-8 relative | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu`; timing-dependent |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
 | Double-single overhead | 1.30–1.56× the `f32` throughput at about `1e-13` accuracy | ADR 0009 |
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |
@@ -860,6 +890,7 @@ note: couple `CapillaryWall`: the permeable wall is integrated as `J = p (c_bloo
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
 note: products of `AerobicRespiration` (CO2, H2O, ATP) are not tracked by the reference solve
 note: target: the reference CPU solve ignores the accelerator hint
+note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
 grid: 31 x 31 cells (3.2258064516129034e-5 m per cell)
 steps: 171
 simulated seconds: 20.0

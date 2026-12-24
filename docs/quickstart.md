@@ -81,7 +81,8 @@ against the mixed path (device thermal step, host projection), the device
 projection makes the coupled run 4.5× faster at 256² and 25.8× faster at 512².
 Momentum prediction and Brinkman penalization stay on the host either way. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
-laws and no momentum law); the reaction and 3D paths stay on the CPU.
+laws and no momentum law); the reaction path puts its diffusion step on the
+device at 65,536 cells or more and keeps the 3D path on the CPU.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -230,13 +231,26 @@ wall coupled through its declared finite permeability (p = 0.005 m/s) to the
 vessel concentration (0.01 mol/m³). The report shows 171 steps over 20.0
 simulated seconds after the steady-state warm-up and an O₂ conservation residual
 that is zero to about `2.8e-16` relative. The reaction report has no `backend:`
-line, but the solve is on the CPU. The notes say that the wall is integrated as
-`J = p (c_blood - c_wall)` per boundary face, that diffusion and reaction are
-operator-split, and that CO₂, H₂O and ATP are not tracked.
+line, and the run above is the CPU reference. The notes say that the wall is
+integrated as `J = p (c_blood - c_wall)` per boundary face, that diffusion and
+reaction are operator-split, and that CO₂, H₂O and ATP are not tracked.
 
-Reaction runs stay on the CPU. Asking for `--backend gpu` prints `note: the GPU
-backend covers the thermal step only; the reaction solve continues on the CPU
-backend` and the solve still runs there.
+`--grid N` applies to this path too, so `--grid 256` runs a 256×256 tissue grid.
+The diffusion step moves to the device at 65,536 cells or more; below that the
+host solve is kept and a note says why. At 31×31 (961 cells) `--backend gpu`
+prints:
+
+<!-- quickstart-reaction-gpu-note: docs_snippets.rs checks this line -->
+
+```text
+note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
+```
+
+The capillary wall exchange, the Michaelis–Menten uptake and the conservation
+ledger stay on the host on both paths, with one readback per step on the device
+route. At 256² the device run is 1.32× faster than the CPU reference (495 s
+against 655 s over the full 20 s tissue horizon) and agrees with it to `1.5e-8`
+relative in penetration depth and in supplied and consumed O₂.
 
 ### Run the 3D example
 

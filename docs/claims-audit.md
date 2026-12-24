@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 154 | 0 | 30 | 21 | 205 |
+| 157 | 0 | 30 | 23 | 210 |
 
 ## README.md
 
@@ -63,6 +63,9 @@ accuracy claims, so it has no rows.
 | R26 | MPM soft-block final centre-of-mass height | `0.24987722237812182` | same run and test | verified |
 | R27 | MPM soft-block centre-of-mass vertical velocity | `-0.0490595760974307` | same run and test | verified |
 | R28 | MPM soft-block relative mass drift | `1.1314374773249987e-15` | same run and test | verified |
+| R29 | Reaction diffusion device threshold and small-grid host note | `961` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note at 961 cells; `DEVICE_DIFFUSION_MIN_CELLS` is 65,536; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
+| R30 | Reaction GPU vs CPU at 256²: 1.32× faster, 495 s against 655 s (release) | `1.32` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
+| R31 | Reaction GPU agreement with CPU at 256² (depth, supplied, consumed) | `1.5e-8` | same `--grid 256` runs in `--json`: depth relative 1.49e-8, supplied and consumed 1.43e-8; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` bounds the forced-device example at 1e-6 | verified |
 
 ## docs/benchmarks.md
 
@@ -295,6 +298,8 @@ accuracy claims, so it has no rows.
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |
 | A20 | O2 wall flux through the capillary wall | `7.47101008582406e-8` | `physis run examples/tissue_oxygen_2d.phys --backend cpu` prints `O2 wall flux: 7.47101008582406e-8 mol/(m² s)`; pinned in `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
 | A21 | Tiled conduction run: 128×128, 3 steps, 16 bricks, 30 skipped brick-steps, zero energy drift | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; pinned in `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
+| A22 | Reaction diffusion threshold: device at ≥ 65,536 cells, host note at 961 cells | `65536` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note, `--grid 256 --backend gpu` prints the device note; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
+| A23 | Reaction GPU 256² result: 196,738 warm-up + 11,651 steps, 495 s vs 655 s (1.32×), agreement 1.5e-8 | `495` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
@@ -308,8 +313,8 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
 - GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 41–68×
   range is the coupled thermal step alone and G30/G31 compare the device
   projection against the mixed path end to end).
-- Training and per-step surrogate timings (ADR 0014 Q17/Q18) and reaction
-  solver costs (ADR 0008 K09).
+- Training and per-step surrogate timings (ADR 0014 Q17/Q18), reaction solver
+  costs (ADR 0008 K09), and the 256² reaction CPU/GPU wall times (R30, A23).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).
 
 Non-deterministic by nature: the release GPU throughput is timing-sensitive by
@@ -344,8 +349,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 68 claims and
-exits 0 on the current tree (`check-claims: all 68 checked claims match
+measured value falls outside the documented tolerance. It checks 73 claims and
+exits 0 on the current tree (`check-claims: all 73 checked claims match
 docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
 from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored
