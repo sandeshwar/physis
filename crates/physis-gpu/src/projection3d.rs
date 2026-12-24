@@ -36,6 +36,7 @@ use crate::float_float::{Ds, WGSL as DS_WGSL};
 use crate::grid3d::Grid3D;
 use crate::projection::{ConvergenceSample, ProjectionBc};
 use crate::support::{map_buffer, read_back, storage_entry};
+use crate::velocity3d::{StaggeredVelocity3D, face_counts};
 
 const PROJECTION3D_WGSL: &str = include_str!("projection3d.wgsl");
 
@@ -245,9 +246,7 @@ struct ProjectionBuffers3D {
     b: wgpu::Buffer,
     x: wgpu::Buffer,
     xc: wgpu::Buffer,
-    velocity_x: wgpu::Buffer,
-    velocity_y: wgpu::Buffer,
-    velocity_z: wgpu::Buffer,
+    velocity: StaggeredVelocity3D,
     scalars: wgpu::Buffer,
     control: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -484,19 +483,7 @@ impl<'a> PressureProjection3D<'a> {
                 mapped_at_creation: false,
             })
         };
-        let faces_x = (nxu + 1) * nyu * nzu;
-        let faces_y = nxu * (nyu + 1) * nzu;
-        let faces_z = nxu * nyu * (nzu + 1);
-        let velocity_buffer = |label: &str, faces: usize| {
-            wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (faces * 8) as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
+        let velocity = StaggeredVelocity3D::zeros(device, grid);
         let params = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis projection3d params"),
             size: PARAMS_BYTES,
@@ -518,9 +505,6 @@ impl<'a> PressureProjection3D<'a> {
         let z = pair("physis projection3d preconditioned residual");
         let p = pair("physis projection3d direction");
         let ap = pair("physis projection3d operator");
-        let velocity_x = velocity_buffer("physis projection3d velocity x", faces_x);
-        let velocity_y = velocity_buffer("physis projection3d velocity y", faces_y);
-        let velocity_z = velocity_buffer("physis projection3d velocity z", faces_z);
         let partials = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis projection3d partials"),
             size: u64::from(2 * MAX_GROUPS) * 8,
@@ -568,9 +552,9 @@ impl<'a> PressureProjection3D<'a> {
                 bind(7, &z),
                 bind(8, &p),
                 bind(9, &ap),
-                bind(10, &velocity_x),
-                bind(11, &velocity_y),
-                bind(12, &velocity_z),
+                bind(10, velocity.x_buffer()),
+                bind(11, velocity.y_buffer()),
+                bind(12, velocity.z_buffer()),
                 bind(13, &partials),
                 bind(14, &scalars),
                 bind(15, &control),
@@ -595,9 +579,7 @@ impl<'a> PressureProjection3D<'a> {
                 b,
                 x,
                 xc,
-                velocity_x,
-                velocity_y,
-                velocity_z,
+                velocity,
                 scalars,
                 control,
                 bind_group,
@@ -615,6 +597,18 @@ impl<'a> PressureProjection3D<'a> {
     #[must_use]
     pub fn fluid_cells(&self) -> u32 {
         self.fluid_count
+    }
+
+    /// Handle to the device buffers holding the corrected staggered velocity.
+    ///
+    /// The handle can be passed to
+    /// [`crate::DsTransportSolver3D::new_coupled_with_velocity`] so the
+    /// coupled transport kernels read this projection's corrected velocity
+    /// without a host round trip. The buffers hold the last projected velocity
+    /// (zero before the first projection).
+    #[must_use]
+    pub fn velocity(&self) -> StaggeredVelocity3D {
+        self.buffers.velocity.clone()
     }
 
     /// Solves `-L φ = rhs` with zero-mean `rhs` and returns the zero-mean
@@ -667,6 +661,10 @@ impl<'a> PressureProjection3D<'a> {
     /// faces are pinned and periodic faces are tied before the divergence is
     /// taken, matching `flow3d`'s stagger enforcement.
     ///
+    /// This copies the corrected velocity back to the host. To leave it on the
+    /// device for [`crate::DsTransportSolver3D`], use
+    /// [`Self::project_resident`] with the handle from [`Self::velocity`].
+    ///
     /// # Errors
     ///
     /// Rejects a non-positive step, velocity arrays of the wrong shape, or a
@@ -679,17 +677,71 @@ impl<'a> PressureProjection3D<'a> {
         dt: f64,
         initial: Option<&[f64]>,
     ) -> Result<ProjectionOutcome3D, GpuError> {
+        let cg = self.run_projection(velocity_x, velocity_y, velocity_z, dt, initial)?;
+        let pressure = self.read_pressure()?;
+        let velocity_x = self.read_face_pairs(self.buffers.velocity.x_buffer())?;
+        let velocity_y = self.read_face_pairs(self.buffers.velocity.y_buffer())?;
+        let velocity_z = self.read_face_pairs(self.buffers.velocity.z_buffer())?;
+        Ok(ProjectionOutcome3D {
+            velocity_x,
+            velocity_y,
+            velocity_z,
+            pressure,
+            iterations: cg.iterations,
+            residual: cg.residual,
+            host_syncs: cg.host_syncs + 4,
+            convergence: cg.convergence,
+        })
+    }
+
+    /// Projects a staggered predictor velocity and keeps the corrected faces
+    /// on the device.
+    ///
+    /// Identical to [`Self::project`] except the corrected staggered velocity
+    /// is not copied back to the host: it stays in the buffers exposed by
+    /// [`Self::velocity`] for a coupled
+    /// [`crate::DsTransportSolver3D`] to read directly. The pressure potential
+    /// is returned for the caller's warm start.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-positive step, velocity arrays of the wrong shape, or a
+    /// device readback failure.
+    pub fn project_resident(
+        &mut self,
+        velocity_x: &[f64],
+        velocity_y: &[f64],
+        velocity_z: &[f64],
+        dt: f64,
+        initial: Option<&[f64]>,
+    ) -> Result<PressureSolution3D, GpuError> {
+        let cg = self.run_projection(velocity_x, velocity_y, velocity_z, dt, initial)?;
+        let pressure = self.read_pressure()?;
+        Ok(PressureSolution3D {
+            pressure,
+            iterations: cg.iterations,
+            residual: cg.residual,
+            host_syncs: cg.host_syncs + 2,
+            convergence: cg.convergence,
+        })
+    }
+
+    /// Uploads the predictor, solves the pressure equation and updates the
+    /// staggered velocity in the device buffers.
+    fn run_projection(
+        &mut self,
+        velocity_x: &[f64],
+        velocity_y: &[f64],
+        velocity_z: &[f64],
+        dt: f64,
+        initial: Option<&[f64]>,
+    ) -> Result<CgOutcome, GpuError> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(GpuError::InvalidConfig(
                 "time step must be positive and finite".to_owned(),
             ));
         }
-        let nx = self.nx as usize;
-        let ny = self.ny as usize;
-        let nz = self.nz as usize;
-        let faces_x = (nx + 1) * ny * nz;
-        let faces_y = nx * (ny + 1) * nz;
-        let faces_z = nx * ny * (nz + 1);
+        let (faces_x, faces_y, faces_z) = face_counts(self.grid);
         if velocity_x.len() != faces_x || velocity_y.len() != faces_y || velocity_z.len() != faces_z
         {
             return Err(GpuError::InvalidConfig(format!(
@@ -707,31 +759,18 @@ impl<'a> PressureProjection3D<'a> {
         self.write_params(dt);
         self.device
             .queue()
-            .write_buffer(&self.buffers.velocity_x, 0, &interleave(&vx));
+            .write_buffer(self.buffers.velocity.x_buffer(), 0, &interleave(&vx));
         self.device
             .queue()
-            .write_buffer(&self.buffers.velocity_y, 0, &interleave(&vy));
+            .write_buffer(self.buffers.velocity.y_buffer(), 0, &interleave(&vy));
         self.device
             .queue()
-            .write_buffer(&self.buffers.velocity_z, 0, &interleave(&vz));
+            .write_buffer(self.buffers.velocity.z_buffer(), 0, &interleave(&vz));
         self.upload_guess(initial)?;
         self.encode_rhs_from_velocity()?;
         let cg = self.run_cg()?;
         self.encode_velocity_update()?;
-        let pressure = self.read_pressure()?;
-        let velocity_x = self.read_pairs(&self.buffers.velocity_x)?;
-        let velocity_y = self.read_pairs(&self.buffers.velocity_y)?;
-        let velocity_z = self.read_pairs(&self.buffers.velocity_z)?;
-        Ok(ProjectionOutcome3D {
-            velocity_x,
-            velocity_y,
-            velocity_z,
-            pressure,
-            iterations: cg.iterations,
-            residual: cg.residual,
-            host_syncs: cg.host_syncs + 4,
-            convergence: cg.convergence,
-        })
+        Ok(cg)
     }
 
     fn write_params(&self, dt: f64) {
@@ -1170,8 +1209,8 @@ impl<'a> PressureProjection3D<'a> {
     }
 
     fn read_pressure(&self) -> Result<Vec<f64>, GpuError> {
-        let primary = self.read_pairs(&self.buffers.x)?;
-        let compensation = self.read_pairs(&self.buffers.xc)?;
+        let primary = self.read_pairs(&self.buffers.x, self.cells)?;
+        let compensation = self.read_pairs(&self.buffers.xc, self.cells)?;
         Ok(primary
             .iter()
             .zip(&compensation)
@@ -1179,24 +1218,16 @@ impl<'a> PressureProjection3D<'a> {
             .collect())
     }
 
-    fn read_pairs(&self, buffer: &wgpu::Buffer) -> Result<Vec<f64>, GpuError> {
-        let nx = self.nx as usize;
-        let ny = self.ny as usize;
-        let nz = self.nz as usize;
-        let pairs = if std::ptr::eq(buffer, &self.buffers.velocity_x) {
-            (nx + 1) * ny * nz
-        } else if std::ptr::eq(buffer, &self.buffers.velocity_y) {
-            nx * (ny + 1) * nz
-        } else if std::ptr::eq(buffer, &self.buffers.velocity_z) {
-            nx * ny * (nz + 1)
-        } else {
-            self.cells
-        };
+    fn read_pairs(&self, buffer: &wgpu::Buffer, pairs: usize) -> Result<Vec<f64>, GpuError> {
         let raw = read_back(self.device, buffer, (pairs * 8) as u64)?;
         Ok(raw
             .chunks_exact(2)
             .map(|chunk| f64::from(chunk[0]) + f64::from(chunk[1]))
             .collect())
+    }
+
+    fn read_face_pairs(&self, buffer: &wgpu::Buffer) -> Result<Vec<f64>, GpuError> {
+        self.read_pairs(buffer, (buffer.size() / 8) as usize)
     }
 }
 
