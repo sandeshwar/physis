@@ -621,6 +621,49 @@ fn documented_run_flags_match_cli() {
     );
 }
 
+/// The GPU coupled run's pinned lines in README, quickstart, examples and
+/// architecture. Adapter-dependent numbers skip cleanly when no adaptor exists.
+#[test]
+fn gpu_coupled_run_outputs_match_cli() {
+    if physis_gpu::Device::new().is_err() {
+        eprintln!("skipping gpu_coupled_run_outputs_match_cli: no GPU adapter");
+        return;
+    }
+
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args(["run", "examples/hot_sphere_2d.phys", "--backend", "gpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "GPU coupled run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("continues on the CPU backend"),
+        "the coupled run must not fall back to the CPU:\n{stderr}"
+    );
+    let actual = format!(
+        "{}\n{}",
+        stderr.trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("README.md", "<!-- readme-gpu-run-output"),
+        ("docs/quickstart.md", "<!-- quickstart-gpu-run-output"),
+        ("examples/README.md", "<!-- examples-gpu-run-output"),
+        ("docs/architecture.md", "<!-- architecture-gpu-run-output"),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
 fn check_command_path(line: &str) -> Option<&str> {
     let command = line.trim().strip_prefix("$ ").unwrap_or(line.trim());
     let mut after_check = false;

@@ -35,7 +35,7 @@ CLI code calls either entry point, so it is compiled, not run.
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil and transport kernels | `wgpu` | yes (the pure thermal step only) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil and transport kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
 | `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | linked, not executed |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
@@ -212,8 +212,8 @@ unused pressure field, constant material mass) and also what *is* (momentum
 with buoyancy, Brinkman no-slip, the operator split, the grid rule, the
 projected velocity). A conduction-only run notes that momentum and the initial
 velocity stay fixed. Notes are produced during lowering, before the backend is
-resolved, so a `--backend gpu` run on a CPU-only path prints the `target` note
-and the backend note.
+resolved, so a `--backend gpu` run still prints the `target` note, and a
+CPU-only path adds the backend note.
 
 ## Stage 4a: `physis-discir` — CPU finite volume
 
@@ -287,20 +287,24 @@ does not call.
 
 ## Stage 4b: `physis-gpu` — the thermal step on Metal
 
-`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It copies the lowered
-state into the haloed GPU grid, builds a `TransportModel`, computes the energy
-baseline and loops over `DsTransportSolver::step`.
+`crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has two entry points.
+`execute_gpu` handles `Config::Thermal`: it copies the lowered state into the
+haloed GPU grid, builds a `TransportModel`, computes the energy baseline and
+loops over `DsTransportSolver::step`. `execute_coupled` handles `Config::Flow`:
+it plugs a `CoupledGpu` energy step into `simulate::execute_coupled`, so the
+host runs the momentum prediction, Brinkman penalization and pressure
+projection, while the device runs the energy advection–diffusion step each
+step against the projected staggered velocity before the field is read back.
 
-This path is reached only for `Config::Thermal` — a 2D module with no momentum
-law. `main.rs` routes `Config::Flow` and `Config::Reaction` to the CPU whatever
-`--backend` says, with a printed note, because the GPU kernels implement a pure
-advection–diffusion step with a uniform velocity and no momentum projection. It
-routes `Config::Thermal3D` to the CPU too, with the note "there is no 3D GPU
-path"; the transport kernels are 2D only. A copy of `hot_sphere_2d.phys` with
-the `FluidMomentum` law removed is enough to reach the device: the run reports
-`grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu` reports
-`backend: gpu (metal)` and an energy residual of `9.5367431640625e-7 J`
-(relative `1.9442298694112165e-16`) after two steps.
+`main.rs` resolves `auto` or `gpu` to the device for both 2D paths when an
+adapter is present; `auto` falls back to the CPU without one and an explicit
+`gpu` exits 3. `Config::Reaction` and `Config::Thermal3D` stay on the CPU with
+a printed note, because the GPU implements only 2D thermal transport and has
+no reaction solver or 3D kernels. A copy of `hot_sphere_2d.phys` with the
+`FluidMomentum` law removed still reaches the uniform-velocity path: the run
+reports `grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu`
+reports `backend: gpu (metal)` and an energy residual of
+`9.5367431640625e-7 J` (relative `1.9442298694112165e-16`) after two steps.
 
 `DsTransportSolver` (`crates/physis-gpu/src/transport.rs:141`) reproduces the
 CPU flux-form step, but every value is a double-single `(hi, lo)` pair of
@@ -482,19 +486,25 @@ about the discrete fluxes and the census arithmetic, not about sum order.
 
 ![GPU and host responsibilities](diagrams/gpu-host.svg)
 
-Host: parse, check, lower; compute the CFL mask and `stable_dt` in `f64`;
-upload state and material values; run the step loop; read the field back at
-census intervals (`run / 8` steps, at least one) and at the end; accumulate
-energy, drift and phase means.
+Host: parse, check, lower; in the coupled path, run the momentum prediction,
+Brinkman penalization and pressure projection; compute the CFL mask and
+`stable_dt` in `f64`; upload state, velocity and material values; run the step
+loop; read the field back at census intervals (`run / 8` steps, at least one)
+and at the end; accumulate energy, drift and phase means.
 
 Device: assemble face fluxes, update fine and coarse cells, combine them and
-total the wall balance, all in double-single arithmetic.
+total the wall balance, all in double-single arithmetic; in the coupled path
+the kernel reads the projected staggered velocity for upwind advection and the
+body mask for zero-speed penalized faces.
 
-Only a 2D conduction-only module reaches the device. `main.rs` routes
-`Config::Reaction`, `Config::Flow` and `Config::Thermal3D` to
-`simulate::execute` whatever `--backend` says, with an explicit note when
-`--backend gpu` was requested, so the coupled hot-sphere and the 3D runs report
-`backend: cpu` even for `--backend gpu`.
+Both 2D thermal paths reach the device, conduction-only and coupled.
+`main.rs` keeps `Config::Reaction` and `Config::Thermal3D` on
+`simulate::execute` with a printed note when `--backend gpu` was requested, so
+the reaction and 3D runs report `backend: cpu`; the coupled run reports
+`backend: gpu (metal)`. Because momentum and the pressure projection remain on
+the CPU, the coupled GPU run is about as fast as the CPU one at 80×80 and
+200×200; moving the pressure projection to the device is the step that would
+make it faster end to end.
 
 ## What is not wired yet
 
@@ -512,7 +522,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
 | Finite-permeability wall in the CLI reaction path | `SpatialSsa::set_wall` with exact inflow/outflow accounting, and `bridge::Wall` | The CLI reads `permeability` only for the note and holds the wall at a fixed concentration, i.e. `p → ∞` | `rg -n set_wall crates/physis-cli` → no matches; the wall note appears in every tissue run |
 | Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
-| Coupled flow on GPU | `physis-gpu` transport kernels for a uniform velocity | `main.rs` routes `Config::Flow` to the CPU; the device has no momentum projection | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--backend gpu` run of the hot sphere prints `backend: cpu` |
+| Coupled momentum and projection on GPU | `physis-gpu` has the coupled thermal kernels; the CLI runs momentum prediction, Brinkman penalization and pressure projection on the CPU | `main.rs` routes `Config::Flow` to `gpu::execute_coupled`, whose `CoupledThermal` plugs in the device energy step; the device has no momentum projection | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--backend gpu` run of the hot sphere prints `backend: gpu (metal)` and still reports CPU pressure CG iterations |
 | 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
 
 The same evidence says `physis-io` export, `physis-scale` zoom and the
@@ -523,9 +533,10 @@ crates is a dependency of `physis-cli`.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 557 passed, 0 failed | `cargo test --workspace` (below) |
+| Workspace tests | 561 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
+| Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16) | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Plume | peak 0.0008047103805385288 m/s at 0.75 R off the axis; column mean 0.00015520229269625665 m/s over 48 cells; edge return flow -0.00011271585893369998 m/s | same run |
 | Pressure solve | 160.2156862745098 CG iterations per step on average, max 174; `max div v` 5.1799757788250494e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
@@ -539,9 +550,9 @@ crates is a dependency of `physis-cli`.
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |
 
 Machine for the runs below: this worktree's host, Apple Silicon with a Metal
-adapter available. The coupled run is CPU-only whatever the adapter; the
-conduction-only copy was also run on the Metal adapter for the two-step figures
-above. The ADR throughput numbers were not re-benchmarked.
+adapter available. Both the CPU and GPU coupled runs were measured on the
+Metal adapter, as was the conduction-only copy for the two-step figures above.
+The ADR throughput numbers were not re-benchmarked.
 
 ## Commands run
 
@@ -549,7 +560,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 557 failed 0
+passed 561 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
@@ -668,13 +679,27 @@ sphere mean temperature: 598.9964007489493 K
 water mean temperature: 293.151736681535 K
 ```
 
-The same module with `--backend gpu` falls back, because the flow path is
-CPU-only; the rest of the report is identical to the CPU run above:
+The same module with `--backend gpu` runs the coupled path's thermal step on
+the Metal device; momentum prediction and the pressure projection stay on the
+CPU. The stable GPU lines are:
+
+<!-- architecture-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
-$ ./target/debug/physis run examples/hot_sphere_2d.phys --backend gpu 2>&1 | rg '^note: the GPU|^backend:'
-note: the GPU backend covers the pure thermal step only (uniform velocity); the coupled thermal–flow solve continues on the CPU backend
-backend: cpu
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+max CFL: 0.015208942520422849
+max velocity: 0.0019752374043484223 m/s
+mean upward velocity above sphere: 0.0001552022926927446 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0008047103805236407 m/s (0.75 R off the axis)
+return flow at the column edge: -0.0001127158589327543 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max |div v| after projection: 6.509480386901294e-15 1/s
+mass drift: 0.0 (relative 0.0)
+energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
+sphere mean temperature: 598.9964007489531 K
+water mean temperature: 293.1517366815351 K
 ```
 
 The reaction run:

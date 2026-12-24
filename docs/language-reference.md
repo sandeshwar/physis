@@ -23,9 +23,10 @@ The short version of the current state:
   examples run end to end in 2D and 3D; `capillary_o2.phys` checks but is not
   lowered because its `SoftVolume3D` domain and `surrogate` clause are outside
   the subset.
-- The Metal step in `physis-gpu` runs the conduction-only path with
-  `--backend gpu`; the coupled flow and reaction paths stay on the CPU. The
-  reaction kinetics, spatial SSA and bridge in `physis-reaction` are
+- The Metal step in `physis-gpu` runs the 2D thermal step with
+  `--backend gpu`, both in the coupled flow path and in the conduction-only
+  path; momentum prediction, pressure projection, reaction and 3D stay on the
+  CPU. The reaction kinetics, spatial SSA and bridge in `physis-reaction` are
   implemented and tested; `physis run` uses the Michaelis–Menten network and a
   fixed-concentration wall.
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
@@ -840,15 +841,18 @@ cover.
   substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
   concentration. `--grid`, `--steps` and `--json` apply to all paths. `refine`,
   `sleep` and the accelerator `target` are advisory notes, and mass is reported
-  as constant because no CPU path transports mass through the closed domain.
+  as constant because no path transports mass through the closed domain.
   Populations, multiple domains, multiple bodies, general interfaces,
   `surrogate` solve clauses and `SoftVolume3D` domains are rejected with
   status `2`.
-- **GPU integration.** `physis-gpu` has a working Metal five-point stencil and a
-  double-single transport step, and `physis run --backend gpu` dispatches to it
-  for a 2D conduction-only module. It does not cover the coupled flow path, the
-  reaction path or the 3D path: with an adapter present, `--backend gpu` on
-  those prints a note and keeps the CPU solver. See
+- **GPU integration.** `physis-gpu` has a working Metal five-point stencil and
+  double-single transport and coupled-transport steps, and `physis run --backend
+  gpu` dispatches a 2D module's thermal step to it, by itself or inside the
+  coupled flow solve. The momentum prediction and pressure projection remain on
+  the CPU and dominate the wall clock, so the coupled GPU run is not faster end
+  to end until the projection moves to the device. The reaction and 3D paths
+  stay on the CPU: with an adapter present, `--backend gpu` on those prints a
+  note and keeps the CPU solver. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA with finite-permeability

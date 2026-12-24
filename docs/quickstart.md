@@ -66,12 +66,18 @@ broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
 
 `--backend` accepts `auto` (the default), `cpu`, or `gpu` (which fails with
 exit code 3 when no adapter exists). The hot-sphere module declares a momentum
-law, so `physis run` lowers it to the coupled flow path, which is CPU-only
-today: with an adapter present, `auto` and `gpu` both print a note saying the
-GPU covers the pure thermal step only, and the coupled solve continues on the
-CPU. The GPU step runs for a conduction-only module (one with thermal laws and
-no momentum law). The report below pins the CPU reference solver so it is
-reproducible on every machine.
+law, so `physis run` lowers it to the coupled flow path. With an adapter
+present, `auto` and `gpu` run the thermal step of that coupled solve on the
+device: the report says `backend: gpu (metal)` and agrees with the CPU
+reference to round-off. Momentum prediction and the pressure projection stay
+on the CPU and dominate the wall clock, so the coupled GPU run is not faster
+than the CPU one at 80×80 or 200×200; moving the pressure projection to the
+device is what would make it faster end to end. The same GPU thermal step also
+runs for a conduction-only module (one with thermal laws and no momentum law);
+the reaction and 3D paths stay on the CPU.
+
+The report below pins the CPU reference solver so it is reproducible on every
+machine.
 
 The advisory `note:` lines go to stderr and the report goes to stdout. Together
 they look like this on this machine:
@@ -122,6 +128,23 @@ The `elapsed` line is wall-clock time for parse, check, lowering and stepping,
 so it changes between runs and machines. The snippet test ignores that one line
 and compares everything else.
 
+With an adapter present, `./target/debug/physis run
+examples/hot_sphere_2d.phys --backend gpu` prints the same notes and a report
+whose stable GPU lines are:
+
+<!-- quickstart-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
+
+```text
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+max CFL: 0.015208942520422849
+energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
+sphere mean temperature: 598.9964007489531 K
+water mean temperature: 293.1517366815351 K
+```
+
 ### How to read the report
 
 - `grid` and `max CFL` describe the uniform 80×80 grid chosen from the
@@ -157,9 +180,11 @@ and compares everything else.
 - `mass drift` is `0.0` by construction: the flow transports no mass through
   the closed tank, and the report says so in its final note.
 - `energy drift` is the finite-volume ledger's conservation residual and the
-  relative residual against the initial energy. Both are `0.0` for this run;
-  the ledger uses compensated summation so a nonzero drift would reflect the
-  discrete fluxes rather than accumulation noise.
+  relative residual against the initial energy. Both are `0.0` for the CPU run
+  below; the GPU run's double-single census leaves `9.5367431640625e-7 J`
+  (`1.9444983974742068e-16` relative). The ledger uses compensated summation
+  so a nonzero drift reflects the discrete fluxes rather than accumulation
+  noise.
 - `sphere mean temperature` and `water mean temperature` are the volume means of
   the two phases at the end of the horizon.
 - Every `note:` line names something the run accepted but did not integrate:
@@ -271,4 +296,5 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 - [Architecture](architecture.md) for the crate map, the three lowered paths
   and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
-  measured throughput; `physis run --backend gpu` uses it for the thermal step.
+  measured throughput; `physis run --backend gpu` uses it for the 2D thermal
+  step.
