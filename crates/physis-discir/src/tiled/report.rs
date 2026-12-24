@@ -54,8 +54,16 @@ pub struct TiledRunReport {
     pub intervals: u32,
     /// Fine substep length.
     pub dt: f64,
-    pub mass_start: f64,
-    pub mass_end: f64,
+    /// Unweighted volume integral of the scalar at the start of the run.
+    ///
+    /// This is the physical mass only when the scalar is a conserved species
+    /// density and the capacity is uniform. In a thermal run the scalar is
+    /// temperature, and this integral changes whenever heat moves between
+    /// materials of different volumetric heat capacity; the conserved total
+    /// there is the capacity-weighted [`Self::energy_start`].
+    pub scalar_start: f64,
+    /// Unweighted volume integral of the scalar at the end of the run.
+    pub scalar_end: f64,
     pub energy_start: f64,
     pub energy_end: f64,
     /// Brick-steps taken per bucket.
@@ -75,14 +83,18 @@ pub struct TiledRunReport {
 }
 
 impl TiledRunReport {
-    /// Absolute change in the scalar's volume integral.
-    pub fn mass_drift(&self) -> f64 {
-        self.mass_end - self.mass_start
+    /// Absolute change in the scalar's unweighted volume integral.
+    ///
+    /// Not the material mass drift of a thermal run: the thermal solve
+    /// transports no mass, and a piecewise heat capacity lets this integral
+    /// move while the capacity-weighted energy stays fixed.
+    pub fn scalar_drift(&self) -> f64 {
+        self.scalar_end - self.scalar_start
     }
 
-    /// [`Self::mass_drift`] relative to the initial total.
-    pub fn mass_drift_relative(&self) -> f64 {
-        relative(self.mass_drift(), self.mass_start)
+    /// [`Self::scalar_drift`] relative to the initial total.
+    pub fn scalar_drift_relative(&self) -> f64 {
+        relative(self.scalar_drift(), self.scalar_start)
     }
 
     /// Absolute change in `sum(capacity * value * volume)`.
@@ -153,11 +165,11 @@ impl fmt::Display for TiledRunReport {
         )?;
         writeln!(
             f,
-            "  mass    start {:>16.9e}  end {:>16.9e}  drift {:>10.3e} (rel {:>9.2e})",
-            self.mass_start,
-            self.mass_end,
-            self.mass_drift(),
-            self.mass_drift_relative()
+            "  scalar  start {:>16.9e}  end {:>16.9e}  drift {:>10.3e} (rel {:>9.2e})",
+            self.scalar_start,
+            self.scalar_end,
+            self.scalar_drift(),
+            self.scalar_drift_relative()
         )?;
         writeln!(
             f,

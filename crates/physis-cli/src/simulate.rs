@@ -70,6 +70,12 @@ pub struct TiledOutcome {
 pub const TILING_NOTE: &str = "a brick decomposition for adaptivity, not a speedup: \
      measured about 1.5x slower at 4k cells";
 
+/// Why the tiled thermal report has both a mass drift and a temperature
+/// integral drift.
+pub const THERMAL_INTEGRAL_NOTE: &str = "thermal transport moves no mass, so mass drift is zero; \
+     the temperature integral is the unweighted sum of T and changes as heat crosses the piecewise \
+     heat capacity, while the capacity-weighted energy is conserved";
+
 /// Fine substeps per tiled interval, matching `physis_space::advect::SUBSTEPS`.
 const TILED_SUBSTEPS: u32 = 2;
 
@@ -1777,11 +1783,12 @@ impl fmt::Display for TiledReport<'_> {
         writeln!(f, "backend: cpu (tiled)")?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
+        writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
         writeln!(
             f,
-            "mass drift: {:?} (relative {:?})",
-            report.mass_drift(),
-            report.mass_drift_relative()
+            "temperature integral drift: {:?} (relative {:?})",
+            report.scalar_drift(),
+            report.scalar_drift_relative()
         )?;
         writeln!(
             f,
@@ -1789,6 +1796,7 @@ impl fmt::Display for TiledReport<'_> {
             report.energy_drift(),
             report.energy_drift_relative()
         )?;
+        writeln!(f, "note: {THERMAL_INTEGRAL_NOTE}")?;
         writeln!(
             f,
             "bricks: {} ({} x {} of {} x {} cells, level {})",
@@ -1847,13 +1855,19 @@ pub fn tiled_to_json(outcome: &TiledOutcome, config: &ThermalConfig) -> String {
         "  \"elapsed_seconds\": {},\n",
         json_number(outcome.elapsed.as_secs_f64())
     ));
+    out.push_str("  \"mass_drift\": 0.0,\n");
+    out.push_str("  \"mass_drift_relative\": 0.0,\n");
     out.push_str(&format!(
-        "  \"mass_drift\": {},\n",
-        json_number(report.mass_drift())
+        "  \"temperature_integral_drift\": {},\n",
+        json_number(report.scalar_drift())
     ));
     out.push_str(&format!(
-        "  \"mass_drift_relative\": {},\n",
-        json_number(report.mass_drift_relative())
+        "  \"temperature_integral_drift_relative\": {},\n",
+        json_number(report.scalar_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"thermal_integral_note\": {},\n",
+        json_string(THERMAL_INTEGRAL_NOTE)
     ));
     out.push_str(&format!(
         "  \"energy_drift\": {},\n",

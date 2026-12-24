@@ -1843,3 +1843,57 @@ fn the_conduction_example_tiles_match_the_dense_drift() {
         );
     }
 }
+
+/// The tiled thermal report keeps physical mass at zero (the solve transports
+/// no mass) and reports the changing unweighted temperature integral under
+/// its own name. The integral moves because heat crosses the steel/water
+/// capacity interface; the capacity-weighted energy stays conserved.
+#[test]
+fn tiled_conduction_separates_mass_drift_from_the_temperature_integral() {
+    let output = run_conduction(&["--tiles", "4", "4"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the tiled conduction run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("mass drift: 0.0 (relative 0.0)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("energy drift: 0.0 (relative 0.0)"),
+        "{report}"
+    );
+    assert!(report.contains("skipped brick-steps: 30"), "{report}");
+
+    let integral = number_after(&report, "temperature integral drift:");
+    assert!(
+        (integral - -0.0011770705896196887).abs() < 1e-15,
+        "temperature integral drift {integral:e} moved:\n{report}"
+    );
+    assert!(
+        report.contains("thermal transport moves no mass"),
+        "the report states why mass drift is zero:\n{report}"
+    );
+
+    let json = run_conduction(&["--tiles", "4", "4", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the tiled JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert_eq!(json_number(&body, "mass_drift"), 0.0);
+    assert_eq!(json_number(&body, "mass_drift_relative"), 0.0);
+    assert!(
+        (json_number(&body, "temperature_integral_drift") - -0.0011770705896196887).abs() < 1e-15,
+        "JSON temperature integral drift moved:\n{body}"
+    );
+    assert!(
+        json_number(&body, "temperature_integral_drift_relative") > 0.0,
+        "the JSON report carries the relative integral drift:\n{body}"
+    );
+}

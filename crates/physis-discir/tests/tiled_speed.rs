@@ -39,7 +39,7 @@ fn time_run(
     config.fine_activity = 0.0;
     config.sleep_activity = -1.0;
     let report = domain.run(INTERVALS);
-    let drift = report.mass_drift_relative();
+    let drift = report.scalar_drift_relative();
     println!("{bricks:?} bricks: {report}");
     (report.elapsed, domain.to_field(), drift)
 }
