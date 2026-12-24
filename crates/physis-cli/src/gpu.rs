@@ -9,14 +9,15 @@ use std::time::Duration;
 use physis_discir::flow::{FlowAngularImpulse, FlowImpulse, FlowStep, IncompressibleFlow};
 use physis_discir::{
     AdvectionDiffusion, CflControl, ConservationReport, FaceVector2D, FluxBalance, Grid2D,
-    HeatCapacity, KahanSum, Region, Scalar2D,
+    HeatCapacity, KahanSum, Region, Region3D, Scalar2D,
 };
 use physis_gpu::{
-    CoupledModel, Device, DsTransportSolver, Grid as GpuGrid, PressureProjection, ProjectionBounds,
-    ProjectionConfig, TransportModel,
+    CoupledModel, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
+    Grid3D as GpuGrid3D, PressureProjection, ProjectionBounds, ProjectionConfig, TransportModel,
+    TransportModel3D,
 };
 
-use crate::lower::{FlowThermalConfig, ReactionConfig, ThermalConfig};
+use crate::lower::{FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig};
 use crate::simulate::{CoupledFlow, CoupledThermal, HostFlow, Outcome};
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -252,6 +253,196 @@ fn gpu_region_mean(field: &[f64], grid: GpuGrid, region: &Region) -> f64 {
     let mut sum = KahanSum::new();
     for (i, j) in region.cells() {
         sum.add(field[grid.index(i as u32, j as u32)]);
+    }
+    sum.value() / count as f64
+}
+
+/// Cells at or above which a 3D thermal run puts the transport step on the
+/// device.
+///
+/// Reuses the same 65,536-cell crossover as the other device transport paths:
+/// a smaller grid pays the dispatch and per-step synchronisation costs without
+/// enough cells to amortise them, so it stays on the host reference advance.
+pub(crate) const DEVICE_TRANSPORT3D_MIN_CELLS: usize = DEVICE_DIFFUSION_MIN_CELLS;
+
+/// Overrides the 3D thermal threshold so a measurement or test can force either
+/// path on the same grid.
+fn device_transport3d_min_cells() -> usize {
+    std::env::var("PHYSIS_GPU_TRANSPORT3D_MIN_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEVICE_TRANSPORT3D_MIN_CELLS)
+}
+
+/// Whether a 3D thermal run on `config` should put the transport step on the
+/// device.
+pub(crate) fn thermal3d_uses_device(config: &Thermal3DConfig) -> bool {
+    config.grid.cell_count() >= device_transport3d_min_cells()
+}
+
+/// A `note:` line stating which 3D thermal path a run will take and what stays
+/// on the host.
+pub(crate) fn thermal3d_note(config: &Thermal3DConfig) -> String {
+    let cells = config.grid.cell_count();
+    let threshold = device_transport3d_min_cells();
+    if cells >= threshold {
+        format!(
+            "the 3D thermal step runs on the device ({cells} cells, at or above the {threshold} \
+             cell threshold); the 3D coupled thermal–flow path stays on the CPU because device \
+             pressure projection is not implemented in 3D yet"
+        )
+    } else {
+        format!(
+            "the 3D thermal run keeps the thermal step on the host because {cells} cells is \
+             below the {threshold} cell threshold where the device solve wins"
+        )
+    }
+}
+
+/// Advances the 3D conduction thermal configuration on the GPU by at most
+/// `step_cap` steps.
+///
+/// The thermal step is the same flux-form advection–diffusion update the CPU
+/// 3D path runs, in double-single on the device. The host uploads the state and
+/// the piecewise capacity/diffusivity, applies the same CFL control, reads the
+/// double-single state back every census interval (`run / 8` steps, at least
+/// one) and accumulates the energy totals in `f64` with Kahan compensation.
+///
+/// # Errors
+///
+/// Returns a message when the adapter rejects the grid or a readback fails.
+pub fn execute_gpu_3d(
+    config: &Thermal3DConfig,
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<Outcome, String> {
+    let lane = |error: physis_gpu::GpuError| format!("GPU 3D solver failed: {error}");
+    let nx = config.grid.nx();
+    let ny = config.grid.ny();
+    let nz = config.grid.nz();
+    let grid = GpuGrid3D::new(nx as u32, ny as u32, nz as u32)
+        .map_err(|error| format!("GPU 3D grid rejected: {error}"))?;
+    let volume = config.grid.volume();
+
+    let mut capacity = vec![0.0; grid.len()];
+    let mut diffusivity = vec![0.0; grid.len()];
+    let mut temperature = vec![0.0; grid.len()];
+    for (i, j, k) in config.grid.iter_cells() {
+        let index = grid.index(i as u32, j as u32, k as u32);
+        capacity[index] = config.capacity.at(i as isize, j as isize, k as isize);
+        diffusivity[index] = config.diffusivity.value(i as isize, j as isize, k as isize);
+        temperature[index] = config.temperature.value(i as isize, j as isize, k as isize);
+    }
+
+    let model = TransportModel3D::new(
+        config.grid.dx(),
+        config.grid.dy(),
+        config.grid.dz(),
+        [0.0, 0.0, 0.0],
+        capacity.clone(),
+        diffusivity,
+        config.cfl.max_courant,
+    );
+    let mut solver = DsTransportSolver3D::new(device, grid, model)
+        .map_err(|error| format!("GPU 3D solver setup failed: {error}"))?;
+    solver.upload_state(&temperature).map_err(lane)?;
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let stable = solver.stable_dt();
+    let expected = if stable.is_finite() {
+        (horizon / stable).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    let census = expected.div_ceil(CENSUS_BUCKETS).max(1);
+
+    let energy_initial = energy3d(&temperature, &capacity, grid, volume);
+    let mut census_totals = vec![energy_initial];
+    let mut latest = temperature;
+    let mut read_step = 0;
+    let mut time = 0.0;
+    let mut steps = 0;
+    let mut max_courant: f64 = 0.0;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let advance = solver.step(remaining).map_err(lane)?;
+        max_courant = max_courant.max(advance.max_courant);
+        time = (time + advance.dt).min(horizon);
+        steps += 1;
+        if steps % census == 0 || time >= horizon - tolerance {
+            latest = solver.read_f64().map_err(lane)?;
+            census_totals.push(energy3d(&latest, &capacity, grid, volume));
+            read_step = steps;
+        }
+    }
+    if read_step != steps {
+        latest = solver.read_f64().map_err(lane)?;
+        census_totals.push(energy3d(&latest, &capacity, grid, volume));
+    }
+
+    let energy_final = census_totals.last().copied().unwrap_or(energy_initial);
+    let (energy_in, energy_out) = solver.boundary_totals();
+    let conservation = ConservationReport {
+        mass_initial: config.mass,
+        mass_final: config.mass,
+        mass_in: 0.0,
+        mass_out: 0.0,
+        mass_drift: 0.0,
+        energy_initial,
+        energy_final,
+        energy_in,
+        energy_out,
+        energy_drift: (energy_final - energy_initial) - (energy_in - energy_out),
+    };
+    let sphere_mean = gpu_region_mean3d(&latest, grid, &config.sphere);
+    let water_mean = gpu_region_mean3d(&latest, grid, &config.sphere.complement());
+
+    Ok(Outcome {
+        backend: format!("gpu ({})", device.info().backend).to_lowercase(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+        flow3d: None,
+        mpm: None,
+    })
+}
+
+/// `sum(capacity * temperature * volume)` over the interior of a haloed 3D
+/// field, Kahan-compensated.
+fn energy3d(field: &[f64], capacity: &[f64], grid: GpuGrid3D, volume: f64) -> f64 {
+    let mut sum = KahanSum::new();
+    for z in 0..grid.nz() {
+        for y in 0..grid.ny() {
+            for x in 0..grid.nx() {
+                let index = grid.index(x, y, z);
+                sum.add(capacity[index] * field[index] * volume);
+            }
+        }
+    }
+    sum.value()
+}
+
+/// Mean temperature over the cells of `region` in a haloed 3D field,
+/// Kahan-compensated.
+fn gpu_region_mean3d(field: &[f64], grid: GpuGrid3D, region: &Region3D) -> f64 {
+    let count = region.count();
+    if count == 0 {
+        return f64::NAN;
+    }
+    let mut sum = KahanSum::new();
+    for (i, j, k) in region.cells() {
+        sum.add(field[grid.index(i as u32, j as u32, k as u32)]);
     }
     sum.value() / count as f64
 }
