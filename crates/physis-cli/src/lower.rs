@@ -37,7 +37,7 @@ use physis_discir::{
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
 };
 use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, Walls, block};
-use physis_reaction::{MichaelisMenten, ReactionNetwork, ReactionSpec};
+use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
     Material as AstMaterial, Member, Solve, SolveClause, Species, Stmt, UnaryOp,
@@ -81,6 +81,13 @@ const STANDARD_GRAVITY_3D: [f64; 3] = [0.0, -9.81, 0.0];
 
 /// Brinkman penalty time for the immersed no-slip body, in seconds.
 const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
+
+/// Initial concentration of a reactant that has no declared tissue field.
+///
+/// Such a species is buffered: it takes part in the reaction stoichiometry so
+/// its elements are accounted for, but it does not diffuse and does not feed
+/// back into the rate law.
+const UNTRACKED_REACTANT_CONCENTRATION: f64 = 1.0;
 
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,14 +343,20 @@ pub struct FlowThermal3DConfig {
     pub notes: Vec<String>,
 }
 
-/// One substrate diffusing on a 2D grid while a Michaelis–Menten reaction
-/// consumes it.
+/// One species' concentration field on the reaction grid.
+#[derive(Debug)]
+pub struct SpeciesField {
+    /// Initial concentration field.
+    pub initial: Scalar2D,
+    /// Uniform diffusivity in `m²/s`; zero for immobile species.
+    pub diffusivity: f64,
+}
+
+/// Several reactions on a 2D tissue grid, integrated together with diffusion.
 #[derive(Debug)]
 pub struct ReactionConfig {
     /// Grid the tissue domain's box is discretised on.
     pub grid: Grid2D,
-    /// Initial substrate concentration field.
-    pub initial: Scalar2D,
     /// Uniform substrate diffusivity, `m²/s`.
     pub diffusivity: f64,
     /// Fixed concentration held at the vessel wall, `mol/m³`.
@@ -355,21 +368,31 @@ pub struct ReactionConfig {
     pub permeability: f64,
     /// Cells the reaction acts in.
     pub region: Region,
-    /// The reaction network built from the module's species and reaction.
+    /// The reaction network built from the module's species and reactions.
     pub network: ReactionNetwork,
-    /// Index of the respiring reaction in `network`.
+    /// Index of the first Michaelis–Menten reaction in `network`, or zero when
+    /// the network has none.
     pub reaction_index: usize,
-    /// Species index of the consumed substrate.
+    /// Species index of the diffusing substrate.
     pub substrate: usize,
-    /// Stoichiometric coefficient of the substrate (negative for a reactant).
+    /// Stoichiometric coefficient of the substrate in the primary reaction
+    /// (negative for a reactant).
     pub substrate_delta: i64,
-    /// Saturated reaction rate, `mol/(m³ s)`.
+    /// Saturated reaction rate of the primary Michaelis–Menten reaction,
+    /// `mol/(m³ s)`.
     pub vmax: f64,
-    /// Half-saturation concentration, `mol/m³`.
+    /// Half-saturation concentration of the primary Michaelis–Menten reaction,
+    /// `mol/m³`.
     pub km: f64,
     /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`, where
-    /// `n` is the substrate stoichiometric coefficient, `m`.
-    pub analytic_depth: f64,
+    /// `n` is the substrate stoichiometric coefficient, `m`; `None` when the
+    /// module has no Michaelis–Menten reaction.
+    pub analytic_depth: Option<f64>,
+    /// One concentration field per network species, in species order.
+    pub species_fields: Vec<SpeciesField>,
+    /// Per-species elemental composition, in species order; empty for a species
+    /// with no known formula (for example an energy carrier such as ATP).
+    pub formulas: Vec<Formula>,
     /// Simulated horizon in seconds.
     pub duration: f64,
     /// CFL control lowered from the `timestep` setting.
@@ -1760,12 +1783,6 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             "the reaction solve needs a `reaction` declaration",
         )
     })?;
-    if reactions.len() > 1 {
-        return Err(LowerError::new(
-            &reactions[1].name,
-            "multiple reactions are not supported yet",
-        ));
-    }
     let solve = *solves
         .first()
         .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
@@ -1794,6 +1811,20 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             "the reaction must be declared `over` a single domain, e.g. `over Tissue`",
         )
     })?;
+    for other in &reactions {
+        let domain = reaction_domain_name(other).ok_or_else(|| {
+            LowerError::new(
+                &other.name,
+                "the reaction must be declared `over` a single domain, e.g. `over Tissue`",
+            )
+        })?;
+        if domain != tissue_name {
+            return Err(LowerError::new(
+                &other.name,
+                format!("all reactions in one reaction solve must be over `{tissue_name}`"),
+            ));
+        }
+    }
     let tissue = domains
         .iter()
         .find(|domain| domain.name == tissue_name)
@@ -1822,51 +1853,156 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         ));
     }
 
-    let params = reaction_parameters(reaction)?;
-    let diffusivity = substrate_diffusivity(&species, &materials, &params.substrate)?;
+    let mut species_names: Vec<String> = species.iter().map(|item| item.name.clone()).collect();
+    let mut stoichiometries = Vec::with_capacity(reactions.len());
+    for reaction_item in &reactions {
+        let (reactants, products) = reaction_stoichiometry(reaction_item)?;
+        for (name, _) in reactants.iter().chain(products.iter()) {
+            if !species_names.contains(name) {
+                species_names.push(name.clone());
+            }
+        }
+        stoichiometries.push((reactants, products));
+    }
+    let mut network = ReactionNetwork::new(species_names.clone())
+        .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
+
+    let mut primary_mm: Option<(String, f64, f64, f64, usize)> = None;
+    for (reaction_item, (reactants, products)) in reactions.iter().zip(stoichiometries.iter()) {
+        let law = reaction_rate_law(reaction_item)?;
+        match law {
+            LoweredRate::MichaelisMenten {
+                vmax,
+                km,
+                substrate,
+            } => {
+                if !(vmax.is_finite() && vmax > 0.0) {
+                    return Err(LowerError::new(
+                        &reaction_item.name,
+                        "`Vmax` must be a positive rate",
+                    ));
+                }
+                if !(km.is_finite() && km > 0.0) {
+                    return Err(LowerError::new(
+                        &reaction_item.name,
+                        "`Km` must be a positive concentration",
+                    ));
+                }
+                let consumed = reactants
+                    .iter()
+                    .find(|(name, _)| name == &substrate)
+                    .map(|(_, coefficient)| *coefficient)
+                    .filter(|coefficient| *coefficient > 0.0)
+                    .ok_or_else(|| {
+                        LowerError::new(
+                            &substrate,
+                            "the Michaelis–Menten substrate must appear on the reactant side",
+                        )
+                    })?;
+                let spec =
+                    ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
+                        .with_law(MichaelisMenten::new(vmax, km))
+                        .with_substrate(&substrate);
+                let index = network
+                    .add_reaction(spec)
+                    .map_err(|error| LowerError::new(&reaction_item.name, error.to_string()))?;
+                if primary_mm.is_none() {
+                    primary_mm = Some((substrate, vmax, km, consumed, index));
+                }
+            }
+            LoweredRate::MassAction { rate_constant } => {
+                if !(rate_constant.is_finite() && rate_constant > 0.0) {
+                    return Err(LowerError::new(
+                        &reaction_item.name,
+                        "the mass-action rate constant must be positive",
+                    ));
+                }
+                let spec =
+                    ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
+                        .with_law(MassAction::new(rate_constant));
+                network
+                    .add_reaction(spec)
+                    .map_err(|error| LowerError::new(&reaction_item.name, error.to_string()))?;
+            }
+        }
+    }
+
+    let has_michaelis_menten = primary_mm.is_some();
+    let (primary_name, vmax, km, consumed_per_firing, reaction_index) = match primary_mm {
+        Some((substrate, vmax, km, consumed, index)) => (substrate, vmax, km, consumed, index),
+        None => {
+            let mut candidate = None;
+            for name in &species_names {
+                if declared_species_diffusivity(&species, name)?.is_some_and(|d| d > 0.0) {
+                    candidate = Some(name.clone());
+                    break;
+                }
+            }
+            let candidate = candidate.ok_or_else(|| {
+                LowerError::new(
+                    &reaction.name,
+                    "a diffusing species needs a positive diffusivity binding, \
+                     e.g. `D: 2.0e-9<m²/s>`",
+                )
+            })?;
+            (candidate, 0.0, 1.0, 1.0, 0)
+        }
+    };
+    let diffusivity = substrate_diffusivity(&species, &materials, &primary_name)?;
     if !(diffusivity.is_finite() && diffusivity > 0.0) {
         return Err(LowerError::new(
-            &params.substrate,
+            &primary_name,
             "the substrate diffusivity must be positive",
         ));
     }
-    if !(params.vmax.is_finite() && params.vmax > 0.0) {
-        return Err(LowerError::new(
+    let substrate = network.species_index(&primary_name).ok_or_else(|| {
+        LowerError::new(
             &reaction.name,
-            "`Vmax` must be a positive rate",
+            format!("substrate `{primary_name}` is not part of the reaction network"),
+        )
+    })?;
+    let substrate_delta = network.reactions()[reaction_index].delta(substrate);
+    if has_michaelis_menten && substrate_delta >= 0 {
+        return Err(LowerError::new(
+            &primary_name,
+            "the Michaelis–Menten substrate must be consumed by the reaction",
         ));
     }
-    if !(params.km.is_finite() && params.km > 0.0) {
-        return Err(LowerError::new(
-            &reaction.name,
-            "`Km` must be a positive concentration",
-        ));
-    }
-    let substrate_field = fields
-        .iter()
-        .find(|field| field.name == params.substrate)
-        .copied()
-        .ok_or_else(|| {
-            LowerError::new(
-                &reaction.name,
-                format!(
-                    "the substrate `{}` needs a `field` declaration on the tissue",
-                    params.substrate
-                ),
-            )
-        })?;
-    let initial_value = match substrate_field.init.as_ref() {
-        Some(init) => scalar_in(init, substrate_field, "mol/m³", &tissue_name)?,
-        None => 0.0,
+    let analytic_depth = if has_michaelis_menten {
+        Some((diffusivity * km / (consumed_per_firing * vmax)).sqrt())
+    } else {
+        None
     };
+
+    let mut tissue_initial: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
     for field in &fields {
-        if field.name != substrate_field.name && !field_over(field, &vessel_name) {
+        if field_over(field, &tissue_name) {
+            if !species_names.contains(&field.name) {
+                return Err(LowerError::new(
+                    &field.name,
+                    "the field does not name a species in the reaction network",
+                ));
+            }
+            let value = match field.init.as_ref() {
+                Some(init) => scalar_in(init, field, "mol/m³", &tissue_name)?,
+                None => 0.0,
+            };
+            tissue_initial.insert(field.name.clone(), value);
+        } else if !field_over(field, &vessel_name) {
             return Err(LowerError::new(
                 &field.name,
-                "only the substrate field and the vessel reservoir field are supported yet",
+                "only tissue species fields and the vessel reservoir field are supported yet",
             ));
         }
     }
+    if !tissue_initial.contains_key(&primary_name) {
+        return Err(LowerError::new(
+            &primary_name,
+            format!("the substrate `{primary_name}` needs a `field` declaration on the tissue"),
+        ));
+    }
+    let initial_value = tissue_initial[&primary_name];
 
     let wall_field = fields
         .iter()
@@ -1900,50 +2036,6 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         ));
     }
 
-    let (reactants, products) = reaction_stoichiometry(reaction)?;
-    let consumed_per_firing = reactants
-        .iter()
-        .find(|(name, _)| name == &params.substrate)
-        .map(|(_, coefficient)| *coefficient)
-        .filter(|coefficient| *coefficient > 0.0)
-        .ok_or_else(|| {
-            LowerError::new(
-                &params.substrate,
-                "the Michaelis–Menten substrate must appear on the reactant side",
-            )
-        })?;
-    let analytic_depth = (diffusivity * params.km / (consumed_per_firing * params.vmax)).sqrt();
-    let mut names: Vec<String> = species.iter().map(|item| item.name.clone()).collect();
-    for (name, _) in reactants.iter().chain(products.iter()) {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    let mut network = ReactionNetwork::new(names)
-        .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
-    let spec = ReactionSpec::new(&reaction.name, reactants, products)
-        .with_law(MichaelisMenten::new(params.vmax, params.km))
-        .with_substrate(&params.substrate);
-    let reaction_index = network
-        .add_reaction(spec)
-        .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
-    let substrate = network.species_index(&params.substrate).ok_or_else(|| {
-        LowerError::new(
-            &reaction.name,
-            format!(
-                "substrate `{}` is not part of the reaction network",
-                params.substrate
-            ),
-        )
-    })?;
-    let substrate_delta = network.reactions()[reaction_index].delta(substrate);
-    if substrate_delta >= 0 {
-        return Err(LowerError::new(
-            &params.substrate,
-            "the Michaelis–Menten substrate must be consumed by the reaction",
-        ));
-    }
-
     let grid = match cells {
         Some(cells) => {
             if cells == 0 {
@@ -1968,7 +2060,10 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             })?
         }
         None => {
-            let cell = (analytic_depth / 8.0).clamp(geometry.cell_min, geometry.cell_max);
+            let cell = match analytic_depth {
+                Some(depth) => (depth / 8.0).clamp(geometry.cell_min, geometry.cell_max),
+                None => geometry.cell_max,
+            };
             let width = geometry.x1 - geometry.x0;
             let height = geometry.y1 - geometry.y0;
             let nx = ((width / cell).round() as usize).max(1);
@@ -1978,39 +2073,95 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         }
     };
 
-    let initial = Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, initial_value);
+    let mut species_fields = Vec::with_capacity(species_names.len());
+    for name in &species_names {
+        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
+            reactants
+                .iter()
+                .any(|(species_name, _)| species_name == name)
+        });
+        let value = tissue_initial.get(name).copied().unwrap_or(if is_reactant {
+            UNTRACKED_REACTANT_CONCENTRATION
+        } else {
+            0.0
+        });
+        let field_diffusivity = if name == &primary_name {
+            diffusivity
+        } else {
+            declared_species_diffusivity(&species, name)?.unwrap_or(0.0)
+        };
+        species_fields.push(SpeciesField {
+            initial: Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, value),
+            diffusivity: field_diffusivity,
+        });
+    }
+    let formulas: Vec<Formula> = species_names
+        .iter()
+        .map(|name| species_formula(name, &species))
+        .collect();
     let region = Region::full(&grid);
 
-    let mut notes = vec![
-        if permeability.is_finite() {
-            format!(
-                "couple `{}`: the permeable wall is integrated as `J = p (c_blood - c_wall)` \
-                 per boundary face with p = {} m/s and c_blood = {} mol/m³ on the x = 0 face",
-                couple.name, permeability, wall_value
-            )
-        } else {
-            format!(
-                "couple `{}`: no `permeability` is declared, so the wall is held at the \
-                 reservoir concentration {} mol/m³ on the x = 0 face (the `p -> infinity` limit)",
-                couple.name, wall_value
-            )
-        },
+    let mut notes = vec![if permeability.is_finite() {
         format!(
+            "couple `{}`: the permeable wall is integrated as `J = p (c_blood - c_wall)` \
+                 per boundary face with p = {} m/s and c_blood = {} mol/m³ on the x = 0 face",
+            couple.name, permeability, wall_value
+        )
+    } else {
+        format!(
+            "couple `{}`: no `permeability` is declared, so the wall is held at the \
+                 reservoir concentration {} mol/m³ on the x = 0 face (the `p -> infinity` limit)",
+            couple.name, wall_value
+        )
+    }];
+    for reaction_item in &reactions {
+        notes.push(format!(
             "reaction `{}`: diffusion and reaction are operator-split (diffuse, then consume); \
              the splitting error is first order in dt",
-            reaction.name
-        ),
-        format!(
-            "products of `{}` (CO2, H2O, ATP) are not tracked by the reference solve",
-            reaction.name
-        ),
-    ];
+            reaction_item.name
+        ));
+    }
+    let product_names: Vec<String> = stoichiometries
+        .first()
+        .map(|(_, products)| products.iter().map(|(name, _)| name.clone()).collect())
+        .unwrap_or_default();
+    notes.push(format!(
+        "products of `{}` ({}) are not tracked by the reference solve",
+        reaction.name,
+        product_names.join(", ")
+    ));
+    for (reaction_item, (_, products)) in reactions.iter().zip(stoichiometries.iter()).skip(1) {
+        let product_names: Vec<String> = products.iter().map(|(name, _)| name.clone()).collect();
+        if !product_names.is_empty() {
+            notes.push(format!(
+                "reaction `{}` products ({}) are tracked as tissue totals",
+                reaction_item.name,
+                product_names.join(", ")
+            ));
+        }
+    }
     if initial_value != 0.0 {
         notes.push(format!(
-            "field `{}` starts at {} mol/m³; the solver warms up to the reaction–diffusion \
-             steady state before accounting",
-            substrate_field.name, initial_value
+            "field `{primary_name}` starts at {initial_value} mol/m³; the solver warms up \
+             to the reaction–diffusion steady state before accounting"
         ));
+    }
+    for name in &species_names {
+        if name == &primary_name || tissue_initial.contains_key(name) {
+            continue;
+        }
+        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
+            reactants
+                .iter()
+                .any(|(species_name, _)| species_name == name)
+        });
+        if is_reactant {
+            notes.push(format!(
+                "species `{name}` has no tissue field; it is held at \
+                 {UNTRACKED_REACTANT_CONCENTRATION} mol/m³ as a buffered reactant for \
+                 element accounting"
+            ));
+        }
     }
 
     let (duration, cfl, solve_notes) = lower_solve(solve, &tissue.name, None)?;
@@ -2018,7 +2169,6 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
 
     Ok(Config::Reaction(Box::new(ReactionConfig {
         grid,
-        initial,
         diffusivity,
         wall_value,
         permeability,
@@ -2027,24 +2177,29 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         reaction_index,
         substrate,
         substrate_delta,
-        vmax: params.vmax,
-        km: params.km,
+        vmax,
+        km,
         analytic_depth,
+        species_fields,
+        formulas,
         duration,
         cfl,
         notes,
     })))
 }
 
-struct ReactionParameters {
-    vmax: f64,
-    km: f64,
-    substrate: String,
+enum LoweredRate {
+    MichaelisMenten {
+        vmax: f64,
+        km: f64,
+        substrate: String,
+    },
+    MassAction {
+        rate_constant: f64,
+    },
 }
 
-fn reaction_parameters(
-    reaction: &physis_syntax::ast::Reaction,
-) -> Result<ReactionParameters, LowerError> {
+fn reaction_rate_law(reaction: &physis_syntax::ast::Reaction) -> Result<LoweredRate, LowerError> {
     let binding = reaction
         .entries
         .iter()
@@ -2052,13 +2207,16 @@ fn reaction_parameters(
         .ok_or_else(|| {
             LowerError::new(
                 &reaction.name,
-                "a `rate: michaelis_menten(...)` binding is required",
+                "a `rate: michaelis_menten(...)` or `rate: mass_action(...)` binding is required",
             )
         })?;
     let Expr::Call { callee, args } = &binding.value else {
+        if let Some(rate_constant) = bare_number(&binding.value) {
+            return Ok(LoweredRate::MassAction { rate_constant });
+        }
         return Err(LowerError::new(
             &reaction.name,
-            "`rate` must be a `michaelis_menten(...)` call",
+            "`rate` must be a rate-law call such as `mass_action(...)`",
         ));
     };
     let Expr::Ident(name) = callee.as_ref() else {
@@ -2067,19 +2225,39 @@ fn reaction_parameters(
             "`rate` must call a named rate law",
         ));
     };
-    if name != "michaelis_menten" {
-        return Err(LowerError::new(
+    match name.as_str() {
+        "michaelis_menten" => {
+            let (vmax, km, substrate) = michaelis_menten_arguments(&reaction.name, args)?;
+            Ok(LoweredRate::MichaelisMenten {
+                vmax,
+                km,
+                substrate,
+            })
+        }
+        "mass_action" => Ok(LoweredRate::MassAction {
+            rate_constant: mass_action_arguments(&reaction.name, args)?,
+        }),
+        other => Err(LowerError::new(
             &reaction.name,
-            format!("rate law `{name}` is not supported yet (only `michaelis_menten`)"),
-        ));
+            format!(
+                "rate law `{other}` is not supported yet \
+                 (only `michaelis_menten` and `mass_action`)"
+            ),
+        )),
     }
+}
+
+fn michaelis_menten_arguments(
+    declaration: &str,
+    args: &[Argument],
+) -> Result<(f64, f64, String), LowerError> {
     let mut vmax = None;
     let mut km = None;
     let mut substrate = None;
     for argument in args {
         let Argument::Named { name, value } = argument else {
             return Err(LowerError::new(
-                &reaction.name,
+                declaration,
                 "positional `michaelis_menten` arguments are not supported yet",
             ));
         };
@@ -2089,35 +2267,81 @@ fn reaction_parameters(
                     value,
                     None,
                     "mol/(m³*s)",
-                    &reaction.name,
+                    declaration,
                     "`Vmax`",
                 )?)
             }
-            "Km" => km = Some(quantity_in(value, None, "mol/m³", &reaction.name, "`Km`")?),
+            "Km" => km = Some(quantity_in(value, None, "mol/m³", declaration, "`Km`")?),
             "substrate" => match value {
                 Expr::Ident(species) => substrate = Some(species.clone()),
                 _ => {
                     return Err(LowerError::new(
-                        &reaction.name,
+                        declaration,
                         "`substrate` must name a species, e.g. `substrate: O2_tissue`",
                     ));
                 }
             },
             other => {
                 return Err(LowerError::new(
-                    &reaction.name,
+                    declaration,
                     format!("`michaelis_menten` argument `{other}` is not supported yet"),
                 ));
             }
         }
     }
     let substrate =
-        substrate.ok_or_else(|| LowerError::new(&reaction.name, "`substrate` is required"))?;
-    Ok(ReactionParameters {
-        vmax: vmax.ok_or_else(|| LowerError::new(&reaction.name, "`Vmax` is required"))?,
-        km: km.ok_or_else(|| LowerError::new(&reaction.name, "`Km` is required"))?,
+        substrate.ok_or_else(|| LowerError::new(declaration, "`substrate` is required"))?;
+    Ok((
+        vmax.ok_or_else(|| LowerError::new(declaration, "`Vmax` is required"))?,
+        km.ok_or_else(|| LowerError::new(declaration, "`Km` is required"))?,
         substrate,
-    })
+    ))
+}
+
+fn mass_action_arguments(declaration: &str, args: &[Argument]) -> Result<f64, LowerError> {
+    let mut rate_constant = None;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value }
+                if matches!(name.as_str(), "k" | "rate" | "rate_constant") =>
+            {
+                rate_constant = Some(bare_number(value).ok_or_else(|| {
+                    LowerError::new(declaration, "`k` must be a numeric rate constant")
+                })?);
+            }
+            Argument::Named { name, .. } => {
+                return Err(LowerError::new(
+                    declaration,
+                    format!("`mass_action` argument `{name}` is not supported yet"),
+                ));
+            }
+            Argument::Positional(value) => {
+                rate_constant = Some(bare_number(value).ok_or_else(|| {
+                    LowerError::new(declaration, "`mass_action` needs a numeric rate constant")
+                })?);
+            }
+        }
+    }
+    rate_constant.ok_or_else(|| LowerError::new(declaration, "`mass_action` needs `k`"))
+}
+
+/// Extracts a dimensionless numeric value from a number or a quantity, ignoring
+/// any unit: mass-action rate constants carry the composite unit implied by the
+/// reaction order.
+fn bare_number(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Number(text) => text.parse().ok(),
+        Expr::Quantity { value, .. } => bare_number(value),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-bare_number(expr)?),
+        Expr::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => bare_number(expr),
+        _ => None,
+    }
 }
 
 type Stoichiometry = Vec<(String, f64)>;
@@ -2145,31 +2369,42 @@ fn reaction_stoichiometry(
     Ok((side(&reaction.reactants)?, side(&reaction.products)?))
 }
 
+fn declared_species_diffusivity(
+    species: &[&Species],
+    name: &str,
+) -> Result<Option<f64>, LowerError> {
+    let Some(declaration) = species.iter().find(|item| item.name == name) else {
+        return Ok(None);
+    };
+    for binding_name in ["D", "diffusivity"] {
+        if let Some(binding) = declaration
+            .entries
+            .iter()
+            .find(|binding| binding.name == binding_name)
+        {
+            return quantity_in(
+                &binding.value,
+                None,
+                "m²/s",
+                &declaration.name,
+                "diffusivity",
+            )
+            .map(Some);
+        }
+    }
+    Ok(None)
+}
+
 fn substrate_diffusivity(
     species: &[&Species],
     materials: &[&physis_syntax::ast::Material],
     substrate: &str,
 ) -> Result<f64, LowerError> {
-    let names = ["D", "diffusivity"];
-    if let Some(declaration) = species.iter().find(|item| item.name == substrate) {
-        for name in names {
-            if let Some(binding) = declaration
-                .entries
-                .iter()
-                .find(|binding| binding.name == name)
-            {
-                return quantity_in(
-                    &binding.value,
-                    None,
-                    "m²/s",
-                    &declaration.name,
-                    "substrate diffusivity",
-                );
-            }
-        }
+    if let Some(diffusivity) = declared_species_diffusivity(species, substrate)? {
+        return Ok(diffusivity);
     }
     for material in materials {
-        for name in names {
+        for name in ["D", "diffusivity"] {
             if let Some(binding) = material.entries.iter().find(|binding| binding.name == name) {
                 return quantity_in(
                     &binding.value,
@@ -2185,6 +2420,46 @@ fn substrate_diffusivity(
         substrate,
         "the substrate needs a diffusivity binding, e.g. `D: 2.0e-9<m²/s>`",
     ))
+}
+
+fn species_formula(name: &str, species: &[&Species]) -> Formula {
+    if let Some(declaration) = species.iter().find(|item| item.name == name)
+        && let Some(binding) = declaration
+            .entries
+            .iter()
+            .find(|binding| binding.name == "formula")
+    {
+        match &binding.value {
+            Expr::String(text) | Expr::Ident(text) => {
+                if let Some(formula) = Formula::parse(text) {
+                    return formula;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut candidate = name;
+    loop {
+        if let Some(formula) = builtin_formula(candidate) {
+            return formula;
+        }
+        let Some((base, _)) = candidate.rsplit_once('_') else {
+            break;
+        };
+        candidate = base;
+    }
+    Formula::default()
+}
+
+fn builtin_formula(name: &str) -> Option<Formula> {
+    match name {
+        "Glucose" => Formula::parse("C6H12O6"),
+        "O2" => Formula::parse("O2"),
+        "CO2" => Formula::parse("CO2"),
+        "H2O" => Formula::parse("H2O"),
+        "ATP" => Some(Formula::default()),
+        _ => None,
+    }
 }
 
 fn couple_permeability(couple: &Couple) -> Result<f64, LowerError> {

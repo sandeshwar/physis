@@ -40,6 +40,7 @@
 
 pub mod bridge;
 pub mod deterministic;
+pub mod elements;
 pub mod network;
 pub mod rate;
 pub mod rng;
@@ -55,6 +56,7 @@ pub use deterministic::{
     DeterministicError, Rk4Config, StepReport, Trajectory, integrate, integrate_fixed,
     rk4_step_plain, step_doubling,
 };
+pub use elements::{Formula, element_imbalance, element_totals, relative_drift};
 pub use network::{
     NetworkError, Reaction, ReactionNetwork, ReactionSpec, SpeciesIndex, aerobic_respiration,
     reversible_pair,
