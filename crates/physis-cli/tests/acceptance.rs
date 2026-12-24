@@ -841,6 +841,206 @@ fn tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit() {
 }
 
 #[test]
+fn tissue_oxygen_3d_example_checks() {
+    let file = tissue3d_example();
+    let output = physis(&["check", file.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "`physis check` must pass:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output).trim(), "ok: 9 items");
+}
+
+fn tissue3d_example() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/tissue_oxygen_3d.phys")
+}
+
+fn run_tissue3d(extra: &[&str]) -> Output {
+    let file = tissue3d_example();
+    let mut arguments = vec!["run", file.to_str().expect("utf-8 path")];
+    arguments.extend_from_slice(extra);
+    physis(&arguments)
+}
+
+/// Parses a report line whose first token after the colon is an integer.
+fn integer_after(text: &str, key: &str) -> i128 {
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(key))
+        .unwrap_or_else(|| panic!("report has no `{key}` line:\n{text}"));
+    line.split_once(':')
+        .expect("report lines are `key: value`")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("an integer value")
+        .parse()
+        .unwrap_or_else(|error| panic!("`{key}` is not an integer in {line:?}: {error}"))
+}
+
+#[test]
+fn tissue_oxygen_3d_spatial_matches_lambda_and_closes_the_integer_ledger() {
+    let output = run_tissue3d(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D tissue oxygen example must run:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("spatial3d continuum bridge"),
+        "the report names the spatial solver:\n{report}"
+    );
+    assert!(
+        report.contains("grid: 16 x 8 x 8 cells"),
+        "the example lowers to the 3D slab grid:\n{report}"
+    );
+
+    let depth = quantity_after(&report, "diffusion length:");
+    let lambda: f64 = report
+        .lines()
+        .find(|line| line.starts_with("diffusion length:"))
+        .expect("a diffusion length line")
+        .split("analytic lambda ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the analytic lambda")
+        .parse()
+        .expect("lambda is a number");
+    let error = (depth - lambda).abs() / lambda;
+    assert!(
+        error < 0.15,
+        "diffusion length {depth:e} m vs analytic lambda {lambda:e} m is {:.1}% off (limit 15%)",
+        100.0 * error
+    );
+
+    let before = integer_after(&report, "O2 molecules before:");
+    let inflow = integer_after(&report, "O2 inflow through wall:");
+    let outflow = integer_after(&report, "O2 outflow through wall:");
+    let consumed = integer_after(&report, "O2 consumed by respiration:");
+    let after = integer_after(&report, "O2 molecules after:");
+    assert_eq!(
+        before + inflow - outflow - consumed,
+        after,
+        "the integer oxygen ledger must close exactly: before {before} + inflow {inflow} \
+         - outflow {outflow} - consumed {consumed} != after {after}"
+    );
+    assert!(
+        report.contains("= 0 (exact: true)"),
+        "the report states the exact integer balance:\n{report}"
+    );
+    assert!(
+        consumption_positive(&report),
+        "respiration must consume oxygen:\n{report}"
+    );
+    assert!(
+        inflow_positive(&report),
+        "the capillary wall must supply oxygen:\n{report}"
+    );
+    assert!(
+        quantity_after(&report, "min tissue O2:") < quantity_after(&report, "mean tissue O2:"),
+        "the tissue oxygen profile must fall away from the vessel:\n{report}"
+    );
+    eprintln!(
+        "3D tissue: diffusion length {depth:e} m vs analytic {lambda:e} m ({:.2}% off), \
+         before={before} inflow={inflow} outflow={outflow} consumed={consumed} after={after}",
+        100.0 * error
+    );
+}
+
+fn inflow_positive(report: &str) -> bool {
+    integer_after(report, "O2 inflow through wall:") > 0
+}
+
+fn consumption_positive(report: &str) -> bool {
+    integer_after(report, "O2 consumed by respiration:") > 0
+}
+
+#[test]
+fn tissue_oxygen_3d_json_carries_the_spatial_ledger_and_depth() {
+    let json = run_tissue3d(&["--spatial", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "`--spatial --json` must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    let depth = json_number(&body, "diffusion_length");
+    let lambda = json_number(&body, "analytic_lambda");
+    let error = (depth - lambda).abs() / lambda;
+    assert!(
+        error < 0.15,
+        "JSON depth {depth:e} vs lambda {lambda:e} is {:.1}% off",
+        100.0 * error
+    );
+    assert!(
+        body.contains("\"integer_ledger_exact\": true"),
+        "the JSON report states the exact ledger:\n{body}"
+    );
+    let before = json_number(&body, "o2_before");
+    let inflow = json_number(&body, "o2_inflow");
+    let outflow = json_number(&body, "o2_outflow");
+    let consumed = json_number(&body, "o2_consumed");
+    let after = json_number(&body, "o2_after");
+    assert_eq!(
+        before + inflow - outflow - consumed,
+        after,
+        "the JSON integer ledger must close exactly"
+    );
+    assert!(
+        json_number(&body, "mean_tissue_o2") > json_number(&body, "min_tissue_o2"),
+        "the JSON profile must fall away from the vessel:\n{body}"
+    );
+    assert!(
+        json_number(&body, "o2_wall_flux") > 0.0,
+        "the JSON wall flux must be positive:\n{body}"
+    );
+}
+
+#[test]
+fn spatial_and_3d_reaction_unsupported_combinations_exit_two() {
+    let two_d = tissue_example();
+    let output = physis(&["run", two_d.to_str().expect("utf-8 path"), "--spatial"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--spatial on a 2D reaction module must exit 2:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("--spatial") && stderr(&output).contains("reaction–diffusion run"),
+        "the error explains what `--spatial` supports:\n{}",
+        stderr(&output)
+    );
+    assert!(!stdout(&output).contains("elapsed"));
+
+    let three_d = tissue3d_example();
+    for extra in [vec!["--tiles", "2", "2"], vec!["--amr"]] {
+        let mut arguments = vec!["run", three_d.to_str().expect("utf-8 path")];
+        arguments.extend_from_slice(&extra);
+        let output = physis(&arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{extra:?} on a 3D reaction module must exit 2:\nstdout:\n{}\nstderr:\n{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("3D spatial reaction"),
+            "the error names the lowering:\n{}",
+            stderr(&output)
+        );
+        assert!(!stdout(&output).contains("elapsed"));
+    }
+}
+
+#[test]
 fn an_unsupported_reaction_law_exits_two() {
     let source = fs::read_to_string(tissue_example()).expect("the example is readable");
     let unsupported = source.replace("michaelis_menten", "arrhenius");

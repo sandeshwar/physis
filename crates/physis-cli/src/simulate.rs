@@ -37,13 +37,14 @@ use physis_surrogate::spectral::SpectralBasis;
 use physis_surrogate::train::{ALPHA, K_BAND, LATTICE, TrainConfig, standard_setup};
 
 use physis_mpm::Mpm;
+use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
 use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
 
 #[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
-    Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig, Thermal3DConfig,
-    ThermalConfig,
+    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig,
+    ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -71,6 +72,8 @@ pub struct Outcome {
     pub elapsed: Duration,
     /// Oxygen accounting and profile, for a reaction run.
     pub reaction: Option<ReactionOutcome>,
+    /// Integer accounting and profile, for a 3D spatial reaction run.
+    pub reaction_spatial3d: Option<ReactionSpatial3DOutcome>,
     /// Flow figures, for a coupled thermal–flow run.
     pub flow: Option<FlowOutcome>,
     /// 3D flow figures, for a coupled thermal–flow run on a 3D grid.
@@ -371,6 +374,47 @@ pub struct ReactionOutcome {
     pub stoichiometry_balanced: bool,
 }
 
+/// Integer oxygen accounting and profile from a 3D spatial reaction run.
+#[derive(Debug, Clone)]
+pub struct ReactionSpatial3DOutcome {
+    /// Steps advanced before accounting to reach steady state.
+    pub warmup_steps: usize,
+    /// Substrate molecules in the tissue before the accounting window.
+    pub before: u64,
+    /// Substrate molecules in the tissue after the accounting window.
+    pub after: u64,
+    /// Substrate molecules that entered through the capillary wall.
+    pub inflow: u64,
+    /// Substrate molecules that left through the capillary wall.
+    pub outflow: u64,
+    /// Substrate molecules consumed by the reactions.
+    pub consumed: u64,
+    /// Whether every species' integer ledger closes exactly.
+    pub ledger_exact: bool,
+    /// Mean O₂ flux through the capillary wall, `mol/(m² s)`.
+    pub wall_flux: f64,
+    /// Smallest time-averaged tissue O₂ concentration, `mol/m³`.
+    pub min_tissue: f64,
+    /// Mean time-averaged tissue O₂ concentration, `mol/m³`.
+    pub mean_tissue: f64,
+    /// Diffusion length fitted from the time-averaged profile, `m`.
+    pub diffusion_length: f64,
+    /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`, `m`.
+    pub analytic_depth: Option<f64>,
+    /// Relative difference between the fitted and analytic lengths.
+    pub diffusion_error: f64,
+    /// Total moles of every species in the tissue at the end of the run.
+    pub species_totals: Vec<f64>,
+    /// Species names in network order.
+    pub species_names: Vec<String>,
+    /// Largest element relative drift over the run.
+    pub element_drift: f64,
+    /// Whether every reaction balances every known element.
+    pub stoichiometry_balanced: bool,
+    /// Per-element totals before and after accounting, for known formulas.
+    pub elements: Vec<ElementReport>,
+}
+
 /// Advances the configuration by at most `step_cap` steps.
 ///
 /// # Errors
@@ -384,6 +428,7 @@ pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String
         Config::Flow(config) => execute_flow(config, step_cap),
         Config::Flow3D(config) => execute_flow3d(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap),
+        Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(config, step_cap),
         Config::Mpm(config) => execute_mpm(config, step_cap),
     }
 }
@@ -897,6 +942,7 @@ where
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: Some(FlowOutcome {
             max_velocity,
             mean_upward_velocity: plume.mean,
@@ -1122,6 +1168,7 @@ fn execute_flow3d_held(
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity,
@@ -1679,6 +1726,7 @@ fn run_surrogate_thermal(
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -1749,6 +1797,7 @@ fn execute_thermal_fvm(config: &ThermalConfig, step_cap: Option<u32>) -> Result<
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -1987,6 +2036,7 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -2056,6 +2106,7 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         water_mean: f64::NAN,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: None,
         mpm: Some(MpmOutcome {
@@ -2288,11 +2339,340 @@ where
             element_drift,
             stoichiometry_balanced,
         }),
+        reaction_spatial3d: None,
         flow: None,
         flow3d: None,
         mpm: None,
         surrogate: None,
     })
+}
+
+/// Runs a 3D reaction module on the 3D spatial compartment solver.
+///
+/// The run uses the solver's continuum hybrid limit (threshold one molecule), so
+/// a steady reaction–diffusion profile is reached without sampling billions of
+/// individual hopping events, while every transfer and reaction is still
+/// materialised as an exact integer molecule move.
+fn execute_reaction_spatial3d(
+    config: &ReactionSpatial3DConfig,
+    step_cap: Option<u32>,
+) -> Result<Outcome, String> {
+    const SEED: u64 = 0x5A11;
+    let grid = config.grid.clone();
+    let volume = grid.cell_volume();
+    let species = config.network.species_count();
+    let mut solver = SpatialSsa3::with_threshold(config.network.clone(), grid.clone(), SEED, 1)
+        .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
+    let cells: Vec<_> = (0..grid.cells()).map(|index| grid.cell_of(index)).collect();
+    let initial: Vec<u64> = config
+        .initial_concentrations
+        .iter()
+        .map(|concentration| (concentration * AVOGADRO * volume).round().max(0.0) as u64)
+        .collect();
+    solver
+        .seed_cells(&cells, &initial)
+        .map_err(|error| format!("spatial 3D solver rejected the initial state: {error}"))?;
+    let mut outside = vec![0.0; species];
+    let mut permeability = vec![0.0; species];
+    outside[config.substrate] = config.wall_value * AVOGADRO;
+    permeability[config.substrate] = config.permeability;
+    solver
+        .set_wall(
+            WallSide3::Left,
+            Wall::Permeable {
+                outside,
+                permeability,
+            },
+        )
+        .map_err(|error| format!("spatial 3D solver rejected the capillary wall: {error}"))?;
+
+    let max_dt = grid.max_stable_dt().min(solver.wall_max_dt());
+    let dt = config.cfl.max_courant * max_dt;
+    if !(dt.is_finite() && dt > 0.0) {
+        return Err("the spatial 3D solver has no stable time step".to_string());
+    }
+
+    let rate_scale = (config.substrate_delta.unsigned_abs() as f64) * config.vmax / config.km;
+    let domain_length = grid.cells_x() as f64 * grid.spacing();
+    let relaxation =
+        rate_scale + config.diffusivity * (std::f64::consts::PI / (2.0 * domain_length)).powi(2);
+    let warmup_seconds = 2.0 / relaxation;
+    let warmup = solver
+        .run(warmup_seconds, dt)
+        .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
+    let warmup_steps = warmup.steps.len();
+    solver.reset_statistics();
+
+    let totals_start = solver.species_totals();
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut steps = Vec::new();
+    let mut time = 0.0;
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps.len() as u32 >= cap) {
+            break;
+        }
+        let step = dt.min(horizon - time);
+        steps.push(
+            solver
+                .step(step)
+                .map_err(|error| format!("spatial 3D step failed: {error}"))?,
+        );
+        time += step;
+    }
+    let report = SpatialRunReport {
+        steps,
+        totals_start,
+        totals_end: solver.species_totals(),
+    };
+
+    let mut firings = vec![0_u64; config.network.reactions().len()];
+    for step in &report.steps {
+        for (index, total) in firings.iter_mut().enumerate() {
+            *total += step.events_by_reaction[index] + step.continuum_by_reaction[index];
+        }
+    }
+    let ledger_exact = spatial_ledger_exact(&report, &config.network);
+    let mut consumed = 0_u64;
+    for (index, reaction) in config.network.reactions().iter().enumerate() {
+        let delta = reaction.delta(config.substrate);
+        if delta < 0 {
+            consumed += delta.unsigned_abs() * firings[index];
+        }
+    }
+
+    let before = report.totals_start[config.substrate];
+    let after = report.totals_end[config.substrate];
+    let inflow = report.wall_inflow()[config.substrate];
+    let outflow = report.wall_outflow()[config.substrate];
+
+    let mut profile = vec![0.0_f64; grid.cells_x()];
+    let mut min_tissue = f64::INFINITY;
+    let mut total = 0.0;
+    let mut count = 0_usize;
+    for z in 0..grid.cells_z() {
+        for y in 0..grid.cells_y() {
+            for (x, mean) in profile.iter_mut().enumerate() {
+                let cell = grid.cell_of((z * grid.cells_y() + y) * grid.cells_x() + x);
+                let molecules = solver
+                    .mean_counts(cell)
+                    .map_or(0.0, |means| means[config.substrate]);
+                let concentration = molecules / (AVOGADRO * volume);
+                *mean += concentration;
+                min_tissue = min_tissue.min(concentration);
+                total += concentration;
+                count += 1;
+            }
+        }
+    }
+    let planes = (grid.cells_y() * grid.cells_z()) as f64;
+    for mean in &mut profile {
+        *mean /= planes;
+    }
+    let mean_tissue = total / count as f64;
+    let diffusion_length = fit_diffusion_length(&profile, grid.spacing())?;
+    let diffusion_error = config
+        .analytic_depth
+        .map_or(f64::NAN, |depth| (diffusion_length - depth).abs() / depth);
+
+    let wall_area = (grid.cells_y() * grid.cells_z()) as f64 * grid.face_area();
+    let elapsed_seconds = time.max(f64::MIN_POSITIVE);
+    let net_moles = (inflow as f64 - outflow as f64) / AVOGADRO;
+    let wall_flux = if wall_area > 0.0 {
+        net_moles / (wall_area * elapsed_seconds)
+    } else {
+        0.0
+    };
+
+    let species_names: Vec<String> = config.network.species().to_vec();
+    let species_totals: Vec<f64> = report
+        .totals_end
+        .iter()
+        .map(|molecules| *molecules as f64 / AVOGADRO)
+        .collect();
+    let initial_totals: Vec<f64> = report
+        .totals_start
+        .iter()
+        .map(|molecules| *molecules as f64 / AVOGADRO)
+        .collect();
+    let supply_moles = net_moles;
+    let supply_element = supplied_element_content(&config.formulas[config.substrate], supply_moles);
+    let mut element_before = element_totals(&config.formulas, &initial_totals);
+    for (element, amount) in &supply_element {
+        *element_before.entry(element.clone()).or_insert(0.0) += amount;
+    }
+    let element_after = element_totals(&config.formulas, &species_totals);
+    let drifts = relative_drift(&element_before, &element_after);
+    let elements: Vec<ElementReport> = drifts
+        .iter()
+        .map(|(element, drift)| ElementReport {
+            element: element.clone(),
+            before: element_before.get(element).copied().unwrap_or(0.0),
+            after: element_after.get(element).copied().unwrap_or(0.0),
+            supplied: supply_element.get(element).copied().unwrap_or(0.0),
+            relative_drift: *drift,
+        })
+        .collect();
+    let element_drift = elements
+        .iter()
+        .map(|report| report.relative_drift)
+        .fold(0.0_f64, f64::max);
+    let stoichiometry_balanced = element_imbalance(&config.network, &config.formulas).is_empty();
+
+    Ok(Outcome {
+        backend: "cpu (spatial 3D)".to_owned(),
+        steps: report.steps.len(),
+        simulated_seconds: report.duration(),
+        max_courant: config.cfl.max_courant,
+        conservation: ConservationReport::default(),
+        sphere_mean: f64::NAN,
+        water_mean: f64::NAN,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        reaction_spatial3d: Some(ReactionSpatial3DOutcome {
+            warmup_steps,
+            before,
+            after,
+            inflow,
+            outflow,
+            consumed,
+            ledger_exact,
+            wall_flux,
+            min_tissue,
+            mean_tissue,
+            diffusion_length,
+            analytic_depth: config.analytic_depth,
+            diffusion_error,
+            species_totals,
+            species_names,
+            element_drift,
+            stoichiometry_balanced,
+            elements,
+        }),
+        flow: None,
+        flow3d: None,
+        mpm: None,
+        surrogate: None,
+    })
+}
+
+/// Fits an exponential decay length to a column-averaged concentration profile.
+fn fit_diffusion_length(profile: &[f64], spacing: f64) -> Result<f64, String> {
+    if profile.len() < 3 {
+        return Err("the tissue profile is too short to fit a diffusion length".to_string());
+    }
+    let start = 1;
+    let floor = profile[start] / std::f64::consts::E.powi(2);
+    let mut end = start;
+    for (x, value) in profile.iter().enumerate().skip(start + 1) {
+        if *value > 0.0 && *value >= floor {
+            end = x;
+        } else {
+            break;
+        }
+    }
+    if end <= start + 1 {
+        end = (start + 3).min(profile.len() - 1);
+    }
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (x, value) in profile.iter().enumerate().take(end + 1).skip(start) {
+        if *value > 0.0 && value.is_finite() {
+            xs.push(x as f64);
+            ys.push(value.ln());
+        }
+    }
+    if xs.len() < 2 {
+        return Err(
+            "the tissue profile has too few positive cells to fit a diffusion length".to_string(),
+        );
+    }
+    let n = xs.len() as f64;
+    let mean_x = xs.iter().sum::<f64>() / n;
+    let mean_y = ys.iter().sum::<f64>() / n;
+    let mut covariance = 0.0;
+    let mut variance = 0.0;
+    for (x, y) in xs.iter().zip(&ys) {
+        covariance += (x - mean_x) * (y - mean_y);
+        variance += (x - mean_x) * (x - mean_x);
+    }
+    if covariance >= 0.0 || variance <= 0.0 {
+        return Err("the tissue oxygen profile does not decay away from the wall".to_string());
+    }
+    Ok(-spacing / (covariance / variance))
+}
+
+/// Whether every species' integer ledger closes over the run and every step.
+fn spatial_ledger_exact(
+    report: &SpatialRunReport,
+    network: &physis_reaction::ReactionNetwork,
+) -> bool {
+    let per_step = report.steps.iter().all(|step| {
+        let firings: Vec<u64> = step
+            .events_by_reaction
+            .iter()
+            .zip(&step.continuum_by_reaction)
+            .map(|(events, continuum)| events + continuum)
+            .collect();
+        ledger_closes(
+            &step.totals_before,
+            &step.totals_after,
+            &step.wall_inflow,
+            &step.wall_outflow,
+            network,
+            &firings,
+        )
+    });
+    if !per_step {
+        return false;
+    }
+    let mut firings = vec![0_u64; network.reactions().len()];
+    for step in &report.steps {
+        for (total, (events, continuum)) in firings.iter_mut().zip(
+            step.events_by_reaction
+                .iter()
+                .zip(&step.continuum_by_reaction),
+        ) {
+            *total += events + continuum;
+        }
+    }
+    ledger_closes(
+        &report.totals_start,
+        &report.totals_end,
+        &report.wall_inflow(),
+        &report.wall_outflow(),
+        network,
+        &firings,
+    )
+}
+
+/// Checks `before + inflow + produced == after + outflow + consumed` for every
+/// species in exact integers.
+fn ledger_closes(
+    before: &[u64],
+    after: &[u64],
+    inflow: &[u64],
+    outflow: &[u64],
+    network: &physis_reaction::ReactionNetwork,
+    firings: &[u64],
+) -> bool {
+    for species in 0..network.species_count() {
+        let mut lhs = i128::from(before[species]) + i128::from(inflow[species]);
+        let mut rhs = i128::from(after[species]) + i128::from(outflow[species]);
+        for (index, reaction) in network.reactions().iter().enumerate() {
+            let delta = i128::from(reaction.delta(species));
+            let fired = i128::from(firings[index]);
+            if delta >= 0 {
+                lhs += delta * fired;
+            } else {
+                rhs += (-delta) * fired;
+            }
+        }
+        if lhs != rhs {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sums the per-cell concentration fields into total moles per species.
@@ -2620,6 +3000,7 @@ impl fmt::Display for Report<'_> {
             Config::Flow(config) => self.fmt_flow(f, config),
             Config::Flow3D(config) => self.fmt_flow3d(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
+            Config::ReactionSpatial3D(config) => self.fmt_reaction_spatial3d(f, config),
             Config::Mpm(config) => self.fmt_mpm(f, config),
         }
     }
@@ -3007,6 +3388,92 @@ impl Report<'_> {
             }
         )?;
         for element in &oxygen.elements {
+            writeln!(
+                f,
+                "element {}: before {:?} mol, after {:?} mol \
+                 (supplied {:?} mol, relative drift {:?})",
+                element.element,
+                element.before,
+                element.after,
+                element.supplied,
+                element.relative_drift
+            )?;
+        }
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
+    fn fmt_reaction_spatial3d(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        config: &ReactionSpatial3DConfig,
+    ) -> fmt::Result {
+        let outcome = self.outcome;
+        let spatial = outcome
+            .reaction_spatial3d
+            .as_ref()
+            .expect("a spatial 3D reaction run has oxygen figures");
+        let grid = &config.grid;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            grid.cells_x(),
+            grid.cells_y(),
+            grid.cells_z(),
+            grid.spacing()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(
+            f,
+            "spatial solver: spatial3d continuum bridge (threshold 1 molecule)"
+        )?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "steady-state warm-up steps: {}", spatial.warmup_steps)?;
+        writeln!(f, "O2 molecules before: {}", spatial.before)?;
+        writeln!(f, "O2 inflow through wall: {} molecules", spatial.inflow)?;
+        writeln!(f, "O2 outflow through wall: {} molecules", spatial.outflow)?;
+        writeln!(
+            f,
+            "O2 consumed by respiration: {} molecules",
+            spatial.consumed
+        )?;
+        writeln!(f, "O2 molecules after: {}", spatial.after)?;
+        let residual = i128::from(spatial.before) + i128::from(spatial.inflow)
+            - i128::from(spatial.after)
+            - i128::from(spatial.outflow)
+            - i128::from(spatial.consumed);
+        writeln!(
+            f,
+            "O2 integer balance: before + inflow - outflow - consumed - after = {} (exact: {})",
+            residual, spatial.ledger_exact
+        )?;
+        writeln!(f, "O2 wall flux: {:?} mol/(m² s)", spatial.wall_flux)?;
+        writeln!(f, "min tissue O2: {:?} mol/m³", spatial.min_tissue)?;
+        writeln!(f, "mean tissue O2: {:?} mol/m³", spatial.mean_tissue)?;
+        match spatial.analytic_depth {
+            Some(lambda) => writeln!(
+                f,
+                "diffusion length: {:?} m (analytic lambda {:?} m, error {:.2}%)",
+                spatial.diffusion_length,
+                lambda,
+                100.0 * spatial.diffusion_error
+            )?,
+            None => writeln!(f, "diffusion length: {:?} m", spatial.diffusion_length)?,
+        }
+        writeln!(
+            f,
+            "stoichiometry: {}",
+            if spatial.stoichiometry_balanced {
+                format!(
+                    "atoms balance across {} reaction(s)",
+                    config.network.reactions().len()
+                )
+            } else {
+                "elements do not balance across the reaction network".to_string()
+            }
+        )?;
+        for element in &spatial.elements {
             writeln!(
                 f,
                 "element {}: before {:?} mol, after {:?} mol \
@@ -3786,6 +4253,90 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 config.grid.nx(),
                 config.grid.ny(),
                 json_number(config.grid.dx())
+            ));
+        }
+        Config::ReactionSpatial3D(config) => {
+            let spatial = outcome
+                .reaction_spatial3d
+                .as_ref()
+                .expect("a spatial 3D reaction run has oxygen figures");
+            out.push_str(&format!("  \"o2_before\": {},\n", spatial.before));
+            out.push_str(&format!("  \"o2_after\": {},\n", spatial.after));
+            out.push_str(&format!("  \"o2_inflow\": {},\n", spatial.inflow));
+            out.push_str(&format!("  \"o2_outflow\": {},\n", spatial.outflow));
+            out.push_str(&format!("  \"o2_consumed\": {},\n", spatial.consumed));
+            out.push_str(&format!(
+                "  \"integer_ledger_exact\": {},\n",
+                spatial.ledger_exact
+            ));
+            out.push_str(&format!(
+                "  \"o2_wall_flux\": {},\n",
+                json_number(spatial.wall_flux)
+            ));
+            out.push_str(&format!(
+                "  \"min_tissue_o2\": {},\n",
+                json_number(spatial.min_tissue)
+            ));
+            out.push_str(&format!(
+                "  \"mean_tissue_o2\": {},\n",
+                json_number(spatial.mean_tissue)
+            ));
+            out.push_str(&format!(
+                "  \"diffusion_length\": {},\n",
+                json_number(spatial.diffusion_length)
+            ));
+            let analytic_lambda = spatial
+                .analytic_depth
+                .map_or_else(|| "null".to_string(), json_number);
+            out.push_str(&format!("  \"analytic_lambda\": {analytic_lambda},\n"));
+            out.push_str(&format!(
+                "  \"diffusion_error\": {},\n",
+                json_number(spatial.diffusion_error)
+            ));
+            out.push_str(&format!("  \"warmup_steps\": {},\n", spatial.warmup_steps));
+            out.push_str("  \"species_totals\": {");
+            for (index, (name, total)) in spatial
+                .species_names
+                .iter()
+                .zip(&spatial.species_totals)
+                .enumerate()
+            {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{}: {}", json_string(name), json_number(*total)));
+            }
+            out.push_str("},\n");
+            out.push_str(&format!(
+                "  \"stoichiometry_balanced\": {},\n",
+                spatial.stoichiometry_balanced
+            ));
+            out.push_str(&format!(
+                "  \"element_drift\": {},\n",
+                json_number(spatial.element_drift)
+            ));
+            out.push_str("  \"elements\": [");
+            for (index, element) in spatial.elements.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!(
+                    "{{\"element\": {}, \"before\": {}, \"after\": {}, \
+                     \"supplied\": {}, \"relative_drift\": {}}}",
+                    json_string(&element.element),
+                    json_number(element.before),
+                    json_number(element.after),
+                    json_number(element.supplied),
+                    json_number(element.relative_drift)
+                ));
+            }
+            out.push_str("],\n");
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
+                config.grid.cells_x(),
+                config.grid.cells_y(),
+                config.grid.cells_z(),
+                json_number(config.grid.spacing())
             ));
         }
         Config::Mpm(config) => {

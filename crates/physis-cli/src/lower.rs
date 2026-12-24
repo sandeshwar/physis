@@ -40,6 +40,7 @@ use physis_discir::{
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
 };
 use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, Walls, block};
+use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
@@ -95,6 +96,10 @@ const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
 /// back into the rate law.
 const UNTRACKED_REACTANT_CONCENTRATION: f64 = 1.0;
 
+/// Avogadro's number, the conversion from moles to the integer molecule counts
+/// the 3D spatial compartment solver keeps.
+pub(crate) const AVOGADRO: f64 = 6.022_140_76e23;
+
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerError {
@@ -135,6 +140,8 @@ pub enum Config {
     Flow3D(Box<FlowThermal3DConfig>),
     /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
     Reaction(Box<ReactionConfig>),
+    /// Reaction–diffusion of one substrate on the 3D spatial compartment lattice.
+    ReactionSpatial3D(Box<ReactionSpatial3DConfig>),
     /// A soft body lowered to material points on a 3D MPM grid.
     Mpm(Box<MpmCase>),
 }
@@ -149,6 +156,7 @@ impl Config {
             Self::Flow(config) => &config.notes,
             Self::Flow3D(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
+            Self::ReactionSpatial3D(config) => &config.notes,
             Self::Mpm(config) => &config.notes,
         }
     }
@@ -432,6 +440,46 @@ pub struct ReactionConfig {
     /// CFL control lowered from the `timestep` setting.
     pub cfl: CflControl,
     /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
+}
+
+/// A 3D tissue slab lowered onto the 3D spatial compartment solver.
+#[derive(Debug)]
+pub struct ReactionSpatial3DConfig {
+    /// Cubic-cell lattice built from the tissue domain's box.
+    pub grid: SpatialGrid3,
+    /// Uniform substrate diffusivity, `m²/s`.
+    pub diffusivity: f64,
+    /// Fixed concentration outside the capillary wall, `mol/m³`.
+    pub wall_value: f64,
+    /// Declared capillary-wall permeability, `m/s`.
+    pub permeability: f64,
+    /// The reaction network built from the module's species and reactions.
+    pub network: ReactionNetwork,
+    /// Species index of the diffusing substrate.
+    pub substrate: usize,
+    /// Stoichiometric coefficient of the substrate in the primary reaction
+    /// (negative for a reactant).
+    pub substrate_delta: i64,
+    /// Saturated reaction rate of the primary Michaelis–Menten reaction,
+    /// `mol/(m³ s)`.
+    pub vmax: f64,
+    /// Half-saturation concentration of the primary Michaelis–Menten reaction,
+    /// `mol/m³`.
+    pub km: f64,
+    /// First-order reaction–diffusion length `sqrt(D Km / (n Vmax))`, where
+    /// `n` is the substrate stoichiometric coefficient, `m`; `None` when the
+    /// module has no Michaelis–Menten reaction.
+    pub analytic_depth: Option<f64>,
+    /// Per-species initial concentrations in species order, `mol/m³`.
+    pub initial_concentrations: Vec<f64>,
+    /// Per-species elemental compositions, in species order.
+    pub formulas: Vec<Formula>,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl3D,
+    /// Properties accepted but not integrated by the spatial solver.
     pub notes: Vec<String>,
 }
 
@@ -1934,7 +1982,17 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                 format!("the reaction domain `{tissue_name}` is not declared"),
             )
         })?;
-    let geometry = domain_geometry(tissue)?;
+    // The 3D spatial solver keeps integer molecule counts, so its concentration
+    // unit is molecules/m³ rather than mol/m³. Scale the rate laws by Avogadro
+    // on that path; the module's declarations and the analytic length stay in
+    // physical units.
+    let is_spatial3d = tissue.ty.name == "Volume3D";
+    let geometry = if is_spatial3d {
+        None
+    } else {
+        Some(domain_geometry(tissue)?)
+    };
+    let law_scale = if is_spatial3d { AVOGADRO } else { 1.0 };
 
     let vessel_name = couple_domain_names(&couple.on)
         .into_iter()
@@ -1953,7 +2011,8 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
     }
 
     let mut species_names: Vec<String> = species.iter().map(|item| item.name.clone()).collect();
-    let mut stoichiometries = Vec::with_capacity(reactions.len());
+    let mut stoichiometries: Vec<(Stoichiometry, Stoichiometry)> =
+        Vec::with_capacity(reactions.len());
     for reaction_item in &reactions {
         let (reactants, products) = reaction_stoichiometry(reaction_item)?;
         for (name, _) in reactants.iter().chain(products.iter()) {
@@ -2000,7 +2059,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     })?;
                 let spec =
                     ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
-                        .with_law(MichaelisMenten::new(vmax, km))
+                        .with_law(MichaelisMenten::new(vmax * law_scale, km * law_scale))
                         .with_substrate(&substrate);
                 let index = network
                     .add_reaction(spec)
@@ -2016,9 +2075,15 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                         "the mass-action rate constant must be positive",
                     ));
                 }
+                let order: f64 = reactants.iter().map(|(_, coefficient)| *coefficient).sum();
+                let scaled_rate = if is_spatial3d {
+                    rate_constant * AVOGADRO.powf(1.0 - order)
+                } else {
+                    rate_constant
+                };
                 let spec =
                     ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
-                        .with_law(MassAction::new(rate_constant));
+                        .with_law(MassAction::new(scaled_rate));
                 network
                     .add_reaction(spec)
                     .map_err(|error| LowerError::new(&reaction_item.name, error.to_string()))?;
@@ -2135,6 +2200,66 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         ));
     }
 
+    let mut species_initials = Vec::with_capacity(species_names.len());
+    let mut species_diffusivities = Vec::with_capacity(species_names.len());
+    for name in &species_names {
+        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
+            reactants
+                .iter()
+                .any(|(species_name, _)| species_name == name)
+        });
+        let value = tissue_initial.get(name).copied().unwrap_or(if is_reactant {
+            UNTRACKED_REACTANT_CONCENTRATION
+        } else {
+            0.0
+        });
+        let field_diffusivity = if name == &primary_name {
+            diffusivity
+        } else {
+            declared_species_diffusivity(&species, name)?.unwrap_or(0.0)
+        };
+        species_initials.push(value);
+        species_diffusivities.push(field_diffusivity);
+    }
+    let formulas: Vec<Formula> = species_names
+        .iter()
+        .map(|name| species_formula(name, &species))
+        .collect();
+
+    let (duration, max_courant, solve_notes, surrogate) =
+        lower_solve_settings(solve, &tissue.name, None)?;
+
+    if tissue.ty.name == "Volume3D" {
+        return lower_reaction_spatial3d(ReactionSpatial3DInput {
+            tissue,
+            cells,
+            couple,
+            reactions: &reactions,
+            stoichiometries: &stoichiometries,
+            species_names: &species_names,
+            primary_name: &primary_name,
+            initial_value,
+            tissue_initial: &tissue_initial,
+            network,
+            substrate,
+            substrate_delta,
+            vmax,
+            km,
+            diffusivity,
+            analytic_depth,
+            wall_value,
+            permeability,
+            species_initials,
+            species_diffusivities,
+            formulas,
+            duration,
+            max_courant,
+            solve_notes,
+            surrogate,
+        });
+    }
+
+    let geometry = geometry.expect("the 2D tissue geometry was checked above");
     let grid = match cells {
         Some(cells) => {
             if cells == 0 {
@@ -2173,31 +2298,12 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
     };
 
     let mut species_fields = Vec::with_capacity(species_names.len());
-    for name in &species_names {
-        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
-            reactants
-                .iter()
-                .any(|(species_name, _)| species_name == name)
-        });
-        let value = tissue_initial.get(name).copied().unwrap_or(if is_reactant {
-            UNTRACKED_REACTANT_CONCENTRATION
-        } else {
-            0.0
-        });
-        let field_diffusivity = if name == &primary_name {
-            diffusivity
-        } else {
-            declared_species_diffusivity(&species, name)?.unwrap_or(0.0)
-        };
+    for (value, field_diffusivity) in species_initials.iter().zip(&species_diffusivities) {
         species_fields.push(SpeciesField {
-            initial: Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, value),
-            diffusivity: field_diffusivity,
+            initial: Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, *value),
+            diffusivity: *field_diffusivity,
         });
     }
-    let formulas: Vec<Formula> = species_names
-        .iter()
-        .map(|name| species_formula(name, &species))
-        .collect();
     let region = Region::full(&grid);
 
     let mut notes = vec![if permeability.is_finite() {
@@ -2263,7 +2369,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         }
     }
 
-    let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &tissue.name, None)?;
+    let cfl = CflControl::new(max_courant);
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
         notes.push(format!(
@@ -2292,6 +2398,191 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         cfl,
         notes,
     })))
+}
+
+/// The parsed pieces a 3D reaction module shares with the 2D lowering.
+struct ReactionSpatial3DInput<'a> {
+    tissue: &'a Domain,
+    cells: Option<usize>,
+    couple: &'a Couple,
+    reactions: &'a [&'a physis_syntax::ast::Reaction],
+    stoichiometries: &'a [(Stoichiometry, Stoichiometry)],
+    species_names: &'a [String],
+    primary_name: &'a str,
+    initial_value: f64,
+    tissue_initial: &'a std::collections::BTreeMap<String, f64>,
+    network: ReactionNetwork,
+    substrate: usize,
+    substrate_delta: i64,
+    vmax: f64,
+    km: f64,
+    diffusivity: f64,
+    analytic_depth: Option<f64>,
+    wall_value: f64,
+    permeability: f64,
+    species_initials: Vec<f64>,
+    species_diffusivities: Vec<f64>,
+    formulas: Vec<Formula>,
+    duration: f64,
+    max_courant: f64,
+    solve_notes: Vec<String>,
+    surrogate: Option<SurrogateClause>,
+}
+
+fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config, LowerError> {
+    let ReactionSpatial3DInput {
+        tissue,
+        cells,
+        couple,
+        reactions,
+        stoichiometries,
+        species_names,
+        primary_name,
+        initial_value,
+        tissue_initial,
+        network,
+        substrate,
+        substrate_delta,
+        vmax,
+        km,
+        diffusivity,
+        analytic_depth,
+        wall_value,
+        permeability,
+        species_initials,
+        species_diffusivities,
+        formulas,
+        duration,
+        max_courant,
+        solve_notes,
+        surrogate,
+    } = input;
+
+    if !(permeability.is_finite() && permeability > 0.0) {
+        return Err(LowerError::new(
+            &couple.name,
+            "the 3D spatial reaction solve needs a positive finite `permeability`",
+        ));
+    }
+    let geometry = domain_geometry3d(tissue)?;
+    let longest = geometry.extent.iter().copied().fold(0.0_f64, f64::max);
+    let cell = match cells {
+        Some(cells) => {
+            if cells == 0 {
+                return Err(LowerError::new(
+                    &tissue.name,
+                    "`--grid` needs at least one cell per axis",
+                ));
+            }
+            longest / cells as f64
+        }
+        None => match analytic_depth {
+            Some(depth) => (depth / 4.0).clamp(geometry.cell_min, geometry.cell_max),
+            None => geometry.cell_max,
+        },
+    };
+    if !(cell.is_finite() && cell > 0.0) {
+        return Err(LowerError::new(
+            &tissue.name,
+            "the spatial grid cell width must be positive",
+        ));
+    }
+    let counts = geometry
+        .extent
+        .map(|extent| ((extent / cell).round() as usize).max(1));
+    let grid = SpatialGrid3::new(
+        counts[0],
+        counts[1],
+        counts[2],
+        cell,
+        SpatialDiffusivity::PerSpecies(species_diffusivities.clone()),
+    )
+    .map_err(|error| {
+        LowerError::new(
+            &tissue.name,
+            format!("the spatial grid could not be built: {error}"),
+        )
+    })?;
+
+    let mut notes = vec![format!(
+        "couple `{}`: the permeable wall is integrated as `J = p (c_blood - c_wall)` per boundary \
+         face with p = {} m/s and c_blood = {} mol/m³ on the x = 0 face",
+        couple.name, permeability, wall_value
+    )];
+    notes.push(format!(
+        "spatial solver: 3D compartment SSA on {}x{}x{} cubic cells of {} m, run in its \
+         continuum hybrid limit (threshold 1 molecule) so the integer ledger closes exactly",
+        counts[0], counts[1], counts[2], cell
+    ));
+    for reaction_item in reactions {
+        notes.push(format!(
+            "reaction `{}`: diffusion and reaction are operator-split (diffuse, then consume); \
+             the splitting error is first order in dt",
+            reaction_item.name
+        ));
+    }
+    let product_names: Vec<String> = stoichiometries
+        .first()
+        .map(|(_, products)| products.iter().map(|(name, _)| name.clone()).collect())
+        .unwrap_or_default();
+    notes.push(format!(
+        "products of `{}` ({}) are tracked as species totals",
+        reactions
+            .first()
+            .map_or("the reaction", |reaction| reaction.name.as_str()),
+        product_names.join(", ")
+    ));
+    if initial_value != 0.0 {
+        notes.push(format!(
+            "field `{primary_name}` starts at {initial_value} mol/m³; the solver warms up \
+             to the reaction–diffusion steady state before accounting"
+        ));
+    }
+    for name in species_names {
+        if name == primary_name || tissue_initial.contains_key(name) {
+            continue;
+        }
+        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
+            reactants
+                .iter()
+                .any(|(species_name, _)| species_name == name)
+        });
+        if is_reactant {
+            notes.push(format!(
+                "species `{name}` has no tissue field; it is held at \
+                 {UNTRACKED_REACTANT_CONCENTRATION} mol/m³ as a buffered reactant for \
+                 element accounting"
+            ));
+        }
+    }
+    notes.extend(solve_notes);
+    if let Some(clause) = &surrogate {
+        notes.push(format!(
+            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+             this reaction–diffusion solve falls back to the reference solver",
+            clause.target
+        ));
+    }
+
+    Ok(Config::ReactionSpatial3D(Box::new(
+        ReactionSpatial3DConfig {
+            grid,
+            diffusivity,
+            wall_value,
+            permeability,
+            network,
+            substrate,
+            substrate_delta,
+            vmax,
+            km,
+            analytic_depth,
+            initial_concentrations: species_initials,
+            formulas,
+            duration,
+            cfl: CflControl3D::new(max_courant),
+            notes,
+        },
+    )))
 }
 
 enum LoweredRate {
