@@ -33,6 +33,7 @@ pub mod advect3d;
 pub mod key;
 pub mod key3d;
 pub mod refine;
+pub mod refine3d;
 pub mod schedule;
 pub mod schedule3d;
 pub mod space;
