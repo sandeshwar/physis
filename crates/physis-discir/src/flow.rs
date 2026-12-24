@@ -141,6 +141,11 @@ pub struct FlowConfig {
     pub brinkman: Option<Brinkman>,
     /// Boundary conditions.
     pub bounds: FlowBounds,
+    /// Tangential `x` velocity of the top (`y = y_max`) wall, in m/s.
+    ///
+    /// Zero is a stationary no-slip lid; a nonzero value slides the top wall
+    /// and drives a lid-driven cavity. Ignored when the top side is periodic.
+    pub lid_velocity: f64,
     /// Relative tolerance of the pressure Poisson solve.
     pub pressure_tolerance: f64,
     /// Cap on conjugate-gradient iterations.
@@ -158,6 +163,7 @@ impl FlowConfig {
             buoyancy: None,
             brinkman: None,
             bounds: FlowBounds::no_slip(),
+            lid_velocity: 0.0,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
         }
@@ -190,6 +196,12 @@ impl FlowConfig {
     /// Sets the boundary conditions.
     pub fn with_bounds(mut self, bounds: FlowBounds) -> Self {
         self.bounds = bounds;
+        self
+    }
+
+    /// Sets the tangential `x` velocity of the top wall (a sliding lid).
+    pub fn with_lid_velocity(mut self, lid_velocity: f64) -> Self {
+        self.lid_velocity = lid_velocity;
         self
     }
 
@@ -645,10 +657,14 @@ impl IncompressibleFlow {
         let mut v = self.velocity.y.clone();
         momentum::enforce_velocity_bounds(&mut u, &mut v, &grid, bounds);
 
-        let (adv_cell_u, adv_cell_v) = momentum::advective_tendency(&u, &v, &grid, bounds);
+        let walls = momentum::WallMotion {
+            bounds,
+            lid_velocity: self.config.lid_velocity,
+        };
+        let (adv_cell_u, adv_cell_v) = momentum::advective_tendency(&u, &v, &grid, walls);
         let adv_u = momentum::face_interp_x(&adv_cell_u, &grid);
         let adv_v = momentum::face_interp_y(&adv_cell_v, &grid);
-        let lap_u = momentum::laplacian_u(&u, &grid, bounds);
+        let lap_u = momentum::laplacian_u(&u, &grid, walls);
         let lap_v = momentum::laplacian_v(&v, &grid, bounds);
 
         let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
