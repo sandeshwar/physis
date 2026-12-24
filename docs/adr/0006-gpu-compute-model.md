@@ -221,15 +221,16 @@ GPU-only column comes from timestamp queries around the two cell-parallel
 passes. "CPU" is the same `physis-discir` coupled thermal model on the same
 data and `dt`.
 
-| Grid | CPU wall | GPU wall (best) | GPU-only | GPU throughput | Speed-up |
+| Grid | CPU wall | GPU wall (best) | GPU-only | GPU throughput | Thermal-step speed-up |
 | --- | --- | --- | --- | --- | --- |
 | 512² (262k cells) | 0.618 s, **1.70e7 cells/s** | 0.0149 s | 2.21 ms | **7.02e8 cells/s** wall, 4.75e9 GPU-only | **41x** |
 | 1280² (1.64M cells) | 1.87 s, **1.76e7 cells/s** | 0.0275 s | 7.98 ms | **1.19e9 cells/s** wall, 4.11e9 GPU-only | **68x** |
 
 The coupled step costs roughly 4e9 cells/s on the GPU (two passes over the
 faces per Heun stage), about 1.5x the uniform transport solver's two-level
-step, and the CPU reference stays flat at ~1.7e7 cells/s, so the speed-up
-grows with the grid.
+step, and the CPU reference stays flat at ~1.7e7 cells/s, so the thermal-step
+speed-up grows with the grid. These figures are the thermal step alone,
+measured at library level; they are not an end-to-end CLI speed-up.
 
 Commands:
 
@@ -241,13 +242,20 @@ cargo run --release -p physis-gpu --example coupled_throughput -- \
     --nx 1280 --steps 20 --repeat 3
 ```
 
-The CLI still needs wiring: `execute_coupled` in `physis-cli` would build a
+The CLI now wires this path. `physis-cli`'s `execute_coupled` builds a
 `CoupledModel` from `flow.velocity()` (the staggered `FaceVector2D`), the
-piecewise capacity/diffusivity and the `Region` mask, construct
-`DsTransportSolver::new_coupled`, and per step call `update_velocity` with the
+piecewise capacity/diffusivity and the `Region` mask, constructs
+`DsTransportSolver::new_coupled`, and per step calls `update_velocity` with the
 projected velocity before `step`, reading the field back at census intervals.
-Until that lands, `physis run --backend gpu` keeps the pure-thermal path and
-the coupled case stays on the CPU.
+The momentum prediction, Brinkman penalization and pressure projection still
+run on the CPU, however, and dominate the wall clock: `physis run
+examples/hot_sphere_2d.phys --backend gpu` reports `backend: gpu (metal)` with
+sphere mean 598.9964007489531 K, water mean 293.1517366815351 K, plume peak
+0.0008047103805236407 m/s and energy drift 9.5367431640625e-7 J (relative
+1.9444983974742068e-16), and the run is about as fast as the CPU one at 80×80
+and 200×200. The 41–68× figures above are the coupled thermal step alone, not
+an end-to-end CLI speed-up; the pressure projection would have to move to the
+GPU for the CLI run to get faster.
 
 ## What this Metal path cannot do
 

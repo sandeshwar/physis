@@ -11,11 +11,12 @@ describes that target.
 The repository now runs a vertical slice end to end: `physis check` parses and
 semantically checks a module, and `physis run` lowers three examples onto
 finite-volume solvers. The hot-sphere module has a momentum law, so it runs the
-coupled incompressible-flow and thermal path on the CPU; a module without one
-takes the conduction-only thermal path, in 2D or in 3D, and the 2D step can
-also run on Metal with `--backend gpu`. The reaction–diffusion path runs on the
-CPU. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`) checks without
-being lowered.
+coupled incompressible-flow and thermal path; a module without one takes the
+conduction-only thermal path, in 2D or in 3D. Both 2D paths can run on Metal
+with `--backend gpu`: the thermal step is on the device, while momentum
+prediction and the pressure projection stay on the CPU. The reaction–diffusion
+path runs on the CPU. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`)
+checks without being lowered.
 
 ## Status
 
@@ -33,9 +34,31 @@ being lowered.
   advected by the projected velocity. The run reports zero relative energy and
   mass drift and ends at 598.9964007489493 K in the sphere and
   293.151736681535 K in the water, with the plume reaching
-  0.0008047103805385288 m/s above the body. `--backend gpu` on this module
-  prints a note and continues on the CPU, because the GPU implements the
-  pure thermal step only.
+  0.0008047103805385288 m/s above the body. `--backend gpu` runs the same
+  coupled solve with the thermal step on the Metal device: `backend: gpu
+  (metal)`, energy drift `9.5367431640625e-7 J` (relative
+  `1.9444983974742068e-16`), sphere `598.9964007489531 K`, water
+  `293.1517366815351 K`, and a plume peak of `0.0008047103805236407 m/s`. The
+  momentum prediction and pressure projection are still on the CPU and dominate
+  the wall clock, so the GPU run is about as fast as the CPU one at 80×80 and
+  200×200; moving the pressure projection to the device is what would make it
+  faster end to end. The GPU report's stable lines are pinned below.
+
+<!-- readme-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
+
+```text
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+max CFL: 0.015208942520422849
+peak upward velocity above sphere: 0.0008047103805236407 m/s (0.75 R off the axis)
+mass drift: 0.0 (relative 0.0)
+energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
+sphere mean temperature: 598.9964007489531 K
+water mean temperature: 293.1517366815351 K
+```
+
 - `physis run examples/tissue_oxygen_2d.phys` runs the reaction–diffusion path
   on the CPU: a 31×31 grid, 171 steps over 20.0 simulated seconds after 3942
   steady-state warm-up steps, with `1.4963694108381566e-9 mol` of O₂ supplied
@@ -59,7 +82,7 @@ being lowered.
   `physis-space` bricks with finite-permeability walls, and a 1D continuum
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with the wall held at the reservoir concentration.
-- `cargo test --workspace` passes **557 tests** (532 library/integration plus 25
+- `cargo test --workspace` passes **561 tests** (536 library/integration plus 25
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
@@ -116,7 +139,8 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   momentum prediction, Brinkman penalization, pressure projection and energy
   advection–diffusion;
 - a conduction-only 2D thermal path for the same geometry when no momentum law
-  is declared; this is the only path the GPU backend implements;
+  is declared; the GPU backend runs this thermal step as well as the coupled
+  path's thermal step;
 - a conduction-only 3D thermal path for one `Volume3D` domain and one
   `Sphere3D` rigid body, with the same thermal laws and couple but no momentum,
   buoyancy or advection;
@@ -124,11 +148,13 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   Michaelis–Menten reaction consuming one substrate, a reservoir field, and a
   permeable-wall couple.
 
-Body motion stays fixed, `refine`/`sleep`/`target` are advisory notes, and the
-GPU covers the pure 2D thermal step only. Reaction and coupled thermal–flow
-runs are CPU-only, and so are 3D runs: `--backend gpu` prints a note and keeps
-the CPU solver. Tiled and MPM execution are implemented in the library crates
-but are not reachable from the CLI, and extra bodies, populations, unsupported
+Body motion stays fixed, and `refine`/`sleep`/`target` are advisory notes. The
+GPU runs the 2D thermal step for both the conduction-only and coupled paths;
+the momentum prediction and pressure projection stay on the CPU, so the coupled
+GPU run is not yet faster end to end. Reaction runs and the 3D paths stay on
+the CPU: `--backend gpu` prints a note and keeps the CPU solver. Tiled and MPM
+execution are implemented in the library crates but are not reachable from the
+CLI, and extra bodies, populations, unsupported
 interfaces, `surrogate` solve clauses, `SoftVolume3D` domains and 3D flow are
 rejected with status `2` or reported as notes. The precise list, with the
 commands used to verify it, is in
@@ -167,7 +193,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D, 3D, tiled), coupled incompressible flow, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil and double-single transport step; supplies the pure thermal step for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil and double-single transport step; supplies the 2D thermal step (conduction-only or coupled) for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks, 2–4 bucket local time schedule, sleep/wake, refinement trigger, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA with permeable walls, 1D reaction–diffusion bridge; supplies the tissue network for `physis run` |
 | `physis-scale` | Cell upscaling, effective-tensor bounds, on-demand zoom and an unsteady zoom runtime |

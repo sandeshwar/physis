@@ -52,7 +52,7 @@ accuracy claims, so it has no rows.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `557` | `cargo test --workspace` prints `passed 557 failed 0`; `cargo test --workspace -- --list` lists 557 tests (532 library/integration + 25 doctests) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `561` | `cargo test --workspace` prints `passed 561 failed 0`; `cargo test --workspace -- --list` lists 561 tests (536 library/integration + 25 doctests) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 
 ## docs/benchmarks.md
@@ -107,6 +107,7 @@ accuracy claims, so it has no rows.
 | G25 | Dispatch cap ~524,280 cells per axis and ~1.07B cells per buffer | `524280` | arithmetic from verified limits (65535×8; 4095 MiB / 4 B) | verified |
 | G26 | Double-single is 1.3–1.6× slower at 512² | `1.3` | `throughput` example; current `1.25x` | excluded |
 | G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
+| G28 | Coupled thermal-step throughput 41× / 68× at 512² / 1280² | `41` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
 
 ## ADR 0007: Sparse space IR
 
@@ -191,8 +192,8 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run now falls back to CPU | `80` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: cpu` (GPU covers the pure thermal step only), sphere 598.9964007489493 K / water 293.151736681535 K; the 160×160 3-step GPU figures were the conduction-only copy | verified |
-| H02 | GPU vs CPU relative difference, sphere and water | `3.2e-10` | no fixture; current coupled path is CPU-only | unguarded |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007489531` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, sphere 598.9964007489531 K / water 293.1517366815351 K, energy drift 9.5367431640625e-7 J (relative 1.9444983974742068e-16), plume peak 0.0008047103805236407 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
+| H02 | GPU vs CPU relative difference, sphere and water | `6.3e-15` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 6.26e-15 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6 | verified |
 | H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `acceptance` GPU fixture checks <1e-6 only, does not print | unguarded |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
 | H05 | Grid scaling table: 320/12, 640/48, 1280/192 steps and 102k/410k/1.64M cells | `320` | requires the old conduction-only copy, not a repo fixture | unguarded |
@@ -261,7 +262,7 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `557` | `cargo test --workspace` prints `passed 557 failed 0`; `cargo test --workspace -- --list` lists 557 tests | verified |
+| A01 | Workspace tests passed | `561` | `cargo test --workspace` prints `passed 561 failed 0`; `cargo test --workspace -- --list` lists 561 tests | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
 | A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
@@ -290,7 +291,8 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
 - GPU throughput and double-single cost multipliers (README R16/R17,
   benchmarks B07, ADR 0006 G03/G04/G09/G15/G22, ADR 0009 D08/D09,
   architecture A12/A13).
-- GPU speed-ups (ADR 0011 H04/H06).
+- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28, where the 41–68× range is the
+  coupled thermal step alone, not an end-to-end CLI speed-up).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18) and reaction
   solver costs (ADR 0008 K09).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).

@@ -6,7 +6,7 @@ example. Three programs run end to end through `physis run`; the 3D
 
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
-| `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
+| `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
 | `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
@@ -59,6 +59,28 @@ energy drift: 0.0 (relative 0.0)
 sphere mean temperature: 598.9964007489493 K
 water mean temperature: 293.151736681535 K
 ```
+
+The same coupled run with `--backend gpu` puts the thermal step on the Metal
+device; momentum prediction and the pressure projection stay on the CPU. Its
+stable GPU lines are:
+
+<!-- examples-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
+
+```text
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+max CFL: 0.015208942520422849
+energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
+sphere mean temperature: 598.9964007489531 K
+water mean temperature: 293.1517366815351 K
+```
+
+The momentum prediction and pressure projection dominate the wall clock, so
+the coupled GPU run is about as fast as the CPU one at 80×80 and 200×200;
+moving the pressure projection to the device is what would make it faster end
+to end.
 
 The reaction–diffusion run:
 
@@ -123,9 +145,9 @@ exit: 2
 ```
 
 The limits behind this split — body motion released only by a declared body
-`gravity`, 3D conduction without momentum, GPU for the pure 2D thermal step
-only, reaction and coupled-flow runs on the CPU, and no tiled or MPM execution
-from the CLI — are listed in
+`gravity`, 3D conduction without momentum, the GPU running only the 2D thermal
+step (momentum projection and reactions stay on the CPU), and no tiled or MPM
+execution from the CLI — are listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example
