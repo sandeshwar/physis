@@ -21,10 +21,14 @@
 //! times the fluid volume the penalty has to accelerate in one step, exactly as
 //! in two dimensions.
 //!
-//! Rotation about the centre is **not** integrated in 3D. The penalty torque
-//! about the sphere centre is measured and reported on [`BodyStep3D::torque`]
-//! and [`FlowStep3D::penalty_torque`](super::FlowStep3D::penalty_torque), and
-//! the momentum ledger is translation-only.
+//! Rotation about the centre is integrated from the same face-weighted
+//! interface integral: the angular momentum the penalization transferred to the
+//! fluid, `ρ (after - before)` about the centre, is the torque impulse the
+//! fluid delivered to the solid. The body is penalized toward the rigid-body
+//! velocity field `v_s(x) = v + ω × (x - x_c)`, and the angular update uses the
+//! sphere's inertia `I = 2/5 m a²` plus the rotational added inertia, mirroring
+//! the 2D coupling. A rotating sphere's mask is unchanged by rotation, so the
+//! region still depends only on the centre.
 //!
 //! [`Flow3DBody`] bundles the flow, the sphere and the re-rasterised region so
 //! a caller (the CLI, later) can advance the coupled state with one call and
@@ -98,6 +102,8 @@ pub struct RigidBody3D {
     pub centre: [f64; 3],
     /// Centre velocity in m/s.
     pub velocity: [f64; 3],
+    /// Angular velocity about the centre in rad/s.
+    pub angular_velocity: [f64; 3],
     /// Sphere radius in metres.
     pub radius: f64,
     /// Solid density in kg/m³.
@@ -108,7 +114,7 @@ pub struct RigidBody3D {
     pub gravity: [f64; 3],
     /// Net force on the sphere in N.
     pub force: [f64; 3],
-    /// Measured torque about the centre in N·m. Rotation is not integrated.
+    /// Net torque about the centre in N·m.
     pub torque: [f64; 3],
     /// Path length travelled since the start, in metres.
     pub travelled: f64,
@@ -119,7 +125,7 @@ pub struct RigidBody3D {
 pub struct BodyStep3D {
     /// Net force on the slice, N.
     pub force: [f64; 3],
-    /// Measured torque about the centre, N·m (rotation is not integrated).
+    /// Measured torque about the centre, N·m.
     pub torque: [f64; 3],
     /// Distance moved over the step, m.
     pub displacement: f64,
@@ -127,6 +133,8 @@ pub struct BodyStep3D {
     pub travelled: f64,
     /// Velocity after the step, m/s.
     pub velocity: [f64; 3],
+    /// Angular velocity after the step, rad/s.
+    pub angular_velocity: [f64; 3],
     /// Centre after the step, m.
     pub centre: [f64; 3],
     /// Impulse the tank wall delivered to the body over the step, kg·m/s.
@@ -156,6 +164,7 @@ impl RigidBody3D {
         Ok(Self {
             centre,
             velocity,
+            angular_velocity: [0.0; 3],
             radius,
             density,
             fluid_density,
@@ -177,10 +186,32 @@ impl RigidBody3D {
     }
 
     /// Mass moment of inertia `2/5 m a²` about the centre, kg·m².
-    ///
-    /// Reported for audit only: rotation is not integrated in 3D.
     pub fn moment_of_inertia(&self) -> f64 {
         0.4 * self.mass() * self.radius * self.radius
+    }
+
+    /// Rotational added inertia about the centre, kg·m²: four times the
+    /// discrete moment of inertia of the displaced fluid, mirroring the
+    /// translational `4 ρ_f V` added mass and the 2D coupling.
+    ///
+    /// The explicit partitioned coupling is only stable when the body carries
+    /// the inertia the penalty has to swing in one step; the factor of four
+    /// gives the same margin as the translational term.
+    pub fn rotational_added_inertia(
+        &self,
+        fluid_density: f64,
+        region: &Region3D,
+        grid: &Grid3D,
+    ) -> f64 {
+        let mut inertia = 0.0;
+        for (i, j, k) in region.cells() {
+            let [x, y, z] = grid.cell_center(i, j, k);
+            let dx = x - self.centre[0];
+            let dy = y - self.centre[1];
+            let dz = z - self.centre[2];
+            inertia += (dx * dx + dy * dy + dz * dz) * grid.volume();
+        }
+        4.0 * fluid_density * inertia
     }
 
     /// The cells the sphere currently covers on `grid`.
@@ -215,11 +246,12 @@ impl RigidBody3D {
     /// `fluid_impulse` is the momentum the penalty added to the fluid
     /// ([`super::FlowImpulse3D::drag`]); the reaction on the body is its
     /// negative. `fluid_torque` is the angular impulse transferred to the
-    /// fluid; the reaction torque is measured and stored but **not** integrated
-    /// (rotation is out of scope in 3D). `domain` confines the body to the
-    /// tank: when the centre reaches a wall it is held there and the outward
-    /// velocity component is removed (inelastic contact). `added_mass` is the
-    /// displaced fluid mass the penalty must accelerate with the body.
+    /// fluid; the reaction torque drives the angular velocity. `domain`
+    /// confines the body to the tank: when the centre reaches a wall it is held
+    /// there and the outward velocity component is removed (inelastic contact).
+    /// `added_mass` is the displaced fluid mass the penalty must accelerate
+    /// with the body; `added_inertia` is the corresponding rotational added
+    /// inertia ([`Self::rotational_added_inertia`]).
     ///
     /// # Errors
     ///
@@ -231,6 +263,7 @@ impl RigidBody3D {
         fluid_impulse: [f64; 3],
         fluid_torque: [f64; 3],
         added_mass: f64,
+        added_inertia: f64,
         domain: Option<&Grid3D>,
     ) -> Result<BodyStep3D, BodyError3D> {
         if !(dt.is_finite() && dt > 0.0) {
@@ -238,6 +271,7 @@ impl RigidBody3D {
         }
         let mass = self.mass();
         let effective_mass = mass + added_mass.max(0.0);
+        let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
         let net_weight = (self.density - self.fluid_density) * self.volume();
         let mut force = [0.0; 3];
         let mut torque = [0.0; 3];
@@ -249,6 +283,14 @@ impl RigidBody3D {
         let mut velocity = [0.0; 3];
         for k in 0..3 {
             velocity[k] = previous[k] + force[k] / effective_mass * dt;
+        }
+        let previous_omega = self.angular_velocity;
+        let mut angular_velocity = [0.0; 3];
+        for k in 0..3 {
+            let raw = previous_omega[k] + torque[k] / effective_inertia * dt;
+            // A symmetric body's torque is round-off (`~1e-19 N·m`); do not
+            // seed that noise back into the flow as a spinning boundary.
+            angular_velocity[k] = if raw.abs() < 1.0e-16 { 0.0 } else { raw };
         }
         let free_velocity = velocity;
         let mut centre = [0.0; 3];
@@ -281,7 +323,8 @@ impl RigidBody3D {
         if !(velocity.iter().all(|v| v.is_finite())
             && centre.iter().all(|c| c.is_finite())
             && force.iter().all(|f| f.is_finite())
-            && torque.iter().all(|t| t.is_finite()))
+            && torque.iter().all(|t| t.is_finite())
+            && angular_velocity.iter().all(|w| w.is_finite()))
         {
             return Err(BodyError3D::NonFiniteState);
         }
@@ -296,6 +339,7 @@ impl RigidBody3D {
             *impulse = effective_mass * (velocity[k] - free_velocity[k]);
         }
         self.velocity = velocity;
+        self.angular_velocity = angular_velocity;
         self.centre = centre;
         self.force = force;
         self.torque = torque;
@@ -306,6 +350,7 @@ impl RigidBody3D {
             displacement,
             travelled: self.travelled,
             velocity,
+            angular_velocity,
             centre,
             wall_impulse,
         })
@@ -325,6 +370,11 @@ pub struct Flow3DBodyStep {
     pub momentum_residual: [f64; 3],
     /// Momentum scale used for the relative residual, kg·m/s.
     pub momentum_scale: f64,
+    /// Unexplained change of body + fluid angular momentum over the step,
+    /// kg·m²/s.
+    pub angular_residual: [f64; 3],
+    /// Angular-momentum scale used for the relative residual, kg·m²/s.
+    pub angular_scale: f64,
 }
 
 impl Flow3DBodyStep {
@@ -335,6 +385,18 @@ impl Flow3DBodyStep {
             .hypot(self.momentum_residual[1])
             .hypot(self.momentum_residual[2]);
         residual / self.momentum_scale.max(f64::MIN_POSITIVE)
+    }
+
+    /// Angular-momentum residual magnitude relative to the largest angular
+    /// momentum or impulse involved in the step.
+    pub fn angular_residual_relative(&self) -> f64 {
+        if self.angular_scale <= 1.0e-10 {
+            return 0.0;
+        }
+        let residual = self.angular_residual[0]
+            .hypot(self.angular_residual[1])
+            .hypot(self.angular_residual[2]);
+        residual / self.angular_scale
     }
 }
 
@@ -358,8 +420,9 @@ impl std::fmt::Display for Flow3DBodyRun {
         write!(
             f,
             "body: {} steps, {:.4} s, centre ({:.6}, {:.6}, {:.6}) m, velocity ({:.6e}, {:.6e}, {:.6e}) m/s, \
-             force ({:.6e}, {:.6e}, {:.6e}) N, travelled {:.6e} m, worst momentum residual {:.2e}, \
-             worst torque {:.2e} N·m (rotation not integrated)",
+             angular velocity ({:.6e}, {:.6e}, {:.6e}) rad/s, \
+             force ({:.6e}, {:.6e}, {:.6e}) N, travelled {:.6e} m, \
+             worst momentum residual {:.2e}, worst torque {:.2e} N·m",
             self.steps,
             self.time,
             self.body.centre[0],
@@ -368,6 +431,9 @@ impl std::fmt::Display for Flow3DBodyRun {
             self.body.velocity[0],
             self.body.velocity[1],
             self.body.velocity[2],
+            self.body.angular_velocity[0],
+            self.body.angular_velocity[1],
+            self.body.angular_velocity[2],
             self.body.force[0],
             self.body.force[1],
             self.body.force[2],
@@ -445,6 +511,7 @@ impl Flow3DBody {
         }
         let mut flow = IncompressibleFlow3D::new(grid.clone(), config)?;
         flow.set_body_velocity(body.velocity);
+        flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
         Ok(Self {
             grid,
@@ -488,7 +555,7 @@ impl Flow3DBody {
     ///
     /// `temperature` is required when buoyancy is configured. The step length
     /// is clamped by the flow's CFL control; the sphere's own motion is kept
-    /// stable by the translational added mass.
+    /// stable by the translational and rotational added inertia.
     ///
     /// # Errors
     ///
@@ -506,16 +573,24 @@ impl Flow3DBody {
             }
             .into());
         }
-        let added_mass = self
+        let density = self.flow.config().density;
+        let added_mass = self.body.added_mass(density, &self.region, &self.grid);
+        let added_inertia = self
             .body
-            .added_mass(self.flow.config().density, &self.region, &self.grid);
+            .rotational_added_inertia(density, &self.region, &self.grid);
         let carried_mass = self.body.mass() + added_mass;
+        let carried_inertia = self.body.moment_of_inertia() + added_inertia;
         self.flow.set_body_velocity(self.body.velocity);
+        self.flow
+            .set_body_angular_velocity(self.body.angular_velocity);
         self.flow.set_body_pivot(self.body.centre);
 
         let fluid_before = self.flow.momentum();
         let body_before = scale3(self.body.velocity, carried_mass);
         let total_before = add3(fluid_before, body_before);
+        let fluid_angular_before = self.flow.angular_momentum();
+        let body_angular_before = scale3(self.body.angular_velocity, carried_inertia);
+        let total_angular_before = add3(fluid_angular_before, body_angular_before);
 
         let flow_step = self
             .flow
@@ -525,6 +600,7 @@ impl Flow3DBody {
             flow_step.impulse.drag,
             flow_step.penalty_torque,
             added_mass,
+            added_inertia,
             Some(&self.grid),
         )?;
 
@@ -574,12 +650,42 @@ impl Flow3DBody {
             .max(magnitude3(total_after))
             .max(magnitude3(expected));
 
+        let fluid_angular_after = self.flow.angular_momentum();
+        let body_angular_after = scale3(self.body.angular_velocity, carried_inertia);
+        let total_angular_after = add3(fluid_angular_after, body_angular_after);
+        let angular = flow_step.angular_impulse;
+        let boundary_angular = add3(angular.inflow, scale3(angular.outflow, -1.0));
+        let mut expected_angular = [0.0; 3];
+        for term in [
+            angular.advective,
+            angular.viscous,
+            angular.pressure,
+            angular.body,
+            angular.buoyancy,
+            boundary_angular,
+            angular.enforcement,
+        ] {
+            for k in 0..3 {
+                expected_angular[k] += term[k];
+            }
+        }
+        let mut angular_residual = [0.0; 3];
+        for k in 0..3 {
+            angular_residual[k] =
+                total_angular_after[k] - total_angular_before[k] - expected_angular[k];
+        }
+        let angular_scale = magnitude3(total_angular_before)
+            .max(magnitude3(total_angular_after))
+            .max(magnitude3(expected_angular));
+
         Ok(Flow3DBodyStep {
             flow: flow_step,
             body: body_step,
             region_changed,
             momentum_residual,
             momentum_scale,
+            angular_residual,
+            angular_scale,
         })
     }
 
