@@ -173,6 +173,16 @@ pub enum DiagnosticKind {
         /// The missing argument name.
         argument: String,
     },
+    /// A `SoftBody` omits the `<Material>` type argument.
+    MissingBodyMaterial {
+        /// The body missing its material.
+        body: String,
+    },
+    /// A `SoftBody` omits its `shape` property.
+    MissingBodyShape {
+        /// The body missing its shape.
+        body: String,
+    },
     /// A body's shape region is not contained in a domain's box.
     BodyOutsideDomain {
         /// The body that escapes.
@@ -247,6 +257,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 diagnostics.extend(balance::check_field(&world, &field.name, field));
             }
             Item::Body(body) => {
+                diagnostics.extend(balance::check_body_declaration(&world, body));
                 diagnostics.extend(balance::check_body(&world, &body.name, &body.entries));
                 diagnostics.extend(balance::check_body_geometry(&world, body));
             }

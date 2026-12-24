@@ -1,0 +1,16 @@
+// Steel block released under gravity, solved with the material point method.
+domain Air : Volume2D<m> [box: (0..0.4, 0..0.4), adaptive: 1mm..5cm]
+
+material Steel {
+    rho: 7850.0<kg/m³>, E: 200.0<GPa>, nu: 0.3
+}
+
+body Block : SoftBody<Steel> {
+    shape: Box2D(size: (0.2, 0.2)<m>),
+    pos: (0.2, 0.25)<m>,
+    gravity: (0, -9.81)<m/s^2>
+}
+
+solve FreeFall for 0.005<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}

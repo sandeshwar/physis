@@ -36,10 +36,11 @@ use physis_discir::{
     CflControl, CflControl3D, FaceVector2D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
 };
+use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, Walls, block};
 use physis_reaction::{MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
-    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law, Member, Solve,
-    SolveClause, Species, Stmt, UnaryOp,
+    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
+    Material as AstMaterial, Member, Solve, SolveClause, Species, Stmt, UnaryOp,
 };
 
 /// How many cells we want across the diameter of a body before accepting a
@@ -121,6 +122,8 @@ pub enum Config {
     Flow3D(Box<FlowThermal3DConfig>),
     /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
     Reaction(Box<ReactionConfig>),
+    /// A soft body lowered to material points on a 3D MPM grid.
+    Mpm(Box<MpmCase>),
 }
 
 impl Config {
@@ -133,8 +136,42 @@ impl Config {
             Self::Flow(config) => &config.notes,
             Self::Flow3D(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
+            Self::Mpm(config) => &config.notes,
         }
     }
+}
+
+/// How many material points the default lattice puts across the smallest
+/// body extent.
+const MPM_PARTICLES_ACROSS: f64 = 4.0;
+
+/// Default Young's modulus when a `SoftBody` material omits `E`.
+const MPM_DEFAULT_YOUNGS: f64 = 1.0e6;
+
+/// Default Poisson ratio when a `SoftBody` material omits `nu`.
+const MPM_DEFAULT_POISSON: f64 = 0.3;
+
+/// A `SoftBody` lowered to `physis-mpm` material points.
+#[derive(Debug)]
+pub struct MpmCase {
+    /// Background grid the material points live on.
+    pub grid: Grid3D,
+    /// Neo-Hookean material mapped from the declared material.
+    pub material: NeoHookean,
+    /// Material points filling the declared shape.
+    pub particles: Vec<Particle>,
+    /// Gravity, initial velocity, scheme and walls for the run.
+    pub config: MpmRunConfig,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Name of the body declaration.
+    pub body_name: String,
+    /// Name of the material declaration.
+    pub material_name: String,
+    /// Declared material mass in kg.
+    pub mass: f64,
+    /// Properties accepted but not integrated by the MPM path.
+    pub notes: Vec<String>,
 }
 
 /// Conjugate heat conduction on a fluid/solid grid.
@@ -348,6 +385,9 @@ pub struct ReactionConfig {
 ///
 /// Returns the first unsupported or malformed declaration.
 pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    if has_soft_body(items) {
+        return lower_mpm(items, cells);
+    }
     if items.iter().any(|item| matches!(item, Item::Reaction(_))) {
         return lower_reaction(items);
     }
@@ -358,6 +398,426 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
         return lower_thermal3d(items, cells);
     }
     lower_thermal(items, cells)
+}
+
+/// Whether the module declares a `SoftBody`.
+pub fn has_soft_body(items: &[Item]) -> bool {
+    items
+        .iter()
+        .any(|item| matches!(item, Item::Body(body) if body.ty.name == "SoftBody"))
+}
+
+/// Lowers a `SoftBody` module to MPM material points.
+///
+/// Mapping from the declaration to `physis-mpm`:
+///
+/// - `material` density comes from `rho` (or `rho0`), in kg/m³;
+/// - Young's modulus comes from `E` (or `youngs`), in Pa, defaulting to
+///   [`MPM_DEFAULT_YOUNGS`] when absent;
+/// - Poisson ratio comes from `nu` (or `poisson`), defaulting to
+///   [`MPM_DEFAULT_POISSON`] when absent;
+/// - `Box2D(size: (w, h))` becomes a 3D slab whose out-of-plane depth is
+///   `min(w, h)`; `Box3D(size: (x, y, z))` is used as declared;
+/// - `pos` is the box centre, `gravity` is mapped component-for-component
+///   (the 2D plane is `x`–`y`, with `z` out of plane), and `vel` is the
+///   initial material-point velocity;
+/// - the background grid is the domain box with `z` extruded to the slab
+///   depth, and the time step is the MPM stability limit for the declared
+///   `max_courant`.
+fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    let mut domain: Option<&Domain> = None;
+    let mut materials: Vec<&AstMaterial> = Vec::new();
+    let mut bodies: Vec<&Body> = Vec::new();
+    let mut solves: Vec<&Solve> = Vec::new();
+    let mut ignored_laws = 0usize;
+    let mut ignored_couples = 0usize;
+
+    for item in items {
+        match item {
+            Item::Domain(found) => {
+                if domain.replace(found).is_some() {
+                    return Err(LowerError::new(
+                        &found.name,
+                        "multiple domains are not supported yet",
+                    ));
+                }
+            }
+            Item::Material(found) => materials.push(found),
+            Item::Body(found) => bodies.push(found),
+            Item::Solve(found) => solves.push(found),
+            Item::Law(_) => ignored_laws += 1,
+            Item::Couple(_) => ignored_couples += 1,
+            Item::Field(_) | Item::Species(_) | Item::Population(_) | Item::Reaction(_) => {}
+        }
+    }
+
+    let soft_bodies: Vec<&Body> = bodies
+        .iter()
+        .copied()
+        .filter(|body| body.ty.name == "SoftBody")
+        .collect();
+    let Some(&body) = soft_bodies.first() else {
+        return Err(LowerError::new("module", "a `SoftBody` is required"));
+    };
+    if soft_bodies.len() > 1 {
+        return Err(LowerError::new(
+            &soft_bodies[1].name,
+            "multiple soft bodies are not supported yet",
+        ));
+    }
+    let domain = domain.ok_or_else(|| LowerError::new("module", "a `domain` is required"))?;
+    let solve = *solves
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+
+    let material_name = body.ty.arg.as_deref().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a `SoftBody` needs a material argument, as in `SoftBody<Steel>`",
+        )
+    })?;
+    let material = materials
+        .iter()
+        .copied()
+        .find(|material| material.name == material_name)
+        .ok_or_else(|| {
+            LowerError::new(
+                &body.name,
+                format!("`SoftBody` names unknown material `{material_name}`"),
+            )
+        })?;
+
+    let mut notes = Vec::new();
+    let density_expr = binding(material, &["rho", "rho0"]).ok_or_else(|| {
+        LowerError::new(
+            material_name,
+            "an MPM material needs a density, e.g. `rho: 7850<kg/m³>`",
+        )
+    })?;
+    let density = quantity_in(density_expr, None, "kg/m^3", material_name, "`rho`")?;
+    let youngs = match binding(material, &["E", "youngs"]) {
+        Some(expr) => quantity_in(expr, None, "Pa", material_name, "`E`")?,
+        None => {
+            notes.push(format!(
+                "material `{material_name}`: no `E` (Young's modulus) declared; using the default {MPM_DEFAULT_YOUNGS:e} Pa"
+            ));
+            MPM_DEFAULT_YOUNGS
+        }
+    };
+    let poisson = match binding(material, &["nu", "poisson"]) {
+        Some(expr) => dimensionless_in(expr, material_name, "`nu`")?,
+        None => {
+            notes.push(format!(
+                "material `{material_name}`: no `nu` (Poisson ratio) declared; using the default {MPM_DEFAULT_POISSON}"
+            ));
+            MPM_DEFAULT_POISSON
+        }
+    };
+    let elasticity = NeoHookean::from_youngs(youngs, poisson, density).map_err(|error| {
+        LowerError::new(
+            material_name,
+            format!("cannot build an MPM material from `{material_name}`: {error}"),
+        )
+    })?;
+    notes.push(format!(
+        "material `{material_name}`: neo-Hookean with rho = {density:e} kg/m³, E = {youngs:e} Pa, nu = {poisson}"
+    ));
+
+    let shape = body_property(body, "shape")
+        .ok_or_else(|| LowerError::new(&body.name, "a `SoftBody` needs a `shape`"))?;
+    let Expr::Call { callee, args } = shape else {
+        return Err(LowerError::new(
+            &body.name,
+            "`shape` must be a `Box2D(size: …)` or `Box3D(size: …)` call",
+        ));
+    };
+    let Expr::Ident(shape_name) = callee.as_ref() else {
+        return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
+    };
+    let spatial_dimensions = match shape_name.as_str() {
+        "Box2D" => 2,
+        "Box3D" => 3,
+        other => {
+            return Err(LowerError::new(
+                &body.name,
+                format!(
+                    "shape `{other}` is not supported for a `SoftBody` yet (use `Box2D` or `Box3D`)"
+                ),
+            ));
+        }
+    };
+    let size_expr = named_arg(args, "size").ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            format!("`{shape_name}` needs a `size` argument"),
+        )
+    })?;
+    let extents = length_extents(size_expr, spatial_dimensions, &body.name, "shape size")?;
+    if extents.len() != spatial_dimensions {
+        return Err(LowerError::new(
+            &body.name,
+            format!(
+                "`size` of body `{}` has {} component(s) but `{shape_name}` needs {spatial_dimensions}",
+                body.name,
+                extents.len()
+            ),
+        ));
+    }
+    if extents.iter().any(|extent| *extent <= 0.0) {
+        return Err(LowerError::new(
+            &body.name,
+            "the body size must be positive on every axis",
+        ));
+    }
+
+    let position = body_property(body, "pos")
+        .ok_or_else(|| LowerError::new(&body.name, "a `SoftBody` needs a `pos`"))?;
+    let (centre, half_extents) = match shape_name.as_str() {
+        "Box2D" => {
+            let point = point_in(position, &body.name, "pos")?;
+            let depth = extents[0].min(extents[1]);
+            notes.push(format!(
+                "body `{}`: `Box2D` is extruded out of plane to a slab depth of {depth:e} m (min of width and height)",
+                body.name
+            ));
+            (
+                [point[0], point[1], 0.0],
+                [0.5 * extents[0], 0.5 * extents[1], 0.5 * depth],
+            )
+        }
+        _ => {
+            let point = point_in3d(position, &body.name, "pos")?;
+            (
+                point,
+                [0.5 * extents[0], 0.5 * extents[1], 0.5 * extents[2]],
+            )
+        }
+    };
+    let low = [
+        centre[0] - half_extents[0],
+        centre[1] - half_extents[1],
+        centre[2] - half_extents[2],
+    ];
+    let high = [
+        centre[0] + half_extents[0],
+        centre[1] + half_extents[1],
+        centre[2] + half_extents[2],
+    ];
+    let min_extent = half_extents
+        .iter()
+        .map(|half| 2.0 * half)
+        .fold(f64::INFINITY, f64::min);
+    let spacing = match body_property(body, "spacing") {
+        Some(expr) => length_in(expr, "", &body.name, "`spacing`")?,
+        None => min_extent / MPM_PARTICLES_ACROSS,
+    };
+    if !(spacing.is_finite() && spacing > 0.0) {
+        return Err(LowerError::new(
+            &body.name,
+            "the material-point spacing must be positive",
+        ));
+    }
+    let mut particles = block(low, high, spacing, density).map_err(|error| {
+        LowerError::new(
+            &body.name,
+            format!("cannot fill the body with material points: {error}"),
+        )
+    })?;
+    notes.push(format!(
+        "body `{}`: {} material points at {spacing:e} m spacing, mass {:.6e} kg",
+        body.name,
+        particles.len(),
+        elasticity.density() * (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2])
+    ));
+
+    let gravity = match body_property(body, "gravity") {
+        Some(expr) if shape_name == "Box2D" => {
+            let value = vector_in(expr, None, "m/s^2", &body.name, "`gravity`")?;
+            [value[0], value[1], 0.0]
+        }
+        Some(expr) => vector3_in(expr, None, "m/s^2", &body.name, "`gravity`")?,
+        None => [0.0, 0.0, 0.0],
+    };
+    let velocity = match body_property(body, "vel") {
+        Some(expr) if shape_name == "Box2D" => {
+            let value = vector_in(expr, None, "m/s", &body.name, "`vel`")?;
+            [value[0], value[1], 0.0]
+        }
+        Some(expr) => vector3_in(expr, None, "m/s", &body.name, "`vel`")?,
+        None => [0.0, 0.0, 0.0],
+    };
+    for particle in &mut particles {
+        particle.velocity = velocity;
+    }
+
+    let (origin, extent, cell_min, cell_max) = match domain.ty.name.as_str() {
+        "Volume2D" => {
+            let geometry = domain_geometry(domain)?;
+            let depth = high[2] - low[2];
+            (
+                [geometry.x0, geometry.y0, -0.5 * depth],
+                [geometry.x1 - geometry.x0, geometry.y1 - geometry.y0, depth],
+                geometry.cell_min,
+                geometry.cell_max,
+            )
+        }
+        "Volume3D" => {
+            let geometry = domain_geometry3d(domain)?;
+            (
+                geometry.origin,
+                geometry.extent,
+                geometry.cell_min,
+                geometry.cell_max,
+            )
+        }
+        other => {
+            return Err(LowerError::new(
+                &domain.name,
+                format!("domain type `{other}` is not supported for MPM yet"),
+            ));
+        }
+    };
+    let cell = spacing.clamp(cell_min, cell_max);
+    let cell_counts = match cells {
+        Some(count) => [count, count, count],
+        None => [
+            (extent[0] / cell).round().max(1.0) as usize,
+            (extent[1] / cell).round().max(1.0) as usize,
+            (extent[2] / cell).round().max(1.0) as usize,
+        ],
+    };
+    let grid = Grid3D::new(
+        origin[0],
+        origin[1],
+        origin[2],
+        origin[0] + extent[0],
+        origin[1] + extent[1],
+        origin[2] + extent[2],
+        cell_counts[0],
+        cell_counts[1],
+        cell_counts[2],
+    )
+    .map_err(|error| {
+        LowerError::new(
+            &domain.name,
+            format!("cannot build the MPM background grid: {error}"),
+        )
+    })?;
+
+    let (duration, cfl, solve_notes) = lower_solve(solve, &domain.name, Some(&body.name))?;
+    notes.extend(solve_notes);
+    let dt = MpmRunConfig::stable_dt(&grid, &elasticity, &particles, cfl.max_courant);
+    if !(dt.is_finite() && dt > 0.0) {
+        return Err(LowerError::new(
+            &body.name,
+            "the MPM stability limit did not produce a positive time step",
+        ));
+    }
+    notes.push(format!(
+        "timestep: {dt:e} s from the MPM wave-speed limit at max_courant {}",
+        cfl.max_courant
+    ));
+    notes.push(
+        "not coupled: the MPM body is not coupled to a fluid solve, and damage is off \
+         (no damage declaration is integrated on this path)"
+            .to_string(),
+    );
+    if ignored_laws > 0 || ignored_couples > 0 {
+        notes.push(format!(
+            "laws ({ignored_laws}) and couples ({ignored_couples}) are not integrated on the MPM path"
+        ));
+    }
+
+    let mut config = MpmRunConfig::new(dt);
+    config.gravity = gravity;
+    config.walls = Walls::open();
+
+    let mass = elasticity.density() * (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2]);
+    Ok(Config::Mpm(Box::new(MpmCase {
+        grid,
+        material: elasticity,
+        particles,
+        config,
+        duration,
+        body_name: body.name.clone(),
+        material_name: material_name.to_string(),
+        mass,
+        notes,
+    })))
+}
+
+fn binding<'a>(material: &'a AstMaterial, names: &[&str]) -> Option<&'a Expr> {
+    material
+        .entries
+        .iter()
+        .find(|entry| names.contains(&entry.name.as_str()))
+        .map(|entry| &entry.value)
+}
+
+fn length_extents(
+    expr: &Expr,
+    dimensions: usize,
+    declaration: &str,
+    what: &str,
+) -> Result<Vec<f64>, LowerError> {
+    let is_vector = matches!(expr, Expr::Tuple(_))
+        || matches!(expr, Expr::Quantity { value, .. } if matches!(value.as_ref(), Expr::Tuple(_)));
+    if is_vector {
+        return if dimensions == 2 {
+            vector_in(expr, None, "m", declaration, what).map(|value| value.to_vec())
+        } else {
+            vector3_in(expr, None, "m", declaration, what).map(|value| value.to_vec())
+        };
+    }
+    let value = length_in(expr, "", declaration, what)?;
+    Ok(vec![value; dimensions])
+}
+
+fn body_property<'a>(body: &'a Body, name: &str) -> Option<&'a Expr> {
+    body.entries.iter().find_map(|entry| match entry {
+        Member::Property(found) if found.name == name => Some(&found.value),
+        _ => None,
+    })
+}
+
+fn named_arg<'a>(args: &'a [Argument], name: &str) -> Option<&'a Expr> {
+    args.iter().find_map(|argument| match argument {
+        Argument::Named { name: found, value } if found == name => Some(value),
+        _ => None,
+    })
+}
+
+fn dimensionless_in(expr: &Expr, declaration: &str, what: &str) -> Result<f64, LowerError> {
+    if let Some(value) = number(expr) {
+        return Ok(value);
+    }
+    if let Expr::Quantity { value, unit } = expr {
+        let unit = parse_unit(&unit.text).map_err(|error| {
+            LowerError::new(
+                declaration,
+                format!("{what} has an unsupported unit `{}`: {error}", unit.text),
+            )
+        })?;
+        if !unit.is_dimensionless() {
+            return Err(LowerError::new(
+                declaration,
+                format!("{what} must be dimensionless"),
+            ));
+        }
+        if let Some(value) = number(value) {
+            return Ok(value * unit.scale());
+        }
+    }
+    Err(LowerError::new(
+        declaration,
+        format!("{what} must be a number"),
+    ))
 }
 
 fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {

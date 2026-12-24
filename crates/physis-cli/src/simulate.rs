@@ -18,10 +18,12 @@ use physis_discir::{
     FluxBalance, HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 
+use physis_mpm::Mpm;
 use physis_reaction::Wall;
 
 use crate::lower::{
-    Config, FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
+    Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig, Thermal3DConfig,
+    ThermalConfig,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -53,6 +55,8 @@ pub struct Outcome {
     pub flow: Option<FlowOutcome>,
     /// 3D flow figures, for a coupled thermal–flow run on a 3D grid.
     pub flow3d: Option<FlowOutcome3D>,
+    /// MPM figures, for a soft-body run.
+    pub mpm: Option<MpmOutcome>,
 }
 
 /// A completed `--tiles` run.
@@ -155,6 +159,31 @@ pub struct FlowOutcome3D {
     pub max_slip_speed: f64,
 }
 
+/// MPM figures from a soft-body run.
+#[derive(Debug, Clone, Copy)]
+pub struct MpmOutcome {
+    /// Number of material points.
+    pub particles: usize,
+    /// Initial centre of mass, m.
+    pub centroid_initial: [f64; 3],
+    /// Final centre of mass, m.
+    pub centroid_final: [f64; 3],
+    /// Mass-weighted centre-of-mass velocity, m/s.
+    pub velocity: [f64; 3],
+    /// Fastest material point, m/s.
+    pub max_speed: f64,
+    /// Total mechanical energy (kinetic + elastic + gravitational), J.
+    pub total_energy: f64,
+    /// Exact particle mass at the end, kg.
+    pub mass: f64,
+    /// Absolute change in particle mass over the run, kg.
+    pub mass_drift: f64,
+    /// Relative change in particle mass over the run.
+    pub mass_drift_relative: f64,
+    /// Largest particle-to-node transfer mass gap over the run, kg.
+    pub transfer_gap: f64,
+}
+
 /// Oxygen figures from a reaction run.
 #[derive(Debug, Clone, Copy)]
 pub struct ReactionOutcome {
@@ -198,6 +227,7 @@ pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String
         Config::Flow(config) => execute_flow(config, step_cap),
         Config::Flow3D(config) => execute_flow3d(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap),
+        Config::Mpm(config) => execute_mpm(config, step_cap),
     }
 }
 
@@ -736,6 +766,7 @@ where
             max_pressure_iterations,
         }),
         flow3d: None,
+        mpm: None,
     })
 }
 
@@ -896,6 +927,7 @@ fn execute_flow3d(config: &FlowThermal3DConfig, step_cap: Option<u32>) -> Result
             },
             max_pressure_iterations,
         }),
+        mpm: None,
     })
 }
 
@@ -1093,6 +1125,7 @@ fn execute_thermal(config: &ThermalConfig, step_cap: Option<u32>) -> Result<Outc
         reaction: None,
         flow: None,
         flow3d: None,
+        mpm: None,
     })
 }
 
@@ -1217,7 +1250,102 @@ fn execute_thermal3d(config: &Thermal3DConfig, step_cap: Option<u32>) -> Result<
         reaction: None,
         flow: None,
         flow3d: None,
+        mpm: None,
     })
+}
+
+/// Runs the MPM soft-body configuration on the CPU by at most `step_cap`
+/// steps.
+fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let dt = config.config.dt;
+    let planned = (config.duration / dt).ceil().max(1.0);
+    let steps = planned.min(u32::MAX as f64) as usize;
+    let steps = match step_cap {
+        Some(cap) => steps.min(cap as usize),
+        None => steps,
+    };
+    let initial_mass = config
+        .particles
+        .iter()
+        .map(|particle| particle.mass)
+        .sum::<f64>();
+    let centroid_initial = centroid_of(&config.particles);
+    let mut mpm = Mpm::new(
+        config.grid.clone(),
+        config.material,
+        config.particles.clone(),
+        config.config,
+    );
+    let mut transfer_gap = 0.0_f64;
+    for _ in 0..steps {
+        let report = mpm
+            .step()
+            .map_err(|error| format!("MPM step failed: {error}"))?;
+        transfer_gap = transfer_gap.max((report.particle_mass - report.transferred_mass).abs());
+    }
+    let mass = mpm.mass();
+    let mass_drift = (mass - initial_mass).abs();
+    let mass_drift_relative = mass_drift / initial_mass;
+    let centroid_final = centroid_of(mpm.particles());
+    let momentum = mpm.momentum();
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    let max_speed = mpm
+        .particles()
+        .iter()
+        .map(|particle| {
+            (particle.velocity[0] * particle.velocity[0]
+                + particle.velocity[1] * particle.velocity[1]
+                + particle.velocity[2] * particle.velocity[2])
+                .sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    let total_energy = mpm.energies()[3];
+    let conservation = ConservationReport {
+        mass_initial: initial_mass,
+        mass_final: mass,
+        mass_drift,
+        ..ConservationReport::default()
+    };
+    Ok(Outcome {
+        backend: "cpu (mpm)".to_owned(),
+        steps,
+        simulated_seconds: steps as f64 * dt,
+        max_courant: 0.0,
+        conservation,
+        sphere_mean: f64::NAN,
+        water_mean: f64::NAN,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        flow: None,
+        flow3d: None,
+        mpm: Some(MpmOutcome {
+            particles: config.particles.len(),
+            centroid_initial,
+            centroid_final,
+            velocity,
+            max_speed,
+            total_energy,
+            mass,
+            mass_drift,
+            mass_drift_relative,
+            transfer_gap,
+        }),
+    })
+}
+
+fn centroid_of(particles: &[physis_mpm::Particle]) -> [f64; 3] {
+    let mut centroid = [0.0; 3];
+    let mut total = 0.0;
+    for particle in particles {
+        total += particle.mass;
+        for (component, position) in centroid.iter_mut().zip(particle.position) {
+            *component += particle.mass * position;
+        }
+    }
+    for component in &mut centroid {
+        *component /= total;
+    }
+    centroid
 }
 
 /// Runs the reaction–diffusion configuration on the CPU by at most `step_cap`
@@ -1328,6 +1456,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
         }),
         flow: None,
         flow3d: None,
+        mpm: None,
     })
 }
 
@@ -1499,11 +1628,74 @@ impl fmt::Display for Report<'_> {
             Config::Flow(config) => self.fmt_flow(f, config),
             Config::Flow3D(config) => self.fmt_flow3d(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
+            Config::Mpm(config) => self.fmt_mpm(f, config),
         }
     }
 }
 
 impl Report<'_> {
+    fn fmt_mpm(&self, f: &mut fmt::Formatter<'_>, config: &MpmCase) -> fmt::Result {
+        let outcome = self.outcome;
+        let mpm = outcome.mpm.expect("an MPM run has MPM figures");
+        let gravity = config.config.gravity;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.nz(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(
+            f,
+            "body: {} (material {})",
+            config.body_name, config.material_name
+        )?;
+        writeln!(f, "particles: {}", mpm.particles)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(
+            f,
+            "gravity: ({:?}, {:?}, {:?}) m/s^2",
+            gravity[0], gravity[1], gravity[2]
+        )?;
+        writeln!(
+            f,
+            "initial centre of mass height: {:?} m",
+            mpm.centroid_initial[1]
+        )?;
+        writeln!(f, "centre of mass height: {:?} m", mpm.centroid_final[1])?;
+        writeln!(
+            f,
+            "centre of mass: ({:?}, {:?}, {:?}) m",
+            mpm.centroid_final[0], mpm.centroid_final[1], mpm.centroid_final[2]
+        )?;
+        writeln!(
+            f,
+            "centre of mass velocity: ({:?}, {:?}, {:?}) m/s",
+            mpm.velocity[0], mpm.velocity[1], mpm.velocity[2]
+        )?;
+        writeln!(f, "max |v|: {:?} m/s", mpm.max_speed)?;
+        writeln!(f, "total mechanical energy: {:?} J", mpm.total_energy)?;
+        writeln!(f, "declared mass: {:?} kg", config.mass)?;
+        writeln!(f, "mass: {:?} kg", mpm.mass)?;
+        writeln!(
+            f,
+            "mass drift: {:?} (relative {:?})",
+            mpm.mass_drift, mpm.mass_drift_relative
+        )?;
+        writeln!(
+            f,
+            "mass transfer gap: {:?} (largest |particle mass - node mass| over the run, kg)",
+            mpm.transfer_gap
+        )?;
+        writeln!(
+            f,
+            "not coupled: fluid flow; damage is off unless a damage declaration is integrated"
+        )?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
     fn fmt_thermal3d(&self, f: &mut fmt::Formatter<'_>, config: &Thermal3DConfig) -> fmt::Result {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
@@ -2265,6 +2457,60 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 config.grid.nx(),
                 config.grid.ny(),
                 json_number(config.grid.dx())
+            ));
+        }
+        Config::Mpm(config) => {
+            let mpm = outcome.mpm.expect("an MPM run has MPM figures");
+            out.push_str(&format!("  \"particles\": {},\n", mpm.particles));
+            out.push_str(&format!(
+                "  \"centre_of_mass_height\": {},\n",
+                json_number(mpm.centroid_final[1])
+            ));
+            out.push_str(&format!(
+                "  \"initial_centre_of_mass_height\": {},\n",
+                json_number(mpm.centroid_initial[1])
+            ));
+            out.push_str(&format!(
+                "  \"centre_of_mass\": [{}, {}, {}],\n",
+                json_number(mpm.centroid_final[0]),
+                json_number(mpm.centroid_final[1]),
+                json_number(mpm.centroid_final[2])
+            ));
+            out.push_str(&format!(
+                "  \"centre_of_mass_velocity\": [{}, {}, {}],\n",
+                json_number(mpm.velocity[0]),
+                json_number(mpm.velocity[1]),
+                json_number(mpm.velocity[2])
+            ));
+            out.push_str(&format!(
+                "  \"max_speed\": {},\n",
+                json_number(mpm.max_speed)
+            ));
+            out.push_str(&format!(
+                "  \"total_mechanical_energy\": {},\n",
+                json_number(mpm.total_energy)
+            ));
+            out.push_str(&format!("  \"mass\": {},\n", json_number(mpm.mass)));
+            out.push_str(&format!(
+                "  \"mass_drift\": {},\n",
+                json_number(mpm.mass_drift)
+            ));
+            out.push_str(&format!(
+                "  \"mass_drift_relative\": {},\n",
+                json_number(mpm.mass_drift_relative)
+            ));
+            out.push_str(&format!(
+                "  \"mass_transfer_gap\": {},\n",
+                json_number(mpm.transfer_gap)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                config.grid.nz(),
+                json_number(config.grid.dx()),
+                json_number(config.grid.dy()),
+                json_number(config.grid.dz())
             ));
         }
     }

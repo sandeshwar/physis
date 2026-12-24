@@ -1897,3 +1897,135 @@ fn tiled_conduction_separates_mass_drift_from_the_temperature_integral() {
         "the JSON report carries the relative integral drift:\n{body}"
     );
 }
+
+fn example_soft_block() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/soft_block_2d.phys")
+}
+
+#[test]
+fn soft_block_free_falls_within_the_analytic_parabola() {
+    let file = example_soft_block();
+    let output = physis(&["run", file.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the soft-block run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let initial = value_after(&report, "initial centre of mass height:");
+    let height = value_after(&report, "centre of mass height:");
+    let time = number_after(&report, "simulated seconds:");
+    let gravity = 9.81;
+    let analytic = -0.5 * gravity * time * time;
+    let numeric = height - initial;
+    let relative = (numeric - analytic).abs() / analytic.abs();
+    assert!(
+        relative < 1e-6,
+        "centre of mass {numeric:e} m disagrees with free fall {analytic:e} m \
+         (relative {relative:e})\n{report}"
+    );
+    assert!(
+        report.contains("body: Block (material Steel)"),
+        "the report names the body and material:\n{report}"
+    );
+    for key in [
+        "centre of mass velocity:",
+        "max |v|:",
+        "total mechanical energy:",
+        "mass:",
+        "mass drift:",
+        "not coupled: fluid flow",
+    ] {
+        assert!(
+            report.contains(key),
+            "the MPM report is missing `{key}`:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn soft_block_mass_is_conserved_to_machine_precision() {
+    let file = example_soft_block();
+    let output = physis(&["run", file.to_str().expect("utf-8 path"), "--steps", "25"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the soft-block run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let drift = relative_after(&report, "mass drift:");
+    assert!(
+        drift < 1e-12,
+        "relative mass drift {drift:e} must stay at machine precision\n{report}"
+    );
+    let transfer_gap = value_after(&report, "mass transfer gap:");
+    assert_eq!(
+        transfer_gap, 0.0,
+        "particle and node mass totals must match exactly\n{report}"
+    );
+}
+
+#[test]
+fn a_soft_body_missing_its_material_or_shape_is_a_checker_error() {
+    let missing_material = TempPhys::new(
+        r#"
+domain Air : Volume2D<m> [box: (0..1, 0..1), adaptive: 1mm..5cm]
+body Block : SoftBody {
+    shape: Box2D(size: (0.2, 0.2)<m>), pos: (0.5, 0.5)<m>
+}
+"#,
+    );
+    let output = physis(&["check", missing_material.path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a missing material must fail the check:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("needs a material argument"),
+        "{}",
+        stderr(&output)
+    );
+
+    let missing_shape = TempPhys::new(
+        r#"
+domain Air : Volume2D<m> [box: (0..1, 0..1), adaptive: 1mm..5cm]
+material Steel { rho: 7850.0<kg/m³>, E: 200.0<GPa>, nu: 0.3 }
+body Block : SoftBody<Steel> {
+    pos: (0.5, 0.5)<m>
+}
+"#,
+    );
+    let output = physis(&["check", missing_shape.path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a missing shape must fail the check:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("needs a `shape` property"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn mpm_on_a_rigid_body_exits_two_with_a_clear_message() {
+    let output = run_example(&["--mpm"]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--mpm on a RigidBody must exit 2:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let message = stderr(&output);
+    assert!(
+        message.contains("--mpm only applies to a `SoftBody`"),
+        "{message}"
+    );
+    assert!(message.contains("RigidBody"), "{message}");
+}
