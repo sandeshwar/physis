@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 141 | 0 | 31 | 18 | 190 |
+| 143 | 0 | 30 | 21 | 194 |
 
 ## README.md
 
@@ -108,6 +108,9 @@ accuracy claims, so it has no rows.
 | G26 | Double-single is 1.3–1.6× slower at 512² | `1.3` | `throughput` example; current `1.25x` | excluded |
 | G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
 | G28 | Coupled thermal-step throughput 41× / 68× at 512² / 1280² | `41` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
+| G29 | Device pressure projection threshold: device at ≥ 65,536 cells (256×256), host below | `65536` | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; a 256² run prints `note: the coupled pressure projection runs on the device (65536 cells, at or above the 65536 cell threshold)` and the 80² run prints the host note; `acceptance.rs::gpu_device_projection_matches_the_cpu_at_256` | verified |
+| G30 | Device projection end-to-end speed-up vs mixed path (release): 4.5× at 256², 25.8× at 512² | `4.5` | timing-dependent measurement against the device-thermal/host-projection path | excluded |
+| G31 | Device projection at 80² is dispatch-bound and 2.3× slower than the host projection | `2.3` | timing-dependent measurement | excluded |
 
 ## ADR 0007: Sparse space IR
 
@@ -192,8 +195,8 @@ accuracy claims, so it has no rows.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007489531` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, sphere 598.9964007489531 K / water 293.1517366815351 K, energy drift 9.5367431640625e-7 J (relative 1.9444983974742068e-16), plume peak 0.0008047103805236407 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
-| H02 | GPU vs CPU relative difference, sphere and water | `6.3e-15` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 6.26e-15 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6 | verified |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007489531` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964007489531 K / water 293.1517366815351 K, energy drift 9.5367431640625e-7 J (relative 1.9444983974742068e-16), plume peak 0.0008047103805236407 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
+| H02 | GPU vs CPU relative difference, sphere and water (80², both host projection) | `6.3e-15` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 6.26e-15 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6; both runs use the host projection at 80² | verified |
 | H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `acceptance` GPU fixture checks <1e-6 only, does not print | unguarded |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
 | H05 | Grid scaling table: 320/12, 640/48, 1280/192 steps and 102k/410k/1.64M cells | `320` | requires the old conduction-only copy, not a repo fixture | unguarded |
@@ -291,8 +294,9 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
 - GPU throughput and double-single cost multipliers (README R16/R17,
   benchmarks B07, ADR 0006 G03/G04/G09/G15/G22, ADR 0009 D08/D09,
   architecture A12/A13).
-- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28, where the 41–68× range is the
-  coupled thermal step alone, not an end-to-end CLI speed-up).
+- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 41–68×
+  range is the coupled thermal step alone and G30/G31 compare the device
+  projection against the mixed path end to end).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18) and reaction
   solver costs (ADR 0008 K09).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).

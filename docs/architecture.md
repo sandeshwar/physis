@@ -35,7 +35,7 @@ CLI code calls either entry point, so it is compiled, not run.
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil and transport kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection at ≥ 65,536 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
 | `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | linked, not executed |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
@@ -291,10 +291,21 @@ does not call.
 `execute_gpu` handles `Config::Thermal`: it copies the lowered state into the
 haloed GPU grid, builds a `TransportModel`, computes the energy baseline and
 loops over `DsTransportSolver::step`. `execute_coupled` handles `Config::Flow`:
-it plugs a `CoupledGpu` energy step into `simulate::execute_coupled`, so the
-host runs the momentum prediction, Brinkman penalization and pressure
-projection, while the device runs the energy advection–diffusion step each
-step against the projected staggered velocity before the field is read back.
+it plugs a `CoupledGpu` energy step into `simulate::execute_coupled`. The
+momentum prediction and Brinkman penalization are host steps; the pressure
+projection runs on the device when the grid has at least **65,536 cells**
+(256×256) and stays on the host below, with the choice printed in a `note:`
+line. The device runs the energy advection–diffusion step each step against
+the projected staggered velocity before the field is read back.
+
+The threshold is a measured crossover, not a guess. The device solve is a
+Jacobi-preconditioned double-single CG, while the host solve uses an
+IC(0)-preconditioned CG warm-started from the previous potential; the device
+needs more iterations and pays a fixed dispatch and host-sync cost per step.
+At 80×80 (6,400 cells) the device projection is dispatch-bound and **2.3×
+slower** than the host solve. Measured end to end in release against the mixed
+path (device thermal step, host projection), the device projection makes the
+coupled run **4.5× faster at 256²** and **25.8× faster at 512²**.
 
 `main.rs` resolves `auto` or `gpu` to the device for both 2D paths when an
 adapter is present; `auto` falls back to the CPU without one and an explicit
@@ -487,24 +498,29 @@ about the discrete fluxes and the census arithmetic, not about sum order.
 ![GPU and host responsibilities](diagrams/gpu-host.svg)
 
 Host: parse, check, lower; in the coupled path, run the momentum prediction,
-Brinkman penalization and pressure projection; compute the CFL mask and
-`stable_dt` in `f64`; upload state, velocity and material values; run the step
-loop; read the field back at census intervals (`run / 8` steps, at least one)
-and at the end; accumulate energy, drift and phase means.
+Brinkman penalization and (below 65,536 cells) the pressure projection; compute
+the CFL mask and `stable_dt` in `f64`; upload state, velocity and material
+values; run the step loop; read the field back at census intervals (`run / 8`
+steps, at least one) and at the end; accumulate energy, drift and phase means.
+At 65,536 cells or more the host uploads the predicted face velocities,
+receives the projected velocity and warm-start pressure from the device, and
+uploads the projected velocity to the thermal solver.
 
 Device: assemble face fluxes, update fine and coarse cells, combine them and
 total the wall balance, all in double-single arithmetic; in the coupled path
 the kernel reads the projected staggered velocity for upwind advection and the
-body mask for zero-speed penalized faces.
+body mask for zero-speed penalized faces. From 65,536 cells the device also
+runs the Jacobi-preconditioned double-single pressure projection over the
+predicted face velocities.
 
 Both 2D thermal paths reach the device, conduction-only and coupled.
 `main.rs` keeps `Config::Reaction` and `Config::Thermal3D` on
 `simulate::execute` with a printed note when `--backend gpu` was requested, so
 the reaction and 3D runs report `backend: cpu`; the coupled run reports
-`backend: gpu (metal)`. Because momentum and the pressure projection remain on
-the CPU, the coupled GPU run is about as fast as the CPU one at 80×80 and
-200×200; moving the pressure projection to the device is the step that would
-make it faster end to end.
+`backend: gpu (metal)`. A coupled run projects pressure on the device at
+65,536 cells or more and keeps it on the host below, stating the choice in a
+note: at 80×80 the device solve is dispatch-bound and 2.3× slower, while end to
+end from 256² it is 4.5× faster (and 25.8× faster at 512²) than the mixed path.
 
 ## What is not wired yet
 
@@ -522,7 +538,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
 | Finite-permeability wall in the CLI reaction path | `SpatialSsa::set_wall` with exact inflow/outflow accounting, and `bridge::Wall` | The CLI reads `permeability` only for the note and holds the wall at a fixed concentration, i.e. `p → ∞` | `rg -n set_wall crates/physis-cli` → no matches; the wall note appears in every tissue run |
 | Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
-| Coupled momentum and projection on GPU | `physis-gpu` has the coupled thermal kernels; the CLI runs momentum prediction, Brinkman penalization and pressure projection on the CPU | `main.rs` routes `Config::Flow` to `gpu::execute_coupled`, whose `CoupledThermal` plugs in the device energy step; the device has no momentum projection | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--backend gpu` run of the hot sphere prints `backend: gpu (metal)` and still reports CPU pressure CG iterations |
+| Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
 | 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
 
 The same evidence says `physis-io` export, `physis-scale` zoom and the
@@ -536,7 +552,9 @@ crates is a dependency of `physis-cli`.
 | Workspace tests | 561 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
-| Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16) | `physis run examples/hot_sphere_2d.phys --backend gpu` |
+| Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
+| Device pressure projection threshold | 65,536 cells (256×256) | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
+| Device vs host projection | 2.3× slower at 80², 4.5× faster at 256², 25.8× faster at 512² end to end (release) | measured against the mixed path (device thermal step, host projection); timing-dependent |
 | Plume | peak 0.0008047103805385288 m/s at 0.75 R off the axis; column mean 0.00015520229269625665 m/s over 48 cells; edge return flow -0.00011271585893369998 m/s | same run |
 | Pressure solve | 160.2156862745098 CG iterations per step on average, max 174; `max div v` 5.1799757788250494e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
@@ -683,12 +701,15 @@ water mean temperature: 293.151736681535 K
 ```
 
 The same module with `--backend gpu` runs the coupled path's thermal step on
-the Metal device; momentum prediction and the pressure projection stay on the
-CPU. The stable GPU lines are:
+the Metal device. The 80×80 grid is below the 65,536-cell threshold, so momentum
+prediction and the pressure projection stay on the host and the run prints a
+note; from 256×256 the pressure projection moves to the device. The stable GPU
+lines are:
 
 <!-- architecture-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
 grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51

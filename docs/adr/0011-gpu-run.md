@@ -100,12 +100,11 @@ Machine: Apple M4 Max, macOS, `wgpu` 31.0.1, Metal backend. `cargo build
 --release`, three runs each; wall clock is the report's `elapsed` line, which
 covers parse, check, lowering, adapter acquisition (GPU only) and stepping.
 
-### The coupled example falls back to CPU
+### Coupled example: original thermal-only record
 
-The GPU path now covers the pure thermal step only (uniform velocity), so the
-coupled thermal–flow solve in `examples/hot_sphere_2d.phys` continues on the
-CPU backend. Re-running `physis run examples/hot_sphere_2d.phys --backend gpu`
-on the current tree prints:
+At the time of this ADR the GPU path covered the pure thermal step only
+(uniform velocity), so the coupled thermal–flow solve in
+`examples/hot_sphere_2d.phys` continued on the CPU backend. That run printed:
 
 ```text
 note: the GPU backend covers the pure thermal step only (uniform velocity); the coupled thermal–flow solve continues on the CPU backend
@@ -120,13 +119,17 @@ sphere mean temperature: 598.9964007489493 K
 water mean temperature: 293.151736681535 K
 ```
 
-The earlier measurement in this ADR — 160x160, 0.0125 m cells, three steps,
+The coupled path has since moved to the device: `physis run
+examples/hot_sphere_2d.phys --backend gpu` now reports `backend: gpu (metal)`,
+and from 256×256 (65,536 cells) the coupled pressure projection also runs on
+the device while smaller grids keep it on the host with a note (ADR 0006,
+"Coupled pressure projection: device from 65,536 cells"). The earlier
+measurement in this ADR — 160x160, 0.0125 m cells, three steps,
 `backend: gpu (metal)`, sphere 598.1600052808176 K and water
 293.1534499002043 K — was the conduction-only copy with momentum removed. The
 default example now includes `FluidMomentum`, which is why the grid, step
 count, backend and means moved. The comparison and scaling tables below are
-retained as the record of that pure-thermal GPU measurement; the coupled
-example stays on CPU until momentum is implemented on the device.
+retained as the record of that pure-thermal GPU measurement.
 
 The conduction-only 160x160 CPU/GPU comparison:
 
@@ -177,11 +180,13 @@ the step count grows, while still bracketing the drift over time.
 
 ## What this path still cannot do
 
-- Only the thermal step is delegated. Momentum, body motion and interface
-  traction remain the advisory notes they were on the CPU path.
-- The velocity is the uniform initial face velocity; the kernels read it from
-  the uniform block rather than a velocity field, so a non-uniform velocity is
-  not yet supported (the lowering path does not produce one either).
+- The GPU delegates the 2D thermal step and, from 65,536 cells, the coupled
+  pressure projection. Momentum prediction and Brinkman penalization stay on
+  the host; body motion and interface traction are separate features, not part
+  of the thermal step.
+- For the conduction-only path, the velocity is the uniform initial face
+  velocity; the kernels read it from the uniform block rather than a velocity
+  field. The coupled path passes its staggered velocity field instead.
 - Walls are Neumann only. A Dirichlet wall would need the ghost value to carry
   a prescribed temperature instead of the mirror.
 - Everything above is measured with the report's end-to-end clock; timestamp

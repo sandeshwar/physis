@@ -61,12 +61,15 @@ water mean temperature: 293.151736681535 K
 ```
 
 The same coupled run with `--backend gpu` puts the thermal step on the Metal
-device; momentum prediction and the pressure projection stay on the CPU. Its
-stable GPU lines are:
+device. At 80×80 the grid is below the 65,536-cell threshold, so momentum
+prediction and the pressure projection stay on the host and the run prints a
+note; from 256×256 the pressure projection moves to the device. Its stable GPU
+lines are:
 
 <!-- examples-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
 grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
@@ -77,10 +80,10 @@ sphere mean temperature: 598.9964007489531 K
 water mean temperature: 293.1517366815351 K
 ```
 
-The momentum prediction and pressure projection dominate the wall clock, so
-the coupled GPU run is about as fast as the CPU one at 80×80 and 200×200;
-moving the pressure projection to the device is what would make it faster end
-to end.
+The 80×80 example stays on the host projection, where the device solve is
+dispatch-bound and 2.3× slower. Measured end to end in release against the
+mixed path (device thermal step, host projection), the device projection is
+4.5× faster at 256² and 25.8× faster at 512².
 
 The reaction–diffusion run:
 
@@ -145,9 +148,9 @@ exit: 2
 ```
 
 The limits behind this split — body motion released only by a declared body
-`gravity`, 3D conduction without momentum, the GPU running only the 2D thermal
-step (momentum projection and reactions stay on the CPU), and no tiled or MPM
-execution from the CLI — are listed in
+`gravity`, 3D conduction without momentum, the GPU running the 2D thermal step
+(and, at ≥ 65,536 cells, the coupled pressure projection; reaction and 3D stay
+on the CPU), and no tiled or MPM execution from the CLI — are listed in
 [Runtime limits](../docs/language-reference.md#runtime-limits).
 
 ## Embedding example

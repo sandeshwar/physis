@@ -13,10 +13,12 @@ semantically checks a module, and `physis run` lowers three examples onto
 finite-volume solvers. The hot-sphere module has a momentum law, so it runs the
 coupled incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. Both 2D paths can run on Metal
-with `--backend gpu`: the thermal step is on the device, while momentum
-prediction and the pressure projection stay on the CPU. The reaction–diffusion
-path runs on the CPU. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`)
-checks without being lowered.
+with `--backend gpu`: the thermal step is on the device, and a coupled run also
+puts the pressure projection on the device when the grid has at least 65,536
+cells (256×256). Below that threshold the projection stays on the host and the
+run prints a note. Momentum prediction and Brinkman penalization remain host
+steps either way. The reaction–diffusion path runs on the CPU. Only the 3D
+`SoftVolume3D` example (`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
@@ -39,14 +41,18 @@ checks without being lowered.
   (metal)`, energy drift `9.5367431640625e-7 J` (relative
   `1.9444983974742068e-16`), sphere `598.9964007489531 K`, water
   `293.1517366815351 K`, and a plume peak of `0.0008047103805236407 m/s`. The
-  momentum prediction and pressure projection are still on the CPU and dominate
-  the wall clock, so the GPU run is about as fast as the CPU one at 80×80 and
-  200×200; moving the pressure projection to the device is what would make it
-  faster end to end. The GPU report's stable lines are pinned below.
+  80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
+  pressure projection stay on the host and the run says so in a note; at that
+  size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
+  projection runs on the device: measured end to end in release against the
+  mixed path (device thermal step, host projection), the coupled run is 4.5×
+  faster at 256² and 25.8× faster at 512². The GPU report's stable lines are
+  pinned below.
 
 <!-- readme-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
 ```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
 grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
@@ -150,8 +156,9 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 Body motion stays fixed, and `refine`/`sleep`/`target` are advisory notes. The
 GPU runs the 2D thermal step for both the conduction-only and coupled paths;
-the momentum prediction and pressure projection stay on the CPU, so the coupled
-GPU run is not yet faster end to end. Reaction runs and the 3D paths stay on
+a coupled GPU run also projects pressure on the device at 65,536 cells or more
+and keeps it on the host below, saying which in a note. Momentum prediction and
+Brinkman penalization stay on the host. Reaction runs and the 3D paths stay on
 the CPU: `--backend gpu` prints a note and keeps the CPU solver. Tiled and MPM
 execution are implemented in the library crates but are not reachable from the
 CLI, and extra bodies, populations, unsupported
@@ -193,7 +200,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D, 3D, tiled), coupled incompressible flow, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil and double-single transport step; supplies the 2D thermal step (conduction-only or coupled) for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D thermal step (conduction-only or coupled) and, at ≥ 65,536 cells, the coupled pressure projection for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks, 2–4 bucket local time schedule, sleep/wake, refinement trigger, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA with permeable walls, 1D reaction–diffusion bridge; supplies the tissue network for `physis run` |
 | `physis-scale` | Cell upscaling, effective-tensor bounds, on-demand zoom and an unsteady zoom runtime |

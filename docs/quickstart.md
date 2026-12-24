@@ -69,12 +69,15 @@ exit code 3 when no adapter exists). The hot-sphere module declares a momentum
 law, so `physis run` lowers it to the coupled flow path. With an adapter
 present, `auto` and `gpu` run the thermal step of that coupled solve on the
 device: the report says `backend: gpu (metal)` and agrees with the CPU
-reference to round-off. Momentum prediction and the pressure projection stay
-on the CPU and dominate the wall clock, so the coupled GPU run is not faster
-than the CPU one at 80×80 or 200×200; moving the pressure projection to the
-device is what would make it faster end to end. The same GPU thermal step also
-runs for a conduction-only module (one with thermal laws and no momentum law);
-the reaction and 3D paths stay on the CPU.
+reference to round-off. The coupled run also puts the pressure projection on
+the device once the grid reaches 65,536 cells (256×256); below that it keeps
+the projection on the host and prints a note, because the device solve is
+dispatch-bound and 2.3× slower at 80×80. Measured end to end in release
+against the mixed path (device thermal step, host projection), the device
+projection makes the coupled run 4.5× faster at 256² and 25.8× faster at 512².
+Momentum prediction and Brinkman penalization stay on the host either way. The
+same GPU thermal step also runs for a conduction-only module (one with thermal
+laws and no momentum law); the reaction and 3D paths stay on the CPU.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -138,6 +141,7 @@ whose stable GPU lines are:
 <!-- quickstart-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
 
 ```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
 grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
@@ -173,9 +177,11 @@ water mean temperature: 293.1517366815351 K
 - `return flow at the column edge` is the mean upward velocity over the outer
   band of the column (`|x - x_c| >= 1.5R`) at the peak's height. A rising core
   must be fed from somewhere, so this is negative.
-- `pressure CG iterations per step` reports the matrix-free projection's
-  conjugate-gradient work; it is warm-started and preconditioned by an
-  incomplete Cholesky factorisation.
+- `pressure CG iterations per step` reports the conjugate-gradient work of
+  the projection: the host solve is warm-started and preconditioned by an
+  incomplete Cholesky factorisation; the device solve (from 256×256) is a
+  Jacobi-preconditioned double-single CG, so its iteration count is higher and
+  grows with the grid.
 - `max |div v| after projection` is the largest discrete divergence over the
   fluid cells right after the projection (the immersed body is not fluid).
 - `max slip speed on body` is the residual slip on a face touching the body
@@ -190,12 +196,15 @@ water mean temperature: 293.1517366815351 K
   noise.
 - `sphere mean temperature` and `water mean temperature` are the volume means of
   the two phases at the end of the horizon.
-- Every `note:` line names something the run accepted but did not integrate:
-  rigid-body motion, interface traction, refinement, sleep/wake, the
+- Every `note:` line names something the run accepted but did not integrate
+  (rigid-body motion, interface traction, refinement, sleep/wake, the
   accelerator target, the unused pressure field, and the structural mass
-  argument. The momentum, buoyancy, no-slip and operator-split notes are there
-  to state what *is* integrated, because those were notes-only in earlier
-  revisions. Notes are advisory and do not change the exit status.
+  argument), or states a solver choice. The momentum, buoyancy, no-slip and
+  operator-split notes are there to state what *is* integrated, because those
+  were notes-only in earlier revisions; the projection note states whether the
+  coupled run used the device projection or kept the host solve (the 80×80 grid
+  is below the 65,536-cell threshold). Notes are advisory and do not change the
+  exit status.
 
 For machine-readable output, add `--json`. To stop early, add `--steps 1`; the
 report then shows `steps: 1` and a shorter simulated time. To override the grid

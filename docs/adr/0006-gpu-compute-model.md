@@ -247,15 +247,54 @@ The CLI now wires this path. `physis-cli`'s `execute_coupled` builds a
 piecewise capacity/diffusivity and the `Region` mask, constructs
 `DsTransportSolver::new_coupled`, and per step calls `update_velocity` with the
 projected velocity before `step`, reading the field back at census intervals.
-The momentum prediction, Brinkman penalization and pressure projection still
-run on the CPU, however, and dominate the wall clock: `physis run
-examples/hot_sphere_2d.phys --backend gpu` reports `backend: gpu (metal)` with
-sphere mean 598.9964007489531 K, water mean 293.1517366815351 K, plume peak
-0.0008047103805236407 m/s and energy drift 9.5367431640625e-7 J (relative
-1.9444983974742068e-16), and the run is about as fast as the CPU one at 80×80
-and 200×200. The 41–68× figures above are the coupled thermal step alone, not
-an end-to-end CLI speed-up; the pressure projection would have to move to the
-GPU for the CLI run to get faster.
+The momentum prediction and Brinkman penalization still run on the host and
+dominate the wall clock below the projection threshold. The pressure projection
+now runs on the device from 65,536 cells (see the next section); at 80×80 it
+stays on the host and the run is about as fast as the CPU one. The 41–68×
+figures above are the coupled thermal step alone, not an end-to-end CLI
+speed-up.
+
+## Coupled pressure projection: device from 65,536 cells
+
+The coupled momentum step splits by cost. Momentum prediction and Brinkman
+penalization stay on the host (`IncompressibleFlow::predict_velocity`); the
+pressure projection runs on the device through `PressureProjection` when the
+grid has at least **65,536 cells** (256×256) and stays on the host below that.
+The rule is `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`
+(overridable with `PHYSIS_GPU_PROJECTION_MIN_CELLS` for measurements), and
+every coupled run prints the choice and the cell count in a `note:` line.
+
+The threshold is a measured crossover. The device solve is a
+Jacobi-preconditioned CG in double-single, while the host solve uses an
+IC(0)-preconditioned CG warm-started from the previous potential. The device
+needs more iterations and pays a fixed dispatch and host-sync cost per step. At
+80×80 (6,400 cells) the grid is dispatch-bound and the device projection is
+**2.3× slower** than the host solve, so the CLI keeps the host path there and
+says why. Measured end to end in release against the mixed path (device thermal
+step, host projection), the device projection makes the coupled run **4.5×
+faster at 256²** and **25.8× faster at 512²**.
+
+The 80×80 coupled report keeps its numbers (sphere 598.9964007489531 K, water
+293.1517366815351 K, energy residual 9.5367431640625e-7 J, relative
+1.9444983974742068e-16) and gains the note:
+
+```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
+```
+
+A 256×256 run instead reports:
+
+```text
+note: the coupled pressure projection runs on the device (65536 cells, at or above the 65536 cell threshold)
+```
+
+Commands:
+
+```text
+cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend gpu --grid 256 --steps 2
+cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend gpu --grid 512 --steps 2
+cargo test -p physis-cli --test acceptance gpu_device_projection_matches_the_cpu_at_256
+```
 
 ## What this Metal path cannot do
 
