@@ -228,7 +228,120 @@ pub(crate) fn clamp_coupled_dt3d(
     Ok(limit)
 }
 
+/// The energy-equation backend of the coupled thermal–flow loop.
+///
+/// Momentum prediction, Brinkman penalization and the pressure projection stay
+/// on the CPU reference solver; only the temperature step is pluggable so the
+/// GPU path can reuse the same loop, step clamp and body bookkeeping.
+pub(crate) trait CoupledThermal {
+    /// Backend label printed in the report, e.g. `cpu` or `gpu (metal)`.
+    fn backend(&self) -> String;
+    /// The current temperature field on the host.
+    fn temperature(&self) -> &Scalar2D;
+    /// Mutable access used for the material swap when a free body moves.
+    fn temperature_mut(&mut self) -> &mut Scalar2D;
+    /// Advances the temperature by `dt` with the projected velocity.
+    fn advance(
+        &mut self,
+        flow: &IncompressibleFlow,
+        capacity: &HeatCapacity,
+        diffusivity: &Scalar2D,
+        dt: f64,
+    ) -> Result<(), String>;
+    /// Re-syncs after the body region or the piecewise materials changed.
+    fn sync(
+        &mut self,
+        flow: &IncompressibleFlow,
+        capacity: &HeatCapacity,
+        diffusivity: &Scalar2D,
+        region: &Region,
+    ) -> Result<(), String>;
+    /// The conservation record for the run so far.
+    fn conservation(&mut self, capacity: &HeatCapacity) -> Result<ConservationReport, String>;
+}
+
+/// The CPU reference energy step and its running conservation ledger.
+struct CpuThermal {
+    temperature: Scalar2D,
+    ledger: ConservationLedger,
+}
+
+impl CpuThermal {
+    fn new(temperature: Scalar2D, capacity: &HeatCapacity) -> Self {
+        let mut ledger = ConservationLedger::new();
+        ledger.begin_energy(&temperature, capacity);
+        Self {
+            temperature,
+            ledger,
+        }
+    }
+}
+
+impl CoupledThermal for CpuThermal {
+    fn backend(&self) -> String {
+        "cpu".to_owned()
+    }
+
+    fn temperature(&self) -> &Scalar2D {
+        &self.temperature
+    }
+
+    fn temperature_mut(&mut self) -> &mut Scalar2D {
+        &mut self.temperature
+    }
+
+    fn advance(
+        &mut self,
+        flow: &IncompressibleFlow,
+        capacity: &HeatCapacity,
+        diffusivity: &Scalar2D,
+        dt: f64,
+    ) -> Result<(), String> {
+        let model = flow.thermal_model(capacity.field(), diffusivity);
+        let energy_step = self
+            .temperature
+            .advance(&model, dt)
+            .map_err(|error| format!("energy step failed: {error}"))?;
+        self.ledger.account_flux(&energy_step.fluxes, dt);
+        self.temperature = energy_step.state;
+        Ok(())
+    }
+
+    fn sync(
+        &mut self,
+        _flow: &IncompressibleFlow,
+        _capacity: &HeatCapacity,
+        _diffusivity: &Scalar2D,
+        _region: &Region,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn conservation(&mut self, capacity: &HeatCapacity) -> Result<ConservationReport, String> {
+        Ok(self
+            .ledger
+            .finish(None, Some((&self.temperature, capacity))))
+    }
+}
+
 fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let temperature = config.temperature.clone();
+    let capacity = config.capacity.clone();
+    execute_coupled(config, step_cap, move |_, _, _, _| {
+        Ok(CpuThermal::new(temperature.clone(), &capacity))
+    })
+}
+
+/// Runs the coupled thermal–flow configuration with a pluggable energy step.
+pub(crate) fn execute_coupled<T, F>(
+    config: &FlowThermalConfig,
+    step_cap: Option<u32>,
+    make_thermal: F,
+) -> Result<Outcome, String>
+where
+    T: CoupledThermal,
+    F: FnOnce(&IncompressibleFlow, &HeatCapacity, &Scalar2D, &Region) -> Result<T, String>,
+{
     let mut flow_config = FlowConfig::new(config.kinematic_viscosity)
         .with_density(config.density)
         .with_brinkman(config.brinkman)
@@ -263,18 +376,16 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         ));
     }
 
-    let mut temperature = config.temperature.clone();
     let mut capacity = config.capacity.clone();
     let mut diffusivity = config.diffusivity.clone();
-    let mut ledger = ConservationLedger::new();
-    ledger.begin_energy(&temperature, &capacity);
+    let mut thermal = make_thermal(&flow, &capacity, &diffusivity, &region)?;
 
     // The hottest cell drives the largest buoyant acceleration; the field only
     // cools, so this bound stays valid for the whole run.
     let max_acceleration = config
         .buoyancy
         .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(temperature.max_abs());
+            let deviation = buoyancy.acceleration(thermal.temperature().max_abs());
             deviation[0].hypot(deviation[1])
         })
         .unwrap_or(0.0);
@@ -338,15 +449,10 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         let region_before = region.clone();
 
         let flow_step = flow
-            .step(&config.cfl, dt, Some(&temperature), Some(&region))
+            .step(&config.cfl, dt, Some(thermal.temperature()), Some(&region))
             .map_err(|error| format!("flow step failed: {error}"))?;
 
-        let model = flow.thermal_model(capacity.field(), &diffusivity);
-        let energy_step = temperature
-            .advance(&model, flow_step.dt)
-            .map_err(|error| format!("energy step failed: {error}"))?;
-        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
-        temperature = energy_step.state;
+        thermal.advance(&flow, &capacity, &diffusivity, flow_step.dt)?;
 
         // The penalized faces carry the displaced fluid with the body. Count
         // that mass so the explicit partitioned update stays stable.
@@ -388,17 +494,18 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
             // as isothermal (its conduction is far faster than the interface
             // exchange), so its heat travels with it instead of being left
             // behind on the Eulerian grid.
-            let solid_mean = mean_temperature(&temperature, &region);
-            let energy_before = capacity.energy(&temperature);
+            let solid_mean = mean_temperature(thermal.temperature(), &region);
+            let energy_before = capacity.energy(thermal.temperature());
             for (i, j) in next_region.cells() {
-                temperature.set_value(i, j, solid_mean);
+                thermal.temperature_mut().set_value(i, j, solid_mean);
             }
             let (next_capacity, next_diffusivity) = phase_fields(config, &next_region);
-            let energy_after = next_capacity.energy(&temperature);
+            let energy_after = next_capacity.energy(thermal.temperature());
             material_swap_energy.add(energy_after - energy_before);
             capacity = next_capacity;
             diffusivity = next_diffusivity;
             region = next_region;
+            thermal.sync(&flow, &capacity, &diffusivity, &region)?;
 
             // Per-step total momentum audit: body + fluid, against the external
             // impulses and the boundary flux.
@@ -454,7 +561,7 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
         total_pressure_iterations += flow_step.pressure_iterations;
     }
 
-    let mut conservation = ledger.finish(None, Some((&temperature, &capacity)));
+    let mut conservation = thermal.conservation(&capacity)?;
     // The material swap is an accounted internal transfer, so the flux-form
     // drift stays at round-off while the solid slides through the grid.
     conservation.energy_drift -= material_swap_energy.value();
@@ -462,12 +569,12 @@ fn execute_flow(config: &FlowThermalConfig, step_cap: Option<u32>) -> Result<Out
     conservation.mass_final = config.mass;
     conservation.mass_drift = 0.0;
 
-    let sphere_mean = mean_temperature(&temperature, &region);
-    let water_mean = mean_temperature(&temperature, &region.complement());
+    let sphere_mean = mean_temperature(thermal.temperature(), &region);
+    let water_mean = mean_temperature(thermal.temperature(), &region.complement());
     let plume = plume_profile(&flow, &region, body.centre, config.sphere_radius);
 
     Ok(Outcome {
-        backend: "cpu".to_owned(),
+        backend: thermal.backend(),
         steps,
         simulated_seconds: time,
         max_courant,

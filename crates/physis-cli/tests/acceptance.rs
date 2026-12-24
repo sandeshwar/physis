@@ -756,9 +756,21 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
         return;
     }
 
-    // The example is now a coupled thermal–flow case. The GPU step advects
-    // with a uniform velocity, so an explicit gpu request says so and keeps
-    // the coupled solve on the CPU instead of silently changing the physics.
+    let cpu = run_example(&["--backend", "cpu"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the CPU reference run must succeed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    let cpu_report = stdout(&cpu);
+    assert!(
+        cpu_report.lines().any(|line| line == "backend: cpu"),
+        "the CPU report names its backend:\n{cpu_report}"
+    );
+
+    // The coupled thermal–flow run uses the GPU energy step; momentum and the
+    // pressure projection stay on the CPU reference solver.
     let gpu = run_example(&["--backend", "gpu"]);
     assert_eq!(
         gpu.status.code(),
@@ -768,17 +780,75 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
     );
     let report = stdout(&gpu);
     assert!(
-        stderr(&gpu).contains("coupled thermal–flow solve continues on the CPU backend"),
-        "the fallback explains itself:\n{}",
-        stderr(&gpu)
+        report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (")),
+        "the coupled run reports its GPU backend:\n{report}"
     );
     assert!(
-        report.lines().any(|line| line == "backend: cpu"),
-        "the coupled run reports its CPU backend:\n{report}"
+        !stderr(&gpu).contains("continues on the CPU backend"),
+        "the coupled run must not fall back to the CPU:\n{}",
+        stderr(&gpu)
     );
     assert!(
         number_after(&report, "simulated seconds:") == 5.0,
         "{report}"
+    );
+    assert_eq!(number_after(&report, "steps:"), 51.0, "\n{report}");
+
+    let drift = relative_after(&report, "energy drift:");
+    assert!(
+        drift < 1e-9,
+        "GPU energy drift {drift:e} must stay below 1e-9\n{report}"
+    );
+
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let gpu_value = value_after(&report, key);
+        let cpu_value = value_after(&cpu_report, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+    for key in [
+        "mean upward velocity above sphere:",
+        "peak upward velocity above sphere:",
+        "return flow at the column edge:",
+    ] {
+        let gpu_value = value_after(&report, key);
+        let cpu_value = value_after(&cpu_report, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-4,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+    assert_eq!(
+        parenthetical_number(&report, "peak upward velocity above sphere:", "R"),
+        parenthetical_number(&cpu_report, "peak upward velocity above sphere:", "R"),
+        "the plume peak sits at the same offset from the axis"
+    );
+
+    // `auto` prefers the GPU for the coupled run too.
+    let auto = run_example(&["--backend", "auto", "--steps", "1"]);
+    assert_eq!(
+        auto.status.code(),
+        Some(0),
+        "--backend auto must succeed:\nstderr:\n{}",
+        stderr(&auto)
+    );
+    let auto_report = stdout(&auto);
+    assert!(
+        auto_report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (")),
+        "auto must prefer the GPU when an adapter exists:\n{auto_report}"
+    );
+    assert!(
+        !stderr(&auto).contains("falling back to the CPU backend"),
+        "auto must not fall back when an adapter exists:\n{}",
+        stderr(&auto)
     );
 
     // The GPU thermal step still runs, and still agrees with the CPU, for the
@@ -808,9 +878,7 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
     assert_eq!(cpu.status.code(), Some(0));
     let cpu_report = stdout(&cpu);
     assert!(
-        cpu_report
-            .lines()
-            .any(|line| line.starts_with("backend: cpu")),
+        cpu_report.lines().any(|line| line == "backend: cpu"),
         "the CPU report names its backend:\n{cpu_report}"
     );
     for key in ["sphere mean temperature:", "water mean temperature:"] {
