@@ -591,6 +591,91 @@ still host-only. `physis-cli` needs:
   65,536); the 3D crossover is dispatch-bound and will need measuring on the
   CLI fixture.
 
+## 3D coupled step: device-resident velocity
+
+The 3D coupled step still paid a host round trip for its velocity: the
+projection read the corrected staggered faces back and the coupled transport
+re-uploaded them on every step. `physis-gpu` now exposes a shared device
+handle so the same buffers flow from the projection to the transport:
+
+- `StaggeredVelocity3D` is a cheaply cloned handle over the three
+  double-single face buffers (`wgpu::Buffer` is reference-counted). It owns
+  the allocations, not a solver: dropping either solver keeps the buffers alive
+  while any handle or bind group survives.
+- `PressureProjection3D` allocates its velocity buffers as one
+  `StaggeredVelocity3D` and exposes them with `velocity()`. `project_resident`
+  runs the same solve and velocity update as `project` but skips the three
+  face readbacks, returning only the pressure solution (for the caller's warm
+  start). `project` is unchanged and still reads the corrected faces back.
+- `DsTransportSolver3D::new_coupled_with_velocity(device, grid, model, handle)`
+  binds the shared buffers into the coupled stage and balance kernels instead
+  of allocating and uploading its own. The model's velocity fields are not
+  uploaded; they only seed the initial CFL rate. `new_coupled` and
+  `update_velocity` keep working for callers that still upload from the host;
+  on a shared solver `update_velocity` writes through to the shared buffers.
+- `DsTransportSolver3D::flush_steps` submits recorded steps without waiting.
+  Because the next projection overwrites the shared buffers, the caller must
+  flush the queued thermal step before projecting again:
+  `transport.flush_steps()?; projection.project_resident(..)?; transport.step(dt)?;`.
+
+### Agreement
+
+`crates/physis-gpu/tests/projection3d_resident.rs` drives the same 16³
+body-in-fluid cube through both paths for 3 coupled steps (the projection
+fixture, tolerance `1e-11`, coupled Heun transport) and compares the final
+corrected velocity and temperature. The throughput example reproduces the
+comparison at 32³ and 64³ after 5 steps.
+
+| Check | Result |
+| --- | --- |
+| Corrected velocity, resident vs host upload | **bit-identical** (`0.0` max relative) |
+| Temperature after 3 coupled steps, 16³ | **bit-identical** (`0.0` max relative) |
+| Temperature after 5 coupled steps, 32³ / 64³ | **bit-identical** (`0.0` max relative) |
+
+### Measured before/after
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Same body-in-fluid cube and fixtures as the projection throughput
+run (sphere `r = 0.16`, `dt = 1e-10`, tolerance `1e-11`, coupled Heun
+transport at `dt = 1e-2`, 5 steps, best of five). "Before" is the host-upload
+path (`project` + `update_velocity`); "after" is `project_resident` with the
+transport bound to the shared handle.
+
+| Grid | Before | After | Speed-up | Saved |
+| --- | --- | --- | --- | --- |
+| 32³ | 0.1670 s, **9.81e5 cells/s** | 0.1594 s, **1.03e6 cells/s** | 1.047x | 1.51 ms/step |
+| 64³ | 0.4102 s, **3.20e6 cells/s** | 0.3916 s, **3.35e6 cells/s** | 1.048x | 3.73 ms/step |
+
+The saving is small (about 5%) because the Jacobi CG projection dominates the
+coupled step: at 64³ the projection takes 0.389 s of the 0.392 s total (460.8
+warm iterations per step), while the eliminated transfer is 10.5 ms over five
+steps. The resident path also drops two device syncs per step (8.2 → 6.2 at
+32³, 13.2 → 11.2 at 64³) because the three velocity readbacks are gone. If the
+projection gets faster, this fixed per-step transfer becomes proportionally
+larger; the handle keeps it off the host entirely.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test projection3d_resident -- --nocapture
+cargo run --release -p physis-gpu --example projection3d_resident_throughput -- \
+    --sizes 32,64 --steps 5 --repeat 5
+cargo test -p physis-gpu
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p xtask -- bench --check
+```
+
+### What the CLI needs
+
+The previous section's CLI list becomes simpler for the velocity handoff:
+`physis-cli` builds the projection, takes
+`PressureProjection3D::velocity()`, passes it to
+`DsTransportSolver3D::new_coupled_with_velocity`, and per step calls
+`flush_steps` → `project_resident` → `step`. Writing the corrected faces back
+into `IncompressibleFlow3D` is only needed if the host flow itself must see
+them; the device thermal step reads the shared handle directly. The predictor
+entry point, warm-start pressure and cell-count gate are unchanged.
+
 ## What this Metal path cannot do
 
 ### Precision: no `f64` in shaders

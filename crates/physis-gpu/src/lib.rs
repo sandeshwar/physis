@@ -35,6 +35,11 @@
 //! [`PressureProjection3D`] is its 3D twin: the masked seven-point Poisson
 //! solve over a [`Grid3D`] fluid mask and the staggered velocity update on the
 //! three face families, matching `physis_discir::flow3d`'s CPU projection.
+//!
+//! [`StaggeredVelocity3D`] is the shared device handle between the two:
+//! `PressureProjection3D::project_resident` leaves the corrected faces on the
+//! device and `DsTransportSolver3D::new_coupled_with_velocity` binds those
+//! buffers directly, removing the per-step velocity readback and upload.
 
 mod audit;
 mod device;
@@ -47,6 +52,7 @@ mod stencil;
 mod support;
 mod transport;
 mod transport3d;
+mod velocity3d;
 
 pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
@@ -70,6 +76,7 @@ pub use transport3d::{
     AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, DsTransportSolver3D, GpuTiming3D,
     LocalStep3D, TimeScheme3D, TransportModel3D, conserved_energy3d, conserved_mass3d,
 };
+pub use velocity3d::{FaceVelocityHost3D, StaggeredVelocity3D};
 
 /// Entry point for compiling and dispatching kernels on the GPU.
 #[derive(Debug, Default)]

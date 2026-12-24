@@ -36,11 +36,18 @@
 //! before the next step. Its kernels reproduce `face_fluxes3d` with a
 //! staggered `FaceVector3D`, including the direction-consistent upwind
 //! reconstruction and the time-averaged boundary ledger.
+//!
+//! [`DsTransportSolver3D::new_coupled_with_velocity`] instead binds a shared
+//! [`crate::StaggeredVelocity3D`] handle, typically from
+//! [`crate::PressureProjection3D::velocity`], so the corrected faces never
+//! leave the device. Call [`DsTransportSolver3D::flush_steps`] before the next
+//! projection overwrites those buffers.
 
 use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, WGSL as DS_WGSL};
 use crate::grid3d::Grid3D;
 use crate::support::{map_buffer, read_back, storage_entry};
+use crate::velocity3d::StaggeredVelocity3D;
 
 const STAGE_WGSL: &str = include_str!("transport3d_stage.wgsl");
 const BALANCE_WGSL: &str = include_str!("transport3d_balance.wgsl");
@@ -335,9 +342,7 @@ struct CoupledState3D {
     stage2_groups: [wgpu::BindGroup; 3],
     euler_groups: [wgpu::BindGroup; 3],
     balance_groups: [wgpu::BindGroup; 3],
-    velocity_x: wgpu::Buffer,
-    velocity_y: wgpu::Buffer,
-    velocity_z: wgpu::Buffer,
+    velocity: StaggeredVelocity3D,
 }
 
 /// Which 3D transport step the solver was built for.
@@ -720,6 +725,36 @@ impl<'a> DsTransportSolver3D<'a> {
         grid: Grid3D,
         model: CoupledModel3D,
     ) -> Result<Self, GpuError> {
+        let velocity = StaggeredVelocity3D::from_host(
+            device,
+            grid,
+            &model.velocity_x,
+            &model.velocity_y,
+            &model.velocity_z,
+        )?;
+        Self::new_coupled_with_velocity(device, grid, model, velocity)
+    }
+
+    /// Builds a coupled solver that reads its staggered velocity from an
+    /// existing device handle instead of owning and uploading its own copy.
+    ///
+    /// `velocity` is typically [`crate::PressureProjection3D::velocity`]: the
+    /// transport kernels then read the projection's corrected faces with no
+    /// host round trip. The model's `velocity_x`, `velocity_y` and
+    /// `velocity_z` are not uploaded; they only seed the initial CFL rate that
+    /// [`Self::stable_dt`] clamps against. [`Self::update_velocity`] refreshes
+    /// the rate from host arrays and writes through the shared buffers.
+    pub fn new_coupled_with_velocity(
+        device: &'a Device,
+        grid: Grid3D,
+        model: CoupledModel3D,
+        velocity: StaggeredVelocity3D,
+    ) -> Result<Self, GpuError> {
+        if velocity.grid() != grid {
+            return Err(GpuError::InvalidConfig(
+                "shared velocity was built for a different grid".to_owned(),
+            ));
+        }
         let len = grid.len();
         let nx = grid.nx() as usize;
         let ny = grid.ny() as usize;
@@ -893,20 +928,6 @@ impl<'a> DsTransportSolver3D<'a> {
             .collect();
         write_pairs(&inv_capacity, &inv_capacity_field);
 
-        let velocity_buffer = |label: &str, values: &[f64]| {
-            let buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (values.len() as u64) * 8,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            device.queue().write_buffer(&buffer, 0, &interleave(values));
-            buffer
-        };
-        let velocity_x = velocity_buffer("physis transport 3d velocity x", &model.velocity_x);
-        let velocity_y = velocity_buffer("physis transport 3d velocity y", &model.velocity_y);
-        let velocity_z = velocity_buffer("physis transport 3d velocity z", &model.velocity_z);
-
         let params_stage = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport 3d coupled stage params"),
             size: STAGE_PARAMS_BYTES,
@@ -971,9 +992,9 @@ impl<'a> DsTransportSolver3D<'a> {
                         bind(4, &conductivity),
                         bind(5, &inv_capacity),
                         bind(6, out_buf),
-                        bind(7, &velocity_x),
-                        bind(8, &velocity_y),
-                        bind(9, &velocity_z),
+                        bind(7, velocity.x_buffer()),
+                        bind(8, velocity.y_buffer()),
+                        bind(9, velocity.z_buffer()),
                     ],
                 )
             };
@@ -1003,9 +1024,9 @@ impl<'a> DsTransportSolver3D<'a> {
                     bind(2, &state[(cur + 1) % 3]),
                     bind(3, &capacity),
                     bind(4, &conductivity),
-                    bind(5, &velocity_x),
-                    bind(6, &velocity_y),
-                    bind(7, &velocity_z),
+                    bind(5, velocity.x_buffer()),
+                    bind(6, velocity.y_buffer()),
+                    bind(7, velocity.z_buffer()),
                     bind(8, &totals),
                 ],
             )
@@ -1046,9 +1067,7 @@ impl<'a> DsTransportSolver3D<'a> {
                 stage2_groups,
                 euler_groups,
                 balance_groups,
-                velocity_x,
-                velocity_y,
-                velocity_z,
+                velocity,
             })),
             params_balance,
             param_stride,
@@ -1161,6 +1180,10 @@ impl<'a> DsTransportSolver3D<'a> {
     /// A 3D momentum step produces a new velocity every step; call this before
     /// [`Self::step`] to advance the temperature with it. The stability limit
     /// is recomputed so the next [`Self::stable_dt`] reflects the new velocity.
+    ///
+    /// For a solver built with [`Self::new_coupled_with_velocity`], this writes
+    /// through to the shared buffers, replacing whatever the projection left
+    /// there.
     pub fn update_velocity(
         &mut self,
         velocity_x: &[f64],
@@ -1218,13 +1241,13 @@ impl<'a> DsTransportSolver3D<'a> {
         };
         self.device
             .queue()
-            .write_buffer(&state.velocity_x, 0, &interleave(velocity_x));
+            .write_buffer(state.velocity.x_buffer(), 0, &interleave(velocity_x));
         self.device
             .queue()
-            .write_buffer(&state.velocity_y, 0, &interleave(velocity_y));
+            .write_buffer(state.velocity.y_buffer(), 0, &interleave(velocity_y));
         self.device
             .queue()
-            .write_buffer(&state.velocity_z, 0, &interleave(velocity_z));
+            .write_buffer(state.velocity.z_buffer(), 0, &interleave(velocity_z));
         self.max_rate = max_rate;
         Ok(())
     }
@@ -1583,6 +1606,16 @@ impl<'a> DsTransportSolver3D<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Submits the steps recorded so far without waiting for the device.
+    ///
+    /// When this solver shares its velocity buffers with
+    /// [`crate::PressureProjection3D`], the next projection overwrites those
+    /// buffers. Call this before that projection so the queued thermal steps
+    /// execute against the velocity they were recorded with.
+    pub fn flush_steps(&mut self) -> Result<(), GpuError> {
+        self.flush()
     }
 
     /// Copies the current state back, recombining each pair into an `f64`.
