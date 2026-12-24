@@ -193,7 +193,7 @@ test whose name states the bound.
 | Same medium, coarse mesh ratio 4 -> 16 | **6.79e-3 -> 4.86e-2** (reported; see consequences) |
 | Zoom, 64 cells, ratio 8, `sigma = 1`, 44 rounds | **2816** patch solves, flux continuity **3.84e-14**, converged |
 | Zoom, ratio 16, `sigma = 1.5`, 752 steps | coarse-vs-zoom difference **3.58%**, L2 **1.223e-1 -> 1.157e-1**, continuity **6.7e-14** |
-| Retirement | uniform block: 1 step, sub-grid gradient **0**, reverts to the periodic tensor; channel block: 4 steps, stays zoomed |
+| Retirement | uniform block: 1 step, sub-grid gradient **0**, reverts to the periodic tensor; channel block: 36 steps, stays zoomed |
 
 The L2 row deserves a sentence. The two "scale ratio" numbers hold the macro
 grid fixed (16x16) and the fine sampling fixed (256x256), and grow the ratio

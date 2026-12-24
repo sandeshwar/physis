@@ -100,21 +100,35 @@ Machine: Apple M4 Max, macOS, `wgpu` 31.0.1, Metal backend. `cargo build
 --release`, three runs each; wall clock is the report's `elapsed` line, which
 covers parse, check, lowering, adapter acquisition (GPU only) and stepping.
 
-### The 160x160 example, 5 s horizon, 3 local steps
+### The coupled example falls back to CPU
 
-`physis run examples/hot_sphere_2d.phys --backend gpu`:
+The GPU path now covers the pure thermal step only (uniform velocity), so the
+coupled thermal–flow solve in `examples/hot_sphere_2d.phys` continues on the
+CPU backend. Re-running `physis run examples/hot_sphere_2d.phys --backend gpu`
+on the current tree prints:
 
 ```text
-grid: 160 x 160 cells (0.0125 m per cell)
-backend: gpu (metal)
-steps: 3
+note: the GPU backend covers the pure thermal step only (uniform velocity); the coupled thermal–flow solve continues on the CPU backend
+grid: 80 x 80 cells (0.025 m per cell)
+backend: cpu
+steps: 51
 simulated seconds: 5.0
-max CFL: 0.5
+max CFL: 0.01520894252047898
 mass drift: 0.0 (relative 0.0)
-energy drift: 9.5367431640625e-7 (relative 1.9442298694112165e-16)
-sphere mean temperature: 598.1600052808176 K
-water mean temperature: 293.1534499002043 K
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.9964007489493 K
+water mean temperature: 293.151736681535 K
 ```
+
+The earlier measurement in this ADR — 160x160, 0.0125 m cells, three steps,
+`backend: gpu (metal)`, sphere 598.1600052808176 K and water
+293.1534499002043 K — was the conduction-only copy with momentum removed. The
+default example now includes `FluidMomentum`, which is why the grid, step
+count, backend and means moved. The comparison and scaling tables below are
+retained as the record of that pure-thermal GPU measurement; the coupled
+example stays on CPU until momentum is implemented on the device.
+
+The conduction-only 160x160 CPU/GPU comparison:
 
 | Quantity | CPU | GPU | Difference |
 | --- | --- | --- | --- |
@@ -129,13 +143,13 @@ double-single resolution of the energy sum itself. The absolute drift
 not a flux imbalance: the discrete flux is conservative and the walls carry
 zero flux.
 
-**The GPU does not win at 160x160.** Three steps of 25 600 cells are below the
-cost of adapter acquisition and the census readbacks, and the CPU reference is
-already 7-15 ms.
+**The GPU does not win at 160x160.** On the conduction-only copy, three steps
+of 25 600 cells are below the cost of adapter acquisition and the census
+readbacks, and the CPU reference is already 7-15 ms.
 
 ### Where the GPU wins
 
-Same example and horizon, finer `--grid`:
+Same conduction-only example and horizon, finer `--grid`:
 
 | Grid | Steps | Cells | CPU | GPU | Speed-up |
 | --- | --- | --- | --- | --- | --- |
