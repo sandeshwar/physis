@@ -34,8 +34,8 @@
 //!   the residual slip decays linearly with the penalty time.
 //! - **Rigid-body translation** is a [`RigidBody3D`] driven by the face-weighted
 //!   Brinkman reaction and the sphere's weight, re-rasterising its [`Region3D`]
-//!   each step ([`Flow3DBody`]). Rotation is not integrated in 3D; the penalty
-//!   torque is measured and reported.
+//!   each step ([`Flow3DBody`]). Rotation about its centre is driven by the
+//!   penalty torque and integrated through the same angular-momentum ledger.
 //! - **Stability** clamps `dt` to the 3D [`CflControl3D`] limit, the same
 //!   advection-plus-diffusion bound the scalar transport uses, with `ν` as the
 //!   diffusivity.
@@ -193,8 +193,12 @@ impl Buoyancy3D {
 pub struct Brinkman3D {
     /// Penalty time `η` in seconds; smaller is a stiffer, better no-slip.
     pub penalty_time: f64,
-    /// Velocity the body enforces, in m/s (zero for a fixed body).
+    /// Velocity the body centre enforces, in m/s (zero for a fixed body).
     pub solid_velocity: [f64; 3],
+    /// Angular velocity of the body about [`Self::solid_pivot`], in rad/s.
+    pub solid_angular_velocity: [f64; 3],
+    /// Pivot of the body's rotation (its centre), in metres.
+    pub solid_pivot: [f64; 3],
     /// Penalization passes per step, applied before the pressure projection.
     pub passes: usize,
 }
@@ -205,6 +209,8 @@ impl Brinkman3D {
         Self {
             penalty_time,
             solid_velocity: [0.0; 3],
+            solid_angular_velocity: [0.0; 3],
+            solid_pivot: [0.0; 3],
             passes: 2,
         }
     }
@@ -214,8 +220,24 @@ impl Brinkman3D {
         Self {
             penalty_time,
             solid_velocity,
+            solid_angular_velocity: [0.0; 3],
+            solid_pivot: [0.0; 3],
             passes: 2,
         }
+    }
+
+    /// The rigid-body velocity at `point`: centre translation plus the
+    /// tangential field `ω × (x - x_c)` of the rotation.
+    pub fn solid_velocity_at(&self, point: [f64; 3]) -> [f64; 3] {
+        let dx = point[0] - self.solid_pivot[0];
+        let dy = point[1] - self.solid_pivot[1];
+        let dz = point[2] - self.solid_pivot[2];
+        let omega = self.solid_angular_velocity;
+        [
+            self.solid_velocity[0] + omega[1] * dz - omega[2] * dy,
+            self.solid_velocity[1] + omega[2] * dx - omega[0] * dz,
+            self.solid_velocity[2] + omega[0] * dy - omega[1] * dx,
+        ]
     }
 
     /// Per-step decay factor `exp(-dt / η)`.
@@ -377,6 +399,32 @@ pub struct FlowImpulse3D {
     pub drag: [f64; 3],
 }
 
+/// Angular impulses about the body pivot, one per momentum term, in kg·m²/s.
+///
+/// The sums have the sign of angular momentum delivered to the fluid; the
+/// reaction `-penalty_torque` is delivered to the body. Together they make the
+/// spatial ledger that [`FlowStep3D::angular_impulse`] reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowAngularImpulse3D {
+    /// Angular impulse of the advective tendency.
+    pub advective: [f64; 3],
+    /// Angular impulse of the viscous tendency.
+    pub viscous: [f64; 3],
+    /// Angular impulse of the pressure projection (fluid faces only).
+    pub pressure: [f64; 3],
+    /// Angular impulse of a uniform body force.
+    pub body: [f64; 3],
+    /// Angular impulse of the Boussinesq buoyancy force.
+    pub buoyancy: [f64; 3],
+    /// Angular momentum carried into the domain by the boundary flux.
+    pub inflow: [f64; 3],
+    /// Angular momentum carried out of the domain by the boundary flux.
+    pub outflow: [f64; 3],
+    /// Angular impulse from tying duplicated periodic faces together (or
+    /// pinning a wall face) in the boundary-condition pass.
+    pub enforcement: [f64; 3],
+}
+
 /// Momentum totals before and after a run, with the impulse budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MomentumReport3D {
@@ -535,11 +583,12 @@ pub struct FlowStep3D {
     pub slip_speed: f64,
     /// Angular impulse the Brinkman penalty transferred to the fluid about the
     /// configured body pivot, in kg·m²/s. Its reaction, `-penalty_torque / dt`,
-    /// is the torque the fluid exerts on the body. Rotation is not integrated
-    /// in 3D; this is reported so the coupling can be audited.
+    /// is the torque the fluid exerts on the body.
     pub penalty_torque: [f64; 3],
     /// Per-term impulse budget for this step.
     pub impulse: FlowImpulse3D,
+    /// Per-term angular impulse budget about the body pivot, kg·m²/s.
+    pub angular_impulse: FlowAngularImpulse3D,
     /// Momentum carried into the domain over the step.
     pub inflow: [f64; 3],
     /// Momentum carried out of the domain over the step.
@@ -656,10 +705,23 @@ impl IncompressibleFlow3D {
         }
     }
 
-    /// Sets the point about which the penalty torque is measured (the body
-    /// centre), in metres.
+    /// Sets the angular velocity (rad/s) the Brinkman penalty enforces about
+    /// the body pivot, so the solid velocity field is
+    /// `v_centre + ω × (x - pivot)`. Does nothing when no [`Brinkman3D`]
+    /// penalty is configured.
+    pub fn set_body_angular_velocity(&mut self, angular_velocity: [f64; 3]) {
+        if let Some(brinkman) = self.config.brinkman.as_mut() {
+            brinkman.solid_angular_velocity = angular_velocity;
+        }
+    }
+
+    /// Sets the point about which the penalty torque and the body's rotation
+    /// are measured (the body centre), in metres.
     pub fn set_body_pivot(&mut self, pivot: [f64; 3]) {
         self.body_pivot = pivot;
+        if let Some(brinkman) = self.config.brinkman.as_mut() {
+            brinkman.solid_pivot = pivot;
+        }
     }
 
     /// Angular momentum `∫ ρ (x × v) dV` of the velocity field about the body
@@ -811,6 +873,7 @@ impl IncompressibleFlow3D {
         let nu = self.config.kinematic_viscosity;
         let rho = self.config.density;
         let body_force = self.config.body_force;
+        let pivot = self.body_pivot;
         let centre = momentum3d::cell_bounds(bounds);
 
         if let Some(body) = body
@@ -1097,7 +1160,16 @@ impl IncompressibleFlow3D {
                 }
             }
         }
+        let moment_before_enforce =
+            balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
         momentum3d::enforce_velocity_bounds(&mut u_new, &mut v_new, &mut w_new, &grid, bounds);
+        let moment_after_enforce =
+            balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
+        let enforcement_angular = [
+            rho * (moment_after_enforce[0] - moment_before_enforce[0]),
+            rho * (moment_after_enforce[1] - moment_before_enforce[1]),
+            rho * (moment_after_enforce[2] - moment_before_enforce[2]),
+        ];
 
         let projected = FaceVector3D {
             x: u_new.clone(),
@@ -1161,6 +1233,58 @@ impl IncompressibleFlow3D {
             drag,
         };
 
+        let sum_angular = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+            [x[0] + y[0] + z[0], x[1] + y[1] + z[1], x[2] + y[2] + z[2]]
+        };
+        let scale_angular =
+            |v: [f64; 3], factor: f64| [v[0] * factor, v[1] * factor, v[2] * factor];
+        let angular_advective = sum_angular(
+            balance3d::angular_x_range(&adv_u, &grid, iu0, iu1, pivot),
+            balance3d::angular_y_range(&adv_v, &grid, jv0, jv1, pivot),
+            balance3d::angular_z_range(&adv_w, &grid, kw0, kw1, pivot),
+        );
+        let angular_viscous = sum_angular(
+            balance3d::angular_x_range(&lap_u, &grid, iu0, iu1, pivot),
+            balance3d::angular_y_range(&lap_v, &grid, jv0, jv1, pivot),
+            balance3d::angular_z_range(&lap_w, &grid, kw0, kw1, pivot),
+        );
+        let angular_pressure = sum_angular(
+            balance3d::angular_x_range(&applied_gradient.x, &grid, iu0, iu1, pivot),
+            balance3d::angular_y_range(&applied_gradient.y, &grid, jv0, jv1, pivot),
+            balance3d::angular_z_range(&applied_gradient.z, &grid, kw0, kw1, pivot),
+        );
+        let angular_body = sum_angular(
+            scale_angular(
+                balance3d::angular_x_count(&grid, iu0, iu1, pivot),
+                rho * dt * body_force[0],
+            ),
+            scale_angular(
+                balance3d::angular_y_count(&grid, jv0, jv1, pivot),
+                rho * dt * body_force[1],
+            ),
+            scale_angular(
+                balance3d::angular_z_count(&grid, kw0, kw1, pivot),
+                rho * dt * body_force[2],
+            ),
+        );
+        let angular_buoyancy = sum_angular(
+            balance3d::angular_x_range(&buoy_u, &grid, iu0, iu1, pivot),
+            balance3d::angular_y_range(&buoy_v, &grid, jv0, jv1, pivot),
+            balance3d::angular_z_range(&buoy_w, &grid, kw0, kw1, pivot),
+        );
+        let (angular_inflow, angular_outflow) =
+            boundary_angular_flux(&projected, &grid, bounds, pivot, rho, dt);
+        let angular_impulse = FlowAngularImpulse3D {
+            advective: scale_angular(angular_advective, rho * dt),
+            viscous: scale_angular(angular_viscous, rho * dt * nu),
+            pressure: scale_angular(angular_pressure, -rho * dt),
+            body: angular_body,
+            buoyancy: scale_angular(angular_buoyancy, rho * dt),
+            inflow: angular_inflow,
+            outflow: angular_outflow,
+            enforcement: enforcement_angular,
+        };
+
         let (inflow, outflow) = boundary_momentum_flux(&projected, &grid, rho, dt);
         let courant = self.courant(&u_pred, &v_pred, &w_pred, dt, cfl);
         let max_speed = FaceVector3D {
@@ -1193,6 +1317,7 @@ impl IncompressibleFlow3D {
             slip_speed,
             penalty_torque,
             impulse,
+            angular_impulse,
             inflow,
             outflow,
         })
@@ -1346,6 +1471,172 @@ fn boundary_momentum_flux(
                 outflow[2] += front_flux;
             } else {
                 inflow[2] += front_flux;
+            }
+        }
+    }
+    (inflow, outflow)
+}
+
+/// Signed angular momentum crossing the domain boundary over `dt`, about
+/// `pivot`: `(inflow, outflow)` in kg·m²/s. Uses the same normal flux
+/// convention as [`boundary_momentum_flux`], with the tangential velocity
+/// interpolated to the boundary face.
+fn boundary_angular_flux(
+    velocity: &FaceVector3D,
+    grid: &Grid3D,
+    bounds: FlowBounds3D,
+    pivot: [f64; 3],
+    density: f64,
+    dt: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+    let [x0, y0, z0] = grid.origin();
+    let area_x = grid.face_area_x() * dt;
+    let area_y = grid.face_area_y() * dt;
+    let area_z = grid.face_area_z() * dt;
+    let mut inflow = [0.0; 3];
+    let mut outflow = [0.0; 3];
+    let mut book = |lever: [f64; 3], v: [f64; 3], vn: f64, area: f64| {
+        let angular = [
+            lever[1] * v[2] - lever[2] * v[1],
+            lever[2] * v[0] - lever[0] * v[2],
+            lever[0] * v[1] - lever[1] * v[0],
+        ];
+        let flux = [
+            density * angular[0] * vn * area,
+            density * angular[1] * vn * area,
+            density * angular[2] * vn * area,
+        ];
+        if vn > 0.0 {
+            for k in 0..3 {
+                outflow[k] += flux[k];
+            }
+        } else {
+            for k in 0..3 {
+                inflow[k] -= flux[k];
+            }
+        }
+    };
+    for k in 0..nz {
+        let z = z0 + (k as f64 + 0.5) * grid.dz();
+        for j in 0..ny {
+            let y = y0 + (j as f64 + 0.5) * grid.dy();
+            let u_left = velocity.x.value(0, j as isize, k as isize);
+            let v_left = 0.5
+                * (velocity.y.value(0, j as isize, k as isize)
+                    + velocity.y.value(0, j as isize + 1, k as isize));
+            let w_left = 0.5
+                * (velocity.z.value(0, j as isize, k as isize)
+                    + velocity.z.value(0, j as isize, k as isize + 1));
+            if bounds.left != FlowBc3D::Periodic {
+                book(
+                    [x0 - pivot[0], y - pivot[1], z - pivot[2]],
+                    [u_left, v_left, w_left],
+                    -u_left,
+                    area_x,
+                );
+            }
+            let u_right = velocity.x.value(nx as isize, j as isize, k as isize);
+            let v_right = 0.5
+                * (velocity.y.value(nx as isize - 1, j as isize, k as isize)
+                    + velocity
+                        .y
+                        .value(nx as isize - 1, j as isize + 1, k as isize));
+            let w_right = 0.5
+                * (velocity.z.value(nx as isize - 1, j as isize, k as isize)
+                    + velocity
+                        .z
+                        .value(nx as isize - 1, j as isize, k as isize + 1));
+            let x = x0 + nx as f64 * grid.dx();
+            if bounds.right != FlowBc3D::Periodic {
+                book(
+                    [x - pivot[0], y - pivot[1], z - pivot[2]],
+                    [u_right, v_right, w_right],
+                    u_right,
+                    area_x,
+                );
+            }
+        }
+    }
+    for k in 0..nz {
+        let z = z0 + (k as f64 + 0.5) * grid.dz();
+        for i in 0..nx {
+            let x = x0 + (i as f64 + 0.5) * grid.dx();
+            let v_bottom = velocity.y.value(i as isize, 0, k as isize);
+            let u_bottom = 0.5
+                * (velocity.x.value(i as isize, 0, k as isize)
+                    + velocity.x.value(i as isize + 1, 0, k as isize));
+            let w_bottom = 0.5
+                * (velocity.z.value(i as isize, 0, k as isize)
+                    + velocity.z.value(i as isize, 0, k as isize + 1));
+            if bounds.bottom != FlowBc3D::Periodic {
+                book(
+                    [x - pivot[0], y0 - pivot[1], z - pivot[2]],
+                    [u_bottom, v_bottom, w_bottom],
+                    -v_bottom,
+                    area_y,
+                );
+            }
+            let v_top = velocity.y.value(i as isize, ny as isize, k as isize);
+            let u_top = 0.5
+                * (velocity.x.value(i as isize, ny as isize - 1, k as isize)
+                    + velocity
+                        .x
+                        .value(i as isize + 1, ny as isize - 1, k as isize));
+            let w_top = 0.5
+                * (velocity.z.value(i as isize, ny as isize - 1, k as isize)
+                    + velocity
+                        .z
+                        .value(i as isize, ny as isize - 1, k as isize + 1));
+            let y = y0 + ny as f64 * grid.dy();
+            if bounds.top != FlowBc3D::Periodic {
+                book(
+                    [x - pivot[0], y - pivot[1], z - pivot[2]],
+                    [u_top, v_top, w_top],
+                    v_top,
+                    area_y,
+                );
+            }
+        }
+    }
+    for j in 0..ny {
+        let y = y0 + (j as f64 + 0.5) * grid.dy();
+        for i in 0..nx {
+            let x = x0 + (i as f64 + 0.5) * grid.dx();
+            let w_back = velocity.z.value(i as isize, j as isize, 0);
+            let u_back = 0.5
+                * (velocity.x.value(i as isize, j as isize, 0)
+                    + velocity.x.value(i as isize + 1, j as isize, 0));
+            let v_back = 0.5
+                * (velocity.y.value(i as isize, j as isize, 0)
+                    + velocity.y.value(i as isize, j as isize + 1, 0));
+            if bounds.back != FlowBc3D::Periodic {
+                book(
+                    [x - pivot[0], y - pivot[1], z0 - pivot[2]],
+                    [u_back, v_back, w_back],
+                    -w_back,
+                    area_z,
+                );
+            }
+            let w_front = velocity.z.value(i as isize, j as isize, nz as isize);
+            let u_front = 0.5
+                * (velocity.x.value(i as isize, j as isize, nz as isize - 1)
+                    + velocity
+                        .x
+                        .value(i as isize + 1, j as isize, nz as isize - 1));
+            let v_front = 0.5
+                * (velocity.y.value(i as isize, j as isize, nz as isize - 1)
+                    + velocity
+                        .y
+                        .value(i as isize, j as isize + 1, nz as isize - 1));
+            let z = z0 + nz as f64 * grid.dz();
+            if bounds.front != FlowBc3D::Periodic {
+                book(
+                    [x - pivot[0], y - pivot[1], z - pivot[2]],
+                    [u_front, v_front, w_front],
+                    w_front,
+                    area_z,
+                );
             }
         }
     }
@@ -1517,6 +1808,162 @@ mod balance3d {
         }
         [sum_x.value(), sum_y.value(), sum_z.value()]
     }
+
+    /// Angular-weighted sum of an `x`-face field about `pivot`, with levers
+    /// `(0, z - z_p, -(y - y_p))` and the same face weights and range as
+    /// [`weighted_x_range`].
+    pub(super) fn angular_x_range(
+        field: &Scalar3D,
+        grid: &Grid3D,
+        i0: usize,
+        i1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_x_with(grid, i0, i1, pivot, |i, j, k| {
+            field.value(i as isize, j as isize, k as isize)
+        })
+    }
+
+    /// Lever sum `Σ w · lever` for a uniform `x`-face value over `i0..=i1`.
+    pub(super) fn angular_x_count(
+        grid: &Grid3D,
+        i0: usize,
+        i1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_x_with(grid, i0, i1, pivot, |_, _, _| 1.0)
+    }
+
+    fn angular_x_with(
+        grid: &Grid3D,
+        i0: usize,
+        i1: usize,
+        pivot: [f64; 3],
+        mut value_at: impl FnMut(usize, usize, usize) -> f64,
+    ) -> [f64; 3] {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let volume = grid.volume();
+        let [_, y0, z0] = grid.origin();
+        let mut sum_y = KahanSum::new();
+        let mut sum_z = KahanSum::new();
+        for k in 0..nz {
+            let rz = z0 + (k as f64 + 0.5) * grid.dz() - pivot[2];
+            for j in 0..ny {
+                let ry = y0 + (j as f64 + 0.5) * grid.dy() - pivot[1];
+                for i in i0..=i1 {
+                    let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+                    let value = value_at(i, j, k);
+                    sum_y.add(weight * volume * rz * value);
+                    sum_z.add(-weight * volume * ry * value);
+                }
+            }
+        }
+        [0.0, sum_y.value(), sum_z.value()]
+    }
+
+    /// Angular-weighted sum of a `y`-face field about `pivot`, with levers
+    /// `(-(z - z_p), 0, x - x_p)` and the same face weights and range as
+    /// [`weighted_y_range`].
+    pub(super) fn angular_y_range(
+        field: &Scalar3D,
+        grid: &Grid3D,
+        j0: usize,
+        j1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_y_with(grid, j0, j1, pivot, |i, j, k| {
+            field.value(i as isize, j as isize, k as isize)
+        })
+    }
+
+    /// Lever sum `Σ w · lever` for a uniform `y`-face value over `j0..=j1`.
+    pub(super) fn angular_y_count(
+        grid: &Grid3D,
+        j0: usize,
+        j1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_y_with(grid, j0, j1, pivot, |_, _, _| 1.0)
+    }
+
+    fn angular_y_with(
+        grid: &Grid3D,
+        j0: usize,
+        j1: usize,
+        pivot: [f64; 3],
+        mut value_at: impl FnMut(usize, usize, usize) -> f64,
+    ) -> [f64; 3] {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let volume = grid.volume();
+        let [x0, _, z0] = grid.origin();
+        let mut sum_x = KahanSum::new();
+        let mut sum_z = KahanSum::new();
+        for k in 0..nz {
+            let rz = z0 + (k as f64 + 0.5) * grid.dz() - pivot[2];
+            for j in j0..=j1 {
+                let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+                for i in 0..nx {
+                    let rx = x0 + (i as f64 + 0.5) * grid.dx() - pivot[0];
+                    let value = value_at(i, j, k);
+                    sum_x.add(-weight * volume * rz * value);
+                    sum_z.add(weight * volume * rx * value);
+                }
+            }
+        }
+        [sum_x.value(), 0.0, sum_z.value()]
+    }
+
+    /// Angular-weighted sum of a `z`-face field about `pivot`, with levers
+    /// `(y - y_p, -(x - x_p), 0)` and the same face weights and range as
+    /// [`weighted_z_range`].
+    pub(super) fn angular_z_range(
+        field: &Scalar3D,
+        grid: &Grid3D,
+        k0: usize,
+        k1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_z_with(grid, k0, k1, pivot, |i, j, k| {
+            field.value(i as isize, j as isize, k as isize)
+        })
+    }
+
+    /// Lever sum `Σ w · lever` for a uniform `z`-face value over `k0..=k1`.
+    pub(super) fn angular_z_count(
+        grid: &Grid3D,
+        k0: usize,
+        k1: usize,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        angular_z_with(grid, k0, k1, pivot, |_, _, _| 1.0)
+    }
+
+    fn angular_z_with(
+        grid: &Grid3D,
+        k0: usize,
+        k1: usize,
+        pivot: [f64; 3],
+        mut value_at: impl FnMut(usize, usize, usize) -> f64,
+    ) -> [f64; 3] {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let volume = grid.volume();
+        let [x0, y0, _] = grid.origin();
+        let mut sum_x = KahanSum::new();
+        let mut sum_y = KahanSum::new();
+        for k in k0..=k1 {
+            let weight = if k == 0 || k == nz { 0.5 } else { 1.0 };
+            for j in 0..ny {
+                let ry = y0 + (j as f64 + 0.5) * grid.dy() - pivot[1];
+                for i in 0..nx {
+                    let rx = x0 + (i as f64 + 0.5) * grid.dx() - pivot[0];
+                    let value = value_at(i, j, k);
+                    sum_x.add(weight * volume * ry * value);
+                    sum_y.add(-weight * volume * rx * value);
+                }
+            }
+        }
+        [sum_x.value(), sum_y.value(), 0.0]
+    }
 }
 
 /// Immersed no-slip by Brinkman penalization in 3D.
@@ -1597,38 +2044,46 @@ mod brinkman3d {
         dt: f64,
     ) {
         let decay = brinkman.decay(dt);
-        let (us, vs, ws) = (
-            brinkman.solid_velocity[0],
-            brinkman.solid_velocity[1],
-            brinkman.solid_velocity[2],
-        );
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let [x0, y0, z0] = grid.origin();
         for k in 0..nz {
+            let z = z0 + (k as f64 + 0.5) * grid.dz();
             for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
                 for i in 0..=nx {
                     if mask.u_at(grid, i, j, k) {
+                        let x = x0 + i as f64 * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[0];
                         let old = u.value(i as isize, j as isize, k as isize);
-                        u.set(i, j, k, [us + (old - us) * decay]);
+                        u.set(i, j, k, [target + (old - target) * decay]);
                     }
                 }
             }
         }
         for k in 0..nz {
+            let z = z0 + (k as f64 + 0.5) * grid.dz();
             for j in 0..=ny {
+                let y = y0 + j as f64 * grid.dy();
                 for i in 0..nx {
                     if mask.v_at(grid, i, j, k) {
+                        let x = x0 + (i as f64 + 0.5) * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[1];
                         let old = v.value(i as isize, j as isize, k as isize);
-                        v.set(i, j, k, [vs + (old - vs) * decay]);
+                        v.set(i, j, k, [target + (old - target) * decay]);
                     }
                 }
             }
         }
         for k in 0..=nz {
+            let z = z0 + k as f64 * grid.dz();
             for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
                 for i in 0..nx {
                     if mask.w_at(grid, i, j, k) {
+                        let x = x0 + (i as f64 + 0.5) * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[2];
                         let old = w.value(i as isize, j as isize, k as isize);
-                        w.set(i, j, k, [ws + (old - ws) * decay]);
+                        w.set(i, j, k, [target + (old - target) * decay]);
                     }
                 }
             }
