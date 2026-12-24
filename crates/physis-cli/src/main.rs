@@ -48,8 +48,14 @@ enum Command {
         grid: Option<usize>,
         /// Decompose the 2D thermal grid into BX by BY square bricks and step
         /// it with the tiled schedule
-        #[arg(long, num_args = 2, value_names = ["BX", "BY"])]
+        #[arg(long, num_args = 2, value_names = ["BX", "BY"], conflicts_with = "amr")]
         tiles: Option<Vec<usize>>,
+        /// Run the 2D conduction thermal path with adaptive brick refinement
+        #[arg(long, conflicts_with = "tiles")]
+        amr: bool,
+        /// Finest level `--amr` may split a brick to
+        #[arg(long, requires = "amr")]
+        amr_max_level: Option<u8>,
         /// Run the MPM path (automatic when a `SoftBody` is declared)
         #[arg(long)]
         mpm: bool,
@@ -68,21 +74,45 @@ fn main() -> ExitCode {
             backend,
             grid,
             tiles,
+            amr,
+            amr_max_level,
             mpm,
-        } => run(file, *steps, *json, *backend, *grid, tiles.as_deref(), *mpm),
+        } => run(
+            file,
+            RunOptions {
+                steps: *steps,
+                json: *json,
+                backend: *backend,
+                grid: *grid,
+                tiles: tiles.clone(),
+                amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
+                mpm: *mpm,
+            },
+        ),
     };
     ExitCode::from(status)
 }
 
-fn run(
-    path: &Path,
+struct RunOptions {
     steps: Option<u32>,
     json: bool,
     backend: BackendRequest,
     grid: Option<usize>,
-    tiles: Option<&[usize]>,
+    tiles: Option<Vec<usize>>,
+    amr_max_level: Option<u8>,
     mpm: bool,
-) -> u8 {
+}
+
+fn run(path: &Path, options: RunOptions) -> u8 {
+    let RunOptions {
+        steps,
+        json,
+        backend,
+        grid,
+        tiles,
+        amr_max_level,
+        mpm,
+    } = options;
     let started = Instant::now();
     let source = match read_source(path) {
         Ok(source) => source,
@@ -138,8 +168,11 @@ fn run(
         eprintln!("note: {note}");
     }
 
-    if let Some(tiles) = tiles {
+    if let Some(tiles) = tiles.as_deref() {
         return run_tiled(&config, tiles, steps, json, backend, started);
+    }
+    if let Some(max_level) = amr_max_level {
+        return run_amr(&config, max_level, steps, json, backend, started);
     }
 
     // The GPU backend implements the thermal, coupled thermal–flow,
@@ -300,6 +333,57 @@ fn run_tiled(
         println!(
             "{}",
             simulate::TiledReport {
+                outcome: &outcome,
+                config: thermal,
+            }
+        );
+    }
+    0
+}
+
+/// Runs a lowered configuration with adaptive brick refinement.
+///
+/// Like `--tiles`, the adaptive driver only carries the 2D conduction thermal
+/// model; every other lowering (coupled flow, 3D, reaction) is rejected with
+/// exit code 2 instead of being silently stepped on the dense grid.
+fn run_amr(
+    config: &lower::Config,
+    max_level: u8,
+    steps: Option<u32>,
+    json: bool,
+    backend: BackendRequest,
+    started: Instant,
+) -> u8 {
+    let thermal = match config {
+        lower::Config::Thermal(thermal) => thermal,
+        other => {
+            eprintln!(
+                "error: --amr only supports the 2D conduction thermal path; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            return 2;
+        }
+    };
+    if backend == BackendRequest::Gpu {
+        eprintln!("note: --amr steps on the CPU adaptive path; the GPU backend is not used");
+    }
+
+    let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    outcome.elapsed = started.elapsed();
+
+    if json {
+        print!("{}", simulate::amr_to_json(&outcome, thermal));
+    } else {
+        println!(
+            "{}",
+            simulate::AmrReport {
                 outcome: &outcome,
                 config: thermal,
             }
