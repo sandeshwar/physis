@@ -32,6 +32,10 @@
 //!   ([`Buoyancy3D`]).
 //! - **Immersed no-slip** is a Brinkman drag over a [`Region3D`] ([`Brinkman3D`]);
 //!   the residual slip decays linearly with the penalty time.
+//! - **Rigid-body translation** is a [`RigidBody3D`] driven by the face-weighted
+//!   Brinkman reaction and the sphere's weight, re-rasterising its [`Region3D`]
+//!   each step ([`Flow3DBody`]). Rotation is not integrated in 3D; the penalty
+//!   torque is measured and reported.
 //! - **Stability** clamps `dt` to the 3D [`CflControl3D`] limit, the same
 //!   advection-plus-diffusion bound the scalar transport uses, with `ν` as the
 //!   diffusivity.
@@ -53,6 +57,14 @@ use crate::field3d::{FaceVector3D, Scalar3D};
 use crate::flux::AdvectionScheme;
 use crate::grid3d::{Grid3D, Region3D};
 use crate::material::Material;
+
+#[path = "flow3d_body.rs"]
+mod body;
+
+pub use body::{
+    BodyError3D, BodyStep3D, Flow3DBody, Flow3DBodyError, Flow3DBodyRun, Flow3DBodyStep,
+    RigidBody3D,
+};
 
 /// Boundary condition on one side of the flow domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,6 +533,11 @@ pub struct FlowStep3D {
     pub max_speed: f64,
     /// Effective slip speed on the body faces in m/s (0 without a body).
     pub slip_speed: f64,
+    /// Angular impulse the Brinkman penalty transferred to the fluid about the
+    /// configured body pivot, in kg·m²/s. Its reaction, `-penalty_torque / dt`,
+    /// is the torque the fluid exerts on the body. Rotation is not integrated
+    /// in 3D; this is reported so the coupling can be audited.
+    pub penalty_torque: [f64; 3],
     /// Per-term impulse budget for this step.
     pub impulse: FlowImpulse3D,
     /// Momentum carried into the domain over the step.
@@ -569,6 +586,7 @@ pub struct IncompressibleFlow3D {
     velocity: FaceVector3D,
     pressure: Scalar3D,
     time: f64,
+    body_pivot: [f64; 3],
 }
 
 impl IncompressibleFlow3D {
@@ -593,6 +611,7 @@ impl IncompressibleFlow3D {
             velocity,
             pressure,
             time: 0.0,
+            body_pivot: [0.0; 3],
         })
     }
 
@@ -624,6 +643,37 @@ impl IncompressibleFlow3D {
     /// Total momentum `∫ ρ v dV` in kg·m/s.
     pub fn momentum(&self) -> [f64; 3] {
         balance3d::momentum(&self.velocity, &self.grid, self.config.density)
+    }
+
+    /// Sets the velocity the Brinkman penalty enforces on the immersed body.
+    ///
+    /// The no-slip condition is applied toward this velocity, not zero, so a
+    /// translating body drags the fluid with it. Does nothing when no
+    /// [`Brinkman3D`] penalty is configured.
+    pub fn set_body_velocity(&mut self, velocity: [f64; 3]) {
+        if let Some(brinkman) = self.config.brinkman.as_mut() {
+            brinkman.solid_velocity = velocity;
+        }
+    }
+
+    /// Sets the point about which the penalty torque is measured (the body
+    /// centre), in metres.
+    pub fn set_body_pivot(&mut self, pivot: [f64; 3]) {
+        self.body_pivot = pivot;
+    }
+
+    /// Angular momentum `∫ ρ (x × v) dV` of the velocity field about the body
+    /// pivot, in kg·m²/s.
+    pub fn angular_momentum(&self) -> [f64; 3] {
+        let [lx, ly, lz] = balance3d::angular_momentum(
+            &self.velocity.x,
+            &self.velocity.y,
+            &self.velocity.z,
+            &self.grid,
+            self.body_pivot,
+        );
+        let rho = self.config.density;
+        [rho * lx, rho * ly, rho * lz]
     }
 
     /// Fills the face velocity from a function of the face-centre position.
@@ -890,9 +940,12 @@ impl IncompressibleFlow3D {
         }
 
         let mut drag = [0.0; 3];
+        let mut penalty_torque = [0.0; 3];
         if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
             for _ in 0..brinkman.passes.max(1) {
                 let before = self.weighted_velocity(&u_pred, &v_pred, &w_pred);
+                let before_moment =
+                    balance3d::angular_momentum(&u_pred, &v_pred, &w_pred, &grid, self.body_pivot);
                 brinkman3d::penalize(
                     &mut u_pred,
                     &mut v_pred,
@@ -903,8 +956,11 @@ impl IncompressibleFlow3D {
                     dt,
                 );
                 let after = self.weighted_velocity(&u_pred, &v_pred, &w_pred);
+                let after_moment =
+                    balance3d::angular_momentum(&u_pred, &v_pred, &w_pred, &grid, self.body_pivot);
                 for k in 0..3 {
                     drag[k] += rho * (after[k] - before[k]);
+                    penalty_torque[k] += rho * (after_moment[k] - before_moment[k]);
                 }
             }
         }
@@ -1076,32 +1132,31 @@ impl IncompressibleFlow3D {
         }
         physical_pressure.set_bounds(centre);
 
-        let domain_volume = grid.volume() * grid.cell_count() as f64;
         let impulse = FlowImpulse3D {
             advective: [
-                rho * dt * balance3d::weighted_x(&adv_u, &grid),
-                rho * dt * balance3d::weighted_y(&adv_v, &grid),
-                rho * dt * balance3d::weighted_z(&adv_w, &grid),
+                rho * dt * balance3d::weighted_x_range(&adv_u, &grid, iu0, iu1),
+                rho * dt * balance3d::weighted_y_range(&adv_v, &grid, jv0, jv1),
+                rho * dt * balance3d::weighted_z_range(&adv_w, &grid, kw0, kw1),
             ],
             viscous: [
-                rho * dt * nu * balance3d::weighted_x(&lap_u, &grid),
-                rho * dt * nu * balance3d::weighted_y(&lap_v, &grid),
-                rho * dt * nu * balance3d::weighted_z(&lap_w, &grid),
+                rho * dt * nu * balance3d::weighted_x_range(&lap_u, &grid, iu0, iu1),
+                rho * dt * nu * balance3d::weighted_y_range(&lap_v, &grid, jv0, jv1),
+                rho * dt * nu * balance3d::weighted_z_range(&lap_w, &grid, kw0, kw1),
             ],
             pressure: [
-                -rho * dt * balance3d::weighted_x(&applied_gradient.x, &grid),
-                -rho * dt * balance3d::weighted_y(&applied_gradient.y, &grid),
-                -rho * dt * balance3d::weighted_z(&applied_gradient.z, &grid),
+                -rho * dt * balance3d::weighted_x_range(&applied_gradient.x, &grid, iu0, iu1),
+                -rho * dt * balance3d::weighted_y_range(&applied_gradient.y, &grid, jv0, jv1),
+                -rho * dt * balance3d::weighted_z_range(&applied_gradient.z, &grid, kw0, kw1),
             ],
             body: [
-                rho * dt * body_force[0] * domain_volume,
-                rho * dt * body_force[1] * domain_volume,
-                rho * dt * body_force[2] * domain_volume,
+                rho * dt * body_force[0] * balance3d::count_x(&grid, iu0, iu1),
+                rho * dt * body_force[1] * balance3d::count_y(&grid, jv0, jv1),
+                rho * dt * body_force[2] * balance3d::count_z(&grid, kw0, kw1),
             ],
             buoyancy: [
-                rho * dt * balance3d::weighted_x(&buoy_u, &grid),
-                rho * dt * balance3d::weighted_y(&buoy_v, &grid),
-                rho * dt * balance3d::weighted_z(&buoy_w, &grid),
+                rho * dt * balance3d::weighted_x_range(&buoy_u, &grid, iu0, iu1),
+                rho * dt * balance3d::weighted_y_range(&buoy_v, &grid, jv0, jv1),
+                rho * dt * balance3d::weighted_z_range(&buoy_w, &grid, kw0, kw1),
             ],
             drag,
         };
@@ -1136,6 +1191,7 @@ impl IncompressibleFlow3D {
             courant,
             max_speed,
             slip_speed,
+            penalty_torque,
             impulse,
             inflow,
             outflow,
@@ -1302,15 +1358,16 @@ mod balance3d {
     use crate::grid3d::Grid3D;
     use crate::kahan::KahanSum;
 
-    /// Face-weighted sum `Σ w · value` along `x`, `w = volume` inside and half
-    /// a volume on the two boundary faces.
-    pub(super) fn weighted_x(field: &Scalar3D, grid: &Grid3D) -> f64 {
+    /// Face-weighted sum `Σ w · value` along `x` restricted to the faces
+    /// `i0..=i1` the momentum update actually evolved. Pinned wall faces carry
+    /// no momentum and must not be charged to the budget.
+    pub(super) fn weighted_x_range(field: &Scalar3D, grid: &Grid3D, i0: usize, i1: usize) -> f64 {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         let volume = grid.volume();
         let mut sum = KahanSum::new();
         for k in 0..nz {
             for j in 0..ny {
-                for i in 0..=nx {
+                for i in i0..=i1 {
                     let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
                     sum.add(weight * volume * field.value(i as isize, j as isize, k as isize));
                 }
@@ -1319,13 +1376,13 @@ mod balance3d {
         sum.value()
     }
 
-    /// Face-weighted sum `Σ w · value` along `y`.
-    pub(super) fn weighted_y(field: &Scalar3D, grid: &Grid3D) -> f64 {
+    /// Face-weighted sum `Σ w · value` along `y` restricted to `j0..=j1`.
+    pub(super) fn weighted_y_range(field: &Scalar3D, grid: &Grid3D, j0: usize, j1: usize) -> f64 {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         let volume = grid.volume();
         let mut sum = KahanSum::new();
         for k in 0..nz {
-            for j in 0..=ny {
+            for j in j0..=j1 {
                 for i in 0..nx {
                     let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
                     sum.add(weight * volume * field.value(i as isize, j as isize, k as isize));
@@ -1335,12 +1392,12 @@ mod balance3d {
         sum.value()
     }
 
-    /// Face-weighted sum `Σ w · value` along `z`.
-    pub(super) fn weighted_z(field: &Scalar3D, grid: &Grid3D) -> f64 {
+    /// Face-weighted sum `Σ w · value` along `z` restricted to `k0..=k1`.
+    pub(super) fn weighted_z_range(field: &Scalar3D, grid: &Grid3D, k0: usize, k1: usize) -> f64 {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         let volume = grid.volume();
         let mut sum = KahanSum::new();
-        for k in 0..=nz {
+        for k in k0..=k1 {
             for j in 0..ny {
                 for i in 0..nx {
                     let weight = if k == 0 || k == nz { 0.5 } else { 1.0 };
@@ -1351,6 +1408,50 @@ mod balance3d {
         sum.value()
     }
 
+    /// Face-weighted sum `Σ w · value` along `x`, `w = volume` inside and half
+    /// a volume on the two boundary faces.
+    pub(super) fn weighted_x(field: &Scalar3D, grid: &Grid3D) -> f64 {
+        weighted_x_range(field, grid, 0, grid.nx())
+    }
+
+    /// Face-weighted sum `Σ w · value` along `y`.
+    pub(super) fn weighted_y(field: &Scalar3D, grid: &Grid3D) -> f64 {
+        weighted_y_range(field, grid, 0, grid.ny())
+    }
+
+    /// Face-weighted sum `Σ w · value` along `z`.
+    pub(super) fn weighted_z(field: &Scalar3D, grid: &Grid3D) -> f64 {
+        weighted_z_range(field, grid, 0, grid.nz())
+    }
+
+    /// Weighted face count along `x` for the faces `i0..=i1`, in units of the
+    /// cell volume: the discrete momentum an acceleration on those faces adds.
+    pub(super) fn count_x(grid: &Grid3D, i0: usize, i1: usize) -> f64 {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let count: f64 = (i0..=i1)
+            .map(|i| if i == 0 || i == nx { 0.5 } else { 1.0 })
+            .sum();
+        count * (ny * nz) as f64 * grid.volume()
+    }
+
+    /// Weighted face count along `y` for the faces `j0..=j1`.
+    pub(super) fn count_y(grid: &Grid3D, j0: usize, j1: usize) -> f64 {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let count: f64 = (j0..=j1)
+            .map(|j| if j == 0 || j == ny { 0.5 } else { 1.0 })
+            .sum();
+        count * (nx * nz) as f64 * grid.volume()
+    }
+
+    /// Weighted face count along `z` for the faces `k0..=k1`.
+    pub(super) fn count_z(grid: &Grid3D, k0: usize, k1: usize) -> f64 {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let count: f64 = (k0..=k1)
+            .map(|k| if k == 0 || k == nz { 0.5 } else { 1.0 })
+            .sum();
+        count * (nx * ny) as f64 * grid.volume()
+    }
+
     /// Total momentum vector `∫ ρ v dV` from the staggered face velocities.
     pub(super) fn momentum(velocity: &FaceVector3D, grid: &Grid3D, density: f64) -> [f64; 3] {
         [
@@ -1358,6 +1459,63 @@ mod balance3d {
             density * weighted_y(&velocity.y, grid),
             density * weighted_z(&velocity.z, grid),
         ]
+    }
+
+    /// Face-weighted angular momentum `∫ (x - pivot) × v dV` from the staggered
+    /// face velocities, in the same half-volume convention as [`weighted_x`].
+    pub(super) fn angular_momentum(
+        u: &Scalar3D,
+        v: &Scalar3D,
+        w: &Scalar3D,
+        grid: &Grid3D,
+        pivot: [f64; 3],
+    ) -> [f64; 3] {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let volume = grid.volume();
+        let [x0, y0, z0] = grid.origin();
+        let mut sum_x = KahanSum::new();
+        let mut sum_y = KahanSum::new();
+        let mut sum_z = KahanSum::new();
+        for k in 0..nz {
+            for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
+                let z = z0 + (k as f64 + 0.5) * grid.dz();
+                let (ry, rz) = (y - pivot[1], z - pivot[2]);
+                for i in 0..=nx {
+                    let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+                    let velocity = u.value(i as isize, j as isize, k as isize);
+                    sum_y.add(weight * volume * rz * velocity);
+                    sum_z.add(-weight * volume * ry * velocity);
+                }
+            }
+        }
+        for k in 0..nz {
+            let z = z0 + (k as f64 + 0.5) * grid.dz();
+            let rz = z - pivot[2];
+            for j in 0..=ny {
+                let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+                for i in 0..nx {
+                    let x = x0 + (i as f64 + 0.5) * grid.dx();
+                    let velocity = v.value(i as isize, j as isize, k as isize);
+                    sum_x.add(-weight * volume * rz * velocity);
+                    sum_z.add(weight * volume * (x - pivot[0]) * velocity);
+                }
+            }
+        }
+        for k in 0..=nz {
+            let weight = if k == 0 || k == nz { 0.5 } else { 1.0 };
+            for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
+                let ry = y - pivot[1];
+                for i in 0..nx {
+                    let x = x0 + (i as f64 + 0.5) * grid.dx();
+                    let velocity = w.value(i as isize, j as isize, k as isize);
+                    sum_x.add(weight * volume * ry * velocity);
+                    sum_y.add(-weight * volume * (x - pivot[0]) * velocity);
+                }
+            }
+        }
+        [sum_x.value(), sum_y.value(), sum_z.value()]
     }
 }
 
