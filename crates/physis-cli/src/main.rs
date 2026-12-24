@@ -142,18 +142,27 @@ fn run(
         return run_tiled(&config, tiles, steps, json, backend, started);
     }
 
-    // The GPU backend implements the thermal and coupled thermal–flow steps.
-    // Reaction runs keep the CPU solver, so an explicit `--backend gpu` says so
-    // instead of quietly running something else.
+    // The GPU backend implements the thermal, coupled thermal–flow and
+    // reaction-diffusion steps. A reaction run whose grid is below the device
+    // threshold (or whose wall needs a Dirichlet face) stays on the host and
+    // says why, without requiring an adapter.
     let resolution = match (&config, backend) {
-        (lower::Config::Reaction(_), BackendRequest::Gpu) => {
-            eprintln!(
-                "note: the GPU backend covers the thermal step only; \
-                 the reaction solve continues on the CPU backend"
-            );
-            Resolution::Cpu { note: None }
+        (lower::Config::Reaction(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
+        (lower::Config::Reaction(reaction), _) => {
+            if gpu::reaction_uses_device(reaction) {
+                match backend::resolve(backend, physis_gpu::Device::new) {
+                    Ok(resolution) => resolution,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                }
+            } else {
+                Resolution::Cpu {
+                    note: Some(gpu::reaction_note(reaction)),
+                }
+            }
         }
-        (lower::Config::Reaction(_), _) => Resolution::Cpu { note: None },
         (lower::Config::Thermal3D(_), BackendRequest::Gpu) => {
             eprintln!(
                 "note: there is no 3D GPU path; the 3D thermal solve runs on the CPU backend"
@@ -196,6 +205,10 @@ fn run(
         (lower::Config::Flow(flow), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::projection_note(&flow.grid));
             gpu::execute_coupled(flow, steps, device)
+        }
+        (lower::Config::Reaction(reaction), Resolution::Gpu(device)) => {
+            eprintln!("note: {}", gpu::reaction_note(reaction));
+            gpu::execute_reaction(reaction, steps, device)
         }
         _ => simulate::execute(&config, steps),
     };

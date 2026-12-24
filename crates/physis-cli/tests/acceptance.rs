@@ -842,6 +842,77 @@ fn an_unsupported_reaction_law_exits_two() {
     );
 }
 
+#[test]
+fn gpu_reaction_diffusion_matches_the_cpu() {
+    if !has_adapter() {
+        eprintln!("skipping gpu_reaction_diffusion_matches_the_cpu: no adapter");
+        return;
+    }
+    let cpu = run_tissue(&["--backend", "cpu", "--json"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the CPU reference run must succeed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    let file = tissue_example();
+    let gpu = Command::new(EXE)
+        .args([
+            "run",
+            file.to_str().expect("utf-8 path"),
+            "--backend",
+            "gpu",
+            "--json",
+        ])
+        .env("PHYSIS_GPU_DIFFUSION_MIN_CELLS", "1")
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the device reaction run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("the reaction diffusion step runs on the device"),
+        "the forced device run must name the diffusion path:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("Michaelis–Menten uptake stay on the host"),
+        "the note must say what stays on the host:\n{}",
+        stderr(&gpu)
+    );
+
+    let cpu_body = stdout(&cpu);
+    let gpu_body = stdout(&gpu);
+    assert!(
+        gpu_body.contains("\"backend\": \"gpu ("),
+        "the forced device run reports its GPU backend:\n{gpu_body}"
+    );
+    for key in [
+        "penetration_depth",
+        "o2_supplied",
+        "o2_consumed",
+        "o2_wall_flux",
+        "o2_final",
+    ] {
+        let cpu_value = json_number(&cpu_body, key);
+        let gpu_value = json_number(&gpu_body, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-12);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+    let cpu_residual = json_number(&cpu_body, "o2_conservation_relative");
+    let gpu_residual = json_number(&gpu_body, "o2_conservation_relative");
+    assert!(
+        gpu_residual < 1e-6 && (gpu_residual - cpu_residual).abs() < 1e-6,
+        "the conservation residual must stay tiny: GPU {gpu_residual:e}, CPU {cpu_residual:e}"
+    );
+}
+
 fn has_adapter() -> bool {
     physis_gpu::Device::new().is_ok()
 }
