@@ -78,6 +78,22 @@
 //! Edges that touch a continuum cell use the residual-carrying rounded flux of
 //! the same bridge, so the seam is conservative in both directions.
 //!
+//! # Tau-leaping for large populations
+//!
+//! [`SpatialSsa3::tau_step`] and [`SpatialSsa3::run_tau`] add an explicit
+//! tau-leaping step alongside the exact Gillespie path. At the start of each
+//! leap the reaction, hop and wall propensities of every stochastic cell are
+//! frozen and each channel fires a Poisson-distributed number of times; the
+//! leap is bounded so no species count changes by more than a small fraction
+//! over the step (and by the explicit diffusion stability limit), and a leap
+//! that would make a count negative is redrawn with `tau` halved. Every firing
+//! is still an exact integer stoichiometry change or molecule transfer, and
+//! the same [`SpatialStep`] ledger is reported, so integer conservation and
+//! wall balances hold exactly. The exact [`SpatialSsa3::step`] path is
+//! unchanged, and the two can be interleaved on the same state. With a high
+//! hybrid threshold the whole slab is tau-leaped, which reaches steady state
+//! much faster than exact SSA in the large-population (tissue) regime.
+//!
 //! ```
 //! use physis_reaction::spatial3d::{SpatialGrid3, SpatialSsa3};
 //! use physis_reaction::{MassAction, ReactionNetwork, ReactionSpec};
