@@ -220,7 +220,7 @@ pub struct FlowThermalConfig {
     pub sphere_density: f64,
     /// Declared initial velocity of the body in m/s.
     pub body_velocity: [f64; 2],
-    /// Declared angular velocity in rad/s; measured but not integrated.
+    /// Declared initial angular velocity of the body in rad/s.
     pub body_angular_velocity: f64,
     /// Gravity acting on the body in m/s²; zero when the body declares none.
     pub body_gravity: [f64; 2],
@@ -440,16 +440,16 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         )]
     } else if body_shape.gravity == [0.0, 0.0] {
         vec![format!(
-            "body `{}`: no gravity is declared, so rigid-body motion is held at the initial \
-             position and the declared velocity is not applied; free translation is integrated \
-             when the body declares `gravity` (rotation is not integrated: omega = {} rad/s held)",
+            "body `{}`: no gravity is declared, so translation is held at the initial position \
+             and the declared velocity is not applied; free translation is integrated when the \
+             body declares `gravity`, while rotation about the centre is integrated from the \
+             interface torque (initial omega = {} rad/s)",
             body.name, body_shape.angular_velocity
         )]
     } else {
         vec![format!(
-            "body `{}`: translation through the grid is integrated from the immersed-interface \
-             traction and its net weight; rigid-body rotation is not integrated (omega = {} rad/s \
-             held)",
+            "body `{}`: translation and rotation through the grid are integrated from the \
+             immersed-interface traction and the body's net weight (initial omega = {} rad/s)",
             body.name, body_shape.angular_velocity
         )]
     };
@@ -592,8 +592,8 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     if coupled {
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-             the interface traction is integrated from the Brinkman penalization force (its \
-             torque is measured, rotation is not integrated)",
+             the interface traction is integrated from the Brinkman penalization force and torque, \
+             driving the body's translation and rotation",
             couple.name
         ));
     } else {

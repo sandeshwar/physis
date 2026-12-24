@@ -306,8 +306,12 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
         "the body is no longer described as held fixed:\n{notes}"
     );
     assert!(
-        notes.contains("rigid-body motion"),
-        "the remaining body-motion advisory must stay:\n{notes}"
+        notes.contains("translation is held"),
+        "the held-translation advisory must stay:\n{notes}"
+    );
+    assert!(
+        !notes.contains("rotation is not integrated"),
+        "rotation is integrated, so its advisory must be gone:\n{notes}"
     );
 }
 
@@ -468,9 +472,15 @@ fn a_body_without_gravity_or_velocity_does_not_drift() {
     let centre = tuple_after(&report, "body centre:");
     let velocity = tuple_after(&report, "body velocity:");
     let travelled = value_after(&report, "body distance travelled:");
+    let omega = value_after(&report, "body angular velocity:");
     println!(
-        "zero-gravity drift: centre ({:.6}, {:.6}) m, velocity {:?}, travelled {travelled:e} m",
+        "zero-gravity drift: centre ({:.6}, {:.6}) m, velocity {:?}, travelled {travelled:e} m, \
+         omega {omega:e} rad/s",
         centre[0], centre[1], velocity
+    );
+    assert!(
+        omega.abs() < 1.0e-14,
+        "a torque-free body in still fluid must not spin, got {omega:e} rad/s\n{report}"
     );
     assert!(
         travelled < 1.0e-12,
@@ -1262,4 +1272,153 @@ fn the_2d_examples_keep_their_reference_numbers() {
     assert_eq!(grid_dimensions(&report), [31, 31], "\n{report}");
     assert_eq!(number_after(&report, "steps:"), 171.0, "\n{report}");
     assert_eq!(number_after(&report, "max CFL:"), 0.9, "\n{report}");
+}
+
+#[test]
+fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
+    use physis_discir::flow::{
+        Brinkman, Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow, RigidBody2D,
+    };
+    use physis_discir::{CflControl, Grid2D, Scalar2D};
+
+    // A steady sinusoidal shear u = U sin(k y), maintained by a fixed
+    // temperature field whose buoyancy force balances viscosity (a Kolmogorov
+    // shear). At its zero crossing y = Ly/2 the local flow is simple shear
+    // u ~= -gamma (y - Ly/2) with gamma = U k = 1, and the 2:1 ellipse centred
+    // there sees no mean flow.
+    let gamma = 1.0;
+    let (lx, ly) = (8.0, 20.0);
+    let (nx, ny) = (20, 50);
+    let grid = Grid2D::new(0.0, 0.0, lx, ly, nx, ny).unwrap();
+    let rho = 1.0;
+    let nu = 1.0;
+    let k = std::f64::consts::TAU / ly;
+    let amplitude = gamma / k;
+    let buoyancy = Buoyancy::new([1.0, 0.0], 1.0, 0.0);
+    let config = FlowConfig::new(nu)
+        .with_density(rho)
+        .with_buoyancy(buoyancy)
+        .with_bounds(FlowBounds::periodic())
+        .with_brinkman(Brinkman::new(1.0e-4))
+        .with_pressure_tolerance(1.0e-10);
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    flow.set_velocity_fn(|_, y| [amplitude * (k * y).sin(), 0.0]);
+    let mut temperature = Scalar2D::cell(grid.clone());
+    for (i, j) in grid.iter_cells() {
+        let y = grid.cell_center(i, j)[1];
+        temperature.set_value(i, j, -nu * amplitude * k * k * (k * y).sin());
+    }
+    let mut body = RigidBody2D::new_ellipse(
+        [lx / 2.0, ly / 2.0],
+        [0.0, 0.0],
+        0.0,
+        0.0,
+        [1.0, 0.5],
+        rho,
+        rho,
+        [0.0, 0.0],
+    )
+    .unwrap();
+    let mut region = body.region(&grid);
+    let inertia = body.moment_of_inertia();
+    let cfl = CflControl::default();
+
+    let analytic = 2.0 * std::f64::consts::PI / gamma * (2.0 + 0.5);
+    let target_turns = 3.0;
+    let max_steps = 6000;
+    let mut time = 0.0;
+    let mut previous_angle = body.angle;
+    let mut crossings: Vec<f64> = Vec::new();
+    let mut worst_angular_residual: f64 = 0.0;
+    let mut steps_taken = 0;
+    for _ in 0..max_steps {
+        let added_inertia = body.rotational_added_inertia(rho, &region, &grid);
+        flow.set_body_velocity([0.0, 0.0]);
+        flow.set_body_angular_velocity(body.angular_velocity);
+        flow.set_body_pivot(body.centre);
+        let fluid_l_before = flow.angular_momentum();
+        let body_l_before = (inertia + added_inertia) * body.angular_velocity;
+        let flow_step = flow
+            .step(&cfl, 1.0, Some(&temperature), Some(&region))
+            .unwrap();
+        body.advance(
+            flow_step.dt,
+            [0.0, 0.0],
+            flow_step.penalty_torque,
+            0.0,
+            added_inertia,
+            None,
+        )
+        .unwrap();
+        region = body.region(&grid);
+        let fluid_l_after = flow.angular_momentum();
+        let body_l_after = (inertia + added_inertia) * body.angular_velocity;
+        let angular = flow_step.angular_impulse;
+        let expected = angular.advective
+            + angular.viscous
+            + angular.pressure
+            + angular.body
+            + angular.buoyancy
+            + angular.inflow
+            - angular.outflow
+            + angular.enforcement;
+        let before = fluid_l_before + body_l_before;
+        let after = fluid_l_after + body_l_after;
+        let scale = before.abs().max(after.abs()).max(expected.abs());
+        if scale > 1.0e-14 {
+            worst_angular_residual =
+                worst_angular_residual.max((after - before - expected).abs() / scale);
+        }
+        time += flow_step.dt;
+        for turn in 1..=8 {
+            let level = turn as f64 * std::f64::consts::TAU;
+            if previous_angle < level && body.angle >= level {
+                let fraction = (level - previous_angle) / (body.angle - previous_angle);
+                crossings.push(time - flow_step.dt + fraction * flow_step.dt);
+            }
+        }
+        previous_angle = body.angle;
+        steps_taken += 1;
+        if steps_taken % 1000 == 0 {
+            println!(
+                "  step {steps_taken}: t={time:.3} angle={:.4} omega={:.4} turns={} residual={worst_angular_residual:.2e}",
+                body.angle,
+                body.angular_velocity,
+                crossings.len()
+            );
+        }
+        if body.angle.abs() >= target_turns * std::f64::consts::TAU {
+            break;
+        }
+    }
+
+    let measured = if crossings.len() >= 2 {
+        (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64
+    } else {
+        f64::NAN
+    };
+    let percent = 100.0 * (measured - analytic).abs() / analytic;
+    println!(
+        "Jeffery orbit: {} steps, {} turn(s), measured period {:.5} s vs analytic {:.5} s \
+         ({:.2}% off); worst angular-momentum residual {:.3e}",
+        steps_taken,
+        crossings.len(),
+        measured,
+        analytic,
+        percent,
+        worst_angular_residual
+    );
+    assert!(
+        worst_angular_residual < 1.0e-10,
+        "angular momentum residual {worst_angular_residual:e} must stay below 1e-10"
+    );
+    assert!(
+        crossings.len() >= 2,
+        "expected at least two turns, got {} crossings:\n{crossings:?}",
+        crossings.len()
+    );
+    assert!(
+        percent < 5.0,
+        "measured Jeffery period {measured:.5} s is {percent:.2}% off the analytic {analytic:.5} s"
+    );
 }
