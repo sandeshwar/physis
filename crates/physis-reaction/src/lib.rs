@@ -46,6 +46,7 @@ pub mod rate;
 pub mod rng;
 pub mod sampling;
 pub mod spatial;
+pub mod spatial3d;
 pub mod stochastic;
 
 pub use bridge::{
