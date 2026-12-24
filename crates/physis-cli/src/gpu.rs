@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use physis_discir::flow::{FlowAngularImpulse, FlowImpulse, FlowStep, IncompressibleFlow};
 use physis_discir::{
-    AdvectionDiffusion, CflControl, ConservationReport, FaceVector2D, Grid2D, HeatCapacity,
-    KahanSum, Region, Scalar2D,
+    AdvectionDiffusion, CflControl, ConservationReport, FaceVector2D, FluxBalance, Grid2D,
+    HeatCapacity, KahanSum, Region, Scalar2D,
 };
 use physis_gpu::{
     CoupledModel, Device, DsTransportSolver, Grid as GpuGrid, PressureProjection, ProjectionBounds,
     ProjectionConfig, TransportModel,
 };
 
-use crate::lower::{FlowThermalConfig, ThermalConfig};
+use crate::lower::{FlowThermalConfig, ReactionConfig, ThermalConfig};
 use crate::simulate::{CoupledFlow, CoupledThermal, HostFlow, Outcome};
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -64,6 +64,54 @@ fn device_projection_min_cells() -> usize {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEVICE_PROJECTION_MIN_CELLS)
+}
+
+/// Cells at or above which a reaction GPU run puts diffusion on the device.
+///
+/// Reuses the coupled projection's measured 65,536-cell crossover: a small
+/// grid pays the device dispatch and the per-step host sync without enough
+/// cells to amortise them, so it stays on the host reference advance.
+pub(crate) const DEVICE_DIFFUSION_MIN_CELLS: usize = DEVICE_PROJECTION_MIN_CELLS;
+
+/// Overrides the diffusion threshold so a measurement or test can force either
+/// path on the same grid.
+fn device_diffusion_min_cells() -> usize {
+    std::env::var("PHYSIS_GPU_DIFFUSION_MIN_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEVICE_DIFFUSION_MIN_CELLS)
+}
+
+/// Whether a reaction run on `config` should put diffusion on the device.
+///
+/// The fixed-concentration limit (`p -> infinity`) needs a Dirichlet face the
+/// device transport kernel does not implement, so that case stays on the host.
+pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
+    config.permeability.is_finite()
+        && config.grid.nx() * config.grid.ny() >= device_diffusion_min_cells()
+}
+
+/// A `note:` line stating which reaction-diffusion path a run will take and
+/// what remains on the host.
+pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
+    let cells = config.grid.nx() * config.grid.ny();
+    let threshold = device_diffusion_min_cells();
+    if !config.permeability.is_finite() {
+        "the fixed-concentration vessel wall needs a Dirichlet diffusion step the device kernel \
+         does not implement; the reaction solve runs on the CPU backend"
+            .to_owned()
+    } else if cells >= threshold {
+        format!(
+            "the reaction diffusion step runs on the device ({cells} cells, at or above the \
+             {threshold} cell threshold); the capillary wall exchange and Michaelis–Menten \
+             uptake stay on the host after each readback"
+        )
+    } else {
+        format!(
+            "the reaction run keeps diffusion on the host because {cells} cells is below the \
+             {threshold} cell threshold where the device solve wins"
+        )
+    }
 }
 
 /// Advances the thermal configuration on the GPU by at most `step_cap` steps.
@@ -206,6 +254,74 @@ fn gpu_region_mean(field: &[f64], grid: GpuGrid, region: &Region) -> f64 {
         sum.add(field[grid.index(i as u32, j as u32)]);
     }
     sum.value() / count as f64
+}
+
+/// Runs the reaction–diffusion configuration with the diffusion step on the
+/// device by at most `step_cap` steps.
+///
+/// The diffusion step is the flux-form double-single transport kernel with
+/// zero velocity and unit capacity, configured as a single explicit Euler step
+/// to match the CPU reference. After each readback the host applies the
+/// capillary wall exchange and the implicit Michaelis–Menten uptake, then
+/// uploads the state for the next step, so the accounting path is the same as
+/// the CPU solver's.
+///
+/// # Errors
+///
+/// Returns a message when the adapter rejects the grid or a readback fails.
+pub fn execute_reaction(
+    config: &ReactionConfig,
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<Outcome, String> {
+    let lane = |error: physis_gpu::GpuError| format!("GPU reaction solver failed: {error}");
+    let nx = config.grid.nx();
+    let ny = config.grid.ny();
+    let grid = GpuGrid::new(nx as u32, ny as u32)
+        .map_err(|error| format!("GPU grid rejected: {error}"))?;
+
+    // Pure diffusion: capacity 1, uniform diffusivity, zero velocity. The CPU
+    // reference takes one explicit Euler step; an unreachable substep threshold
+    // puts every cell in the coarse bucket so the uniform kernel does the same.
+    let capacity = vec![1.0; grid.len()];
+    let mut diffusivity = vec![0.0; grid.len()];
+    for (i, j) in config.grid.iter_cells() {
+        diffusivity[grid.index(i as u32, j as u32)] = config.diffusivity;
+    }
+    let mut model = TransportModel::new(
+        config.grid.dx(),
+        config.grid.dy(),
+        [0.0, 0.0],
+        capacity,
+        diffusivity,
+        config.cfl.max_courant,
+    );
+    model.substep_threshold = f64::INFINITY;
+    let mut solver = DsTransportSolver::new(device, grid, model)
+        .map_err(|error| format!("GPU reaction solver setup failed: {error}"))?;
+
+    let mut haloed = vec![0.0; grid.len()];
+    let diffuse = |state: &Scalar2D, _model: &AdvectionDiffusion, dt: f64| {
+        for y in 0..ny {
+            for x in 0..nx {
+                haloed[grid.index(x as u32, y as u32)] = state.value(x as isize, y as isize);
+            }
+        }
+        solver.upload_state(&haloed).map_err(lane)?;
+        solver.step(dt).map_err(lane)?;
+        let read = solver.read_f64().map_err(lane)?;
+        let mut next = state.clone();
+        for y in 0..ny {
+            for x in 0..nx {
+                next.set_value(x, y, read[grid.index(x as u32, y as u32)]);
+            }
+        }
+        let (inflow, outflow) = solver.boundary_totals();
+        Ok((next, FluxBalance { inflow, outflow }))
+    };
+
+    let backend = format!("gpu ({})", device.info().backend).to_lowercase();
+    crate::simulate::run_reaction(config, step_cap, &backend, diffuse)
 }
 
 /// Runs the coupled thermal–flow configuration on the GPU by at most

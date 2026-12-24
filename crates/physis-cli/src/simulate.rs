@@ -1348,9 +1348,39 @@ fn centroid_of(particles: &[physis_mpm::Particle]) -> [f64; 3] {
     centroid
 }
 
+/// One diffusion step: the advanced state and the boundary exchange that
+/// crossed the domain walls over `dt`.
+pub(crate) type ReactionDiffusion = Result<(Scalar2D, FluxBalance), String>;
+
+fn cpu_diffuse(state: &Scalar2D, model: &AdvectionDiffusion, dt: f64) -> ReactionDiffusion {
+    let advance = state
+        .advance(model, dt)
+        .map_err(|error| format!("solver step failed: {error}"))?;
+    let balance = advance.fluxes.boundary_balance(state.grid(), dt);
+    Ok((advance.state, balance))
+}
+
 /// Runs the reaction–diffusion configuration on the CPU by at most `step_cap`
 /// steps.
 fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    run_reaction(config, step_cap, "cpu", cpu_diffuse)
+}
+
+/// Runs the reaction–diffusion solve with a pluggable diffusion step.
+///
+/// The host supplies the capillary wall exchange, the Michaelis–Menten uptake
+/// and the conservation ledger; the diffusion step is the reference
+/// finite-volume advance on the CPU path and the double-single transport
+/// kernel on the GPU path.
+pub(crate) fn run_reaction<D>(
+    config: &ReactionConfig,
+    step_cap: Option<u32>,
+    backend: &str,
+    mut diffuse: D,
+) -> Result<Outcome, String>
+where
+    D: FnMut(&Scalar2D, &AdvectionDiffusion, f64) -> ReactionDiffusion,
+{
     let model = AdvectionDiffusion::uniform(&config.grid, [0.0, 0.0], config.diffusivity)
         .with_time(TimeScheme::Euler);
     let mut state = config.initial.clone();
@@ -1373,7 +1403,8 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
     let warmup_limit = 400_000;
     let mut warmup_steps = 0;
     loop {
-        let (next, _, _) = react_diffuse(&state, &model, config, dt)?;
+        let (diffused, balance) = diffuse(&state, &model, dt)?;
+        let (next, _, _) = react_after_diffusion(&state, diffused, balance, config, dt)?;
         let change = max_change(&state, &next, &config.region);
         state = next;
         warmup_steps += 1;
@@ -1396,7 +1427,9 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
             break;
         }
         let step = dt.min(horizon - time);
-        let (next, step_balance, step_consumed) = react_diffuse(&state, &model, config, step)?;
+        let (diffused, balance) = diffuse(&state, &model, step)?;
+        let (next, step_balance, step_consumed) =
+            react_after_diffusion(&state, diffused, balance, config, step)?;
         supplied.add(step_balance.inflow - step_balance.outflow);
         consumed += step_consumed;
         max_courant = max_courant.max(cfl_rate * step);
@@ -1432,7 +1465,7 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
     };
 
     Ok(Outcome {
-        backend: "cpu".to_owned(),
+        backend: backend.to_owned(),
         steps,
         simulated_seconds: time,
         max_courant,
@@ -1460,33 +1493,29 @@ fn execute_reaction(config: &ReactionConfig, step_cap: Option<u32>) -> Result<Ou
     })
 }
 
-/// One operator-split step: diffuse with the finite-volume core, then consume
-/// the substrate implicitly so the reaction cannot drive it negative.
-fn react_diffuse(
-    state: &Scalar2D,
-    model: &AdvectionDiffusion,
+/// Applies the capillary wall exchange and the Michaelis–Menten uptake to a
+/// freshly diffused state. `before` is the state the diffusion started from;
+/// the wall law uses its boundary value and the reaction acts on `next`.
+fn react_after_diffusion(
+    before: &Scalar2D,
+    mut next: Scalar2D,
+    mut balance: FluxBalance,
     config: &ReactionConfig,
     dt: f64,
 ) -> Result<(Scalar2D, FluxBalance, f64), String> {
-    let advance = state
-        .advance(model, dt)
-        .map_err(|error| format!("solver step failed: {error}"))?;
-    let mut balance = advance.fluxes.boundary_balance(state.grid(), dt);
-    let mut next = advance.state;
-
     if config.permeability.is_finite() {
         // Per boundary face on the vessel wall (x = 0), the capillary flux
         // `J = p (c_blood - c_inner)` passes through the face in series with
         // the half-cell diffusive resistance, so the shared `Wall::face_flux`
         // carries the same `J = p (c_out - c_in)` law as the 1D bridge and its
         // `p -> infinity` limit is the fixed-concentration face condition.
-        let grid = state.grid();
+        let grid = before.grid();
         let wall = Wall::permeable(1, config.wall_value, config.permeability);
         let cell_conductance = 2.0 * config.diffusivity / grid.dx();
         let face_area = grid.face_area_x();
         let volume = grid.volume();
         for j in 0..grid.ny() {
-            let inside = state.value(0, j as isize);
+            let inside = before.value(0, j as isize);
             let flux = wall.face_flux(0, inside, cell_conductance);
             let exchanged = flux * face_area * dt;
             if exchanged >= 0.0 {

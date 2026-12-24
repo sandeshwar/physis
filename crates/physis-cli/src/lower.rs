@@ -389,7 +389,7 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
         return lower_mpm(items, cells);
     }
     if items.iter().any(|item| matches!(item, Item::Reaction(_))) {
-        return lower_reaction(items);
+        return lower_reaction(items, cells);
     }
     if items
         .iter()
@@ -1715,7 +1715,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     })))
 }
 
-fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
+fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
     let mut domains: Vec<&Domain> = Vec::new();
     let mut materials: Vec<&physis_syntax::ast::Material> = Vec::new();
     let mut species: Vec<&Species> = Vec::new();
@@ -1944,13 +1944,39 @@ fn lower_reaction(items: &[Item]) -> Result<Config, LowerError> {
         ));
     }
 
-    let cell = (analytic_depth / 8.0).clamp(geometry.cell_min, geometry.cell_max);
-    let width = geometry.x1 - geometry.x0;
-    let height = geometry.y1 - geometry.y0;
-    let nx = ((width / cell).round() as usize).max(1);
-    let ny = ((height / cell).round() as usize).max(1);
-    let grid = Grid2D::new(geometry.x0, geometry.y0, geometry.x1, geometry.y1, nx, ny)
-        .map_err(|error| LowerError::new(&tissue.name, error.to_string()))?;
+    let grid = match cells {
+        Some(cells) => {
+            if cells == 0 {
+                return Err(LowerError::new(
+                    &tissue.name,
+                    "`--grid` needs at least one cell per axis",
+                ));
+            }
+            Grid2D::new(
+                geometry.x0,
+                geometry.y0,
+                geometry.x1,
+                geometry.y1,
+                cells,
+                cells,
+            )
+            .map_err(|error| {
+                LowerError::new(
+                    &tissue.name,
+                    format!("the grid could not be built from `--grid`: {error}"),
+                )
+            })?
+        }
+        None => {
+            let cell = (analytic_depth / 8.0).clamp(geometry.cell_min, geometry.cell_max);
+            let width = geometry.x1 - geometry.x0;
+            let height = geometry.y1 - geometry.y0;
+            let nx = ((width / cell).round() as usize).max(1);
+            let ny = ((height / cell).round() as usize).max(1);
+            Grid2D::new(geometry.x0, geometry.y0, geometry.x1, geometry.y1, nx, ny)
+                .map_err(|error| LowerError::new(&tissue.name, error.to_string()))?
+        }
+    };
 
     let initial = Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, initial_value);
     let region = Region::full(&grid);

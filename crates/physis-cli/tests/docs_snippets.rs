@@ -620,8 +620,8 @@ fn documented_run_flags_match_cli() {
     assert_eq!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("the GPU backend covers the thermal step only"),
-        "a GPU request on a reaction module must say it stays on the CPU:\n{stderr}"
+        stderr.contains("keeps diffusion on the host"),
+        "a GPU request on a small reaction module must explain why it stays on the CPU:\n{stderr}"
     );
 }
 
