@@ -93,12 +93,14 @@ run_cached tile2d "./target/debug/physis run examples/conduction_2d.phys --tiles
 run_cached mpmcli "./target/debug/physis run examples/soft_block_2d.phys"
 
 run_cached mpm "cargo test --quiet -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture"
-run_cached scale "cargo test --quiet -p physis-scale --test coarse --test zoom -- --nocapture"
+run_cached scale "cargo test --quiet -p physis-scale --test coarse --test zoom --test upscale -- --nocapture"
+run_cached space "cargo test --quiet -p physis-space --test conservation --test hierarchy -- --nocapture"
 run_cached surrogate "cargo test --quiet -p physis-surrogate --test acceptance -- --nocapture"
 run_cached io "cargo test --quiet -p physis-io --test export -- --nocapture"
 run_cached gpumetal "cargo test --quiet -p physis-gpu --test metal_stencil -- --nocapture"
 run_cached gputs "cargo test --quiet -p physis-gpu --test transport -- --nocapture"
 run_cached gpuds "cargo test --quiet -p physis-gpu --test ds_precision -- --nocapture"
+run_cached gpu2d "cargo test --quiet -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture"
 
 # docs/benchmarks.md baselines (deterministic CPU metrics from xtask bench)
 check_sed B01 bench '"advection_2d_order": ([^,]+)' 0.2 abs
@@ -188,6 +190,25 @@ check_sed G05 gpumetal 'max relative error after 50 steps: ([-0-9.eE+]+)' 0.05 r
 check_sed G18 gputs '500-step double-single vs f64 reference: ([-0-9.eE+]+)' 0.05 rel
 check_sed G19 gputs '200-step mixed-bucket double-single vs f64 reference: ([-0-9.eE+]+)' 0.05 rel
 check_sed D11 gpuds 'double-single after 500 steps: ([-0-9.eE+]+)' 0.05 rel
+
+# ADR 0007 sparse space measurements
+check_sed S02 space 'mixed-bucket relative mass drift: ([-0-9.eE+]+)' 0.02 rel
+check_sed S07 space 'memory accounting: ([0-9]+) tiles' 0 abs
+
+# ADR 0010 renormalisation measurements
+check_sed P03 scale 'parallel laminate Kyy vs harmonic mean: ([-0-9.eE+]+)' 0.01 rel
+check_sed P04 scale 'series laminate Kxx vs harmonic mean: ([-0-9.eE+]+)' 0.01 rel
+check_sed P17 scale 'upscaled tensor worst flux residual: ([-0-9.eE+]+)' 0.1 rel
+check_sed P18 scale 'zoom: .*continuity ([-0-9.eE+]+)' 0.05 rel
+
+# ADR 0011 GPU run energy drift
+check_sed H03 gpu2d 'GPU energy drift relative: ([-0-9.eE+]+)' 0.01 rel
+
+# ADR 0013 MPM stencil arithmetic
+check_sed M12 mpm 'cubic B-spline stencil work: ([-0-9.eE+]+)x' 0.02 rel
+
+# ADR 0014 surrogate first-step defect
+check_sed Q12 surrogate 'first-step conservation defect: ([-0-9.eE+]+)' 0.01 rel
 
 if [ "$fail" -ne 0 ]; then
     echo "check-claims: FAILED ($checked claims checked)" >&2

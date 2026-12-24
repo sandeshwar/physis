@@ -1026,6 +1026,7 @@ fn gpu_backend_runs_the_example_and_agrees_with_the_cpu() {
     assert_eq!(number_after(&report, "steps:"), 51.0, "\n{report}");
 
     let drift = relative_after(&report, "energy drift:");
+    println!("GPU energy drift relative: {drift:.3e}");
     assert!(
         drift < 1e-9,
         "GPU energy drift {drift:e} must stay below 1e-9\n{report}"

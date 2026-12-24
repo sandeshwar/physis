@@ -98,6 +98,10 @@ fn measured_acceptance() {
         initial_total,
         ExactSum::of_field(&surrogate).value()
     );
+    println!(
+        "first-step conservation defect: {:.3e}",
+        report.audits[0].correction.defect
+    );
     assert_eq!(report.max_drift, 0.0);
     assert_eq!(report.max_drift.to_bits(), 0.0_f64.to_bits());
     assert!(report.audits.iter().all(|a| a.correction.drift == 0.0));

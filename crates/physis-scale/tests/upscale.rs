@@ -32,6 +32,10 @@ fn parallel_layers_reproduce_the_arithmetic_mean_exactly() {
     );
     assert!(up.tensor[0][1].abs() < EXACT && up.tensor[1][0].abs() < EXACT);
     assert!(up.flux_residual() < EXACT);
+    println!(
+        "parallel laminate Kyy vs harmonic mean: {:.3e}",
+        rel(up.tensor[1][1], series)
+    );
 }
 
 #[test]
@@ -54,6 +58,10 @@ fn series_layers_reproduce_the_harmonic_mean_exactly() {
         up.tensor[1][1],
         k.arithmetic_mean()
     );
+    println!(
+        "series laminate Kxx vs harmonic mean: {:.3e}",
+        rel(up.tensor[0][0], k.harmonic_mean())
+    );
 }
 
 #[test]
@@ -68,6 +76,7 @@ fn a_uniform_field_upscales_to_its_own_value() {
 
 #[test]
 fn lognormal_effective_values_stay_inside_the_bounds() {
+    let mut worst_flux = 0.0_f64;
     for &(nx, corr, sigma, seed) in &[
         (16usize, 4.0f64, 0.5f64, 1u64),
         (16, 2.0, 1.0, 42),
@@ -89,8 +98,10 @@ fn lognormal_effective_values_stay_inside_the_bounds() {
             "flux residual {}",
             up.flux_residual()
         );
+        worst_flux = worst_flux.max(up.flux_residual());
         assert!(up.asymmetry < 1e-10, "asymmetry {}", up.asymmetry);
     }
+    println!("upscaled tensor worst flux residual: {worst_flux:.3e}");
 }
 
 #[test]

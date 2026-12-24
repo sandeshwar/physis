@@ -56,6 +56,10 @@ fn two_level_schedule_conserves_mass_with_mixed_buckets() {
         "expected coarse bucket work: {:?}",
         report.stats
     );
+    println!(
+        "mixed-bucket relative mass drift: {:.3e}",
+        report.mass_drift()
+    );
     assert!(
         report.mass_drift() < 1e-12,
         "drift {:e}",
