@@ -641,8 +641,8 @@ The coupled run on the CPU:
 <!-- architecture-flow-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-note: body `Sphere`: no gravity is declared, so rigid-body motion is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity` (rotation is not integrated: omega = 0 rad/s held)
-note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force (its torque is measured, rotation is not integrated)
+note: body `Sphere`: no gravity is declared, so translation is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity`, while rotation about the centre is integrated from the interface torque (initial omega = 0 rad/s)
+note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, driving the body's translation and rotation
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
@@ -670,9 +670,12 @@ max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: 0.0 N*m (rotation is not integrated; omega = 0.0 rad/s held)
+body torque about centre: -0.0 N*m
+body angular velocity: 0.0 rad/s
+body angle: 0.0 rad
 body distance travelled: 0.0 m
 momentum residual: 0.0 (worst, body + fluid, relative, per step)
+angular momentum residual: 0.0 (worst, body + fluid, relative, per step)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
 sphere mean temperature: 598.9964007489493 K

@@ -91,10 +91,15 @@ pub struct FlowOutcome {
     pub body_torque: f64,
     /// Path length the body travelled, m.
     pub body_travel: f64,
-    /// Declared angular velocity, rad/s (measured, not integrated).
+    /// Final angular velocity about the body centre, rad/s.
     pub body_angular_velocity: f64,
+    /// Final orientation of the body, rad.
+    pub body_angle: f64,
     /// Worst per-step relative residual of the body + fluid momentum budget.
     pub momentum_residual: f64,
+    /// Worst per-step relative residual of the body + fluid angular-momentum
+    /// budget.
+    pub angular_momentum_residual: f64,
 }
 
 /// Velocity and pressure figures from a coupled 3D run.
@@ -391,6 +396,7 @@ where
         .unwrap_or(0.0);
 
     let body_mass = body.mass();
+    let body_inertia = body.moment_of_inertia();
     let net_weight = (config.sphere_density - config.density) * body.area();
     let cell = config.grid.dx().min(config.grid.dy());
 
@@ -408,14 +414,16 @@ where
     // body: the swap at fixed temperature is an internal transfer, not a flux.
     let mut material_swap_energy = KahanSum::new();
     let mut momentum_residual: f64 = 0.0;
+    let mut angular_momentum_residual: f64 = 0.0;
 
     // A body is free only when it declares gravity: without a body weight the
     // reference coupled solve keeps the immersed body held, which is what the
     // hot-sphere example relies on. A declared planet gravity releases it.
+    // Rotation about the centre is always integrated, since it needs no weight.
     let free_body = config.body_gravity != [0.0, 0.0];
     if !free_body {
-        // A held body has no degree of freedom; its declared velocity is not a
-        // state the solve integrates.
+        // A held body has no translational degree of freedom; its declared
+        // velocity is not a state the solve integrates.
         body.velocity = [0.0, 0.0];
     }
 
@@ -442,10 +450,15 @@ where
             return Err("the coupled time step with a moving body became invalid".to_owned());
         }
 
+        let added_inertia = body.rotational_added_inertia(config.density, &region, &config.grid);
+        let carried_inertia = body_inertia + added_inertia;
         flow.set_body_velocity(if free_body { body.velocity } else { [0.0, 0.0] });
+        flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
         let fluid_momentum_before = flow.momentum();
         let body_momentum_before = [body_mass * body.velocity[0], body_mass * body.velocity[1]];
+        let fluid_angular_before = flow.angular_momentum();
+        let body_angular_before = carried_inertia * body.angular_velocity;
         let region_before = region.clone();
 
         let flow_step = flow
@@ -461,34 +474,37 @@ where
         } else {
             0.0
         };
-        let (body_step, next_region) = if free_body {
-            let step = body
-                .advance(
-                    flow_step.dt,
-                    flow_step.impulse.drag,
-                    flow_step.penalty_torque,
-                    added_mass,
-                    Some(&config.grid),
-                )
-                .map_err(|error| format!("body step failed: {error}"))?;
-            let next = body.region(&config.grid);
-            if !body.within(&config.grid) || next.is_empty() {
-                return Err(format!(
-                    "the body has left the {}x{} domain at ({:.4}, {:.4}) m after {:.4} s; stop \
-                     instead of simulating an empty tank",
-                    config.grid.nx(),
-                    config.grid.ny(),
-                    body.centre[0],
-                    body.centre[1],
-                    time + flow_step.dt
-                ));
-            }
-            (Some(step), next)
-        } else {
-            (None, region_before)
-        };
+        // Rotation is integrated even when translation is held; only the
+        // translational reaction is dropped for a held body.
+        let body_step = body
+            .advance(
+                flow_step.dt,
+                if free_body {
+                    flow_step.impulse.drag
+                } else {
+                    [0.0, 0.0]
+                },
+                flow_step.penalty_torque,
+                added_mass,
+                added_inertia,
+                if free_body { Some(&config.grid) } else { None },
+            )
+            .map_err(|error| format!("body step failed: {error}"))?;
+        let next_region = body.region(&config.grid);
+        if free_body && (!body.within(&config.grid) || next_region.is_empty()) {
+            return Err(format!(
+                "the body has left the {}x{} domain at ({:.4}, {:.4}) m after {:.4} s; stop \
+                 instead of simulating an empty tank",
+                config.grid.nx(),
+                config.grid.ny(),
+                body.centre[0],
+                body.centre[1],
+                time + flow_step.dt
+            ));
+        }
+        let region_changed = next_region != region;
 
-        if let Some(body_step) = body_step {
+        if free_body || region_changed {
             // Re-rasterise the piecewise materials under the new body region and
             // book the energy the material swap moved. The steel body is treated
             // as isothermal (its conduction is far faster than the interface
@@ -506,7 +522,11 @@ where
             diffusivity = next_diffusivity;
             region = next_region;
             thermal.sync(&flow, &capacity, &diffusivity, &region)?;
+        } else {
+            region = region_before;
+        }
 
+        if free_body {
             // Per-step total momentum audit: body + fluid, against the external
             // impulses and the boundary flux.
             let fluid_momentum_after = flow.momentum();
@@ -549,6 +569,33 @@ where
                 .max(expected[0].hypot(expected[1]))
                 .max(f64::MIN_POSITIVE);
             momentum_residual = momentum_residual.max(delta[0].hypot(delta[1]) / scale);
+        }
+
+        // Per-step angular-momentum audit: fluid + body about the pre-step
+        // body centre, against the term-by-term angular impulses and boundary
+        // flux. The penalty torque cancels between fluid and body.
+        let fluid_angular_after = flow.angular_momentum();
+        let total_angular_before = fluid_angular_before + body_angular_before;
+        let total_angular_after = fluid_angular_after + carried_inertia * body.angular_velocity;
+        let angular = flow_step.angular_impulse;
+        let expected_angular = angular.advective
+            + angular.viscous
+            + angular.pressure
+            + angular.body
+            + angular.buoyancy
+            + angular.inflow
+            - angular.outflow
+            + angular.enforcement;
+        let angular_delta = total_angular_after - total_angular_before - expected_angular;
+        let angular_scale = total_angular_before
+            .abs()
+            .max(total_angular_after.abs())
+            .max(expected_angular.abs());
+        // A quiescent field rounds to a residual comparable to the terms
+        // themselves; do not let round-off read as a relative failure.
+        if angular_scale > 1.0e-10 {
+            angular_momentum_residual =
+                angular_momentum_residual.max(angular_delta.abs() / angular_scale);
         }
 
         time = (time + flow_step.dt).min(horizon);
@@ -598,7 +645,9 @@ where
             body_torque: body.torque,
             body_travel: body.travelled,
             body_angular_velocity: body.angular_velocity,
+            body_angle: body.angle,
             momentum_residual,
+            angular_momentum_residual,
             mean_pressure_iterations: if steps == 0 {
                 0.0
             } else {
@@ -1408,16 +1457,23 @@ impl Report<'_> {
             "body net force: ({:?}, {:?}) N",
             flow.body_force[0], flow.body_force[1]
         )?;
+        writeln!(f, "body torque about centre: {:?} N*m", flow.body_torque)?;
         writeln!(
             f,
-            "body torque about centre: {:?} N*m (rotation is not integrated; omega = {:?} rad/s held)",
-            flow.body_torque, flow.body_angular_velocity
+            "body angular velocity: {:?} rad/s",
+            flow.body_angular_velocity
         )?;
+        writeln!(f, "body angle: {:?} rad", flow.body_angle)?;
         writeln!(f, "body distance travelled: {:?} m", flow.body_travel)?;
         writeln!(
             f,
             "momentum residual: {:?} (worst, body + fluid, relative, per step)",
             flow.momentum_residual
+        )?;
+        writeln!(
+            f,
+            "angular momentum residual: {:?} (worst, body + fluid, relative, per step)",
+            flow.angular_momentum_residual
         )?;
         writeln!(
             f,
@@ -1709,12 +1765,24 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(flow.body_torque)
             ));
             out.push_str(&format!(
+                "  \"body_angular_velocity\": {},\n",
+                json_number(flow.body_angular_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"body_angle\": {},\n",
+                json_number(flow.body_angle)
+            ));
+            out.push_str(&format!(
                 "  \"body_distance_travelled\": {},\n",
                 json_number(flow.body_travel)
             ));
             out.push_str(&format!(
                 "  \"momentum_residual\": {},\n",
                 json_number(flow.momentum_residual)
+            ));
+            out.push_str(&format!(
+                "  \"angular_momentum_residual\": {},\n",
+                json_number(flow.angular_momentum_residual)
             ));
             out.push_str(&format!(
                 "  \"operator_split\": {},\n",

@@ -21,8 +21,13 @@ use crate::grid::{Grid2D, Region};
 pub struct Brinkman {
     /// Penalty time `η` in seconds; smaller is a stiffer, better no-slip.
     pub penalty_time: f64,
-    /// Velocity the body enforces, in m/s (zero for a fixed sphere).
+    /// Velocity of the body centre the penalty enforces, in m/s (zero for a
+    /// fixed sphere).
     pub solid_velocity: [f64; 2],
+    /// Angular velocity of the body about [`Self::solid_pivot`], in rad/s.
+    pub solid_angular_velocity: f64,
+    /// Pivot of the body's rotation (its centre), in metres.
+    pub solid_pivot: [f64; 2],
     /// Penalization passes per step, applied before the pressure projection;
     /// the projection itself keeps the body faces fixed at their penalized
     /// value.
@@ -35,6 +40,8 @@ impl Brinkman {
         Self {
             penalty_time,
             solid_velocity: [0.0, 0.0],
+            solid_angular_velocity: 0.0,
+            solid_pivot: [0.0, 0.0],
             passes: 2,
         }
     }
@@ -44,8 +51,21 @@ impl Brinkman {
         Self {
             penalty_time,
             solid_velocity,
+            solid_angular_velocity: 0.0,
+            solid_pivot: [0.0, 0.0],
             passes: 2,
         }
+    }
+
+    /// The rigid-body velocity at `point`: centre translation plus the
+    /// tangential field `ω × (x - x_c)` of the rotation.
+    pub fn solid_velocity_at(&self, point: [f64; 2]) -> [f64; 2] {
+        let dx = point[0] - self.solid_pivot[0];
+        let dy = point[1] - self.solid_pivot[1];
+        [
+            self.solid_velocity[0] - self.solid_angular_velocity * dy,
+            self.solid_velocity[1] + self.solid_angular_velocity * dx,
+        ]
     }
 
     /// Per-step decay factor `exp(-dt / η)`.
@@ -105,15 +125,17 @@ pub(crate) fn penalize(
     dt: f64,
 ) -> ([f64; 2], [f64; 2]) {
     let decay = brinkman.decay(dt);
-    let (us, vs) = (brinkman.solid_velocity[0], brinkman.solid_velocity[1]);
     let (nx, ny) = (grid.nx(), grid.ny());
+    let [x0, y0] = grid.origin();
     let mut delta_u = 0.0;
     let mut delta_v = 0.0;
     for j in 0..ny {
         for i in 0..=nx {
             if mask.u_at(grid, i, j) {
+                let point = [x0 + i as f64 * grid.dx(), y0 + (j as f64 + 0.5) * grid.dy()];
+                let target = brinkman.solid_velocity_at(point)[0];
                 let old = u.value(i as isize, j as isize);
-                let new = us + (old - us) * decay;
+                let new = target + (old - target) * decay;
                 u.set(i, j, [new]);
                 delta_u += new - old;
             }
@@ -122,14 +144,19 @@ pub(crate) fn penalize(
     for j in 0..=ny {
         for i in 0..nx {
             if mask.v_at(grid, i, j) {
+                let point = [x0 + (i as f64 + 0.5) * grid.dx(), y0 + j as f64 * grid.dy()];
+                let target = brinkman.solid_velocity_at(point)[1];
                 let old = v.value(i as isize, j as isize);
-                let new = vs + (old - vs) * decay;
+                let new = target + (old - target) * decay;
                 v.set(i, j, [new]);
                 delta_v += new - old;
             }
         }
     }
-    ([delta_u, delta_v], [us, vs])
+    (
+        [delta_u, delta_v],
+        [brinkman.solid_velocity[0], brinkman.solid_velocity[1]],
+    )
 }
 
 /// Largest speed on a face touching the body: the effective slip velocity.

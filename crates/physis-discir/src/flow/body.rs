@@ -1,11 +1,12 @@
-//! Rigid-body translation in the coupled flow.
+//! Rigid-body translation and rotation in the coupled flow.
 //!
-//! The immersed body is a disk of radius `a`, density `ρ_s` and mass
-//! `m = ρ_s π a²` (a unit-thick two-dimensional domain). Its motion is driven by
-//! the reaction to the Brinkman penalization,
+//! The immersed body is an ellipse with semi-axes `a` and `b` (a disk of radius
+//! `a` when `b = a`), density `ρ_s` and mass `m = ρ_s π a b` (a unit-thick
+//! two-dimensional domain). Its translation is driven by the reaction to the
+//! Brinkman penalization,
 //!
 //! ```text
-//! m dv/dt = -∫_body ρ (v_s - v)/η dV + (ρ_s - ρ_f) π a² g,
+//! m dv/dt = -∫_body ρ (v_s - v)/η dV + (ρ_s - ρ_f) π a b g,
 //! ```
 //!
 //! where the volume integral is the discrete momentum sink the penalization
@@ -18,10 +19,31 @@
 //! (Archimedes). At rest in still fluid both terms vanish, which is what makes a
 //! neutrally buoyant body stay put.
 //!
-//! The velocity and the position are advanced with the flow's own step,
-//! `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, and the body's [`Region`] is
-//! re-rasterised each step. Rotation is *not* integrated: the torque is measured
-//! and reported, but `ω` stays at its declared value.
+//! Rotation about the centre is integrated from the same flux-weighted
+//! interface integral: the angular momentum the penalization transferred to the
+//! fluid, `ρ (after - before)` about the centre, is the torque impulse the
+//! fluid delivered to the solid. The body is penalized toward the rigid-body
+//! velocity field `v_s(x) = v + ω × (x - x_c)`, so the tangential traction that
+//! spins an asymmetric body is resolved. The moment of inertia of the ellipse
+//! is `I = ¼ m (a² + b²)`, which reduces to `½ m a²` for a disk.
+//!
+//! The velocity, position and orientation are advanced with the flow's own step,
+//! `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, `ω ← ω + (τ / I_eff) dt`,
+//! `θ ← θ + ½ (ω_old + ω) dt`, and the body's [`Region`] is re-rasterised from
+//! the rotated geometry each step. The explicit partitioned coupling carries the
+//! displaced fluid's inertia so it stays stable: `added_mass` for translation
+//! and `added_inertia` for rotation, each four times the displaced fluid's
+//! discrete inertia about the body centre. The factor mirrors the translation
+//! term, which carries the fluid the penalty has to accelerate in one step.
+//!
+//! For a circular body rotation leaves the rasterised mask unchanged by
+//! geometry, so the CLI's disk does not move its cells as it turns; the angle
+//! and angular velocity are still integrated and reported. An elliptical body
+//! (or any body with parts at different radii) does change its mask.
+//!
+//! The spatial angular-momentum ledger is reported by the flow step: the
+//! angular impulses of the advective, viscous, pressure, body-force and buoyancy
+//! terms plus the boundary flux balance the angular momentum of fluid plus body.
 
 use std::f64::consts::PI;
 
@@ -81,17 +103,21 @@ impl std::fmt::Display for BodyError {
 
 impl std::error::Error for BodyError {}
 
-/// A circular rigid body translating through the flow grid.
+/// A rigid elliptical body translating and rotating through the flow grid.
+///
+/// A disk is the special case `semi_axes = [a, a]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigidBody2D {
     /// Centre in metres.
     pub centre: [f64; 2],
     /// Centre velocity in m/s.
     pub velocity: [f64; 2],
-    /// Angular velocity in rad/s. Measured but not integrated.
+    /// Angular velocity in rad/s.
     pub angular_velocity: f64,
-    /// Radius in metres.
-    pub radius: f64,
+    /// Orientation of the body's local `x` axis in radians.
+    pub angle: f64,
+    /// Semi-axes along the body's local `x` and `y` axes, in metres.
+    pub semi_axes: [f64; 2],
     /// Solid density in kg/m³.
     pub density: f64,
     /// Density of the surrounding fluid in kg/m³.
@@ -121,12 +147,16 @@ pub struct BodyStep {
     pub velocity: [f64; 2],
     /// Centre after the step, m.
     pub centre: [f64; 2],
+    /// Angular velocity after the step, rad/s.
+    pub angular_velocity: f64,
+    /// Orientation after the step, rad.
+    pub angle: f64,
     /// Impulse the tank wall delivered to the body over the step, kg·m/s.
     pub wall_impulse: [f64; 2],
 }
 
 impl RigidBody2D {
-    /// Builds a body from its declared state.
+    /// Builds a disk from its declared state.
     ///
     /// # Errors
     ///
@@ -140,7 +170,43 @@ impl RigidBody2D {
         fluid_density: f64,
         gravity: [f64; 2],
     ) -> Result<Self, BodyError> {
-        if !(radius.is_finite() && radius > 0.0) {
+        Self::new_ellipse(
+            centre,
+            velocity,
+            angular_velocity,
+            0.0,
+            [radius, radius],
+            density,
+            fluid_density,
+            gravity,
+        )
+    }
+
+    /// Builds an elliptical body from its declared state.
+    ///
+    /// `semi_axes` are the half-lengths along the body's local `x` and `y`
+    /// axes, and `angle` rotates the local frame counter-clockwise from the
+    /// grid's `x` axis.
+    ///
+    /// # Errors
+    ///
+    /// Rejects non-positive or non-finite semi-axes or density.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_ellipse(
+        centre: [f64; 2],
+        velocity: [f64; 2],
+        angular_velocity: f64,
+        angle: f64,
+        semi_axes: [f64; 2],
+        density: f64,
+        fluid_density: f64,
+        gravity: [f64; 2],
+    ) -> Result<Self, BodyError> {
+        if !(semi_axes[0].is_finite()
+            && semi_axes[0] > 0.0
+            && semi_axes[1].is_finite()
+            && semi_axes[1] > 0.0)
+        {
             return Err(BodyError::InvalidRadius);
         }
         if !(density.is_finite() && density > 0.0) {
@@ -150,7 +216,8 @@ impl RigidBody2D {
             centre,
             velocity,
             angular_velocity,
-            radius,
+            angle,
+            semi_axes,
             density,
             fluid_density,
             gravity,
@@ -160,9 +227,14 @@ impl RigidBody2D {
         })
     }
 
+    /// Bounding radius in metres (the semi-major axis).
+    pub fn radius(&self) -> f64 {
+        self.semi_axes[0].max(self.semi_axes[1])
+    }
+
     /// Cross-sectional area in m² (the volume per metre of depth).
     pub fn area(&self) -> f64 {
-        PI * self.radius * self.radius
+        PI * self.semi_axes[0] * self.semi_axes[1]
     }
 
     /// Mass in kg per metre of depth.
@@ -170,14 +242,57 @@ impl RigidBody2D {
         self.density * self.area()
     }
 
-    /// Moment of inertia `½ m a²` about the centre, kg·m².
+    /// Moment of inertia `¼ m (a² + b²)` about the centre, kg·m².
+    ///
+    /// For a disk `a = b` this is the familiar `½ m a²`.
     pub fn moment_of_inertia(&self) -> f64 {
-        0.5 * self.mass() * self.radius * self.radius
+        let [a, b] = self.semi_axes;
+        0.25 * self.mass() * (a * a + b * b)
     }
 
-    /// The cells the body currently covers on `grid`.
+    /// Rotational added inertia about the centre, kg·m²: four times the
+    /// discrete moment of inertia of the displaced fluid, mirroring the
+    /// translational `4 ρ_f V` added mass.
+    ///
+    /// The explicit partitioned coupling is only stable when the body carries
+    /// the inertia the penalty has to swing in one step; the factor of four
+    /// gives the same margin as the translational term.
+    pub fn rotational_added_inertia(
+        &self,
+        fluid_density: f64,
+        region: &Region,
+        grid: &Grid2D,
+    ) -> f64 {
+        let mut inertia = 0.0;
+        for (i, j) in region.cells() {
+            let [x, y] = grid.cell_center(i, j);
+            let dx = x - self.centre[0];
+            let dy = y - self.centre[1];
+            inertia += (dx * dx + dy * dy) * grid.volume();
+        }
+        4.0 * fluid_density * inertia
+    }
+
+    /// The cells the body currently covers on `grid`, rasterised from the
+    /// rotated geometry.
+    ///
+    /// For a circular body the mask is rotation-invariant, so the disk is
+    /// returned directly (keeping cell membership exactly independent of the
+    /// angle rather than subject to round-off in `sin`/`cos`).
     pub fn region(&self, grid: &Grid2D) -> Region {
-        Region::disk(grid, self.centre, self.radius)
+        let [a, b] = self.semi_axes;
+        if a == b {
+            return Region::disk(grid, self.centre, a);
+        }
+        let (sin, cos) = self.angle.sin_cos();
+        let [cx, cy] = self.centre;
+        Region::from_fn(grid, |x, y| {
+            let dx = x - cx;
+            let dy = y - cy;
+            let local_x = cos * dx + sin * dy;
+            let local_y = -sin * dx + cos * dy;
+            (local_x / a).powi(2) + (local_y / b).powi(2) <= 1.0
+        })
     }
 
     /// Whether the centre still lies inside the domain box.
@@ -204,8 +319,9 @@ impl RigidBody2D {
     /// is held there and the outward velocity component is removed (inelastic
     /// contact), so a body resting on the floor is simulated rather than lost.
     /// `added_mass` is the displaced-fluid mass the penalty must accelerate with
-    /// the body; the partitioned explicit coupling is only stable when the body
-    /// carries it.
+    /// the body; `added_inertia` is the corresponding rotational added inertia
+    /// ([`Self::rotational_added_inertia`]). The partitioned explicit coupling
+    /// is only stable when the body carries both.
     ///
     /// # Errors
     ///
@@ -217,6 +333,7 @@ impl RigidBody2D {
         fluid_impulse: [f64; 2],
         fluid_moment: f64,
         added_mass: f64,
+        added_inertia: f64,
         domain: Option<&Grid2D>,
     ) -> Result<BodyStep, BodyError> {
         if !(dt.is_finite() && dt > 0.0) {
@@ -224,6 +341,7 @@ impl RigidBody2D {
         }
         let mass = self.mass();
         let effective_mass = mass + added_mass.max(0.0);
+        let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
         let net_weight = (self.density - self.fluid_density) * self.area();
         let force = [
             -fluid_impulse[0] / dt + net_weight * self.gravity[0],
@@ -231,22 +349,34 @@ impl RigidBody2D {
         ];
         let torque = -fluid_moment / dt;
         let acceleration = [force[0] / effective_mass, force[1] / effective_mass];
+        let angular_acceleration = torque / effective_inertia;
         let previous = self.velocity;
         let mut velocity = [
             previous[0] + acceleration[0] * dt,
             previous[1] + acceleration[1] * dt,
         ];
+        let previous_omega = self.angular_velocity;
+        let raw_angular_velocity = previous_omega + angular_acceleration * dt;
+        // A symmetric body's torque is round-off (`~1e-19 N·m`); do not seed
+        // that noise back into the flow as a spinning no-slip boundary.
+        let angular_velocity = if raw_angular_velocity.abs() < 1.0e-16 {
+            0.0
+        } else {
+            raw_angular_velocity
+        };
+        let angle = self.angle + 0.5 * (previous_omega + angular_velocity) * dt;
         let free_velocity = velocity;
         let mut centre = [
             self.centre[0] + 0.5 * (previous[0] + velocity[0]) * dt,
             self.centre[1] + 0.5 * (previous[1] + velocity[1]) * dt,
         ];
         if let Some(grid) = domain {
+            let radius = self.radius();
             let [x0, y0] = grid.origin();
             let x1 = x0 + grid.dx() * grid.nx() as f64;
             let y1 = y0 + grid.dy() * grid.ny() as f64;
-            let (lo_x, hi_x) = (x0 + self.radius, x1 - self.radius);
-            let (lo_y, hi_y) = (y0 + self.radius, y1 - self.radius);
+            let (lo_x, hi_x) = (x0 + radius, x1 - radius);
+            let (lo_y, hi_y) = (y0 + radius, y1 - radius);
             if lo_x > hi_x || lo_y > hi_y {
                 return Err(BodyError::OutsideDomain { centre });
             }
@@ -270,7 +400,10 @@ impl RigidBody2D {
             && centre[0].is_finite()
             && centre[1].is_finite()
             && force[0].is_finite()
-            && force[1].is_finite())
+            && force[1].is_finite()
+            && torque.is_finite()
+            && angular_velocity.is_finite()
+            && angle.is_finite())
         {
             return Err(BodyError::NonFiniteState);
         }
@@ -283,6 +416,8 @@ impl RigidBody2D {
         ];
         self.velocity = velocity;
         self.centre = centre;
+        self.angular_velocity = angular_velocity;
+        self.angle = angle;
         self.force = force;
         self.torque = torque;
         self.travelled += displacement;
@@ -293,6 +428,8 @@ impl RigidBody2D {
             travelled: self.travelled,
             velocity,
             centre,
+            angular_velocity,
+            angle,
             wall_impulse,
         })
     }
@@ -355,7 +492,9 @@ mod tests {
             [0.0, -9.81],
         )
         .unwrap();
-        let step = ball.advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, None).unwrap();
+        let step = ball
+            .advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, 0.0, None)
+            .unwrap();
         assert_eq!(step.velocity, [0.0, 0.0]);
         assert_eq!(step.centre, [0.5, 0.5]);
         assert_eq!(step.travelled, 0.0);
@@ -364,7 +503,9 @@ mod tests {
     #[test]
     fn dense_body_falls_and_light_body_rises() {
         let mut heavy = body();
-        let step = heavy.advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, None).unwrap();
+        let step = heavy
+            .advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, 0.0, None)
+            .unwrap();
         assert!(step.velocity[1] < 0.0, "{step:?}");
 
         let mut light = RigidBody2D::new(
@@ -377,7 +518,9 @@ mod tests {
             [0.0, -9.81],
         )
         .unwrap();
-        let step = light.advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, None).unwrap();
+        let step = light
+            .advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, 0.0, None)
+            .unwrap();
         assert!(step.velocity[1] > 0.0, "{step:?}");
     }
 
@@ -386,7 +529,9 @@ mod tests {
         let mut ball = body();
         // The fluid gained 20 kg·m/s downward (negative y); the reaction pushes
         // the body up by 2000 N, beating its 528 N net weight.
-        let step = ball.advance(1.0e-2, [0.0, -20.0], 0.0, 0.0, None).unwrap();
+        let step = ball
+            .advance(1.0e-2, [0.0, -20.0], 0.0, 0.0, 0.0, None)
+            .unwrap();
         assert!(step.velocity[1] > 0.0, "{step:?}");
     }
 
@@ -402,5 +547,107 @@ mod tests {
             (moment - (0.4 - 0.5) * total_weight).abs() < 1.0e-12,
             "{moment}"
         );
+    }
+
+    #[test]
+    fn the_disk_moment_of_inertia_is_half_m_a_squared() {
+        let ball = body();
+        let radius = ball.semi_axes[0];
+        assert!((ball.moment_of_inertia() - 0.5 * ball.mass() * radius * radius).abs() < 1e-18);
+        // An ellipse uses the mean of the squared semi-axes.
+        let ellipse = RigidBody2D::new_ellipse(
+            [0.5, 0.5],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            [0.08, 0.04],
+            7850.0,
+            998.0,
+            [0.0, 0.0],
+        )
+        .unwrap();
+        let expected = 0.25 * ellipse.mass() * (0.08f64.powi(2) + 0.04f64.powi(2));
+        assert!((ellipse.moment_of_inertia() - expected).abs() < 1e-18);
+        // The added inertia is four times the displaced fluid's discrete
+        // moment of inertia, so it is positive for a disk too.
+        let grid = Grid2D::square(1.0, 32).unwrap();
+        let region = ball.region(&grid);
+        assert!(ball.rotational_added_inertia(998.0, &region, &grid) > 0.0);
+        let region = ellipse.region(&grid);
+        assert!(ellipse.rotational_added_inertia(998.0, &region, &grid) > 0.0);
+    }
+
+    #[test]
+    fn torque_free_body_does_not_spin_up() {
+        let mut ball = body();
+        for _ in 0..1000 {
+            ball.advance(1.0e-3, [0.0, 0.0], 0.0, 0.0, 0.0, None)
+                .unwrap();
+        }
+        assert!(
+            ball.angular_velocity.abs() < 1.0e-14,
+            "drift {} rad/s",
+            ball.angular_velocity
+        );
+    }
+
+    #[test]
+    fn a_rotated_ellipse_changes_its_mask_while_a_disk_does_not() {
+        let grid = Grid2D::square(1.0, 32).unwrap();
+        let ellipse = RigidBody2D::new_ellipse(
+            [0.5, 0.5],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            [0.12, 0.05],
+            7850.0,
+            998.0,
+            [0.0, 0.0],
+        )
+        .unwrap();
+        let horizontal = ellipse.region(&grid);
+        let mut turned = ellipse;
+        turned.angle = std::f64::consts::FRAC_PI_2;
+        let vertical = turned.region(&grid);
+        assert_ne!(
+            horizontal, vertical,
+            "the rotated ellipse must repaint cells"
+        );
+        assert_eq!(horizontal.count(), vertical.count());
+
+        let mut disk = body();
+        let before = disk.region(&grid);
+        disk.angle = 1.2345;
+        assert_eq!(before, disk.region(&grid), "a disk is rotation-invariant");
+    }
+
+    #[test]
+    fn the_angular_update_uses_the_interfacial_torque_and_added_inertia() {
+        let mut ellipse = RigidBody2D::new_ellipse(
+            [0.5, 0.5],
+            [0.0, 0.0],
+            0.0,
+            0.0,
+            [0.08, 0.04],
+            7850.0,
+            998.0,
+            [0.0, 0.0],
+        )
+        .unwrap();
+        let inertia = ellipse.moment_of_inertia();
+        let grid = Grid2D::square(1.0, 32).unwrap();
+        let region = ellipse.region(&grid);
+        let added = ellipse.rotational_added_inertia(998.0, &region, &grid);
+        let dt = 1.0e-4;
+        // Positive fluid angular momentum means the fluid pushed the body the
+        // other way.
+        let step = ellipse
+            .advance(dt, [0.0, 0.0], 1.0e-6, 0.0, added, None)
+            .unwrap();
+        let expected_torque = -1.0e-6 / dt;
+        let expected_omega = expected_torque * dt / (inertia + added);
+        assert!((step.torque - expected_torque).abs() < 1e-12);
+        assert!((step.angular_velocity - expected_omega).abs() < 1e-18);
+        assert!(step.angle.abs() > 0.0);
     }
 }
