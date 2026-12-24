@@ -1008,6 +1008,7 @@ fn finish_coupled_3d_gpu(
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity: stats.max_velocity,

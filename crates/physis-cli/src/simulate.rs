@@ -1336,6 +1336,7 @@ fn execute_flow3d_free(
         water_mean,
         elapsed: Duration::ZERO,
         reaction: None,
+        reaction_spatial3d: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity,
