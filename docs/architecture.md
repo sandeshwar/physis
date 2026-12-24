@@ -194,8 +194,9 @@ axis.
 Accepted: one reaction domain, a Michaelis–Menten `rate`, a substrate species
 with a diffusivity `D` (or a material `D`), a `couple` of the form
 `∂(Vessel ∩ Tissue)`, and a vessel field that sets the wall concentration. The
-permeability is read but only used to decide the wall note; the CLI wall is a
-fixed Dirichlet reservoir, i.e. the infinite-permeability limit. The grid is
+permeability is integrated as a finite-permeability wall
+`J = p (c_blood - c_wall)` per boundary face (an undeclared permeability is the
+fixed-concentration `p → ∞` limit). The grid is
 sized from the first-order reaction–diffusion length `√(D·Km/(n·Vmax))`, at
 `λ/8` clamped into the domain's `adaptive` range (`lower.rs:1233`).
 
@@ -536,7 +537,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
 | MPM | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow | No CLI path, no body syntax for material points; `xtask` and the crate tests are the only callers | `rg -ni mpm crates/physis-cli` → no matches; not in `crates/physis-cli/Cargo.toml` |
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
-| Finite-permeability wall in the CLI reaction path | `SpatialSsa::set_wall` with exact inflow/outflow accounting, and `bridge::Wall` | The CLI reads `permeability` only for the note and holds the wall at a fixed concentration, i.e. `p → ∞` | `rg -n set_wall crates/physis-cli` → no matches; the wall note appears in every tissue run |
+| Finite-permeability wall in the CLI reaction path | `physis_reaction::Wall` and `bridge::Wall` | The CLI integrates `J = p (c_blood - c_wall)` per boundary face; an undeclared permeability is the `p → ∞` fixed-concentration limit | The wall note in every tissue run states the integrated `p` and `c_blood`; `acceptance.rs::tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit` |
 | Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
 | 3D flow, momentum and buoyancy | `physis-discir` has the 3D conduction stack the CLI now uses; `physis-mpm::coupling::Flow3D` is a 3D incompressible flow for the MPM interface | `lower_thermal3d` lowers only conduction: a momentum law and the velocity field become notes; the CLI has no 3D flow config | `rg -n Flow3D crates/physis-cli` → no matches; the 3D run prints "momentum is not integrated in the 3D reference solve" and "the 3D conduction solve does not advect" |
@@ -561,8 +562,8 @@ crates is a dependency of `physis-cli`.
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
-| Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4963694108381566e-9 mol, consumed 1.496369331101071e-9 mol | `physis run examples/tissue_oxygen_2d.phys` |
-| Penetration depth | 2.6445422268242525e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
+| Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys` |
+| Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
 | Double-single overhead | 1.30–1.56× the `f32` throughput at about `1e-13` accuracy | ADR 0009 |
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |

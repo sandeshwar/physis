@@ -29,7 +29,7 @@ accuracy claims, so it has no rows.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 143 | 0 | 30 | 21 | 194 |
+| 144 | 0 | 30 | 21 | 195 |
 
 ## README.md
 
@@ -46,8 +46,8 @@ accuracy claims, so it has no rows.
 | R09 | Coupled hot-sphere final water mean | `293.151736681535` | same run and test | verified |
 | R10 | Plume peak upward velocity | `0.0008047103805385288` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
 | R11 | Tissue grid, steps, horizon and warm-up | `31` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `the_2d_examples_keep_their_reference_numbers` | verified |
-| R12 | Oxygen supplied through the capillary wall (mol) | `1.4963694108381566e-9` | `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
-| R13 | Oxygen consumed by respiration (mol) | `1.496369331101071e-9` | same test | verified |
+| R12 | Oxygen supplied through the capillary wall (mol) | `1.4942020171648122e-9` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
+| R13 | Oxygen consumed by respiration (mol) | `1.4942019373283121e-9` | same run and test | verified |
 | R14 | 3D conduction grid and step count | `80` | `docs_snippets.rs::architecture_outputs_match_cli` (3D block) | verified |
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
@@ -274,8 +274,8 @@ accuracy claims, so it has no rows.
 | A07 | Conduction-only GPU residual 9.5367431640625e-7 J, relative 1.9442298694112165e-16 after 2 steps | `9.5367431640625e-7` | no repo fixture runs that copy | unguarded |
 | A08 | 3D grid 80×80×80 with 0.025 m cells | `80` | `architecture_outputs_match_cli` (3D block) | verified |
 | A09 | 3D result 598.3089873403553 / 293.15009736380546 K, 2 steps, max CFL 0.5, zero drift | `598.3089873403553` | same test | verified |
-| A10 | Tissue run 31×31, 171 steps, 3942 warm-up, supplied 1.4963694108381566e-9, consumed 1.496369331101071e-9 | `31` | `architecture_outputs_match_cli` (reaction block) | verified |
-| A11 | Penetration depth 2.6445422268242525e-4 m vs analytic 2.5819888974716116e-4 m | `2.6445422268242525e-4` | same test | verified |
+| A10 | Tissue run 31×31, 171 steps, 3942 warm-up, supplied 1.4942020171648122e-9, consumed 1.4942019373283121e-9, wall flux 7.47101008582406e-8 mol/(m² s) | `31` | `architecture_outputs_match_cli` (reaction block) | verified |
+| A11 | Penetration depth 2.6406140421257493e-4 m vs analytic 2.5819888974716116e-4 m | `2.6406140421257493e-4` | same test | verified |
 | A12 | Metal stencil throughput 2.6e9 at 512², 100 iterations | `2.6e9` | ADR 0006 measurement; hardware dependent | excluded |
 | A13 | Double-single overhead 1.30–1.56× at about 1e-13 | `1e-13` | accuracy verified (1.263e-13); ratio hardware dependent | excluded |
 | A14 | Census buckets: 8 readbacks per run | `8` | `crates/physis-cli/src/gpu.rs` `CENSUS_BUCKETS` | verified |
@@ -284,6 +284,7 @@ accuracy claims, so it has no rows.
 | A17 | Body cells across: 4 (flow), 8 (conduction 2D), 4 (3D) | `4` | `lower.rs` constants and resulting grids | verified |
 | A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |
+| A20 | O2 wall flux through the capillary wall | `7.47101008582406e-8` | `physis run examples/tissue_oxygen_2d.phys --backend cpu` prints `O2 wall flux: 7.47101008582406e-8 mol/(m² s)`; pinned in `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
@@ -333,8 +334,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 63 claims and
-exits 0 on the current tree (`check-claims: all 63 checked claims match
+measured value falls outside the documented tolerance. It checks 64 claims and
+exits 0 on the current tree (`check-claims: all 64 checked claims match
 docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
 from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored
