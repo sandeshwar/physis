@@ -47,6 +47,7 @@
 
 pub mod advection3d;
 pub mod amr;
+pub mod amr3d;
 pub mod case;
 pub mod conservation;
 pub mod field;
