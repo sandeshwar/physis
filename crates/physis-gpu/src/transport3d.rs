@@ -29,6 +29,13 @@
 //! totals rings. Timestamps around the cell-parallel passes, when the adapter
 //! supports `TIMESTAMP_QUERY`, report GPU-only time separately from the host
 //! wall clock.
+//!
+//! [`DsTransportSolver3D::new_coupled`] builds the staggered-velocity twin for
+//! a coupled 3D flow: [`CoupledModel3D`] carries the flat `x`, `y` and `z` face
+//! velocities and [`DsTransportSolver3D::update_velocity`] re-uploads them
+//! before the next step. Its kernels reproduce `face_fluxes3d` with a
+//! staggered `FaceVector3D`, including the direction-consistent upwind
+//! reconstruction and the time-averaged boundary ledger.
 
 use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, WGSL as DS_WGSL};
@@ -37,6 +44,8 @@ use crate::support::{map_buffer, read_back, storage_entry};
 
 const STAGE_WGSL: &str = include_str!("transport3d_stage.wgsl");
 const BALANCE_WGSL: &str = include_str!("transport3d_balance.wgsl");
+const COUPLED_STAGE_WGSL: &str = include_str!("transport3d_coupled_stage.wgsl");
+const COUPLED_BALANCE_WGSL: &str = include_str!("transport3d_coupled_balance.wgsl");
 
 /// Bytes of the stage parameter block.
 const STAGE_PARAMS_BYTES: u64 = 112;
@@ -176,6 +185,101 @@ impl TransportModel3D {
     }
 }
 
+/// Coefficients and control for one coupled 3D thermal–flow solve.
+///
+/// This is the three-dimensional twin of [`crate::CoupledModel`]: a
+/// cell-centred temperature advected by a staggered (x-face, y-face, z-face)
+/// velocity field, with piecewise capacity/diffusivity, harmonically averaged
+/// conductivity `k = capacity * diffusivity`, Neumann walls and Heun.
+///
+/// The face velocities are flat and halo-free, matching
+/// [`crate::PressureProjection3D`]:
+///
+/// - `velocity_x[i + (nx + 1) * (j + ny * k)]` for `i in 0..=nx`;
+/// - `velocity_y[i + nx * (j + (ny + 1) * k)]` for `j in 0..=ny`;
+/// - `velocity_z[i + nx * (j + ny * k)]` for `k in 0..=nz`.
+///
+/// The advective reconstruction is direction-consistent per face: for a
+/// positive face speed the upstream cell is the one before the face and the
+/// far cell two cells upstream, matching `physis-discir`'s
+/// `face_fluxes3d` after commit 1618310.
+#[derive(Debug, Clone)]
+pub struct CoupledModel3D {
+    /// Cell width in metres.
+    pub dx: f64,
+    /// Cell height in metres.
+    pub dy: f64,
+    /// Cell depth in metres.
+    pub dz: f64,
+    /// `x` face velocity in m/s.
+    pub velocity_x: Vec<f64>,
+    /// `y` face velocity in m/s.
+    pub velocity_y: Vec<f64>,
+    /// `z` face velocity in m/s.
+    pub velocity_z: Vec<f64>,
+    /// Volumetric heat capacity in J/(m³·K), haloed.
+    pub capacity: Vec<f64>,
+    /// Thermal diffusivity in m²/s, haloed.
+    pub diffusivity: Vec<f64>,
+    /// Advective face reconstruction.
+    pub scheme: AdvectionScheme3D,
+    /// Time integrator.
+    pub time: TimeScheme3D,
+    /// Largest admissible local Courant number.
+    pub max_courant: f64,
+}
+
+impl CoupledModel3D {
+    /// Builds a coupled model with the CPU solver's defaults: second-order
+    /// upwind and Heun.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        velocity_x: Vec<f64>,
+        velocity_y: Vec<f64>,
+        velocity_z: Vec<f64>,
+        capacity: Vec<f64>,
+        diffusivity: Vec<f64>,
+        max_courant: f64,
+    ) -> Self {
+        let max_courant = if max_courant.is_finite() && max_courant > 0.0 {
+            max_courant.min(1.0)
+        } else {
+            0.5
+        };
+        Self {
+            dx,
+            dy,
+            dz,
+            velocity_x,
+            velocity_y,
+            velocity_z,
+            capacity,
+            diffusivity,
+            scheme: AdvectionScheme3D::default(),
+            time: TimeScheme3D::default(),
+            max_courant,
+        }
+    }
+
+    /// Selects the advective reconstruction.
+    #[must_use]
+    pub fn with_scheme(mut self, scheme: AdvectionScheme3D) -> Self {
+        self.scheme = scheme;
+        self
+    }
+
+    /// Selects the time integrator.
+    #[must_use]
+    pub fn with_time(mut self, time: TimeScheme3D) -> Self {
+        self.time = time;
+        self
+    }
+}
+
 /// The quantities one 3D transport step applied.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalStep3D {
@@ -205,6 +309,52 @@ struct Layouts3D {
     balance: wgpu::BindGroupLayout,
 }
 
+/// Uniform-velocity (direction-consistent upwind, Euler or Heun) state.
+struct UniformState3D {
+    velocity: [f64; 3],
+    scheme: AdvectionScheme3D,
+    time: TimeScheme3D,
+    pipelines: Pipelines3D,
+    params_stage: wgpu::Buffer,
+    stage1_groups: [wgpu::BindGroup; 3],
+    stage2_groups: [wgpu::BindGroup; 3],
+    euler_groups: [wgpu::BindGroup; 3],
+    balance_groups: [wgpu::BindGroup; 3],
+}
+
+/// Coupled (staggered-velocity, Euler or Heun) state.
+struct CoupledState3D {
+    scheme: AdvectionScheme3D,
+    time: TimeScheme3D,
+    diffusivity: Vec<f64>,
+    stage1: wgpu::ComputePipeline,
+    stage2: wgpu::ComputePipeline,
+    balance: wgpu::ComputePipeline,
+    params_stage: wgpu::Buffer,
+    stage1_groups: [wgpu::BindGroup; 3],
+    stage2_groups: [wgpu::BindGroup; 3],
+    euler_groups: [wgpu::BindGroup; 3],
+    balance_groups: [wgpu::BindGroup; 3],
+    velocity_x: wgpu::Buffer,
+    velocity_y: wgpu::Buffer,
+    velocity_z: wgpu::Buffer,
+}
+
+/// Which 3D transport step the solver was built for.
+enum Mode3D {
+    Uniform(Box<UniformState3D>),
+    Coupled(Box<CoupledState3D>),
+}
+
+impl Mode3D {
+    fn time(&self) -> TimeScheme3D {
+        match self {
+            Self::Uniform(state) => state.time,
+            Self::Coupled(state) => state.time,
+        }
+    }
+}
+
 /// One submitted batch whose boundary totals have not been read back yet.
 struct PendingBatch3D {
     steps: u32,
@@ -220,19 +370,11 @@ pub struct DsTransportSolver3D<'a> {
     dx: f64,
     dy: f64,
     dz: f64,
-    velocity: [f64; 3],
-    scheme: AdvectionScheme3D,
-    time: TimeScheme3D,
     max_courant: f64,
     max_rate: f64,
-    pipelines: Pipelines3D,
-    params_stage: wgpu::Buffer,
+    mode: Mode3D,
     params_balance: wgpu::Buffer,
     param_stride: u64,
-    stage1_groups: [wgpu::BindGroup; 3],
-    stage2_groups: [wgpu::BindGroup; 3],
-    euler_groups: [wgpu::BindGroup; 3],
-    balance_groups: [wgpu::BindGroup; 3],
     state: Vec<wgpu::Buffer>,
     totals: wgpu::Buffer,
     timestamps: bool,
@@ -529,19 +671,387 @@ impl<'a> DsTransportSolver3D<'a> {
             dx: model.dx,
             dy: model.dy,
             dz: model.dz,
-            velocity: model.velocity,
-            scheme: model.scheme,
-            time: model.time,
             max_courant: model.max_courant,
             max_rate,
-            pipelines,
-            params_stage,
+            mode: Mode3D::Uniform(Box::new(UniformState3D {
+                velocity: model.velocity,
+                scheme: model.scheme,
+                time: model.time,
+                pipelines,
+                params_stage,
+                stage1_groups,
+                stage2_groups,
+                euler_groups,
+                balance_groups,
+            })),
             params_balance,
             param_stride,
-            stage1_groups,
-            stage2_groups,
-            euler_groups,
-            balance_groups,
+            state,
+            totals,
+            timestamps,
+            query_pool,
+            query_next: 0,
+            batch_query_slot: None,
+            encoder: None,
+            batch_steps: 0,
+            batch_dt: 0.0,
+            batch_limit: MAX_BATCH,
+            pending: Vec::new(),
+            current: 0,
+            boundary_in: 0.0,
+            boundary_out: 0.0,
+            gpu_seconds: 0.0,
+            gpu_steps: 0,
+        })
+    }
+
+    /// Compiles the coupled 3D transport kernels for a staggered velocity
+    /// field.
+    ///
+    /// This is the library half of the 3D coupled thermal–flow step: the
+    /// caller supplies the cell-centred temperature with [`Self::upload_state`]
+    /// and advances it with [`Self::step`], which reproduces
+    /// `physis-discir`'s `AdvectionDiffusion3D` step with a staggered
+    /// `FaceVector3D` (direction-consistent second-order upwind, harmonic
+    /// conductivity, Neumann walls and Heun by default). [`Self::update_velocity`]
+    /// re-uploads the projected velocity before the next step.
+    pub fn new_coupled(
+        device: &'a Device,
+        grid: Grid3D,
+        model: CoupledModel3D,
+    ) -> Result<Self, GpuError> {
+        let len = grid.len();
+        let nx = grid.nx() as usize;
+        let ny = grid.ny() as usize;
+        let nz = grid.nz() as usize;
+        if model.capacity.len() != len || model.diffusivity.len() != len {
+            return Err(GpuError::InvalidConfig(format!(
+                "capacity/diffusivity need {len} haloed values, got {} / {}",
+                model.capacity.len(),
+                model.diffusivity.len()
+            )));
+        }
+        let x_faces = (nx + 1) * ny * nz;
+        let y_faces = nx * (ny + 1) * nz;
+        let z_faces = nx * ny * (nz + 1);
+        if model.velocity_x.len() != x_faces
+            || model.velocity_y.len() != y_faces
+            || model.velocity_z.len() != z_faces
+        {
+            return Err(GpuError::InvalidConfig(format!(
+                "staggered velocity needs {x_faces} x faces, {y_faces} y faces and {z_faces} z faces, got {} / {} / {}",
+                model.velocity_x.len(),
+                model.velocity_y.len(),
+                model.velocity_z.len()
+            )));
+        }
+        if !(model.dx.is_finite()
+            && model.dx > 0.0
+            && model.dy.is_finite()
+            && model.dy > 0.0
+            && model.dz.is_finite()
+            && model.dz > 0.0)
+        {
+            return Err(GpuError::InvalidConfig(
+                "cell size must be positive and finite".to_owned(),
+            ));
+        }
+        for z in 0..grid.nz() {
+            for y in 0..grid.ny() {
+                for x in 0..grid.nx() {
+                    let index = grid.index(x, y, z);
+                    let capacity = model.capacity[index];
+                    if !(capacity.is_finite() && capacity > 0.0) {
+                        return Err(GpuError::InvalidConfig(
+                            "capacity must be positive and finite".to_owned(),
+                        ));
+                    }
+                    let diffusivity = model.diffusivity[index];
+                    if !(diffusivity.is_finite() && diffusivity >= 0.0) {
+                        return Err(GpuError::InvalidConfig(
+                            "diffusivity must be non-negative and finite".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        if model
+            .velocity_x
+            .iter()
+            .chain(&model.velocity_y)
+            .chain(&model.velocity_z)
+            .any(|speed| !speed.is_finite())
+        {
+            return Err(GpuError::InvalidConfig(
+                "velocity must be finite".to_owned(),
+            ));
+        }
+        check_grid3d(device, grid, 12)?;
+
+        let max_rate = coupled_max_rate3d(
+            &model.velocity_x,
+            &model.velocity_y,
+            &model.velocity_z,
+            &model.diffusivity,
+            nx,
+            ny,
+            nz,
+            model.dx,
+            model.dy,
+            model.dz,
+        )?;
+
+        let wgpu_device = device.wgpu_device();
+        let stage_module = shader_module(
+            wgpu_device,
+            "physis transport 3d coupled stage kernel",
+            COUPLED_STAGE_WGSL,
+        );
+        let balance_module = shader_module(
+            wgpu_device,
+            "physis transport 3d coupled balance kernel",
+            COUPLED_BALANCE_WGSL,
+        );
+
+        let stage_layout = make_layout(
+            wgpu_device,
+            "physis transport 3d coupled stage layout",
+            &[
+                uniform_entry(0, STAGE_PARAMS_BYTES),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                storage_entry(6, false),
+                storage_entry(7, true),
+                storage_entry(8, true),
+                storage_entry(9, true),
+            ],
+        );
+        let balance_layout = make_layout(
+            wgpu_device,
+            "physis transport 3d coupled balance layout",
+            &[
+                uniform_entry_dynamic(0, BALANCE_PARAMS_BYTES),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                storage_entry(6, true),
+                storage_entry(7, true),
+                storage_entry(8, false),
+            ],
+        );
+        let stage1 = make_pipeline(
+            wgpu_device,
+            "physis transport 3d coupled stage1 pipeline",
+            &stage_module,
+            &stage_layout,
+            "stage1",
+        );
+        let stage2 = make_pipeline(
+            wgpu_device,
+            "physis transport 3d coupled stage2 pipeline",
+            &stage_module,
+            &stage_layout,
+            "stage2",
+        );
+        let balance = make_pipeline(
+            wgpu_device,
+            "physis transport 3d coupled balance pipeline",
+            &balance_module,
+            &balance_layout,
+            "balance",
+        );
+
+        let new_pair = |label: &str| pair_buffer(device, label, grid);
+        let state = vec![
+            new_pair("physis transport 3d state A"),
+            new_pair("physis transport 3d state B"),
+            new_pair("physis transport 3d state C"),
+        ];
+        let capacity = new_pair("physis transport 3d capacity");
+        let conductivity = new_pair("physis transport 3d conductivity");
+        let inv_capacity = new_pair("physis transport 3d inverse capacity");
+        let write_pairs = |buffer: &wgpu::Buffer, values: &[f64]| {
+            device.queue().write_buffer(buffer, 0, &interleave(values));
+        };
+        write_pairs(&capacity, &model.capacity);
+        let conductivity_field: Vec<f64> = model
+            .capacity
+            .iter()
+            .zip(&model.diffusivity)
+            .map(|(capacity, diffusivity)| capacity * diffusivity)
+            .collect();
+        write_pairs(&conductivity, &conductivity_field);
+        let inv_capacity_field: Vec<f64> = model
+            .capacity
+            .iter()
+            .map(|capacity| if *capacity > 0.0 { 1.0 / capacity } else { 0.0 })
+            .collect();
+        write_pairs(&inv_capacity, &inv_capacity_field);
+
+        let velocity_buffer = |label: &str, values: &[f64]| {
+            let buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (values.len() as u64) * 8,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            device.queue().write_buffer(&buffer, 0, &interleave(values));
+            buffer
+        };
+        let velocity_x = velocity_buffer("physis transport 3d velocity x", &model.velocity_x);
+        let velocity_y = velocity_buffer("physis transport 3d velocity y", &model.velocity_y);
+        let velocity_z = velocity_buffer("physis transport 3d velocity z", &model.velocity_z);
+
+        let params_stage = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis transport 3d coupled stage params"),
+            size: STAGE_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        device.queue().write_buffer(
+            &params_stage,
+            0,
+            &stage_params_bytes(
+                grid,
+                &ModelBits {
+                    dx: model.dx,
+                    dy: model.dy,
+                    dz: model.dz,
+                    velocity: [0.0; 3],
+                    scheme: model.scheme,
+                    time: model.time,
+                },
+                0.0,
+            ),
+        );
+
+        let alignment = u64::from(
+            wgpu_device
+                .limits()
+                .min_uniform_buffer_offset_alignment
+                .max(BALANCE_PARAMS_BYTES as u32),
+        );
+        let param_stride = BALANCE_PARAMS_BYTES.div_ceil(alignment) * alignment;
+        let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis transport 3d coupled balance params"),
+            size: u64::from(MAX_BATCH) * param_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let totals = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis transport 3d boundary totals"),
+            size: u64::from(MAX_BATCH) * TOTALS_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let make_group =
+            |label: &str, layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
+                wgpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries,
+                })
+            };
+        let stage_group =
+            |state_buf: &wgpu::Buffer, half_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
+                make_group(
+                    "physis transport 3d coupled stage bind group",
+                    &stage_layout,
+                    &[
+                        bind(0, &params_stage),
+                        bind(1, state_buf),
+                        bind(2, half_buf),
+                        bind(3, &capacity),
+                        bind(4, &conductivity),
+                        bind(5, &inv_capacity),
+                        bind(6, out_buf),
+                        bind(7, &velocity_x),
+                        bind(8, &velocity_y),
+                        bind(9, &velocity_z),
+                    ],
+                )
+            };
+        let stage1_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|cur| {
+            stage_group(&state[cur], &state[(cur + 2) % 3], &state[(cur + 1) % 3])
+        });
+        let stage2_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|cur| {
+            stage_group(&state[(cur + 1) % 3], &state[(cur + 2) % 3], &state[cur])
+        });
+        let euler_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|cur| {
+            stage_group(&state[cur], &state[(cur + 2) % 3], &state[(cur + 1) % 3])
+        });
+        let balance_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|cur| {
+            make_group(
+                "physis transport 3d coupled balance bind group",
+                &balance_layout,
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params_balance,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(BALANCE_PARAMS_BYTES),
+                        }),
+                    },
+                    bind(1, &state[cur]),
+                    bind(2, &state[(cur + 1) % 3]),
+                    bind(3, &capacity),
+                    bind(4, &conductivity),
+                    bind(5, &velocity_x),
+                    bind(6, &velocity_y),
+                    bind(7, &velocity_z),
+                    bind(8, &totals),
+                ],
+            )
+        });
+
+        let timestamps = device.supports_timestamps();
+        let query_pool = if timestamps {
+            (0..QUERY_POOL)
+                .map(|slot| {
+                    wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some(&format!("physis transport 3d timestamps {slot}")),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2 * MAX_BATCH,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            device,
+            grid,
+            dx: model.dx,
+            dy: model.dy,
+            dz: model.dz,
+            max_courant: model.max_courant,
+            max_rate,
+            mode: Mode3D::Coupled(Box::new(CoupledState3D {
+                scheme: model.scheme,
+                time: model.time,
+                diffusivity: model.diffusivity,
+                stage1,
+                stage2,
+                balance,
+                params_stage,
+                stage1_groups,
+                stage2_groups,
+                euler_groups,
+                balance_groups,
+                velocity_x,
+                velocity_y,
+                velocity_z,
+            })),
+            params_balance,
+            param_stride,
             state,
             totals,
             timestamps,
@@ -646,6 +1156,79 @@ impl<'a> DsTransportSolver3D<'a> {
         dt * self.max_rate
     }
 
+    /// Replaces the staggered velocity of a coupled solver.
+    ///
+    /// A 3D momentum step produces a new velocity every step; call this before
+    /// [`Self::step`] to advance the temperature with it. The stability limit
+    /// is recomputed so the next [`Self::stable_dt`] reflects the new velocity.
+    pub fn update_velocity(
+        &mut self,
+        velocity_x: &[f64],
+        velocity_y: &[f64],
+        velocity_z: &[f64],
+    ) -> Result<(), GpuError> {
+        let nx = self.grid.nx() as usize;
+        let ny = self.grid.ny() as usize;
+        let nz = self.grid.nz() as usize;
+        let x_faces = (nx + 1) * ny * nz;
+        let y_faces = nx * (ny + 1) * nz;
+        let z_faces = nx * ny * (nz + 1);
+        if velocity_x.len() != x_faces || velocity_y.len() != y_faces || velocity_z.len() != z_faces
+        {
+            return Err(GpuError::InvalidConfig(format!(
+                "staggered velocity needs {x_faces} x faces, {y_faces} y faces and {z_faces} z faces, got {} / {} / {}",
+                velocity_x.len(),
+                velocity_y.len(),
+                velocity_z.len()
+            )));
+        }
+        if velocity_x
+            .iter()
+            .chain(velocity_y)
+            .chain(velocity_z)
+            .any(|speed| !speed.is_finite())
+        {
+            return Err(GpuError::InvalidConfig(
+                "velocity must be finite".to_owned(),
+            ));
+        }
+        let Mode3D::Coupled(state) = &self.mode else {
+            return Err(GpuError::InvalidConfig(
+                "update_velocity needs a coupled solver".to_owned(),
+            ));
+        };
+        let max_rate = coupled_max_rate3d(
+            velocity_x,
+            velocity_y,
+            velocity_z,
+            &state.diffusivity,
+            nx,
+            ny,
+            nz,
+            self.dx,
+            self.dy,
+            self.dz,
+        )?;
+        // Steps recorded before the new velocity must keep the old one. Queue
+        // writes are ordered after submissions, so flushing is enough; the
+        // boundary totals are collected later at the census readback.
+        self.flush()?;
+        let Mode3D::Coupled(state) = &self.mode else {
+            unreachable!("mode checked above");
+        };
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_x, 0, &interleave(velocity_x));
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_y, 0, &interleave(velocity_y));
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_z, 0, &interleave(velocity_z));
+        self.max_rate = max_rate;
+        Ok(())
+    }
+
     /// Advances one step of at most `requested` seconds, clamped to
     /// [`Self::stable_dt`] exactly like `CflControl3D::clamp_dt` on the CPU
     /// path. The step is recorded into the current submission batch and
@@ -674,10 +1257,7 @@ impl<'a> DsTransportSolver3D<'a> {
             }
             // The stage buffer holds every cell-parallel parameter and is
             // rewritten once per batch when the step length changes.
-            let bytes = self.stage_params_bytes(dt);
-            self.device
-                .queue()
-                .write_buffer(&self.params_stage, 0, &bytes);
+            self.write_stage_params(dt);
         }
 
         let slot = self.batch_steps;
@@ -690,7 +1270,7 @@ impl<'a> DsTransportSolver3D<'a> {
 
         let source = self.current;
         self.record_step(source, slot)?;
-        self.current = match self.time {
+        self.current = match self.mode.time() {
             TimeScheme3D::Euler => (source + 1) % 3,
             TimeScheme3D::Heun => source,
         };
@@ -699,34 +1279,72 @@ impl<'a> DsTransportSolver3D<'a> {
         Ok(LocalStep3D { dt, max_courant })
     }
 
-    fn stage_params_bytes(&self, dt: f64) -> [u8; STAGE_PARAMS_BYTES as usize] {
-        stage_params_bytes(
-            self.grid,
-            &ModelBits {
-                dx: self.dx,
-                dy: self.dy,
-                dz: self.dz,
-                velocity: self.velocity,
-                scheme: self.scheme,
-                time: self.time,
-            },
-            dt,
-        )
+    fn write_stage_params(&self, dt: f64) {
+        match &self.mode {
+            Mode3D::Uniform(state) => {
+                let bytes = stage_params_bytes(
+                    self.grid,
+                    &ModelBits {
+                        dx: self.dx,
+                        dy: self.dy,
+                        dz: self.dz,
+                        velocity: state.velocity,
+                        scheme: state.scheme,
+                        time: state.time,
+                    },
+                    dt,
+                );
+                self.device
+                    .queue()
+                    .write_buffer(&state.params_stage, 0, &bytes);
+            }
+            Mode3D::Coupled(state) => {
+                let bytes = stage_params_bytes(
+                    self.grid,
+                    &ModelBits {
+                        dx: self.dx,
+                        dy: self.dy,
+                        dz: self.dz,
+                        velocity: [0.0; 3],
+                        scheme: state.scheme,
+                        time: state.time,
+                    },
+                    dt,
+                );
+                self.device
+                    .queue()
+                    .write_buffer(&state.params_stage, 0, &bytes);
+            }
+        }
     }
 
     fn balance_params_bytes(&self, slot: u32) -> [u8; BALANCE_PARAMS_BYTES as usize] {
-        balance_params_bytes(
-            self.grid,
-            &ModelBits {
-                dx: self.dx,
-                dy: self.dy,
-                dz: self.dz,
-                velocity: self.velocity,
-                scheme: self.scheme,
-                time: self.time,
-            },
-            slot,
-        )
+        match &self.mode {
+            Mode3D::Uniform(state) => balance_params_bytes(
+                self.grid,
+                &ModelBits {
+                    dx: self.dx,
+                    dy: self.dy,
+                    dz: self.dz,
+                    velocity: state.velocity,
+                    scheme: state.scheme,
+                    time: state.time,
+                },
+                slot,
+            ),
+            Mode3D::Coupled(state) => balance_params_bytes(
+                self.grid,
+                &ModelBits {
+                    dx: self.dx,
+                    dy: self.dy,
+                    dz: self.dz,
+                    velocity: [0.0; 3],
+                    scheme: state.scheme,
+                    time: state.time,
+                },
+                slot,
+            ),
+        }
     }
 
     fn record_step(&mut self, source: usize, slot: u32) -> Result<(), GpuError> {
@@ -742,58 +1360,112 @@ impl<'a> DsTransportSolver3D<'a> {
                 ),
             };
 
-        match self.time {
-            TimeScheme3D::Euler => {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("physis transport 3d Euler stage"),
-                        timestamp_writes: self.stamp(Some(2 * slot), Some(2 * slot + 1)),
-                    });
-                    pass.set_pipeline(&self.pipelines.stage1);
-                    pass.set_bind_group(0, &self.euler_groups[source], &[]);
-                    pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+        let time = self.mode.time();
+        match &self.mode {
+            Mode3D::Uniform(state) => match time {
+                TimeScheme3D::Euler => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d Euler stage"),
+                            timestamp_writes: self.stamp(Some(2 * slot), Some(2 * slot + 1)),
+                        });
+                        pass.set_pipeline(&state.pipelines.stage1);
+                        pass.set_bind_group(0, &state.euler_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d balance"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&state.pipelines.balance);
+                        pass.set_bind_group(0, &state.balance_groups[source], &[dynamic_offset]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
                 }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("physis transport 3d balance"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipelines.balance);
-                    pass.set_bind_group(0, &self.balance_groups[source], &[dynamic_offset]);
-                    pass.dispatch_workgroups(1, 1, 1);
+                TimeScheme3D::Heun => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d Heun stage 1"),
+                            timestamp_writes: self.stamp(Some(2 * slot), None),
+                        });
+                        pass.set_pipeline(&state.pipelines.stage1);
+                        pass.set_bind_group(0, &state.stage1_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
+                    // The balance pass reads the base state and the predictor,
+                    // so it runs before stage 2 overwrites the base plane.
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d balance"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&state.pipelines.balance);
+                        pass.set_bind_group(0, &state.balance_groups[source], &[dynamic_offset]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d Heun stage 2"),
+                            timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
+                        });
+                        pass.set_pipeline(&state.pipelines.stage2);
+                        pass.set_bind_group(0, &state.stage2_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
                 }
-            }
-            TimeScheme3D::Heun => {
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("physis transport 3d Heun stage 1"),
-                        timestamp_writes: self.stamp(Some(2 * slot), None),
-                    });
-                    pass.set_pipeline(&self.pipelines.stage1);
-                    pass.set_bind_group(0, &self.stage1_groups[source], &[]);
-                    pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+            },
+            Mode3D::Coupled(state) => match time {
+                TimeScheme3D::Euler => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d coupled Euler stage"),
+                            timestamp_writes: self.stamp(Some(2 * slot), Some(2 * slot + 1)),
+                        });
+                        pass.set_pipeline(&state.stage1);
+                        pass.set_bind_group(0, &state.euler_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d coupled balance"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&state.balance);
+                        pass.set_bind_group(0, &state.balance_groups[source], &[dynamic_offset]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
                 }
-                // The balance pass reads the base state and the predictor, so
-                // it runs before stage 2 overwrites the base plane.
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("physis transport 3d balance"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipelines.balance);
-                    pass.set_bind_group(0, &self.balance_groups[source], &[dynamic_offset]);
-                    pass.dispatch_workgroups(1, 1, 1);
+                TimeScheme3D::Heun => {
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d coupled Heun stage 1"),
+                            timestamp_writes: self.stamp(Some(2 * slot), None),
+                        });
+                        pass.set_pipeline(&state.stage1);
+                        pass.set_bind_group(0, &state.stage1_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d coupled balance"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&state.balance);
+                        pass.set_bind_group(0, &state.balance_groups[source], &[dynamic_offset]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("physis transport 3d coupled Heun stage 2"),
+                            timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
+                        });
+                        pass.set_pipeline(&state.stage2);
+                        pass.set_bind_group(0, &state.stage2_groups[source], &[]);
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
                 }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("physis transport 3d Heun stage 2"),
-                        timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
-                    });
-                    pass.set_pipeline(&self.pipelines.stage2);
-                    pass.set_bind_group(0, &self.stage2_groups[source], &[]);
-                    pass.dispatch_workgroups(groups_x, groups_y, groups_z);
-                }
-            }
+            },
         }
         self.encoder = Some(encoder);
         Ok(())
@@ -942,6 +1614,52 @@ struct ModelBits {
     velocity: [f64; 3],
     scheme: AdvectionScheme3D,
     time: TimeScheme3D,
+}
+
+/// Largest local CFL rate over a staggered velocity field, matching
+/// `CflControl3D::local_cfl` in `physis-discir`.
+#[allow(clippy::too_many_arguments)]
+fn coupled_max_rate3d(
+    velocity_x: &[f64],
+    velocity_y: &[f64],
+    velocity_z: &[f64],
+    diffusivity: &[f64],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Result<f64, GpuError> {
+    let mut max_rate = 0.0_f64;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let x_index = i + (nx + 1) * (j + ny * k);
+                let y_index = i + nx * (j + (ny + 1) * k);
+                let z_index = i + nx * (j + ny * k);
+                let u_west = velocity_x[x_index];
+                let u_east = velocity_x[x_index + 1];
+                let v_south = velocity_y[y_index];
+                let v_north = velocity_y[y_index + nx];
+                let w_back = velocity_z[z_index];
+                let w_front = velocity_z[z_index + nx * ny];
+                let index = (k + 1) * (ny + 2) * (nx + 2) + (j + 1) * (nx + 2) + (i + 1);
+                let alpha = diffusivity[index];
+                let rate = (u_west.abs() + u_east.abs()) / dx
+                    + (v_south.abs() + v_north.abs()) / dy
+                    + (w_back.abs() + w_front.abs()) / dz
+                    + 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz));
+                if !rate.is_finite() {
+                    return Err(GpuError::InvalidConfig(
+                        "local CFL rate is not finite".to_owned(),
+                    ));
+                }
+                max_rate = max_rate.max(rate);
+            }
+        }
+    }
+    Ok(max_rate)
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,12 +2049,17 @@ fn balance_params_bytes(
 
 #[cfg(test)]
 mod tests {
-    use super::{BALANCE_WGSL, STAGE_WGSL};
+    use super::{BALANCE_WGSL, COUPLED_BALANCE_WGSL, COUPLED_STAGE_WGSL, STAGE_WGSL};
     use crate::float_float::WGSL as DS_WGSL;
 
     #[test]
     fn kernels_parse_and_validate() {
-        for (label, body) in [("stage", STAGE_WGSL), ("balance", BALANCE_WGSL)] {
+        for (label, body) in [
+            ("stage", STAGE_WGSL),
+            ("balance", BALANCE_WGSL),
+            ("coupled stage", COUPLED_STAGE_WGSL),
+            ("coupled balance", COUPLED_BALANCE_WGSL),
+        ] {
             let source = format!("{DS_WGSL}\n{body}");
             match naga::front::wgsl::parse_str(&source) {
                 Ok(module) => {

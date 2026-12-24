@@ -67,8 +67,8 @@ pub use stencil::{
 };
 pub use transport::{CoupledModel, DsTransportSolver, GpuTiming, LocalStep, TransportModel};
 pub use transport3d::{
-    AdvectionScheme3D, ConservationAudit3D, DsTransportSolver3D, GpuTiming3D, LocalStep3D,
-    TimeScheme3D, TransportModel3D, conserved_energy3d, conserved_mass3d,
+    AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, DsTransportSolver3D, GpuTiming3D,
+    LocalStep3D, TimeScheme3D, TransportModel3D, conserved_energy3d, conserved_mass3d,
 };
 
 /// Entry point for compiling and dispatching kernels on the GPU.

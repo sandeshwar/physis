@@ -396,6 +396,106 @@ velocity to the uniform face value), clamp `dt` with `CflControl3D`, call
 close a `ConservationAudit3D` with the solver's `boundary_totals()`. That is a
 `physis-cli` change and is left outside this worktree's scope.
 
+## 3D coupled thermal step: staggered velocity field
+
+The uniform-velocity 3D transport solver above could not drive a 3D coupled
+flow, which needs a cell-centred temperature advected by a staggered velocity
+that changes every step. `physis-gpu` now owns the 3D twin of the 2D coupled
+step:
+
+- `CoupledModel3D` carries the cell spacing, piecewise haloed
+  `capacity`/`diffusivity`, `max_courant`, and the three flat, halo-free
+  staggered face velocities in `f64`, matching the layout `PressureProjection3D`
+  already uses: `velocity_x[i + (nx + 1) * (j + ny * k)]`,
+  `velocity_y[i + nx * (j + (ny + 1) * k)]`, `velocity_z[i + nx * (j + ny * k)]`.
+  It keeps the same `AdvectionScheme3D` / `TimeScheme3D` choices as the uniform
+  model, defaulting to `SecondOrderUpwind` / `Heun`.
+- `DsTransportSolver3D::new_coupled` compiles the staggered kernels; the
+  existing `new` path is untouched. `update_velocity` re-uploads the projected
+  faces before the next step and refreshes the stability limit; queued steps
+  are flushed first so they keep the velocity they were recorded with.
+- `transport3d_coupled_stage.wgsl` reproduces `face_fluxes3d` with a staggered
+  `FaceVector3D`: per-face direction-consistent second-order upwind (the
+  `(i - 1, i - 2)` / `(i, i + 1)` convention from commit 1618310), capacity from
+  the upwind cell, harmonic face conductivity `k = capacity * diffusivity`,
+  Neumann walls by clamping every read into the interior, and the Heun
+  predictor/averaged-flux update.
+- `transport3d_coupled_balance.wgsl` sums the six wall faces of the
+  time-averaged flux (Euler: `F1`; Heun: `0.5 * (F1 + F2)`) using the same
+  staggered face speeds, so the host ledger matches `FaceFluxes3D::boundary_balance`.
+
+A coupled Heun step is three dispatches (stage 1, balance, stage 2), as in the
+uniform 3D path. Because a coupled flow changes velocity every step,
+`update_velocity` ends the current batch; the step still runs asynchronously
+until the next velocity upload or the census readback orders against it.
+
+### Agreement and drift
+
+`crates/physis-gpu/tests/coupled_transport3d.rs` compares the device with
+`physis-discir`'s `AdvectionDiffusion3D` (`SecondOrderUpwind`, `Heun`,
+harmonic conductivity, piecewise capacity, Neumann walls) on the same field,
+driven by a time-varying analytic incompressible velocity:
+`u = 0.05 + A(t) sin(πx) cos(πy) cos(πz)`,
+`v = -A(t) cos(πx) sin(πy) cos(πz)`, `w = 0`, with
+`A(t) = 0.15 (0.5 + 0.5 cos(2π t / 1.5))`. The constant base flow crosses the
+`x` walls so the boundary ledger is exercised; the swirl vanishes on the
+`y`/`z` walls.
+
+| Check | Result |
+| --- | --- |
+| Stable `dt`, GPU vs `CflControl3D::stable_dt` | identical to `1e-12` relative |
+| 50 steps, 16³, time-varying velocity, max relative difference | **1.928e-13** |
+| 20 steps, 12³, Euler/Upwind, time-varying velocity, max relative difference | 4.324e-14 |
+| 500 steps, 20³, time-varying velocity, census every 63 steps, max relative energy drift | **2.397e-15** |
+
+The 500-step audit folds in `boundary_totals()` (`in`/`out` ≈ `4.80e8`/`4.84e8`
+in the conservative units), so an error in the staggered wall flux would show
+up in the drift rather than cancel.
+
+### Measured throughput
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Fixture as above: a piecewise-capacity/diffusivity cube with a
+solid sphere (`r = 0.3`), a smooth temperature field and the same time-varying
+velocity re-uploaded before every step. 20 steps, best of three. "GPU wall"
+covers the state upload, the per-step velocity re-upload, both Heun stages,
+the balance pass and the final readback; "GPU only" comes from timestamp
+queries around the two cell-parallel stages. The CPU column is
+`AdvectionDiffusion3D::advance` with the same velocity sequence and `dt`.
+
+| Grid | Cells | CPU wall | CPU throughput | GPU wall (best) | GPU throughput | GPU-only | Speed-up |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 32³ | 32,768 | 0.0846 s | 7.75e6 cells/s | 0.01289 s | **5.09e7 cells/s** | 2.78e8 cells/s | **6.6x** |
+| 64³ | 262,144 | 0.6427 s | 8.16e6 cells/s | 0.04445 s | **1.18e8 cells/s** | 5.67e8 cells/s | **14.5x** |
+
+Agreement against the CPU after the timed 20 steps was 1.41e-13 (32³) and
+4.77e-13 (64³); the audited relative drift was 8.6e-17 and 1.9e-16. The
+host-device gap is larger than the uniform 3D path's because each step
+re-uploads the three face arrays from the host (at 64³ that is about 6.4 MB per
+step); a CLI path that keeps the projected velocity on the device would remove
+that upload.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test coupled_transport3d -- --nocapture
+cargo run --release -p physis-gpu --example coupled_transport3d_throughput -- \
+    --sizes 32,64 --steps 20 --repeat 3
+```
+
+### What the CLI needs
+
+`physis-cli` can build a `CoupledModel3D` from the 3D flow's projected
+`FaceVector3D` — flattening `x`, `y` and `z` into the three face arrays above
+and copying the haloed `Scalar3D` capacity/diffusivity — then per step call
+`update_velocity` with the new faces and `step`, reading back at the
+`run / 8` census intervals and closing a `ConservationAudit3D` with the
+solver's `boundary_totals()`. `IncompressibleFlow3D::thermal_model` currently
+selects `AdvectionScheme::Upwind`; the device coupled solver supports both
+upwind and second-order upwind, so the CLI should pass the same scheme it
+passes to the CPU reference. That wiring is a `physis-cli` change outside this
+worktree's scope.
+
 ## 3D pressure projection
 
 `physis-discir`'s 3D flow (`crates/physis-discir/src/flow3d.rs`) projected on
