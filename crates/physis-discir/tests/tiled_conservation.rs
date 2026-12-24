@@ -53,9 +53,9 @@ fn mass_is_conserved_over_200_intervals_on_sixteen_bricks() {
     assert_eq!(report.bricks, 16);
     assert_eq!(report.steps.coarse_brick_steps, 0);
     assert!(
-        report.mass_drift_relative() < TOLERANCE,
+        report.scalar_drift_relative() < TOLERANCE,
         "mass drift {:e}",
-        report.mass_drift_relative()
+        report.scalar_drift_relative()
     );
     assert!(
         report.energy_drift_relative() < TOLERANCE,
@@ -81,9 +81,9 @@ fn mixed_buckets_stay_conservative() {
     assert!(report.steps.fine_brick_steps > 0);
     assert!(report.steps.coarse_brick_steps > 0);
     assert!(
-        report.mass_drift_relative() < TOLERANCE,
+        report.scalar_drift_relative() < TOLERANCE,
         "mass drift {:e}",
-        report.mass_drift_relative()
+        report.scalar_drift_relative()
     );
     assert!(
         report.energy_drift_relative() < TOLERANCE,
@@ -131,9 +131,9 @@ fn conduction_only_conserves_energy_with_piecewise_capacity() {
         "energy and mass coincide"
     );
     assert!(
-        report.mass_drift_relative() > 1e-6,
+        report.scalar_drift_relative() > 1e-6,
         "a capacity-weighted scalar should still move mass: {:e}",
-        report.mass_drift_relative()
+        report.scalar_drift_relative()
     );
     assert!(
         report.energy_drift_relative() < TOLERANCE,
@@ -157,8 +157,8 @@ fn local_cfl_activity_also_drives_the_schedule() {
     println!("{report}");
     assert!(report.steps.fine_brick_steps > 0);
     assert!(
-        report.mass_drift_relative() < TOLERANCE,
+        report.scalar_drift_relative() < TOLERANCE,
         "mass drift {:e}",
-        report.mass_drift_relative()
+        report.scalar_drift_relative()
     );
 }

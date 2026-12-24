@@ -85,13 +85,13 @@ fn quiescent_brick_sleeps_until_the_front_arrives() {
         "the front should have crossed: {right_total}"
     );
 
-    let total = quiet.mass_start + 0.0;
-    let drift = (arrival.mass_end - total).abs() / total;
+    let total = quiet.scalar_start + 0.0;
+    let drift = (arrival.scalar_end - total).abs() / total;
     println!(
         "skipped {} brick-steps, {} wakes, total {total:.17} -> {:.17} (rel drift {drift:e})",
         quiet.steps.skipped_brick_steps + arrival.steps.skipped_brick_steps,
         quiet.wakes + arrival.wakes,
-        arrival.mass_end
+        arrival.scalar_end
     );
     assert!(drift < 1e-12, "the conserved total moved by {drift:e}");
 }

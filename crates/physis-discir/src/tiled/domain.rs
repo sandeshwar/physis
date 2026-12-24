@@ -426,7 +426,7 @@ impl TiledDomain {
     /// Runs `intervals` coarse intervals and measures the outcome.
     pub fn run(&mut self, intervals: u32) -> TiledRunReport {
         let clock = Instant::now();
-        let (mass_start, energy_start) = self.totals();
+        let (scalar_start, energy_start) = self.totals();
         let stats_before = *self.schedule.stats();
         let tally_before = self.tally;
 
@@ -440,7 +440,7 @@ impl TiledDomain {
             max_asleep_bricks = max_asleep_bricks.max(interval.skipped());
         }
 
-        let (mass_end, energy_end) = self.totals();
+        let (scalar_end, energy_end) = self.totals();
         let stats = *self.schedule.stats();
         TiledRunReport {
             cells: self.grid.cell_count(),
@@ -450,8 +450,8 @@ impl TiledDomain {
             level: self.level,
             intervals,
             dt: self.schedule.config().dt,
-            mass_start,
-            mass_end,
+            scalar_start,
+            scalar_end,
             energy_start,
             energy_end,
             steps: BucketTally {

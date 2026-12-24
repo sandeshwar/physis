@@ -52,7 +52,7 @@
 //! let mut domain = TiledDomain::from_field(&field, [2, 2], model).unwrap();
 //! domain.schedule_mut().config_mut().dt = 1.0e-3;
 //! let report = domain.run(10);
-//! assert!(report.mass_drift_relative() < 1e-12);
+//! assert!(report.scalar_drift_relative() < 1e-12);
 //! ```
 
 mod domain;
