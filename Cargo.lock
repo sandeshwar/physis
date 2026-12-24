@@ -759,6 +759,7 @@ name = "physis-gpu"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "physis-discir",
  "wgpu",
 ]
 

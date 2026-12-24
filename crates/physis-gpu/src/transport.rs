@@ -49,12 +49,17 @@ use crate::support::{check_grid, map_buffer, read_back, storage_entry};
 const STAGE_WGSL: &str = include_str!("transport_stage.wgsl");
 const COARSE_WGSL: &str = include_str!("transport_coarse.wgsl");
 const BALANCE_WGSL: &str = include_str!("transport_balance.wgsl");
+const COUPLED_WGSL: &str = include_str!("transport_coupled.wgsl");
 
 /// Compute workgroup extent; must match `@workgroup_size` in the kernels.
 const WORKGROUP: u32 = 8;
 
 /// Bytes of the kernel parameter block: `dims`, `geom` and `speed` `vec4`s.
 const PARAMS_BYTES: u64 = 48;
+
+/// Bytes of the coupled kernel parameter block: `dims` and `geom` `vec4`s,
+/// then the double-single `(inv_dx, inv_dy, dt)` pairs and a runtime `one`.
+const COUPLED_PARAMS_BYTES: u64 = 64;
 
 /// Bytes of one step's boundary totals: `(in, out)` as double-single pairs.
 const TOTALS_BYTES: u64 = 16;
@@ -130,6 +135,78 @@ impl TransportModel {
     }
 }
 
+/// Coefficients and control for one coupled thermal–flow step.
+///
+/// This is the GPU counterpart of `physis-discir`'s coupled thermal model:
+/// temperature is advected by a staggered (x-face, y-face) velocity with
+/// first-order upwind, capacity from the upwind cell, harmonically averaged
+/// conductivity `k = capacity * diffusivity`, Neumann walls on every side and
+/// Heun (two-stage) time integration.
+///
+/// The capacity and diffusivity are haloed fields on the grid, as in
+/// [`TransportModel`]. A body is an optional cell mask: faces touching the
+/// body are penalized, so their advective speed is zero (no flux from the
+/// fluid side) and their conductivity is the harmonic mean that carries the
+/// body's own `capacity * diffusivity`.
+#[derive(Debug, Clone)]
+pub struct CoupledModel {
+    /// Cell width in metres.
+    pub dx: f64,
+    /// Cell height in metres.
+    pub dy: f64,
+    /// `x` face velocity in m/s, row-major `j * (nx + 1) + i` for
+    /// `i in 0..=nx`, `j in 0..ny`.
+    pub velocity_x: Vec<f64>,
+    /// `y` face velocity in m/s, row-major `j * nx + i` for
+    /// `i in 0..nx`, `j in 0..=ny`.
+    pub velocity_y: Vec<f64>,
+    /// Volumetric heat capacity in J/(m³·K), haloed, one value per grid slot.
+    pub capacity: Vec<f64>,
+    /// Thermal diffusivity in m²/s, haloed, one value per grid slot.
+    pub diffusivity: Vec<f64>,
+    /// Optional immersed body mask, row-major `j * nx + i` (`nx * ny` cells).
+    pub body: Option<Vec<bool>>,
+    /// Largest admissible local Courant number.
+    pub max_courant: f64,
+}
+
+impl CoupledModel {
+    /// Builds a coupled model without a body.
+    #[must_use]
+    pub fn new(
+        dx: f64,
+        dy: f64,
+        velocity_x: Vec<f64>,
+        velocity_y: Vec<f64>,
+        capacity: Vec<f64>,
+        diffusivity: Vec<f64>,
+        max_courant: f64,
+    ) -> Self {
+        let max_courant = if max_courant.is_finite() && max_courant > 0.0 {
+            max_courant.min(1.0)
+        } else {
+            0.5
+        };
+        Self {
+            dx,
+            dy,
+            velocity_x,
+            velocity_y,
+            capacity,
+            diffusivity,
+            body: None,
+            max_courant,
+        }
+    }
+
+    /// Marks the cells occupied by the immersed body.
+    #[must_use]
+    pub fn with_body(mut self, body: Vec<bool>) -> Self {
+        self.body = Some(body);
+        self
+    }
+}
+
 /// The quantities one local step applied.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalStep {
@@ -166,6 +243,40 @@ struct Layouts {
     balance: wgpu::BindGroupLayout,
 }
 
+/// Uniform-velocity (two-level local time stepping) state.
+struct UniformState {
+    velocity: [f64; 2],
+    fine_cells: usize,
+    coarse_cells: usize,
+    mixed: bool,
+    pipelines: Pipelines,
+    params_stage: wgpu::Buffer,
+    params_coarse: wgpu::Buffer,
+    stage_groups: [wgpu::BindGroup; 2],
+    stage2_groups: [wgpu::BindGroup; 2],
+    coarse_groups: [wgpu::BindGroup; 2],
+}
+
+/// Coupled (staggered-velocity, Heun) state.
+struct CoupledState {
+    stage1: wgpu::ComputePipeline,
+    stage2: wgpu::ComputePipeline,
+    balance: wgpu::ComputePipeline,
+    params: wgpu::Buffer,
+    stage1_groups: [wgpu::BindGroup; 3],
+    stage2_groups: [wgpu::BindGroup; 3],
+    velocity_x: wgpu::Buffer,
+    velocity_y: wgpu::Buffer,
+    body: Option<Vec<bool>>,
+    diffusivity: Vec<f64>,
+}
+
+/// Which thermal step the solver was built for.
+enum Mode {
+    Uniform(Box<UniformState>),
+    Coupled(Box<CoupledState>),
+}
+
 /// One submitted batch whose boundary totals and timestamps have not been read
 /// back yet.
 struct PendingBatch {
@@ -181,22 +292,13 @@ pub struct DsTransportSolver<'a> {
     grid: Grid,
     dx: f64,
     dy: f64,
-    velocity: [f64; 2],
     max_courant: f64,
     max_rate: f64,
-    fine_cells: usize,
-    coarse_cells: usize,
-    mixed: bool,
-    pipelines: Pipelines,
-    params_stage: wgpu::Buffer,
-    params_coarse: wgpu::Buffer,
+    mode: Mode,
     params_balance: wgpu::Buffer,
     param_stride: u64,
-    stage_groups: [wgpu::BindGroup; 2],
-    stage2_groups: [wgpu::BindGroup; 2],
-    coarse_groups: [wgpu::BindGroup; 2],
     balance_group: wgpu::BindGroup,
-    state: [wgpu::Buffer; 2],
+    state: Vec<wgpu::Buffer>,
     totals: wgpu::Buffer,
     timestamps: bool,
     query_pool: Vec<wgpu::QuerySet>,
@@ -590,20 +692,389 @@ impl<'a> DsTransportSolver<'a> {
             grid,
             dx: model.dx,
             dy: model.dy,
-            velocity: model.velocity,
             max_courant: model.max_courant,
             max_rate,
-            fine_cells,
-            coarse_cells,
-            mixed,
-            pipelines,
-            params_stage,
-            params_coarse,
+            mode: Mode::Uniform(Box::new(UniformState {
+                velocity: model.velocity,
+                fine_cells,
+                coarse_cells,
+                mixed,
+                pipelines,
+                params_stage,
+                params_coarse,
+                stage_groups,
+                stage2_groups,
+                coarse_groups,
+            })),
             params_balance,
             param_stride,
-            stage_groups,
-            stage2_groups,
-            coarse_groups,
+            balance_group,
+            state: state.to_vec(),
+            totals,
+            timestamps,
+            query_pool,
+            query_next: 0,
+            batch_query_slot: None,
+            encoder: None,
+            batch_steps: 0,
+            batch_dt: 0.0,
+            batch_limit: MAX_BATCH,
+            pending: Vec::new(),
+            current: 0,
+            boundary_in: 0.0,
+            boundary_out: 0.0,
+            gpu_seconds: 0.0,
+            gpu_steps: 0,
+        })
+    }
+
+    /// Compiles the coupled thermal kernels for a staggered velocity field.
+    ///
+    /// This is the library half of the coupled thermal–flow step: the caller
+    /// supplies the cell-centred temperature with [`Self::upload_state`] and
+    /// advances it with [`Self::step`], which reproduces `physis-discir`'s
+    /// `flow.thermal_model` (`AdvectionScheme::Upwind`, `TimeScheme::Heun`,
+    /// harmonic conductivity and Neumann walls). Body faces carry the body's
+    /// own conductivity and no advective flux.
+    pub fn new_coupled(
+        device: &'a Device,
+        grid: Grid,
+        model: CoupledModel,
+    ) -> Result<Self, GpuError> {
+        let len = grid.len();
+        let stride = grid.stride() as usize;
+        let nx = grid.width() as usize;
+        let ny = grid.height() as usize;
+        if model.capacity.len() != len || model.diffusivity.len() != len {
+            return Err(GpuError::InvalidConfig(format!(
+                "capacity/diffusivity need {len} haloed values, got {} / {}",
+                model.capacity.len(),
+                model.diffusivity.len()
+            )));
+        }
+        if model.velocity_x.len() != (nx + 1) * ny || model.velocity_y.len() != nx * (ny + 1) {
+            return Err(GpuError::InvalidConfig(format!(
+                "staggered velocity needs {} x faces and {} y faces, got {} / {}",
+                (nx + 1) * ny,
+                nx * (ny + 1),
+                model.velocity_x.len(),
+                model.velocity_y.len()
+            )));
+        }
+        if let Some(body) = &model.body
+            && body.len() != nx * ny
+        {
+            return Err(GpuError::InvalidConfig(format!(
+                "body mask needs {nx} x {ny} cells, got {}",
+                body.len()
+            )));
+        }
+        if !(model.dx.is_finite() && model.dx > 0.0 && model.dy.is_finite() && model.dy > 0.0) {
+            return Err(GpuError::InvalidConfig(
+                "cell size must be positive and finite".to_owned(),
+            ));
+        }
+        for y in 0..ny {
+            for x in 0..nx {
+                let index = (y + 1) * stride + (x + 1);
+                let capacity = model.capacity[index];
+                if !(capacity.is_finite() && capacity > 0.0) {
+                    return Err(GpuError::InvalidConfig(
+                        "capacity must be positive and finite".to_owned(),
+                    ));
+                }
+                let diffusivity = model.diffusivity[index];
+                if !(diffusivity.is_finite() && diffusivity >= 0.0) {
+                    return Err(GpuError::InvalidConfig(
+                        "diffusivity must be non-negative and finite".to_owned(),
+                    ));
+                }
+            }
+        }
+        if model
+            .velocity_x
+            .iter()
+            .chain(&model.velocity_y)
+            .any(|speed| !speed.is_finite())
+        {
+            return Err(GpuError::InvalidConfig(
+                "velocity must be finite".to_owned(),
+            ));
+        }
+        check_grid(device, grid, 25)?;
+
+        let mut velocity_x = model.velocity_x.clone();
+        let mut velocity_y = model.velocity_y.clone();
+        if let Some(body) = &model.body {
+            penalize_body_faces(nx, ny, body, &mut velocity_x, &mut velocity_y);
+        }
+
+        let mut max_rate = 0.0_f64;
+        for y in 0..ny {
+            for x in 0..nx {
+                let rate = coupled_rate(
+                    &velocity_x,
+                    &velocity_y,
+                    &model.diffusivity,
+                    x,
+                    y,
+                    nx,
+                    stride,
+                    model.dx,
+                    model.dy,
+                );
+                if !rate.is_finite() {
+                    return Err(GpuError::InvalidConfig(
+                        "local CFL rate is not finite".to_owned(),
+                    ));
+                }
+                max_rate = max_rate.max(rate);
+            }
+        }
+
+        let wgpu_device = device.wgpu_device();
+        let balance_module =
+            shader_module(wgpu_device, "physis coupled balance kernel", BALANCE_WGSL);
+        let coupled_module =
+            shader_module(wgpu_device, "physis coupled stage kernel", COUPLED_WGSL);
+
+        let coupled_layout = make_layout(
+            wgpu_device,
+            "physis coupled layout",
+            &[
+                uniform_entry(0, COUPLED_PARAMS_BYTES),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                storage_entry(6, true),
+                storage_entry(7, true),
+                storage_entry(8, false),
+                storage_entry(9, false),
+                storage_entry(10, false),
+                storage_entry(11, false),
+                storage_entry(12, false),
+            ],
+        );
+        let balance_layout = make_layout(
+            wgpu_device,
+            "physis coupled balance layout",
+            &[
+                uniform_entry_dynamic(0, PARAMS_BYTES),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+            ],
+        );
+        let stage1 = make_pipeline(
+            wgpu_device,
+            "physis coupled stage1 pipeline",
+            &coupled_module,
+            &coupled_layout,
+            "stage1",
+        );
+        let stage2 = make_pipeline(
+            wgpu_device,
+            "physis coupled stage2 pipeline",
+            &coupled_module,
+            &coupled_layout,
+            "stage2",
+        );
+        let balance_pipeline = make_pipeline(
+            wgpu_device,
+            "physis coupled balance pipeline",
+            &balance_module,
+            &balance_layout,
+            "balance",
+        );
+
+        let new_pair = |label: &str| pair_buffer(device, label, grid);
+        let state = vec![
+            new_pair("physis coupled state A"),
+            new_pair("physis coupled state B"),
+            new_pair("physis coupled state C"),
+        ];
+        let flux_first_x = new_pair("physis coupled flux first x");
+        let flux_first_y = new_pair("physis coupled flux first y");
+        let flux_second_x = new_pair("physis coupled flux second x");
+        let flux_second_y = new_pair("physis coupled flux second y");
+        let capacity_buffer = new_pair("physis coupled capacity");
+        let conductivity_buffer = new_pair("physis coupled conductivity");
+        let inv_capacity_buffer = new_pair("physis coupled inverse capacity");
+        let velocity_x_buffer =
+            velocity_pair_buffer(device, "physis coupled velocity x", velocity_x.len());
+        let velocity_y_buffer =
+            velocity_pair_buffer(device, "physis coupled velocity y", velocity_y.len());
+
+        let write_pairs = |buffer: &wgpu::Buffer, values: &[f64]| {
+            device.queue().write_buffer(buffer, 0, &interleave(values));
+        };
+        write_pairs(&capacity_buffer, &model.capacity);
+        let conductivity_field: Vec<f64> = model
+            .capacity
+            .iter()
+            .zip(&model.diffusivity)
+            .map(|(capacity, diffusivity)| capacity * diffusivity)
+            .collect();
+        write_pairs(&conductivity_buffer, &conductivity_field);
+        let inv_capacity_field: Vec<f64> = model
+            .capacity
+            .iter()
+            .map(|capacity| if *capacity > 0.0 { 1.0 / capacity } else { 0.0 })
+            .collect();
+        write_pairs(&inv_capacity_buffer, &inv_capacity_field);
+        write_pairs(&velocity_x_buffer, &velocity_x);
+        write_pairs(&velocity_y_buffer, &velocity_y);
+
+        let totals = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis coupled boundary totals"),
+            size: u64::from(MAX_BATCH) * TOTALS_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let dims = [grid.width(), grid.height(), grid.stride(), 0];
+        let params = coupled_params_buffer(
+            device,
+            "physis coupled params",
+            dims,
+            model.dx,
+            model.dy,
+            0.0,
+        );
+
+        let alignment = u64::from(
+            wgpu_device
+                .limits()
+                .min_uniform_buffer_offset_alignment
+                .max(PARAMS_BYTES as u32),
+        );
+        let param_stride = PARAMS_BYTES.div_ceil(alignment) * alignment;
+        let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physis coupled balance params"),
+            size: u64::from(MAX_BATCH) * param_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let make_group =
+            |label: &str, layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
+                wgpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries,
+                })
+            };
+
+        // `base`, `predicted` and `final` rotate through the three state
+        // buffers; a step never writes a plane it reads.
+        let stage1_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|r| {
+            let base = &state[r];
+            let predicted = &state[(r + 1) % 3];
+            make_group(
+                "physis coupled stage1 bind group",
+                &coupled_layout,
+                &[
+                    bind(0, &params),
+                    bind(1, base),
+                    bind(2, base),
+                    bind(3, &capacity_buffer),
+                    bind(4, &conductivity_buffer),
+                    bind(5, &inv_capacity_buffer),
+                    bind(6, &velocity_x_buffer),
+                    bind(7, &velocity_y_buffer),
+                    bind(8, &flux_first_x),
+                    bind(9, &flux_first_y),
+                    bind(10, &flux_second_x),
+                    bind(11, &flux_second_y),
+                    bind(12, predicted),
+                ],
+            )
+        });
+        let stage2_groups: [wgpu::BindGroup; 3] = std::array::from_fn(|r| {
+            let base = &state[r];
+            let predicted = &state[(r + 1) % 3];
+            let final_state = &state[(r + 2) % 3];
+            make_group(
+                "physis coupled stage2 bind group",
+                &coupled_layout,
+                &[
+                    bind(0, &params),
+                    bind(1, base),
+                    bind(2, predicted),
+                    bind(3, &capacity_buffer),
+                    bind(4, &conductivity_buffer),
+                    bind(5, &inv_capacity_buffer),
+                    bind(6, &velocity_x_buffer),
+                    bind(7, &velocity_y_buffer),
+                    bind(8, &flux_first_x),
+                    bind(9, &flux_first_y),
+                    bind(10, &flux_second_x),
+                    bind(11, &flux_second_y),
+                    bind(12, final_state),
+                ],
+            )
+        });
+
+        let balance_group = make_group(
+            "physis coupled balance bind group",
+            &balance_layout,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params_balance,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(PARAMS_BYTES),
+                    }),
+                },
+                bind(1, &flux_first_x),
+                bind(2, &flux_first_y),
+                bind(3, &flux_second_x),
+                bind(4, &flux_second_y),
+                bind(5, &totals),
+            ],
+        );
+
+        let timestamps = device.supports_timestamps();
+        let query_pool = if timestamps {
+            (0..QUERY_POOL)
+                .map(|slot| {
+                    wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some(&format!("physis coupled timestamps {slot}")),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2 * MAX_BATCH,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            device,
+            grid,
+            dx: model.dx,
+            dy: model.dy,
+            max_courant: model.max_courant,
+            max_rate,
+            mode: Mode::Coupled(Box::new(CoupledState {
+                stage1,
+                stage2,
+                balance: balance_pipeline,
+                params,
+                stage1_groups,
+                stage2_groups,
+                velocity_x: velocity_x_buffer,
+                velocity_y: velocity_y_buffer,
+                body: model.body,
+                diffusivity: model.diffusivity,
+            })),
+            params_balance,
+            param_stride,
             balance_group,
             state,
             totals,
@@ -642,22 +1113,47 @@ impl<'a> DsTransportSolver<'a> {
     }
 
     /// Cells that advance twice per local step.
+    ///
+    /// The coupled Heun step advances every cell once, so it has no fine
+    /// bucket; this returns `0`.
     #[must_use]
     pub fn fine_cells(&self) -> usize {
-        self.fine_cells
+        match &self.mode {
+            Mode::Uniform(state) => state.fine_cells,
+            Mode::Coupled(_) => 0,
+        }
     }
 
     /// Cells that advance once per local step.
     #[must_use]
     pub fn coarse_cells(&self) -> usize {
-        self.coarse_cells
+        match &self.mode {
+            Mode::Uniform(state) => state.coarse_cells,
+            Mode::Coupled(_) => self.grid.cells() as usize,
+        }
     }
 
     /// Compute dispatches issued per local step: four when both buckets are
-    /// populated, three when every cell is in the fine bucket.
+    /// populated, three when every cell is in the fine bucket, and three for
+    /// the coupled step (two Heun stages and the boundary balance).
     #[must_use]
     pub fn dispatches_per_step(&self) -> u32 {
-        if self.mixed { 4 } else { 3 }
+        match &self.mode {
+            Mode::Uniform(state) => {
+                if state.mixed {
+                    4
+                } else {
+                    3
+                }
+            }
+            Mode::Coupled(_) => 3,
+        }
+    }
+
+    /// Whether this solver runs the coupled (staggered-velocity) step.
+    #[must_use]
+    pub fn is_coupled(&self) -> bool {
+        matches!(self.mode, Mode::Coupled(_))
     }
 
     /// Whether device timestamps are being collected.
@@ -719,12 +1215,87 @@ impl<'a> DsTransportSolver<'a> {
         Ok(())
     }
 
-    /// Advances one two-level local step of at most `requested` seconds.
+    /// Replaces the staggered velocity of a coupled solver.
     ///
-    /// The coarse step is clamped to [`Self::stable_dt`], exactly like
-    /// `CflControl::clamp_dt` on the CPU path. The step is recorded into the
-    /// current submission batch and returns without waiting for the device;
-    /// [`Self::read_f64`] or a batch boundary flushes it.
+    /// The momentum step produces a new velocity every step; call this before
+    /// [`Self::step`] to advance the temperature with it. The body-face
+    /// penalty is re-applied and the stability limit is recomputed, so the
+    /// next [`Self::stable_dt`] reflects the new velocity.
+    pub fn update_velocity(
+        &mut self,
+        velocity_x: &[f64],
+        velocity_y: &[f64],
+    ) -> Result<(), GpuError> {
+        let nx = self.grid.width() as usize;
+        let ny = self.grid.height() as usize;
+        if velocity_x.len() != (nx + 1) * ny || velocity_y.len() != nx * (ny + 1) {
+            return Err(GpuError::InvalidConfig(format!(
+                "staggered velocity needs {} x faces and {} y faces, got {} / {}",
+                (nx + 1) * ny,
+                nx * (ny + 1),
+                velocity_x.len(),
+                velocity_y.len()
+            )));
+        }
+        if velocity_x
+            .iter()
+            .chain(velocity_y)
+            .any(|speed| !speed.is_finite())
+        {
+            return Err(GpuError::InvalidConfig(
+                "velocity must be finite".to_owned(),
+            ));
+        }
+        self.flush()?;
+        self.collect_pending()?;
+
+        let stride = self.grid.stride() as usize;
+        let dx = self.dx;
+        let dy = self.dy;
+        let Mode::Coupled(state) = &mut self.mode else {
+            return Err(GpuError::InvalidConfig(
+                "update_velocity needs a coupled solver".to_owned(),
+            ));
+        };
+        let mut penalized_x = velocity_x.to_vec();
+        let mut penalized_y = velocity_y.to_vec();
+        if let Some(body) = &state.body {
+            penalize_body_faces(nx, ny, body, &mut penalized_x, &mut penalized_y);
+        }
+        let mut max_rate = 0.0_f64;
+        for y in 0..ny {
+            for x in 0..nx {
+                max_rate = max_rate.max(coupled_rate(
+                    &penalized_x,
+                    &penalized_y,
+                    &state.diffusivity,
+                    x,
+                    y,
+                    nx,
+                    stride,
+                    dx,
+                    dy,
+                ));
+            }
+        }
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_x, 0, &interleave(&penalized_x));
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_y, 0, &interleave(&penalized_y));
+        self.max_rate = max_rate;
+        Ok(())
+    }
+
+    /// Advances one step of at most `requested` seconds.
+    ///
+    /// For the uniform-velocity model this is one two-level local step whose
+    /// coarse step is clamped to [`Self::stable_dt`], exactly like
+    /// `CflControl::clamp_dt` on the CPU path. For the coupled model it is one
+    /// Heun step (`physis-discir`'s `Scalar2D::advance`). The step is recorded
+    /// into the current submission batch and returns without waiting for the
+    /// device; [`Self::read_f64`] or a batch boundary flushes it.
     pub fn step(&mut self, requested: f64) -> Result<LocalStep, GpuError> {
         if !(requested.is_finite() && requested > 0.0) {
             return Err(GpuError::InvalidConfig(
@@ -749,30 +1320,42 @@ impl<'a> DsTransportSolver<'a> {
                 self.batch_query_slot = Some(self.query_next);
                 self.query_next = (self.query_next + 1) % QUERY_POOL;
             }
-            let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];
-            let speed = [
-                self.velocity[0] as f32,
-                self.velocity[1] as f32,
-                (1.0 / self.dx) as f32,
-                (1.0 / self.dy) as f32,
-            ];
-            let dims = [
-                self.grid.width(),
-                self.grid.height(),
-                self.grid.stride(),
-                u32::from(self.mixed),
-            ];
-            self.device.queue().write_buffer(
-                &self.params_stage,
-                0,
-                &params_bytes(dims, geometry, speed),
-            );
-            let coarse_geometry = [self.dx as f32, self.dy as f32, coarse_dt as f32, 1.0];
-            self.device.queue().write_buffer(
-                &self.params_coarse,
-                0,
-                &params_bytes(dims, coarse_geometry, speed),
-            );
+            match &self.mode {
+                Mode::Uniform(state) => {
+                    let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];
+                    let speed = [
+                        state.velocity[0] as f32,
+                        state.velocity[1] as f32,
+                        (1.0 / self.dx) as f32,
+                        (1.0 / self.dy) as f32,
+                    ];
+                    let dims = [
+                        self.grid.width(),
+                        self.grid.height(),
+                        self.grid.stride(),
+                        u32::from(state.mixed),
+                    ];
+                    self.device.queue().write_buffer(
+                        &state.params_stage,
+                        0,
+                        &params_bytes(dims, geometry, speed),
+                    );
+                    let coarse_geometry = [self.dx as f32, self.dy as f32, coarse_dt as f32, 1.0];
+                    self.device.queue().write_buffer(
+                        &state.params_coarse,
+                        0,
+                        &params_bytes(dims, coarse_geometry, speed),
+                    );
+                }
+                Mode::Coupled(state) => {
+                    let dims = [self.grid.width(), self.grid.height(), self.grid.stride(), 0];
+                    self.device.queue().write_buffer(
+                        &state.params,
+                        0,
+                        &coupled_params_bytes(dims, self.dx, self.dy, coarse_dt),
+                    );
+                }
+            }
         }
 
         let slot = self.batch_steps;
@@ -790,15 +1373,18 @@ impl<'a> DsTransportSolver<'a> {
 
         let source = self.current;
         self.record_step(source, slot)?;
-        self.current = 1 - source;
+        self.current = match self.mode {
+            Mode::Uniform(_) => 1 - source,
+            Mode::Coupled(_) => (source + 2) % 3,
+        };
         self.batch_steps += 1;
 
         Ok(LocalStep {
             coarse_dt,
             fine_dt,
             max_courant,
-            fine_cells: self.fine_cells,
-            coarse_cells: self.coarse_cells,
+            fine_cells: self.fine_cells(),
+            coarse_cells: self.coarse_cells(),
         })
     }
 
@@ -815,40 +1401,66 @@ impl<'a> DsTransportSolver<'a> {
                 ),
             };
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physis transport fine stage (first)"),
-                timestamp_writes: self.stamp(Some(2 * slot), None),
-            });
-            pass.set_pipeline(&self.pipelines.stage);
-            pass.set_bind_group(0, &self.stage_groups[source], &[]);
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
-        }
-        {
-            let stage2 = if self.mixed { 0 } else { source };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physis transport fine stage (second)"),
-                timestamp_writes: self.stamp(None, (!self.mixed).then_some(2 * slot + 1)),
-            });
-            pass.set_pipeline(&self.pipelines.stage);
-            pass.set_bind_group(0, &self.stage2_groups[stage2], &[]);
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
-        }
-        if self.mixed {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physis transport coarse update and combine"),
-                timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
-            });
-            pass.set_pipeline(&self.pipelines.coarse);
-            pass.set_bind_group(0, &self.coarse_groups[source], &[]);
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
-        }
+        let balance_pipeline = match &self.mode {
+            Mode::Uniform(state) => {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("physis transport fine stage (first)"),
+                        timestamp_writes: self.stamp(Some(2 * slot), None),
+                    });
+                    pass.set_pipeline(&state.pipelines.stage);
+                    pass.set_bind_group(0, &state.stage_groups[source], &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+                {
+                    let stage2 = if state.mixed { 0 } else { source };
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("physis transport fine stage (second)"),
+                        timestamp_writes: self.stamp(None, (!state.mixed).then_some(2 * slot + 1)),
+                    });
+                    pass.set_pipeline(&state.pipelines.stage);
+                    pass.set_bind_group(0, &state.stage2_groups[stage2], &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+                if state.mixed {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("physis transport coarse update and combine"),
+                        timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
+                    });
+                    pass.set_pipeline(&state.pipelines.coarse);
+                    pass.set_bind_group(0, &state.coarse_groups[source], &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+                &state.pipelines.balance
+            }
+            Mode::Coupled(state) => {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("physis coupled stage 1 (fluxes + predicted)"),
+                        timestamp_writes: self.stamp(Some(2 * slot), None),
+                    });
+                    pass.set_pipeline(&state.stage1);
+                    pass.set_bind_group(0, &state.stage1_groups[source % 3], &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("physis coupled stage 2 (averaged flux + update)"),
+                        timestamp_writes: self.stamp(None, Some(2 * slot + 1)),
+                    });
+                    pass.set_pipeline(&state.stage2);
+                    pass.set_bind_group(0, &state.stage2_groups[source % 3], &[]);
+                    pass.dispatch_workgroups(groups_x, groups_y, 1);
+                }
+                &state.balance
+            }
+        };
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("physis transport balance"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.balance);
+            pass.set_pipeline(balance_pipeline);
             pass.set_bind_group(
                 0,
                 &self.balance_group,
@@ -996,6 +1608,155 @@ impl<'a> DsTransportSolver<'a> {
     }
 }
 
+fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
+    })
+}
+
+fn make_layout(
+    device: &wgpu::Device,
+    label: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    })
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+/// Zeroes the velocity on every face touching an immersed body cell, matching
+/// `brinkman::FaceMask`: no advective flux crosses a penalized body face.
+fn penalize_body_faces(
+    nx: usize,
+    ny: usize,
+    body: &[bool],
+    velocity_x: &mut [f64],
+    velocity_y: &mut [f64],
+) {
+    for j in 0..ny {
+        for i in 0..=nx {
+            let west = i > 0 && body[j * nx + i - 1];
+            let east = i < nx && body[j * nx + i];
+            if west || east {
+                velocity_x[j * (nx + 1) + i] = 0.0;
+            }
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            if j > 0 && body[(j - 1) * nx + i] {
+                velocity_y[j * nx + i] = 0.0;
+            }
+            if j < ny && body[j * nx + i] {
+                velocity_y[j * nx + i] = 0.0;
+            }
+        }
+    }
+}
+
+/// Local CFL rate of cell `(x, y)` for a staggered velocity field, matching
+/// `CflControl::local_cfl` in `physis-discir`.
+#[allow(clippy::too_many_arguments)]
+fn coupled_rate(
+    velocity_x: &[f64],
+    velocity_y: &[f64],
+    diffusivity: &[f64],
+    x: usize,
+    y: usize,
+    nx: usize,
+    stride: usize,
+    dx: f64,
+    dy: f64,
+) -> f64 {
+    let u_west = velocity_x[y * (nx + 1) + x];
+    let u_east = velocity_x[y * (nx + 1) + x + 1];
+    let v_south = velocity_y[y * nx + x];
+    let v_north = velocity_y[(y + 1) * nx + x];
+    let advective = (u_west.abs() + u_east.abs()) / dx + (v_south.abs() + v_north.abs()) / dy;
+    let alpha = diffusivity[(y + 1) * stride + (x + 1)];
+    let diffusive = 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy));
+    advective + diffusive
+}
+
+/// Encodes the coupled kernel uniform block: `dims`, `geom` and the
+/// double-single `inv_dx`, `inv_dy` and `dt` scalars.
+fn coupled_params_bytes(dims: [u32; 4], dx: f64, dy: f64, dt: f64) -> [u8; 64] {
+    let mut data = [0_u8; 64];
+    for (slot, value) in dims.iter().enumerate() {
+        data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (slot, value) in [dx as f32, dy as f32, 0.0_f32, 1.0_f32].iter().enumerate() {
+        data[16 + slot * 4..20 + slot * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let inv_dx = Ds::from_f64(1.0 / dx);
+    let inv_dy = Ds::from_f64(1.0 / dy);
+    let dt = Ds::from_f64(dt);
+    data[32..36].copy_from_slice(&inv_dx.hi.to_le_bytes());
+    data[36..40].copy_from_slice(&inv_dx.lo.to_le_bytes());
+    data[40..44].copy_from_slice(&inv_dy.hi.to_le_bytes());
+    data[44..48].copy_from_slice(&inv_dy.lo.to_le_bytes());
+    data[48..52].copy_from_slice(&dt.hi.to_le_bytes());
+    data[52..56].copy_from_slice(&dt.lo.to_le_bytes());
+    data[56..60].copy_from_slice(&1.0_f32.to_le_bytes());
+    data
+}
+
+fn coupled_params_buffer(
+    device: &Device,
+    label: &str,
+    dims: [u32; 4],
+    dx: f64,
+    dy: f64,
+    dt: f64,
+) -> wgpu::Buffer {
+    let buffer = device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: COUPLED_PARAMS_BYTES,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    device
+        .queue()
+        .write_buffer(&buffer, 0, &coupled_params_bytes(dims, dx, dy, dt));
+    buffer
+}
+
+/// Storage buffer for a flat, halo-free staggered velocity plane.
+fn velocity_pair_buffer(device: &Device, label: &str, faces: usize) -> wgpu::Buffer {
+    device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (faces as u64) * 8,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
 /// Splits `f64` values into interleaved double-single `(hi, lo)` `f32`s.
 fn interleave(values: &[f64]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 8);
@@ -1095,7 +1856,7 @@ fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry
 
 #[cfg(test)]
 mod tests {
-    use super::{BALANCE_WGSL, COARSE_WGSL, STAGE_WGSL};
+    use super::{BALANCE_WGSL, COARSE_WGSL, COUPLED_WGSL, STAGE_WGSL};
     use crate::float_float::WGSL as DS_WGSL;
 
     #[test]
@@ -1103,6 +1864,7 @@ mod tests {
         for (label, body) in [
             ("stage", STAGE_WGSL),
             ("coarse", COARSE_WGSL),
+            ("coupled", COUPLED_WGSL),
             ("balance", BALANCE_WGSL),
         ] {
             let source = format!("{DS_WGSL}\n{body}");

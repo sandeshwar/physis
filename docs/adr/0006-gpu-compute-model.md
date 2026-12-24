@@ -159,6 +159,96 @@ cargo run -p xtask -- bench --check
 7.42e9 baseline. That metric exercises the untouched `f32` stencil, so no
 baseline was re-saved.
 
+## Coupled thermal step: staggered velocity field
+
+`DsTransportSolver::new_coupled` is the library half of the coupled
+thermal–flow step. It takes a [`CoupledModel`]: a cell-centred temperature
+plus the staggered `x`-face and `y`-face velocity fields in `f64`, piecewise
+`capacity`/`diffusivity`, Neumann walls and an optional immersed body cell
+mask. It reproduces `physis-discir`'s coupled thermal model
+(`IncompressibleFlow::thermal_model`) rather than the uniform-velocity path:
+
+- first-order upwind advection (`AdvectionScheme::Upwind`), with the face value
+  and the advective capacity both taken from the upwind cell;
+- harmonic face conductivity `k = capacity * diffusivity` of the two adjacent
+  cells, so a body cell contributes its own conductivity across a fluid/solid
+  face;
+- Neumann walls by clamping every read into the interior;
+- Heun (two-stage) time integration (`TimeScheme::Heun`): stage 1 computes the
+  fluxes of the base state and writes `base - dt * div(F1) / capacity`; stage 2
+  recomputes `F1`, computes `F2` at the predicted state, and applies the
+  time-averaged flux `0.5 * (F1 + F2)` exactly as `Scalar2D::advance` does.
+
+The body mask marks every face touching a body cell as penalized: its advective
+speed is zeroed (no flux from the fluid side) and the face conductivity stays
+the harmonic mean, which carries the body's own `capacity * diffusivity`. The
+solver keeps three state planes so a stage never reads a plane another workgroup
+writes; one step is two 8x8 tiled dispatches (`transport_coupled.wgsl`) plus
+the shared boundary-balance pass, three dispatches in all. `update_velocity`
+re-uploads the staggered velocity and refreshes the stability limit when the
+momentum step produces a new field.
+
+Spacing and step size are uploaded as double-single scalars (not `f32` uniforms)
+so the step matches the `f64` CPU model to the double-single resolution. While
+building it we found that the existing `ds_div` Newton correction discarded the
+residual when its high parts cancelled exactly (`conductivity` harmonic means at
+fluid/solid interfaces: `3.6e8 ± 9.3` raised `q1` to zero); the coupled kernel
+sums the residual's high and low parts before the correction. The uniform
+kernel is left untouched.
+
+### Agreement and drift
+
+`crates/physis-gpu/tests/coupled_transport.rs`, same data on both sides: a
+32x32 grid, an immersed body disk (r = 0.14) with solid capacity/diffusivity
+`4.5e6 / 1.0e-2` against fluid `4.0e6 / 1.0e-3`, a Taylor-Green staggered
+velocity that vanishes on the walls and on the body faces, and a smooth
+temperature bump. The CPU side calls
+`IncompressibleFlow::thermal_model` and `Scalar2D::advance`.
+
+| Check | Result |
+| --- | --- |
+| Stable `dt`, GPU vs `CflControl::stable_dt` | identical (`1.220703e-2 s`) |
+| 50 steps, max relative difference | **4.66e-14** |
+| 500-step audited energy drift, `run / 8` census | **5.73e-15** relative |
+
+### Measured throughput
+
+Machine: Apple M4 Max (40-core GPU), macOS, `wgpu` 31.0.1, Metal,
+`--release`. Fixture as above (hot body, Taylor-Green velocity, one body mask),
+40 steps at 512² and 20 steps at 1280², best of three. "GPU wall" includes the
+state upload, both Heun passes, the balance pass and one readback; the
+GPU-only column comes from timestamp queries around the two cell-parallel
+passes. "CPU" is the same `physis-discir` coupled thermal model on the same
+data and `dt`.
+
+| Grid | CPU wall | GPU wall (best) | GPU-only | GPU throughput | Speed-up |
+| --- | --- | --- | --- | --- | --- |
+| 512² (262k cells) | 0.618 s, **1.70e7 cells/s** | 0.0149 s | 2.21 ms | **7.02e8 cells/s** wall, 4.75e9 GPU-only | **41x** |
+| 1280² (1.64M cells) | 1.87 s, **1.76e7 cells/s** | 0.0275 s | 7.98 ms | **1.19e9 cells/s** wall, 4.11e9 GPU-only | **68x** |
+
+The coupled step costs roughly 4e9 cells/s on the GPU (two passes over the
+faces per Heun stage), about 1.5x the uniform transport solver's two-level
+step, and the CPU reference stays flat at ~1.7e7 cells/s, so the speed-up
+grows with the grid.
+
+Commands:
+
+```text
+cargo test -p physis-gpu --test coupled_transport -- --nocapture
+cargo run --release -p physis-gpu --example coupled_throughput -- \
+    --nx 512 --steps 40 --repeat 3
+cargo run --release -p physis-gpu --example coupled_throughput -- \
+    --nx 1280 --steps 20 --repeat 3
+```
+
+The CLI still needs wiring: `execute_coupled` in `physis-cli` would build a
+`CoupledModel` from `flow.velocity()` (the staggered `FaceVector2D`), the
+piecewise capacity/diffusivity and the `Region` mask, construct
+`DsTransportSolver::new_coupled`, and per step call `update_velocity` with the
+projected velocity before `step`, reading the field back at census intervals.
+Until that lands, `physis run --backend gpu` keeps the pure-thermal path and
+the coupled case stays on the CPU.
+
 ## What this Metal path cannot do
 
 ### Precision: no `f64` in shaders
