@@ -1753,3 +1753,93 @@ fn tiled_rejects_unsupported_combinations_with_exit_two() {
         stderr(&uneven)
     );
 }
+
+fn example_conduction() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/conduction_2d.phys")
+}
+
+fn run_conduction(extra: &[&str]) -> Output {
+    let file = example_conduction();
+    let mut arguments = vec![
+        "run",
+        file.to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ];
+    arguments.extend_from_slice(extra);
+    physis(&arguments)
+}
+
+#[test]
+fn the_conduction_example_tiles_match_the_dense_drift() {
+    let dense = run_conduction(&[]);
+    assert_eq!(
+        dense.status.code(),
+        Some(0),
+        "the dense conduction run must succeed:\nstderr:\n{}",
+        stderr(&dense)
+    );
+    let tiled = run_conduction(&["--tiles", "4", "4"]);
+    assert_eq!(
+        tiled.status.code(),
+        Some(0),
+        "the tiled conduction run must succeed:\nstderr:\n{}",
+        stderr(&tiled)
+    );
+
+    let dense_report = stdout(&dense);
+    let tiled_report = stdout(&tiled);
+    assert!(
+        !dense_report.contains("operator split:"),
+        "the example must stay on the conduction path:\n{dense_report}"
+    );
+    assert!(
+        tiled_report.contains("backend: cpu (tiled)"),
+        "the tiled path names itself:\n{tiled_report}"
+    );
+    assert_eq!(
+        number_after(&dense_report, "steps:"),
+        number_after(&tiled_report, "steps:"),
+        "both paths must take the same number of steps"
+    );
+    let dense_drift = relative_after(&dense_report, "energy drift:");
+    let tiled_drift = relative_after(&tiled_report, "energy drift:");
+    assert!(
+        (tiled_drift - dense_drift).abs() <= 1e-9 * dense_drift.abs().max(tiled_drift.abs()),
+        "tiled relative drift {tiled_drift:e} must match dense {dense_drift:e}\n\
+         dense:\n{dense_report}\ntiled:\n{tiled_report}"
+    );
+    for expected in [
+        "bricks: 16 (4 x 4 of 32 x 32 cells, level 2)",
+        "level distribution:",
+        "skipped brick-steps:",
+    ] {
+        assert!(
+            tiled_report.contains(expected),
+            "the tiled report is missing `{expected}`:\n{tiled_report}"
+        );
+    }
+
+    let json = run_conduction(&["--tiles", "4", "4", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the tiled JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let report = stdout(&json);
+    for expected in [
+        "\"backend\": \"cpu (tiled)\"",
+        "\"bricks\": 16",
+        "\"bricks_xy\": [4, 4]",
+        "\"brick_side\": 32",
+        "\"level_distribution\"",
+        "\"skipped_brick_steps\"",
+        "\"energy_drift\"",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the tiled JSON report is missing {expected}:\n{report}"
+        );
+    }
+}
