@@ -9,8 +9,8 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers four reference examples
-onto finite-volume solvers. The hot-sphere module has a momentum law, so it
+semantically checks a module, and `physis run` lowers five reference examples
+onto the finite-volume and material-point solvers. The hot-sphere module has a momentum law, so it
 runs the coupled incompressible-flow and thermal path; a module without one
 takes the conduction-only thermal path, in 2D or in 3D. The 2D conduction path
 can also step on a brick decomposition with `--tiles BX BY`; coupled, 3D and
@@ -24,12 +24,13 @@ either way. The reaction–diffusion path runs on the CPU. Only the 3D
 
 ## Status
 
-- `physis check` accepts all five reference examples:
+- `physis check` accepts all six reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
-  `examples/hot_sphere_3d.phys` (`ok: 12 items`) and
-  `examples/conduction_2d.phys` (`ok: 10 items`). It checks names, units,
+  `examples/hot_sphere_3d.phys` (`ok: 12 items`),
+  `examples/conduction_2d.phys` (`ok: 10 items`) and
+  `examples/soft_block_2d.phys` (`ok: 4 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -86,6 +87,15 @@ water mean temperature: 293.1517366815351 K
   and the win is adaptivity and skipped work, not raw speed. `--tiles` rejects
   coupled, 3D and reaction runs with exit code `2` and a message naming the
   lowering it refused.
+- `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
+  declaration to 64 material points on an 8×8×4 MPM grid and releases the
+  block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
+  seconds, the centre of mass falling from 0.25 m to 0.24987722237812182 m
+  with velocity -0.0490595760974307 m/s, and a relative mass drift of
+  1.1314374773249987e-15. A `SoftBody<Material>` box declaration selects this
+  path automatically. It is not coupled to a fluid solve, and damage stays off
+  because no damage declaration is integrated on this path; `--backend gpu`
+  prints a note and stays on the CPU.
 - `capillary_o2.phys` checks but is outside the current run subset: it declares
   a 3D `SoftVolume3D` tissue domain and a `surrogate` solve clause, and
   `physis run` supports neither.
@@ -99,17 +109,20 @@ water mean temperature: 293.1517366815351 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **580 tests** (555 library/integration plus 25
+- `cargo test --workspace` passes **591 tests** (566 library/integration plus 25
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records the clean-checkout
   run that measures this count.
-- `physis-mpm` implements 3D material point method with neo-Hookean
+- `physis-mpm` implements the 3D material point method with neo-Hookean
   elasticity, quadratic B-spline transfer and scalar damage with fracture
-  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md));
-  `physis-surrogate` implements one conservation-bounded learned coarse step
-  ([ADR 0014](docs/adr/0014-learned-surrogates.md)). Neither is reachable from
+  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)). A
+  `SoftBody<Material>` body declaration lowers to MPM particles and runs from
+  `physis run`; its two-way coupling to a 3D incompressible flow and damage
+  integration remain library-level. `physis-surrogate` implements one
+  conservation-bounded learned coarse step
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and is not reachable from
   `physis run`.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
@@ -129,8 +142,10 @@ unsteady zoom runtime, an FFI host path that emits exactly the CLI's JSON, and
 the `xtask bench` baseline guard now wired into CI. The 3D run path landed in
 the same window: `hot_sphere_3d.phys` now runs the conduction-only 3D step on
 an 80×80×80 grid (598.3089873403553 K sphere), and `physis-mpm` gained a
-library-level two-way coupling of its particles to a 3D incompressible flow;
-neither the 3D momentum terms nor the MPM coupling are reachable from the CLI.
+library-level two-way coupling of its particles to a 3D incompressible flow.
+The 3D momentum terms and the MPM fluid coupling are not reachable from the
+CLI, but a `SoftBody<Material>` declaration now selects the MPM path for a
+gravity-released soft block.
 The tiled path is reachable from the CLI for 2D conduction only:
 `physis run --tiles BX BY` steps the brick decomposition, and the new
 `examples/conduction_2d.phys` runs at `--tiles 4 4` with 16 bricks and 30
@@ -152,7 +167,7 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## What this is not yet
 
-`physis run` is not a general physics engine. It has four lowered paths:
+`physis run` is not a general physics engine. It has five lowered paths:
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -167,9 +182,15 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   buoyancy or advection;
 - a 2D reaction–diffusion path with one `Volume2D` tissue domain, one
   Michaelis–Menten reaction consuming one substrate, a reservoir field, and a
-  permeable-wall couple.
+  permeable-wall couple;
+- a 3D material-point (MPM) path for one `SoftBody<Material>` with a `Box2D`
+  or `Box3D` shape, material density `rho`/`rho0`, optional `E` and `nu`,
+  optional `gravity`, `vel` and `spacing`; the body is filled with particles
+  on a background lattice and released under its declared gravity, with no
+  fluid coupling and no damage integration.
 
-Body motion stays fixed, and `refine`/`sleep`/`target` are advisory notes. The
+Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
+under its declared `gravity`. `refine`/`sleep`/`target` are advisory notes. The
 GPU runs the 2D thermal step for both the conduction-only and coupled paths;
 a coupled GPU run also projects pressure on the device at 65,536 cells or more
 and keeps it on the host below, saying which in a note. Momentum prediction and
@@ -177,9 +198,7 @@ Brinkman penalization stay on the host. Reaction runs and the 3D paths stay on
 the CPU: `--backend gpu` prints a note and keeps the CPU solver. `--tiles BX BY`
 runs the 2D conduction path on the brick decomposition; coupled, 3D and
 reaction runs are rejected with status `2` and a message naming the lowering.
-MPM execution is implemented in the library crates but is not reachable from
-the CLI, and extra bodies, populations, unsupported
-interfaces, `surrogate` solve clauses, `SoftVolume3D` domains and 3D flow are
+`SoftVolume3D` domains and 3D flow are
 rejected with status `2` or reported as notes. The precise list, with the
 commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#runtime-limits). Semantic
@@ -194,15 +213,15 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the five reference programs and the C
+- [Examples](examples/README.md): the six reference programs and the C
   embedding example.
-- [Architecture](docs/architecture.md): the crate map, the four lowered paths,
+- [Architecture](docs/architecture.md): the crate map, the five lowered paths,
   the tiled conduction mode, the conservation story and the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all five example programs, and the documented check/run output
+documentation, all six example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.

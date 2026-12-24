@@ -2,7 +2,7 @@
 
 This page follows one source file through the workspace as it exists on `main`:
 the crates that touch it, the checks that can reject it, the configuration the
-CLI builds from it, the four lowered numerical paths that can advance it (plus
+CLI builds from it, the five lowered numerical paths that can advance it (plus
 the tiled 2D conduction mode), and the report that comes out. It is written
 against the code, not the ADRs; where the prose and the code disagree, the code
 wins. Every command and output block below was executed on this worktree with
@@ -22,19 +22,20 @@ light or dark theme.
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
 There are fourteen crates: twelve library crates, the `physis-cli` driver on top
-of them, and the `xtask` repository task runner. Four of the libraries
-(`physis-scale`, `physis-io`, `physis-mpm` and `physis-surrogate`) never
-execute on `physis run`; the diagram draws them dashed. `physis-space` is
-linked into the CLI binary and now runs through `physis-discir`'s tiled module
-when `--tiles BX BY` is passed for the 2D conduction path; `physis-reaction`'s
-spatial solver still does not run from the CLI.
+of them, and the `xtask` repository task runner. Three of the libraries
+(`physis-scale`, `physis-io` and `physis-surrogate`) never execute on
+`physis run`; the diagram draws them dashed. `physis-mpm` now runs through the
+`SoftBody<Material>` lowering, `physis-space` is linked into the CLI binary
+and now runs through `physis-discir`'s tiled module when `--tiles BX BY` is
+passed for the 2D conduction path, and `physis-reaction`'s spatial solver still
+does not run from the CLI.
 
 | Crate | Role | Depends on | On the `physis run` path? |
 | --- | --- | --- | --- |
 | `physis-core` | Exact rational dimensions, units and quantities | nothing | yes, through every stage |
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
-| `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction` | yes |
+| `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps; tiled 2D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection at ≥ 65,536 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
@@ -42,7 +43,7 @@ spatial solver still does not run from the CLI.
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate CPU-only embed path) |
-| `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | no |
+| `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step: spectral operator, regime check, per-step audit | `discir` | no |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
@@ -109,24 +110,26 @@ scheme conserves anything. That guarantee is built in the next two stages.
 
 `physis run` (`crates/physis-cli/src/main.rs`) parses, checks, then calls
 `lower::lower_with_grid(&items, grid)` (`crates/physis-cli/src/lower.rs:265`).
-The result is one of four configurations:
+The result is one of six configurations:
 
 ```rust
 pub enum Config {
     Thermal(Box<ThermalConfig>),
     Thermal3D(Box<Thermal3DConfig>),
     Flow(Box<FlowThermalConfig>),
+    Flow3D(Box<FlowThermal3DConfig>),
     Reaction(Box<ReactionConfig>),
+    Mpm(Box<MpmCase>),
 }
 ```
 
-The dispatcher is literal. Any `reaction` declaration selects
-`lower_reaction`. Any `Volume3D` domain selects `lower_thermal3d`. Everything
-else goes to `lower_thermal`, which returns `Flow` when some law
-`conserves momentum` or `conserves mass` (`resolves_momentum`, `lower.rs:2682`)
-and `Thermal` otherwise. Each lowering is a whitelist. Anything outside its
-subset fails with `error: <declaration>: <what is not supported yet>` and exit
-status `2`.
+The dispatcher is literal. A `SoftBody` declaration selects `lower_mpm`. Any
+`reaction` declaration selects `lower_reaction`. Any `Volume3D` domain selects
+`lower_thermal3d`. Everything else goes to `lower_thermal`, which returns
+`Flow` when some law `conserves momentum` or `conserves mass`
+(`resolves_momentum`, `lower.rs:2682`) and `Thermal` otherwise. Each lowering
+is a whitelist. Anything outside its subset fails with
+`error: <declaration>: <what is not supported yet>` and exit status `2`.
 
 ### Thermal and flow lowering (`lower.rs:278`)
 
@@ -205,6 +208,27 @@ A `surrogate` solve clause is rejected: `surrogate` lowering does not exist
 (`lower.rs:2360`), so the 3D `capillary_o2.phys` that uses one cannot run even
 if its domain type were supported.
 
+### MPM lowering (`lower.rs:427`)
+
+A `SoftBody<Material>` body selects `lower_mpm`. It accepts one `Volume2D` or
+`Volume3D` domain, one `SoftBody<Material>` with a `Box2D(size: (w, h))` or
+`Box3D(size: (x, y, z))` shape, a `pos`, optional `spacing`, `gravity` and
+`vel`, and one `solve` block. The material supplies `rho` (or `rho0`) in
+kg/m³, with optional `E` (or `youngs`, defaulting to the crate default) and
+`nu` (or `poisson`, defaulting to the crate default). `Box2D` is extruded out
+of plane to a slab whose depth is the smaller in-plane extent. The body is
+filled with material points at `min_extent / 8` unless `spacing` is given, and
+the background grid is the domain box with the slab depth on the out-of-plane
+axis. The time step is `MpmConfig::stable_dt` from the wave-speed limit at the
+declared `max_courant`.
+
+The path emits notes naming the material, the `Box2D` extrusion, the particle
+count and mass, the stability timestep, that the body is not coupled to a fluid
+solve, and that damage is off because no damage declaration is integrated.
+Ignored laws and couples are counted in a note. `--mpm` is an explicit opt-in
+but a `SoftBody` selects the path automatically; `--mpm` on a module without a
+`SoftBody` exits `2` naming the body it found.
+
 ### Notes
 
 Everything accepted but not integrated is emitted as a `note:` line on stderr
@@ -221,10 +245,11 @@ CPU-only path adds the backend note.
 
 `simulate::execute` (`crates/physis-cli/src/simulate.rs:114`) dispatches on the
 configuration: `execute_flow` (`simulate.rs:157`), `execute_thermal`
-(`simulate.rs:358`), `execute_thermal3d` (`simulate.rs:412`) or
-`execute_reaction` (`simulate.rs:480`). The flow and thermal paths both build
-an `AdvectionDiffusion` model from the lowered fields; the flow path also
-builds an `IncompressibleFlow`.
+(`simulate.rs:358`), `execute_thermal3d` (`simulate.rs:412`),
+`execute_reaction` (`simulate.rs:480`) or `execute_mpm`
+(`simulate.rs:1259`). The flow and thermal paths both build an
+`AdvectionDiffusion` model from the lowered fields; the flow path also builds
+an `IncompressibleFlow`.
 
 - **Grid.** `Grid2D` is cell-centred with a one-cell ghost ring and an
   `isize`-indexed interface for ghosts (`crates/physis-discir/src/grid.rs`).
@@ -334,6 +359,39 @@ exit: 2
 `--tiles` also rejects a decomposition that does not evenly divide the grid and
 a missing `BY` brick count.
 
+### The MPM soft-body run
+
+`execute_mpm` (`simulate.rs:1259`) builds an `Mpm` from the lowered grid,
+neo-Hookean material, particles and `MpmConfig`, steps it to the horizon (or
+`--steps`), and reports particle count, step count, gravity, the initial and
+final centre-of-mass height and velocity, mechanical energy, declared and
+current mass, mass drift and the particle-to-node transfer gap. The reference
+example `examples/soft_block_2d.phys` lowers `SoftBody<Steel>` to 64 material
+points on an 8×8×4 grid. Its stable report lines are:
+
+<!-- architecture-mpm-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 8 x 8 x 4 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Steel)
+particles: 64
+steps: 1172
+simulated seconds: 0.005003110589566113
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.24999999999999958 m
+centre of mass height: 0.24987722237812182 m
+centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
+not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
+
+The path has no fluid coupling and no damage integration; `physis-mpm`'s
+two-way `Flow3D` coupling and `FractureBody` damage are library APIs. There is
+no GPU path: `--backend gpu` prints
+`note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend`
+and reports `backend: cpu (mpm)`.
+
 ## Stage 4b: `physis-gpu` — the thermal step on Metal
 
 `crates/physis-cli/src/gpu.rs` is the CLI's adapter. It has two entry points.
@@ -358,9 +416,9 @@ coupled run **4.5× faster at 256²** and **25.8× faster at 512²**.
 
 `main.rs` resolves `auto` or `gpu` to the device for both 2D paths when an
 adapter is present; `auto` falls back to the CPU without one and an explicit
-`gpu` exits 3. `Config::Reaction` and `Config::Thermal3D` stay on the CPU with
-a printed note, because the GPU implements only 2D thermal transport and has
-no reaction solver or 3D kernels. A copy of `hot_sphere_2d.phys` with the
+`gpu` exits 3. `Config::Reaction`, `Config::Thermal3D` and `Config::Mpm` stay
+on the CPU with a printed note, because the GPU implements only 2D thermal
+transport and has no reaction solver, 3D kernels or MPM path. A copy of `hot_sphere_2d.phys` with the
 `FluidMomentum` law removed still reaches the uniform-velocity path: the run
 reports `grid: 160 x 160 cells` (the 8-across rule), and with `--backend gpu`
 reports `backend: gpu (metal)` and an energy residual of
@@ -384,8 +442,12 @@ double-single variant (`ds_stencil.rs`) and a host-side bucketed drift audit
 
 ## Stage 5: the report
 
-All three paths produce `simulate::Outcome`; `Report` renders text and `to_json`
-renders the same figures as one object (`simulate.rs:885`). The coupled flow
+All paths produce `simulate::Outcome`; `Report` renders text and `to_json`
+renders the same figures as one object (`simulate.rs:885`). The MPM report
+prints the grid, `backend: cpu (mpm)`, body and material names, particle
+count, steps, simulated seconds, gravity, centre-of-mass height and velocity,
+mechanical energy, declared and current mass, mass drift and the mass transfer
+gap. The coupled flow
 report prints grid, backend, steps, simulated seconds, max CFL, the operator
 split, max velocity, the plume averages and peak, the return flow, pressure CG
 iterations, the post-projection divergence, the residual slip on the body,
@@ -502,12 +564,14 @@ dissipated work (ADR 0013).
 `flow3d::Flow3D`: each particle sees Stokes drag `−6π μ a (vₚ − uₚ)`, the
 fluid receives the opposite impulse through the transpose of the sampling
 weights, and the momentum ledger `Σ Δpₚ + Σ Δp_face = 0` is checked every step
-rather than assumed. That is a library API; no CLI module can declare an MPM
-body yet.
+rather than assumed. That is a library API; the CLI lowers a `SoftBody` box to
+material points and integrates gravity and elasticity only, with no fluid
+coupling or damage.
 
 Attach point: it reuses `physis_discir::Grid3D` for its background lattice.
-The CLI has no MPM path and no syntax for a material-point body; `mpm` and
-`xtask` are its only users.
+The CLI's MPM path uses the particle fill, neo-Hookean material, quadratic
+B-spline transfer and `Mpm` step; `xtask` still calls the crate directly for
+its benchmarks.
 
 ### `physis-surrogate`
 
@@ -563,9 +627,9 @@ runs the Jacobi-preconditioned double-single pressure projection over the
 predicted face velocities.
 
 Both 2D thermal paths reach the device, conduction-only and coupled.
-`main.rs` keeps `Config::Reaction` and `Config::Thermal3D` on
+`main.rs` keeps `Config::Reaction`, `Config::Thermal3D` and `Config::Mpm` on
 `simulate::execute` with a printed note when `--backend gpu` was requested, so
-the reaction and 3D runs report `backend: cpu`; the coupled run reports
+the reaction, 3D and MPM runs report `backend: cpu`; the coupled run reports
 `backend: gpu (metal)`. A coupled run projects pressure on the device at
 65,536 cells or more and keeps it on the host below, stating the choice in a
 note: at 80×80 the device solve is dispatch-bound and 2.3× slower, while end to
@@ -583,7 +647,7 @@ momentum is still a note, because the 3D reference solve is conduction only.
 | Body motion and interface traction | `vel`/`omega` are parsed; body is a static `Region` mask | `body_geometry` drops `vel`/`omega` (`lower.rs:1869`); the couple lowers temperature continuity only; no position update exists in `discir` | The two `note:` lines appear in every coupled run; `rg -n '"vel" \| "omega"' crates/physis-cli/src/lower.rs` → one arm that discards them |
 | Tiled execution outside 2D conduction | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain`; the CLI wires the 2D conduction path through `--tiles BX BY` | Coupled, 3D and reaction runs reject `--tiles` with exit code `2`; there is no tiled GPU path | `rg -n "run_tiled\|execute_tiled" crates/physis-cli/src` shows the 2D-conduction dispatch; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two`; a tiled run prints `backend: cpu (tiled)` and the `tiling:` note |
 | Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
-| MPM | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow | No CLI path, no body syntax for material points; `xtask` and the crate tests are the only callers | `rg -ni mpm crates/physis-cli` → no matches; not in `crates/physis-cli/Cargo.toml` |
+| MPM fluid coupling and damage | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow; the CLI now lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the lowering note says the MPM body is not coupled to a fluid solve; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |
 | Finite-permeability wall in the CLI reaction path | `physis_reaction::Wall` and `bridge::Wall` | The CLI integrates `J = p (c_blood - c_wall)` per boundary face; an undeclared permeability is the `p → ∞` fixed-concentration limit | The wall note in every tissue run states the integrated `p` and `c_blood`; `acceptance.rs::tissue_oxygen_wall_flux_responds_to_permeability_and_keeps_the_limit` |
 | Reaction on GPU | `physis-reaction` and a CPU operator split | `main.rs` forces reactions to the CPU; `physis-gpu` has transport kernels only | `rg -n reaction crates/physis-gpu/src` → no matches; the `--backend gpu` note in `main.rs` states the fallback |
@@ -600,7 +664,7 @@ reaction lowerings.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 580 passed, 0 failed | `cargo test --workspace` (below) |
+| Workspace tests | 591 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -613,6 +677,7 @@ reaction lowerings.
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
+| MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
@@ -630,7 +695,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 580 failed 0
+passed 591 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
@@ -655,6 +720,8 @@ $ ./target/debug/physis check examples/capillary_o2.phys
 ok: 8 items
 $ ./target/debug/physis check examples/conduction_2d.phys
 ok: 10 items
+$ ./target/debug/physis check examples/soft_block_2d.phys
+ok: 4 items
 ```
 
 The 3D conduction run:

@@ -1,8 +1,8 @@
 # Physis language reference
 
 This reference describes the language as implemented by `physis-syntax`,
-`physis-physir`, `physis-discir`, `physis-reaction` and `physis-gpu` in this
-repository. Where the blueprint in
+`physis-physir`, `physis-discir`, `physis-mpm`, `physis-reaction` and
+`physis-gpu` in this repository. Where the blueprint in
 [`Physis_ Blueprint for a Physics-Native Programming Language & Reality Simulation Architecture.md`](../Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 asks for more than the code does, this document says so and marks the blueprint
 text as intent rather than behaviour. Every ` ```phys ` block in this file is
@@ -15,14 +15,15 @@ The short version of the current state:
   names and units, checks dimensions, topological forms and reference frames,
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
-- `physis run` lowers the supported subset onto the CPU finite-volume solver in
-  `physis-discir` and prints a run report: a coupled incompressible-flow and
-  thermal path when a 2D module declares a momentum law, a conduction-only
-  thermal path otherwise (2D, or 3D for a `Volume3D` domain), or a
-  reaction–diffusion path when it declares a `reaction`. The hot-sphere,
-  conduction, tissue and 3D examples run end to end; `capillary_o2.phys` checks
-  but is not lowered because its `SoftVolume3D` domain and `surrogate` clause
-  are outside the subset.
+- `physis run` lowers the supported subset onto the numerical solvers in
+  `physis-discir`, `physis-mpm` and `physis-reaction` and prints a run report:
+  a coupled incompressible-flow and thermal path when a 2D module declares a
+  momentum law, a conduction-only thermal path otherwise (2D, or 3D for a
+  `Volume3D` domain), a reaction–diffusion path when it declares a `reaction`,
+  or a material-point (MPM) path when it declares a `SoftBody<Material>`. The
+  hot-sphere, conduction, tissue, 3D and soft-block examples run end to end;
+  `capillary_o2.phys` checks but is not lowered because its `SoftVolume3D`
+  domain and `surrogate` clause are outside the subset.
 - `--tiles BX BY` runs the 2D conduction path on a `BX x BY` brick
   decomposition. Coupled, 3D and reaction runs reject the flag with exit code
   `2` and an error naming the lowering; the flag also requires two brick counts
@@ -578,6 +579,61 @@ the removed-set check, and a field nested in a body is Lagrangian for frame
 checking. There is still no run-time body-local domain and no way to declare a
 body field in a frame other than Lagrangian.
 
+#### `SoftBody`
+
+A soft body uses the same `body` grammar with the type name `SoftBody` and a
+material type argument:
+
+```phys
+body Block : SoftBody<Steel> {
+    shape: Box2D(size: (0.2, 0.2)<m>),
+    pos: (0.2, 0.25)<m>,
+    gravity: (0, -9.81)<m/s^2>
+}
+```
+
+The required declarations are:
+
+- a `<Material>` argument naming a declared material, as in `SoftBody<Steel>`;
+- a `shape` property, which must be `Box2D(size: (w, h))` or
+  `Box3D(size: (x, y, z))`;
+- a `pos` property giving the box centre.
+
+The named material needs a density, `rho` or `rho0`, in kg/m³. Young's modulus
+(`E` or `youngs`) and Poisson ratio (`nu` or `poisson`) are optional and fall
+back to the MPM defaults. Optional body properties are `spacing` (material-point
+spacing), `gravity` (released translation) and `vel` (initial particle
+velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
+smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
+domain and one `solve` block.
+
+Omitting the material argument fails `physis check` with exit code `1`:
+
+```text
+body Block : SoftBody {
+    shape: Box2D(size: (0.2, 0.2)<m>), pos: (0.5, 0.5)<m>
+}
+```
+
+```text
+diag/block.phys: error: Block: `SoftBody` body `Block` needs a material argument, as in `SoftBody<Steel>`
+```
+
+Omitting the shape fails the same way:
+
+```text
+body Block : SoftBody<Steel> {
+    pos: (0.5, 0.5)<m>
+}
+```
+
+```text
+diag/block.phys: error: Block: `SoftBody` body `Block` needs a `shape` property, as in `shape: Box2D(size: …)`
+```
+
+A material argument that names an undeclared material reports
+`` `SoftBody` body `Block` names unknown material `Unobtainium` ``.
+
 ### `population`
 
 ```text
@@ -854,7 +910,14 @@ cover.
   are advisory notes, and mass is reported as constant because no path
   transports mass through the closed domain. Populations, multiple domains,
   multiple bodies, general interfaces, `surrogate` solve clauses and
-  `SoftVolume3D` domains are rejected with status `2`.
+  `SoftVolume3D` domains are rejected with status `2`. A `SoftBody<Material>`
+  declaration selects the MPM path instead: one `Volume2D` or `Volume3D`
+  domain, one `SoftBody` with a `Box2D` or `Box3D` shape, `pos` and a declared
+  material density, and one `solve` block. The body is filled with material
+  points and released under its declared `gravity` (or `vel`); the run reports
+  the particle count, centre-of-mass height and velocity, and mass drift with
+  `backend: cpu (mpm)`. That path is not coupled to a fluid solve, and damage
+  stays off because no damage declaration is integrated.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, and a double-single
   Jacobi-preconditioned pressure projection. `physis run --backend gpu`
