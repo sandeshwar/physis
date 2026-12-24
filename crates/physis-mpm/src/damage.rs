@@ -292,11 +292,16 @@ fn largest_eigenvalue_symmetric(mut a: [[f64; 3]; 3]) -> f64 {
 }
 
 /// Loading grips: prescribe the axial velocity on the two end layers.
+///
+/// The bounds are read along the loading axis of the solver configuration
+/// (`FractureConfig::axis` / `PlasticConfig::axis`): `x` by default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grips {
-    /// Nodes at or below this `x` are the left grip.
+    /// Nodes at or below this coordinate along the loading axis form the left
+    /// grip.
     pub low_x: f64,
-    /// Nodes at or above this `x` are the right grip.
+    /// Nodes at or above this coordinate along the loading axis form the right
+    /// grip.
     pub high_x: f64,
     /// Prescribed axial velocity of the left grip (m/s), normally negative.
     pub left_velocity: f64,
@@ -317,6 +322,11 @@ pub struct FractureConfig {
     pub walls: Walls,
     /// Optional displacement-controlled grips.
     pub grips: Option<Grips>,
+    /// Loading and axial-reporting axis: `0` = x, `1` = y, `2` = z.
+    ///
+    /// Grips and the axial stress fields of the report are aligned with this
+    /// axis. It defaults to `0` so an x-bar is unchanged.
+    pub axis: usize,
 }
 
 impl FractureConfig {
@@ -328,6 +338,7 @@ impl FractureConfig {
             scheme: TransferScheme::Apic,
             walls: Walls::open(),
             grips: None,
+            axis: 0,
         }
     }
 }
@@ -339,9 +350,10 @@ pub struct DamageReport {
     pub step: usize,
     /// Time at the end of the step (s).
     pub time: f64,
-    /// Mean axial (Kirchhoff) stress over the body, `Σ (1−d) τ_xx V₀ / Σ V₀` (Pa).
+    /// Mean axial (Kirchhoff) stress over the body along the loading axis,
+    /// `Σ (1−d) τ_aa V₀ / Σ V₀` (Pa).
     pub mean_axial_stress: f64,
-    /// Largest axial (Kirchhoff) stress of any particle (Pa).
+    /// Largest axial Kirchhoff stress along the loading axis (Pa).
     pub max_axial_stress: f64,
     /// Kinetic energy `Σ ½ m |v|²` (J).
     pub kinetic_energy: f64,
@@ -668,12 +680,13 @@ impl FractureBody {
         let Some(grips) = self.config.grips else {
             return;
         };
+        let axis = self.config.axis.min(2);
         let mut work = Kahan::new();
         for node in 0..self.grid.node_count() {
             let position = self.grid.position(node);
-            let target = if position[0] <= grips.low_x {
+            let target = if position[axis] <= grips.low_x {
                 Some(grips.left_velocity)
-            } else if position[0] >= grips.high_x {
+            } else if position[axis] >= grips.high_x {
                 Some(grips.right_velocity)
             } else {
                 None
@@ -684,10 +697,10 @@ impl FractureBody {
             // The constraint overrides the natural velocity `v_nat` with
             // `target`; the impulse changes this node's kinetic energy by
             // `½ m (target² − v_nat²)`, which is exactly the external work.
-            let natural = self.grid.velocity(node)[0];
+            let natural = self.grid.velocity(node)[axis];
             let mass = self.grid.mass(node);
             work.add(mass * (target - natural) * target);
-            self.grid.velocity_mut(node)[0] = target;
+            self.grid.velocity_mut(node)[axis] = target;
         }
         self.external_work += work.value();
     }
@@ -720,6 +733,7 @@ impl FractureBody {
     /// Snapshot of the current damage state without advancing time.
     pub fn report(&self) -> DamageReport {
         let [kinetic, elastic, gravitational, dissipated] = self.energies();
+        let axis = self.config.axis.min(2);
         let mut axial_total = Kahan::new();
         let mut volume_total = Kahan::new();
         let mut max_axial: f64 = 0.0;
@@ -728,7 +742,7 @@ impl FractureBody {
         let mut broken = 0_usize;
         for (particle, damage) in self.particles.iter().zip(&self.damage) {
             if let Some(stress) = self.material.kirchhoff_stress(&particle.deformation) {
-                let axial = (1.0 - damage) * stress.rows[0][0];
+                let axial = (1.0 - damage) * stress.rows[axis][axis];
                 axial_total.add(axial * particle.rest_volume);
                 max_axial = max_axial.max(axial);
             }
