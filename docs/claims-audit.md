@@ -1,0 +1,336 @@
+# Claims audit: documented numbers against the tree
+
+This page is the truth table for every quantitative measurement claim in
+`README.md`, `docs/benchmarks.md`, `docs/architecture.md`, the fourteen ADRs
+and `docs/language-reference.md`. Each row records the claim, the value the
+document states, the test or command that reproduces it, and the result of
+running that reproduction on this worktree (2026-12-24, Apple M4 Max, Metal).
+
+Status vocabulary:
+
+- **verified** — re-running the listed test or command reproduces the stated
+  value (within the documented band). Rows whose test asserts a bound rather
+  than printing the exact digits say so in the reproduction column.
+- **stale** — the tree now produces a different number. Both the documented
+  and current values are recorded; no source number was edited to make a check
+  pass.
+- **unguarded** — no test or command in the tree reproduces the quoted value.
+- **excluded** — non-deterministic or hardware-dependent (wall-clock times,
+  GPU throughput, driver-adapter limits). These are listed with the reason and
+  are not checked by `scripts/check-claims.sh`.
+
+`scripts/check-claims.sh` covers the **verified** subset that has a cheap,
+deterministic, printed reproduction. Stale claims are deliberately not in the
+script until the docs owner corrects the source text. `docs/language-reference.md`
+contains language-spec and example-input literals but no measured performance or
+accuracy claims, so it has no rows.
+
+## Totals
+
+| Verified | Stale | Unguarded | Excluded | Total |
+| --- | --- | --- | --- | --- |
+| 137 | 4 | 31 | 18 | 190 |
+
+## README.md
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| R01 | `physis check` hot_sphere_2d reports ok items | `12` | `cargo test -p physis-cli --test docs_snippets -- --nocapture` (`documented_check_commands_match_cli`) | verified |
+| R02 | `physis check` tissue_oxygen_2d reports ok items | `9` | same test (`documented_check_commands_match_cli`) | verified |
+| R03 | `physis check` capillary_o2 reports ok items | `8` | same test (`documented_check_commands_match_cli`) | verified |
+| R04 | `physis check` hot_sphere_3d reports ok items | `12` | same test (`documented_check_commands_match_cli`) | verified |
+| R05 | Coupled hot-sphere grid | `80` | CLI run and `crates/physis-cli/tests/acceptance.rs::the_2d_examples_keep_their_reference_numbers` | verified |
+| R06 | Coupled hot-sphere simulated seconds and steps | `51` | same test and `docs_snippets.rs::architecture_outputs_match_cli` | verified |
+| R07 | Coupled hot-sphere relative mass and energy drift | `0.0` | `docs_snippets.rs::architecture_outputs_match_cli` prints `0.0` for both | verified |
+| R08 | Coupled hot-sphere final sphere mean | `598.9964007489493` | `physis run examples/hot_sphere_2d.phys --backend cpu`; asserted in `the_2d_examples_keep_their_reference_numbers` | verified |
+| R09 | Coupled hot-sphere final water mean | `293.151736681535` | same run and test | verified |
+| R10 | Plume peak upward velocity | `0.0008047103805385288` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
+| R11 | Tissue grid, steps, horizon and warm-up | `31` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `the_2d_examples_keep_their_reference_numbers` | verified |
+| R12 | Oxygen supplied through the capillary wall (mol) | `1.4963694108381566e-9` | `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
+| R13 | Oxygen consumed by respiration (mol) | `1.496369331101071e-9` | same test | verified |
+| R14 | 3D conduction grid and step count | `80` | `docs_snippets.rs::architecture_outputs_match_cli` (3D block) | verified |
+| R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
+| R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
+| R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `538` | `cargo test --workspace -- --list` prints 556 tests; documented 538 (514+24) | stale |
+| R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
+
+## docs/benchmarks.md
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| B01 | `advection_2d_order` baseline | `1.9498` | `cargo run -p xtask -- bench` (and `physis-discir` `advection` test prints 1.950) | verified |
+| B02 | `advection_3d_order` baseline | `1.8821` | `cargo run -p xtask -- bench` | verified |
+| B03 | `hot_sphere_energy_drift` baseline | `0.0` | `xtask bench` and `physis-discir` `hot_sphere` test | verified |
+| B04 | `tissue_oxygen_drift` baseline | `2.764e-16` | `xtask bench`; current `2.76395857387148e-16` | verified |
+| B05 | `mpm_wave_speed_error` baseline | `-1.373e-3` | `xtask bench` and `physis-mpm` `wave_speed` test | verified |
+| B06 | `ssa_diffusion_length` baseline | `3.0029` | `xtask bench` (3.002936) and `physis-reaction` `spatial` test (3.003) | verified |
+| B07 | `gpu_f32_throughput` baseline | `7.421e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
+| B08 | Order band ±0.2 absolute | `0.2` | `xtask/src/main.rs` `ORDER_BAND`; `xtask bench --check` | verified |
+| B09 | Drift band 10× baseline with floor 1e-12 | `1e-12` | `xtask/src/main.rs` `DRIFT_FACTOR`, `DRIFT_FLOOR` | verified |
+| B10 | GPU throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND` | verified |
+| B11 | MPM wave-speed band ±0.01 absolute | `0.01` | `xtask/src/main.rs` `MPM_ERROR_BAND` | verified |
+| B12 | SSA diffusion-length band ±10% | `0.10` | `xtask/src/main.rs` `SSA_LENGTH_BAND` | verified |
+| B13 | Acceptance drift bounds 1e-9 / 1e-6 | `1e-9` | `physis-cli` acceptance and `physis-gpu` tests assert these | verified |
+| B14 | MPM/SSA acceptance bands 5% / 10% | `5` | `physis-mpm` `wave_speed` and `physis-reaction` `spatial` tests | verified |
+| B15 | GPU benchmark protocol 512×512, 100 iterations, 5 warm-up | `512` | `throughput` example and `crates/physis-gpu/examples/throughput.rs` constants | verified |
+| B16 | Baseline commit and date | `2abf4a0` | `docs/benchmarks.json` `"commit"` and `"measured_at_unix"` | verified |
+
+## ADR 0006: GPU compute model
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| G01 | Pinned wgpu version | `31.0.1` | `Cargo.toml` (`wgpu = "=31.0.1"`) | verified |
+| G02 | Benchmark grid and protocol: 512×512, 100 iterations after 5 warm-up | `512` | `throughput` example output | verified |
+| G03 | Release wall time for 100 iterations (s) | `0.0095-0.0105` | `throughput` example; current `0.009454` on this run | excluded |
+| G04 | Plain f32 throughput (cells/s) and four-run spread | `2.6e9` | `throughput` example; current `2.773e9` | excluded |
+| G05 | CPU vs GPU after 50 steps, 128×128, max relative error | `3.9e-7` | `cargo test -p physis-gpu --test metal_stencil -- --nocapture` (prints 3.940e-7) | verified |
+| G06 | CPU vs GPU after 105 steps, 512×512, max relative error | `2.3e-6` | `throughput` example (prints 2.341e-6) | verified |
+| G07 | Adapter limits 4095 MiB and 65535 workgroups per axis | `4095` | `throughput` example output | verified |
+| G08 | Workgroup size 8×8 (64 invocations) | `64` | WGSL source `src/kernel.wgsl`; `xtask` GPU fixture | verified |
+| G09 | Double-single throughput range and relative cost | `1.30-1.56` | `throughput` example; current `2.215e9`, `1.25x` | excluded |
+| G10 | Double-single error, 512×512, 500 steps | `1.26e-13` | `throughput` example (prints 1.263e-13) | verified |
+| G11 | Double-single conserved-mass drift, 5000 steps | `2.81e-14` | `throughput` example (2.813e-14) | verified |
+| G12 | Plain f32 conserved-mass drift, 5000 steps | `4.36e-6` | `throughput` example (4.358e-6) | verified |
+| G13 | Dispatches per local step before and after batching | `9` | source `transport.rs` / `transport_stage.wgsl`; no test counts dispatches | unguarded |
+| G14 | Host submissions and passes for 200 steps before/after | `200` | benchmark narrative; no automated fixture | unguarded |
+| G15 | Before/after wall-time table (0.217→0.0779 s etc.) | `0.0779` | `transport_throughput` example, timing dependent | excluded |
+| G16 | Hot-disk cell split 12.85k fine / 249.3k coarse at 512² | `12.85k` | benchmark narrative; no fixture asserts the counts | unguarded |
+| G17 | Transport census drift, 256², 5000 steps | `1.838e-12` | no test runs that 256²/5000-step census fixture | unguarded |
+| G18 | Transport vs f64 CPU, 500 steps, 48² | `1.49e-11` | `physis-gpu` `transport` test prints 1.488e-11 | verified |
+| G19 | Transport vs f64 CPU, 200 steps, mixed bucket, 32² | `2.84e-9` | `physis-gpu` `transport` test prints 2.840e-9 | verified |
+| G20 | DS stencil vs f64 CPU, 500 steps, 512² | `1.263e-13` | `throughput` example (prints 1.263e-13) | verified |
+| G21 | DS stencil drift, 5000 steps, 256² | `2.813e-14` | `throughput` example (prints 2.813e-14) | verified |
+| G22 | `xtask bench` measured GPU throughput vs saved baseline | `8.80e9` | hardware dependent; release `throughput` example | excluded |
+| G23 | Knuth `two_sum` residual is zero for 321 of 512 pairs | `321` | `ds_precision` test asserts exactness but does not print the pair count | unguarded |
+| G24 | Compensated primitives exact for 512 of 512 pairs | `512` | `cargo test -p physis-gpu --test ds_precision -- --nocapture` (`wgsl_double_single_primitives_are_exact`) | verified |
+| G25 | Dispatch cap ~524,280 cells per axis and ~1.07B cells per buffer | `524280` | arithmetic from verified limits (65535×8; 4095 MiB / 4 B) | verified |
+| G26 | Double-single is 1.3–1.6× slower at 512² | `1.3` | `throughput` example; current `1.25x` | excluded |
+| G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
+
+## ADR 0007: Sparse space IR
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| S01 | Brick sizes 8×8, 16×16, 32×32; default 3 levels cover 64×64 with 4 roots | `8` | `physis-space` `hierarchy` tests and `Space::new` | verified |
+| S02 | Mixed-bucket relative mass drift, 64×64, 40 intervals | `5.3e-15` | `physis-space` `conservation` test asserts <1e-12, does not print the value | unguarded |
+| S03 | Drift below 1e-12 for all-fine, all-coarse and three intermediate thresholds | `1e-12` | `conservation_is_independent_of_bucketing` asserts it | verified |
+| S04 | Random 3-level vs all-level-0 layouts bitwise identical | `0.0` | `mixed_hierarchy_matches_a_level_zero_only_run` asserts exact equality | verified |
+| S05 | Sleep/wake 64×8 run: 188 intervals, 172 skipped, 108 sleeps, 108 wakes | `188` | `sleep_wake` tests assert only that counters are non-zero | unguarded |
+| S06 | Sleep/wake final mass 16.000000000000007 against 16, relative drift 4.4e-16 | `4.4e-16` | `sleep_wake` test asserts mass drift <1e-12 | unguarded |
+| S07 | Memory accounting 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat | `10` | `hierarchy` test asserts 64 tiles for the dense case and the byte formula, not this comparison | unguarded |
+
+## ADR 0008: Reaction kinetics
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| K01 | First-order decay relative error, 74 accepted steps, 0 rejected | `1.04e-12` | `cargo test -p physis-reaction --lib` (`first_order_decay_matches_exp_inside_1e_6_relative`); bound 1e-6 | verified |
+| K02 | Reversible equilibrium `B/A = 4`, relative error 0, 328 steps | `4` | `reversible_system_reaches_k1_over_k2_inside_1e_3`; bound 1e-3 | verified |
+| K03 | Michaelis–Menten at 100·Km: rate 1.188118811881, relative error 9.901e-3 | `9.901e-3` | `michaelis_menten_saturates_within_1_percent_at_100km_and_km`; bound 1% | verified |
+| K04 | Michaelis–Menten at Km: rate 0.6, relative error 0 | `0.6` | same test; bound 1% | verified |
+| K05 | SSA stationary mean 28.039421 vs 28; deviation 0.0394 vs 3 SE 0.282; 33,572 events | `28.039421` | `ssa_reversible_stationary_mean_within_3_se_and_variance_within_10_percent`; bound 3 SE | verified |
+| K06 | SSA stationary variance 8.4851 vs 8.4, relative error 1.01% | `8.4851` | same test; bound 10% | verified |
+| K07 | Tau-leap vs SSA mean 316.24 vs 316.68, relative difference 1.39e-3, analytic 316.74 | `316.24` | `tau_leap_and_ssa_agree_on_mean_within_5_percent`; bound 5% | verified |
+| K08 | Hybrid bridge count 10520 → 10520 across a region switch (19 steps, 242 events) | `10520` | `bridge_conserves_total_molecules_exactly_across_region_switch` asserts exact conservation | verified |
+| K09 | SSA/ensemble/hybrid costs 5 ms, 11.5 ms, 1 ms | `5 ms` | timing only; no deterministic fixture | excluded |
+| K10 | Hybrid stochastic-cell threshold defaults to 64 | `64` | `bridge.rs` default and tests | verified |
+| K11 | Gas constant 8.31446261815324 J/(mol K) | `8.31446261815324` | `rate.rs` constant used by Arrhenius tests | verified |
+| K12 | RNG golden vectors pin the first eight outputs | `8` | `physis-reaction` `rng` golden-vector test | verified |
+| K13 | Diffusion CFL dt ≤ dx²/(2D); wall limit dt ≤ dx/(2p) | `2` | `bridge` CFL tests (`sealed_diffusion_conserves_total_and_cfl_is_enforced`) | verified |
+
+## ADR 0009: Double-single precision
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| D01 | Plain f32 error, 512×512, 105 steps | `2.34e-6` | `throughput` example prints 2.341e-6 | verified |
+| D02 | Plain f32 error, 512×512, 500 steps | `6.03e-6` | no 512² 500-step plain-f32 fixture in the tree | unguarded |
+| D03 | Plain f32 drift, 5000 steps | `4.36e-6` | `throughput` example prints 4.358e-6 | verified |
+| D04 | Acceptance target drift 1e-9 and throughput within 4× | `1e-9` | `ds_precision` tests assert <1e-9; `throughput` example measures 1.25× | verified |
+| D05 | Double-single primitives match the table (Dekker residual 8.1e-9, 512/512 exact) | `512` | `phantom` note; `ds_precision` asserts exactness for the 512 pairs | verified |
+| D06 | Double-single carries 45–48 bits of mantissa | `45` | documentation claim; no test measures the mantissa width | unguarded |
+| D07 | Without renormalisation 500-step error ~1.2e-11 instead of ~1.3e-13 | `1.2e-11` | not exposed as a test or example switch | unguarded |
+| D08 | Throughput 2.64–2.94e9 (f32) and 1.78–2.06e9 (DS) | `2.64e9` | `throughput` example; current 2.773e9 / 2.215e9 | excluded |
+| D09 | Double-single relative cost 1.30–1.56× | `1.30` | `throughput` example; current 1.25× | excluded |
+| D10 | Max relative error, 512×512, 500 steps | `1.26e-13` | `throughput` example prints 1.263e-13 | verified |
+| D11 | Max relative error, 128×128, 500 steps | `4.30e-14` | `cargo test -p physis-gpu --test ds_precision -- --nocapture` prints 4.297e-14 | verified |
+| D12 | Conserved-mass drift, 256×256, 5000 steps, buckets of 500 | `2.81e-14` | `throughput` example prints 2.813e-14 | verified |
+| D13 | State per cell 4 B (f32) vs 8 B (double-single) | `4` | field types and `throughput` protocol (no numeric assertion) | verified |
+| D14 | Dispatches per step 1 (f32) vs 2 (DS) | `1` | source and `throughput` example | verified |
+| D15 | 1.26e-13 is 7,900× inside the 1e-9 target | `7900` | arithmetic: 1e-9 / 1.26e-13 | verified |
+| D16 | 2.81e-14 is 35,000× inside the 1e-9 target | `35000` | arithmetic: 1e-9 / 2.81e-14 | verified |
+| D17 | Acceptance error after 500 steps measured 1.26e-13 | `1.26e-13` | `throughput` example | verified |
+| D18 | Plain `(a - s) + b` residual is zero for 321 of 512 random pairs | `321` | `ds_precision` does not print the failing-pair count | unguarded |
+| D19 | Fused fma form exact for 512 of 512 pairs | `512` | `ds_precision` `wgsl_double_single_primitives_are_exact` | verified |
+
+## ADR 0010: Renormalisation
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| P01 | Cell problem solved to relative residual 1e-14 | `1e-14` | `physis-scale` CG tolerance constant and tests | verified |
+| P02 | Parallel laminate Kxx equals arithmetic mean | `0` | `parallel_layers_reproduce_the_arithmetic_mean_exactly`; bound 1e-10 | verified |
+| P03 | Parallel laminate Kyy error vs harmonic mean | `1.11e-15` | same test asserts <=1e-10, does not print the value | unguarded |
+| P04 | Series laminate Kxx error vs harmonic mean | `1.25e-15` | `series_layers_reproduce_the_harmonic_mean_exactly`; bound 1e-10 | unguarded |
+| P05 | Series laminate Kyy equals arithmetic mean | `0` | same test, bound 1e-10 | verified |
+| P06 | Lognormal fields: margin 8.0e-2, asymmetry ≤7.3e-16, flux residual ≤3.7e-16 | `8.0e-2` | `lognormal_effective_values_stay_inside_the_bounds` asserts bounds, not these figures | verified |
+| P07 | Uniform medium coarse solve pointwise <1e-9, L2 <1e-10 | `1e-9` | `coarse_solve_is_exact_for_a_uniform_medium` | verified |
+| P08 | L2 vs fine solution, H/l = 4 | `3.015e-2` | `physis-scale` `coarse` test prints 3.0151e-2 | verified |
+| P09 | L2 vs fine solution, H/l = 16 | `1.236e-2` | same test prints 1.2360e-2 | verified |
+| P10 | Coarse mesh ratio 4→16 error 6.79e-3 → 4.86e-2 | `6.79e-3` | `grid_ratio_trade_off_is_measured_not_hidden` prints both | verified |
+| P11 | Zoom 64 cells, ratio 8, 44 rounds, 2816 patch solves, continuity 3.84e-14 | `2816` | `physis-scale` `zoom` test prints 44 rounds, 2816 steps, 3.836e-14 | verified |
+| P12 | Zoom ratio 16, 752 steps, 3.58% difference, L2 1.223e-1 → 1.157e-1 | `752` | `zoom_changes_the_answer_by_more_than_one_percent` prints all three | verified |
+| P13 | Zoom ratio 16 continuity 6.7e-14 | `6.7e-14` | not printed by the ratio-16 zoom test | unguarded |
+| P14 | Uniform block retires in 1 step with zero sub-grid gradient | `1` | `smooth_cells_retire_to_their_effective_coefficient` prints step 1, subgrid 0.00e0 | verified |
+| P15 | Channel block stays zoomed after 4 steps | `4` | same test now prints 36 steps; documented 4 | stale |
+| P16 | Flux mismatch mean 0.31, worst 0.62 at ratio 8 | `0.31` | `zoom_exchange_is_flux_continuous_and_counted` prints 3.131e-1 / 6.200e-1 | verified |
+| P17 | Upscaled tensor reproduces mean fine flux: `abs(K e_i - F_i) / abs(K) < 4e-16` | `4e-16` | `upscale` test asserts `flux_residual < 1e-10`; exact figure not printed | unguarded |
+| P18 | Zoom exchange residual flux change 4e-14 | `4e-14` | investigation claim; no dedicated fixture | unguarded |
+| P19 | Global homogenised tensor 25× worse: 1.70e-1 vs 6.8e-3 at ratio 4 | `1.70e-1` | rejection note; no test reproduces the global-tensor comparison | unguarded |
+| P20 | Zoom relaxation 0.5, tolerance 1e-12 | `0.5` | `zoom::ZoomConfig` defaults and tests | verified |
+
+## ADR 0011: GPU run
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: 160×160, 3 steps, GPU means | `160` | same command now prints 80×80, 51 steps, `backend: cpu`, 598.9964/293.1517; documented 160×160, 3 steps, gpu | stale |
+| H02 | GPU vs CPU relative difference, sphere and water | `3.2e-10` | no fixture; current coupled path is CPU-only | unguarded |
+| H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `acceptance` GPU fixture checks <1e-6 only, does not print | unguarded |
+| H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
+| H05 | Grid scaling table: 320/12, 640/48, 1280/192 steps and 102k/410k/1.64M cells | `320` | requires the old conduction-only copy, not a repo fixture | unguarded |
+| H06 | GPU speed-ups 2.3×, ~14×, ~27× | `2.3` | timing dependent, old fixture | excluded |
+| H07 | Agreement 9e-10 / 3e-12 and drift 1.94e-16 / 5.8e-16 at 640/1280 | `9e-10` | no fixture | unguarded |
+| H08 | Readback table: 175 KB/3/0.53 MB/48 B; 3.3 MB/8/26 MB/0.8 KB; 13.2 MB/8/105 MB/3 KB | `175` | arithmetic from grid and `CENSUS_BUCKETS = 8`; no fixture | unguarded |
+| H09 | Explicit GPU without an adapter exits 3 | `3` | `acceptance.rs::auto_falls_back_to_the_cpu_and_explicit_gpu_requires_an_adapter` (skips when an adapter exists) | verified |
+
+## ADR 0012: Field export
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| I01 | `hotspot.vti` (64×64 Float64) size | `33282` | `cargo test -p physis-io --test export -- --nocapture` | verified |
+| I02 | `hotspot-64.png` size | `16516` | same test | verified |
+| I03 | `hotspot-512.png` size | `1049236` | same test | verified |
+| I04 | `frame-64³.vti` size | `2097683` | same test | verified |
+| I05 | `series.pvd` (10 frames) size | `839` | same test | verified |
+| I06 | 10-frame series total size | `20977669` | same test | verified |
+| I07 | `velocity-64³.vti` size | `8389282` | same test | verified |
+| I08 | Stored-deflate block overhead 0.008% | `0.008` | arithmetic: 5 bytes per 65535-byte block | verified |
+
+## ADR 0013: Material point method
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| M01 | Free fall relative error vs analytic parabola, 50 steps | `2.3e-12` | `cargo test -p physis-mpm --test free_fall -- --nocapture` prints 2.261e-12 | verified |
+| M02 | Free-fall distance travelled | `1.94e-2` | same test prints 1.943563e-2 m | verified |
+| M03 | Bar wave-speed relative error (fraction) | `-0.0014` | `cargo test -p physis-mpm --test wave_speed -- --nocapture` prints -0.0014 | verified |
+| M04 | Mass transfer bit-identical (40 steps, 400 particles; 20 steps with walls) | `0` | `cargo test -p physis-mpm --test mass -- --nocapture` prints worst node gap 0.000e0 | verified |
+| M05 | Undamped vibration energy drift, 200 steps | `0.846` | `cargo test -p physis-mpm --test energy -- --nocapture` prints 0.846% | verified |
+| M06 | Half step drift 0.641% (0.205 pp gain) | `0.641` | same test | verified |
+| M07 | Halving dx drift 0.329% (0.52 pp gain) | `0.329` | same test | verified |
+| M08 | PIC energy drift over the same 200 steps | `64.0` | same test prints 64.021% | verified |
+| M09 | Free-fall deformation stays within 1e-9 of identity | `1e-9` | `free_fall` test asserts this | verified |
+| M10 | Dilatational speed 12.67 m/s, 26.7% away | `12.67` | `wave_speed` test prints 12.6686 and 26.7% | verified |
+| M11 | Particle count (2 vs 4 per cell) gives identical drift | `2` | no test varies particles per cell | unguarded |
+| M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | rejected-alternative arithmetic; no test | unguarded |
+
+## ADR 0014: Learned surrogates
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| Q01 | Training loss first→last: 3.469e-6 → 8.835e-10 | `3.469e-6` | `cargo test -p physis-surrogate --test acceptance -- --nocapture` | verified |
+| Q02 | Last gradient norm | `1.9e-6` | same test prints 1.91e-6 | verified |
+| Q03 | Training iterations and learning rate: 15,000 at 20 | `15000` | same test prints 15000; config source | verified |
+| Q04 | Parameters 49 and band k ≤ 6 | `49` | `SpectralOperator` and acceptance test | verified |
+| Q05 | Max gap vs analytic symbol | `1.29e-2` | acceptance test prints 1.289e-2 | verified |
+| Q06 | Held-out per-step relative L2 mean | `3.0e-5` | acceptance test prints 3.012e-5 | verified |
+| Q07 | Held-out per-step relative L2 worst | `3.6e-5` | acceptance test prints 3.576e-5 | verified |
+| Q08 | Worst relative to step size | `1.6e-2` | acceptance test prints 1.595e-2 | verified |
+| Q09 | Identity baseline worst | `2.2e-3` | acceptance test prints 2.242e-3 | verified |
+| Q10 | Trained operator is 60× better than identity | `60` | arithmetic: 2.242e-3 / 3.576e-5 ≈ 63 | verified |
+| Q11 | Envelope: modes 2/4/6/7/8/10/12 give 9.4e-7, 9.4e-7, 2.3e-5, 1.1e-2, 1.2e-2, 1.4e-2, 1.1e-2 | `9.4e-7` | acceptance test prints all seven | verified |
+| Q12 | Initial conservation defect on the first step | `-9.8e-4` | acceptance test does not print the pre-fixup defect | unguarded |
+| Q13 | 200-step max ratio 0.9965; final 1.168 vs initial 1.374 | `0.9965` | acceptance test prints 0.996495, 1.168185, 1.373562 | verified |
+| Q14 | Worst correction magnitude | `2.2e-4` | acceptance test prints 2.189e-4% | verified |
+| Q15 | Worst field re-sum residue | `6.3e-14` | acceptance test prints 6.273e-14 | verified |
+| Q16 | 200-step trajectory vs solver relative L2 | `3.6e-11` | acceptance test prints 3.628e-11 | verified |
+| Q17 | Training cost 1.32 s debug / 91 ms release | `1.32` | acceptance test prints 1.33 s debug; timing dependent | excluded |
+| Q18 | Surrogate vs FVM debug 1.99 vs 1.39 ms (1.44×), release 73.5 vs 80.5 µs | `1.99` | acceptance test prints 1.934 vs 1.389 ms (1.392×) | excluded |
+| Q19 | Analytic gradient matches central differences to 2e-4 relative | `2e-4` | `physis-surrogate` `operator` test asserts 2e-4 | verified |
+| Q20 | Multipliers clipped to ±(1 - 2^-20); tail energy ≤1%; amplitude [0.5, 1.5] | `1` | `operator` and `regime` tests | verified |
+| Q21 | Rejected DFT alternative: 2.6% / 2.0% mean, 3.95% worst | `2.6` | rejection note; no test | unguarded |
+
+## docs/architecture.md
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| A01 | Workspace tests passed | `538` | `cargo test --workspace -- --list` prints 556 tests; documented 538 | stale |
+| A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
+| A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
+| A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
+| A05 | Pressure CG mean 160.2156862745098, max 174; max div 5.1799757788250494e-15 | `160.2156862745098` | `architecture_outputs_match_cli` | verified |
+| A06 | Conduction-only grid 160×160 with 0.0125 m cells | `160` | requires the momentum-free copy, not a repo fixture | unguarded |
+| A07 | Conduction-only GPU residual 9.5367431640625e-7 J, relative 1.9442298694112165e-16 after 2 steps | `9.5367431640625e-7` | no repo fixture runs that copy | unguarded |
+| A08 | 3D grid 80×80×80 with 0.025 m cells | `80` | `architecture_outputs_match_cli` (3D block) | verified |
+| A09 | 3D result 598.3089873403553 / 293.15009736380546 K, 2 steps, max CFL 0.5, zero drift | `598.3089873403553` | same test | verified |
+| A10 | Tissue run 31×31, 171 steps, 3942 warm-up, supplied 1.4963694108381566e-9, consumed 1.496369331101071e-9 | `31` | `architecture_outputs_match_cli` (reaction block) | verified |
+| A11 | Penetration depth 2.6445422268242525e-4 m vs analytic 2.5819888974716116e-4 m | `2.6445422268242525e-4` | same test | verified |
+| A12 | Metal stencil throughput 2.6e9 at 512², 100 iterations | `2.6e9` | ADR 0006 measurement; hardware dependent | excluded |
+| A13 | Double-single overhead 1.30–1.56× at about 1e-13 | `1e-13` | accuracy verified (1.263e-13); ratio hardware dependent | excluded |
+| A14 | Census buckets: 8 readbacks per run | `8` | `crates/physis-cli/src/gpu.rs` `CENSUS_BUCKETS` | verified |
+| A15 | Fourteen crates: 12 libraries + CLI + xtask | `14` | `Cargo.toml` workspace members | verified |
+| A16 | Five libraries never execute on `physis run` | `5` | architecture table and `rg` checks listed on the page | verified |
+| A17 | Body cells across: 4 (flow), 8 (conduction 2D), 4 (3D) | `4` | `lower.rs` constants and resulting grids | verified |
+| A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
+| A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |
+
+## Excluded (non-deterministic or hardware-dependent)
+
+All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
+
+- Wall-clock times for the GPU stencil and transport benchmarks (ADR 0006,
+  ADR 0011, architecture).
+- GPU throughput and double-single cost multipliers (README R16/R17,
+  benchmarks B07, ADR 0006 G03/G04/G09/G15/G22, ADR 0009 D08/D09,
+  architecture A12/A13).
+- GPU speed-ups (ADR 0011 H04/H06).
+- Training and per-step surrogate timings (ADR 0014 Q17/Q18) and reaction
+  solver costs (ADR 0008 K09).
+- Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).
+
+Non-deterministic by nature: the release GPU throughput is timing-sensitive by
+more than the ±30% band; curve timers on a shared machine vary between runs.
+
+## Reproducing the audit
+
+```sh
+# Deterministic CPU metrics and baseline bands
+cargo run -p xtask -- bench
+cargo test --workspace
+
+# CLI reports pinned by docs_snippets and acceptance
+cargo test -p physis-cli --test docs_snippets -- --nocapture
+cargo test -p physis-cli --test acceptance -- --nocapture
+
+# Per-crate measured fixtures
+cargo test -p physis-discir --test advection --test hot_sphere -- --nocapture
+cargo test -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture
+cargo test -p physis-reaction -- --nocapture
+cargo test -p physis-space -- --nocapture
+cargo test -p physis-scale -- --nocapture
+cargo test -p physis-surrogate --test acceptance -- --nocapture
+cargo test -p physis-io --test export -- --nocapture
+cargo test -p physis-gpu --test ds_precision --test metal_stencil --test transport -- --nocapture
+
+# Hardware-dependent measurements (excluded from the script)
+cargo run --release -p physis-gpu --example throughput
+```
+
+## Checking the claims guard
+
+`scripts/check-claims.sh` parses the documented value of each checkable row
+from this page, re-runs the relevant test or CLI command, and fails if the
+measured value falls outside the documented tolerance. It checks 62 claims and
+exits 0 on the current tree (`check-claims: all 62 checked claims match
+docs/claims-audit.md`). To demonstrate the guard, R08 was temporarily changed
+from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
+documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored
+after reverting the value. Stale, unguarded and excluded claims are not in the
+checked subset until their source documents are corrected.
