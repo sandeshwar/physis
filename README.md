@@ -67,8 +67,8 @@ water mean temperature: 293.1517366815351 K
 
 - `physis run examples/tissue_oxygen_2d.phys` runs the reaction–diffusion path
   on the CPU: a 31×31 grid, 171 steps over 20.0 simulated seconds after 3942
-  steady-state warm-up steps, with `1.4963694108381566e-9 mol` of O₂ supplied
-  through the capillary wall and `1.496369331101071e-9 mol` consumed by
+  steady-state warm-up steps, with `1.4942020171648122e-9 mol` of O₂ supplied
+  through the capillary wall and `1.4942019373283121e-9 mol` consumed by
   respiration.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
@@ -87,7 +87,8 @@ water mean temperature: 293.1517366815351 K
   laws, RK4 and stochastic solvers, a spatial Gillespie solver on
   `physis-space` bricks with finite-permeability walls, and a 1D continuum
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
-  example, with the wall held at the reservoir concentration.
+  example, with a finite-permeability wall coupled to the reservoir
+  concentration.
 - `cargo test --workspace` passes **561 tests** (536 library/integration plus 25
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and

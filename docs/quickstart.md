@@ -222,12 +222,13 @@ naming the declaration; a checker error exits `1` before any stepping starts.
 
 This is the second runnable example. `physis run` takes its reaction path:
 Michaelis–Menten oxygen consumption on a 31×31 tissue grid, with the capillary
-wall held at the vessel concentration. The report shows 171 steps over 20.0
+wall coupled through its declared finite permeability (p = 0.005 m/s) to the
+vessel concentration (0.01 mol/m³). The report shows 171 steps over 20.0
 simulated seconds after the steady-state warm-up and an O₂ conservation residual
 that is zero to about `2.8e-16` relative. The reaction report has no `backend:`
-line, but the solve is on the CPU. The notes say that the wall is an
-infinite-permeability reservoir, that diffusion and reaction are operator-split,
-and that CO₂, H₂O and ATP are not tracked.
+line, but the solve is on the CPU. The notes say that the wall is integrated as
+`J = p (c_blood - c_wall)` per boundary face, that diffusion and reaction are
+operator-split, and that CO₂, H₂O and ATP are not tracked.
 
 Reaction runs stay on the CPU. Asking for `--backend gpu` prints `note: the GPU
 backend covers the thermal step only; the reaction solve continues on the CPU

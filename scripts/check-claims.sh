@@ -125,6 +125,7 @@ check_sed A08 cli3d 'grid: (80) x 80 x 80' 0 abs
 check_sed A09 cli3d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
 check_sed A10 clitissue 'grid: (31) x 31' 0 abs
 check_sed A11 clitissue 'penetration depth: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A20 clitissue 'O2 wall flux: ([-0-9.eE+]+)' 1e-9 rel
 
 # ADR 0013 MPM measurements
 check_sed M01 mpm 'worst relative error = ([-0-9.eE+]+)' 0.05 rel
