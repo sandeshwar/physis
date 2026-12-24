@@ -1147,6 +1147,134 @@ fn thermal_fixture() -> TempPhys {
     TempPhys::new(&thermal)
 }
 
+/// The 3D conduction thermal solve on the device must match the CPU reference
+/// at the example grid and at `--grid 96`, with a tight energy ledger, and the
+/// 2D GPU thermal path must keep its behaviour.
+#[test]
+fn gpu_3d_thermal_matches_the_cpu() {
+    if !has_adapter() {
+        eprintln!("skipping gpu_3d_thermal_matches_the_cpu: no adapter");
+        return;
+    }
+
+    for grid in [None, Some("96")] {
+        let mut cpu_args = vec!["--backend", "cpu"];
+        let mut gpu_args = vec!["--backend", "gpu"];
+        if let Some(grid) = grid {
+            cpu_args.extend(["--grid", grid]);
+            gpu_args.extend(["--grid", grid]);
+        }
+
+        let cpu = run_example_3d(&cpu_args);
+        assert_eq!(
+            cpu.status.code(),
+            Some(0),
+            "the 3D CPU reference run must succeed:\nstderr:\n{}",
+            stderr(&cpu)
+        );
+        let gpu = run_example_3d(&gpu_args);
+        assert_eq!(
+            gpu.status.code(),
+            Some(0),
+            "the 3D GPU run must succeed:\nstderr:\n{}",
+            stderr(&gpu)
+        );
+
+        let gpu_report = stdout(&gpu);
+        assert!(
+            gpu_report
+                .lines()
+                .any(|line| line.starts_with("backend: gpu (")),
+            "the 3D thermal run reports its GPU backend:\n{gpu_report}"
+        );
+        assert!(
+            stderr(&gpu).contains("the 3D thermal step runs on the device"),
+            "the 3D GPU run must name the device transport:\n{}",
+            stderr(&gpu)
+        );
+        let drift = relative_after(&gpu_report, "energy drift:");
+        assert!(
+            drift < 1e-9,
+            "3D GPU energy drift {drift:e} must stay below 1e-9\n{gpu_report}"
+        );
+
+        let cpu_report = stdout(&cpu);
+        for key in ["sphere mean temperature:", "water mean temperature:"] {
+            let gpu_value = value_after(&gpu_report, key);
+            let cpu_value = value_after(&cpu_report, key);
+            let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-6);
+            assert!(
+                relative < 1e-6,
+                "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+            );
+        }
+    }
+
+    // The 2D GPU thermal path is unchanged.
+    let two_d = thermal_fixture();
+    let cpu = two_d.run_with(&["--backend", "cpu"]);
+    let gpu = two_d.run_with(&["--backend", "gpu"]);
+    assert_eq!(cpu.status.code(), Some(0), "{}", stderr(&cpu));
+    assert_eq!(gpu.status.code(), Some(0), "{}", stderr(&gpu));
+    let gpu_report = stdout(&gpu);
+    assert!(
+        gpu_report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (")),
+        "the 2D thermal path still reports its GPU backend:\n{gpu_report}"
+    );
+    let cpu_report = stdout(&cpu);
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let relative = (value_after(&gpu_report, key) - value_after(&cpu_report, key)).abs()
+            / value_after(&cpu_report, key).abs().max(1.0e-6);
+        assert!(relative < 1e-3, "2D `{key}` disagrees by {relative:e}");
+    }
+}
+
+/// A small pure-conduction 3D run stays on the host and says why, without
+/// requiring an adapter.
+#[test]
+fn a_small_3d_thermal_run_stays_on_the_host_with_a_note() {
+    let fixture = thermal_3d_fixture();
+    let output = fixture.run_with(&["--backend", "gpu", "--grid", "16"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the small 3D thermal run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains(
+            "keeps the thermal step on the host because 4096 cells is below the 65536 cell \
+             threshold"
+        ),
+        "the small 3D run must explain the host fallback:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stdout(&output).lines().any(|line| line == "backend: cpu"),
+        "the small 3D run reports the CPU backend:\n{}",
+        stdout(&output)
+    );
+}
+
+/// The hot-sphere 3D example with its momentum law removed, so it lowers to
+/// the 3D conduction path the device transport implements.
+fn thermal_3d_fixture() -> TempPhys {
+    let start = COUPLED_3D_SOURCE
+        .find("law FluidMomentum")
+        .expect("the example has the law");
+    let end = start
+        + COUPLED_3D_SOURCE[start..]
+            .find("\n}")
+            .expect("the law has a closing brace")
+        + "\n}".len();
+    let mut thermal = String::from(&COUPLED_3D_SOURCE[..start]);
+    thermal.push_str(&COUPLED_3D_SOURCE[end..]);
+    assert!(!thermal.contains("FluidMomentum"));
+    TempPhys::new(&thermal)
+}
+
 #[test]
 fn auto_falls_back_to_the_cpu_and_explicit_gpu_requires_an_adapter() {
     if has_adapter() {
@@ -1231,7 +1359,7 @@ fn grid_dimensions(report: &str) -> Vec<usize> {
 
 #[test]
 fn the_3d_hot_sphere_example_runs_conduction_only() {
-    let output = run_example_3d(&[]);
+    let output = run_example_3d(&["--backend", "cpu"]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1242,7 +1370,7 @@ fn the_3d_hot_sphere_example_runs_conduction_only() {
 
     assert!(
         report.lines().any(|line| line == "backend: cpu"),
-        "there is no 3D GPU path, so the report says cpu:\n{report}"
+        "the explicit CPU run must report the CPU backend:\n{report}"
     );
     let dimensions = grid_dimensions(&report);
     assert_eq!(
@@ -1376,18 +1504,18 @@ fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
         "the report names the 3D body slip:\n{report}"
     );
 
-    // An explicit GPU request has no 3D path to use, so it says so and stays on
-    // the CPU.
+    // An explicit GPU request on the coupled path keeps the CPU solve and
+    // says why: 3D device projection is not implemented yet.
     let gpu = fixture.run_with(&["--backend", "gpu", "--grid", "16"]);
     assert_eq!(
         gpu.status.code(),
         Some(0),
-        "the 3D GPU request must still run on the CPU:\nstderr:\n{}",
+        "the 3D coupled GPU request must still run on the CPU:\nstderr:\n{}",
         stderr(&gpu)
     );
     assert!(
-        stderr(&gpu).contains("there is no 3D GPU path"),
-        "the 3D GPU request must explain the fallback:\n{}",
+        stderr(&gpu).contains("device pressure projection is not implemented in 3D yet"),
+        "the 3D coupled GPU request must explain the fallback:\n{}",
         stderr(&gpu)
     );
     assert!(

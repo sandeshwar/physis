@@ -142,10 +142,11 @@ fn run(
         return run_tiled(&config, tiles, steps, json, backend, started);
     }
 
-    // The GPU backend implements the thermal, coupled thermal–flow and
-    // reaction-diffusion steps. A reaction run whose grid is below the device
-    // threshold (or whose wall needs a Dirichlet face) stays on the host and
-    // says why, without requiring an adapter.
+    // The GPU backend implements the thermal, coupled thermal–flow,
+    // reaction-diffusion and 3D conduction thermal steps. A reaction or 3D
+    // thermal run whose grid is below the device threshold (or whose wall needs
+    // a Dirichlet face) stays on the host and says why, without requiring an
+    // adapter.
     let resolution = match (&config, backend) {
         (lower::Config::Reaction(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
         (lower::Config::Reaction(reaction), _) => {
@@ -163,16 +164,26 @@ fn run(
                 }
             }
         }
-        (lower::Config::Thermal3D(_), BackendRequest::Gpu) => {
-            eprintln!(
-                "note: there is no 3D GPU path; the 3D thermal solve runs on the CPU backend"
-            );
-            Resolution::Cpu { note: None }
+        (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
+        (lower::Config::Thermal3D(thermal), _) => {
+            if gpu::thermal3d_uses_device(thermal) {
+                match backend::resolve(backend, physis_gpu::Device::new) {
+                    Ok(resolution) => resolution,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                }
+            } else {
+                Resolution::Cpu {
+                    note: Some(gpu::thermal3d_note(thermal)),
+                }
+            }
         }
-        (lower::Config::Thermal3D(_), _) => Resolution::Cpu { note: None },
         (lower::Config::Flow3D(_), BackendRequest::Gpu) => {
             eprintln!(
-                "note: there is no 3D GPU path; the 3D thermal–flow solve runs on the CPU backend"
+                "note: the 3D coupled thermal–flow solve stays on the CPU backend: device \
+                 pressure projection is not implemented in 3D yet"
             );
             Resolution::Cpu { note: None }
         }
@@ -209,6 +220,10 @@ fn run(
         (lower::Config::Reaction(reaction), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::reaction_note(reaction));
             gpu::execute_reaction(reaction, steps, device)
+        }
+        (lower::Config::Thermal3D(thermal), Resolution::Gpu(device)) => {
+            eprintln!("note: {}", gpu::thermal3d_note(thermal));
+            gpu::execute_gpu_3d(thermal, steps, device)
         }
         _ => simulate::execute(&config, steps),
     };
