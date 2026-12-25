@@ -32,6 +32,18 @@ law Bad over Tank {
 }
 
 #[test]
+fn an_angle_does_not_unify_with_a_plain_number() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Turn over Tank { 1<rad> == 1 }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
+}
+
+#[test]
 fn an_unbalanced_reaction_names_the_element() {
     let source = r#"
 domain Tissue : Volume3D<m>

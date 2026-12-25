@@ -276,18 +276,47 @@ impl fmt::Display for Rational {
     }
 }
 
-/// A physical dimension: a rational exponent over each SI base dimension.
+/// A dimensionless ratio kind orthogonal to the SI base dimensions.
+///
+/// A [`Dimension`] whose SI exponents are all zero can carry one of these
+/// kinds. `Plain` is the ordinary dimensionless number; `Angle`, `Strain`, and
+/// `Stoichiometry` are distinct ratios that do not unify with plain numbers or
+/// with each other. Kinds are only tracked for dimensionless quantities: once
+/// a ratio is combined with a dimensioned quantity the result is `Plain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RatioKind {
+    /// An ordinary dimensionless number.
+    Plain,
+    /// A plane or solid angle (`rad`, `sr`).
+    Angle,
+    /// A strain ratio.
+    Strain,
+    /// A reaction stoichiometry ratio.
+    Stoichiometry,
+}
+
+impl RatioKind {
+    /// Whether this is the ordinary dimensionless number.
+    pub const fn is_plain(self) -> bool {
+        matches!(self, RatioKind::Plain)
+    }
+}
+
+/// A physical dimension: a rational exponent over each SI base dimension and,
+/// for dimensionless quantities, an optional [`RatioKind`].
 ///
 /// ```
-/// use physis_core::{Base, Dimension, Rational, parse_unit};
+/// use physis_core::{Base, Dimension, Rational, RatioKind, parse_unit};
 ///
 /// let area = parse_unit("m²").unwrap().dimension().pow(Rational::new(1, 2).unwrap());
 /// assert_eq!(area, Some(Dimension::base(Base::Length)));
 /// assert_eq!(parse_unit("N").unwrap().dimension().to_string(), "kg·m·s^-2");
+/// assert_eq!(parse_unit("rad").unwrap().dimension().kind(), RatioKind::Angle);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Dimension {
     exponents: [Rational; 7],
+    kind: RatioKind,
 }
 
 impl Dimension {
@@ -295,19 +324,36 @@ impl Dimension {
     pub fn base(base: Base) -> Self {
         let mut exponents = [Rational::zero(); 7];
         exponents[base.index()] = Rational::integer(1);
-        Self { exponents }
+        Self::from_exponents(exponents)
     }
 
-    /// The dimensionless quantity `1`.
+    /// The plain dimensionless quantity `1`.
     pub fn dimensionless() -> Self {
         Self {
             exponents: [Rational::zero(); 7],
+            kind: RatioKind::Plain,
         }
     }
 
-    /// Builds a dimension from exponents in [`Base::ALL`] order.
+    /// A dimensionless quantity carrying the given ratio kind.
+    pub fn ratio(kind: RatioKind) -> Self {
+        Self {
+            exponents: [Rational::zero(); 7],
+            kind,
+        }
+    }
+
+    /// Builds a plain dimension from exponents in [`Base::ALL`] order.
     pub fn from_exponents(exponents: [Rational; 7]) -> Self {
-        Self { exponents }
+        Self {
+            exponents,
+            kind: RatioKind::Plain,
+        }
+    }
+
+    /// The ratio kind of a dimensionless quantity.
+    pub fn kind(&self) -> RatioKind {
+        self.kind
     }
 
     /// The exponents in [`Base::ALL`] order.
@@ -316,33 +362,67 @@ impl Dimension {
     }
 
     /// The exact product of two dimensions, or `None` on exponent overflow.
+    ///
+    /// A ratio kind survives multiplication by a plain dimensionless scalar
+    /// and is dropped as soon as the result carries a physical dimension. The
+    /// product of two non-plain kinds is plain: two angles do not multiply to
+    /// an angle.
     pub fn mul(&self, other: &Dimension) -> Option<Dimension> {
         let mut exponents = [Rational::zero(); 7];
         for (index, exponent) in exponents.iter_mut().enumerate() {
             *exponent = self.exponents[index].add(other.exponents[index])?;
         }
-        Some(Self { exponents })
+        let kind = if exponents.iter().all(|exponent| exponent.is_zero()) {
+            match (self.kind, other.kind) {
+                (RatioKind::Plain, other) => other,
+                (kind, RatioKind::Plain) => kind,
+                _ => RatioKind::Plain,
+            }
+        } else {
+            RatioKind::Plain
+        };
+        Some(Self { exponents, kind })
     }
 
     /// The exact quotient of two dimensions, or `None` on exponent overflow.
+    ///
+    /// Dividing a ratio by a plain scalar preserves the kind; dividing by a
+    /// non-plain ratio (including the same kind) cancels it to plain, and a
+    /// dimensioned result is always plain.
     pub fn div(&self, other: &Dimension) -> Option<Dimension> {
         let mut exponents = [Rational::zero(); 7];
         for (index, exponent) in exponents.iter_mut().enumerate() {
             *exponent = self.exponents[index].sub(other.exponents[index])?;
         }
-        Some(Self { exponents })
+        let kind = if exponents.iter().all(|exponent| exponent.is_zero()) && other.kind.is_plain() {
+            self.kind
+        } else {
+            RatioKind::Plain
+        };
+        Some(Self { exponents, kind })
     }
 
     /// The dimension raised to an exact rational power, or `None` on overflow.
+    ///
+    /// Only the first power of a ratio keeps its kind; any other power of a
+    /// ratio is plain.
     pub fn pow(&self, exponent: Rational) -> Option<Dimension> {
         let mut exponents = [Rational::zero(); 7];
         for (index, value) in exponents.iter_mut().enumerate() {
             *value = self.exponents[index].mul(exponent)?;
         }
-        Some(Self { exponents })
+        let kind = if exponent.is_one() {
+            self.kind
+        } else {
+            RatioKind::Plain
+        };
+        Some(Self { exponents, kind })
     }
 
-    /// Whether every exponent is zero.
+    /// Whether every SI exponent is zero.
+    ///
+    /// A non-plain [`RatioKind`] is still dimensionless in the SI sense; use
+    /// [`Dimension::kind`] to distinguish it from an ordinary number.
     pub fn is_dimensionless(&self) -> bool {
         self.exponents.iter().all(|exponent| exponent.is_zero())
     }
@@ -354,11 +434,16 @@ impl Dimension {
 }
 
 impl fmt::Display for Dimension {
-    /// Canonical, parseable form such as `kg·m^-1·s^-2`; `1` when
-    /// dimensionless.
+    /// Canonical, parseable form such as `kg·m^-1·s^-2`; `1` when plain
+    /// dimensionless, or the ratio's name when it carries a kind.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_dimensionless() {
-            return f.write_str("1");
+            return match self.kind {
+                RatioKind::Plain => f.write_str("1"),
+                RatioKind::Angle => f.write_str("rad"),
+                RatioKind::Strain => f.write_str("strain"),
+                RatioKind::Stoichiometry => f.write_str("stoichiometry"),
+            };
         }
         let mut first = true;
         for base in [
@@ -394,7 +479,7 @@ impl fmt::Display for Dimension {
 
 #[cfg(test)]
 mod tests {
-    use super::{Base, Dimension, Rational};
+    use super::{Base, Dimension, RatioKind, Rational};
 
     fn ratio(num: i64, den: i64) -> Rational {
         Rational::new(num, den).expect("test rationals are representable")
@@ -526,5 +611,59 @@ mod tests {
             .unwrap();
         assert_eq!(left, right);
         assert_eq!(left.cmp(&right), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn ratio_kinds_are_distinct_dimensionless_dimensions() {
+        let plain = Dimension::dimensionless();
+        let angle = Dimension::ratio(RatioKind::Angle);
+        let strain = Dimension::ratio(RatioKind::Strain);
+        let stoichiometry = Dimension::ratio(RatioKind::Stoichiometry);
+        for dimension in [angle, strain, stoichiometry] {
+            assert!(dimension.is_dimensionless());
+            assert_ne!(dimension, plain);
+            assert!(!dimension.kind().is_plain());
+        }
+        assert_ne!(angle, strain);
+        assert_ne!(angle, stoichiometry);
+        assert_ne!(strain, stoichiometry);
+        assert_eq!(plain.kind(), RatioKind::Plain);
+    }
+
+    #[test]
+    fn ratio_kinds_survive_plain_scalars_and_cancel_with_themselves() {
+        let plain = Dimension::dimensionless();
+        let angle = Dimension::ratio(RatioKind::Angle);
+        let strain = Dimension::ratio(RatioKind::Strain);
+        let length = Dimension::base(Base::Length);
+
+        assert_eq!(angle.mul(&plain), Some(angle));
+        assert_eq!(plain.mul(&angle), Some(angle));
+        assert_eq!(angle.div(&plain), Some(angle));
+        assert_eq!(plain.div(&angle), Some(plain));
+
+        assert_eq!(angle.mul(&angle), Some(plain));
+        assert_eq!(angle.div(&angle), Some(plain));
+        assert_eq!(angle.mul(&strain), Some(plain));
+        assert_eq!(angle.div(&strain), Some(plain));
+
+        assert_eq!(angle.pow(Rational::integer(1)), Some(angle));
+        assert_eq!(angle.pow(Rational::integer(2)), Some(plain));
+        assert_eq!(angle.pow(Rational::integer(-1)), Some(plain));
+        assert_eq!(angle.pow(Rational::zero()), Some(plain));
+
+        assert_eq!(angle.mul(&length), Some(length));
+        assert_eq!(length.mul(&angle), Some(length));
+        assert_eq!(angle.div(&length), length.pow(Rational::integer(-1)));
+    }
+
+    #[test]
+    fn ratio_kinds_display_distinctly() {
+        assert_eq!(Dimension::ratio(RatioKind::Angle).to_string(), "rad");
+        assert_eq!(Dimension::ratio(RatioKind::Strain).to_string(), "strain");
+        assert_eq!(
+            Dimension::ratio(RatioKind::Stoichiometry).to_string(),
+            "stoichiometry"
+        );
     }
 }

@@ -24,6 +24,6 @@ pub mod dimension;
 pub mod quantity;
 pub mod unit;
 
-pub use dimension::{Base, Dimension, Rational};
+pub use dimension::{Base, Dimension, RatioKind, Rational};
 pub use quantity::{Quantity, QuantityError};
 pub use unit::{Unit, UnitError, parse_unit};

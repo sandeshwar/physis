@@ -196,7 +196,7 @@ impl fmt::Display for Quantity {
 #[cfg(test)]
 mod tests {
     use super::{Quantity, QuantityError};
-    use crate::dimension::{Base, Dimension, Rational};
+    use crate::dimension::{Base, Dimension, RatioKind, Rational};
     use crate::parse_unit;
 
     fn quantity(value: f64, source: &str) -> Quantity {
@@ -317,6 +317,34 @@ mod tests {
         assert!(matches!(error, QuantityError::IncompatibleUnit { .. }));
         assert!(error.to_string().contains('m'));
         assert!(error.to_string().contains('s'));
+    }
+
+    #[test]
+    fn ratio_kinds_do_not_unify_with_plain_numbers() {
+        let angle = quantity(1.0, "rad");
+        let plain = quantity(1.0, "1");
+        let error = angle.add(&plain).unwrap_err();
+        assert!(matches!(
+            error,
+            QuantityError::DimensionMismatch {
+                operation: "add",
+                ..
+            }
+        ));
+        assert!(angle.to_unit(&parse_unit("1").unwrap()).is_err());
+        assert!(angle.to_unit(&parse_unit("sr").unwrap()).is_ok());
+        assert_eq!(
+            quantity(1.0, "rad")
+                .add(&quantity(1.0, "sr"))
+                .unwrap()
+                .dimension()
+                .kind(),
+            RatioKind::Angle
+        );
+
+        let product = quantity(2.0, "rad").mul(&quantity(3.0, "rad")).unwrap();
+        assert_eq!(product.value(), 6.0);
+        assert_eq!(product.dimension(), &Dimension::dimensionless());
     }
 
     #[test]

@@ -25,6 +25,15 @@ fn the_capillary_example_checks_clean() {
 }
 
 #[test]
+fn an_angle_equation_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Turn over Tank { 1<rad> == 1<sr> }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+}
+
+#[test]
 fn every_prefix_of_the_examples_is_safe() {
     for source in [HOT_SPHERE, CAPILLARY] {
         for (end, ch) in source.char_indices() {
