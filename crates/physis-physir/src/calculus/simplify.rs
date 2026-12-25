@@ -95,6 +95,7 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             let rhs = simplify_at(rhs, inner);
             simplify_quotient(lhs, rhs, term, depth)
         }
+        TermKind::Modulo(lhs, rhs) => simplify_modulo(lhs, rhs, inner, term),
         TermKind::Power(base, exponent) => {
             let base = simplify_at(base, inner);
             simplify_power(base, *exponent, term, depth)
@@ -214,6 +215,7 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             let operand = simplify_at(operand, inner);
             Term::from_parts(TermKind::Magnitude(Box::new(operand)), term.statics())
         }
+        TermKind::Index { base, index } => simplify_index(base, index, inner, term),
         TermKind::Apply { function, args } => {
             let args = args
                 .iter()
@@ -231,6 +233,43 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             }
         }
     }
+}
+
+fn simplify_modulo(lhs: &Term, rhs: &Term, inner: usize, term: &Term) -> Term {
+    let lhs = simplify_at(lhs, inner);
+    let rhs = simplify_at(rhs, inner);
+    if lhs.is_zero() {
+        return Term::zero(term.dimension(), term.form(), term.frame());
+    }
+    if let (TermKind::Constant(a), TermKind::Constant(b)) = (&lhs.kind, &rhs.kind)
+        && b.value() != 0.0
+    {
+        return Term::number(a.value() % b.value());
+    }
+    Term::from_parts(
+        TermKind::Modulo(Box::new(lhs), Box::new(rhs)),
+        term.statics(),
+    )
+}
+
+fn simplify_index(base: &Term, index: &Term, inner: usize, term: &Term) -> Term {
+    let base = simplify_at(base, inner);
+    let index = simplify_at(index, inner);
+    if let TermKind::Vector(components, unit) = &base.kind
+        && let TermKind::Constant(position) = &index.kind
+        && position.value().fract() == 0.0
+        && position.value() >= 0.0
+        && let Some(component) = components.get(position.value() as usize)
+    {
+        return Term::constant(Quantity::new(*component, unit.clone()));
+    }
+    Term::from_parts(
+        TermKind::Index {
+            base: Box::new(base),
+            index: Box::new(index),
+        },
+        term.statics(),
+    )
 }
 
 fn simplify_sum(terms: Vec<Term>, statics: Statics) -> Term {

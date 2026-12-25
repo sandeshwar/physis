@@ -6,8 +6,9 @@ use crate::Diagnostic;
 use crate::calculus::diagnostic;
 use crate::calculus::term::{
     Form, Frame, Shape, Term, TermKind, cross_shape, curl_shape, divergence_shape, dot_shape,
-    gradient_shape, integral_shape, magnitude_shape, material_derivative_shape, partial_shape,
-    power_shape, product_shape, quotient_shape, sum_shape, transpose_shape,
+    gradient_shape, index_shape, integral_shape, magnitude_shape, material_derivative_shape,
+    modulo_shape, partial_shape, power_shape, product_shape, quotient_shape, sum_shape,
+    transpose_shape,
 };
 
 /// One divergence subterm of a conservation law, with the dimensions a
@@ -152,8 +153,14 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
         TermKind::Sum(terms) | TermKind::Product(terms) | TermKind::Apply { args: terms, .. } => {
             combine_frames(terms.iter(), diagnostics)
         }
-        TermKind::Quotient(lhs, rhs) | TermKind::Dot(lhs, rhs) | TermKind::Cross(lhs, rhs) => {
+        TermKind::Quotient(lhs, rhs)
+        | TermKind::Modulo(lhs, rhs)
+        | TermKind::Dot(lhs, rhs)
+        | TermKind::Cross(lhs, rhs) => {
             combine_frames([lhs.as_ref(), rhs.as_ref()].into_iter(), diagnostics)
+        }
+        TermKind::Index { base, index } => {
+            combine_frames([base.as_ref(), index.as_ref()].into_iter(), diagnostics)
         }
         TermKind::Partial { var, expr } => {
             let inner = walk_frames(expr.as_ref(), diagnostics);
@@ -233,6 +240,8 @@ fn walk_forms(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Option<Shape> {
         TermKind::Sum(_) => fold(shapes, sum_shape),
         TermKind::Product(_) => fold(shapes, product_shape),
         TermKind::Quotient(..) => quotient_shape(shapes[0], shapes[1]),
+        TermKind::Modulo(..) => modulo_shape(shapes[0], shapes[1]),
+        TermKind::Index { .. } => index_shape(shapes[0], shapes[1]),
         TermKind::Power(_, exponent) => power_shape(shapes[0], *exponent),
         TermKind::Dot(..) => dot_shape(shapes[0], shapes[1]),
         TermKind::Cross(..) => cross_shape(shapes[0], shapes[1]),

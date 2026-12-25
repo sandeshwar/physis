@@ -5246,6 +5246,10 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
             }
         }
         Expr::Member { base, .. } | Expr::Restrict { base, .. } => visit_expr(base, visit),
+        Expr::Index { base, index } => {
+            visit_expr(base, visit);
+            visit_expr(index, visit);
+        }
         Expr::Grad(inner)
         | Expr::Divergence(inner)
         | Expr::Curl(inner)

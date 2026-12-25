@@ -287,6 +287,7 @@ fn contains_flux_marker(expr: &Expr) -> bool {
         | Expr::Restrict { base, .. }
         | Expr::Partial { expr: base, .. }
         | Expr::Quantity { value: base, .. } => contains_flux_marker(base),
+        Expr::Index { base, index } => contains_flux_marker(base) || contains_flux_marker(index),
         Expr::Binary { lhs, rhs, .. } => contains_flux_marker(lhs) || contains_flux_marker(rhs),
         Expr::Tuple(items) => items.iter().any(contains_flux_marker),
         Expr::Integral { integrand, .. } => contains_flux_marker(integrand),
@@ -340,6 +341,7 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
             Some(negated)
         }
         Expr::Member { base, .. }
+        | Expr::Index { base, .. }
         | Expr::Grad(base)
         | Expr::Divergence(base)
         | Expr::Curl(base)

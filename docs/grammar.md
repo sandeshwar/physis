@@ -50,8 +50,8 @@ Notes on the lexer:
   following character both become part of the string value.
 - `/* ... */` comments do not nest. An unterminated block comment or string is a
   lexical error.
-- Single characters outside the token set are lexical errors. `%` in
-  particular is not a modulo operator.
+- Single characters outside the token set are lexical errors. `%` is the modulo
+  operator.
 
 ## Declarations
 
@@ -198,7 +198,7 @@ and-expression  = comparison, { "&&", comparison } ;
 comparison      = range-expression, { comparison-op, range-expression } ;
 range-expression= additive, { "..", additive } ;
 additive        = multiplicative, { ( "+" | "-" ), multiplicative } ;
-multiplicative  = unary, { ( "*" | "/" | "·" | "×" ), unary } ;
+multiplicative  = unary, { ( "*" | "/" | "%" | "·" | "×" ), unary } ;
 
 unary           = ( "-" | "+" | "!" ), unary
                 | where-expression
@@ -256,6 +256,7 @@ adjacent to a parenthesis stays an ordinary call; write `integral (f)` or
 postfix         = primary, { postfix-op } ;
 postfix-op      = ".", ident
                 | call
+                | index
                 | restriction ;
 
 primary         = number, [ quantity-suffix ]
@@ -271,6 +272,8 @@ call            = "(", [ call-args ], ")" ;
 call-args       = argument, { ",", argument }, [ "," ] ;
 argument        = [ ident, ":" ], expression ;
 
+index           = "[", expression, "]" ;
+
 restriction     = "|", ( underscore-ident | "_", ident ) ;
 underscore-ident= ? an identifier whose first character is "_" and whose
                     length is greater than one ? ;
@@ -279,6 +282,11 @@ underscore-ident= ? an identifier whose first character is "_" and whose
 `call` is only a call when the `(` immediately follows the callee; `f (x)` is
 not a call. The same adjacency rule applies to `quantity-suffix`. `restriction`
 does not require adjacency, so `v|_S`, `v |_S`, and `v | _ S` all parse.
+`index` is written `v[i]` and likewise does not require adjacency. In the typed
+calculus the base must be a vector (`Edge`) and the index a dimensionless
+integer literal; the result is a scalar (`Point`) of the vector's dimension.
+`%` binds like `*` and `/`, requires two dimensionless scalars, and yields a
+dimensionless scalar.
 
 ### Quantity suffixes
 
@@ -354,5 +362,5 @@ character column.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,
   `D/Dt`, and the `integral` prefix. Call syntax still takes precedence, so
   `integral(x)` is an ordinary call.
-- There are no control-flow or function-definition productions, no indexing, no
-  modulo, and no string interpolation.
+- There are no control-flow or function-definition productions and no string
+  interpolation.

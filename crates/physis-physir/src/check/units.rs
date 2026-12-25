@@ -162,7 +162,9 @@ fn check_solve(solve: &Solve, diagnostics: &mut Vec<CheckDiagnostic>) {
 
 fn check_stmt(declaration: &str, stmt: &Stmt, diagnostics: &mut Vec<CheckDiagnostic>) {
     match stmt {
-        Stmt::Let { name, ty, value, .. } => {
+        Stmt::Let {
+            name, ty, value, ..
+        } => {
             if let Some(unit) = ty.as_ref().and_then(|ty| ty.arg.as_deref()) {
                 check_unit(
                     declaration,
@@ -224,6 +226,10 @@ fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec
             }
         }
         Expr::Member { base, .. } => check_expr(declaration, place, base, diagnostics),
+        Expr::Index { base, index } => {
+            check_expr(declaration, place, base, diagnostics);
+            check_expr(declaration, place, index, diagnostics);
+        }
         Expr::Integral { integrand, .. } => check_expr(declaration, place, integrand, diagnostics),
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }

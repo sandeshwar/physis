@@ -152,3 +152,91 @@ law CurlGrad over Tank { ∇ × (∇T) == 0<K/(m*m)> }
     assert_eq!(check(&items(source)), Vec::new());
     assert_eq!(diagnose(&items(source)), Vec::new());
 }
+
+#[test]
+fn vector_indexing_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+field v : Vector<m/s> @Edge over Tank
+law Indexed over Tank {
+    let vx : Scalar<m/s> = v[0]
+    vx == 0<m/s>
+}
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn indexing_rejects_a_dimensioned_index() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { v[1<m>] == 0<m/s> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("dimensionless"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn indexing_rejects_a_non_integer_index() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { v[0.5] == 0<m/s> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("integer"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn indexing_rejects_a_scalar() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+law Bad over Tank { T[0] == 0<K> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("scalar"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn modulo_of_dimensionless_operands_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Mod over Tank { (5 % 2) == 1 }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn modulo_rejects_dimensioned_operands() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Mod over Tank { (5<m> % 2) == 0 }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("dimensionless"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}

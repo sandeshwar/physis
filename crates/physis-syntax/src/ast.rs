@@ -453,6 +453,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Dot,
     Cross,
     Pow,
@@ -502,6 +503,11 @@ pub enum Expr {
     Member {
         base: Box<Expr>,
         name: String,
+    },
+    /// `v[i]`, one component of a vector.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
     },
     /// A restriction such as `v|_S`.
     Restrict {
