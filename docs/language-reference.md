@@ -981,10 +981,12 @@ and the reaction bridge all exist now; what follows is what they still do not
 cover.
 
 - **Full semantic checking of every declaration.** Domains check their known
-  attributes (`box`, `adaptive`, `inflow`) for shape, dimension and range, and
-  known material and species bindings are typed. Pop declarations and body
-  properties are indexed, but only their fields are checked; the remaining
-  declaration properties are not a typed semantic model.
+  attributes (`box`, `adaptive`, `inflow`) for shape, dimension and range,
+  known material, species and reaction bindings are typed, and body and
+  population properties are checked: body `gravity`, `vel`, `omega`, lengths,
+  `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
+  `fluid` material references; population species, count, birth/death rates,
+  replicates and seed. Other declaration properties remain uninterpreted.
 - **Material and species semantics.** Materials are flat bindings, with no
   phase blocks or constitutive equations. Species gain atom and charge data
   only from a `formula` and `charge` binding. Reactions may declare a typed

@@ -162,7 +162,9 @@ fn check_solve(solve: &Solve, diagnostics: &mut Vec<CheckDiagnostic>) {
 
 fn check_stmt(declaration: &str, stmt: &Stmt, diagnostics: &mut Vec<CheckDiagnostic>) {
     match stmt {
-        Stmt::Let { name, ty, value, .. } => {
+        Stmt::Let {
+            name, ty, value, ..
+        } => {
             if let Some(unit) = ty.as_ref().and_then(|ty| ty.arg.as_deref()) {
                 check_unit(
                     declaration,

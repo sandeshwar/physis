@@ -17,6 +17,7 @@
 
 mod balance;
 mod bindings;
+mod body;
 mod conservation;
 mod geometry;
 mod interface;
@@ -261,6 +262,13 @@ pub enum DiagnosticKind {
         /// The domain whose box it escapes.
         domain: String,
     },
+    /// A body property has the wrong shape, dimension or value.
+    BodyProperty {
+        /// The property name, e.g. `gravity` or `yield_stress`.
+        property: String,
+        /// Why the value was rejected.
+        detail: String,
+    },
     /// A population omits its species, or names an undeclared species.
     PopulationSpecies {
         /// The species name as written, when one was supplied.
@@ -361,6 +369,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 diagnostics.extend(balance::check_body_declaration(&world, body));
                 diagnostics.extend(balance::check_body(&world, &body.name, &body.entries));
                 diagnostics.extend(balance::check_body_geometry(&world, body));
+                diagnostics.extend(body::check_body_properties(&world, body));
             }
             Item::Population(population) => {
                 diagnostics.extend(balance::check_body(
