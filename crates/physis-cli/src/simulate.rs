@@ -38,10 +38,10 @@ use physis_surrogate::spectral::SpectralBasis;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::train::{ALPHA, K_BAND, LATTICE, TrainConfig, standard_setup};
 
-use physis_mpm::Mpm;
 use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
+use physis_mpm::{Mpm, ResampleConfig, ResampledMpm, max_extent};
 use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
 use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
 
@@ -419,6 +419,35 @@ pub struct MpmOutcome {
     pub damage: Option<DamageOutcome>,
     /// Fluid-coupling figures, when the body declares `fluid: <material>`.
     pub coupling: Option<CouplingOutcome>,
+    /// Resampling figures, when the body declares `max_stretch`.
+    pub resample: Option<ResampleOutcome>,
+}
+
+/// Resampling summary for a soft body that declared `max_stretch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResampleOutcome {
+    /// Declared particle-stretch bound in multiples of the particle spacing.
+    pub max_stretch: f64,
+    /// Material-point spacing (m).
+    pub spacing: f64,
+    /// Resolution threshold `max_stretch * spacing` (m).
+    pub resolution: f64,
+    /// Splits performed over the run.
+    pub splits: usize,
+    /// Particle count before the first step.
+    pub particles_before: usize,
+    /// Particle count at the end of the run.
+    pub particles_after: usize,
+    /// Largest particle axis observed after a step (m).
+    pub max_extent: f64,
+    /// Largest particle axis observed after a step, in multiples of spacing.
+    pub max_extent_ratio: f64,
+    /// Whether every pass preserved the exact mass total.
+    pub mass_exact: bool,
+    /// Largest absolute mass change across one pass (kg).
+    pub worst_mass_change: f64,
+    /// Largest relative energy change of one resampling pass.
+    pub worst_energy_change: f64,
 }
 
 /// Fluid-coupling summary for a soft body settling in an incompressible flow.
@@ -2769,6 +2798,7 @@ fn execute_coupled_mpm(
             worst_divergence,
             pressure_iterations,
         }),
+        None,
     ))
 }
 
@@ -2778,6 +2808,9 @@ fn execute_elastic_mpm(
     initial_mass: f64,
     centroid_initial: [f64; 3],
 ) -> Result<Outcome, String> {
+    if let Some(resample) = config.resample {
+        return execute_resampled_mpm(config, steps, initial_mass, centroid_initial, resample);
+    }
     let mut mpm = Mpm::new(
         config.grid.clone(),
         config.material,
@@ -2820,6 +2853,79 @@ fn execute_elastic_mpm(
         None,
         None,
         None,
+        None,
+    ))
+}
+
+fn execute_resampled_mpm(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    resample_config: ResampleConfig,
+) -> Result<Outcome, String> {
+    let mut body = ResampledMpm::new(
+        config.grid.clone(),
+        config.material,
+        config.particles.clone(),
+        config.config,
+        resample_config,
+    )
+    .map_err(|error| format!("MPM resampling failed: {error}"))?;
+    let particles_before = body.particles().len();
+    let mut transfer_gap = 0.0_f64;
+    let mut splits = 0usize;
+    let mut max_axis = 0.0_f64;
+    let mut max_axis_ratio = 0.0_f64;
+    let mut mass_exact = true;
+    let mut worst_mass_change = 0.0_f64;
+    let mut worst_energy_change = 0.0_f64;
+    for _ in 0..steps {
+        let step = body
+            .step()
+            .map_err(|error| format!("MPM resampled step failed: {error}"))?;
+        let report = step.resample;
+        splits += report.splits;
+        mass_exact &= report.mass_is_exact();
+        worst_mass_change = worst_mass_change.max((report.mass_before - report.mass_after).abs());
+        worst_energy_change = worst_energy_change.max(report.relative_energy_change.abs());
+        transfer_gap = transfer_gap.max((step.particle_mass - step.transferred_mass).abs());
+        let axis = max_extent(body.particles());
+        max_axis = max_axis.max(axis);
+        max_axis_ratio = max_axis_ratio.max(axis / config.spacing);
+    }
+    let mass = body.mass();
+    let centroid_final = centroid_of(body.particles());
+    let (momentum, max_speed) = momentum_and_max_speed(body.particles());
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    let total_energy = body.energies()[3];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        total_energy,
+        Some(transfer_gap),
+        None,
+        None,
+        None,
+        Some(ResampleOutcome {
+            max_stretch: resample_config.resolution / config.spacing,
+            spacing: config.spacing,
+            resolution: resample_config.resolution,
+            splits,
+            particles_before,
+            particles_after: body.particles().len(),
+            max_extent: max_axis,
+            max_extent_ratio: max_axis_ratio,
+            mass_exact,
+            worst_mass_change,
+            worst_energy_change,
+        }),
     ))
 }
 
@@ -2884,6 +2990,7 @@ fn execute_plastic_mpm(
             max_plastic_strain: report.max_plastic_strain,
             dissipated: report.dissipated,
         }),
+        None,
         None,
         None,
     ))
@@ -2958,6 +3065,7 @@ fn execute_damage_mpm(
             mean_axial_stress: report.mean_axial_stress,
         }),
         None,
+        None,
     ))
 }
 
@@ -2990,6 +3098,7 @@ fn finish_mpm_outcome(
     plasticity: Option<PlasticityOutcome>,
     damage: Option<DamageOutcome>,
     coupling: Option<CouplingOutcome>,
+    resample: Option<ResampleOutcome>,
 ) -> Outcome {
     let mass_drift = (mass - initial_mass).abs();
     let mass_drift_relative = mass_drift / initial_mass;
@@ -3026,6 +3135,7 @@ fn finish_mpm_outcome(
             plasticity,
             damage,
             coupling,
+            resample,
         }),
         surrogate: None,
         field: None,
@@ -4046,6 +4156,33 @@ impl Report<'_> {
             writeln!(
                 f,
                 "mass transfer gap: {gap:?} (largest |particle mass - node mass| over the run, kg)"
+            )?;
+        }
+        if let Some(resample) = &mpm.resample {
+            writeln!(
+                f,
+                "resampling threshold: {:?} x spacing ({:?} m)",
+                resample.max_stretch, resample.resolution
+            )?;
+            writeln!(
+                f,
+                "resampling particles: {} -> {} ({} splits)",
+                resample.particles_before, resample.particles_after, resample.splits
+            )?;
+            writeln!(
+                f,
+                "resampling stretch bound: {:?} x spacing ({:?} m; largest particle axis over the run, threshold {:?} x spacing)",
+                resample.max_extent_ratio, resample.max_extent, resample.max_stretch
+            )?;
+            writeln!(
+                f,
+                "resampling mass exact: {} (largest change per pass {:?} kg)",
+                resample.mass_exact, resample.worst_mass_change
+            )?;
+            writeln!(
+                f,
+                "resampling energy change: {:?} (worst relative per pass)",
+                resample.worst_energy_change
             )?;
         }
         if let Some(plastic) = &mpm.plasticity {
@@ -5852,6 +5989,26 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                     coupling.pressure_iterations
                 ));
             }
+            if let Some(resample) = &mpm.resample {
+                out.push_str(&format!(
+                    "  \"resample\": {{\"max_stretch\": {}, \"spacing\": {}, \
+                     \"resolution\": {}, \"splits\": {}, \"particles_before\": {}, \
+                     \"particles_after\": {}, \"max_extent\": {}, \"max_extent_ratio\": {}, \
+                     \"mass_exact\": {}, \"worst_mass_change\": {}, \
+                     \"worst_energy_change\": {}}},\n",
+                    json_number(resample.max_stretch),
+                    json_number(resample.spacing),
+                    json_number(resample.resolution),
+                    resample.splits,
+                    resample.particles_before,
+                    resample.particles_after,
+                    json_number(resample.max_extent),
+                    json_number(resample.max_extent_ratio),
+                    if resample.mass_exact { "true" } else { "false" },
+                    json_number(resample.worst_mass_change),
+                    json_number(resample.worst_energy_change)
+                ));
+            }
             out.push_str(&format!(
                 "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
                 config.grid.nx(),
@@ -5944,6 +6101,128 @@ mod tests {
         assert!((passive - flow_limit).abs() <= 1e-12 * flow_limit);
         println!(
             "coupled clamp: flow {flow_limit:e}, buoyant {acceleration_limit:e}, applied {dt:e}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod resample_tests {
+    use super::*;
+    use physis_mpm::{NeoHookean, block};
+
+    const LENGTH: f64 = 0.2;
+    const WIDTH: f64 = 0.06;
+    const DX: f64 = 0.02;
+    const PADDING: usize = 3;
+    const POISSON: f64 = 0.3;
+    const YOUNGS: f64 = 1.0e4;
+    const DENSITY: f64 = 1000.0;
+    const STRAIN_RATE: f64 = 16.0;
+    const MAX_STRETCH: f64 = 1.25;
+
+    fn stretched_bar_case() -> MpmCase {
+        let material = NeoHookean::from_youngs(YOUNGS, POISSON, DENSITY).unwrap();
+        let pad = PADDING as f64 * DX;
+        let across = (WIDTH / DX).round() as usize;
+        let cells = (LENGTH / DX).round() as usize;
+        let z_cells = cells + 6 * PADDING;
+        let grid = Grid3D::new(
+            -pad,
+            -pad,
+            -pad,
+            WIDTH + pad,
+            WIDTH + pad,
+            -pad + z_cells as f64 * DX,
+            across + 2 * PADDING,
+            across + 2 * PADDING,
+            z_cells,
+        )
+        .unwrap();
+        let mut particles = block([0.0, 0.0, 0.0], [WIDTH, WIDTH, LENGTH], DX, DENSITY).unwrap();
+        let half_x = 0.5 * WIDTH;
+        let half_y = 0.5 * WIDTH;
+        let half_z = 0.5 * LENGTH;
+        for particle in &mut particles {
+            let x = particle.position[0] - half_x;
+            let y = particle.position[1] - half_y;
+            let z = particle.position[2] - half_z;
+            particle.velocity = [
+                -POISSON * STRAIN_RATE * x,
+                -POISSON * STRAIN_RATE * y,
+                STRAIN_RATE * z,
+            ];
+        }
+        let dt = 0.2 * DX / material.dilatational_wave_speed();
+        let config = physis_mpm::MpmConfig::new(dt);
+        let mass = material.density() * WIDTH * WIDTH * LENGTH;
+        MpmCase {
+            grid,
+            material,
+            model: MpmModel::Elastic,
+            particles,
+            spacing: DX,
+            config,
+            resample: Some(ResampleConfig::new(MAX_STRETCH * DX).unwrap()),
+            grips: None,
+            load_axis: None,
+            duration: 0.5,
+            body_name: "Bar".to_owned(),
+            material_name: "Rubber".to_owned(),
+            mass,
+            fluid: None,
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resampled_elastic_bar_bounds_stretch_and_conserves_mass() {
+        let case = stretched_bar_case();
+        let config = crate::lower::Config::Mpm(Box::new(case));
+        let outcome = execute(&config, Some(120)).expect("the resampled bar runs");
+        let mpm = outcome.mpm.expect("an MPM run has MPM figures");
+        let resample = mpm.resample.expect("resampling figures are reported");
+        println!(
+            "resampled elastic bar: {} -> {} particles ({} splits), \
+             stretch bound {:.4} x spacing (threshold {:.2}), mass exact {}, \
+             worst mass change {:.3e} kg, mass drift {:.3e} kg, \
+             worst relative energy change {:.3e}",
+            resample.particles_before,
+            resample.particles_after,
+            resample.splits,
+            resample.max_extent_ratio,
+            resample.max_stretch,
+            resample.mass_exact,
+            resample.worst_mass_change,
+            mpm.mass_drift,
+            resample.worst_energy_change
+        );
+        assert!(resample.splits > 0, "the stretched bar must split");
+        assert_eq!(resample.max_stretch, MAX_STRETCH);
+        assert_eq!(resample.resolution, MAX_STRETCH * DX);
+        assert!(
+            resample.max_extent_ratio <= resample.max_stretch + 1e-12,
+            "particle axis {:.6} x spacing exceeded the {:.2} bound",
+            resample.max_extent_ratio,
+            resample.max_stretch
+        );
+        assert!(
+            resample.particles_after > resample.particles_before,
+            "splitting must add particles"
+        );
+        assert!(
+            resample.mass_exact,
+            "every pass must keep the exact mass total"
+        );
+        assert_eq!(resample.worst_mass_change, 0.0);
+        assert!(
+            mpm.mass_drift_relative < 1e-14,
+            "mass drift {:.3e} must stay at machine precision",
+            mpm.mass_drift_relative
+        );
+        assert!(
+            resample.worst_energy_change < 1e-12,
+            "resampling changed energy by {:.3e}",
+            resample.worst_energy_change
         );
     }
 }
