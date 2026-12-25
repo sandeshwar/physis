@@ -6,8 +6,9 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population, Reaction,
-    ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member, Param,
+    Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef,
+    UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -234,6 +235,7 @@ impl<'a> Parser<'a> {
             "reaction" => self.parse_reaction().map(Item::Reaction),
             "couple" => self.parse_couple().map(Item::Couple),
             "solve" => self.parse_solve().map(Item::Solve),
+            "function" | "fn" => self.parse_function().map(Item::Function),
             other => Err(self.error_here(format!("unknown declaration `{other}`"))),
         }
     }
@@ -544,6 +546,46 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokenKind::RParen, "`)`")?;
         Ok(params)
+    }
+
+    fn parse_function(&mut self) -> Result<Function, ParseError> {
+        let start = self.peek().span.start;
+        self.bump();
+        let name = self.expect_ident("a function name")?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let param_name = self.expect_ident("a parameter name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                if self.check(&TokenKind::Lt) {
+                    let unit = self.parse_dimension_literal()?;
+                    Some(TypeRef {
+                        name: "Scalar".to_string(),
+                        arg: Some(unit.text),
+                    })
+                } else {
+                    Some(self.parse_type_ref()?)
+                }
+            } else {
+                None
+            };
+            params.push(FunctionParam {
+                name: param_name,
+                ty,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let body = self.parse_expr()?;
+        Ok(Function {
+            name,
+            params,
+            body,
+            span: Span::new(start, self.last_span.end),
+        })
     }
 
     fn parse_name_list(&mut self) -> Result<Vec<String>, ParseError> {
@@ -1292,6 +1334,8 @@ fn is_item_start(word: &str) -> bool {
             | "reaction"
             | "couple"
             | "solve"
+            | "function"
+            | "fn"
     )
 }
 

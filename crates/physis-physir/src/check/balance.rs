@@ -1,11 +1,13 @@
 //! Dimensional balance, frame and topological-form checks for declarations.
 
 use physis_core::{Base, Dimension, parse_unit};
-use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
+use physis_syntax::ast::{
+    Argument, BinOp, Body, Domain, DomainSet, Expr, Field, Function, Law, Member, Stmt, TypeRef,
+};
 
 use crate::calculus::{
-    Equation, FieldFormError, Form, Frame, Term, check_equation, check_forms, check_frames,
-    divergence_form, field_form, simplify,
+    Equation, FieldFormError, Form, Frame, Statics, Term, check_equation, check_forms,
+    check_frames, divergence_form, field_form, simplify,
 };
 use crate::check::conservation::check_conservation;
 use crate::check::geometry::{
@@ -630,6 +632,133 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
     }
     check_conservation(law, &equations, &mut diagnostics);
     diagnostics
+}
+
+/// Checks a user-defined function: its parameter annotations, and its body
+/// when every parameter has a known type.
+///
+/// An unannotated parameter is inferred from an additive comparison in the
+/// body when possible; otherwise its dimension is supplied by the argument at
+/// each call site, so the body is checked there.
+pub(crate) fn check_function(world: &World, function: &Function) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut scope = world.scope.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unresolved = 0usize;
+    for param in &function.params {
+        if !seen.insert(param.name.clone()) {
+            diagnostics.push(error(
+                &function.name,
+                DiagnosticKind::Dimensional {
+                    detail: format!("duplicate parameter `{}`", param.name),
+                },
+                format!(
+                    "function `{}` repeats parameter `{}`",
+                    function.name, param.name
+                ),
+            ));
+            return diagnostics;
+        }
+        if let Some(ty) = &param.ty {
+            match statics_from_type_ref(ty) {
+                Ok(statics) => scope.define(param.name.clone(), statics),
+                Err(failure) => {
+                    diagnostics.push(error(
+                        &function.name,
+                        failure.into_kind(),
+                        format!(
+                            "parameter `{}` of `{}` has an unusable annotation",
+                            param.name, function.name
+                        ),
+                    ));
+                    return diagnostics;
+                }
+            }
+        } else if let Some(statics) = infer_parameter(&scope, &function.body, &param.name) {
+            scope.define(param.name.clone(), statics);
+        } else {
+            unresolved += 1;
+        }
+    }
+    if unresolved > 0 {
+        return diagnostics;
+    }
+    match scope.translate(&function.body) {
+        Ok(term) => {
+            for found in check_frames(&term) {
+                diagnostics.push(error(
+                    &function.name,
+                    DiagnosticKind::FrameViolation {
+                        detail: found.message,
+                    },
+                    "frame error in a function body",
+                ));
+            }
+            for found in check_forms(&term) {
+                diagnostics.push(error(
+                    &function.name,
+                    DiagnosticKind::TopologicalForm {
+                        detail: found.message,
+                    },
+                    "inconsistent operator form in a function body",
+                ));
+            }
+        }
+        Err(found) => diagnostics.push(classify_translation(&function.name, found)),
+    }
+    diagnostics
+}
+
+/// Infers an unannotated parameter's statics from an additive or comparison
+/// context such as `x + 1<m>` or `x == 0<s>`.
+fn infer_parameter(scope: &crate::calculus::Scope, expr: &Expr, param: &str) -> Option<Statics> {
+    match expr {
+        Expr::Binary { op, lhs, rhs } => {
+            if matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+            ) {
+                if matches!(lhs.as_ref(), Expr::Ident(name) if name == param)
+                    && let Ok(term) = scope.translate(rhs)
+                {
+                    return Some(Statics::new(term.dimension(), term.form(), None));
+                }
+                if matches!(rhs.as_ref(), Expr::Ident(name) if name == param)
+                    && let Ok(term) = scope.translate(lhs)
+                {
+                    return Some(Statics::new(term.dimension(), term.form(), None));
+                }
+            }
+            infer_parameter(scope, lhs, param).or_else(|| infer_parameter(scope, rhs, param))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Grad(expr)
+        | Expr::Divergence(expr)
+        | Expr::Curl(expr)
+        | Expr::MaterialDerivative(expr)
+        | Expr::Abs(expr)
+        | Expr::Where(expr)
+        | Expr::Restrict { base: expr, .. }
+        | Expr::Partial { expr, .. } => infer_parameter(scope, expr, param),
+        Expr::Tuple(items) => items
+            .iter()
+            .find_map(|item| infer_parameter(scope, item, param)),
+        Expr::Call { args, .. } => args.iter().find_map(|arg| match arg {
+            Argument::Positional(expr) => infer_parameter(scope, expr, param),
+            Argument::Named { value, .. } => infer_parameter(scope, value, param),
+        }),
+        Expr::Quantity { value, .. } => infer_parameter(scope, value, param),
+        Expr::Member { base, .. } => infer_parameter(scope, base, param),
+        Expr::Integral { integrand, .. } => infer_parameter(scope, integrand, param),
+        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => None,
+    }
 }
 
 /// Whether a dimension mismatch is compatible because one side is an identity

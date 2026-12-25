@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Item, Law, Material, Member, Population, Reaction, Solve, SolveClause,
-    Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, Field, FieldType, Function, Item, Law, Material, Member, Population, Reaction, Solve,
+    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -47,6 +47,7 @@ fn format_item(out: &mut String, item: &Item) {
         Item::Reaction(reaction) => format_reaction(out, reaction),
         Item::Couple(couple) => format_couple(out, couple),
         Item::Solve(solve) => format_solve(out, solve),
+        Item::Function(function) => format_function(out, function),
     }
 }
 
@@ -211,6 +212,25 @@ fn format_members(out: &mut String, entries: &[Member]) {
         }
         out.push('\n');
     }
+}
+
+fn format_function(out: &mut String, function: &Function) {
+    out.push_str("function ");
+    out.push_str(&function.name);
+    out.push('(');
+    for (index, param) in function.params.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&param.name);
+        if let Some(ty) = &param.ty {
+            out.push_str(": ");
+            write_type_ref(out, ty);
+        }
+    }
+    out.push(')');
+    out.push_str(" = ");
+    write_expr(out, &function.body, 0);
 }
 
 fn format_law(out: &mut String, law: &Law) {

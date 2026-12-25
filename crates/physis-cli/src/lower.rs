@@ -719,6 +719,7 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -859,7 +860,8 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
             | Item::Body(_)
             | Item::Law(_)
             | Item::Reaction(_)
-            | Item::Couple(_) => {}
+            | Item::Couple(_)
+            | Item::Function(_) => {}
         }
     }
 
@@ -1055,7 +1057,11 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             Item::Solve(found) => solves.push(found),
             Item::Law(_) => ignored_laws += 1,
             Item::Couple(_) => ignored_couples += 1,
-            Item::Field(_) | Item::Species(_) | Item::Population(_) | Item::Reaction(_) => {}
+            Item::Field(_)
+            | Item::Species(_)
+            | Item::Population(_)
+            | Item::Reaction(_)
+            | Item::Function(_) => {}
         }
     }
 
@@ -1783,6 +1789,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -2252,6 +2259,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -2758,6 +2766,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     "laws are not supported by the reaction solve yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 

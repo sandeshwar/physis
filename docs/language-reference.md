@@ -463,8 +463,8 @@ takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
-There are no user-defined functions, no `if`/`for`/`while` expressions, and no
-string interpolation.
+There is no `if`/`for`/`while` expression and no string interpolation. Calls to
+top-level `function` declarations are ordinary expression calls.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -987,6 +987,36 @@ check time. `physis run` accepts a horizon and `timestep:
 local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target` as
 advisory notes.
 
+### `function`
+
+```text
+function-decl = ( "function" | "fn" ) ident "(" [ fn-params ] ")" "=" expression ;
+fn-params     = fn-param { "," fn-param } [ "," ] ;
+fn-param      = ident [ ":" ( type-ref | dimension ) ] ;
+```
+
+A function defines a reusable expression over positional parameters. `fn` is
+accepted as a synonym for `function`; the formatter always writes `function`.
+A parameter can be annotated with a `type-ref` or a bare dimension such as
+`x: <m/s>` (shorthand for `Scalar<m/s>`). An unannotated parameter takes its
+dimension and form from an additive context in the body when one exists, and
+otherwise from the argument at each call site.
+
+```phys
+domain Tank : Volume3D<m>
+function speed(d: Scalar<m>, t: Scalar<s>) = d / t
+fn offset(x) = x + 1<m>
+
+law Flow over Tank {
+    speed(2<m>, 4<s>) == 0.5<m/s>
+    offset(1<m>) == 2<m>
+}
+```
+
+The checker types the body in a scope with its parameters and checks each call
+for the right argument count, dimension and topological form. A function is a
+pure expression: it has no statement block, and recursive calls are rejected.
+
 ## Not yet implemented
 
 This list is the remaining gap between the blueprint and the code. The semantic
@@ -1033,10 +1063,10 @@ cover.
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** There are no user-defined functions, no string
-  interpolation or raw strings, no member assignment beyond `=`/`+=`/`-=`
-  statements, and no implicit multiplication except the special `(v · ∇)v`
-  advection case.
+- **Expression language.** No string interpolation or raw strings, no member
+  assignment beyond `=`/`+=`/`-=` statements, and no implicit multiplication
+  except the special `(v · ∇)v` advection case. User-defined functions are pure
+  expressions only: recursion and statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a

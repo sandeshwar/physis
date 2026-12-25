@@ -11,8 +11,8 @@
 
 use physis_core::parse_unit;
 use physis_syntax::ast::{
-    Argument, Binding, Body, Couple, Domain, Expr, Field, Item, Law, Material, Member, Population,
-    Reaction, Solve, SolveClause, Species, Stmt,
+    Argument, Binding, Body, Couple, Domain, Expr, Field, Function, Item, Law, Material, Member,
+    Population, Reaction, Solve, SolveClause, Species, Stmt,
 };
 
 use crate::check::world::error;
@@ -32,8 +32,30 @@ pub(crate) fn check_item_units(item: &Item) -> Vec<CheckDiagnostic> {
         Item::Reaction(reaction) => check_reaction(reaction, &mut diagnostics),
         Item::Couple(couple) => check_couple(couple, &mut diagnostics),
         Item::Solve(solve) => check_solve(solve, &mut diagnostics),
+        Item::Function(function) => check_function(function, &mut diagnostics),
     }
     diagnostics
+}
+
+fn check_function(function: &Function, diagnostics: &mut Vec<CheckDiagnostic>) {
+    for param in &function.params {
+        if let Some(ty) = &param.ty
+            && let Some(unit) = &ty.arg
+        {
+            check_unit(
+                &function.name,
+                &format!("the annotation of parameter `{}`", param.name),
+                unit,
+                diagnostics,
+            );
+        }
+    }
+    check_expr(
+        &function.name,
+        "the function body",
+        &function.body,
+        diagnostics,
+    );
 }
 
 fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {

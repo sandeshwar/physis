@@ -10,12 +10,12 @@
 //! [`Diagnostic`]. Expressions do not carry spans, so translation diagnostics
 //! fill in the span of the enclosing statement or field declaration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use physis_core::{Dimension, Quantity, Rational, Unit, parse_unit};
 use physis_syntax::ast::{
-    Argument, AssignOp, BinOp, Expr, Field, FieldType, Item, Law, Member, Population, Stmt,
-    TypeRef, UnaryOp,
+    Argument, AssignOp, BinOp, Expr, Field, FieldType, Function, Item, Law, Member, Population,
+    Stmt, TypeRef, UnaryOp,
 };
 
 use crate::Diagnostic;
@@ -50,6 +50,8 @@ pub struct Scope {
     symbols: BTreeMap<String, Symbol>,
     owners: BTreeMap<String, BTreeMap<String, Expr>>,
     aliases: BTreeMap<String, String>,
+    functions: BTreeMap<String, Function>,
+    disabled_functions: BTreeSet<String>,
 }
 
 impl Scope {
@@ -157,6 +159,10 @@ impl Scope {
                         }
                     }
                     self.owners.insert(material.name.clone(), members);
+                }
+                Item::Function(function) => {
+                    self.functions
+                        .insert(function.name.clone(), function.clone());
                 }
                 _ => {}
             }
@@ -402,8 +408,71 @@ impl Scope {
             "abs" => Ok(expect_args(name, positional, 1)?.magnitude()),
             "sqrt" => Ok(expect_args(name, positional, 1)?.pow(half())?),
             "transpose" => expect_args(name, positional, 1)?.transpose(),
-            other => Term::apply(other, positional),
+            other => match self.functions.get(other) {
+                Some(function) => self.translate_function(function, positional),
+                None => Term::apply(other, positional),
+            },
         }
+    }
+
+    /// Translates a call to a user-defined function by binding its parameters
+    /// to the arguments and translating the body.
+    ///
+    /// Annotated parameters are checked against the argument's dimension and
+    /// form; an unannotated parameter takes the argument's statics.
+    fn translate_function(&self, function: &Function, args: Vec<Term>) -> Result<Term, Diagnostic> {
+        if self.disabled_functions.contains(&function.name) {
+            return Err(diagnostic(format!(
+                "recursive call to `{}` is not supported",
+                function.name
+            )));
+        }
+        if args.len() != function.params.len() {
+            return Err(diagnostic(format!(
+                "`{}` takes {} argument(s), found {}",
+                function.name,
+                function.params.len(),
+                args.len()
+            )));
+        }
+        let mut scope = self.clone();
+        scope.disabled_functions.insert(function.name.clone());
+        for (param, arg) in function.params.iter().zip(args) {
+            let statics = match &param.ty {
+                Some(ty) => {
+                    let expected = statics_from_type_ref(ty).map_err(|error| {
+                        diagnostic(format!(
+                            "`{}` parameter `{}`: {}",
+                            function.name, param.name, error.message
+                        ))
+                    })?;
+                    if arg.dimension() != expected.dimension {
+                        return Err(diagnostic(format!(
+                            "argument `{}` of `{}` has dimension `{}` but parameter `{}` expects `{}`",
+                            arg,
+                            function.name,
+                            arg.dimension(),
+                            param.name,
+                            expected.dimension
+                        )));
+                    }
+                    if arg.form() != expected.form {
+                        return Err(diagnostic(format!(
+                            "argument `{}` of `{}` is a {} but parameter `{}` expects a {}",
+                            arg,
+                            function.name,
+                            arg.form(),
+                            param.name,
+                            expected.form
+                        )));
+                    }
+                    expected
+                }
+                None => Statics::new(arg.dimension(), arg.form(), None),
+            };
+            scope.define(param.name.clone(), statics);
+        }
+        scope.translate(&function.body)
     }
 
     fn translate_member(&self, base: &Expr, name: &str) -> Result<Term, Diagnostic> {

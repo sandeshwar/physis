@@ -20,7 +20,7 @@ module      = { item }, EOF ;
 
 item        = domain-decl | material-decl | species-decl | field-decl
             | body-decl | population-decl | law-decl | reaction-decl
-            | couple-decl | solve-decl ;
+            | couple-decl | solve-decl | function-decl ;
 
 ident       = ident-start, { ident-part } ;
 ident-start = letter | "_" ;
@@ -88,6 +88,11 @@ couple-decl     = "couple", ident, "on", ident, "=", domain-set,
 
 solve-decl      = "solve", ident, "for", expression,
                   "{", { solve-clause, binding-separator }, "}" ;
+
+function-decl   = ( "function" | "fn" ), ident, "(", [ fn-params ], ")",
+                  "=", expression ;
+fn-params       = fn-param, { ",", fn-param }, [ "," ] ;
+fn-param        = ident, [ ":", ( type-ref | dimension ) ] ;
 ```
 
 Shared pieces:
@@ -349,9 +354,10 @@ character column.
 
 ## Differences from the blueprint
 
-- The blueprint talks about seven declaration groups; the parser has ten
+- The blueprint talks about seven declaration groups; the parser has eleven
   keywords: `domain`, `material`, `species`, `field`, `body`, `population`,
-  `law`, `reaction`, `couple`, and `solve`.
+  `law`, `reaction`, `couple`, `solve`, and `function` (`fn` is accepted as a
+  synonym in the same position).
 - There is no `frame` declaration or frame conversion operator. A field may
   carry an explicit `[frame: eulerian|lagrangian]` attribute after its type;
   it must match the frame inferred from its declaration site. There is no type
@@ -362,5 +368,5 @@ character column.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,
   `D/Dt`, and the `integral` prefix. Call syntax still takes precedence, so
   `integral(x)` is an ordinary call.
-- There are no control-flow or function-definition productions and no string
-  interpolation.
+- There is no control-flow production and no string interpolation. A `function`
+  declaration is a single expression, not a block, and its parameters are positional.
