@@ -11,9 +11,9 @@ use physis_discir::flow3d::{
     Flow3DBody, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, RigidBody3D,
 };
 use physis_discir::{
-    AdvectionDiffusion, CflControl, ConservationLedger3D, ConservationReport, FaceVector2D,
-    FaceVector3D, FluxBalance, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region,
-    Region3D, Scalar2D, Scalar3D, TimeScheme,
+    AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
+    FaceVector2D, FaceVector3D, FluxBalance, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
+    KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     CoupledModel, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
@@ -1009,6 +1009,7 @@ fn flow_config_3d_gpu(config: &FlowThermal3DConfig) -> FlowConfig3D {
         .with_density(config.density)
         .with_brinkman(config.brinkman)
         .with_bounds(FlowBounds3D::no_slip())
+        .with_advection(AdvectionScheme::LimitedSecondOrderUpwind)
         .with_pressure_tolerance(f64::INFINITY);
     flow_config.pressure_max_iterations = 0;
     if let Some(buoyancy) = config.buoyancy {

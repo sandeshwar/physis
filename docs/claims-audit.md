@@ -77,9 +77,9 @@ claims pinned by the docs-snippet tests.
 | R40 | 3D tissue O2 consumed by respiration | `20665379430` | same run; same test | verified |
 | R41 | 3D tissue O2 molecules after | `34730359364` | same run; same test | verified |
 | R42 | 3D tissue diffusion length (m) | `0.00012221565628142982` | same run; same test | verified |
-| R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872879977` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
+| R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872879864` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R44 | 3D coupled run at `--grid 32`: steps | `32` | same run; same test | verified |
-| R45 | 3D coupled run at `--grid 32`: max CFL | `0.0021034808099576916` | same run; same test | verified |
+| R45 | 3D coupled run at `--grid 32`: max CFL | `0.002104305043878675` | same run; same test | verified |
 | R46 | `physis check` soft_bar_yield_3d reports ok items | `4` | `physis check examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R47 | MPM soft-bar particles | `90` | `physis run examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::mpm_soft_bar_run_matches_docs` | verified |
 | R48 | MPM soft-bar peak mean von Mises stress (Pa) | `1000.9836892719228` | same run and test | verified |
@@ -336,7 +336,7 @@ claims pinned by the docs-snippet tests.
 | A23 | Reaction GPU 256² result: 196,738 warm-up + 11,651 steps, 495 s vs 655 s (1.32×), agreement 1.5e-8 | `495` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A25 | 3D GPU speed at 96³: 0.091 s GPU against 0.340 s CPU | `0.091` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
-| A26 | 3D coupled result at `--grid 32`: 32 steps, 599.5167872879977 K sphere, 293.15005434316697 K water, zero drift | `599.5167872879977` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
+| A26 | 3D coupled result at `--grid 32`: 32 steps, 599.5167872879864 K sphere, 293.15005434316697 K water, zero drift | `599.5167872879864` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A27 | 3D coupled GPU result at `--grid 32`: energy drift 3.814697265625e-6 (relative 3.895032077081651e-16) | `3.895032077081651e-16` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu`; `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A28 | 3D CPU pressure multigrid: 64³ cold 16 iterations, warm mean 11.0 | `16` | `physis-discir` `flow3d_pressure` prints `3D pressure n=64^3: cold 16, warm mean 11.0` | verified |
 | A29 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |

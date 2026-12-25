@@ -1241,6 +1241,7 @@ fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
         .with_density(config.density)
         .with_brinkman(config.brinkman)
         .with_bounds(FlowBounds3D::no_slip())
+        .with_advection(AdvectionScheme::LimitedSecondOrderUpwind)
         .with_pressure_tolerance(1.0e-12);
     if let Some(buoyancy) = config.buoyancy {
         flow_config = flow_config.with_buoyancy(buoyancy);

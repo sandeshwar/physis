@@ -333,7 +333,7 @@ reference when the problem leaves the learned operator's regime.)
 The default 80×80×80 grid is above the coupled solver's 64,000-cell budget, so
 the module takes the conduction-only path. An explicit `--grid` selects the
 coupled 3D solve; at `--grid 32` (32,768 cells, the device threshold) the run
-takes 32 steps and reaches 599.5167872879977 K in the sphere and
+takes 32 steps and reaches 599.5167872879864 K in the sphere and
 293.15005434316697 K in the water with zero drift. The body is held because it
 declares no `gravity`; a body that declares `gravity` translates and rotates
 through the grid. Its stable lines are:
@@ -345,13 +345,13 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.0021034808099576916
+max CFL: 0.002104305043878675
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 599.5167872879977 K
+sphere mean temperature: 599.5167872879864 K
 water mean temperature: 293.15005434316697 K
 ```
 
@@ -369,7 +369,7 @@ steps: 32
 simulated seconds: 5.0
 pressure CG iterations per step: mean 9.75, max 12
 energy drift: 3.814697265625e-6 (relative 3.895032077081651e-16)
-sphere mean temperature: 599.5167872879922 K
+sphere mean temperature: 599.5167872879883 K
 water mean temperature: 293.1500543431671 K
 ```
 
