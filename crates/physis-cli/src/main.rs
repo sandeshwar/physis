@@ -454,6 +454,11 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 .as_ref()
                 .map(|clause| clause.target.clone())
                 .unwrap_or_default(),
+            lower::Config::Flow3D(flow) => flow
+                .surrogate
+                .as_ref()
+                .map(|clause| clause.target.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         };
         outcome.surrogate = Some(simulate::SurrogateOutcome {

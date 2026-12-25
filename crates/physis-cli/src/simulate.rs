@@ -283,6 +283,8 @@ pub struct SurrogatePlan {
 pub struct SurrogatePlan3D {
     /// The law or reaction the solve named.
     pub target: String,
+    /// Uniform advection velocity the 3D operator runs with.
+    pub velocity: [f64; 3],
     /// Coarse step length of the learned operator, in seconds.
     pub dt: f64,
     /// The state the learned operator starts from.
@@ -1912,6 +1914,35 @@ pub(crate) fn conservation_3d(
     }
 }
 
+/// Runs the coupled 3D thermal–flow configuration, dispatching to the learned
+/// periodic operator when a `surrogate` clause is inside its regime and
+/// falling back to the FVM reference otherwise.
+fn execute_flow3d(
+    config: &FlowThermal3DConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    if config.sphere.is_empty() {
+        return Err(format!(
+            "the body covers no cell of the {}x{}x{} grid",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.nz()
+        ));
+    }
+    #[cfg(feature = "surrogate")]
+    if let Some(clause) = &config.surrogate {
+        return match plan_surrogate_flow3d(config, clause) {
+            Ok(plan) => match run_surrogate_flow3d(config, &plan, step_cap, sink) {
+                Ok(outcome) => Ok(outcome),
+                Err(reason) => execute_flow3d_fallback(config, step_cap, clause, reason, sink),
+            },
+            Err(reason) => execute_flow3d_fallback(config, step_cap, clause, reason, sink),
+        };
+    }
+    execute_flow3d_fvm(config, step_cap, sink)
+}
+
 /// Runs the coupled 3D thermal–flow configuration on the CPU by at most
 /// `step_cap` steps.
 ///
@@ -1919,7 +1950,7 @@ pub(crate) fn conservation_3d(
 /// [`Flow3DBody`], which integrates its translation and rotation and
 /// re-rasterises the body mask; a body that declares none of them is held at
 /// its initial position.
-fn execute_flow3d(
+fn execute_flow3d_fvm(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
@@ -2476,6 +2507,13 @@ pub fn resolve_surrogate(config: &Config) -> SurrogateResolution {
             },
             None => SurrogateResolution::NotRequested,
         },
+        Config::Flow3D(flow) => match &flow.surrogate {
+            Some(clause) => match plan_surrogate_flow3d(flow, clause) {
+                Ok(_) => SurrogateResolution::Run,
+                Err(reason) => SurrogateResolution::Fallback(reason),
+            },
+            None => SurrogateResolution::NotRequested,
+        },
         _ => SurrogateResolution::NotRequested,
     }
 }
@@ -2752,19 +2790,20 @@ where
     Ok((outcome, current))
 }
 
-/// Checks whether a 3D conduction problem lies inside the 3D periodic regime.
-///
-/// The 3D conduction path does not advect, so the regime is checked at zero
-/// velocity. The grid must be the trained 16x16x16 unit cube, diffusivity and
-/// capacity uniform, the initial field smooth inside the amplitude band, and
-/// the solve's CFL step must equal the trained coarse step.
+/// Checks the parts of a 3D solve shared by the conduction and coupled
+/// surrogate regimes: the trained unit-cube 16x16x16 lattice, a smooth field
+/// inside the amplitude band, uniform diffusivity `ALPHA_3D` and uniform
+/// capacity. Returns the initial learned state and the trained coarse step.
 #[cfg(feature = "surrogate")]
-fn plan_surrogate_thermal3d(
-    config: &Thermal3DConfig,
+fn plan_surrogate_fields3d(
+    grid: &Grid3D,
+    temperature: &Scalar3D,
+    diffusivity: &Scalar3D,
+    capacity: &HeatCapacity3D,
     clause: &SurrogateClause,
-) -> Result<SurrogatePlan3D, String> {
+) -> Result<(SurrogateField3D, f64), String> {
     let label = format!("surrogate `{}`", clause.target);
-    let initial = SurrogateField3D::from_scalar3d(&config.temperature);
+    let initial = SurrogateField3D::from_scalar3d(temperature);
     let basis = FourierBasis3D::new(LATTICE_3D, LATTICE_3D, LATTICE_3D, K_BAND_3D)
         .map_err(|error| format!("{label}: the learned 3D basis could not be built: {error}"))?;
     let regime = Regime3D::periodic(LATTICE_3D, LATTICE_3D, LATTICE_3D, K_BAND_3D, MAX_SPEED_3D);
@@ -2774,9 +2813,9 @@ fn plan_surrogate_thermal3d(
         ));
     }
     let trained_dx = 1.0 / LATTICE_3D as f64;
-    let dx = config.grid.dx();
-    let dy = config.grid.dy();
-    let dz = config.grid.dz();
+    let dx = grid.dx();
+    let dy = grid.dy();
+    let dz = grid.dz();
     if (dx - trained_dx).abs() > 1e-12
         || (dy - trained_dx).abs() > 1e-12
         || (dz - trained_dx).abs() > 1e-12
@@ -2791,11 +2830,11 @@ fn plan_surrogate_thermal3d(
     let mut diffusivity_max = f64::NEG_INFINITY;
     let mut capacity_min = f64::INFINITY;
     let mut capacity_max = f64::NEG_INFINITY;
-    for (i, j, k) in config.grid.iter_cells() {
-        let diffusivity = config.diffusivity.value(i as isize, j as isize, k as isize);
+    for (i, j, k) in grid.iter_cells() {
+        let diffusivity = diffusivity.value(i as isize, j as isize, k as isize);
         diffusivity_min = diffusivity_min.min(diffusivity);
         diffusivity_max = diffusivity_max.max(diffusivity);
-        let capacity = config.capacity.at(i as isize, j as isize, k as isize);
+        let capacity = capacity.at(i as isize, j as isize, k as isize);
         capacity_min = capacity_min.min(capacity);
         capacity_max = capacity_max.max(capacity);
     }
@@ -2820,12 +2859,34 @@ fn plan_surrogate_thermal3d(
              to the FVM reference"
         ));
     }
+    let trained_dt = ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA_3D;
+    Ok((initial, trained_dt))
+}
+
+/// Checks whether a 3D conduction problem lies inside the 3D periodic regime.
+///
+/// The 3D conduction path does not advect, so the regime is checked at zero
+/// velocity. The grid must be the trained 16x16x16 unit cube, diffusivity and
+/// capacity uniform, the initial field smooth inside the amplitude band, and
+/// the solve's CFL step must equal the trained coarse step.
+#[cfg(feature = "surrogate")]
+fn plan_surrogate_thermal3d(
+    config: &Thermal3DConfig,
+    clause: &SurrogateClause,
+) -> Result<SurrogatePlan3D, String> {
+    let label = format!("surrogate `{}`", clause.target);
+    let (initial, trained_dt) = plan_surrogate_fields3d(
+        &config.grid,
+        &config.temperature,
+        &config.diffusivity,
+        &config.capacity,
+        clause,
+    )?;
     let mut velocity = FaceVector3D::zero(&config.grid);
     velocity.set_bounds(Bounds3D::periodic());
     let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
         .with_capacity(config.capacity.field().clone())
         .with_bounds(Bounds3D::periodic());
-    let trained_dt = ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA_3D;
     let stable_dt = config.cfl.stable_dt(&model).ok_or_else(|| {
         format!("{label}: the solve has no finite CFL step; falling back to the FVM reference")
     })?;
@@ -2840,6 +2901,83 @@ fn plan_surrogate_thermal3d(
     }
     Ok(SurrogatePlan3D {
         target: clause.target.clone(),
+        velocity: [0.0; 3],
+        dt: trained_dt,
+        initial,
+    })
+}
+
+/// Checks whether a 3D coupled thermal–flow problem lies inside the 3D
+/// periodic regime.
+///
+/// The shipped 3D operator is a uniform-velocity periodic Fourier multiplier,
+/// while the coupled path projects its velocity on the tank walls and advances
+/// the energy equation with that projected field. Only the held-body,
+/// zero-velocity, non-buoyant slice keeps the projected velocity uniform and
+/// zero, so that is the coupled slice the surrogate covers. The material must
+/// be uniform at the trained diffusivity and capacity, and the coupled CFL step
+/// must equal the trained coarse step.
+#[cfg(feature = "surrogate")]
+fn plan_surrogate_flow3d(
+    config: &FlowThermal3DConfig,
+    clause: &SurrogateClause,
+) -> Result<SurrogatePlan3D, String> {
+    let label = format!("surrogate `{}`", clause.target);
+    let (initial, trained_dt) = plan_surrogate_fields3d(
+        &config.grid,
+        &config.temperature,
+        &config.diffusivity,
+        &config.capacity,
+        clause,
+    )?;
+    if config.body_released() {
+        return Err(format!(
+            "{label}: the 3D coupled surrogate assumes a held body; a released body \
+             re-rasterises the material fields as it moves; falling back to the FVM reference"
+        ));
+    }
+    if config.buoyancy.is_some() {
+        return Err(format!(
+            "{label}: the shipped 3D operator advects with one uniform velocity, but a buoyancy \
+             law drives a non-uniform velocity field; falling back to the FVM reference"
+        ));
+    }
+    if config.velocity != [0.0, 0.0, 0.0] {
+        return Err(format!(
+            "{label}: the shipped 3D operator advects with one uniform velocity, but the coupled \
+             projection on the tank walls makes the declared velocity {:?} m/s non-uniform; \
+             falling back to the FVM reference",
+            config.velocity
+        ));
+    }
+    let mut velocity = FaceVector3D::zero(&config.grid);
+    velocity.set_bounds(Bounds3D::periodic());
+    let thermal_model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_bounds(Bounds3D::periodic());
+    let flow_model =
+        AdvectionDiffusion3D::uniform(&config.grid, [0.0, 0.0, 0.0], config.kinematic_viscosity);
+    let thermal_rate = config.cfl.local_cfl(&thermal_model, 1.0).max_abs();
+    let flow_rate = config.cfl.local_cfl(&flow_model, 1.0).max_abs();
+    let rate = thermal_rate.max(flow_rate);
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(format!(
+            "{label}: the coupled 3D solve has no finite CFL step; falling back to the FVM \
+             reference"
+        ));
+    }
+    let stable_dt = config.cfl.max_courant / rate;
+    if (stable_dt - trained_dt).abs() > 1e-9 * trained_dt {
+        return Err(format!(
+            "{label}: the learned 3D operator's coarse step is {trained_dt} s, but the coupled \
+             solve's CFL step is {stable_dt} s (set `max_courant: {}` for the trained step); \
+             falling back to the FVM reference",
+            trained_dt * rate
+        ));
+    }
+    Ok(SurrogatePlan3D {
+        target: clause.target.clone(),
+        velocity: [0.0; 3],
         dt: trained_dt,
         initial,
     })
@@ -2854,7 +2992,7 @@ fn run_surrogate_thermal3d(
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    let setup = standard3d_setup([0.0, 0.0, 0.0], &AdvectionTrainConfig::default())
+    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default())
         .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
     run_surrogate_operator_3d(config, plan, setup.operator, &setup.solver, step_cap, sink)
 }
@@ -2985,6 +3123,189 @@ fn run_surrogate_operator_3d(
             field: final_scalar,
         }),
     };
+    Ok(outcome)
+}
+
+/// Runs the coupled 3D surrogate: the momentum step still projects the
+/// (stationary) velocity and penalises the held body, while the energy step is
+/// the learned periodic advection–diffusion operator. The agreement is
+/// measured against the periodic FVM reference of the same regime.
+#[cfg(feature = "surrogate")]
+fn run_surrogate_flow3d(
+    config: &FlowThermal3DConfig,
+    plan: &SurrogatePlan3D,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default())
+        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
+    let mut runtime = SurrogateRuntime3D::new(setup.operator);
+    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
+        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    let sphere = &config.sphere;
+
+    let raw_steps = config.duration / plan.dt;
+    let natural = if (raw_steps - raw_steps.round()).abs() < 1e-9 {
+        raw_steps.round() as usize
+    } else {
+        raw_steps.ceil() as usize
+    };
+    let steps = match step_cap {
+        Some(cap) => natural.min(cap as usize),
+        None => natural,
+    };
+
+    let mut current = plan.initial.clone();
+    let initial_max = current.max_abs().max(f64::MIN_POSITIVE);
+    let field_range = current.range();
+    let mut max_abs_ratio = 0.0_f64;
+    let mut max_drift = 0.0_f64;
+    let mut max_shift = 0.0_f64;
+    let mut max_residual = 0.0_f64;
+    let mut zero_drift_steps = 0usize;
+    let mut max_courant: f64 = 0.0;
+    let mut max_velocity: f64 = 0.0;
+    let mut max_divergence: f64 = 0.0;
+    let mut max_slip_speed: f64 = 0.0;
+    let mut max_pressure_iterations = 0usize;
+    let mut total_pressure_iterations = 0usize;
+
+    for index in 0..steps {
+        let scalar = current.to_scalar3d(&config.grid);
+        let flow_step = flow
+            .step(&config.cfl, plan.dt, Some(&scalar), Some(sphere))
+            .map_err(|error| format!("flow step failed: {error}"))?;
+        let (next, audit) = runtime.step(index, &current).map_err(|error| {
+            format!(
+                "surrogate `{}` rejected a state at step {index}: {error}; falling back to the \
+                 FVM reference",
+                plan.target
+            )
+        })?;
+        max_abs_ratio = max_abs_ratio.max(audit.max_abs / initial_max);
+        max_drift = max_drift.max(audit.correction.drift.abs());
+        max_shift = max_shift.max(audit.correction.shift_percent_of_range);
+        max_residual = max_residual.max(audit.correction.field_residual.abs());
+        if audit.correction.drift.to_bits() == 0.0_f64.to_bits() {
+            zero_drift_steps += 1;
+        }
+        current = next;
+        max_courant = max_courant.max(flow_step.courant);
+        max_velocity = max_velocity.max(flow_step.max_speed);
+        max_divergence = max_divergence.max(flow_step.max_divergence);
+        max_slip_speed = max_slip_speed.max(flow_step.slip_speed);
+        max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
+        total_pressure_iterations += flow_step.pressure_iterations;
+        let step = index + 1;
+        if sink.due(step) {
+            let time = (step as f64 * plan.dt).min(config.duration);
+            sink.record(
+                step,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: current.to_scalar3d(&config.grid),
+                },
+            )?;
+        }
+    }
+
+    let final_scalar = current.to_scalar3d(&config.grid);
+    let reference = setup.solver.run(&plan.initial, steps);
+    let agreement = current.relative_error(&reference);
+    let mut ledger = ConservationLedger3D::new();
+    ledger.begin_energy(&config.temperature, &config.capacity);
+    let report = ledger.finish(None, Some((&final_scalar, &config.capacity)));
+    let conservation = conservation_3d(config, report);
+    let sphere_mean = mean_temperature3d(&final_scalar, sphere);
+    let water_mean = mean_temperature3d(&final_scalar, &sphere.complement());
+    let plume = plume_profile3d(&flow, sphere, config.sphere_centre, config.sphere_radius);
+    let simulated_seconds = (steps as f64 * plan.dt).min(config.duration);
+
+    let outcome = Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        reaction_spatial3d: None,
+        population: None,
+        flow: None,
+        flow3d: Some(FlowOutcome3D {
+            max_velocity,
+            mean_upward_velocity: plume.mean,
+            plume_cells: plume.cells,
+            plume_peak_velocity: plume.peak,
+            plume_peak_offset: plume.peak_offset,
+            plume_edge_velocity: plume.edge,
+            max_divergence,
+            max_slip_speed,
+            body_position: config.sphere_centre,
+            body_velocity: [0.0; 3],
+            body_angular_velocity: [0.0; 3],
+            body_force: [0.0; 3],
+            body_torque: [0.0; 3],
+            body_travel: 0.0,
+            body_held: true,
+            momentum_residual: 0.0,
+            angular_momentum_residual: 0.0,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_pressure_iterations as f64 / steps as f64
+            },
+            max_pressure_iterations,
+        }),
+        channel: None,
+        mpm: None,
+        surrogate: Some(SurrogateOutcome {
+            target: plan.target.clone(),
+            ran: true,
+            regime: Some(SurrogateRegime::Periodic3D),
+            agreement: Some(agreement),
+            fallback: None,
+            audit: Some(SurrogateAudit {
+                steps,
+                step_seconds: plan.dt,
+                max_drift,
+                zero_drift_steps,
+                max_shift_percent_of_range: max_shift,
+                field_range,
+                max_field_residual: max_residual,
+                max_abs_ratio,
+            }),
+        }),
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: final_scalar,
+        }),
+    };
+    Ok(outcome)
+}
+
+/// Runs the reference FVM coupled 3D solve when the learned operator cannot
+/// cover the problem.
+#[cfg(feature = "surrogate")]
+fn execute_flow3d_fallback(
+    config: &FlowThermal3DConfig,
+    step_cap: Option<u32>,
+    clause: &SurrogateClause,
+    reason: String,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    let mut outcome = execute_flow3d_fvm(config, step_cap, sink)?;
+    outcome.surrogate = Some(SurrogateOutcome {
+        target: clause.target.clone(),
+        ran: false,
+        regime: None,
+        agreement: None,
+        fallback: Some(reason),
+        audit: None,
+    });
     Ok(outcome)
 }
 
@@ -5774,6 +6095,9 @@ impl Report<'_> {
             config.grid.dx()
         )?;
         writeln!(f, "backend: {}", outcome.backend)?;
+        if let Some(surrogate) = &outcome.surrogate {
+            fmt_surrogate(f, surrogate)?;
+        }
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
