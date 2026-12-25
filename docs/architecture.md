@@ -2,7 +2,7 @@
 
 This page follows one source file through the workspace as it exists on `main`:
 the crates that touch it, the checks that can reject it, the configuration the
-CLI builds from it, the seven lowered numerical paths that can advance it
+CLI builds from it, the nine lowered numerical paths that can advance it
 (plus the tiled and adaptive conduction modes), and the report that comes
 out. It is written against the code, not the ADRs; where the prose and the code
 disagree, the code wins. Every command and output block below was executed on
@@ -116,7 +116,7 @@ scheme conserves anything. That guarantee is built in the next two stages.
 
 `physis run` (`crates/physis-cli/src/main.rs`) parses, checks, then calls
 `lower::lower_with_grid(&items, grid)` (`crates/physis-cli/src/lower.rs:492`).
-The result is one of seven configurations:
+The result is one of nine configurations:
 
 ```rust
 pub enum Config {
@@ -124,9 +124,11 @@ pub enum Config {
     Thermal3D(Box<Thermal3DConfig>),
     Flow(Box<FlowThermalConfig>),
     Flow3D(Box<FlowThermal3DConfig>),
+    Channel(Box<ChannelConfig>),
     Reaction(Box<ReactionConfig>),
     ReactionSpatial3D(Box<ReactionSpatial3DConfig>),
     Mpm(Box<MpmCase>),
+    Population(Box<PopulationConfig>),
 }
 ```
 
@@ -1264,7 +1266,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 1065 passed, 0 failed (1032 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
+| Workspace tests | 1091 passed, 0 failed (1057 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1335,7 +1337,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 1065 failed 0
+passed 1091 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

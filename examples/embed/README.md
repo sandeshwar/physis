@@ -10,7 +10,7 @@ cc -std=c11 -Wall -Wextra -I bindings/include examples/embed/check.c \
 ./target/physis-check examples/hot_sphere_2d.phys
 ```
 
-The last command prints `ok: no diagnostics (physis 0.2.0)` and exits `0`.
+The last command prints `ok: no diagnostics (physis 0.2.1)` and exits `0`.
 Point it at a module with a type error to see the diagnostics on stderr and an
 exit status of `1`.
 

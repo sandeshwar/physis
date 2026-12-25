@@ -10,7 +10,8 @@ describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
 semantically checks a module, and `physis run` lowers nine reference examples
-onto the finite-volume, spatial-reaction and material-point solvers. The
+onto the finite-volume, spatial-reaction, material-point and stochastic
+population solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
@@ -255,28 +256,47 @@ water mean temperature: 293.15539664715544 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **1065 tests** (1032 library/integration plus 34
-  doctests; one ignored cylinder refinement), with every non-ignored test
+- `cargo test --workspace` passes **1091 tests** (1057 library/integration plus
+  34 doctests; one ignored cylinder refinement), with every non-ignored test
   passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records the clean-checkout
   run that measures this count.
 - `physis-mpm` implements the 3D material point method with neo-Hookean
-  elasticity, quadratic B-spline transfer and scalar damage with fracture
-  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)). A
+  elasticity, quadratic B-spline transfer, J2 plasticity, scalar damage with
+  fracture energy accounting and the combined plastic-damage model
+  ([ADR 0013](docs/adr/0013-material-point-method.md)). A
   `SoftBody<Material>` body declaration lowers to MPM particles and runs from
   `physis run`; declaring `fluid: <material>` on the body couples it two-way to
-  a 3D incompressible flow. `physis-surrogate` implements one
-  conservation-bounded learned coarse step
-  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a 2D
-  `surrogate` solve clause inside its pure-diffusion or periodic-advection
-  regime.
+  a 3D incompressible flow. `physis-surrogate` implements a
+  conservation-bounded learned coarse step in 2D and 3D
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a `surrogate`
+  solve clause inside its diffusion or periodic-advection regimes.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2026-12-25 (language and runtime wave): `physis-syntax` and `physis-physir`
+gained material `phase` blocks, `constitutive` equations with per-binding
+frames, explicit `[frame: …]` attributes and `eulerian()`/`lagrangian()`
+conversions, vector indexing and `%`, pure user-defined expression functions,
+string literals with interpolation and raw strings, narrow implicit
+multiplication, member and compound assignment, typed `Reaction<A -> B>` rate
+laws with `activation_energy`, and population declarations. The checker now
+verifies couple geometry and boundary fluxes, rejects conservation claims
+balanced only by a source and non-zero boundary terms, checks solve horizons,
+guards and `gpu_auto`, and reports per-expression source spans. `physis run`
+puts 3D momentum prediction, 3D `--tiles` and 3D `--amr` brick stepping, 3D
+spatial continuum diffusion and the 3D periodic surrogate on the device;
+`--zoom-runtime` and 3D `--upscale` reach the CLI; a declared couple `traction`
+and `vel`/`omega` release a 2D body; and a population lowers to a Gillespie
+birth–death run (`examples/population_growth.phys`). `physis-mpm` combines J2
+plasticity with scalar damage, couples elastic, plastic, damaging and
+plastic-damage bodies to a 3D flow, and exposes resampling. The claims audit
+is refreshed to 262 verified rows, and the workspace test count is 1091.
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
@@ -362,7 +382,7 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## What this is not yet
 
-`physis run` is not a general physics engine. It has seven lowered paths:
+`physis run` is not a general physics engine. It has nine lowered paths:
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -393,8 +413,13 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   optional `gravity`, `vel`, `spacing` and `fluid` (two-way coupling to an
   incompressible 3D flow with Schiller–Naumann drag), and body-property J2
   plasticity (`yield_stress`, `hardening`), scalar tensile damage
-  (`fracture_strength`, `fracture_energy`) or tension grips (`grip_velocity`);
-  the body is filled with particles on a background lattice, with no GPU path.
+  (`fracture_strength`, `fracture_energy`), their combined plastic-damage
+  model, or tension grips (`grip_velocity`);
+  the body is filled with particles on a background lattice, with no GPU path;
+- an open-channel incompressible momentum path for a module with `inflow`
+  or outflow bounds that declares a momentum law;
+- a well-mixed stochastic population path for one `population` over a domain,
+  lowered to a Gillespie birth–death chain (`examples/population_growth.phys`).
 
 Rigid bodies without a declared `gravity`, `vel` or `omega` stay fixed; an MPM
 soft body moves under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
@@ -428,9 +453,10 @@ on the device, and a 2D or 3D `--amr` run with `--backend gpu` uses
 `DsAmrTransport2D` / `DsAmrTransport3D` so the refined bricks step on the
 device.
 Coupled and reaction runs are rejected with status `2`
-and a message naming the lowering. Inflow/outflow boundary conditions and MPM
-resampling remain library-level: the CLI lowers no-slip flow domains and does
-not expose resampling. `--upscale K` (with `--zoom-threshold`) runs the steady
+and a message naming the lowering. Open-channel inflow/outflow is a lowered
+path for a body-less 2D momentum module whose domain declares `inflow`, and
+MPM resampling is selected by an elastic body's `max_stretch` property.
+`--upscale K` (with `--zoom-threshold`) runs the steady
 2D and 3D conduction comparison through `physis-scale`, and `--zoom-runtime`
 runs the unsteady zoom runtime on the same paths; unsteady upscaling outside
 them stays library-level. The 3D momentum operator uses the TVD-limited
@@ -438,10 +464,10 @@ second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
-solve). The precise list, with the commands used to verify it, is in
-[Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
-diagnostics carry the span of the offending statement or declaration and name
-the declaration in the message.
+solve). The precise list, with the commands used to verify it, is in the
+[Runtime limits](docs/language-reference.md#not-yet-implemented) and the
+[not-wired table](docs/architecture.md#what-is-not-wired-yet). Semantic
+diagnostics carry the offending expression's source span.
 
 ## Documentation
 
@@ -456,7 +482,7 @@ the declaration in the message.
   `physis run --json` by solver kind, with units.
 - [Examples](examples/README.md): the ten reference programs and the C
   embedding example.
-- [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
+- [Architecture](docs/architecture.md): the crate map, the nine lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,

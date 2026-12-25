@@ -1315,10 +1315,12 @@ cover.
   and thermal diffusion on the device at 32,768 cells or more and keeps them on
   the host below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells
-  or more and keeps them on the host below. The 2D and 3D flow lowerings always
-  use no-slip bounds: the library's inflow/outflow boundaries (with the 2D
-  homogeneous Dirichlet pressure outlet) and MPM resampling are not reachable
-  from `physis run` yet.
+  or more and keeps them on the host below. The 2D and 3D flow lowerings use
+  no-slip bounds; a body-less 2D momentum module whose domain declares an
+  `inflow` attribute takes the open-channel path (left-side inflow, right-side
+  zero-gradient outflow, homogeneous Dirichlet pressure outlet in 2D), and an
+  elastic `SoftBody` that declares `max_stretch` resamples its material points
+  when the particle axis exceeds the threshold.
   A single `reaction` declaration
   selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
