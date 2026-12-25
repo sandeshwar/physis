@@ -31,12 +31,19 @@ be tried locally, which is how the guard itself is exercised.
 | `mpm_wave_speed_error` | Signed relative error of the axial bar wave speed against `sqrt(E/ρ)` | `crates/physis-mpm/tests/wave_speed.rs` |
 | `ssa_diffusion_length` | Fitted reaction–diffusion length (in cells) of a spatial-SSA profile with `D = 9`, `k = 1` | `crates/physis-reaction/tests/spatial.rs` (`diffusion_limit_profile_matches_analytic_length_within_10_percent`) |
 | `gpu_f32_throughput` | Plain-`f32` stencil throughput in cells/s: 512×512 cells, 100 iterations after 5 warm-up, median of 5 batches | `crates/physis-gpu/examples/throughput.rs` protocol |
+| `pressure_3d_warm_iterations` | Mean warm-started multigrid-preconditioned CG iterations of the 3D pressure projection over a sphere-carved predictor at 32³ (after a cold first step) | `crates/physis-discir/tests/flow3d_pressure.rs` (`body_in_fluid_pressure_solve_at_64_cubed`, run at 32³) |
+| `cavity_2d_ghia_error` | Max `|Δu|` against Ghia et al. (1982) Table I for the 2D lid-driven cavity at Re = 100 and 16² | `crates/physis-discir/tests/flow3d_cavity.rs` (`run_2d(16)` and `ghia_error`) |
+| `conjugate_3d_temperature_error` | Max temperature error at `r = 0.25` m, relative to the 306.85 K hot–cold span, for the steady 3D steel-sphere-in-water problem at `n = 48` | `crates/physis-discir/tests/conjugate3d.rs` (`solve_steady(48)`) |
+| `mms_coupled_velocity_order` | Mean observed order of the coupled Boussinesq manufactured solution's velocity L2 error on 32/64/128² grids | `crates/physis-discir/tests/mms_coupled.rs` (`coupled_manufactured_solution_order_is_first_order`) |
+| `tau_leap_accuracy` | Relative error of the tau-leaped mean O2 against the threshold-1 continuum reference on the 5×2×2 tissue slab | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
+| `tau_leap_speedup` | Exact-SSA wall clock divided by tau-leap wall clock on the same tissue slab (skipped in debug builds) | `crates/physis-reaction/tests/spatial3d_tau.rs` (same test) |
 
 The hot-sphere mass total is constant by construction in the closed tank, so the
 energy drift is the meaningful conservation measurement there; the tissue case
-carries the mass (oxygen) balance. The CPU metrics are deterministic: they come
-from fixed grids, fixed seeds and fixed step counts, so a re-run reproduces the
-same bits. Only the GPU throughput is timing-sensitive.
+carries the mass (oxygen) balance. The CPU accuracy and iteration metrics are
+deterministic: they come from fixed grids, fixed seeds and fixed step counts, so
+a re-run reproduces the same bits. Only the GPU throughput and the tau-leap
+speedup are timing-sensitive.
 
 `xtask` is an xtask-style workspace binary: it calls the library APIs directly
 rather than parsing test output, and mirrors the fixture constants. If a
@@ -44,32 +51,50 @@ fixture's grid or seed changes, update `xtask/src/main.rs` in the same change.
 
 ## Current baseline
 
-Taken at commit `2abf4a0` on 2026-12-23 (Apple M4 Max GPU).
+Taken on 2026-12-25 (Apple M4 Max GPU).
 
 | Metric | Baseline | Band |
 | --- | --- | --- |
 | `advection_2d_order` | 1.9498 | ±0.2 absolute |
 | `advection_3d_order` | 1.8821 | ±0.2 absolute |
 | `hot_sphere_energy_drift` | 0 | ≤ max(10× baseline, 1e-12) |
-| `tissue_oxygen_drift` | 2.764e-16 | ≤ max(10× baseline, 1e-12) |
+| `tissue_oxygen_drift` | 2.768e-16 | ≤ max(10× baseline, 1e-12) |
 | `mpm_wave_speed_error` | −1.373e-3 | ±0.01 absolute |
 | `ssa_diffusion_length` | 3.0029 cells | ±10% of baseline |
-| `gpu_f32_throughput` | 7.421e9 cells/s | ±30% of baseline |
+| `gpu_f32_throughput` | 7.476e9 cells/s | ±30% of baseline |
+| `pressure_3d_warm_iterations` | 7.0 | ±3.0 iterations absolute |
+| `cavity_2d_ghia_error` | 0.0560 | ±0.01 absolute |
+| `conjugate_3d_temperature_error` | 3.701e-3 | ±20% of baseline |
+| `mms_coupled_velocity_order` | 0.9456 | ±0.2 absolute |
+| `tau_leap_accuracy` | 3.787e-3 | ±0.01 absolute |
+| `tau_leap_speedup` | 6.20× | ±50% of baseline |
 
 Bands in detail:
 
 - **Orders** move by at most `0.2` in measured order of accuracy. A second-order
-  scheme that degrades to first order is a breach.
+  scheme that degrades to first order is a breach. The coupled MMS velocity
+  order is first order by construction (both advection operators are upwind),
+  so its band catches a loss of consistency in either direction.
 - **Drifts** may grow to `10×` the baseline, with an absolute floor of `1e-12`.
   A round-off-level baseline would otherwise give a zero-width band and flag
   pure noise; the floor still catches the real regressions the acceptance tests
   care about (those bounds are `1e-9` and `1e-6`).
+- **3D pressure iterations** are deterministic, so the band is a tight absolute
+  ±3 warm CG iterations around the 32³ baseline. This is far tighter than the
+  test's `< 64` assertion and catches a preconditioner that stops helping.
+- **2D cavity error**, **3D conjugate error** and **tau-leap accuracy** use
+  bands that are tighter than the corresponding acceptance thresholds (0.07,
+  1% and 5%) while leaving room for cross-platform floating-point variation.
+- **Tau-leap speedup** compares exact SSA and tau-leaping on the same machine
+  in the same process, so it is robust to absolute speed. The ±50% relative band
+  still catches a regression toward the test's 4× floor.
 - **Masked GPU metrics**: when no adapter is available (headless CI, a VM), the
   throughput measurement is skipped and the check still passes. It is also
   skipped when `xtask` is a debug build (host dispatch overhead halves the
   measured rate) and when the adapter name differs from the baseline's:
-  cells/second on a different GPU is not a comparison. Regenerate the baseline
-  on the machine in question to record its throughput.
+  cells/second on a different GPU is not a comparison. The tau-leap speedup is
+  likewise skipped in a debug build. Regenerate the baseline on the machine in
+  question to record its throughput.
 - **MPM wave speed** and **SSA diffusion length** have their own explicit bands
   (`±0.01` absolute and `±10%` relative), both tighter than the acceptance tests
   those fixtures guard (`5%` and `10%` relative to the analytic value).

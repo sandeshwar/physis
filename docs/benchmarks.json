@@ -1,18 +1,24 @@
 {
-  "commit": "2abf4a0bf777fd1081bb75d41a294d152b77a43e",
+  "commit": "556bb4c0bca399856aa6b44df3ce49c455d35345",
   "environment": {
     "gpu_adapter": "Apple M4 Max"
   },
-  "measured_at_unix": 1798038718,
+  "measured_at_unix": 1798177116,
   "metrics": {
     "advection_2d_order": 1.9498441694834365,
     "advection_3d_order": 1.8821076711599884,
-    "gpu_f32_throughput": 7420569218.666803,
+    "cavity_2d_ghia_error": 0.055997937946683396,
+    "conjugate_3d_temperature_error": 0.0037014626484636196,
+    "gpu_f32_throughput": 7476477718.360072,
     "hot_sphere_energy_drift": 0.0,
+    "mms_coupled_velocity_order": 0.9456441735699948,
     "mpm_wave_speed_error": -0.001372794524544041,
+    "pressure_3d_warm_iterations": 7.0,
     "ssa_diffusion_length": 3.002935900082134,
-    "tissue_oxygen_drift": 2.76395857387148e-16
+    "tau_leap_accuracy": 0.003787258626752945,
+    "tau_leap_speedup": 6.203338253820356,
+    "tissue_oxygen_drift": 2.767967795019342e-16
   },
-  "reason": "establish the first committed benchmark baseline; mirrors the crate acceptance fixtures",
+  "reason": "add baselines for 3D pressure iterations, 2D cavity error, 3D conjugate error, coupled MMS order and tau-leaping speed/accuracy",
   "schema": 1
 }
