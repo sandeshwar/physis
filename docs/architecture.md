@@ -98,7 +98,7 @@ The check is split into an index, a symbolic layer and five rule modules:
 | `conserves` claims | `check/conservation.rs` | A claim needs a divergence of the claimed flux, or a time derivative whose dimension is the claimed density rate (ADR 0005 §2) |
 | Stoichiometry | `check/stoichiometry.rs` | Reactions balance atoms, molar mass and electric charge; species resolve through builtins, declarations and `_domain` suffixes |
 | Frames and forms | `calculus/analysis.rs` | Eulerian fields cannot take a material derivative; operators are applied to legal operand forms |
-| Interfaces and strategy | `check/interface.rs` | `couple` boundary variables and dimensions; `solve` targets and parameters that name declarations |
+| Interfaces and strategy | `check/interface.rs` | `couple` boundary variables and dimensions; `solve` targets, guard dimensions and `local_cfl` settings |
 
 The calculus layer also simplifies each translated equation
 (`calculus/simplify.rs`, including the exact `∇·(∇×F) = 0` identity), so a

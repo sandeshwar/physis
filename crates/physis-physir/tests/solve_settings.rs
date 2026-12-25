@@ -1,0 +1,94 @@
+//! Solve-block setting validation at check time.
+//!
+//! `timestep: local_cfl(max_courant: …)` is validated; unknown advisory
+//! settings are still accepted.
+
+use physis_physir::check::{CheckDiagnostic, DiagnosticKind, check, diagnose};
+use physis_syntax::parse;
+
+fn items(source: &str) -> Vec<physis_syntax::Item> {
+    parse(source).unwrap_or_else(|errors| panic!("snippet must parse: {errors:#?}"))
+}
+
+fn diagnostics(source: &str) -> Vec<CheckDiagnostic> {
+    diagnose(&items(source))
+}
+
+fn solve_source(clause: &str) -> String {
+    format!(
+        r#"
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell over Tank = 300.0<K>
+solve Droplet for 1.0<s> {{
+    {clause}
+}}
+"#
+    )
+}
+
+#[test]
+fn a_valid_local_cfl_timestep_checks_clean() {
+    let source = solve_source("timestep : local_cfl(max_courant: 0.5)");
+    assert_eq!(check(&items(&source)), Vec::new());
+}
+
+#[test]
+fn an_unknown_advisory_setting_checks_clean() {
+    let source = solve_source("mystery_setting : 0.5");
+    assert_eq!(check(&items(&source)), Vec::new());
+}
+
+#[test]
+fn a_dimensioned_max_courant_is_rejected() {
+    let source = solve_source("timestep : local_cfl(max_courant: 0.5<m>)");
+    let found = diagnostics(&source);
+    assert!(found.iter().any(|found| matches!(
+        found.kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    ) && found.declaration == "Droplet"));
+}
+
+#[test]
+fn a_literal_max_courant_must_be_positive_and_at_most_one() {
+    for value in ["0.0", "-0.5", "1.5"] {
+        let source = solve_source(&format!("timestep : local_cfl(max_courant: {value})"));
+        let found = diagnostics(&source);
+        assert!(
+            found
+                .iter()
+                .any(|found| matches!(found.kind, DiagnosticKind::Dimensional { .. })),
+            "`max_courant: {value}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_timestep_method_names_local_cfl() {
+    let source = solve_source("timestep : rk4(0.5)");
+    let found = diagnostics(&source);
+    let diagnostic = found
+        .iter()
+        .find(|found| matches!(found.kind, DiagnosticKind::UnknownTimestepMethod { .. }))
+        .expect("rk4 is an unknown timestep method");
+    assert_eq!(diagnostic.declaration, "Droplet");
+    assert!(diagnostic.diagnostic.message.contains("rk4"));
+    assert!(diagnostic.diagnostic.message.contains("local_cfl"));
+}
+
+#[test]
+fn a_sleep_guard_is_checked() {
+    let source = solve_source("sleep : where |∂T/∂t| < 1<m>");
+    let found = diagnostics(&source);
+    assert!(
+        found
+            .iter()
+            .any(|found| matches!(found.kind, DiagnosticKind::DimensionMismatch { .. }))
+    );
+
+    let not_a_guard = solve_source("sleep : 0.5");
+    let found = diagnostics(&not_a_guard);
+    assert!(found.iter().any(|found| matches!(
+        found.kind,
+        DiagnosticKind::InvalidSolveSetting { ref setting } if setting == "sleep"
+    )));
+}

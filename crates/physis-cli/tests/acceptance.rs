@@ -710,7 +710,7 @@ fn json_number(body: &str, key: &str) -> f64 {
 }
 
 #[test]
-fn an_unsupported_timestep_exits_two_with_its_declaration() {
+fn an_unknown_timestep_method_is_rejected_with_its_declaration() {
     let source = fs::read_to_string(example()).expect("the example is readable");
     let unsupported = source.replace(
         "timestep : local_cfl(max_courant: 0.5)",
@@ -721,15 +721,17 @@ fn an_unsupported_timestep_exits_two_with_its_declaration() {
     let output = fixture.run();
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "an unsupported setting exits 2:\nstdout:\n{}\nstderr:\n{}",
+        Some(1),
+        "an unknown timestep method fails the check:\nstdout:\n{}\nstderr:\n{}",
         stdout(&output),
         stderr(&output)
     );
     let message = stderr(&output);
     assert!(
-        message.contains("error: ThermalDrop:") && message.contains("not supported yet"),
-        "the error names the declaration and the gap:\n{message}"
+        message.contains("error: ThermalDrop:")
+            && message.contains("global_dt")
+            && message.contains("local_cfl"),
+        "the error names the declaration, the method and the supported one:\n{message}"
     );
     assert!(
         !stdout(&output).contains("elapsed"),

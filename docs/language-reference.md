@@ -922,11 +922,15 @@ diag/solve.phys:1:29: error: expected `:`
 ```
 
 The checker resolves `refine` targets as declared domains or bodies, `surrogate`
-targets as declared laws or reactions, and the parameters mentioned by a
-`refine` guard or a `sleep` setting. Setting names and values are otherwise
-unvalidated at check time. `physis run` accepts a horizon and
-`timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target`
-as advisory notes, and rejects any other `timestep` setting with status `2`.
+targets as declared laws or reactions, and the identifiers and operand
+dimensions in a `refine` guard or a `sleep` setting. It validates the `timestep`
+setting as `local_cfl(max_courant: <expr>)`: `max_courant` must be a
+dimensionless scalar expression and, when written as a literal, a positive
+number at most `1`. Any other `timestep` method name is rejected with `local_cfl`
+named as the supported method. Other setting names, including `target` and
+unknown advisory settings, are accepted at check time. `physis run` accepts a
+horizon and `timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep`
+and `target` as advisory notes.
 
 ## Not yet implemented
 
@@ -977,10 +981,10 @@ cover.
   interface between the coupled domains/bodies, what a `flux(…)` call carries
   (it remains opaque), the orientation of an additive flux difference, or a
   traction balance beyond the binding's own type.
-- **Solve validation.** Only `refine`, `surrogate`, and arbitrary settings are
-  parsed. Target references and guard parameters are checked; setting names and
-  values are not. `physis run` supports only a horizon and
-  `local_cfl(max_courant: …)`.
+- **Advisory solve settings.** `timestep` is validated as
+  `local_cfl(max_courant: …)`, but other solve setting names are accepted as
+  advisory, so their values are not a typed semantic model. `physis run`
+  supports only a horizon and `local_cfl(max_courant: …)`.
 - **Expression language.** No indexing (`v[i]`), no user-defined functions, no
   string interpolation or raw strings, no modulo, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special
