@@ -966,16 +966,20 @@ solve S for 1<s> { timestep local_cfl(max_courant: 0.5) }
 diag/solve.phys:1:29: error: expected `:`
 ```
 
-The checker resolves `refine` targets as declared domains or bodies, `surrogate`
-targets as declared laws or reactions, and the identifiers and operand
-dimensions in a `refine` guard or a `sleep` setting. It validates the `timestep`
-setting as `local_cfl(max_courant: <expr>)`: `max_courant` must be a
-dimensionless scalar expression and, when written as a literal, a positive
-number at most `1`. Any other `timestep` method name is rejected with `local_cfl`
-named as the supported method. Other setting names, including `target` and
-unknown advisory settings, are accepted at check time. `physis run` accepts a
-horizon and `timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep`
-and `target` as advisory notes.
+The checker requires the horizon to be a scalar time in seconds, resolves
+`refine` targets as declared domains or bodies, `surrogate` targets as declared
+laws or reactions, and checks that `refine` and `sleep` guards are dimensionless
+comparisons whose identifiers resolve and whose compared operands agree in
+dimension. It validates the `timestep` setting as `local_cfl(max_courant:
+<expr>)`: `max_courant` must be a dimensionless scalar expression and, when
+written as a literal, a positive number at most `1`. A `target` call is checked
+for the known `gpu_auto` arguments: `precision` names a precision such as `f32`
+or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. Any other
+`timestep` method name is rejected with `local_cfl` named as the supported
+method. Unknown advisory setting names and target arguments remain accepted at
+check time. `physis run` accepts a horizon and `timestep:
+local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target` as
+advisory notes.
 
 ## Not yet implemented
 
@@ -1017,10 +1021,12 @@ cover.
   interface between the coupled domains/bodies, what a `flux(…)` call carries
   (it remains opaque), the orientation of an additive flux difference, or a
   traction balance beyond the binding's own type.
-- **Advisory solve settings.** `timestep` is validated as
-  `local_cfl(max_courant: …)`, but other solve setting names are accepted as
-  advisory, so their values are not a typed semantic model. `physis run`
-  supports only a horizon and `local_cfl(max_courant: …)`.
+- **Advisory solve settings.** The checker validates the horizon as a scalar
+  time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
+  `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
+  (`precision` and `tolerance`). Unknown setting names and target arguments are
+  still accepted as advisory, so they are not a typed semantic model. `physis
+  run` supports only a horizon and `local_cfl(max_courant: …)`.
 - **Expression language.** No indexing (`v[i]`), no user-defined functions, no
   string interpolation or raw strings, no modulo, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special

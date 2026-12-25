@@ -1,7 +1,7 @@
 //! Interface and strategy checks: `couple` blocks, `solve` targets and
 //! attribute-driven parameters.
 
-use physis_core::{Dimension, parse_unit};
+use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{
     Argument, BinOp, Couple, DomainSet, Expr, Solve, SolveClause, Stmt, TypeRef, UnaryOp,
 };
@@ -360,10 +360,12 @@ fn pressure() -> Dimension {
     *parse_unit("Pa").expect("Pa is a valid unit").dimension()
 }
 
-/// Checks a `solve` block: refinement and surrogate targets, guard
-/// dimensions, and the `timestep` setting.
+/// Checks a `solve` block: the horizon, refinement and surrogate targets,
+/// guard dimensions, and the recognised settings (`timestep`, `sleep` and
+/// `target`).
 pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
+    check_horizon(world, &solve.name, &solve.horizon, &mut diagnostics);
     for clause in &solve.clauses {
         match clause {
             SolveClause::Refine { target, condition } => {
@@ -376,7 +378,7 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                         format!("refinement target `{target}` is not a declared domain or body"),
                     ));
                 }
-                check_guard(world, &solve.name, condition, &mut diagnostics);
+                check_guard(world, &solve.name, "refine", condition, &mut diagnostics);
             }
             SolveClause::Surrogate { target, .. } => {
                 if !world.laws.contains(target) && !world.reactions.contains(target) {
@@ -392,11 +394,55 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
             SolveClause::Setting { name, value } => match name.as_str() {
                 "timestep" => check_timestep(world, &solve.name, value, &mut diagnostics),
                 "sleep" => check_sleep(world, &solve.name, value, &mut diagnostics),
+                "target" => check_target(world, &solve.name, value, &mut diagnostics),
                 _ => {}
             },
         }
     }
     diagnostics
+}
+
+/// Checks the solve horizon: it must be a scalar time in seconds.
+fn check_horizon(
+    world: &World,
+    declaration: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    match world.scope.translate(value) {
+        Ok(term) => {
+            let time = Dimension::base(Base::Time);
+            if term.dimension() != time {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch {
+                        left: term.dimension(),
+                        right: time,
+                    },
+                    format!(
+                        "the solve horizon must be a time in seconds, found `{}`",
+                        term.dimension()
+                    ),
+                ));
+            } else if term.form() != Form::Point {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::TopologicalForm {
+                        detail: "the solve horizon must be a scalar time".to_string(),
+                    },
+                    format!(
+                        "the solve horizon must be a scalar time, found `{}`",
+                        term.form()
+                    ),
+                ));
+            }
+        }
+        Err(found) => {
+            if !found.message.contains("unknown unit") {
+                diagnostics.push(classify_translation(declaration, found));
+            }
+        }
+    }
 }
 
 /// Checks a `timestep` setting: `local_cfl(max_courant: …)` with a
@@ -571,41 +617,153 @@ fn check_sleep(
         ));
         return;
     };
-    check_guard(world, declaration, guard, diagnostics);
+    check_guard(world, declaration, "sleep", guard, diagnostics);
 }
 
-/// Checks a recognised solve guard: its identifiers resolve and compared terms
-/// agree in dimension.
-fn check_guard(
+/// Checks a `target` setting: a named strategy call such as
+/// `gpu_auto(precision: f32, tolerance: 1e-4)`. The target name and any
+/// unknown arguments stay advisory; the known numeric arguments must be
+/// dimensionless.
+fn check_target(
     world: &World,
     declaration: &str,
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
+    let Expr::Call { callee, args } = value else {
+        return;
+    };
+    let Expr::Ident(target) = callee.as_ref() else {
+        return;
+    };
+    if target != "gpu_auto" {
+        return;
+    }
+    for argument in args {
+        let Argument::Named { name, value } = argument else {
+            continue;
+        };
+        match name.as_str() {
+            "precision" => check_precision(world, declaration, value, diagnostics),
+            "tolerance" => {
+                check_dimensionless_argument(world, declaration, "tolerance", value, diagnostics)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks that a `precision` argument names a precision rather than carrying a
+/// physical dimension.
+fn check_precision(
+    world: &World,
+    declaration: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    if matches!(value, Expr::Ident(_)) {
+        return;
+    }
+    match world.scope.translate(value) {
+        Ok(term) if term.dimension() != Dimension::dimensionless() => {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::DimensionMismatch {
+                    left: term.dimension(),
+                    right: Dimension::dimensionless(),
+                },
+                format!(
+                    "`precision` must be dimensionless, found `{}`",
+                    term.dimension()
+                ),
+            ));
+        }
+        _ => diagnostics.push(error(
+            declaration,
+            DiagnosticKind::InvalidSolveSetting {
+                setting: "target".to_string(),
+            },
+            "`precision` must name a precision such as `f32`, `f64` or `mixed_f32_f64`",
+        )),
+    }
+}
+
+/// Checks that a known target argument is a dimensionless scalar.
+fn check_dimensionless_argument(
+    world: &World,
+    declaration: &str,
+    argument: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    match world.scope.translate(value) {
+        Ok(term) => {
+            if term.dimension() != Dimension::dimensionless() {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch {
+                        left: term.dimension(),
+                        right: Dimension::dimensionless(),
+                    },
+                    format!(
+                        "`{argument}` must be dimensionless, found `{}`",
+                        term.dimension()
+                    ),
+                ));
+            } else if term.form() != Form::Point {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::TopologicalForm {
+                        detail: format!("`{argument}` must be a scalar"),
+                    },
+                    format!("`{argument}` must be a scalar, found `{}`", term.form()),
+                ));
+            }
+        }
+        Err(found) => {
+            if !found.message.contains("unknown unit") {
+                diagnostics.push(classify_translation(declaration, found));
+            }
+        }
+    }
+}
+
+/// Checks a recognised solve guard: its identifiers resolve, the guard is a
+/// dimensionless comparison, and compared terms agree in dimension.
+fn check_guard(
+    world: &World,
+    declaration: &str,
+    setting: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     check_guard_parameters(world, declaration, value, diagnostics);
-    check_guard_dimensions(world, declaration, value, diagnostics);
+    check_guard_dimensions(world, declaration, setting, value, diagnostics);
 }
 
 /// Type-checks the operands of comparisons and logical connectives in a guard.
 fn check_guard_dimensions(
     world: &World,
     declaration: &str,
+    setting: &str,
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     match value {
-        Expr::Where(inner) => check_guard_dimensions(world, declaration, inner, diagnostics),
+        Expr::Where(inner) => {
+            check_guard_dimensions(world, declaration, setting, inner, diagnostics)
+        }
         Expr::Unary {
             op: UnaryOp::Not,
             expr,
-        } => check_guard_dimensions(world, declaration, expr, diagnostics),
+        } => check_guard_dimensions(world, declaration, setting, expr, diagnostics),
         Expr::Binary {
             op: BinOp::And | BinOp::Or,
             lhs,
             rhs,
         } => {
-            check_guard_dimensions(world, declaration, lhs, diagnostics);
-            check_guard_dimensions(world, declaration, rhs, diagnostics);
+            check_guard_dimensions(world, declaration, setting, lhs, diagnostics);
+            check_guard_dimensions(world, declaration, setting, rhs, diagnostics);
         }
         Expr::Binary {
             op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
@@ -629,12 +787,37 @@ fn check_guard_dimensions(
                 }
             }
             (Ok(_), Err(found)) | (Err(found), _) => {
-                if !found.message.contains("unknown identifier") {
+                if !found.message.contains("unknown identifier")
+                    && !found.message.contains("unknown unit")
+                {
                     diagnostics.push(classify_translation(declaration, found));
                 }
             }
         },
-        _ => {}
+        Expr::Bool(_) => {}
+        other => match world.scope.translate(other) {
+            Ok(term) if term.dimension() != Dimension::dimensionless() => {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch {
+                        left: term.dimension(),
+                        right: Dimension::dimensionless(),
+                    },
+                    format!(
+                        "a guard must be a dimensionless comparison, found `{}`",
+                        term.dimension()
+                    ),
+                ));
+            }
+            Ok(_) => diagnostics.push(error(
+                declaration,
+                DiagnosticKind::InvalidSolveSetting {
+                    setting: setting.to_string(),
+                },
+                "a guard must be a comparison, as in `where |v| < …`",
+            )),
+            Err(_) => {}
+        },
     }
 }
 
