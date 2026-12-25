@@ -45,7 +45,7 @@ use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, ResampleConfig
 use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
-    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
+    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, ExprKind, Field, Item, Law,
     Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, StringPart,
     UnaryOp,
 };
@@ -897,13 +897,15 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
     }
 
     let species = match population_property(population, "species") {
-        Some(Expr::Ident(name)) => name.clone(),
-        Some(_) => {
-            return Err(LowerError::new(
-                &population.name,
-                "`species` must be a species name, e.g. `species: Bacterium`",
-            ));
-        }
+        Some(expr) => match &expr.kind {
+            ExprKind::Ident(name) => name.clone(),
+            _ => {
+                return Err(LowerError::new(
+                    &population.name,
+                    "`species` must be a species name, e.g. `species: Bacterium`",
+                ));
+            }
+        },
         None => population.ty.arg.clone().ok_or_else(|| {
             LowerError::new(
                 &population.name,
@@ -993,8 +995,8 @@ fn population_property<'a>(population: &'a Population, name: &str) -> Option<&'a
 }
 
 fn integer_literal(expr: &Expr, declaration: &str, what: &str) -> Result<u64, LowerError> {
-    match expr {
-        Expr::Number(text) => text.parse::<u64>().map_err(|_| {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse::<u64>().map_err(|_| {
             LowerError::new(
                 declaration,
                 format!("`{what}` must be a non-negative integer"),
@@ -1149,13 +1151,13 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
 
     let shape = body_property(body, "shape")
         .ok_or_else(|| LowerError::new(&body.name, "a `SoftBody` needs a `shape`"))?;
-    let Expr::Call { callee, args } = shape else {
+    let ExprKind::Call { callee, args } = &shape.kind else {
         return Err(LowerError::new(
             &body.name,
             "`shape` must be a `Box2D(size: …)` or `Box3D(size: …)` call",
         ));
     };
-    let Expr::Ident(shape_name) = callee.as_ref() else {
+    let ExprKind::Ident(shape_name) = &callee.kind else {
         return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
     };
     let spatial_dimensions = match shape_name.as_str() {
@@ -1606,7 +1608,7 @@ fn lower_mpm_fluid(
     body_name: &str,
     body_volume: f64,
 ) -> Result<MpmFluid, LowerError> {
-    let Expr::Ident(fluid_name) = expr else {
+    let ExprKind::Ident(fluid_name) = &expr.kind else {
         return Err(LowerError::new(
             body_name,
             "`fluid` must name a material declaration, as in `fluid: Water`",
@@ -1678,8 +1680,8 @@ fn length_extents(
     declaration: &str,
     what: &str,
 ) -> Result<Vec<f64>, LowerError> {
-    let is_vector = matches!(expr, Expr::Tuple(_))
-        || matches!(expr, Expr::Quantity { value, .. } if matches!(value.as_ref(), Expr::Tuple(_)));
+    let is_vector = matches!(&expr.kind, ExprKind::Tuple(_))
+        || matches!(&expr.kind, ExprKind::Quantity { value, .. } if matches!(&value.kind, ExprKind::Tuple(_)));
     if is_vector {
         return if dimensions == 2 {
             vector_in(expr, None, "m", declaration, what).map(|value| value.to_vec())
@@ -1699,8 +1701,8 @@ fn body_property<'a>(body: &'a Body, name: &str) -> Option<&'a Expr> {
 }
 
 fn load_axis_in(expr: &Expr, declaration: &str) -> Result<usize, LowerError> {
-    match expr {
-        Expr::Ident(name) => match name.as_str() {
+    match &expr.kind {
+        ExprKind::Ident(name) => match name.as_str() {
             "x" => Ok(0),
             "y" => Ok(1),
             "z" => Ok(2),
@@ -1727,7 +1729,7 @@ fn dimensionless_in(expr: &Expr, declaration: &str, what: &str) -> Result<f64, L
     if let Some(value) = number(expr) {
         return Ok(value);
     }
-    if let Expr::Quantity { value, unit } = expr {
+    if let ExprKind::Quantity { value, unit } = &expr.kind {
         let unit = parse_unit(&unit.text).map_err(|error| {
             LowerError::new(
                 declaration,
@@ -3452,7 +3454,7 @@ fn reaction_rate_law(reaction: &physis_syntax::ast::Reaction) -> Result<LoweredR
                 "a `rate: michaelis_menten(...)` or `rate: mass_action(...)` binding is required",
             )
         })?;
-    let Expr::Call { callee, args } = &binding.value else {
+    let ExprKind::Call { callee, args } = &binding.value.kind else {
         if let Some(rate_constant) = bare_number(&binding.value) {
             return Ok(LoweredRate::MassAction { rate_constant });
         }
@@ -3461,7 +3463,7 @@ fn reaction_rate_law(reaction: &physis_syntax::ast::Reaction) -> Result<LoweredR
             "`rate` must be a rate-law call such as `mass_action(...)`",
         ));
     };
-    let Expr::Ident(name) = callee.as_ref() else {
+    let ExprKind::Ident(name) = &callee.kind else {
         return Err(LowerError::new(
             &reaction.name,
             "`rate` must call a named rate law",
@@ -3514,8 +3516,8 @@ fn michaelis_menten_arguments(
                 )?)
             }
             "Km" => km = Some(quantity_in(value, None, "mol/m³", declaration, "`Km`")?),
-            "substrate" => match value {
-                Expr::Ident(species) => substrate = Some(species.clone()),
+            "substrate" => match &value.kind {
+                ExprKind::Ident(species) => substrate = Some(species.clone()),
                 _ => {
                     return Err(LowerError::new(
                         declaration,
@@ -3571,14 +3573,14 @@ fn mass_action_arguments(declaration: &str, args: &[Argument]) -> Result<f64, Lo
 /// any unit: mass-action rate constants carry the composite unit implied by the
 /// reaction order.
 fn bare_number(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Quantity { value, .. } => bare_number(value),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Quantity { value, .. } => bare_number(value),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => Some(-bare_number(expr)?),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => bare_number(expr),
@@ -3671,8 +3673,8 @@ fn species_formula(name: &str, species: &[&Species]) -> Formula {
             .iter()
             .find(|binding| binding.name == "formula")
     {
-        match &binding.value {
-            Expr::String(text) | Expr::Ident(text) => {
+        match &binding.value.kind {
+            ExprKind::String(text) | ExprKind::Ident(text) => {
                 if let Some(formula) = Formula::parse(text) {
                     return formula;
                 }
@@ -3842,7 +3844,7 @@ fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
         )
     })?;
 
-    let Expr::Tuple(axes) = &box_value.value else {
+    let ExprKind::Tuple(axes) = &box_value.value.kind else {
         return Err(LowerError::new(
             &domain.name,
             "`box` must be a pair of ranges, e.g. `(0..2, 0..2)`",
@@ -3953,7 +3955,7 @@ fn domain_geometry3d(domain: &Domain) -> Result<DomainGeometry3D, LowerError> {
         )
     })?;
 
-    let Expr::Tuple(axes) = &box_value.value else {
+    let ExprKind::Tuple(axes) = &box_value.value.kind else {
         return Err(LowerError::new(
             &domain.name,
             "`box` must be three ranges, e.g. `(0..2, 0..2, 0..2)`",
@@ -4232,13 +4234,13 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
         }
     }
     let shape = shape.ok_or_else(|| LowerError::new(&body.name, "the body needs a `shape`"))?;
-    let Expr::Call { callee, args } = shape else {
+    let ExprKind::Call { callee, args } = &shape.kind else {
         return Err(LowerError::new(
             &body.name,
             "`shape` must be a `Circle2D(radius: …)` call",
         ));
     };
-    let Expr::Ident(shape_name) = callee.as_ref() else {
+    let ExprKind::Ident(shape_name) = &callee.kind else {
         return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
     };
     if shape_name != "Circle2D" {
@@ -4361,13 +4363,13 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
         }
     }
     let shape = shape.ok_or_else(|| LowerError::new(&body.name, "the body needs a `shape`"))?;
-    let Expr::Call { callee, args } = shape else {
+    let ExprKind::Call { callee, args } = &shape.kind else {
         return Err(LowerError::new(
             &body.name,
             "`shape` must be a `Sphere3D(radius: …)` call",
         ));
     };
-    let Expr::Ident(shape_name) = callee.as_ref() else {
+    let ExprKind::Ident(shape_name) = &callee.kind else {
         return Err(LowerError::new(&body.name, "`shape` must be a named shape"));
     };
     if shape_name != "Sphere3D" {
@@ -4417,9 +4419,9 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
 }
 
 fn point_in3d(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 3], LowerError> {
-    let (items, unit) = match expr {
-        Expr::Quantity { value, unit } => match value.as_ref() {
-            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+    let (items, unit) = match &expr.kind {
+        ExprKind::Quantity { value, unit } => match &value.kind {
+            ExprKind::Tuple(items) => (items, Some(unit.text.as_str())),
             _ => {
                 return Err(LowerError::new(
                     declaration,
@@ -4427,7 +4429,7 @@ fn point_in3d(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 3], Lo
                 ));
             }
         },
-        Expr::Tuple(items) => (items, None),
+        ExprKind::Tuple(items) => (items, None),
         _ => {
             return Err(LowerError::new(
                 declaration,
@@ -4495,8 +4497,8 @@ fn check_couple(
 
     let mut names = Vec::new();
     for statement in &couple.body {
-        visit_stmt(statement, &mut |expr| match expr {
-            Expr::Ident(name) | Expr::Member { name, .. } => names.push(name.clone()),
+        visit_stmt(statement, &mut |expr| match &expr.kind {
+            ExprKind::Ident(name) | ExprKind::Member { name, .. } => names.push(name.clone()),
             _ => {}
         });
     }
@@ -4833,7 +4835,7 @@ fn lower_solve_settings(
                     cfl = Some(cfl_control(value, &solve.name)?.max_courant);
                 }
                 "sleep" => {
-                    if !matches!(value, Expr::Where(_)) {
+                    if !matches!(&value.kind, ExprKind::Where(_)) {
                         return Err(LowerError::new(
                             &solve.name,
                             "`sleep` must be a `where` guard (not supported otherwise yet)",
@@ -4846,9 +4848,9 @@ fn lower_solve_settings(
                 }
                 "target" => {
                     let recognized = matches!(
-                        value,
-                        Expr::Call { callee, .. }
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == "gpu_auto")
+                        &value.kind,
+                        ExprKind::Call { callee, .. }
+                            if matches!(&callee.kind, ExprKind::Ident(name) if name == "gpu_auto")
                     );
                     if !recognized {
                         return Err(LowerError::new(
@@ -4885,13 +4887,13 @@ fn surrogate_clause(
     via: &Expr,
     declaration: &str,
 ) -> Result<SurrogateClause, LowerError> {
-    let Expr::Call { callee, args } = via else {
+    let ExprKind::Call { callee, args } = &via.kind else {
         return Err(LowerError::new(
             declaration,
             "a `surrogate` clause must call `learned_operator(...)`",
         ));
     };
-    let Expr::Ident(name) = callee.as_ref() else {
+    let ExprKind::Ident(name) = &callee.kind else {
         return Err(LowerError::new(
             declaration,
             "`surrogate` must call a named operator constructor",
@@ -4908,8 +4910,8 @@ fn surrogate_clause(
     for argument in args {
         match argument {
             Argument::Named { name, value } if name == "error_bound" => {
-                let magnitude = number(value).or_else(|| match value {
-                    Expr::Quantity { value, .. } => number(value),
+                let magnitude = number(value).or_else(|| match &value.kind {
+                    ExprKind::Quantity { value, .. } => number(value),
                     _ => None,
                 });
                 let bound = magnitude.ok_or_else(|| {
@@ -4924,7 +4926,7 @@ fn surrogate_clause(
                 error_bound = Some(bound);
             }
             Argument::Named { name, value } if name == "enforce_conservation" => {
-                let Expr::Bool(flag) = value else {
+                let ExprKind::Bool(flag) = &value.kind else {
                     return Err(LowerError::new(
                         declaration,
                         "`enforce_conservation` must be `true` or `false`",
@@ -4961,13 +4963,13 @@ fn surrogate_clause(
 }
 
 fn cfl_control(value: &Expr, declaration: &str) -> Result<CflControl, LowerError> {
-    let Expr::Call { callee, args } = value else {
+    let ExprKind::Call { callee, args } = &value.kind else {
         return Err(LowerError::new(
             declaration,
             "`timestep` must be a `local_cfl(max_courant: …)` call",
         ));
     };
-    let Expr::Ident(name) = callee.as_ref() else {
+    let ExprKind::Ident(name) = &callee.kind else {
         return Err(LowerError::new(
             declaration,
             "`timestep` must call a named timestep strategy",
@@ -5019,15 +5021,15 @@ fn quantity_in(
     declaration: &str,
     what: &str,
 ) -> Result<f64, LowerError> {
-    let (magnitude, unit_text) = match expr {
-        Expr::Quantity { value, unit } => (
+    let (magnitude, unit_text) = match &expr.kind {
+        ExprKind::Quantity { value, unit } => (
             number(value).ok_or_else(|| {
                 LowerError::new(declaration, format!("{what} must be a numeric quantity"))
             })?,
             unit.text.clone(),
         ),
-        other => {
-            let magnitude = number(other).ok_or_else(|| {
+        _ => {
+            let magnitude = number(expr).ok_or_else(|| {
                 LowerError::new(declaration, format!("{what} must be a numeric quantity"))
             })?;
             let unit_text = default_unit
@@ -5081,9 +5083,9 @@ fn length_in(
 }
 
 fn point_in(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 2], LowerError> {
-    let (items, unit) = match expr {
-        Expr::Quantity { value, unit } => match value.as_ref() {
-            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+    let (items, unit) = match &expr.kind {
+        ExprKind::Quantity { value, unit } => match &value.kind {
+            ExprKind::Tuple(items) => (items, Some(unit.text.as_str())),
             _ => {
                 return Err(LowerError::new(
                     declaration,
@@ -5091,7 +5093,7 @@ fn point_in(expr: &Expr, declaration: &str, what: &str) -> Result<[f64; 2], Lowe
                 ));
             }
         },
-        Expr::Tuple(items) => (items, None),
+        ExprKind::Tuple(items) => (items, None),
         _ => {
             return Err(LowerError::new(
                 declaration,
@@ -5119,9 +5121,9 @@ fn vector_in(
     declaration: &str,
     what: &str,
 ) -> Result<[f64; 2], LowerError> {
-    let (items, unit) = match expr {
-        Expr::Quantity { value, unit } => match value.as_ref() {
-            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+    let (items, unit) = match &expr.kind {
+        ExprKind::Quantity { value, unit } => match &value.kind {
+            ExprKind::Tuple(items) => (items, Some(unit.text.as_str())),
             _ => {
                 return Err(LowerError::new(
                     declaration,
@@ -5129,7 +5131,7 @@ fn vector_in(
                 ));
             }
         },
-        Expr::Tuple(items) => (items, default_unit),
+        ExprKind::Tuple(items) => (items, default_unit),
         _ => {
             return Err(LowerError::new(
                 declaration,
@@ -5156,9 +5158,9 @@ fn vector3_in(
     declaration: &str,
     what: &str,
 ) -> Result<[f64; 3], LowerError> {
-    let (items, unit) = match expr {
-        Expr::Quantity { value, unit } => match value.as_ref() {
-            Expr::Tuple(items) => (items, Some(unit.text.as_str())),
+    let (items, unit) = match &expr.kind {
+        ExprKind::Quantity { value, unit } => match &value.kind {
+            ExprKind::Tuple(items) => (items, Some(unit.text.as_str())),
             _ => {
                 return Err(LowerError::new(
                     declaration,
@@ -5166,7 +5168,7 @@ fn vector3_in(
                 ));
             }
         },
-        Expr::Tuple(items) => (items, default_unit),
+        ExprKind::Tuple(items) => (items, default_unit),
         _ => {
             return Err(LowerError::new(
                 declaration,
@@ -5188,11 +5190,11 @@ fn vector3_in(
 }
 
 fn range_endpoints(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary {
+    let ExprKind::Binary {
         op: BinOp::Range,
         lhs,
         rhs,
-    } = expr
+    } = &expr.kind
     else {
         return None;
     };
@@ -5200,13 +5202,13 @@ fn range_endpoints(expr: &Expr) -> Option<(&Expr, &Expr)> {
 }
 
 fn number(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => Some(-number(expr)?),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => number(expr),
@@ -5230,19 +5232,19 @@ fn visit_stmt(statement: &Stmt, visit: &mut impl FnMut(&Expr)) {
 
 fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
     visit(expr);
-    match expr {
-        Expr::Tuple(items) => {
+    match &expr.kind {
+        ExprKind::Tuple(items) => {
             for item in items {
                 visit_expr(item, visit);
             }
         }
-        Expr::Quantity { value, .. } => visit_expr(value, visit),
-        Expr::Unary { expr, .. } => visit_expr(expr, visit),
-        Expr::Binary { lhs, rhs, .. } => {
+        ExprKind::Quantity { value, .. } => visit_expr(value, visit),
+        ExprKind::Unary { expr, .. } => visit_expr(expr, visit),
+        ExprKind::Binary { lhs, rhs, .. } => {
             visit_expr(lhs, visit);
             visit_expr(rhs, visit);
         }
-        Expr::Call { callee, args } => {
+        ExprKind::Call { callee, args } => {
             visit_expr(callee, visit);
             for argument in args {
                 match argument {
@@ -5251,28 +5253,32 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
                 }
             }
         }
-        Expr::Member { base, .. } | Expr::Restrict { base, .. } => visit_expr(base, visit),
-        Expr::Index { base, index } => {
+        ExprKind::Member { base, .. } | ExprKind::Restrict { base, .. } => visit_expr(base, visit),
+        ExprKind::Index { base, index } => {
             visit_expr(base, visit);
             visit_expr(index, visit);
         }
-        Expr::Grad(inner)
-        | Expr::Divergence(inner)
-        | Expr::Curl(inner)
-        | Expr::MaterialDerivative(inner)
-        | Expr::FrameConversion { expr: inner, .. }
-        | Expr::Abs(inner)
-        | Expr::Where(inner) => visit_expr(inner, visit),
-        Expr::Partial { expr, .. } => visit_expr(expr, visit),
-        Expr::Integral { integrand, .. } => visit_expr(integrand, visit),
-        Expr::InterpolatedString(parts) => {
+        ExprKind::Grad(inner)
+        | ExprKind::Divergence(inner)
+        | ExprKind::Curl(inner)
+        | ExprKind::MaterialDerivative(inner)
+        | ExprKind::FrameConversion { expr: inner, .. }
+        | ExprKind::Abs(inner)
+        | ExprKind::Where(inner) => visit_expr(inner, visit),
+        ExprKind::Partial { expr, .. } => visit_expr(expr, visit),
+        ExprKind::Integral { integrand, .. } => visit_expr(integrand, visit),
+        ExprKind::InterpolatedString(parts) => {
             for part in parts {
                 if let StringPart::Expr(expr) = part {
                     visit_expr(expr, visit);
                 }
             }
         }
-        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::GradOp => {}
     }
 }
 
@@ -5291,10 +5297,10 @@ fn references_name(law: &Law, name: &str) -> bool {
     let mut found = false;
     for statement in &law.body {
         visit_stmt(statement, &mut |expr| {
-            if let Expr::Ident(candidate)
-            | Expr::Member {
+            if let ExprKind::Ident(candidate)
+            | ExprKind::Member {
                 name: candidate, ..
-            } = expr
+            } = &expr.kind
                 && candidate == name
             {
                 found = true;
@@ -5305,14 +5311,14 @@ fn references_name(law: &Law, name: &str) -> bool {
 }
 
 fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {
-    match expr {
-        Expr::Partial { var, expr } if var == "t" => {
-            if let Expr::Ident(name) = expr.as_ref() {
+    match &expr.kind {
+        ExprKind::Partial { var, expr } if var == "t" => {
+            if let ExprKind::Ident(name) = &expr.kind {
                 found.push(name.clone());
             }
         }
-        Expr::MaterialDerivative(inner) => {
-            if let Expr::Ident(name) = inner.as_ref() {
+        ExprKind::MaterialDerivative(inner) => {
+            if let ExprKind::Ident(name) = &inner.kind {
                 found.push(name.clone());
             }
         }

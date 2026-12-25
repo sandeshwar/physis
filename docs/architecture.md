@@ -74,8 +74,9 @@ with a byte `Span`. The four modules split the work:
 | `format.rs` | Canonical printer used by `physis fmt` and the docs round-trip test |
 
 Two properties matter for everything downstream. The AST keeps names, structure
-and declaration/statement source spans, so semantic diagnostics can point at the
-offending statement or declaration; `PartialEq` ignores spans so structural
+and declaration, statement, binding and expression source spans, so semantic
+diagnostics can point at the offending expression, statement or declaration;
+`PartialEq` ignores spans so structural
 round-trips still compare the tree. And the parser accepts more than the runtime executes: `capillary_o2.phys`
 parses and checks (`ok: 8 items`) even though its `SoftVolume3D` domains are
 not runnable (its `surrogate` solve clause is accepted, with an FVM fallback

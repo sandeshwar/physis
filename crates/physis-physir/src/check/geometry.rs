@@ -7,7 +7,7 @@
 //! into an SI box and reports the arity or unit mistake when it is malformed.
 
 use physis_core::{Base, Dimension, Unit, parse_unit};
-use physis_syntax::ast::{Argument, BinOp, Binding, Body, Domain, Expr, Member, UnaryOp};
+use physis_syntax::ast::{Argument, BinOp, Binding, Body, Domain, Expr, ExprKind, Member, UnaryOp};
 
 /// The spatial dimension a geometry type denotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,9 +160,9 @@ pub(crate) fn parse_box(
     space: Space,
     coordinate: &Unit,
 ) -> Result<DomainBox, BoxError> {
-    let items = match value {
-        Expr::Tuple(items) => items.iter().collect::<Vec<_>>(),
-        other => vec![other],
+    let items = match &value.kind {
+        ExprKind::Tuple(items) => items.iter().collect::<Vec<_>>(),
+        _ => vec![value],
     };
     let expected = space.components();
     if items.len() != expected {
@@ -176,11 +176,11 @@ pub(crate) fn parse_box(
     let mut lo = Vec::with_capacity(expected);
     let mut hi = Vec::with_capacity(expected);
     for item in items {
-        let Expr::Binary {
+        let ExprKind::Binary {
             op: BinOp::Range,
             lhs,
             rhs,
-        } = item
+        } = &item.kind
         else {
             return Err(BoxError::NotRange);
         };
@@ -215,22 +215,22 @@ pub(crate) fn parse_box(
 
 /// One endpoint of one box range, with the dimension it carries.
 fn endpoint(expr: &Expr, coordinate: &Unit) -> Result<(Dimension, f64), BoxError> {
-    match expr {
-        Expr::Number(text) => Ok((*coordinate.dimension(), number(text)? * coordinate.scale())),
-        Expr::Quantity { value, unit } => {
+    match &expr.kind {
+        ExprKind::Number(text) => Ok((*coordinate.dimension(), number(text)? * coordinate.scale())),
+        ExprKind::Quantity { value, unit } => {
             let unit =
                 parse_unit(&unit.text).map_err(|_| BoxError::UnknownUnit(unit.text.clone()))?;
             let value = numeric_value(value).ok_or(BoxError::NotRange)?;
             Ok((*unit.dimension(), value * unit.scale()))
         }
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => {
             let (dimension, value) = endpoint(expr, coordinate)?;
             Ok((dimension, -value))
         }
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => endpoint(expr, coordinate),
@@ -240,10 +240,10 @@ fn endpoint(expr: &Expr, coordinate: &Unit) -> Result<(Dimension, f64), BoxError
 
 /// The shape call of a body, as `(name, arguments)`.
 pub(crate) fn body_shape(body: &Body) -> Option<(&str, &[Argument])> {
-    let Expr::Call { callee, args } = body_property(body, "shape")? else {
+    let ExprKind::Call { callee, args } = &body_property(body, "shape")?.kind else {
         return None;
     };
-    let Expr::Ident(name) = callee.as_ref() else {
+    let ExprKind::Ident(name) = &callee.kind else {
         return None;
     };
     Some((name.as_str(), args.as_slice()))
@@ -269,8 +269,8 @@ pub(crate) fn named_argument<'a>(args: &'a [Argument], name: &str) -> Option<&'a
 
 /// A scalar length in metres.
 pub(crate) fn length_value(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Quantity { value, unit } => {
+    match &expr.kind {
+        ExprKind::Quantity { value, unit } => {
             let unit = parse_unit(&unit.text).ok()?;
             if !is_length(unit.dimension()) {
                 return None;
@@ -284,9 +284,9 @@ pub(crate) fn length_value(expr: &Expr) -> Option<f64> {
 
 /// A position vector in metres.
 pub(crate) fn length_components(expr: &Expr) -> Option<Vec<f64>> {
-    match expr {
-        Expr::Quantity { value, unit } if matches!(value.as_ref(), Expr::Tuple(_)) => {
-            let Expr::Tuple(items) = value.as_ref() else {
+    match &expr.kind {
+        ExprKind::Quantity { value, unit } if matches!(&value.kind, ExprKind::Tuple(_)) => {
+            let ExprKind::Tuple(items) = &value.kind else {
                 return None;
             };
             let unit = parse_unit(&unit.text).ok()?;
@@ -295,7 +295,7 @@ pub(crate) fn length_components(expr: &Expr) -> Option<Vec<f64>> {
             }
             components(items, unit.scale())
         }
-        Expr::Tuple(items) => components(items, 1.0),
+        ExprKind::Tuple(items) => components(items, 1.0),
         _ => None,
     }
 }
@@ -316,13 +316,13 @@ fn number(text: &str) -> Result<f64, BoxError> {
 }
 
 fn numeric_value(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => numeric_value(expr).map(|value| -value),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => numeric_value(expr),
