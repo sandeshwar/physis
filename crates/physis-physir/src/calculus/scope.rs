@@ -7,9 +7,8 @@
 //! checker can translate any law of a file without hand-writing the table.
 //!
 //! Translation never panics: every construct it cannot type becomes a
-//! [`Diagnostic`]. The AST keeps no spans (see `physis_syntax::ast`), so those
-//! diagnostics carry an empty span and name the offending construct in their
-//! message instead.
+//! [`Diagnostic`]. Expressions do not carry spans, so translation diagnostics
+//! fill in the span of the enclosing statement or field declaration.
 
 use std::collections::BTreeMap;
 
@@ -200,7 +199,12 @@ impl Scope {
                     );
                 }
             }
-            Err(error) => diagnostics.push(error),
+            Err(mut error) => {
+                if error.span.start == error.span.end {
+                    error.span = field.span;
+                }
+                diagnostics.push(error);
+            }
         }
     }
 
@@ -275,8 +279,11 @@ impl Scope {
         let mut equations = Vec::new();
         let mut diagnostics = Vec::new();
         for stmt in &law.body {
+            let before = diagnostics.len();
             match stmt {
-                Stmt::Let { name, ty, value } => match scope.translate(value) {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => match scope.translate(value) {
                     Ok(term) => {
                         if let Some(ty) = ty {
                             check_annotation(name, ty, &term, &mut diagnostics);
@@ -285,16 +292,23 @@ impl Scope {
                     }
                     Err(error) => diagnostics.push(error),
                 },
-                Stmt::Equation { lhs, rhs } => match (scope.translate(lhs), scope.translate(rhs)) {
-                    (Ok(lhs), Ok(rhs)) => equations.push(Equation { lhs, rhs }),
-                    (Ok(_), Err(error)) | (Err(error), _) => diagnostics.push(error),
-                },
+                Stmt::Equation { lhs, rhs, .. } => {
+                    match (scope.translate(lhs), scope.translate(rhs)) {
+                        (Ok(lhs), Ok(rhs)) => equations.push(Equation { lhs, rhs }),
+                        (Ok(_), Err(error)) | (Err(error), _) => diagnostics.push(error),
+                    }
+                }
                 Stmt::Assign { op, value, .. } => {
                     if let AssignOp::Set = op
                         && let Err(error) = scope.translate(value)
                     {
                         diagnostics.push(error);
                     }
+                }
+            }
+            for diagnostic in &mut diagnostics[before..] {
+                if diagnostic.span.start == diagnostic.span.end {
+                    diagnostic.span = stmt.span();
                 }
             }
         }

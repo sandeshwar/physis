@@ -97,9 +97,10 @@ column; the column counts Unicode scalar values, not bytes. The parser records
 an error and resynchronises at the next top-level declaration keyword, so one
 run reports as many independent syntax mistakes as it can find.
 
-Semantic diagnostics are `path: error: Declaration: message` or
-`path: warning: Declaration: message`. They name the declaration rather than a
-source span because the AST does not retain spans. They report:
+Semantic diagnostics use the same `path:line:column: error: Declaration: message`
+or `path:line:column: warning: Declaration: message` form. The span points at the
+offending statement when one can be identified, and otherwise at the declaration
+header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
 - unparseable units and dimensionally unbalanced equations, `let` annotations
@@ -124,7 +125,7 @@ field T : Scalar<furlong> @Cell over Tank = 1<furlong>
 
 ```text
 $ ./target/debug/physis check unit-space.phys
-unit-space.phys: error: T: field `T` has an unparseable unit `furlong`
+unit-space.phys:2:1: error: T: field `T` has an unparseable unit `furlong`
 ```
 
 Unit text is stored verbatim in `Dimension` / `TypeRef` / `FieldType`, but the
@@ -352,7 +353,7 @@ because `∂/∂t` is applied to `T_s`, a field of the Lagrangian body `Sphere`.
 
 ```text
 $ ./target/debug/physis check frames.phys
-frames.phys: error: Frames: frame error in an equation
+frames.phys:8:5: error: Frames: frame error in an equation
 ```
 
 There is no way to declare an explicitly Lagrangian free field, no frame
@@ -683,7 +684,7 @@ body Block : SoftBody {
 ```
 
 ```text
-diag/block.phys: error: Block: `SoftBody` body `Block` needs a material argument, as in `SoftBody<Steel>`
+diag/block.phys:1:1: error: Block: `SoftBody` body `Block` needs a material argument, as in `SoftBody<Steel>`
 ```
 
 Omitting the shape fails the same way:
@@ -695,7 +696,7 @@ body Block : SoftBody<Steel> {
 ```
 
 ```text
-diag/block.phys: error: Block: `SoftBody` body `Block` needs a `shape` property, as in `shape: Box2D(size: …)`
+diag/block.phys:1:1: error: Block: `SoftBody` body `Block` needs a `shape` property, as in `shape: Box2D(size: …)`
 ```
 
 A material argument that names an undeclared material reports
@@ -896,9 +897,6 @@ checker, `physis run`, the CPU finite-volume solver, the Metal stencil backend
 and the reaction bridge all exist now; what follows is what they still do not
 cover.
 
-- **Source spans in semantic diagnostics.** Syntax errors carry line and column;
-  checker diagnostics name only the declaration. The AST drops spans, so a
-  dimension error in a law cannot point at the offending term.
 - **Full semantic checking of every declaration.** Domains are checked for
   known embedding and attribute parameters, not for geometry. Pop
   declarations and body properties are indexed, but only their fields are

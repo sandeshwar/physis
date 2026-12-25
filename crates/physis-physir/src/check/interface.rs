@@ -17,13 +17,14 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
     check_domain_set(world, &couple.name, &couple.on, &mut diagnostics);
     let mut scope = world.scope.clone();
     for stmt in &couple.body {
+        let before = diagnostics.len();
         match stmt {
             Stmt::Let { name, value, .. } => {
                 if let Ok(term) = scope.translate(value) {
                     scope.define(name.clone(), term.statics());
                 }
             }
-            Stmt::Equation { lhs, rhs } => {
+            Stmt::Equation { lhs, rhs, .. } => {
                 for base in restricted_variables([lhs, rhs]) {
                     check_boundary_variable(&scope, &couple.name, base, &mut diagnostics);
                 }
@@ -45,6 +46,9 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                 }
             }
             Stmt::Assign { .. } => {}
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            diagnostic.fill_span(stmt.span());
         }
     }
     diagnostics

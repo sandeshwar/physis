@@ -239,6 +239,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_domain(&mut self) -> Result<Domain, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("domain")?;
         let name = self.expect_ident("a domain name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
@@ -254,6 +255,7 @@ impl<'a> Parser<'a> {
             ty,
             embedded_in,
             attributes,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
@@ -276,21 +278,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_material(&mut self) -> Result<Material, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("material")?;
         let name = self.expect_ident("a material name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         let entries = self.parse_bindings()?;
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(Material { name, entries })
+        Ok(Material {
+            name,
+            entries,
+            span: Span::new(start, self.last_span.end),
+        })
     }
 
     fn parse_bindings(&mut self) -> Result<Vec<Binding>, ParseError> {
         let mut entries = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let start = self.peek().span.start;
             let name = self.expect_ident("a field name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let value = self.parse_expr()?;
-            entries.push(Binding { name, value });
+            entries.push(Binding {
+                name,
+                value,
+                span: Span::new(start, self.last_span.end),
+            });
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
         }
@@ -298,6 +310,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_species(&mut self) -> Result<Species, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("species")?;
         let name = self.expect_ident("a species name")?;
         let mut relation = None;
@@ -321,15 +334,17 @@ impl<'a> Parser<'a> {
             relation,
             domain,
             entries,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
     fn parse_field(&mut self) -> Result<Field, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("field")?;
-        self.parse_field_body()
+        self.parse_field_body(start)
     }
 
-    fn parse_field_body(&mut self) -> Result<Field, ParseError> {
+    fn parse_field_body(&mut self, start: usize) -> Result<Field, ParseError> {
         let name = self.expect_ident("a field name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
         let ty = self.parse_field_type()?;
@@ -348,6 +363,7 @@ impl<'a> Parser<'a> {
             ty,
             over,
             init,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
@@ -377,6 +393,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_body(&mut self) -> Result<Body, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("body")?;
         let name = self.expect_ident("a body name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
@@ -384,10 +401,16 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let entries = self.parse_members()?;
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(Body { name, ty, entries })
+        Ok(Body {
+            name,
+            ty,
+            entries,
+            span: Span::new(start, self.last_span.end),
+        })
     }
 
     fn parse_population(&mut self) -> Result<Population, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("population")?;
         let name = self.expect_ident("a population name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
@@ -409,6 +432,7 @@ impl<'a> Parser<'a> {
             ty,
             over,
             entries,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
@@ -418,10 +442,15 @@ impl<'a> Parser<'a> {
             if self.check_word("field") {
                 entries.push(Member::Field(self.parse_field()?));
             } else {
+                let start = self.peek().span.start;
                 let name = self.expect_ident("a property name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
-                entries.push(Member::Property(Binding { name, value }));
+                entries.push(Member::Property(Binding {
+                    name,
+                    value,
+                    span: Span::new(start, self.last_span.end),
+                }));
             }
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
@@ -430,6 +459,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_law(&mut self) -> Result<Law, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("law")?;
         let name = self.expect_ident("a law name")?;
         let params = self.parse_params()?;
@@ -452,6 +482,7 @@ impl<'a> Parser<'a> {
             over,
             conserves,
             body,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
@@ -501,6 +532,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+        let start = self.peek().span.start;
         if self.eat_word("let") {
             let name = self.expect_ident("a binding name")?;
             let ty = if self.eat(&TokenKind::Colon) {
@@ -510,7 +542,12 @@ impl<'a> Parser<'a> {
             };
             self.expect(&TokenKind::Eq, "`=`")?;
             let value = self.parse_expr()?;
-            return Ok(Stmt::Let { name, ty, value });
+            return Ok(Stmt::Let {
+                name,
+                ty,
+                value,
+                span: Span::new(start, self.last_span.end),
+            });
         }
 
         let lhs = self.parse_expr_bp(P_CMP + 1)?;
@@ -518,7 +555,11 @@ impl<'a> Parser<'a> {
             TokenKind::EqEq | TokenKind::Equiv => {
                 self.bump();
                 let rhs = self.parse_expr()?;
-                Ok(Stmt::Equation { lhs, rhs })
+                Ok(Stmt::Equation {
+                    lhs,
+                    rhs,
+                    span: Span::new(start, self.last_span.end),
+                })
             }
             TokenKind::Eq => {
                 self.bump();
@@ -527,6 +568,7 @@ impl<'a> Parser<'a> {
                     target: lhs,
                     op: AssignOp::Set,
                     value,
+                    span: Span::new(start, self.last_span.end),
                 })
             }
             TokenKind::PlusEq => {
@@ -536,6 +578,7 @@ impl<'a> Parser<'a> {
                     target: lhs,
                     op: AssignOp::Add,
                     value,
+                    span: Span::new(start, self.last_span.end),
                 })
             }
             TokenKind::MinusEq => {
@@ -545,6 +588,7 @@ impl<'a> Parser<'a> {
                     target: lhs,
                     op: AssignOp::Sub,
                     value,
+                    span: Span::new(start, self.last_span.end),
                 })
             }
             _ => Err(self.error_here("expected `==` or an assignment")),
@@ -552,6 +596,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_reaction(&mut self) -> Result<Reaction, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("reaction")?;
         let name = self.expect_ident("a reaction name")?;
         let over = if self.eat_word("over") {
@@ -575,6 +620,7 @@ impl<'a> Parser<'a> {
             reactants,
             products,
             entries,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
@@ -607,6 +653,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_couple(&mut self) -> Result<Couple, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("couple")?;
         let name = self.expect_ident("a coupling name")?;
         self.expect_word("on")?;
@@ -621,10 +668,12 @@ impl<'a> Parser<'a> {
             surface,
             on,
             body,
+            span: Span::new(start, self.last_span.end),
         })
     }
 
     fn parse_solve(&mut self) -> Result<Solve, ParseError> {
+        let start = self.peek().span.start;
         self.expect_word("solve")?;
         let name = self.expect_ident("a solve block name")?;
         self.expect_word("for")?;
@@ -641,6 +690,7 @@ impl<'a> Parser<'a> {
             name,
             horizon,
             clauses,
+            span: Span::new(start, self.last_span.end),
         })
     }
 

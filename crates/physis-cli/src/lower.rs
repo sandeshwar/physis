@@ -4599,7 +4599,7 @@ fn number(expr: &Expr) -> Option<f64> {
 fn visit_stmt(statement: &Stmt, visit: &mut impl FnMut(&Expr)) {
     match statement {
         Stmt::Let { value, .. } => visit_expr(value, visit),
-        Stmt::Equation { lhs, rhs } => {
+        Stmt::Equation { lhs, rhs, .. } => {
             visit_expr(lhs, visit);
             visit_expr(rhs, visit);
         }

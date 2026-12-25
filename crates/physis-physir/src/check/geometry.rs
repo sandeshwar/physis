@@ -252,7 +252,9 @@ pub(crate) fn body_shape(body: &Body) -> Option<(&str, &[Argument])> {
 /// The value of one named property in a body block.
 pub(crate) fn body_property<'a>(body: &'a Body, name: &str) -> Option<&'a Expr> {
     body.entries.iter().find_map(|entry| match entry {
-        Member::Property(Binding { name: found, value }) if found == name => Some(value),
+        Member::Property(Binding {
+            name: found, value, ..
+        }) if found == name => Some(value),
         _ => None,
     })
 }
