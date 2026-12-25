@@ -7,8 +7,8 @@
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
     Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member,
-    Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
-    StringPart, TypeRef, UnaryOp,
+    Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt,
+    StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};

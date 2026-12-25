@@ -649,6 +649,31 @@ register back once per interval. The same run reports
 conservation numbers. The 2D adaptive schedule stays on the CPU and prints a
 note when the GPU is requested.
 
+### The language-feature conduction example
+
+`examples/thermal_phases_2d.phys` lowers through the same `lower_thermal`
+conduction path as `conduction_2d.phys`, making it a compact end-to-end check of
+the newer language surface: user-defined functions, material `phase` blocks and
+phase references, string interpolation in a phase title, explicit field frames,
+`eulerian(...)` / `lagrangian(...)` conversions, `v[i]` indexing, `%` modulo
+and member assignment. The phase bindings and functions stay advisory to the
+solver; the piecewise conductivity and heat capacity still come from the
+material's flat bindings. Its stable lines are:
+
+<!-- architecture-phases-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15539664715544 K
+```
+
 ### The 3D spatial reaction run
 
 `execute_reaction_spatial3d` runs `physis_reaction::spatial3d::SpatialSsa3` on
@@ -1322,6 +1347,8 @@ $ ./target/debug/physis check examples/tissue_oxygen_3d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
 ok: 4 items
+$ ./target/debug/physis check examples/thermal_phases_2d.phys
+ok: 12 items
 ```
 
 The 3D conduction run:

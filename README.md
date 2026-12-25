@@ -9,7 +9,7 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers eight reference examples
+semantically checks a module, and `physis run` lowers nine reference examples
 onto the finite-volume, spatial-reaction and material-point solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
@@ -47,7 +47,7 @@ which is CPU-only. Only the 3D `SoftVolume3D` example
 
 ## Status
 
-- `physis check` accepts all nine reference examples:
+- `physis check` accepts all ten reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
@@ -55,8 +55,9 @@ which is CPU-only. Only the 3D `SoftVolume3D` example
   `examples/conduction_2d.phys` (`ok: 10 items`),
   `examples/soft_block_2d.phys` (`ok: 4 items`),
   `examples/tissue_oxygen_3d.phys` (`ok: 9 items`),
-  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`) and
-  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`). It checks names, units,
+  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`),
+  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`) and
+  `examples/thermal_phases_2d.phys` (`ok: 12 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -195,6 +196,28 @@ water mean temperature: 293.15009736380557 K
   (`backend: cpu (upscale runtime)`), reporting the coupling rounds, steps,
   created and retired patches, and the zoomed and coarse-only L2 errors against
   the fine reference. Other lowerings reject the flags with exit code `2`.
+- `physis run examples/thermal_phases_2d.phys --backend cpu` lowers the
+  language-feature conduction module to the same 128×128 conduction path: 3
+  steps over 5.0 simulated seconds with zero relative mass and energy drift,
+  ending at 598.1600054702662 K in the sphere and 293.15539664715544 K in the
+  water. The module exercises user-defined functions (including `%`), material
+  `phase` blocks and `m.Solid.rho`-style phase references, an interpolated
+  phase title, explicit field frames, a `eulerian(...)` conversion, `v[0]`
+  indexing and member assignment. Its stable lines are:
+
+<!-- readme-phases-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15539664715544 K
+```
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
   block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
@@ -436,7 +459,7 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the nine reference programs and the C
+- [Examples](examples/README.md): the ten reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
@@ -447,7 +470,7 @@ does not retain spans.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all nine example programs, and the documented check/run output
+documentation, all ten example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.

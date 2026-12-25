@@ -52,6 +52,8 @@ $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
 ok: 4 items
 $ ./target/debug/physis check examples/soft_block_fluid_3d.phys
 ok: 5 items
+$ ./target/debug/physis check examples/thermal_phases_2d.phys
+ok: 12 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -502,6 +504,34 @@ lowerings reject it with exit code `2`. On the 3D conduction lowering, adding
 (`backend: gpu (metal) (amr)`) while the split and merge decisions stay on the
 host; the 2D adaptive schedule remains CPU-only and prints a note.
 
+### Run the language-feature conduction example
+
+```sh
+./target/debug/physis run examples/thermal_phases_2d.phys --backend cpu
+```
+
+`thermal_phases_2d.phys` is the hot-steel disk reduced to 2D conduction, written
+with the newer declaration surface: user-defined functions, material `phase`
+blocks and phase references such as `m.Solid.rho`, an interpolated phase title,
+explicit `[frame: eulerian]` / `[frame: lagrangian]` fields, a `eulerian(...)`
+frame conversion, `v[0]` vector indexing, `%` modulo and member assignment. It
+lowers to the same 128×128 conduction path as `conduction_2d.phys`. Its stable
+lines are:
+
+<!-- quickstart-phases-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15539664715544 K
+```
+
 ### Run the tiled conduction example
 
 ```sh
@@ -736,7 +766,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the nine reference programs and the C
+- [Examples](../examples/README.md) for the ten reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the seven lowered paths,
   the 3D parity map and what is not wired yet.

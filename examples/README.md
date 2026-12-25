@@ -1,6 +1,6 @@
 # Physis examples
 
-Nine complete `.phys` programs, plus a C embedding example. Eight programs run
+Ten complete `.phys` programs, plus a C embedding example. Nine programs run
 end to end through `physis run`; the 3D `SoftVolume3D` program and the
 embedding example only check.
 
@@ -11,6 +11,7 @@ embedding example only check.
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
 | `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU); coupled 3D with an explicit `--grid` | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense, `--tiles` or `--amr`) | a momentum-free thermal module, the same fluid-solid couple, and a tiled or adaptive brick run |
+| `thermal_phases_2d.phys` | — (language-feature conduction) | 2D conduction path (CPU) | user functions, material phases and phase references, a string title, explicit frames, a frame conversion, vector indexing, modulo and member assignment |
 | `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
 | `soft_bar_yield_3d.phys` | — (MPM plastic bar) | MPM path (CPU) | a `SoftBody<Steel>` bar pulled through its grips with J2 plasticity, lowering to 90 material points on a 9×9×16 grid |
 | `soft_block_fluid_3d.phys` | — (MPM fluid-coupled block) | MPM path (CPU) | a `SoftBody<Rubber>` block settling in water via `fluid: Water`, exchanging momentum with a 3D incompressible flow on a 20×20×24 grid |
@@ -40,6 +41,8 @@ $ cargo run --quiet -p physis-cli -- check examples/soft_bar_yield_3d.phys
 ok: 4 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_block_fluid_3d.phys
 ok: 5 items
+$ cargo run --quiet -p physis-cli -- check examples/thermal_phases_2d.phys
+ok: 12 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -306,6 +309,34 @@ amr register traffic: 0.0 (peak pending 0.0)
 
 Like tiling, the adaptive driver covers the 2D and 3D conduction lowerings and
 rejects coupled and reaction modules with exit code `2`.
+
+The language-feature conduction run:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/thermal_phases_2d.phys --backend cpu
+```
+
+`thermal_phases_2d.phys` keeps the 2D conjugate conduction physics of
+`conduction_2d.phys` and exercises the newer declaration surface: a pair of
+user-defined functions (including a `%` rate helper), material `phase` blocks
+with `m.Solid.rho`-style references, an interpolated phase title, explicit
+`[frame: eulerian]` / `[frame: lagrangian]` fields, a `eulerian(...)` frame
+conversion, `v[0]` vector indexing, and member assignment in the laws and
+couple. Its stable lines are:
+
+<!-- examples-phases-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15539664715544 K
+```
 
 The reaction report has no `backend:` line on the host path. A `--backend gpu`
 request below 65,536 cells adds a note saying diffusion stays on the host; at
