@@ -66,6 +66,18 @@ pub enum DiagnosticKind {
         /// The flux dimensions that were found instead.
         found: Vec<Dimension>,
     },
+    /// A `conserves` clause has its flux divergence with the same sign as the
+    /// conserved-density time derivative.
+    ConservationSign {
+        /// The claimed invariant.
+        quantity: String,
+    },
+    /// A `conserves` clause is balanced by a source or sink with no flux
+    /// divergence, so it is not a strict conservation law.
+    ConservationSource {
+        /// The claimed invariant.
+        quantity: String,
+    },
     /// A conservation claim the checker has no dimension table for.
     UnknownConservation {
         /// The claimed invariant.

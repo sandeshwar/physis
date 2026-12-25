@@ -776,13 +776,3 @@ pub(crate) fn divergences(equations: &[Equation]) -> Vec<crate::calculus::Diverg
         })
         .collect()
 }
-
-/// Re-exported for the conservation check: whether any subterm is a time
-/// derivative.
-pub(crate) fn has_time_derivative(term: &Term) -> bool {
-    matches!(
-        term.kind(),
-        crate::calculus::TermKind::Partial { .. }
-            | crate::calculus::TermKind::MaterialDerivative(_)
-    ) || term.kind().children().into_iter().any(has_time_derivative)
-}
