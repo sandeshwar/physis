@@ -17,6 +17,7 @@
 //! tooling.
 
 mod balance;
+mod bindings;
 mod conservation;
 mod geometry;
 mod interface;
@@ -154,6 +155,22 @@ pub enum DiagnosticKind {
         /// How many the attribute has.
         found: usize,
     },
+    /// A domain attribute has the wrong shape or an out-of-range value.
+    DomainAttribute {
+        /// The attribute name, e.g. `adaptive` or `inflow`.
+        attribute: String,
+        /// Why the value was rejected.
+        detail: String,
+    },
+    /// A material or species binding carries the wrong dimension.
+    BindingDimension {
+        /// The binding name.
+        binding: String,
+        /// The dimension its property requires.
+        expected: Dimension,
+        /// The dimension found on the value.
+        found: Dimension,
+    },
     /// A body shape call does not have one coordinate per space dimension.
     ShapeArity {
         /// The body whose shape is malformed.
@@ -264,8 +281,12 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             Item::Domain(domain) => {
                 diagnostics.extend(balance::check_domain(&world, domain));
             }
-            Item::Material(_) => {}
-            Item::Species(_) => {}
+            Item::Material(material) => {
+                diagnostics.extend(bindings::check_material(material));
+            }
+            Item::Species(species) => {
+                diagnostics.extend(bindings::check_species(species));
+            }
             Item::Field(field) => {
                 diagnostics.extend(balance::check_field(&world, &field.name, field));
             }

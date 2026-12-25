@@ -469,11 +469,14 @@ diag/domain.phys:1:13: error: expected `:`
 ```
 
 The parser does not validate the type name, the coordinate unit, the box, or the
-adaptive range. `physis check` resolves an `embedded_in` name and any parameter
-mentioned by an attribute, but not the geometry. `physis run` is stricter about
-the one domain it supports: it requires `Volume2D` with a parseable coordinate
-unit, a two-axis `box`, and an `adaptive` range, and rejects every other
-`domain` attribute or `embedded_in`.
+adaptive range. `physis check` resolves an `embedded_in` name and checks the
+known attributes: `box` needs one increasing length range per axis in the
+domain's coordinate unit, `adaptive` needs a positive, increasing length
+range, and `inflow` needs a positive velocity. Any other attribute is accepted
+but uninterpreted. `physis run` is stricter about the one domain it supports:
+it requires `Volume2D` with a parseable coordinate unit, a two-axis `box`, and
+an `adaptive` range, and rejects every other `domain` attribute or
+`embedded_in`.
 
 ### `material`
 
@@ -485,7 +488,11 @@ binding       = ident ":" expression ;
 
 A material is a flat list of named values. Each value is an arbitrary
 expression, normally a quantity. Separators are optional; the next `name:`
-starts the next binding.
+starts the next binding. `physis check` type-checks the known material
+properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` in
+`Pa*s`, `cp` in `J/(kg*K)`, `k` in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`,
+`E` in `Pa`, and `nu` dimensionless. Other binding names are accepted as
+arbitrary expressions.
 
 ```phys
 material Water {
@@ -539,8 +546,9 @@ declaration: a `formula` binding (a string or identifier, such as
 `formula: "C6H12O6"`) supplies atom counts, and a numeric `charge` binding
 supplies the elementary charge. A species without a formula is not in the
 checker's table, so a reaction that uses it gets an `unknown species` warning
-and skips atom balance for that side. Ordinary bindings such as `atoms: 2` are
-not interpreted.
+and skips atom balance for that side. The known species bindings are also
+typed: `D` is a diffusivity (`m²/s`) and `charge` and `atoms` are
+dimensionless; other binding names are accepted as arbitrary expressions.
 
 ### `field`
 
@@ -915,11 +923,11 @@ cover.
 - **Source spans in semantic diagnostics.** Syntax errors carry line and column;
   checker diagnostics name only the declaration. The AST drops spans, so a
   dimension error in a law cannot point at the offending term.
-- **Full semantic checking of every declaration.** Domains are checked for
-  known embedding and attribute parameters, not for geometry. Pop
-  declarations and body properties are indexed, but only their fields are
-  checked. Attributes, material binding values and solve settings are not a
-  typed semantic model.
+- **Full semantic checking of every declaration.** Domains check their known
+  attributes (`box`, `adaptive`, `inflow`) for shape, dimension and range, and
+  known material and species bindings are typed. Pop declarations and body
+  properties are indexed, but only their fields are checked; the remaining
+  declaration properties are not a typed semantic model.
 - **Unit coverage everywhere.** A unit is validated when an expression or field
   type is type-checked. Units in untyped positions, such as a domain type
   argument, escape `physis check`; `physis run` validates the coordinate unit of

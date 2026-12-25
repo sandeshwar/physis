@@ -34,6 +34,37 @@ law Turn over Tank { 1<rad> == 1<sr> }
 }
 
 #[test]
+fn every_example_program_checks_clean() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut paths: Vec<_> = std::fs::read_dir(&directory)
+        .expect("examples directory")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "phys")
+        })
+        .collect();
+    paths.sort();
+    assert!(
+        !paths.is_empty(),
+        "no examples found in {}",
+        directory.display()
+    );
+    for path in paths {
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let items = parse(&source)
+            .unwrap_or_else(|errors| panic!("{}: parse failed: {errors:#?}", path.display()));
+        let found = diagnose(&items);
+        assert!(
+            found.is_empty(),
+            "{}: the checker reported {found:#?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn every_prefix_of_the_examples_is_safe() {
     for source in [HOT_SPHERE, CAPILLARY] {
         for (end, ch) in source.char_indices() {

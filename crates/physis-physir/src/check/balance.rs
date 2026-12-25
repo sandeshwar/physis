@@ -43,6 +43,7 @@ pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnosti
             ));
         }
     }
+    diagnostics.extend(crate::check::bindings::check_domain_attributes(domain));
     check_domain_geometry(&domain.name, domain, &mut diagnostics);
     diagnostics
 }
@@ -85,6 +86,23 @@ fn check_domain_geometry(
                         found.dimension,
                         domain.ty.name,
                         coordinate.dimension()
+                    ),
+                ));
+            }
+            if found
+                .lo
+                .iter()
+                .zip(&found.hi)
+                .any(|(low, high)| high <= low)
+            {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::DomainAttribute {
+                        attribute: "box".to_string(),
+                        detail: "range endpoints must increase".to_string(),
+                    },
+                    format!(
+                        "the box of `{declaration}` must have increasing ranges, e.g. `0..2`"
                     ),
                 ));
             }
