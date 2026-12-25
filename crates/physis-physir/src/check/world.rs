@@ -135,7 +135,10 @@ impl World {
     fn declare_law_locals(&mut self, law: &Law) {
         let mut scope = self.scope.for_law(law);
         for stmt in &law.body {
-            let Stmt::Let { name, ty, value, .. } = stmt else {
+            let Stmt::Let {
+                name, ty, value, ..
+            } = stmt
+            else {
                 continue;
             };
             let statics = ty

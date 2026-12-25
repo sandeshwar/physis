@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use physis_discir::amr3d::AmrDomain3D;
 use physis_discir::flow::{
     FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
 };
@@ -18,21 +19,21 @@ use physis_discir::{
     Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
-    CoupledModel, CoupledModel3D, Device, DsTiledTransportSolver, DsTransportSolver,
-    DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc, MomentumBounds,
-    MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile, MomentumPredictor,
-    PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
-    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D,
-    TransportModel, TransportModel3D,
+    AmrBrick3D, CoupledModel, CoupledModel3D, Device, DsAmrTransport3D, DsTiledTransportSolver,
+    DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc,
+    MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile,
+    MomentumPredictor, PressureProjection, PressureProjection3D, ProjectionBounds,
+    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver,
+    StaggeredVelocity3D, TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
     FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
 };
 use crate::simulate::{
-    CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
-    TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
-    plume_profile3d,
+    Amr3dOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow,
+    Outcome, TiledGpuOutcome, amr3d_setup, clamp_coupled_dt3d, conservation_3d, mean_temperature3d,
+    phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -389,6 +390,89 @@ pub fn execute_tiled(
         sphere_mean,
         water_mean,
         elapsed: Duration::ZERO,
+    })
+}
+
+/// Advances the 3D adaptive conduction configuration on the device by at most
+/// `step_cap` coarse intervals, matching `simulate::execute_amr3d`.
+///
+/// The host keeps the octree and every split/merge decision (`adapt`), and
+/// hands each interval's brick layout to [`DsAmrTransport3D`]. The device runs
+/// the same level-by-level upwind sweep (and the same `dt / 2^level`
+/// subcycling) as the CPU patch, then the host reads the brick values and the
+/// coarse–fine register back before the next adaptation.
+///
+/// # Errors
+///
+/// Returns a message when the setup rejects the run, or a device setup, step
+/// or readback fails.
+pub fn execute_amr3d(
+    config: &Thermal3DConfig,
+    max_level: u8,
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<Amr3dOutcome, String> {
+    let setup = amr3d_setup(config, max_level, step_cap)?;
+    let temperature = &config.temperature;
+    let initial = |x: f64, y: f64, z: f64| {
+        let i = x.floor() as isize;
+        let j = y.floor() as isize;
+        let k = z.floor() as isize;
+        temperature.value(i, j, k)
+    };
+    let mut domain = AmrDomain3D::adaptive(setup.amr_config, initial)
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+    let report = domain.run_with(setup.intervals, |patch, dt, velocity| {
+        let keys: Vec<_> = patch.keys().into_iter().collect();
+        let mut payload: Vec<(u8, [u32; 3], Vec<f64>)> = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if let Some(brick) = patch.brick(*key) {
+                payload.push((brick.level(), brick.tile(), brick.values().to_vec()));
+            }
+        }
+        let views: Vec<AmrBrick3D<'_>> = payload
+            .iter()
+            .map(|(level, tile, values)| AmrBrick3D {
+                level: *level,
+                tile: *tile,
+                values: values.as_slice(),
+            })
+            .collect();
+        let registers = patch.register_entries();
+        let mut stepper = DsAmrTransport3D::new(device, patch.max_level(), &views, &registers)
+            .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
+        stepper
+            .advance(velocity, dt)
+            .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
+        let updated = stepper
+            .read_bricks()
+            .map_err(|error| format!("GPU adaptive readback failed: {error}"))?;
+        for (key, values) in keys.iter().zip(updated) {
+            if let Some(brick) = patch.brick_mut(*key) {
+                brick.values_mut().copy_from_slice(&values);
+            }
+        }
+        patch.replace_registers(&stepper.take_registers());
+        patch.add_register_traffic(stepper.register_traffic());
+        Ok(())
+    })?;
+    Ok(Amr3dOutcome {
+        report,
+        simulated_seconds: setup.intervals as f64 * setup.coarse_dt,
+        elapsed: Duration::ZERO,
+        bricks_xyz: [
+            setup.bricks[0] as usize,
+            setup.bricks[1] as usize,
+            setup.bricks[2] as usize,
+        ],
+        max_level,
+        coarse_dt: setup.coarse_dt,
+        diffusivity: setup.diffusivity,
+        capacity: setup.capacity,
+        backend: format!(
+            "gpu ({}) (amr)",
+            device.info().backend.to_string().to_lowercase()
+        ),
     })
 }
 
