@@ -17,16 +17,10 @@ conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
 can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
 the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
-<<<<<<< HEAD
 2D or 3D `--tiles` run steps its bricks on the device through
-`DsTiledTransportSolver` / `DsTiledTransportSolver3D`; `--amr` execution stays
-on the CPU. The
-=======
-2D `--tiles BX BY` run steps its bricks on the device through
-`DsTiledTransportSolver`, and a 3D `--amr` run steps its refined bricks on the
-device through `DsAmrTransport3D` while the split and merge decisions stay on
-the host; 3D tiled and 2D `--amr` execution stay on the CPU. The
->>>>>>> physis-amr3dgpu
+`DsTiledTransportSolver` / `DsTiledTransportSolver3D`; a 3D `--amr` run steps
+its refined bricks on the device through `DsAmrTransport3D` while the split
+and merge decisions stay on the host; 2D `--amr` execution stays on the CPU. The
 thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
@@ -400,18 +394,11 @@ projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps them on the host below with a note; the 3D
 spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
 `--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
-<<<<<<< HEAD
 brick decomposition; a 2D or 3D `--tiles` run with `--backend gpu` uses
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D` so the brick layout steps
-on the device, while `--amr` stays on the CPU with a note when the GPU is
-requested.
-=======
-brick decomposition; a 2D `--tiles BX BY` run with `--backend gpu` uses
-`DsTiledTransportSolver` so the brick layout steps on the device, and a 3D
-`--amr` run with `--backend gpu` uses `DsAmrTransport3D` so the refined bricks
-step on the device, while 3D `--tiles` and 2D `--amr` stay on the CPU with a
-note when the GPU is requested.
->>>>>>> physis-amr3dgpu
+on the device, and a 3D `--amr` run with `--backend gpu` uses
+`DsAmrTransport3D` so the refined bricks step on the device, while 2D `--amr`
+stays on the CPU with a note when the GPU is requested.
 Coupled and reaction runs are rejected with status `2`
 and a message naming the lowering. Inflow/outflow boundary conditions and MPM
 resampling remain library-level: the CLI lowers no-slip flow domains and does
