@@ -76,7 +76,7 @@
   <rect class="box" x="186" y="260" width="166" height="58" rx="5"/>
   <text class="t" x="196" y="277">physis-scale</text>
   <text class="s" x="196" y="292">upscaled tensors · bounds (2D/3D)</text>
-  <text class="s" x="196" y="305">zoom (--upscale) · 3D/unsteady crate-level</text>
+  <text class="s" x="196" y="305">zoom (--upscale) · unsteady crate-level</text>
 
   <rect class="side" x="364" y="260" width="150" height="58" rx="5"/>
   <text class="t" x="374" y="277">physis-io</text>

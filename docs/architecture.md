@@ -28,8 +28,8 @@ of them, and the `xtask` repository task runner. One of the libraries
 `physis-space` runs through `physis-discir`'s tiled and adaptive brick modules
 when `--tiles BX BY [BZ]` or `--amr` is passed for a 2D or 3D conduction path,
 `physis-reaction`'s spatial 2D and 3D solvers run through the reaction
-lowerings, `physis-scale` runs through `--upscale` on the 2D conduction path,
-and `physis-surrogate` runs a 2D learned step when a `surrogate`
+lowerings, `physis-scale` runs through `--upscale` on the 2D and 3D conduction
+paths, and `physis-surrogate` runs a 2D learned step when a `surrogate`
 solve clause lies inside the operator's regime (and otherwise reports the FVM
 fallback).
 
@@ -43,7 +43,7 @@ fallback).
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, 2D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
-| `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D conduction `--upscale` steady comparison and zoom |
+| `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom |
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
@@ -923,13 +923,12 @@ and `runtime3d` are their 3D twins and `zoom3d::Model` retires a 3D patch when
 the sub-grid gradient is small.
 
 Attach point: it consumes `physis-space` tiles and produces effective
-coefficients for a coarse operator. `physis run --upscale K` on the 2D
-conduction path builds a `FineField` from the lowered conductivity, checks the
-effective tensors against the arithmetic/harmonic bounds, solves the steady
-coarse problem and optionally zooms coarse cells over `--zoom-threshold`; it
-reports the coarse and zoomed errors against the dense fine reference. 3D
-upscaling, `zoom3d`, `coarse3d` and the unsteady `runtime`/`runtime3d` loops
-remain library-level.
+coefficients for a coarse operator. `physis run --upscale K` on the 2D and 3D
+conduction paths builds a `FineField` (or `FineField3D`) from the lowered
+conductivity, checks the effective tensors against the arithmetic/harmonic
+bounds, solves the steady coarse problem and optionally zooms coarse cells over
+`--zoom-threshold`; it reports the coarse and zoomed errors against the dense
+fine reference. The unsteady `runtime`/`runtime3d` loops remain library-level.
 
 ### `physis-reaction`
 
@@ -1116,7 +1115,7 @@ runs the coupled solve.
 | Learned surrogate outside the 2D diffusion and periodic-advection regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs a 2D learned step when the problem is inside a regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference, as do 2D solves on a non-unit grid, with non-uniform diffusivity/capacity or with a velocity outside the trained speed band; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`; `acceptance.rs::surrogate_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
 | Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` and `gpu_reaction_dirichlet_wall_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
 | 3D momentum prediction on GPU | `physis-gpu` has a 2D device momentum predictor (`momentum.rs`, used by `gpu::DeviceFlow` at ≥ 65,536 cells), `DsTransportSolver3D`, `PressureProjection3D` with the geometric V-cycle, and device-resident projected velocity; the CLI's 3D thermal step advects with the projected staggered faces through `new_coupled_with_velocity`; a 3D momentum law lowers to `Config::Flow3D` | 3D momentum prediction and Brinkman penalization stay on the host; the device projection and coupled thermal advection–diffusion run at ≥ 32,768 cells | `gpu::execute_coupled_3d`; `acceptance.rs::a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal`; a `--grid 32 --backend gpu` run prints the device-projection and coupled-thermal note, while below the threshold the host note |
-| Upscaling and zoom outside the 2D steady conduction path | `physis-scale` 2D/3D upscaling, bounds, zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the 2D conduction steady comparison through `physis-scale` | 3D upscaling/zoom and the unsteady `runtime`/`runtime3d` loops are crate-level; `--upscale` runs on the CPU steady reference only and rejects other lowerings with exit code `2` | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
+| Unsteady upscaling and zoom outside the conduction steady path | `physis-scale` 2D/3D upscaling, bounds, zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the 2D and 3D conduction steady comparison through `physis-scale` | The unsteady `runtime`/`runtime3d` loops are crate-level; `--upscale` runs on the CPU steady reference only and rejects other lowerings with exit code `2` | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`, `upscale_3d_reports_bounds_zoom_and_l2_errors`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
 
 The same evidence says `physis-io` export is a crate-level feature: the crate
 is a dependency of neither `physis-cli` nor the FFI path. `physis-space` runs

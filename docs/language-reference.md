@@ -32,7 +32,7 @@ The short version of the current state:
   brick refinement. Coupled and reaction runs reject either flag with exit code
   `2` and an error naming the lowering; `--tiles` also requires two brick
   counts in 2D (three in 3D) that divide the grid evenly.
-- `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D
+- `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D or 3D
   conduction comparison through `physis-scale`: it checks the upscaled effective
   tensors against their arithmetic/harmonic bounds, compares the coarse solve
   with the dense fine reference, and zooms coarse cells above the gradient
@@ -1061,8 +1061,8 @@ cover.
   brick-steps, and reject coupled and reaction lowerings with status `2`.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
-  conduction comparison through `physis-scale` and rejects other lowerings
-  with status `2`. `refine`, `sleep` and the accelerator `target` are
+  and 3D conduction comparison through `physis-scale` and rejects other
+  lowerings with status `2`. `refine`, `sleep` and the accelerator `target` are
   advisory notes, and
   mass is reported as constant because no path transports mass through the
   closed domain. A `surrogate` solve clause is accepted: the CLI runs the

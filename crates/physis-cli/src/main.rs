@@ -60,12 +60,12 @@ enum Command {
         /// Finest level `--amr` may split a brick to
         #[arg(long, requires = "amr")]
         amr_max_level: Option<u8>,
-        /// Run the 2D conduction path as a steady upscaled solve, with `K`
-        /// fine cells per coarse effective cell
+        /// Run the 2D or 3D conduction path as a steady upscaled solve, with
+        /// `K` fine cells per coarse effective cell
         #[arg(long, value_name = "K", conflicts_with_all = ["amr", "tiles"])]
         upscale: Option<usize>,
         /// Zoom coarse cells whose steady gradient magnitude exceeds this
-        /// threshold (default: 1.0 in unit-square coordinates)
+        /// threshold (default: 1.0 in unit-box coordinates)
         #[arg(long, value_name = "GRADIENT", requires = "upscale")]
         zoom_threshold: Option<f64>,
         /// Run the MPM path (automatic when a `SoftBody` is declared)
@@ -705,11 +705,11 @@ fn run_amr(
     }
 }
 
-/// Runs the steady upscaled conduction comparison for a lowered 2D thermal
-/// configuration: effective tensors, bounds check, optional zoom and the
-/// dense fine reference error.
+/// Runs the steady upscaled conduction comparison for a lowered 2D or 3D
+/// thermal configuration: effective tensors, bounds check, optional zoom and
+/// the dense fine reference error.
 ///
-/// Only the 2D conduction thermal path carries a conductivity field to
+/// Only the 2D and 3D conduction thermal paths carry a conductivity field to
 /// upscale; every other lowering is rejected with exit code 2.
 fn run_upscale(
     config: &lower::Config,
@@ -721,45 +721,67 @@ fn run_upscale(
     if backend == BackendRequest::Gpu {
         eprintln!("note: --upscale runs on the CPU steady reference; the GPU backend is not used");
     }
-    let thermal = match config {
-        lower::Config::Thermal(thermal) => thermal,
-        other => {
-            eprintln!(
-                "error: --upscale only supports the 2D conduction thermal path; \
-                 this module lowers to {}",
-                config_kind(other)
-            );
-            return 2;
-        }
-    };
-    if thermal.surrogate.is_some() {
-        eprintln!(
-            "note: --upscale runs the steady FVM reference; the declared surrogate is not used"
-        );
-    }
     let options = upscale::UpscaleOptions {
         ratio,
         zoom_threshold,
     };
-    let outcome = match upscale::execute(thermal, options) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
-        }
-    };
-    if json {
-        print!("{}", upscale::upscale_to_json(&outcome, thermal));
-    } else {
-        println!(
-            "{}",
-            upscale::UpscaleReport {
-                outcome: &outcome,
-                config: thermal,
+    match config {
+        lower::Config::Thermal(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --upscale runs the steady FVM reference; the declared surrogate is not used"
+                );
             }
-        );
+            let outcome = match upscale::execute(thermal, options) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            if json {
+                print!("{}", upscale::upscale_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    upscale::UpscaleReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        lower::Config::Thermal3D(thermal) => {
+            let outcome = match upscale::execute_3d(thermal, options) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            if json {
+                print!("{}", upscale::upscale_3d_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    upscale::Upscale3DReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!(
+                "error: --upscale only supports the 2D and 3D conduction thermal paths; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            2
+        }
     }
-    0
 }
 
 fn config_kind(config: &lower::Config) -> &'static str {
