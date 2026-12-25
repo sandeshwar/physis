@@ -3121,6 +3121,77 @@ fn example_soft_bar_yield() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/soft_bar_yield_3d.phys")
 }
 
+fn example_soft_block_fluid() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/soft_block_fluid_3d.phys")
+}
+
+#[test]
+fn coupled_soft_block_settles_at_schiller_naumann_terminal_velocity() {
+    let file = example_soft_block_fluid();
+    let output = physis(&[
+        "run",
+        file.to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the coupled MPM run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let measured = value_after(&report, "terminal velocity:");
+    let corrected = value_after(&report, "Schiller-Naumann terminal velocity:");
+    let relative = (measured - corrected).abs() / corrected;
+    assert!(
+        relative < 0.02,
+        "terminal velocity {measured:e} m/s disagrees with Schiller-Naumann {corrected:e} m/s \
+         by {:.3}%\n{report}",
+        100.0 * relative
+    );
+    let residual = value_after(&report, "momentum residual:");
+    assert!(
+        residual < 1e-10,
+        "momentum residual {residual:e} must close the pair ledger\n{report}"
+    );
+    let drift = relative_after(&report, "mass drift:");
+    assert!(
+        drift < 1e-12,
+        "relative mass drift {drift:e} must stay at machine precision\n{report}"
+    );
+    for key in [
+        "fluid coupling: Water",
+        "Stokes terminal velocity:",
+        "Reynolds number:",
+        "mass transfer gap:",
+    ] {
+        assert!(
+            report.contains(key),
+            "the coupled MPM report is missing `{key}`:\n{report}"
+        );
+    }
+
+    let json = physis(&[
+        "run",
+        file.to_str().expect("utf-8 path"),
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the coupled MPM JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let json = stdout(&json);
+    assert!(
+        json.contains("\"coupling\":") && json.contains("\"terminal_velocity\":"),
+        "the JSON report must carry the coupling figures:\n{json}"
+    );
+}
+
 /// A 3D bar pulled along `z` with a scalar damage declaration. The section is
 /// `0.06 × 0.06 m`, so the fracture budget is `G_c × A = 5.76e-3 J`.
 const MPM_DAMAGE_BAR: &str = r#"

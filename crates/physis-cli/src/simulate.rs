@@ -39,6 +39,7 @@ use physis_surrogate::spectral::SpectralBasis;
 use physis_surrogate::train::{ALPHA, K_BAND, LATTICE, TrainConfig, standard_setup};
 
 use physis_mpm::Mpm;
+use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
@@ -47,8 +48,8 @@ use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals,
 #[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
-    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmModel, ReactionConfig,
-    ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
+    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid, MpmModel,
+    ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -416,6 +417,39 @@ pub struct MpmOutcome {
     pub plasticity: Option<PlasticityOutcome>,
     /// Scalar damage figures, when the body declares a fracture model.
     pub damage: Option<DamageOutcome>,
+    /// Fluid-coupling figures, when the body declares `fluid: <material>`.
+    pub coupling: Option<CouplingOutcome>,
+}
+
+/// Fluid-coupling summary for a soft body settling in an incompressible flow.
+#[derive(Debug, Clone, Copy)]
+pub struct CouplingOutcome {
+    /// Fluid density `ρ_f` in kg/m³.
+    pub fluid_density: f64,
+    /// Fluid dynamic viscosity `μ` in Pa·s.
+    pub dynamic_viscosity: f64,
+    /// Effective sphere radius `a` of the body in metres.
+    pub effective_radius: f64,
+    /// Body density `ρ_p` in kg/m³.
+    pub body_density: f64,
+    /// Mean body speed projected onto gravity over the final window, m/s.
+    pub terminal_velocity: f64,
+    /// Stokes terminal velocity `2 Δρ |g| a² / (9 μ)`, m/s.
+    pub stokes_velocity: f64,
+    /// Reynolds number `ρ_f |v| 2a / μ` at the measured terminal velocity.
+    pub reynolds: f64,
+    /// Schiller–Naumann correction `1 + 0.15 Re^0.687`.
+    pub schiller_naumann: f64,
+    /// Schiller–Naumann corrected terminal velocity, m/s.
+    pub corrected_velocity: f64,
+    /// `|v_measured − v_corrected| / v_corrected`.
+    pub velocity_error: f64,
+    /// Worst per-step relative momentum ledger residual over the run.
+    pub momentum_residual: f64,
+    /// Largest post-projection divergence over the run, 1/s.
+    pub worst_divergence: f64,
+    /// Largest pressure-solve iteration count seen over the run.
+    pub pressure_iterations: usize,
 }
 
 /// J2 plasticity summary for a run.
@@ -2573,6 +2607,9 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         .map(|particle| particle.mass)
         .sum::<f64>();
     let centroid_initial = centroid_of(&config.particles);
+    if let Some(fluid) = &config.fluid {
+        return execute_coupled_mpm(config, fluid, steps, initial_mass, centroid_initial);
+    }
     match config.model {
         MpmModel::Elastic => execute_elastic_mpm(config, steps, initial_mass, centroid_initial),
         MpmModel::Plastic {
@@ -2600,6 +2637,139 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
             band_width,
         ),
     }
+}
+
+fn execute_coupled_mpm(
+    config: &MpmCase,
+    fluid: &MpmFluid,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+) -> Result<Outcome, String> {
+    let coupling_config = CouplingConfig::new(
+        config.config.dt,
+        fluid.density,
+        fluid.dynamic_viscosity,
+        fluid.effective_radius,
+    )
+    .with_gravity(config.config.gravity)
+    .with_drag(DragModel::SchillerNaumann);
+    let mut coupling = Coupling::new(
+        config.grid.clone(),
+        config.material,
+        config.particles.clone(),
+        coupling_config,
+    )
+    .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+
+    let window = (steps / 5).max(1);
+    let sample_from = steps.saturating_sub(window);
+    let mut samples = [0.0; 3];
+    let mut sample_count = 0usize;
+    let mut worst_ledger = 0.0_f64;
+    let mut worst_divergence = 0.0_f64;
+    let mut pressure_iterations = 0usize;
+    let mut transfer_gap = 0.0_f64;
+    for step in 1..=steps {
+        let report = coupling
+            .step()
+            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
+        worst_ledger = worst_ledger.max(report.ledger_relative);
+        worst_divergence = worst_divergence.max(report.max_divergence);
+        pressure_iterations = pressure_iterations.max(report.pressure_iterations);
+        transfer_gap =
+            transfer_gap.max((report.mpm.particle_mass - report.mpm.transferred_mass).abs());
+        if step > sample_from {
+            let momentum = coupling.momentum();
+            let mass = coupling.mass();
+            for (component, sample) in samples.iter_mut().enumerate() {
+                *sample += momentum[component] / mass;
+            }
+            sample_count += 1;
+        }
+    }
+
+    let mass = coupling.mass();
+    let momentum = coupling.momentum();
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    let mean_velocity = if sample_count > 0 {
+        samples.map(|value| value / sample_count as f64)
+    } else {
+        velocity
+    };
+    let gravity = config.config.gravity;
+    let gravity_magnitude =
+        (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
+    let terminal_velocity = if gravity_magnitude > 0.0 {
+        (mean_velocity[0] * gravity[0]
+            + mean_velocity[1] * gravity[1]
+            + mean_velocity[2] * gravity[2])
+            / gravity_magnitude
+    } else {
+        0.0
+    };
+    let volume: f64 = config
+        .particles
+        .iter()
+        .map(|particle| particle.rest_volume)
+        .sum();
+    let body_density = initial_mass / volume;
+    let delta_rho = body_density - fluid.density;
+    let stokes_velocity =
+        2.0 * delta_rho * gravity_magnitude * fluid.effective_radius * fluid.effective_radius
+            / (9.0 * fluid.dynamic_viscosity);
+    let reynolds = fluid.density * terminal_velocity.abs() * 2.0 * fluid.effective_radius
+        / fluid.dynamic_viscosity;
+    let schiller_naumann = 1.0 + 0.15 * reynolds.powf(0.687);
+    let corrected_velocity = stokes_velocity / schiller_naumann;
+    let velocity_error = if corrected_velocity != 0.0 {
+        (terminal_velocity - corrected_velocity).abs() / corrected_velocity.abs()
+    } else {
+        0.0
+    };
+
+    let centroid_final = coupling.centroid();
+    let max_speed = coupling
+        .mpm()
+        .particles()
+        .iter()
+        .map(|particle| {
+            (particle.velocity[0] * particle.velocity[0]
+                + particle.velocity[1] * particle.velocity[1]
+                + particle.velocity[2] * particle.velocity[2])
+                .sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    let total_energy = coupling.mpm().energies()[3];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        total_energy,
+        Some(transfer_gap),
+        None,
+        None,
+        Some(CouplingOutcome {
+            fluid_density: fluid.density,
+            dynamic_viscosity: fluid.dynamic_viscosity,
+            effective_radius: fluid.effective_radius,
+            body_density,
+            terminal_velocity,
+            stokes_velocity,
+            reynolds,
+            schiller_naumann,
+            corrected_velocity,
+            velocity_error,
+            momentum_residual: worst_ledger,
+            worst_divergence,
+            pressure_iterations,
+        }),
+    ))
 }
 
 fn execute_elastic_mpm(
@@ -2647,6 +2817,7 @@ fn execute_elastic_mpm(
         max_speed,
         total_energy,
         Some(transfer_gap),
+        None,
         None,
         None,
     ))
@@ -2713,6 +2884,7 @@ fn execute_plastic_mpm(
             max_plastic_strain: report.max_plastic_strain,
             dissipated: report.dissipated,
         }),
+        None,
         None,
     ))
 }
@@ -2785,6 +2957,7 @@ fn execute_damage_mpm(
             peak_axial_stress,
             mean_axial_stress: report.mean_axial_stress,
         }),
+        None,
     ))
 }
 
@@ -2816,6 +2989,7 @@ fn finish_mpm_outcome(
     transfer_gap: Option<f64>,
     plasticity: Option<PlasticityOutcome>,
     damage: Option<DamageOutcome>,
+    coupling: Option<CouplingOutcome>,
 ) -> Outcome {
     let mass_drift = (mass - initial_mass).abs();
     let mass_drift_relative = mass_drift / initial_mass;
@@ -2851,6 +3025,7 @@ fn finish_mpm_outcome(
             transfer_gap,
             plasticity,
             damage,
+            coupling,
         }),
         surrogate: None,
         field: None,
@@ -3916,7 +4091,47 @@ impl Report<'_> {
             )?;
             writeln!(f, "mean axial stress: {:?} Pa", damage.mean_axial_stress)?;
         }
-        if mpm.damage.is_some() {
+        if let Some(coupling) = &mpm.coupling {
+            let fluid_name = config
+                .fluid
+                .as_ref()
+                .map_or("unknown", |fluid| fluid.name.as_str());
+            writeln!(
+                f,
+                "fluid coupling: {} (rho {:?} kg/m^3, mu {:?} Pa*s), effective radius {:?} m",
+                fluid_name,
+                coupling.fluid_density,
+                coupling.dynamic_viscosity,
+                coupling.effective_radius
+            )?;
+            writeln!(f, "terminal velocity: {:?} m/s", coupling.terminal_velocity)?;
+            writeln!(
+                f,
+                "Stokes terminal velocity: {:?} m/s",
+                coupling.stokes_velocity
+            )?;
+            writeln!(
+                f,
+                "Reynolds number: {:?} (Schiller-Naumann factor {:?})",
+                coupling.reynolds, coupling.schiller_naumann
+            )?;
+            writeln!(
+                f,
+                "Schiller-Naumann terminal velocity: {:?} m/s (relative error {:?}%)",
+                coupling.corrected_velocity,
+                100.0 * coupling.velocity_error
+            )?;
+            writeln!(
+                f,
+                "momentum residual: {:?} (relative; worst |div v| = {:?} 1/s)",
+                coupling.momentum_residual, coupling.worst_divergence
+            )?;
+            writeln!(
+                f,
+                "pressure solve: up to {} CG iterations",
+                coupling.pressure_iterations
+            )?;
+        } else if mpm.damage.is_some() {
             writeln!(f, "not coupled: fluid flow; scalar damage integrated")?;
         } else {
             writeln!(
@@ -5606,6 +5821,35 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                     json_number(damage.elastic_energy),
                     json_number(damage.peak_axial_stress),
                     json_number(damage.mean_axial_stress)
+                ));
+            }
+            if let Some(coupling) = &mpm.coupling {
+                let fluid_name = config
+                    .fluid
+                    .as_ref()
+                    .map_or("unknown", |fluid| fluid.name.as_str());
+                out.push_str(&format!(
+                    "  \"coupling\": {{\"fluid\": {}, \"fluid_density\": {}, \
+                     \"dynamic_viscosity\": {}, \"effective_radius\": {}, \
+                     \"body_density\": {}, \"terminal_velocity\": {}, \
+                     \"stokes_velocity\": {}, \"reynolds\": {}, \
+                     \"schiller_naumann\": {}, \"corrected_velocity\": {}, \
+                     \"velocity_error\": {}, \"momentum_residual\": {}, \
+                     \"worst_divergence\": {}, \"pressure_iterations\": {}}},\n",
+                    json_string(fluid_name),
+                    json_number(coupling.fluid_density),
+                    json_number(coupling.dynamic_viscosity),
+                    json_number(coupling.effective_radius),
+                    json_number(coupling.body_density),
+                    json_number(coupling.terminal_velocity),
+                    json_number(coupling.stokes_velocity),
+                    json_number(coupling.reynolds),
+                    json_number(coupling.schiller_naumann),
+                    json_number(coupling.corrected_velocity),
+                    json_number(coupling.velocity_error),
+                    json_number(coupling.momentum_residual),
+                    json_number(coupling.worst_divergence),
+                    coupling.pressure_iterations
                 ));
             }
             out.push_str(&format!(

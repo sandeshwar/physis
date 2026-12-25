@@ -90,6 +90,16 @@ const EXAMPLES: &[Example] = &[
         drifts: &[DriftKind::Mass],
     },
     Example {
+        name: "soft_block_fluid_3d.phys",
+        expect: Expect::Runs,
+        means: &[
+            "total mechanical energy:",
+            "centre of mass height:",
+            "terminal velocity:",
+        ],
+        drifts: &[DriftKind::Mass],
+    },
+    Example {
         name: "tissue_oxygen_2d.phys",
         expect: Expect::Runs,
         means: &[
