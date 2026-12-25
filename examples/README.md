@@ -149,8 +149,8 @@ translates and rotates through the grid. With `--backend gpu` the 3D thermal
 step runs on the Metal device (`backend: gpu (metal)`), agrees with the CPU
 sphere mean to `4.8e-15` relative, and keeps the relative energy drift at
 `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for the CPU (release). A 3D
-coupled flow run uses the device projection and thermal diffusion at 32,768
-cells or more and stays on the host below with a note.
+coupled flow run uses the device projection and coupled advection–diffusion at
+32,768 cells or more and stays on the host below with a note.
 
 The stable GPU lines:
 
@@ -385,9 +385,9 @@ The limits behind this split — body motion released only by a declared body
 `--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
 thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
 the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
-and diffusion), tiled and adaptive execution for the 2D and 3D conduction paths
-(`--tiles` and `--amr` reject coupled and reaction modules), the CPU-only
-spatial 3D reaction solver, and the limits of the MPM path (one
+and advection–diffusion), tiled and adaptive execution for the 2D and 3D
+conduction paths (`--tiles` and `--amr` reject coupled and reaction modules),
+the CPU-only spatial 3D reaction solver, and the limits of the MPM path (one
 `SoftBody<Material>` box, no fluid coupling, J2 plasticity or scalar damage
 selected by body properties but not both, and grips on one axis) — are
 listed in [Runtime limits](../docs/language-reference.md#not-yet-implemented).
