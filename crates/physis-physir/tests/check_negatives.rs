@@ -140,6 +140,106 @@ couple Bad on S = ∂(A ∩ B) { ghost|_S == 0<1> }
 }
 
 #[test]
+fn a_couple_surface_that_is_not_a_boundary_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field u : Vector<m/s> @Edge over A
+field w : Vector<m/s> @Edge over B
+couple Bad on S = A ∩ B { u|_S == w|_S }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceNotBoundary { surface } if surface == "S"
+        ) && diagnostic
+            .diagnostic
+            .message
+            .contains("not the boundary")),
+        "expected a surface-not-a-boundary diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_traction_with_the_wrong_dimension_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field sigma : SymTensor<Pa> @Cell over A
+couple Bad on S = ∂(A ∩ B) {
+    let traction : Vector<N> = sigma · n_out
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleTractionMismatch { .. }
+        ) && diagnostic
+            .diagnostic
+            .message
+            .contains("force per area")),
+        "expected a traction-dimension diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_sign_flipped_flux_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+material Water { k: 0.6<W/(m*K)> }
+material Steel { k: 45.0<W/(m*K)> }
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (Steel.k * ∇T_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxSignMismatch {
+                left_negated: true,
+                right_negated: false,
+            }
+        ) && diagnostic
+            .diagnostic
+            .message
+            .contains("opposite signs")),
+        "expected a sign-flipped flux diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_flux_with_mismatched_forms_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+material Water { k: 0.6<W/(m*K)> }
+material Steel { k: 45.0<W/(m*K)> }
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇T_s * n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxFormMismatch { .. }
+        ) && diagnostic
+            .diagnostic
+            .message
+            .contains("mismatched forms")),
+        "expected a flux-form diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
 fn an_unknown_material_is_an_undefined_reference() {
     let source = r#"
 domain Tank : Volume3D<m>
