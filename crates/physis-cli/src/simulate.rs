@@ -477,6 +477,11 @@ pub struct FlowOutcome {
     pub body_velocity: [f64; 2],
     /// Final net force on the body, N.
     pub body_force: [f64; 2],
+    /// Declared uniform interface traction on the body in Pa, when the couple
+    /// binds `traction` to a constant `Vector<Pa>` quantity.
+    pub body_traction: Option<[f64; 2]>,
+    /// Declared interface traction integrated over the body surface, N.
+    pub body_traction_force: Option<[f64; 2]>,
     /// Final torque about the body centre, N·m.
     pub body_torque: f64,
     /// Path length the body travelled, m.
@@ -1458,6 +1463,15 @@ where
         config.body_gravity,
     )
     .map_err(|error| format!("the body could not be built: {error}"))?;
+    // A declared uniform surface traction integrates over the unit-depth disk
+    // to `traction × perimeter`; the uniform moment about the centre is zero.
+    let traction_force = config.body_traction.map(|traction| {
+        let perimeter = std::f64::consts::TAU * config.sphere_radius;
+        [traction[0] * perimeter, traction[1] * perimeter]
+    });
+    if let Some(force) = traction_force {
+        body.external_force = force;
+    }
     let mut region = body.region(&config.grid);
     if region.is_empty() {
         return Err(format!(
@@ -1645,6 +1659,9 @@ where
             }
             expected[0] += net_weight * body.gravity[0] * flow_step.dt + body_step.wall_impulse[0];
             expected[1] += net_weight * body.gravity[1] * flow_step.dt + body_step.wall_impulse[1];
+            let external = traction_force.unwrap_or([0.0, 0.0]);
+            expected[0] += external[0] * flow_step.dt;
+            expected[1] += external[1] * flow_step.dt;
             expected[0] += flow_step.inflow[0] - flow_step.outflow[0];
             expected[1] += flow_step.inflow[1] - flow_step.outflow[1];
             let delta = [
@@ -1742,6 +1759,8 @@ where
             body_position: body.centre,
             body_velocity: body.velocity,
             body_force: body.force,
+            body_traction: config.body_traction,
+            body_traction_force: traction_force,
             body_torque: body.torque,
             body_travel: body.travelled,
             body_angular_velocity: body.angular_velocity,
@@ -5663,6 +5682,18 @@ impl Report<'_> {
             "body net force: ({:?}, {:?}) N",
             flow.body_force[0], flow.body_force[1]
         )?;
+        if let (Some(traction), Some(force)) = (flow.body_traction, flow.body_traction_force) {
+            writeln!(
+                f,
+                "declared interface traction: ({:?}, {:?}) Pa",
+                traction[0], traction[1]
+            )?;
+            writeln!(
+                f,
+                "declared interface traction force: ({:?}, {:?}) N",
+                force[0], force[1]
+            )?;
+        }
         writeln!(f, "body torque about centre: {:?} N*m", flow.body_torque)?;
         writeln!(
             f,
@@ -7021,6 +7052,21 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(flow.body_force[0]),
                 json_number(flow.body_force[1])
             ));
+            match (flow.body_traction, flow.body_traction_force) {
+                (Some(traction), Some(force)) => {
+                    out.push_str(&format!(
+                        "  \"body_traction\": [{}, {}],\n",
+                        json_number(traction[0]),
+                        json_number(traction[1])
+                    ));
+                    out.push_str(&format!(
+                        "  \"body_traction_force\": [{}, {}],\n",
+                        json_number(force[0]),
+                        json_number(force[1])
+                    ));
+                }
+                _ => out.push_str("  \"body_traction\": null,\n  \"body_traction_force\": null,\n"),
+            }
             out.push_str(&format!(
                 "  \"body_torque\": {},\n",
                 json_number(flow.body_torque)

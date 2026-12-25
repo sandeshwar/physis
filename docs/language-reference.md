@@ -928,7 +928,11 @@ equation (a `flux(…)` call or a `… · n_out` normal component), and type-che
 `traction` binding as a force per area (`Vector<Pa>`). It does not prove that
 the boundary is the geometric interface of the named domains or bodies, type
 `flux(…)` calls, read the orientation of an additive flux difference, or check
-a traction balance beyond that binding.
+a traction balance beyond that binding. `physis run` applies a constant
+`traction` binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as
+a uniform surface force on the 2D body; a stress-derived expression such as
+`sigma · n_out` is typed but not integrated, and the Brinkman penalization
+traction stays the default.
 
 ### `solve`
 
@@ -1007,10 +1011,13 @@ cover.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
   boundary, require flux-continuity equations to match in sign and (when
   typeable) form, and require a `traction` binding to be a `Vector<Pa>` force
-  per area. The checker cannot decide whether the boundary is geometrically the
-  interface between the coupled domains/bodies, what a `flux(…)` call carries
-  (it remains opaque), the orientation of an additive flux difference, or a
-  traction balance beyond the binding's own type.
+  per area. `physis run` integrates a constant `traction` binding as a uniform
+  surface force on the 2D body (the Brinkman penalty is the default when the
+  binding is absent or stress-derived). The checker cannot decide whether the
+  boundary is geometrically the interface between the coupled domains/bodies,
+  what a `flux(…)` call carries (it remains opaque), the orientation of an
+  additive flux difference, or a traction balance beyond the binding's own
+  type.
 - **Advisory solve settings.** `timestep` is validated as
   `local_cfl(max_courant: …)`, but other solve setting names are accepted as
   advisory, so their values are not a typed semantic model. `physis run`
@@ -1030,11 +1037,14 @@ cover.
   slope limiter): it is second order on smooth monotone fields and falls back
   to first-order upwind across the immersed-body temperature jump, so the
   advected temperature stays inside the known range. A body that
-  declares `gravity: (…)`, `vel` or `omega` is released: the net weight, the
-  declared initial velocity/angular velocity and the momentum the Brinkman
+  declares `gravity: (…)`, `vel`, `omega` or a constant couple `traction` is
+  released: the net weight, the declared initial velocity/angular velocity, the
+  uniform interface traction (integrated as `traction × 2πR` N on the
+  unit-depth disk) and the momentum the Brinkman
   penalty removes from the fluid move it, the body region is re-rasterised each
-  step, and its position, velocity, force, torque and distance are reported. A
-  body that declares none of them is held at its initial position. Without a
+  step, and its position, velocity, force, torque, declared traction and
+  distance are reported. A body that declares none of them is held at its
+  initial position. Without a
   momentum law the run is conduction-only with a fixed initial velocity. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
