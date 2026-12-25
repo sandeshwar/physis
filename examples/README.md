@@ -1,6 +1,6 @@
 # Physis examples
 
-Eight complete `.phys` programs, plus a C embedding example. Seven programs run
+Nine complete `.phys` programs, plus a C embedding example. Eight programs run
 end to end through `physis run`; the 3D `SoftVolume3D` program and the
 embedding example only check.
 
@@ -13,6 +13,7 @@ embedding example only check.
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense, `--tiles` or `--amr`) | a momentum-free thermal module, the same fluid-solid couple, and a tiled or adaptive brick run |
 | `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
 | `soft_bar_yield_3d.phys` | — (MPM plastic bar) | MPM path (CPU) | a `SoftBody<Steel>` bar pulled through its grips with J2 plasticity, lowering to 90 material points on a 9×9×16 grid |
+| `soft_block_fluid_3d.phys` | — (MPM fluid-coupled block) | MPM path (CPU) | a `SoftBody<Rubber>` block settling in water via `fluid: Water`, exchanging momentum with a 3D incompressible flow on a 20×20×24 grid |
 | `tissue_oxygen_3d.phys` | Example B, 3D | 3D spatial reaction path (CPU) | a `Volume3D` tissue slab, a `Volume3D` vessel, a Michaelis–Menten reaction, and a permeable capillary wall on the spatial 3D solver |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
@@ -37,6 +38,8 @@ $ cargo run --quiet -p physis-cli -- check examples/tissue_oxygen_3d.phys
 ok: 9 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_bar_yield_3d.phys
 ok: 4 items
+$ cargo run --quiet -p physis-cli -- check examples/soft_block_fluid_3d.phys
+ok: 5 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -363,6 +366,40 @@ the two end layers apart in tension, and `spacing` sets the material-point
 lattice (0.02 m here, giving 90 points). The bar stays uncoupled from any fluid
 solve; `--backend gpu` prints a note and keeps the solve on the CPU.
 
+The coupled MPM soft block:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/soft_block_fluid_3d.phys
+```
+
+<!-- examples-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 20 x 20 x 24 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Rubber)
+particles: 64
+steps: 33
+simulated seconds: 0.10055915103630728
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.5000000000000009 m
+centre of mass height: 0.49956568817344343 m
+centre of mass velocity: (1.2577131879755613e-23, -0.004324081066295037, 2.27236137192695e-23) m/s
+mass drift: 1.3552527156068805e-20 (relative 1.6176895428196529e-15)
+fluid coupling: Water (rho 1000.0 kg/m^3, mu 0.5 Pa*s), effective radius 0.0010000049913297998 m
+terminal velocity: 0.0043237826568003936 m/s
+Stokes terminal velocity: 0.004360043524504466 m/s
+Reynolds number: 0.017295216952902464 (Schiller-Naumann factor 1.0092373294027985)
+Schiller-Naumann terminal velocity: 0.004320136996007131 m/s (relative error 0.08438762003685638%)
+```
+
+The `fluid: Water` body property couples the block to a 3D incompressible flow
+on the same grid; the fluid material supplies `rho` and `mu`, and the body
+volume sets the effective sphere radius used by the Schiller–Naumann drag
+closure. Gravity drives the settling and the run reports the terminal velocity
+against the Stokes and Schiller–Naumann references. `--backend gpu` prints a
+note and keeps the coupled solve on the CPU.
+
 The `elapsed` line is wall-clock time and the pressure CG iteration counts depend
 on the solver's convergence, so both are excluded from this list; the run as a
 whole is pinned in the quickstart. The full thermal report, with the grid notes,
@@ -388,9 +425,10 @@ the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
 and diffusion), tiled and adaptive execution for the 2D and 3D conduction paths
 (`--tiles` and `--amr` reject coupled and reaction modules), the CPU-only
 spatial 3D reaction solver, and the limits of the MPM path (one
-`SoftBody<Material>` box, no fluid coupling, J2 plasticity or scalar damage
-selected by body properties but not both, and grips on one axis) — are
-listed in [Runtime limits](../docs/language-reference.md#not-yet-implemented).
+`SoftBody<Material>` box, optional fluid coupling via `fluid: <material>`, J2
+plasticity or scalar damage selected by body properties but not both, and grips
+on one axis) — are listed in
+[Runtime limits](../docs/language-reference.md#not-yet-implemented).
 
 ## Embedding example
 

@@ -169,6 +169,7 @@ fn example_programs_check_clean() {
         "examples/soft_block_2d.phys",
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
+        "examples/soft_block_fluid_3d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -229,6 +230,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/soft_block_2d.phys",
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
+        "examples/soft_block_fluid_3d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -1194,6 +1196,41 @@ fn mpm_soft_bar_run_matches_docs() {
         (
             "docs/architecture.md",
             "<!-- architecture-mpm-bar-run-output",
+        ),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// The coupled MPM soft-block run's stable lines, pinned in the quickstart,
+/// the examples README and the architecture page.
+#[test]
+fn mpm_soft_block_fluid_run_matches_docs() {
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args(["run", "examples/soft_block_fluid_3d.phys"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "coupled MPM run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("docs/quickstart.md", "<!-- quickstart-mpm-fluid-run-output"),
+        ("examples/README.md", "<!-- examples-mpm-fluid-run-output"),
+        (
+            "docs/architecture.md",
+            "<!-- architecture-mpm-fluid-run-output",
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);

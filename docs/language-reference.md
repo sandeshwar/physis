@@ -622,6 +622,32 @@ velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
 smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
 domain and one `solve` block.
 
+A `fluid` body property couples an elastic `SoftBody` two-way to a 3D
+incompressible flow:
+
+```phys
+material Water {
+    rho: 1000.0<kg/m³>,
+    mu: 0.5<Pa*s>
+}
+
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (1.612e-3, 1.612e-3, 1.612e-3)<m>),
+    pos: (0.5, 0.5, 0.6)<m>,
+    gravity: (0, -9.81, 0)<m/s^2>,
+    fluid: Water
+}
+```
+
+`fluid: <material>` names a declared material supplying density (`rho` or
+`rho0`, in kg/m³) and dynamic viscosity (`mu`, `viscosity` or
+`dynamic_viscosity`, in Pa·s). The body volume `V` sets the effective sphere
+radius `a = (3V/4π)^(1/3)` used by the Stokes / Schiller–Naumann drag closure.
+The solve needs a `Volume3D` domain: the body's particles exchange momentum
+with the flow on the same 3D grid, and the report names the fluid, the
+effective radius, the terminal velocity and the Reynolds number. Fluid coupling
+is not supported for a body with J2 plasticity or scalar damage.
+
 The inelastic model is also selected by body properties:
 
 - `yield_stress` (alias `sigma_y`) in Pa selects J2 von Mises plasticity;
@@ -980,10 +1006,11 @@ cover.
   `solve` block. The body is filled with material points and released under its
   declared `gravity` (or `vel`); optional `yield_stress`/`hardening` or
   `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
-  and `grip_velocity` pulls the end layers apart. The run reports the particle
-  count, centre-of-mass height and velocity, mass drift, and the plasticity or
-  damage figures with `backend: cpu (mpm)`. That path is not coupled to a fluid
-  solve.
+  and `grip_velocity` pulls the end layers apart. Declaring `fluid: <material>`
+  on an elastic `SoftBody` couples it two-way to a 3D incompressible flow on
+  the same grid. The run reports the particle count, centre-of-mass height and
+  velocity, mass drift, and the plasticity, damage or fluid-coupling figures
+  with `backend: cpu (mpm)`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a double-single
   V-cycle-preconditioned pressure projection, and a geometric V-cycle for the

@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 252 | 4 | 17 | 28 | 301 |
+| 258 | 4 | 17 | 28 | 307 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `862` | `cargo test --workspace` reports 862 passed (828 library/integration + 34 doctests; one ignored cylinder refinement) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `864` | `cargo test --workspace` reports 864 passed (830 library/integration + 34 doctests; one ignored cylinder refinement); `cargo test --workspace -- --list` lists the same total | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -84,6 +84,12 @@ claims pinned by the docs-snippet tests.
 | R47 | MPM soft-bar particles | `90` | `physis run examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::mpm_soft_bar_run_matches_docs` | verified |
 | R48 | MPM soft-bar peak mean von Mises stress (Pa) | `1000.9836892719228` | same run and test | verified |
 | R49 | MPM soft-bar relative mass drift | `4.625929269271482e-16` | same run and test | verified |
+| R50 | `physis check` soft_block_fluid_3d reports ok items | `5` | `physis check examples/soft_block_fluid_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R51 | MPM fluid-coupled soft-block particles | `64` | `physis run examples/soft_block_fluid_3d.phys`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs` | verified |
+| R52 | MPM fluid-coupled soft-block steps | `33` | same run and test | verified |
+| R53 | MPM fluid-coupled soft-block terminal velocity (m/s) | `0.0043237826568003936` | same run and test | verified |
+| R54 | MPM fluid-coupled soft-block Schiller–Naumann error (%) | `0.08438762003685638` | same run and test | verified |
+| R55 | MPM fluid-coupled soft-block relative mass drift | `1.6176895428196529e-15` | same run and test | verified |
 
 ## docs/benchmarks.md
 
@@ -311,7 +317,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `862` | `cargo test --workspace` reports 862 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `864` | `cargo test --workspace` reports 864 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
