@@ -80,6 +80,24 @@ pub enum DiagnosticKind {
         /// The claimed invariant.
         quantity: String,
     },
+    /// A `conserves` clause has a non-zero boundary term that the checker
+    /// cannot prove cancels.
+    ConservationBoundary {
+        /// The claimed invariant.
+        quantity: String,
+        /// The boundary surface, when one is written.
+        surface: Option<String>,
+    },
+    /// A `conserves` clause matches divergences whose named flux symbols are
+    /// not the same, or a boundary flux that is not the divergence flux.
+    ConservationFluxSymbol {
+        /// The claimed invariant.
+        quantity: String,
+        /// The flux symbol expected from the divergence.
+        expected: String,
+        /// The conflicting flux symbol that was found.
+        found: String,
+    },
     /// A conservation claim the checker has no dimension table for.
     UnknownConservation {
         /// The claimed invariant.

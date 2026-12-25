@@ -2,6 +2,8 @@
 //! claimed flux, with the sign a conservation balance requires, or by a
 //! zero-flux time derivative of the conserved density.
 
+use std::collections::BTreeSet;
+
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::Law;
 
@@ -34,10 +36,29 @@ struct Balance {
     rate: Option<Sign>,
     /// The signs of the divergences that carry the claimed flux.
     matching: Vec<Sign>,
+    /// Symbols referenced by matching flux divergences.
+    flux_symbols: BTreeSet<String>,
+    /// Named flux symbols inside matching divergences, when the flux is a
+    /// single symbol such as `sigma` or `J`.
+    flux_names: Vec<String>,
+    /// Non-zero boundary terms (surface integrals or traces) in the equation.
+    boundaries: Vec<Boundary>,
     /// Whether a non-zero additive term is neither the density rate nor a
     /// divergence.
     source: bool,
 }
+
+/// A boundary term found in a conservation equation.
+#[derive(Debug)]
+struct Boundary {
+    /// The surface the term is integrated or restricted over, when written.
+    surface: Option<String>,
+    /// Symbols referenced by the boundary flux.
+    symbols: BTreeSet<String>,
+}
+
+/// Scope builtins that are not constitutive flux symbols.
+const BUILTIN_SYMBOLS: [&str; 4] = ["I", "g", "n_out", "x"];
 
 /// Checks every `conserves` clause of a law against its translated equations.
 pub(crate) fn check_conservation(
@@ -66,6 +87,80 @@ pub(crate) fn check_conservation(
             .iter()
             .map(|equation| balance(equation, density_rate, flux))
             .collect();
+
+        let named_fluxes: BTreeSet<&str> = balances
+            .iter()
+            .flat_map(|balance| balance.flux_names.iter().map(String::as_str))
+            .collect();
+        if named_fluxes.len() > 1 {
+            let names: Vec<&str> = named_fluxes.iter().copied().collect();
+            let expected = names[0];
+            let found = names[1..].join(", ");
+            diagnostics.push(error(
+                &law.name,
+                DiagnosticKind::ConservationFluxSymbol {
+                    quantity: quantity.clone(),
+                    expected: expected.to_string(),
+                    found: found.clone(),
+                },
+                format!(
+                    "`conserves {quantity}` matches divergences of different named fluxes (`{expected}` and `{found}`); use the same flux symbol"
+                ),
+            ));
+        }
+
+        for boundary in balances.iter().flat_map(|balance| &balance.boundaries) {
+            let surface = boundary.surface.as_deref().unwrap_or("the boundary");
+            diagnostics.push(error(
+                &law.name,
+                DiagnosticKind::ConservationBoundary {
+                    quantity: quantity.clone(),
+                    surface: boundary.surface.clone(),
+                },
+                format!(
+                    "`conserves {quantity}` has a non-zero boundary term on `{surface}`; the checker cannot prove boundary-flux cancellation"
+                ),
+            ));
+            let matching_symbols: BTreeSet<&str> = balances
+                .iter()
+                .flat_map(|balance| balance.flux_symbols.iter().map(String::as_str))
+                .filter(|name| !BUILTIN_SYMBOLS.contains(name))
+                .collect();
+            let boundary_symbols: BTreeSet<&str> = boundary
+                .symbols
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !BUILTIN_SYMBOLS.contains(name))
+                .collect();
+            if !matching_symbols.is_empty()
+                && !boundary_symbols.is_empty()
+                && !boundary_symbols
+                    .iter()
+                    .any(|name| matching_symbols.contains(name))
+            {
+                let expected = matching_symbols
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let found = boundary_symbols
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                diagnostics.push(error(
+                    &law.name,
+                    DiagnosticKind::ConservationFluxSymbol {
+                        quantity: quantity.clone(),
+                        expected: expected.clone(),
+                        found: found.clone(),
+                    },
+                    format!(
+                        "`conserves {quantity}` has a boundary flux `{found}` that is not the flux `{expected}` used in the divergence"
+                    ),
+                ));
+            }
+        }
 
         if balances.iter().any(|balance| !balance.matching.is_empty()) {
             if !balances.iter().any(has_matching_sign) {
@@ -158,14 +253,73 @@ fn balance(equation: &Equation, density_rate: Dimension, flux: Dimension) -> Bal
         for (divergence, divergence_sign) in &divergences {
             if flux_dimension(divergence) == flux {
                 balance.matching.push(*divergence_sign);
+                if let TermKind::Divergence(inner) = divergence.kind() {
+                    balance.flux_symbols.extend(term_symbols(inner));
+                    if let TermKind::Symbol(name) = inner.kind() {
+                        balance.flux_names.push(name.clone());
+                    }
+                }
             }
         }
+        let mut boundaries = Vec::new();
+        collect_boundaries(term, &mut boundaries);
+        let has_boundary = !boundaries.is_empty();
+        balance.boundaries.extend(boundaries);
         let is_divergence = !divergences.is_empty();
-        if derivative.is_none() && !is_divergence && !term.is_zero() {
+        if derivative.is_none() && !is_divergence && !has_boundary && !term.is_zero() {
             balance.source = true;
         }
     }
     balance
+}
+
+/// Records every non-zero boundary term (surface integral or surface trace)
+/// inside `term`.
+fn collect_boundaries(term: &Term, out: &mut Vec<Boundary>) {
+    match term.kind() {
+        TermKind::Neg(inner) => collect_boundaries(inner, out),
+        TermKind::Integral {
+            surface,
+            integrand,
+            measure,
+        } => {
+            if matches!(measure.as_deref(), Some("dV")) {
+                collect_boundaries(integrand, out);
+            } else {
+                out.push(Boundary {
+                    surface: surface.clone(),
+                    symbols: term_symbols(integrand),
+                });
+            }
+        }
+        TermKind::Restrict { expr, surface } => {
+            out.push(Boundary {
+                surface: Some(surface.clone()),
+                symbols: term_symbols(expr),
+            });
+        }
+        _ => {
+            for child in term.kind().children() {
+                collect_boundaries(child, out);
+            }
+        }
+    }
+}
+
+/// Every symbol referenced by `term`.
+fn term_symbols(term: &Term) -> BTreeSet<String> {
+    let mut symbols = BTreeSet::new();
+    collect_symbols(term, &mut symbols);
+    symbols
+}
+
+fn collect_symbols(term: &Term, out: &mut BTreeSet<String>) {
+    if let TermKind::Symbol(name) = term.kind() {
+        out.insert(name.clone());
+    }
+    for child in term.kind().children() {
+        collect_symbols(child, out);
+    }
 }
 
 /// Flattens `term` into additive terms with their sign in `left - right == 0`.

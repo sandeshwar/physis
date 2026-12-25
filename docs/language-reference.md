@@ -123,8 +123,9 @@ header. They report:
 - illegal differential-operator operands and inconsistent topological forms;
 - Eulerian/Lagrangian frame mistakes;
 - `conserves` claims with no matching divergence or conserved-density time
-  derivative, a flux divergence with the same sign as the time derivative, or a
-  density rate balanced only by a source;
+  derivative, a flux divergence with the same sign as the time derivative, a
+  density rate balanced only by a source, a non-zero boundary term, or
+  inconsistent named flux symbols;
 - reaction atom, molar-mass and charge imbalances;
 - `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
 
@@ -829,7 +830,9 @@ A law declares parameters, an optional domain set, an optional list of names in
 material, checks the domain set, translates every `let` and equation, checks
 dimensions, forms and frames, and validates each `conserves` claim against a
 sign-consistent divergence of the claimed flux or a conserved-density time
-derivative in the equations. A `let` type is a `type-ref`: it can name a type
+derivative in the equations. Non-zero boundary terms (surface integrals or
+surface traces) and matching divergences that name different flux symbols are
+reported as unproven. A `let` type is a `type-ref`: it can name a type
 and a unit text, but it cannot carry a `@marker`. A marked field must be
 declared with `field`. The left side of a
 statement is parsed below comparison precedence, so a top-level comparison on
@@ -1036,14 +1039,21 @@ cover.
   only from a `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol`, but there is no rate-law declaration and
   `rate` remains an ordinary uninterpreted binding.
-- **Conservation proofs beyond the check heuristic.** `conserves` checks that
-  the flux named by the claim appears in a divergence whose sign balances the
-  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), and rejects a
-  claim whose density rate is balanced only by a source or sink. A zero-flux
-  density rate (`∂ρ/∂t == 0`) is accepted; a source written alongside a
-  divergence is accepted as a balance with sources rather than a strict
-  conservation law. The checker does not prove boundary terms, constitutive flux
-  signs, or that the whole equation is a conservative discretisation.
+- **Conservation proofs beyond the check heuristic.** `conserves X` checks the
+  canonical density and flux dimensions of `X`: an equation must contain a
+  divergence of a flux with those dimensions whose sign balances the
+  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), or a zero-flux
+  density rate (`∂ρ/∂t == 0`). A claim whose density rate is balanced only by a
+  source or sink is rejected. A source written alongside a divergence is
+  accepted as a balance with sources rather than a strict conservation law.
+  Non-zero boundary terms (surface integrals and surface traces) in a law that
+  claims conservation, and named divergences that use different flux symbols,
+  are diagnosed because the checker cannot prove their cancellation or
+  constitutive equivalence. The `conserves` clause names a quantity, not a flux
+  symbol, so the checker cannot prove that a divergence's flux is the
+  constitutive flux the author intended, that boundary fluxes match across
+  coupled domains, or that the whole equation is a conservative discretisation.
+  Multiple laws conserving the same quantity are checked independently.
 - **Frame conversions.** Fields accept an explicit
   `[frame: eulerian|lagrangian]` attribute, which must agree with the
   declaration site (top-level Eulerian, body and population fields Lagrangian)
