@@ -51,6 +51,7 @@ mod projection;
 mod projection3d;
 mod stencil;
 mod support;
+mod tiled_transport;
 mod transport;
 mod transport3d;
 mod velocity3d;
@@ -72,6 +73,7 @@ pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
 };
+pub use tiled_transport::DsTiledTransportSolver;
 pub use transport::{CoupledModel, DsTransportSolver, GpuTiming, LocalStep, TransportModel};
 pub use transport3d::{
     AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, DsTransportSolver3D, GpuTiming3D,
