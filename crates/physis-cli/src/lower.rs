@@ -361,6 +361,9 @@ pub struct Thermal3DConfig {
     pub mass: f64,
     /// Properties accepted but not integrated by the reference solver.
     pub notes: Vec<String>,
+    /// The `surrogate` clause the solve requested, if any.
+    #[allow(dead_code)]
+    pub surrogate: Option<SurrogateClause>,
 }
 
 /// Coupled incompressible flow and thermal transport on a fluid/solid grid.
@@ -2556,11 +2559,11 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let (duration, cfl, solve_notes, surrogate) =
         lower_solve3d(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
-    if let Some(clause) = &surrogate {
+    if coupled && let Some(clause) = &surrogate {
         notes.push(format!(
-            "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
-             (Neumann conduction or periodic uniform advection); \
-             this 3D thermal solve falls back to the FVM reference",
+            "surrogate `{}`: the learned operator covers the 2D thermal regimes and 16x16x16 \
+             3D periodic conduction only; this 3D coupled thermal–flow solve falls back to the \
+             FVM reference",
             clause.target
         ));
     }
@@ -2723,6 +2726,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         duration,
         mass,
         notes,
+        surrogate,
     })))
 }
 

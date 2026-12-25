@@ -28,23 +28,37 @@ use physis_discir::{
 #[cfg(feature = "surrogate")]
 use physis_surrogate::Field as SurrogateField;
 #[cfg(feature = "surrogate")]
+use physis_surrogate::Field3D as SurrogateField3D;
+#[cfg(feature = "surrogate")]
 use physis_surrogate::advection::AdvectionTrainConfig;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::advection3d::AdvectionOperator3D;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::data::{
     ADVECTION_DT_FRACTION, STABILITY_FRACTION, Solver as SurrogateSolver,
 };
 #[cfg(feature = "surrogate")]
+use physis_surrogate::data3d::Solver3D as SurrogateSolver3D;
+#[cfg(feature = "surrogate")]
 use physis_surrogate::fourier::FourierBasis;
+#[cfg(feature = "surrogate")]
+use physis_surrogate::fourier3d::FourierBasis3D;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::regime::Regime;
 #[cfg(feature = "surrogate")]
+use physis_surrogate::regime3d::Regime3D;
+#[cfg(feature = "surrogate")]
 use physis_surrogate::runtime::{Surrogate, SurrogateRuntime};
+#[cfg(feature = "surrogate")]
+use physis_surrogate::runtime3d::SurrogateRuntime3D;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::spectral::SpectralBasis;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::train::{
     ALPHA, K_BAND, LATTICE, MAX_SPEED, TrainConfig, advection_setup, standard_setup,
 };
+#[cfg(feature = "surrogate")]
+use physis_surrogate::train3d::{ALPHA_3D, K_BAND_3D, LATTICE_3D, MAX_SPEED_3D, standard3d_setup};
 
 use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
@@ -190,6 +204,8 @@ pub enum SurrogateRegime {
     Diffusion,
     /// The 32x32 periodic uniform-velocity advection–diffusion operator.
     Advection,
+    /// The 16x16x16 periodic 3D advection–diffusion operator.
+    Periodic3D,
 }
 
 impl SurrogateRegime {
@@ -198,6 +214,7 @@ impl SurrogateRegime {
         match self {
             Self::Diffusion => "diffusion (32x32 Neumann)",
             Self::Advection => "advection–diffusion (32x32 periodic)",
+            Self::Periodic3D => "advection–diffusion (16x16x16 periodic)",
         }
     }
 
@@ -206,6 +223,7 @@ impl SurrogateRegime {
         match self {
             Self::Diffusion => "diffusion",
             Self::Advection => "advection",
+            Self::Periodic3D => "advection3d",
         }
     }
 }
@@ -257,6 +275,18 @@ pub struct SurrogatePlan {
     pub dt: f64,
     /// The state the learned operator starts from.
     pub initial: SurrogateField,
+}
+
+/// A 3D `surrogate` clause that passed the regime check.
+#[cfg(feature = "surrogate")]
+#[derive(Clone, Debug)]
+pub struct SurrogatePlan3D {
+    /// The law or reaction the solve named.
+    pub target: String,
+    /// Coarse step length of the learned operator, in seconds.
+    pub dt: f64,
+    /// The state the learned operator starts from.
+    pub initial: SurrogateField3D,
 }
 
 /// A completed `--amr` run.
@@ -2311,6 +2341,13 @@ pub fn resolve_surrogate(config: &Config) -> SurrogateResolution {
             },
             None => SurrogateResolution::NotRequested,
         },
+        Config::Thermal3D(thermal) => match &thermal.surrogate {
+            Some(clause) => match plan_surrogate_thermal3d(thermal, clause) {
+                Ok(_) => SurrogateResolution::Run,
+                Err(reason) => SurrogateResolution::Fallback(reason),
+            },
+            None => SurrogateResolution::NotRequested,
+        },
         _ => SurrogateResolution::NotRequested,
     }
 }
@@ -2403,7 +2440,9 @@ fn plan_surrogate_thermal(
             .with_bounds(Bounds::neumann());
     let trained_dt = match regime {
         SurrogateRegime::Diffusion => STABILITY_FRACTION * trained_dx * trained_dx / ALPHA,
-        SurrogateRegime::Advection => ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA,
+        SurrogateRegime::Advection | SurrogateRegime::Periodic3D => {
+            ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA
+        }
     };
     let stable_dt = config.cfl.stable_dt(&model).ok_or_else(|| {
         format!("{label}: the solve has no finite CFL step; falling back to the FVM reference")
@@ -2411,7 +2450,7 @@ fn plan_surrogate_thermal(
     if (stable_dt - trained_dt).abs() > 1e-9 * trained_dt {
         let suggestion = match regime {
             SurrogateRegime::Diffusion => "set `max_courant: 0.8` for the trained step".to_owned(),
-            SurrogateRegime::Advection => {
+            SurrogateRegime::Advection | SurrogateRegime::Periodic3D => {
                 let rate = config.cfl.local_cfl(&model, 1.0).max_abs();
                 format!(
                     "set `max_courant: {}` for the trained step",
@@ -2455,6 +2494,10 @@ fn run_surrogate_thermal(
             )?;
             run_surrogate_operator(config, plan, setup.operator, &setup.solver, step_cap, sink)
         }
+        SurrogateRegime::Periodic3D => Err(format!(
+            "surrogate `{}`: the 3D periodic regime cannot cover a 2D thermal solve",
+            plan.target
+        )),
     }
 }
 
@@ -2579,6 +2622,242 @@ where
         }),
     };
     Ok((outcome, current))
+}
+
+/// Checks whether a 3D conduction problem lies inside the 3D periodic regime.
+///
+/// The 3D conduction path does not advect, so the regime is checked at zero
+/// velocity. The grid must be the trained 16x16x16 unit cube, diffusivity and
+/// capacity uniform, the initial field smooth inside the amplitude band, and
+/// the solve's CFL step must equal the trained coarse step.
+#[cfg(feature = "surrogate")]
+fn plan_surrogate_thermal3d(
+    config: &Thermal3DConfig,
+    clause: &SurrogateClause,
+) -> Result<SurrogatePlan3D, String> {
+    let label = format!("surrogate `{}`", clause.target);
+    let initial = SurrogateField3D::from_scalar3d(&config.temperature);
+    let basis = FourierBasis3D::new(LATTICE_3D, LATTICE_3D, LATTICE_3D, K_BAND_3D)
+        .map_err(|error| format!("{label}: the learned 3D basis could not be built: {error}"))?;
+    let regime = Regime3D::periodic(LATTICE_3D, LATTICE_3D, LATTICE_3D, K_BAND_3D, MAX_SPEED_3D);
+    if let Err(error) = regime.check(&initial, &basis) {
+        return Err(format!(
+            "{label}: {error}; falling back to the FVM reference"
+        ));
+    }
+    let trained_dx = 1.0 / LATTICE_3D as f64;
+    let dx = config.grid.dx();
+    let dy = config.grid.dy();
+    let dz = config.grid.dz();
+    if (dx - trained_dx).abs() > 1e-12
+        || (dy - trained_dx).abs() > 1e-12
+        || (dz - trained_dx).abs() > 1e-12
+    {
+        return Err(format!(
+            "{label}: the learned 3D operator was trained on a unit-cube 16x16x16 lattice \
+             (dx = {trained_dx} m), but this grid has dx = {dx} m, dy = {dy} m, dz = {dz} m; \
+             falling back to the FVM reference"
+        ));
+    }
+    let mut diffusivity_min = f64::INFINITY;
+    let mut diffusivity_max = f64::NEG_INFINITY;
+    let mut capacity_min = f64::INFINITY;
+    let mut capacity_max = f64::NEG_INFINITY;
+    for (i, j, k) in config.grid.iter_cells() {
+        let diffusivity = config.diffusivity.value(i as isize, j as isize, k as isize);
+        diffusivity_min = diffusivity_min.min(diffusivity);
+        diffusivity_max = diffusivity_max.max(diffusivity);
+        let capacity = config.capacity.at(i as isize, j as isize, k as isize);
+        capacity_min = capacity_min.min(capacity);
+        capacity_max = capacity_max.max(capacity);
+    }
+    let tolerance = 1e-12 * ALPHA_3D.max(1.0);
+    if (diffusivity_max - diffusivity_min).abs() > tolerance {
+        return Err(format!(
+            "{label}: the learned 3D operator was trained for a uniform diffusivity of \
+             {ALPHA_3D} m²/s, but this solve is piecewise in [{diffusivity_min}, \
+             {diffusivity_max}] m²/s; falling back to the FVM reference"
+        ));
+    }
+    if (diffusivity_min - ALPHA_3D).abs() > tolerance {
+        return Err(format!(
+            "{label}: the learned 3D operator was trained at diffusivity {ALPHA_3D} m²/s, but \
+             this solve has {diffusivity_min} m²/s; falling back to the FVM reference"
+        ));
+    }
+    if (capacity_max - capacity_min).abs() > 1e-12 * capacity_max.max(1.0) {
+        return Err(format!(
+            "{label}: the learned 3D operator assumes a uniform volumetric heat capacity, but \
+             this solve is piecewise in [{capacity_min}, {capacity_max}] J/(m³·K); falling back \
+             to the FVM reference"
+        ));
+    }
+    let mut velocity = FaceVector3D::zero(&config.grid);
+    velocity.set_bounds(Bounds3D::periodic());
+    let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_bounds(Bounds3D::periodic());
+    let trained_dt = ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA_3D;
+    let stable_dt = config.cfl.stable_dt(&model).ok_or_else(|| {
+        format!("{label}: the solve has no finite CFL step; falling back to the FVM reference")
+    })?;
+    if (stable_dt - trained_dt).abs() > 1e-9 * trained_dt {
+        let rate = config.cfl.local_cfl(&model, 1.0).max_abs();
+        return Err(format!(
+            "{label}: the learned 3D operator's coarse step is {trained_dt} s, but the solve's \
+             CFL step is {stable_dt} s (set `max_courant: {}` for the trained step); falling \
+             back to the FVM reference",
+            trained_dt * rate
+        ));
+    }
+    Ok(SurrogatePlan3D {
+        target: clause.target.clone(),
+        dt: trained_dt,
+        initial,
+    })
+}
+
+/// Advances a 3D thermal problem with the learned 16³ periodic operator and
+/// audits every step, returning the outcome.
+#[cfg(feature = "surrogate")]
+fn run_surrogate_thermal3d(
+    config: &Thermal3DConfig,
+    plan: &SurrogatePlan3D,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    let setup = standard3d_setup([0.0, 0.0, 0.0], &AdvectionTrainConfig::default())
+        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
+    run_surrogate_operator_3d(config, plan, setup.operator, &setup.solver, step_cap, sink)
+}
+
+/// Runs the trained 3D operator and compares the trajectory with the periodic
+/// FVM reference of the same regime.
+#[cfg(feature = "surrogate")]
+fn run_surrogate_operator_3d(
+    config: &Thermal3DConfig,
+    plan: &SurrogatePlan3D,
+    operator: AdvectionOperator3D,
+    reference_solver: &SurrogateSolver3D,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    let raw_steps = config.duration / plan.dt;
+    let natural = if (raw_steps - raw_steps.round()).abs() < 1e-9 {
+        raw_steps.round() as usize
+    } else {
+        raw_steps.ceil() as usize
+    };
+    let steps = match step_cap {
+        Some(cap) => natural.min(cap as usize),
+        None => natural,
+    };
+    let mut runtime = SurrogateRuntime3D::new(operator);
+    let mut current = plan.initial.clone();
+    let initial_max = current.max_abs().max(f64::MIN_POSITIVE);
+    let field_range = current.range();
+    let mut max_abs_ratio = 0.0_f64;
+    let mut max_drift = 0.0_f64;
+    let mut max_shift = 0.0_f64;
+    let mut max_residual = 0.0_f64;
+    let mut zero_drift_steps = 0usize;
+    for index in 0..steps {
+        let (next, audit) = runtime.step(index, &current).map_err(|error| {
+            format!(
+                "surrogate `{}` rejected a state at step {index}: {error}; falling back to the \
+                 FVM reference",
+                plan.target
+            )
+        })?;
+        max_abs_ratio = max_abs_ratio.max(audit.max_abs / initial_max);
+        max_drift = max_drift.max(audit.correction.drift.abs());
+        max_shift = max_shift.max(audit.correction.shift_percent_of_range);
+        max_residual = max_residual.max(audit.correction.field_residual.abs());
+        if audit.correction.drift.to_bits() == 0.0_f64.to_bits() {
+            zero_drift_steps += 1;
+        }
+        current = next;
+        let step = index + 1;
+        if sink.due(step) {
+            let time = (step as f64 * plan.dt).min(config.duration);
+            sink.record(
+                step,
+                time,
+                &FinalField::ThreeD {
+                    name: "temperature".to_owned(),
+                    field: current.to_scalar3d(&config.grid),
+                },
+            )?;
+        }
+    }
+
+    let final_scalar = current.to_scalar3d(&config.grid);
+    let reference = reference_solver.run(&plan.initial, steps);
+    let agreement = current.relative_error(&reference);
+    let mut ledger = ConservationLedger3D::new();
+    ledger.begin_energy(&config.temperature, &config.capacity);
+    let report = ledger.finish(None, Some((&final_scalar, &config.capacity)));
+    let conservation = ConservationReport {
+        mass_initial: config.mass,
+        mass_final: config.mass,
+        mass_in: 0.0,
+        mass_out: 0.0,
+        mass_drift: 0.0,
+        energy_initial: report.energy_initial,
+        energy_final: report.energy_final,
+        energy_in: report.energy_in,
+        energy_out: report.energy_out,
+        energy_drift: report.energy_drift,
+    };
+    let mut velocity = FaceVector3D::zero(&config.grid);
+    velocity.set_bounds(Bounds3D::periodic());
+    let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_bounds(Bounds3D::periodic());
+    let max_courant = config.cfl.local_cfl(&model, plan.dt).max_abs();
+    let sphere_mean = mean_temperature3d(&final_scalar, &config.sphere);
+    let water_mean = mean_temperature3d(&final_scalar, &config.sphere.complement());
+    let simulated_seconds = (steps as f64 * plan.dt).min(config.duration);
+
+    let outcome = Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds,
+        max_courant,
+        conservation,
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        reaction_spatial3d: None,
+        population: None,
+        flow: None,
+        flow3d: None,
+        channel: None,
+        mpm: None,
+        surrogate: Some(SurrogateOutcome {
+            target: plan.target.clone(),
+            ran: true,
+            regime: Some(SurrogateRegime::Periodic3D),
+            agreement: Some(agreement),
+            fallback: None,
+            audit: Some(SurrogateAudit {
+                steps,
+                step_seconds: plan.dt,
+                max_drift,
+                zero_drift_steps,
+                max_shift_percent_of_range: max_shift,
+                field_range,
+                max_field_residual: max_residual,
+                max_abs_ratio,
+            }),
+        }),
+        field: Some(FinalField::ThreeD {
+            name: "temperature".to_owned(),
+            field: final_scalar,
+        }),
+    };
+    Ok(outcome)
 }
 
 fn execute_thermal_fvm(
@@ -3001,9 +3280,51 @@ pub fn execute_tiled3d(
     })
 }
 
-/// Runs the conduction-only 3D thermal configuration on the CPU by at most
-/// `step_cap` steps.
+/// Runs the conduction-only 3D thermal configuration, dispatching to the
+/// learned 16³ periodic operator when a `surrogate` clause is inside its
+/// regime and falling back to the FVM reference otherwise.
 fn execute_thermal3d(
+    config: &Thermal3DConfig,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    #[cfg(feature = "surrogate")]
+    if let Some(clause) = &config.surrogate {
+        return match plan_surrogate_thermal3d(config, clause) {
+            Ok(plan) => match run_surrogate_thermal3d(config, &plan, step_cap, sink) {
+                Ok(outcome) => Ok(outcome),
+                Err(reason) => execute_thermal3d_fallback(config, step_cap, clause, reason, sink),
+            },
+            Err(reason) => execute_thermal3d_fallback(config, step_cap, clause, reason, sink),
+        };
+    }
+    execute_thermal3d_fvm(config, step_cap, sink)
+}
+
+/// Runs the reference FVM when the learned 3D operator cannot cover the problem.
+#[cfg(feature = "surrogate")]
+fn execute_thermal3d_fallback(
+    config: &Thermal3DConfig,
+    step_cap: Option<u32>,
+    clause: &SurrogateClause,
+    reason: String,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    let mut outcome = execute_thermal3d_fvm(config, step_cap, sink)?;
+    outcome.surrogate = Some(SurrogateOutcome {
+        target: clause.target.clone(),
+        ran: false,
+        regime: None,
+        agreement: None,
+        fallback: Some(reason),
+        audit: None,
+    });
+    Ok(outcome)
+}
+
+/// Runs the conduction-only 3D thermal configuration with the FVM reference by
+/// at most `step_cap` steps.
+fn execute_thermal3d_fvm(
     config: &Thermal3DConfig,
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
@@ -4829,6 +5150,9 @@ impl Report<'_> {
             config.grid.dx()
         )?;
         writeln!(f, "backend: {}", outcome.backend)?;
+        if let Some(surrogate) = &outcome.surrogate {
+            fmt_surrogate(f, surrogate)?;
+        }
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
