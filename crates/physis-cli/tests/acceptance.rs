@@ -1811,6 +1811,15 @@ fn thermal_fixture() -> TempPhys {
         + "\n}".len();
     let mut thermal = String::from(&source[..start]);
     thermal.push_str(&source[end..]);
+    let thermal: String = thermal
+        .lines()
+        .filter(|line| {
+            !line.contains("traction")
+                && !line.contains("Sphere.ext_force")
+                && !line.contains("Sphere.ext_torque")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!thermal.contains("FluidMomentum"));
     TempPhys::new(&thermal)
 }
@@ -1939,6 +1948,15 @@ fn thermal_3d_fixture() -> TempPhys {
         + "\n}".len();
     let mut thermal = String::from(&COUPLED_3D_SOURCE[..start]);
     thermal.push_str(&COUPLED_3D_SOURCE[end..]);
+    let thermal: String = thermal
+        .lines()
+        .filter(|line| {
+            !line.contains("traction")
+                && !line.contains("Sphere.ext_force")
+                && !line.contains("Sphere.ext_torque")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!thermal.contains("FluidMomentum"));
     TempPhys::new(&thermal)
 }
