@@ -317,9 +317,11 @@ Multiplication is form-sensitive too: a `Point` scales any other form, two
 `Face × Face` stays `Face`, and the remaining pairs are rejected as needing a
 contraction operator. A product of two arbitrary forms is not silently allowed.
 
-The checker does not prove algebraic identities such as `∇ · (∇ × F) ≡ 0`.
-`physis_physir::calculus::simplify` can rewrite them, but `physis check` uses
-the operator rules above and does not run that simplifier over the file.
+The checker simplifies each side of a law as it type-checks it, so the static
+exterior identities `∇ · (∇ × F) ≡ 0` and `∇ × (∇ f) ≡ 0` are recognised as
+typed zeros. An identity-zero side therefore matches an untyped `0`, while a
+genuine dimension mismatch — including a wrong inner operand dimension — is
+still reported.
 
 ## Frames
 
@@ -948,9 +950,6 @@ cover.
   density, appears with the right dimension. The checker does not prove flux
   signs, boundary terms, or that the whole equation is a conservative
   discretisation.
-- **Static exterior identities.** The operator forms are enforced, but
-  `∇ · (∇ × F) ≡ 0` is not rewritten or proved by `physis check`.
-  `calculus::simplify` implements the identity for direct users of `physis-physir`.
 - **Explicit frames and conversions.** Frames are inferred (top-level fields
   Eulerian, body fields Lagrangian) and derivative misuse is rejected, but there
   is no `frame` syntax and no conversion other than an explicit material
