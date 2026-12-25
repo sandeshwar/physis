@@ -114,8 +114,9 @@ run reports as many independent syntax mistakes as it can find.
 
 Semantic diagnostics use the same `path:line:column: error: Declaration: message`
 or `path:line:column: warning: Declaration: message` form. The span points at the
-offending statement when one can be identified, and otherwise at the declaration
-header. They report:
+offending expression when the checker narrows one down (for example the term
+whose operands disagree), then at the enclosing statement or binding, and
+otherwise at the declaration header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
 - unparseable units and dimensionally unbalanced equations, assignments,
@@ -1049,7 +1050,11 @@ for an unknown member or a dimension mismatch. Every rigid body carries the
 can update with `+=`. It requires the `on` set to be a `∂` boundary, compares
 the form and sign of both sides of a flux-continuity equation (a `flux(…)` call
 or a `… · n_out` normal component), and type-checks a `traction` binding as a
-force per area (`Vector<Pa>`). Because it reasons over declarations, it does not
+force per area (`Vector<Pa>`). `physis run` applies a constant `traction`
+binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as a uniform
+surface force on the 2D body; a stress-derived expression such as
+`sigma · n_out` is typed but not integrated, and the Brinkman penalization
+traction stays the default. Because it reasons over declarations, it does not
 prove that the named boundaries touch or overlap geometrically, type `flux(…)`
 calls, read the orientation of an additive flux difference, or check a traction
 balance beyond that binding; the grammar has a single `traction` binding and no
@@ -1186,7 +1191,9 @@ cover.
   geometrically, what a `flux(…)` call carries (it remains opaque), the
   orientation of an additive flux difference, or a traction balance beyond the
   binding's own type; the grammar has a single `traction` binding and no
-  per-side traction equation.
+  per-side traction equation. `physis run` integrates a constant `traction`
+  binding as a uniform surface force on the 2D body (the Brinkman penalty is
+  the default when the binding is absent or stress-derived).
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
@@ -1207,11 +1214,14 @@ cover.
   slope limiter): it is second order on smooth monotone fields and falls back
   to first-order upwind across the immersed-body temperature jump, so the
   advected temperature stays inside the known range. A body that
-  declares `gravity: (…)`, `vel` or `omega` is released: the net weight, the
-  declared initial velocity/angular velocity and the momentum the Brinkman
+  declares `gravity: (…)`, `vel`, `omega` or a constant couple `traction` is
+  released: the net weight, the declared initial velocity/angular velocity, the
+  uniform interface traction (integrated as `traction × 2πR` N on the
+  unit-depth disk) and the momentum the Brinkman
   penalty removes from the fluid move it, the body region is re-rasterised each
-  step, and its position, velocity, force, torque and distance are reported. A
-  body that declares none of them is held at its initial position. Without a
+  step, and its position, velocity, force, torque, declared traction and
+  distance are reported. A body that declares none of them is held at its
+  initial position. Without a
   momentum law the run is conduction-only with a fixed initial velocity. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a

@@ -1336,3 +1336,34 @@ law Bad(m: Water) over Tank {
         );
     }
 }
+
+#[test]
+fn a_binding_mismatch_inside_an_expression_carries_the_offending_term_span() {
+    let source = "material Water {\n    rho0: 1.0<kg/m^3> + 2.0<s>\n}\n";
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::Dimensional { .. }))
+        .expect("the seeded mismatch is reported");
+    let span = diagnostic.diagnostic.span;
+    assert_eq!(line_column(source, span.start), (2, 11));
+    assert_eq!(&source[span.start..span.end], "1.0<kg/m^3> + 2.0<s>");
+}
+
+#[test]
+fn an_equation_mismatch_inside_an_expression_carries_the_offending_term_span() {
+    let source = r#"domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank {
+    T == 1<K> + 1<s>
+}
+"#;
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::Dimensional { .. }))
+        .expect("the seeded mismatch is reported");
+    let span = diagnostic.diagnostic.span;
+    assert_eq!(line_column(source, span.start), (4, 10));
+    assert_eq!(&source[span.start..span.end], "1<K> + 1<s>");
+}
