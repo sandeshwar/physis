@@ -407,6 +407,7 @@ claims pinned by the docs-snippet tests.
 | V19 | 3D SSA threshold sweep spread across 1/100/1000 (%) | `0.06` | `cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture`; resolved continuum `0.79%` from pure SSA | verified |
 | V20 | 3D GPU speed at 96³ (release) | `3.2` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
 | V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
+| V22 | 3D unit-cube heat mode observed order and fine L2 error | `2.011` | `cargo test -p physis-discir --test heat3d_mode -- --nocapture`; fine error `5.961e-5` | verified |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
