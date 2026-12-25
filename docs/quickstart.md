@@ -541,13 +541,13 @@ pinned in the [architecture page](architecture.md#the-tiled-conduction-run).
 ./target/debug/physis run examples/conduction_2d.phys --upscale 8
 ```
 
-On the 2D conduction path, `--upscale K` groups the conductivity field into
-K×K blocks, solves the steady coarse problem with the periodic effective
-tensors from `physis-scale`, checks each tensor against its arithmetic/harmonic
-bounds, and compares the coarse field with the dense fine reference. Coarse
-cells whose macro gradient exceeds `--zoom-threshold` (default 1.0) are zoomed
-on the true `k(x)` and reported separately. The report uses
-`backend: cpu (upscale)`; `--json` emits the same figures. Other lowerings
+On the 2D and 3D conduction paths, `--upscale K` groups the conductivity field
+into K×K blocks (K×K×K cubes in 3D), solves the steady coarse problem with the
+periodic effective tensors from `physis-scale`, checks each tensor against its
+arithmetic/harmonic bounds, and compares the coarse field with the dense fine
+reference. Coarse cells whose macro gradient exceeds `--zoom-threshold`
+(default 1.0) are zoomed on the true `k(x)` and reported separately. The report
+uses `backend: cpu (upscale)`; `--json` emits the same figures. Other lowerings
 reject the flag with exit code `2`.
 
 ### Run the soft-body example

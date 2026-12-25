@@ -1,12 +1,84 @@
-//! Acceptance tests for `physis run --upscale K`: the 2D conduction steady
-//! solve is upscaled through `physis-scale`, its effective tensors pass the
-//! arithmetic/harmonic bounds check, the optional zoom is counted, and the
-//! coarse and zoomed errors are compared with the dense fine reference.
+//! Acceptance tests for `physis run --upscale K` on the 2D and 3D conduction
+//! steady solves: the fields are upscaled through `physis-scale`, the effective
+//! tensors pass the arithmetic/harmonic bounds check, the optional zoom is
+//! counted, and the coarse and zoomed errors are compared with the dense fine
+//! reference.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXE: &str = env!("CARGO_BIN_EXE_physis");
+
+/// A small 3D conduction module with a steel sphere in water: no momentum law,
+/// so the run stays on the 3D conduction path.
+const CONDUCTION_3D: &str = r"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 2mm..10cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 25<cm>), pos: (0.5, 0.5, 0.5)<m>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+";
+
+/// A uniquely named `.phys` file that removes itself.
+struct TempPhys {
+    path: PathBuf,
+}
+
+impl TempPhys {
+    fn new(source: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "physis-cli-upscale-{}-{id}.phys",
+            std::process::id()
+        ));
+        fs::write(&path, source).expect("the fixture is writable");
+        Self { path }
+    }
+
+    fn run_with(&self, extra: &[&str]) -> Output {
+        let mut arguments = vec!["run", self.path.to_str().expect("utf-8 path")];
+        arguments.extend_from_slice(extra);
+        physis(&arguments)
+    }
+}
+
+impl Drop for TempPhys {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 fn example(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -197,7 +269,7 @@ fn upscale_rejects_unsupported_inputs() {
         stderr(&zero)
     );
 
-    let sphere = example("hot_sphere_3d.phys");
+    let sphere = example("hot_sphere_2d.phys");
     let non_thermal = physis(&[
         "run",
         sphere.to_str().expect("utf-8 path"),
@@ -211,7 +283,7 @@ fn upscale_rejects_unsupported_inputs() {
         stderr(&non_thermal)
     );
     assert!(
-        stderr(&non_thermal).contains("only supports the 2D conduction thermal path"),
+        stderr(&non_thermal).contains("only supports the 2D and 3D conduction thermal paths"),
         "{}",
         stderr(&non_thermal)
     );
@@ -235,5 +307,127 @@ fn upscale_rejects_unsupported_inputs() {
         stderr(&export).contains("export flags are not supported with --upscale"),
         "{}",
         stderr(&export)
+    );
+}
+
+fn run_conduction_3d(extra: &[&str]) -> Output {
+    let module = TempPhys::new(CONDUCTION_3D);
+    module.run_with(extra)
+}
+
+#[test]
+fn upscale_3d_reports_bounds_zoom_and_l2_errors() {
+    let output = run_conduction_3d(&["--upscale", "8", "--grid", "16"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--upscale 8 must succeed on the 3D conduction path:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("grid: 16 x 16 x 16 cells"), "{text}");
+    assert!(text.contains("upscale ratio: 8"), "{text}");
+    assert!(text.contains("coarse grid: 2 x 2 x 2 cells"), "{text}");
+    assert!(
+        text.contains("effective tensors: 8 cells, bounds check: ok"),
+        "{text}"
+    );
+
+    let coarse = value_after(&text, "L2 error (coarse):");
+    let zoomed = value_after(&text, "L2 error (zoomed):");
+    assert!(
+        coarse.is_finite() && coarse > 0.0,
+        "coarse L2 error {coarse} is not positive and finite"
+    );
+    assert!(
+        zoomed.is_finite() && zoomed >= 0.0,
+        "zoomed L2 error {zoomed} is not finite"
+    );
+
+    let cells = value_after(&text, "zoom cells:") as usize;
+    let rounds = value_after(&text, "zoom rounds:") as usize;
+    let steps = value_after(&text, "zoom steps:") as usize;
+    assert!(
+        cells > 0,
+        "the default threshold must demand cells:\n{text}"
+    );
+    assert!(steps >= cells, "each demanded cell needs at least one step");
+    assert!(rounds >= 1);
+    assert!(text.contains("zoom converged: true"), "{text}");
+}
+
+#[test]
+fn upscale_3d_json_matches_the_text_report() {
+    let text_output = run_conduction_3d(&["--upscale", "8", "--grid", "16"]);
+    let json_output = run_conduction_3d(&["--upscale", "8", "--grid", "16", "--json"]);
+    assert_eq!(
+        text_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&text_output)
+    );
+    assert_eq!(
+        json_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&json_output)
+    );
+    let text = stdout(&text_output);
+    let body = stdout(&json_output);
+
+    assert!(body.contains("\"bounds_check\": \"ok\""), "{body}");
+    assert_eq!(json_number(&body, "upscale_ratio"), 8.0);
+    assert_eq!(json_number(&body, "cells_checked"), 8.0);
+    assert!(
+        body.contains("\"coarse_grid\": {\"nx\": 2, \"ny\": 2, \"nz\": 2}"),
+        "{body}"
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_coarse"),
+        value_after(&text, "L2 error (coarse):")
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_zoomed"),
+        value_after(&text, "L2 error (zoomed):")
+    );
+    assert_eq!(
+        json_number(&body, "cells"),
+        value_after(&text, "zoom cells:")
+    );
+    assert_eq!(
+        json_number(&body, "steps"),
+        value_after(&text, "zoom steps:")
+    );
+}
+
+#[test]
+fn upscale_3d_rejects_unsupported_inputs() {
+    let indivisible = run_conduction_3d(&["--upscale", "8", "--grid", "12"]);
+    assert_eq!(
+        indivisible.status.code(),
+        Some(2),
+        "{}",
+        stderr(&indivisible)
+    );
+    assert!(
+        stderr(&indivisible).contains("divisible by 8"),
+        "{}",
+        stderr(&indivisible)
+    );
+
+    let coupled = example("hot_sphere_3d.phys");
+    let flow = physis(&[
+        "run",
+        coupled.to_str().expect("utf-8 path"),
+        "--grid",
+        "32",
+        "--upscale",
+        "8",
+    ]);
+    assert_eq!(flow.status.code(), Some(2), "{}", stderr(&flow));
+    assert!(
+        stderr(&flow).contains("only supports the 2D and 3D conduction thermal paths"),
+        "{}",
+        stderr(&flow)
     );
 }
