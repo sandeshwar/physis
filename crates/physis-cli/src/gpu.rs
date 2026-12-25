@@ -18,12 +18,12 @@ use physis_discir::{
     Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
-    CoupledModel, CoupledModel3D, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
-    Grid3D as GpuGrid3D, MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy,
-    MomentumConfig, MomentumInflowProfile, MomentumPredictor, PressureProjection,
-    PressureProjection3D, ProjectionBounds, ProjectionBounds3D, ProjectionConfig,
-    ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D, TransportModel,
-    TransportModel3D,
+    CoupledModel, CoupledModel3D, Device, DsTiledTransportSolver, DsTransportSolver,
+    DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc, MomentumBounds,
+    MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile, MomentumPredictor,
+    PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
+    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D,
+    TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
@@ -31,7 +31,8 @@ use crate::lower::{
 };
 use crate::simulate::{
     CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
-    clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
+    TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
+    plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -289,6 +290,108 @@ pub fn execute_gpu(
     })
 }
 
+/// Advances the 2D tiled thermal configuration on the GPU by at most
+/// `step_cap` local steps.
+///
+/// [`DsTiledTransportSolver`] packs the `BX x BY` brick decomposition into one
+/// field with a halo gather and runs the same two-level advection–diffusion
+/// kernel as the dense device path. Every brick advances together at the same
+/// local step, so brick-level sleeping and skipped brick-steps are not part of
+/// this path. The host uploads the state and reads the field back once at the
+/// end, computing the temperature integral, capacity-weighted energy and
+/// region means in `f64`.
+///
+/// # Errors
+///
+/// Returns a message when the adapter rejects the decomposition or a solver
+/// step or readback fails.
+pub fn execute_tiled(
+    config: &ThermalConfig,
+    bricks: [usize; 2],
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<TiledGpuOutcome, String> {
+    let lane = |error: physis_gpu::GpuError| format!("GPU tiled solver failed: {error}");
+    let nx = config.grid.nx();
+    let ny = config.grid.ny();
+    let grid = GpuGrid::new(nx as u32, ny as u32)
+        .map_err(|error| format!("GPU grid rejected: {error}"))?;
+    let volume = config.grid.volume();
+
+    let mut capacity = vec![0.0; grid.len()];
+    let mut diffusivity = vec![0.0; grid.len()];
+    let mut temperature = vec![0.0; grid.len()];
+    for (i, j) in config.grid.iter_cells() {
+        let index = grid.index(i as u32, j as u32);
+        capacity[index] = config.capacity.at(i as isize, j as isize);
+        diffusivity[index] = config.diffusivity.value(i as isize, j as isize);
+        temperature[index] = config.temperature.value(i as isize, j as isize);
+    }
+
+    let mut model = TransportModel::new(
+        config.grid.dx(),
+        config.grid.dy(),
+        config.velocity,
+        capacity.clone(),
+        diffusivity,
+        config.cfl.max_courant,
+    );
+    model.substep_threshold = config.cfl.substep_threshold;
+
+    let brick_counts = [bricks[0] as u32, bricks[1] as u32];
+    let mut solver = DsTiledTransportSolver::new(device, grid, brick_counts, model)
+        .map_err(|error| format!("GPU tiled solver setup failed: {error}"))?;
+    solver.upload_state(&temperature).map_err(lane)?;
+
+    let scalar_start = scalar_integral(&temperature, grid, volume);
+    let energy_start = energy(&temperature, &capacity, grid, volume);
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0u32;
+    let mut dt = 0.0;
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let advance = solver.step(remaining).map_err(lane)?;
+        dt = advance.fine_dt;
+        time = (time + advance.coarse_dt).min(horizon);
+        steps += 1;
+    }
+    let latest = solver.read_f64().map_err(lane)?;
+
+    let scalar_end = scalar_integral(&latest, grid, volume);
+    let energy_end = energy(&latest, &capacity, grid, volume);
+    let sphere_mean = gpu_region_mean(&latest, grid, &config.sphere);
+    let water_mean = gpu_region_mean(&latest, grid, &config.sphere.complement());
+
+    Ok(TiledGpuOutcome {
+        backend: format!("gpu ({})", device.info().backend).to_lowercase(),
+        grid: [nx, ny],
+        bricks_xy: [solver.bricks()[0] as usize, solver.bricks()[1] as usize],
+        brick_extents: [
+            solver.brick_extents()[0] as usize,
+            solver.brick_extents()[1] as usize,
+        ],
+        steps,
+        simulated_seconds: time,
+        dt,
+        scalar_start,
+        scalar_end,
+        energy_start,
+        energy_end,
+        fine_cells: solver.fine_cells(),
+        coarse_cells: solver.coarse_cells(),
+        dispatches_per_step: solver.dispatches_per_step(),
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+    })
+}
+
 /// Rebuilds a host 2D scalar field from a device readback.
 fn scalar2d_from_gpu(
     template: &Scalar2D,
@@ -324,6 +427,17 @@ fn energy(field: &[f64], capacity: &[f64], grid: GpuGrid, volume: f64) -> f64 {
         for x in 0..grid.width() {
             let index = grid.index(x, y);
             sum.add(capacity[index] * field[index] * volume);
+        }
+    }
+    sum.value()
+}
+
+/// `sum(temperature * volume)` over the interior, Kahan-compensated.
+fn scalar_integral(field: &[f64], grid: GpuGrid, volume: f64) -> f64 {
+    let mut sum = KahanSum::new();
+    for y in 0..grid.height() {
+        for x in 0..grid.width() {
+            sum.add(field[grid.index(x, y)] * volume);
         }
     }
     sum.value()

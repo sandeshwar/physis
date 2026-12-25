@@ -1136,6 +1136,53 @@ fn tiled_conduction_run_matches_cli() {
     }
 }
 
+/// The 2D tiled GPU conduction run's stable lines, pinned in the quickstart
+/// and the architecture page. Adapter-dependent, so it skips cleanly when no
+/// adaptor exists.
+#[test]
+fn tiled_gpu_conduction_run_matches_cli() {
+    if physis_gpu::Device::new().is_err() {
+        eprintln!("skipping tiled_gpu_conduction_run_matches_cli: no GPU adapter");
+        return;
+    }
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--tiles",
+            "4",
+            "4",
+            "--backend",
+            "gpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "tiled GPU conduction run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("docs/quickstart.md", "<!-- quickstart-tiled-gpu-run-output"),
+        (
+            "docs/architecture.md",
+            "<!-- architecture-tiled-gpu-run-output",
+        ),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
 /// The MPM soft-body run's stable lines, pinned in the quickstart, the
 /// examples README and the architecture page.
 #[test]

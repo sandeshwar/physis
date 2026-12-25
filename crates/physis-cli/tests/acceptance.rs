@@ -2883,6 +2883,106 @@ fn the_conduction_example_tiles_match_the_dense_drift() {
     }
 }
 
+/// The 2D tiled conduction path steps its bricks on the device when the GPU
+/// backend is requested, and its final field agrees with the dense CPU
+/// reference.
+#[test]
+fn tiled_gpu_conduction_matches_the_dense_cpu_and_reports_the_device() {
+    if !has_adapter() {
+        eprintln!(
+            "skipping tiled_gpu_conduction_matches_the_dense_cpu_and_reports_the_device: no adapter"
+        );
+        return;
+    }
+    let file = example_conduction();
+    let run = |extra: &[&str]| {
+        let mut arguments = vec!["run", file.to_str().expect("utf-8 path")];
+        arguments.extend_from_slice(extra);
+        physis(&arguments)
+    };
+
+    let dense = run(&["--backend", "cpu"]);
+    assert_eq!(
+        dense.status.code(),
+        Some(0),
+        "the dense conduction run must succeed:\nstderr:\n{}",
+        stderr(&dense)
+    );
+    let dense_report = stdout(&dense);
+
+    let gpu = run(&["--tiles", "4", "4", "--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the tiled GPU conduction run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let gpu_report = stdout(&gpu);
+    let notes = stderr(&gpu);
+    assert!(
+        notes.contains("the 2D tiled conduction schedule steps on the device"),
+        "the tiled GPU run must name the device schedule:\n{notes}"
+    );
+    assert!(
+        gpu_report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (") && line.ends_with("(tiled)")),
+        "the tiled GPU run must report the device backend:\n{gpu_report}"
+    );
+    assert!(
+        gpu_report.contains("bricks: 16 (4 x 4 of 32 x 32 cells)"),
+        "the tiled GPU report names the brick decomposition:\n{gpu_report}"
+    );
+    assert!(
+        gpu_report.contains("cell buckets: fine"),
+        "the tiled GPU report names the cell buckets:\n{gpu_report}"
+    );
+    assert_eq!(
+        number_after(&gpu_report, "steps:"),
+        3.0,
+        "the tiled GPU run matches the dense step count:\n{gpu_report}"
+    );
+
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let dense_value = value_after(&dense_report, key);
+        let gpu_value = value_after(&gpu_report, key);
+        let relative = (gpu_value - dense_value).abs() / dense_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, dense CPU {dense_value})"
+        );
+    }
+    let dense_drift = relative_after(&dense_report, "energy drift:");
+    let gpu_drift = relative_after(&gpu_report, "energy drift:");
+    assert!(
+        gpu_drift < 1e-12 && (gpu_drift - dense_drift).abs() < 1e-12,
+        "tiled GPU relative energy drift {gpu_drift:e} must match dense {dense_drift:e}\n\
+         dense:\n{dense_report}\ntiled GPU:\n{gpu_report}"
+    );
+
+    let json = run(&["--tiles", "4", "4", "--backend", "gpu", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the tiled GPU JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    for expected in [
+        "\"backend\": \"gpu (",
+        "\"bricks\": 16",
+        "\"brick_extents\": [32, 32]",
+        "\"fine_cells\":",
+        "\"coarse_cells\":",
+        "\"energy_drift_relative\":",
+    ] {
+        assert!(
+            body.contains(expected),
+            "the tiled GPU JSON report is missing {expected}:\n{body}"
+        );
+    }
+}
+
 /// The tiled thermal report keeps physical mass at zero (the solve transports
 /// no mass) and reports the changing unweighted temperature integral under
 /// its own name. The integral moves because heat crosses the steel/water

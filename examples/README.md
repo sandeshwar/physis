@@ -266,10 +266,15 @@ tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x
 `--tiles BX BY` runs a 2D conduction path on `BX x BY` bricks, and
 `--tiles BX BY BZ` runs a 3D conduction path on `BX x BY x BZ` bricks; either
 takes the same number of steps as the dense path with the same energy drift.
-The tiling note is deliberate: tiling is measured about 1.5× slower at 4,000
-cells, and the win is adaptivity and skipped work. Coupled and reaction
-modules reject `--tiles` with exit code `2` and an `error:` line naming the
-lowering; see the exact messages in the
+With `--backend gpu`, a 2D `--tiles BX BY` run steps the brick decomposition
+on the device through `DsTiledTransportSolver`: a device-side halo gather and
+two-level cell buckets, with every brick advancing together (brick-level
+sleeping stays on the CPU tiled path). A 3D `--tiles` run or any `--amr` run
+with `--backend gpu` prints a note and stays on the CPU. The tiling note is
+deliberate: tiling is measured about 1.5× slower at 4,000 cells, and the win
+is adaptivity and skipped work. Coupled and reaction modules reject `--tiles`
+with exit code `2` and an `error:` line naming the lowering; see the exact
+messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
 
 The adaptive 2D conduction run:
