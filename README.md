@@ -200,7 +200,7 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **864 tests** (830 library/integration plus 34
+- `cargo test --workspace` passes **875 tests** (841 library/integration plus 34
   doctests; one ignored cylinder refinement). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
@@ -244,7 +244,6 @@ a threshold sweep over 1/100/1000 spreads the steady-state O2 mean by only
 at 256² and 45× at 512² against the CPU (5.4×/47× against the mixed path), and
 3.2× at 96³.
 
-2026-12-25: the coupled advection is now TVD-limited second-order upwind (a
 2026-12-25: `examples/soft_block_fluid_3d.phys` adds an MPM–fluid coupling
 example: a `fluid: Water` body property couples a settling `SoftBody<Rubber>`
 block two-way to the 3D incompressible flow. The coupled advection is now TVD-limited second-order upwind (a
