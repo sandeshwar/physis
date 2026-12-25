@@ -167,9 +167,11 @@ solve-clause    = "refine", ident, "where", expression
 ```
 
 A stoichiometric coefficient is a bare number token. A reaction body has one
-required arrow and then ordinary `bindings` (`rate: ...`, for example). An
-`activation_energy` binding is typed in `J/mol`; other bindings are
-uninterpreted.
+required arrow and then ordinary `bindings`. An `activation_energy` binding is
+typed in `J/mol`, and a `rate` binding is a typed rate law: a call such as
+`arrhenius(A: …, Ea: …)`, `mass_action(k: …)` or `michaelis_menten(…)`, or a
+plain expression whose dimension is the reaction's rate constant (`1/s` for a
+first-order reaction). Other bindings are uninterpreted.
 
 ### Domain sets
 

@@ -3,13 +3,16 @@
 //! Domain attributes that carry a known meaning have a fixed shape and
 //! dimension: `adaptive` is a positive, increasing range of lengths and
 //! `inflow` is a positive velocity (`box` is owned by
-//! [`super::geometry`]). Known material and species bindings similarly carry a
-//! dimension, so a value written with the wrong unit is diagnosed here rather
-//! than being carried into lowering. Unknown attribute and binding names stay
+//! [`super::geometry`]). Known material, species and reaction bindings
+//! similarly carry a dimension, and a reaction's `rate` is a typed rate law,
+//! so a value written with the wrong unit is diagnosed here rather than being
+//! carried into lowering. Unknown attribute and binding names stay
 //! uninterpreted so the language keeps its extensible declaration form.
 
 use physis_core::{Base, Dimension, Rational, parse_unit};
-use physis_syntax::ast::{BinOp, Binding, Domain, Expr, Material, Reaction, Species, UnaryOp};
+use physis_syntax::ast::{
+    Argument, BinOp, Binding, Domain, Expr, Material, Reaction, Species, UnaryOp,
+};
 
 use crate::check::world::error;
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -118,9 +121,354 @@ pub(crate) fn check_species(species: &Species) -> Vec<CheckDiagnostic> {
 }
 
 /// Checks that the known bindings of a reaction declaration match their
-/// dimensions.
+/// dimensions and that any `rate` binding is a typed rate law.
 pub(crate) fn check_reaction(reaction: &Reaction) -> Vec<CheckDiagnostic> {
-    check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS)
+    let mut diagnostics = check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS);
+    if let Some(rate) = reaction
+        .entries
+        .iter()
+        .find(|binding| binding.name == "rate")
+    {
+        check_rate_law(reaction, &rate.value, &mut diagnostics);
+    }
+    diagnostics
+}
+
+/// Checks a reaction's `rate` binding, either a typed rate-law call or a plain
+/// expression with the dimension of the reaction's rate constant.
+fn check_rate_law(reaction: &Reaction, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
+    if let Expr::Call { callee, args } = value {
+        check_rate_law_call(reaction, callee, args, diagnostics);
+        return;
+    }
+    let order = reaction_order(reaction);
+    let expected = rate_constant_dimension(order);
+    let expected_unit = rate_constant_unit(order);
+    match expression_dimension(value) {
+        Ok(Some(found)) if found != expected => diagnostics.push(error(
+            &reaction.name,
+            DiagnosticKind::BindingDimension {
+                binding: "rate".to_string(),
+                expected,
+                found,
+            },
+            format!(
+                "`rate` has dimension `{found}`; a reaction of order {order} needs a `{expected_unit}` rate law"
+            ),
+        )),
+        Ok(_) => {}
+        Err(problem) => report_value_error(&reaction.name, "binding `rate`", problem, diagnostics),
+    }
+}
+
+fn check_rate_law_call(
+    reaction: &Reaction,
+    callee: &Expr,
+    args: &[Argument],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let Expr::Ident(law) = callee else {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "the `rate` law must call a named law, e.g. `arrhenius(...)`",
+        ));
+        return;
+    };
+    match law.as_str() {
+        "arrhenius" => check_arrhenius(reaction, args, diagnostics),
+        "mass_action" => check_mass_action(reaction, args, diagnostics),
+        "michaelis_menten" => check_michaelis_menten(reaction, args, diagnostics),
+        other => diagnostics.push(error(
+            &reaction.name,
+            DiagnosticKind::UnknownRateLaw {
+                name: other.to_string(),
+            },
+            format!(
+                "unknown rate law `{other}`; expected `arrhenius`, `mass_action`, `michaelis_menten`, or a dimensioned rate expression"
+            ),
+        )),
+    }
+}
+
+fn check_arrhenius(reaction: &Reaction, args: &[Argument], diagnostics: &mut Vec<CheckDiagnostic>) {
+    let order = reaction_order(reaction);
+    let expected = rate_constant_dimension(order);
+    let expected_unit = rate_constant_unit(order);
+    let energy = *parse_unit("J/mol")
+        .expect("the activation-energy unit is valid")
+        .dimension();
+    let temperature = *parse_unit("K")
+        .expect("the temperature unit is valid")
+        .dimension();
+    let mut has_a = false;
+    let mut has_ea = reaction
+        .entries
+        .iter()
+        .any(|binding| binding.name == "activation_energy");
+    for argument in args {
+        let Argument::Named { name, value } = argument else {
+            diagnostics.push(rate_law_error(
+                reaction,
+                "`arrhenius` arguments must be named, e.g. `A: 1.0<1/s>`",
+            ));
+            continue;
+        };
+        match name.as_str() {
+            "A" => {
+                has_a = true;
+                check_law_argument(
+                    reaction,
+                    "arrhenius",
+                    "A",
+                    value,
+                    expected,
+                    &expected_unit,
+                    diagnostics,
+                );
+            }
+            "Ea" => {
+                has_ea = true;
+                check_law_argument(
+                    reaction,
+                    "arrhenius",
+                    "Ea",
+                    value,
+                    energy,
+                    "J/mol",
+                    diagnostics,
+                );
+            }
+            "T" => check_law_argument(
+                reaction,
+                "arrhenius",
+                "T",
+                value,
+                temperature,
+                "K",
+                diagnostics,
+            ),
+            other => diagnostics.push(rate_law_error(
+                reaction,
+                &format!(
+                    "`arrhenius` argument `{other}` is not recognized (expected `A`, `Ea` or `T`)"
+                ),
+            )),
+        }
+    }
+    if !has_a {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "`arrhenius` needs a pre-exponential factor `A`",
+        ));
+    }
+    if !has_ea {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "`arrhenius` needs `Ea` or an `activation_energy` binding",
+        ));
+    }
+}
+
+fn check_mass_action(
+    reaction: &Reaction,
+    args: &[Argument],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let order = reaction_order(reaction);
+    let expected = rate_constant_dimension(order);
+    let expected_unit = rate_constant_unit(order);
+    let mut has_k = false;
+    for argument in args {
+        match argument {
+            Argument::Named { name, value }
+                if matches!(name.as_str(), "k" | "rate" | "rate_constant") =>
+            {
+                has_k = true;
+                check_law_argument(
+                    reaction,
+                    "mass_action",
+                    name,
+                    value,
+                    expected,
+                    &expected_unit,
+                    diagnostics,
+                );
+            }
+            Argument::Named { name, .. } => diagnostics.push(rate_law_error(
+                reaction,
+                &format!("`mass_action` argument `{name}` is not recognized (expected `k`)"),
+            )),
+            Argument::Positional(value) => {
+                has_k = true;
+                check_law_argument(
+                    reaction,
+                    "mass_action",
+                    "k",
+                    value,
+                    expected,
+                    &expected_unit,
+                    diagnostics,
+                );
+            }
+        }
+    }
+    if !has_k {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "`mass_action` needs a rate constant `k`",
+        ));
+    }
+}
+
+fn check_michaelis_menten(
+    reaction: &Reaction,
+    args: &[Argument],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let vmax = *parse_unit("mol/(m³*s)")
+        .expect("the Michaelis-Menten rate unit is valid")
+        .dimension();
+    let km = *parse_unit("mol/m³")
+        .expect("the Michaelis-Menten concentration unit is valid")
+        .dimension();
+    let mut has_vmax = false;
+    let mut has_km = false;
+    let mut has_substrate = false;
+    for argument in args {
+        let Argument::Named { name, value } = argument else {
+            diagnostics.push(rate_law_error(
+                reaction,
+                "`michaelis_menten` arguments must be named, e.g. `Vmax: 1.0<mol/(m³*s)>`",
+            ));
+            continue;
+        };
+        match name.as_str() {
+            "Vmax" => {
+                has_vmax = true;
+                check_law_argument(
+                    reaction,
+                    "michaelis_menten",
+                    "Vmax",
+                    value,
+                    vmax,
+                    "mol/(m³*s)",
+                    diagnostics,
+                );
+            }
+            "Km" => {
+                has_km = true;
+                check_law_argument(
+                    reaction,
+                    "michaelis_menten",
+                    "Km",
+                    value,
+                    km,
+                    "mol/m³",
+                    diagnostics,
+                );
+            }
+            "substrate" => {
+                has_substrate = true;
+                if !matches!(value, Expr::Ident(_)) {
+                    diagnostics.push(rate_law_error(
+                        reaction,
+                        "`michaelis_menten` argument `substrate` must name a species",
+                    ));
+                }
+            }
+            other => diagnostics.push(rate_law_error(
+                reaction,
+                &format!(
+                    "`michaelis_menten` argument `{other}` is not recognized (expected `Vmax`, `Km` or `substrate`)"
+                ),
+            )),
+        }
+    }
+    if !has_vmax {
+        diagnostics.push(rate_law_error(reaction, "`michaelis_menten` needs `Vmax`"));
+    }
+    if !has_km {
+        diagnostics.push(rate_law_error(reaction, "`michaelis_menten` needs `Km`"));
+    }
+    if !has_substrate {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "`michaelis_menten` needs a `substrate` species",
+        ));
+    }
+}
+
+fn check_law_argument(
+    reaction: &Reaction,
+    law: &str,
+    argument: &str,
+    value: &Expr,
+    expected: Dimension,
+    expected_unit: &str,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    match expression_dimension(value) {
+        Ok(Some(found)) if found != expected => diagnostics.push(error(
+            &reaction.name,
+            DiagnosticKind::BindingDimension {
+                binding: "rate".to_string(),
+                expected,
+                found,
+            },
+            format!(
+                "`{law}` argument `{argument}` has dimension `{found}`; expected `{expected_unit}`"
+            ),
+        )),
+        Ok(_) => {}
+        Err(problem) => report_value_error(
+            &reaction.name,
+            &format!("`{law}` argument `{argument}`"),
+            problem,
+            diagnostics,
+        ),
+    }
+}
+
+fn rate_law_error(reaction: &Reaction, detail: &str) -> CheckDiagnostic {
+    error(
+        &reaction.name,
+        DiagnosticKind::RateLaw {
+            detail: detail.to_string(),
+        },
+        detail,
+    )
+}
+
+/// The reaction order used to type its rate constant: the sum of the reactant
+/// stoichiometric coefficients. An unparseable coefficient falls back to one
+/// because the stoichiometry pass reports it separately.
+fn reaction_order(reaction: &Reaction) -> i64 {
+    reaction
+        .reactants
+        .iter()
+        .map(|term| {
+            term.coefficient
+                .as_deref()
+                .and_then(|text| text.parse::<i64>().ok())
+                .filter(|coefficient| *coefficient > 0)
+                .unwrap_or(1)
+        })
+        .fold(0_i64, i64::saturating_add)
+        .max(1)
+}
+
+fn rate_constant_dimension(order: i64) -> Dimension {
+    *parse_unit(&rate_constant_unit(order))
+        .expect("generated rate-law units are valid")
+        .dimension()
+}
+
+fn rate_constant_unit(order: i64) -> String {
+    if order <= 1 {
+        "1/s".to_string()
+    } else {
+        format!("(m³/mol)^{}/s", order - 1)
+    }
 }
 
 fn check_bindings(

@@ -634,6 +634,89 @@ reaction Respire over Tissue conserves atoms {
 }
 
 #[test]
+fn a_reaction_rate_law_is_typed() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Respire over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+}
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: 0.5<1/s>
+}
+reaction IsomeriseMassAction over Tissue conserves atoms {
+    A -> B
+    rate: mass_action(k: 0.5<1/s>)
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_reaction_arrhenius_law_uses_the_reaction_activation_energy() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Respire over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>)
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_reaction_rate_with_the_wrong_dimension_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: 0.5<m/s>
+}
+"#;
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::BindingDimension { binding, .. } if binding == "rate"
+            )
+        })
+        .unwrap_or_else(|| panic!("expected a rate-dimension diagnostic, got {found:#?}"));
+    assert!(
+        diagnostic.diagnostic.message.contains("1/s"),
+        "{}",
+        diagnostic.diagnostic.message
+    );
+}
+
+#[test]
+fn an_unknown_rate_law_name_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: vogel(A: 0.5<1/s>)
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::UnknownRateLaw { name } if name == "vogel"
+    )));
+}
+
+#[test]
 fn a_domain_attribute_with_the_wrong_dimension_is_reported() {
     let source = r#"
 domain Tank : Volume2D<m> [box: (0..2, 0..2), inflow: 1<m>]
