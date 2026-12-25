@@ -116,18 +116,22 @@ impl Scope {
         for item in items {
             match item {
                 Item::Field(field) => {
-                    self.declare_field(None, field, Some(Frame::Eulerian), &mut diagnostics);
+                    let frame = field_frame(field, Frame::Eulerian);
+                    self.declare_field(None, field, frame, &mut diagnostics);
                 }
                 Item::Body(body) => {
                     let mut members = BTreeMap::new();
                     for entry in &body.entries {
                         match entry {
-                            Member::Field(field) => self.declare_field(
-                                Some(&body.name),
-                                field,
-                                Some(Frame::Lagrangian),
-                                &mut diagnostics,
-                            ),
+                            Member::Field(field) => {
+                                let frame = field_frame(field, Frame::Lagrangian);
+                                self.declare_field(
+                                    Some(&body.name),
+                                    field,
+                                    frame,
+                                    &mut diagnostics,
+                                );
+                            }
                             Member::Property(binding) => {
                                 members.insert(binding.name.clone(), binding.value.clone());
                             }
@@ -165,12 +169,10 @@ impl Scope {
         let mut members = BTreeMap::new();
         for entry in &population.entries {
             match entry {
-                Member::Field(field) => self.declare_field(
-                    Some(&population.name),
-                    field,
-                    Some(Frame::Lagrangian),
-                    diagnostics,
-                ),
+                Member::Field(field) => {
+                    let frame = field_frame(field, Frame::Lagrangian);
+                    self.declare_field(Some(&population.name), field, frame, diagnostics);
+                }
                 Member::Property(binding) => {
                     members.insert(binding.name.clone(), binding.value.clone());
                 }
@@ -183,10 +185,10 @@ impl Scope {
         &mut self,
         owner: Option<&str>,
         field: &Field,
-        frame: Option<Frame>,
+        frame: Frame,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
-        match field_statics(&field.ty, frame) {
+        match field_statics(&field.ty, Some(frame)) {
             Ok(statics) => {
                 self.define(field.name.clone(), statics);
                 if let Some(owner) = owner {
@@ -530,6 +532,12 @@ fn unit_dimension(text: &str) -> Dimension {
     parse_unit(text)
         .map(|unit| *unit.dimension())
         .unwrap_or_else(|_| Dimension::dimensionless())
+}
+
+/// The effective frame of a field: an explicit `[frame: …]` attribute wins,
+/// otherwise the frame inferred from its declaration site.
+fn field_frame(field: &Field, inferred: Frame) -> Frame {
+    field.frame.map(Frame::from).unwrap_or(inferred)
 }
 
 /// The type of a declared field.

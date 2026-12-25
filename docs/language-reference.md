@@ -326,10 +326,23 @@ still reported.
 ## Frames
 
 The blueprint separates Eulerian (space-fixed) fields from Lagrangian
-(matter-following) bodies so `∂/∂t` and `D/Dt` can never be confused. There is
-still **no frame syntax**: no `frame` keyword and no annotation on a `field` or
-`body`. The checker infers the frame from where a field is declared and rejects
-a derivative or mix that cannot belong to it.
+(matter-following) bodies so `∂/∂t` and `D/Dt` can never be confused. The
+checker infers the frame from where a field is declared and rejects a derivative
+or mix that cannot belong to it. A field may also state its frame explicitly
+with an attribute after its type:
+
+```phys
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell [frame: eulerian] over Tank = 293.15<K>
+material Steel { rho: 7850.0<kg/m³> }
+body Sphere : RigidBody<Steel> {
+    field T_s : Scalar<K> @Cell [frame: lagrangian] over self = 600.0<K>
+}
+```
+
+The attribute value must be `eulerian` or `lagrangian`. It is the field's
+effective frame, so the derivative rules follow it; when it contradicts the
+declaration site it is diagnosed as a frame error.
 
 | Declaration | Inferred frame |
 | --- | --- |
@@ -338,7 +351,7 @@ a derivative or mix that cannot belong to it.
 | a material binding or numeric literal | no frame (frame agnostic) |
 | `g`, `x`, builtin vectors | Eulerian |
 
-The spelling of a derivative and the inferred frame are then checked:
+The spelling of a derivative and the effective frame are then checked:
 
 | Source | AST | Rule |
 | --- | --- | --- |
@@ -370,9 +383,10 @@ $ ./target/debug/physis check frames.phys
 frames.phys: error: Frames: frame error in an equation
 ```
 
-There is no way to declare an explicitly Lagrangian free field, no frame
-conversion operator other than the material derivative, and no frame check on a
-material's constitutive bindings.
+An explicit `[frame: lagrangian]` on a free field contradicts its Eulerian
+declaration site and is rejected, so there is still no way to declare a
+Lagrangian free field. The material derivative `D/Dt` remains the only frame
+conversion operator, and a material's constitutive bindings carry no frame.
 
 ## Expressions
 
@@ -556,13 +570,15 @@ dimensionless; other binding names are accepted as arbitrary expressions.
 
 ```text
 field-decl      = "field" field-body ;
-field-body      = ident ":" field-type [ "over" ident ] [ "=" expression ] ;
+field-body      = ident ":" field-type [ frame-attr ] [ "over" ident ]
+                  [ "=" expression ] ;
 field-type      = ident [ "<" unit-text ">" ] [ "@" marker ] ;
+frame-attr      = "[" "frame" ":" ( "eulerian" | "lagrangian" ) "]" ;
 ```
 
-A field has a name, a field type, an optional single domain, and an optional
-initialiser. The domain after `over` is one identifier, not a domain-set
-expression. `@` takes exactly one marker.
+A field has a name, a field type, an optional explicit frame, an optional
+single domain, and an optional initialiser. The domain after `over` is one
+identifier, not a domain-set expression. `@` takes exactly one marker.
 
 ```phys
 field T : Scalar<K> @Cell over Tank = 293.15<K>
@@ -580,9 +596,10 @@ field T Scalar<K> @Cell over Tank
 diag/field.phys:1:9: error: expected `:`
 ```
 
-Fields carry no frame annotation; a top-level field is Eulerian by
-construction. The checker validates the unit and resolves the `over` domain.
-The topological form comes from the type name, not the `@` marker when the type
+Fields may carry an explicit `[frame: eulerian|lagrangian]` attribute; a
+top-level field is Eulerian by construction, so an explicit `lagrangian` is
+rejected. The checker validates the unit and resolves the `over` domain. The
+topological form comes from the type name, not the `@` marker when the type
 name is known: `Scalar<K> @Cell` is a 0-form sampled at cells, as described in
 [Topological forms](#topological-forms-and-operator-legality).
 
@@ -617,8 +634,8 @@ diag/body.phys:1:13: error: expected `:`
 
 `self` resolves to the containing body when the field's site is recorded for
 the removed-set check, and a field nested in a body is Lagrangian for frame
-checking. There is still no run-time body-local domain and no way to declare a
-body field in a frame other than Lagrangian.
+checking; an explicit `[frame: eulerian]` on it is rejected. There is still no
+run-time body-local domain.
 
 #### `SoftBody`
 
@@ -950,10 +967,12 @@ cover.
   density, appears with the right dimension. The checker does not prove flux
   signs, boundary terms, or that the whole equation is a conservative
   discretisation.
-- **Explicit frames and conversions.** Frames are inferred (top-level fields
-  Eulerian, body fields Lagrangian) and derivative misuse is rejected, but there
-  is no `frame` syntax and no conversion other than an explicit material
-  derivative.
+- **Frame conversions.** Fields accept an explicit
+  `[frame: eulerian|lagrangian]` attribute, which must agree with the
+  declaration site (top-level Eulerian, body and population fields Lagrangian)
+  and is used for derivative checks. There is still no frame conversion
+  operator other than the explicit material derivative `D/Dt`, and
+  constitutive bindings carry no frame.
 - **Couple enforcement.** Couples check boundary variables and dimensions.
   They do not enforce flux continuity, traction balance, or that the named
   surface is the boundary of the set.

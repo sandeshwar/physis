@@ -95,8 +95,10 @@ Shared pieces:
 ```text
 type-ref        = ident, [ dimension ] ;
 
-field-body      = ident, ":", field-type, [ "over", ident ], [ "=", expression ] ;
+field-body      = ident, ":", field-type, [ frame-attribute ],
+                  [ "over", ident ], [ "=", expression ] ;
 field-type      = ident, [ dimension ], [ "@", ident ] ;
+frame-attribute = "[", "frame", ":", ( "eulerian" | "lagrangian" ), "]" ;
 
 attributes      = "[", [ attribute, { ",", attribute }, [ "," ] ], "]" ;
 attribute       = ident, ":", expression ;
@@ -334,9 +336,11 @@ character column.
 - The blueprint talks about seven declaration groups; the parser has ten
   keywords: `domain`, `material`, `species`, `field`, `body`, `population`,
   `law`, `reaction`, `couple`, and `solve`.
-- There is no frame syntax, no frame annotation, and no type or topological
-  check in the grammar. `Scalar`, `Flux`, `Vector`, and `SymTensor` are ordinary
-  type names, and `@Cell` is an ordinary marker.
+- There is no `frame` declaration or frame conversion operator. A field may
+  carry an explicit `[frame: eulerian|lagrangian]` attribute after its type;
+  it must match the frame inferred from its declaration site. There is no type
+  or topological check in the grammar: `Scalar`, `Flux`, `Vector`, and
+  `SymTensor` are ordinary type names, and `@Cell` is an ordinary marker.
 - Unit literals are opaque text. `physis-core::parse_unit` defines the real unit
   language, but the syntax grammar accepts any non-empty balanced text.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,

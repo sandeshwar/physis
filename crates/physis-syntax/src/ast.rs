@@ -85,11 +85,29 @@ pub struct FieldType {
     pub marker: Option<String>,
 }
 
+/// The reference frame declared on a field, as in `[frame: lagrangian]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    Eulerian,
+    Lagrangian,
+}
+
+impl Frame {
+    /// The lowercase spelling used in source.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Frame::Eulerian => "eulerian",
+            Frame::Lagrangian => "lagrangian",
+        }
+    }
+}
+
 /// `field T : Scalar<K> @Cell over Tank = 293.15<K>`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
     pub ty: FieldType,
+    pub frame: Option<Frame>,
     pub over: Option<String>,
     pub init: Option<Expr>,
 }

@@ -106,6 +106,15 @@ impl fmt::Display for Frame {
     }
 }
 
+impl From<physis_syntax::ast::Frame> for Frame {
+    fn from(frame: physis_syntax::ast::Frame) -> Self {
+        match frame {
+            physis_syntax::ast::Frame::Eulerian => Frame::Eulerian,
+            physis_syntax::ast::Frame::Lagrangian => Frame::Lagrangian,
+        }
+    }
+}
+
 /// The dimension-free part of a term's type: what an operator rule needs in
 /// order to compute its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

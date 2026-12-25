@@ -99,6 +99,59 @@ law BadSolid over Sphere conserves energy { ∂T_s/∂t == 0<K/s> }
 }
 
 #[test]
+fn explicit_frames_matching_the_declaration_site_check_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell [frame: eulerian] over Tank = 293.15<K>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell [frame: lagrangian] over self = 600.0<K> }
+law Heat over Tank { ∂T/∂t == 0<K/s> }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn an_explicit_frame_that_contradicts_the_declaration_site_is_reported() {
+    for source in [
+        r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell [frame: lagrangian] over Tank = 293.15<K>
+"#,
+        r#"
+domain Sphere : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell [frame: eulerian] over self = 600.0<K> }
+"#,
+    ] {
+        let found = diagnostics(source);
+        assert!(
+            found.iter().any(|diagnostic| matches!(
+                &diagnostic.kind,
+                DiagnosticKind::FrameViolation { detail } if detail.contains("declaration site")
+            )),
+            "{found:#?}"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_frame_is_honoured_by_the_derivative_check() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell [frame: lagrangian] over Tank = 293.15<K>
+law Bad over Tank { ∂T/∂t == 0<K/s> }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::FrameViolation { detail } if detail.contains("∂/∂t of a Lagrangian")
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn divergence_of_a_cell_is_a_topological_error() {
     let source = r#"
 domain Tank : Volume3D<m>
@@ -335,7 +388,6 @@ material Water {
 species O2 in Channel { formula: O2, D: 2.0e-9<m²/s>, charge: 0, atoms: 2 }
 "#;
     assert_eq!(diagnostics(source), Vec::new());
-
 }
 
 #[test]

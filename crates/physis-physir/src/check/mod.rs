@@ -288,7 +288,12 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 diagnostics.extend(bindings::check_species(species));
             }
             Item::Field(field) => {
-                diagnostics.extend(balance::check_field(&world, &field.name, field));
+                diagnostics.extend(balance::check_field(
+                    &world,
+                    &field.name,
+                    field,
+                    crate::calculus::Frame::Eulerian,
+                ));
             }
             Item::Body(body) => {
                 diagnostics.extend(balance::check_body_declaration(&world, body));

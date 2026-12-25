@@ -1,4 +1,4 @@
-use physis_syntax::ast::{Expr, Item};
+use physis_syntax::ast::{Expr, Frame, Item};
 use physis_syntax::{format, parse};
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
@@ -146,6 +146,52 @@ fn ascii_integral_round_trips_through_the_formatter() {
         formatted.contains('∫'),
         "canonical output is Unicode: {formatted}"
     );
+}
+
+#[test]
+fn explicit_frame_attributes_round_trip_through_the_formatter() {
+    let source = "\
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell [frame: eulerian] over Tank = 293.15<K>
+material Steel { rho: 7850.0<kg/m³> }
+body Sphere : RigidBody<Steel> {
+    field T_s : Scalar<K> @Cell [frame: lagrangian] over self = 600.0<K>
+}
+";
+    let items = parse_module(source);
+    let frames: Vec<Option<Frame>> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Field(field) => Some(field.frame),
+            Item::Body(body) => body.entries.iter().find_map(|entry| match entry {
+                physis_syntax::ast::Member::Field(field) => Some(field.frame),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames, vec![Some(Frame::Eulerian), Some(Frame::Lagrangian)]);
+
+    let formatted = format(&items);
+    assert!(formatted.contains("field T : Scalar<K> @Cell [frame: eulerian] over Tank"));
+    assert!(
+        formatted.contains("field T_s : Scalar<K> @Cell [frame: lagrangian] over self"),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn an_unknown_frame_is_a_parse_error() {
+    for source in [
+        "field T : Scalar<K> @Cell [frame: comoving] over Tank\n",
+        "field T : Scalar<K> @Cell [motion: eulerian] over Tank\n",
+    ] {
+        let errors = parse(source).expect_err("unknown frame must fail to parse");
+        assert!(!errors.is_empty());
+    }
 }
 
 #[test]
