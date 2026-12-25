@@ -172,6 +172,13 @@ water mean temperature: 293.1517366517635 K
 - `operator split` states the order the coupled step applies: momentum
   prediction, Brinkman penalization, pressure projection, then the energy
   advection–diffusion with the projected velocity.
+- The coupled momentum and energy equations advect with a TVD-limited
+  second-order upwind reconstruction (a `minmod` slope limiter). On smooth
+  monotone fields it is second order; across the immersed-body temperature jump
+  the limiter collapses the face value to the upstream cell, so the advected
+  temperature stays inside the known range and cannot drive a spurious buoyant
+  force. The 2D coupled manufactured solution measures velocity order 1.907 and
+  temperature order 1.972, and the 3D thermal manufactured solution 1.911.
 - `steps` and `simulated seconds` show how far the horizon (`solve … for 5.0<s>`)
   was advanced. The step is clamped by the advection/diffusion limits, by the
   thermal limit and by the largest buoyant acceleration, so it stays stable
@@ -378,15 +385,16 @@ coarse hierarchy cuts the iteration count from 563 to 16 (ADR 0006).
 
 `examples/tissue_oxygen_3d.phys` is the seventh reference example. A
 `Volume3D` reaction module lowers to the spatial 3D compartment SSA solver;
-`--spatial` selects the path explicitly and rejects a 2D reaction module with
-exit code `2`. The spatial SSA has no GPU path, so `--backend gpu` prints a
-note and runs on the CPU. Its stable lines are:
+`--spatial` (or `--spatial-exact`) selects the path explicitly and rejects a
+2D reaction module with exit code `2`. The spatial SSA has no GPU path, so
+`--backend gpu` prints a note and runs on the CPU. Its stable lines are:
 
 <!-- quickstart-3d-tissue-run-output: docs_snippets.rs compares these lines -->
 
 ```text
 grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
+spatial engine: exact
 spatial solver: spatial3d continuum bridge (threshold 1 molecule)
 steps: 202
 simulated seconds: 5.0000000000001386
@@ -406,6 +414,38 @@ diffusion length: 0.00012221565628142982 m (analytic lambda 0.000125988157669742
 
 The integer ledger closes exactly, and the measured diffusion length is 2.99%
 from the analytic `√(D·Km/Vmax)` length.
+
+`--spatial-tau` runs the same 3D tissue grid with every cell stochastic and
+tau-leaped instead of the default exact hybrid that switches the large
+populations to the continuum limit. The integer ledger still closes exactly,
+the wall now has both inflow and outflow because the stochastic wall channel
+samples both directions, and the extra sampling noise costs some accuracy:
+
+<!-- quickstart-3d-tissue-tau-run-output: docs_snippets.rs compares these lines -->
+
+```text
+grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
+backend: cpu (spatial 3D)
+spatial engine: tau-leaping
+spatial solver: spatial3d tau-leaping (all cells stochastic)
+steps: 202
+simulated seconds: 5.0000000000001386
+max CFL: 0.1
+steady-state warm-up steps: 555
+O2 molecules before: 32454260274
+O2 inflow through wall: 61177699066 molecules
+O2 outflow through wall: 39276072246 molecules
+O2 consumed by respiration: 20275984722 molecules
+O2 molecules after: 34079902372
+O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
+O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
+min tissue O2: 0.00015384746172406545 mol/m³
+mean tissue O2: 0.0017317507259488848 mol/m³
+diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+```
+
+`--spatial-tau` is accepted only by the 3D spatial reaction solver and rejects
+a 2D reaction module with exit code `2`.
 
 ### Run the adaptive conduction example
 

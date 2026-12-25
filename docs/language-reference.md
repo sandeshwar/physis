@@ -34,8 +34,10 @@ The short version of the current state:
   counts in 2D (three in 3D) that divide the grid evenly.
 - `--spatial` selects the 3D spatial reaction solver explicitly and rejects a
   non-3D-reaction lowering with exit code `2`; it is automatic for a
-  `Volume3D` reaction module. `--mpm` is an explicit opt-in for the MPM path
-  (automatic for a `SoftBody`), and rejects a module without one.
+  `Volume3D` reaction module. `--spatial-exact` names the default exact hybrid
+  limit explicitly, and `--spatial-tau` runs the same 3D spatial solver with
+  every cell stochastic and tau-leaped. `--mpm` is an explicit opt-in for the
+  MPM path (automatic for a `SoftBody`), and rejects a module without one.
 - The Metal step in `physis-gpu` runs the thermal step with
   `--backend gpu`: the 2D coupled and conduction-only paths, the 3D conduction
   path and, at 32,768 cells or more, the 3D coupled path. A coupled 2D run also
@@ -926,7 +928,11 @@ cover.
   `conserves momentum` (or `conserves mass`) law is present it integrates
   incompressible flow with Boussinesq buoyancy reading the temperature field
   and Brinkman no-slip on the body, operator-split as momentum prediction,
-  penalization, pressure projection, then energy transport. A body that
+  penalization, pressure projection, then energy transport. The coupled
+  advection uses the TVD-limited second-order upwind reconstruction (minmod
+  slope limiter): it is second order on smooth monotone fields and falls back
+  to first-order upwind across the immersed-body temperature jump, so the
+  advected temperature stays inside the known range. A body that
   declares `gravity: (…)` releases its translation: the net weight and the
   momentum the Brinkman penalty removes from the fluid move it, the body region
   is re-rasterised each step, and its position, velocity, force, torque and
@@ -947,7 +953,10 @@ cover.
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
   compartment SSA solver with the same `∂(Vessel ∩ Tissue)` permeable-wall
   couple and an exact integer molecule ledger (`--spatial` names it
-  explicitly). `--grid`, `--steps` and `--json` apply to all paths (for the
+  explicitly). `--spatial-exact` names the default exact hybrid limit
+  explicitly, and `--spatial-tau` keeps every cell stochastic and advances it
+  with tau-leaping; the integer ledger closes exactly either way.
+  `--grid`, `--steps` and `--json` apply to all paths (for the
   reaction path `--grid N` overrides the analytic-depth grid with an `N × N`
   grid, so `--grid 256` reaches the device diffusion path), and
   `--tiles BX BY [BZ]` and `--amr` (with `--amr-max-level N`) apply to the 2D
@@ -1003,6 +1012,9 @@ cover.
   `∂(Vessel ∩ Tissue)` couple: the 2D path integrates the declared
   finite-permeability wall `J = p (c_blood - c_wall)` per boundary face on the
   host, and the 3D path runs the spatial 3D compartment SSA with permeable
-  walls on any axis and an exact integer ledger. `capillary_o2.phys` still
+  walls on any axis and an exact integer ledger. The default 3D path runs the
+  exact hybrid at its one-molecule threshold (`--spatial`/`--spatial-exact`);
+  `--spatial-tau` runs every cell stochastically with tau-leaping and reports
+  `spatial engine: tau-leaping`. `capillary_o2.phys` still
   checks without running because its `SoftVolume3D` domain is outside the
   lowering subset.

@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXE: &str = env!("CARGO_BIN_EXE_physis");
 
-/// The seven example programs this matrix runs.
+/// The eight example programs this matrix runs.
 const EXAMPLES: &[&str] = &[
     "capillary_o2.phys",
     "conduction_2d.phys",
     "hot_sphere_2d.phys",
     "hot_sphere_3d.phys",
+    "soft_bar_yield_3d.phys",
     "soft_block_2d.phys",
     "tissue_oxygen_2d.phys",
     "tissue_oxygen_3d.phys",
@@ -205,7 +206,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "mpm",
-            expect: Expect::RunsOnly("soft_block_2d.phys"),
+            expect: Expect::RunsOn(&["soft_bar_yield_3d.phys", "soft_block_2d.phys"]),
             flags: Box::new(|_| args(&["--mpm"])),
         },
         Case {
@@ -320,7 +321,7 @@ fn base_args(example: &str) -> Vec<String> {
     let grid = match example {
         "conduction_2d.phys" | "hot_sphere_2d.phys" | "hot_sphere_3d.phys" => "32",
         "soft_block_2d.phys" | "tissue_oxygen_2d.phys" => "16",
-        "tissue_oxygen_3d.phys" => "8",
+        "soft_bar_yield_3d.phys" | "tissue_oxygen_3d.phys" => "8",
         _ => return args(&["--steps", "1"]),
     };
     args(&["--steps", "1", "--grid", grid])

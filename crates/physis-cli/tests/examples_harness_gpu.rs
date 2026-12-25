@@ -74,6 +74,16 @@ const EXAMPLES: &[Example] = &[
         drifts: &[DriftKind::Mass, DriftKind::Energy],
     },
     Example {
+        name: "soft_bar_yield_3d.phys",
+        expect: Expect::Runs,
+        means: &[
+            "total mechanical energy:",
+            "centre of mass height:",
+            "peak mean von Mises stress:",
+        ],
+        drifts: &[DriftKind::Mass],
+    },
+    Example {
         name: "soft_block_2d.phys",
         expect: Expect::Runs,
         means: &["total mechanical energy:", "centre of mass height:"],
