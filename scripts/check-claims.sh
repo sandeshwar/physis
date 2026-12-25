@@ -113,6 +113,17 @@ run_cached cavity "cargo test --quiet -p physis-discir --test flow_cavity -- --n
 run_cached flow3dp "cargo test --quiet -p physis-discir --test flow3d_pressure -- --nocapture"
 run_cached tau3d "cargo test --quiet -p physis-reaction --test spatial3d_tau -- --nocapture"
 run_cached gpu2d "cargo test --quiet -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture"
+run_cached mms2d "cargo test --quiet -p physis-discir --test mms_coupled -- --nocapture"
+run_cached mms3d "cargo test --quiet -p physis-discir --test mms_coupled3d -- --nocapture"
+run_cached rb3d "cargo test --quiet -p physis-discir --test rayleigh_benard3d -- --nocapture"
+run_cached cav3d "cargo test --quiet -p physis-discir --test flow3d_cavity -- --nocapture"
+run_cached cavhi "cargo test --quiet -p physis-discir --test flow_cavity_high_re -- --nocapture"
+run_cached cavhi1000 "cargo test --quiet -p physis-discir --test flow_cavity_high_re lid_driven_cavity_re1000_matches_ghia -- --nocapture"
+run_cached nc3d "cargo test --quiet -p physis-discir --test natural_convection3d -- --nocapture"
+run_cached mpmcouple "cargo test --quiet -p physis-mpm --test coupling3d -- --nocapture"
+run_cached gpucoup "cargo test --quiet -p physis-gpu --test coupled_transport -- --nocapture --skip smooth"
+run_cached gpucoupsmooth "cargo test --quiet -p physis-gpu --test coupled_transport coupled_step_matches_the_cpu_thermal_model_on_a_smooth_field -- --nocapture"
+run_cached tissue3dtau "./target/debug/physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu"
 
 # docs/benchmarks.md baselines (deterministic CPU metrics from xtask bench)
 check_sed B01 bench '"advection_2d_order": ([^,]+)' 0.2 abs
@@ -249,6 +260,39 @@ check_sed M12 mpm 'cubic B-spline stencil work: ([-0-9.eE+]+)x' 0.02 rel
 
 # ADR 0014 surrogate first-step defect
 check_sed Q12 surrogate 'first-step conservation defect: ([-0-9.eE+]+)' 0.01 rel
+
+# TVD advection, the 3D validation wave and --spatial-tau
+check_sed T01 mms2d 'mean orders: velocity ([-0-9.eE+]+)' 0.01 abs
+check_sed T02 mms2d 'mean orders: velocity [^,]+, temperature ([-0-9.eE+]+)' 0.01 abs
+check_sed T03 mms3d '3D mean temperature order ([-0-9.eE+]+)' 0.01 abs
+check_sed T04 rb3d 'interpolated critical Rayleigh number ([-0-9.eE+]+)' 0.01 rel
+check_sed T05 cav3d 'mid-plane vs 2D max [^=]+= ([-0-9.eE+]+)' 0.01 abs
+check_sed T06 cav3d '2D vs Ghia max [^=]+= ([-0-9.eE+]+)' 0.01 abs
+check_sed T07 cav3d '3D vs Ghia max [^=]+= ([-0-9.eE+]+)' 0.01 abs
+check_sed T08 cavhi 'cavity Re=400 n=32: ([0-9]+) steps' 0 abs
+check_sed T09 cavhi 'cavity Re=1000 n=32: ([0-9]+) steps' 0 abs
+check_sed T10 cavhi1000 'max absolute error: ([-0-9.eE+]+)' 0.01 abs
+check_sed T11 nc3d 'Nusselt estimate: [0-9.]+ over the run, ([0-9.]+) over the last' 0.01 rel
+check_sed T12 nc3d 'peak upward ([-0-9.eE+]+)' 0.01 rel
+check_sed T13 mpmcouple 'measured terminal velocity = ([-0-9.eE+]+)' 1e-9 rel
+check_sed T14 mpmcouple 'v_t [^;]+; sphere error ([0-9.]+)%' 1e-9 rel
+check_sed T15 gpucoup '50-step coupled GPU vs CPU max relative difference: ([-0-9.eE+]+)' 0.05 rel
+check_sed T16 gpucoupsmooth '50-step coupled GPU vs CPU max relative difference: ([-0-9.eE+]+)' 0.05 rel
+check_sed T17 gpucoup '500-step coupled energy drift: ([-0-9.eE+]+)' 0.05 rel
+check_sed T18 tissue3dtau 'diffusion length: ([-0-9.eE+]+) m' 1e-9 rel
+check_sed T19 tissue3dtau 'diffusion length: .*error ([0-9.]+)%' 0.01 rel
+check_sed T20 tissue3dtau 'O2 molecules before: ([0-9]+)' 0 abs
+check_sed T21 tissue3dtau 'O2 inflow through wall: ([0-9]+) molecules' 0 abs
+check_sed T22 tissue3dtau 'O2 outflow through wall: ([0-9]+) molecules' 0 abs
+check_sed T23 tissue3dtau 'O2 consumed by respiration: ([0-9]+) molecules' 0 abs
+check_sed T24 tissue3dtau 'O2 molecules after: ([0-9]+)' 0 abs
+
+# New benchmark baselines (deterministic CPU metrics)
+check_sed B17 bench '"pressure_3d_warm_iterations": ([^,]+)' 0.5 abs
+check_sed B18 bench '"cavity_2d_ghia_error": ([^,]+)' 0.001 abs
+check_sed B19 bench '"conjugate_3d_temperature_error": ([^,]+)' 0.01 rel
+check_sed B20 bench '"mms_coupled_velocity_order": ([^,]+)' 0.01 abs
+check_sed B21 bench '"tau_leap_accuracy": ([^,]+)' 0.001 abs
 
 if [ "$fail" -ne 0 ]; then
     echo "check-claims: FAILED ($checked claims checked)" >&2

@@ -880,6 +880,28 @@ fn documented_run_flags_match_cli() {
     let output = Command::new(EXE)
         .args([
             "run",
+            "examples/tissue_oxygen_2d.phys",
+            "--spatial-tau",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--spatial-tau must reject a 2D reaction module"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--spatial-tau only supports the 3D spatial reaction solver"),
+        "--spatial-tau should name the supported path"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
             "examples/hot_sphere_3d.phys",
             "--amr",
             "--steps",
@@ -1136,6 +1158,53 @@ fn mpm_soft_block_run_matches_docs() {
         ("docs/quickstart.md", "<!-- quickstart-mpm-run-output"),
         ("examples/README.md", "<!-- examples-mpm-run-output"),
         ("docs/architecture.md", "<!-- architecture-mpm-run-output"),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// The 3D tissue `--spatial-tau` run's stable lines, pinned in the quickstart,
+/// the examples README and the architecture page.
+#[test]
+fn spatial_tau_run_matches_docs() {
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/tissue_oxygen_3d.phys",
+            "--spatial-tau",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D tau-leap run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        (
+            "docs/quickstart.md",
+            "<!-- quickstart-3d-tissue-tau-run-output",
+        ),
+        (
+            "examples/README.md",
+            "<!-- examples-3d-tissue-tau-run-output",
+        ),
+        (
+            "docs/architecture.md",
+            "<!-- architecture-3d-tissue-tau-run-output",
+        ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
         assert_lines_present(&actual, &expected, path);

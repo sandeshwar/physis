@@ -101,7 +101,12 @@ water mean temperature: 293.1517366517635 K
   `1.2598815766974242e-4 m` (2.99% error). `--spatial` selects the same solver
   explicitly; it rejects a 2D reaction module with exit code `2`, and the
   spatial SSA has no GPU path, so `--backend gpu` prints a note and stays on
-  the CPU.
+  the CPU. `--spatial-tau` instead keeps every cell stochastic and advances it
+  with tau-leaping (the default exact hybrid switches the large populations to
+  the continuum limit): the integer ledger still closes exactly (32,454,260,274
+  before, 61,177,699,066 in, 39,276,072,246 out, 20,275,984,722 consumed,
+  34,079,902,372 after) and the diffusion-length error is 5.63%.
+  `--spatial-exact` names the default exact hybrid explicitly.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
   598.3089873403553 K in the sphere and 293.15009736380546 K in the water with
@@ -171,7 +176,7 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **767 tests** (733 library/integration plus 34
+- `cargo test --workspace` passes **810 tests** (776 library/integration plus 34
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
@@ -191,6 +196,26 @@ See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2026-12-25: the coupled advection is now TVD-limited second-order upwind (a
+minmod slope limiter) in the 2D momentum and thermal operators and the 3D
+thermal operator. Across the immersed-body temperature jump the limiter
+collapses to first-order upwind, so the buoyant plume stays inside the
+physical temperature range; on smooth fields it is second order, and the
+manufactured solutions measure velocity order 1.907 and temperature order 1.972
+in 2D (the velocity order was 0.946 with the previous scheme) and 1.911 in 3D.
+The validation suite gained a 3D Rayleigh–Bénard critical-Rayleigh bracket
+(interpolated 1677.0 against the continuum 1707.762), a 3D lid-driven cavity
+against the 2D result and Ghia (mid-plane `|Δu|` 0.0511 at 16³), 3D natural
+convection around a hot sphere, and Re = 400 and Re = 1000 cavity benchmarks.
+The GPU coupled thermal kernel implements the same minmod limiter and agrees
+with the host step to 1.4e-10 after 50 steps. `physis run --spatial-tau` runs
+the 3D spatial reaction solver with every cell stochastic and tau-leaping, and
+`--spatial-exact` names the default exact hybrid. `physis-mpm` gained a 3D
+fluid-coupling validation (a sphere settles at the Schiller–Naumann-corrected
+Stokes speed to 0.15% with the momentum ledger closed to 1.8e-12), and six new
+benchmark baselines cover the 3D pressure iterations, 2D cavity error, 3D
+conjugate error, coupled MMS order, and tau-leap accuracy and speedup.
 
 2026-12-24: the 3D stack reached parity with the 2D one. The 3D coupled CLI
 integrates momentum with buoyancy, Brinkman no-slip, body motion for a
@@ -251,7 +276,9 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   permeable-wall couple;
 - a 3D reaction–diffusion path on the spatial 3D compartment SSA solver with a
   permeable capillary wall, an integer molecule ledger and hybrid
-  continuum/stochastic switching; `--spatial` names it explicitly;
+  continuum/stochastic switching; `--spatial` (or `--spatial-exact`) names the
+  exact hybrid explicitly and `--spatial-tau` runs every cell stochastically
+  with tau-leaping;
 - a 3D material-point (MPM) path for one `SoftBody<Material>` with a `Box2D`
   or `Box3D` shape, material density `rho`/`rho0`, optional `E` and `nu`,
   optional `gravity`, `vel` and `spacing`; the body is filled with particles
@@ -259,7 +286,12 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   fluid coupling and no damage integration.
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
-under its declared `gravity`. `refine`/`sleep`/`target` are advisory notes;
+under its declared `gravity`. The 2D momentum operator and the 2D and 3D
+thermal models advect with a TVD-limited second-order upwind reconstruction:
+the minmod limiter falls back to first-order upwind across the immersed-body
+temperature jump and is second order on smooth monotone fields, so the buoyant
+plume cannot manufacture a new temperature extremum. `refine`/`sleep`/`target`
+are advisory notes;
 `refine` is reported as advisory while the explicit `--amr` driver is what
 steps the adaptive brick path. The GPU runs the thermal step for the 2D
 conduction-only and coupled paths, for the 3D conduction path, and for the 3D
@@ -279,15 +311,15 @@ runs are rejected with status `2` and a message naming the lowering.
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
 solve). The precise list, with the commands used to verify it, is in
-[Runtime limits](docs/language-reference.md#runtime-limits). Semantic
+[Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
 diagnostics also name a declaration rather than a source span because the AST
 does not retain spans.
 
 ## Documentation
 
 - [Quickstart](docs/quickstart.md): toolchain, every example check, the full
-  coupled-run report, the reaction, 3D, tiled, adaptive and soft-body runs, and
-  a minimal checking module.
+  coupled-run report, the reaction, 3D, tau-leaped, tiled, adaptive and
+  soft-body runs, and a minimal checking module.
 - [Language reference](docs/language-reference.md): declarations, expressions,
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.

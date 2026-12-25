@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 200 | 4 | 17 | 25 | 246 |
+| 229 | 4 | 17 | 26 | 276 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `767` | `cargo test --workspace` reports 767 passed (733 library/integration + 34 doctests); `cargo test --workspace -- --list` lists the same total | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `810` | `cargo test --workspace` reports 810 passed (776 library/integration + 34 doctests); `cargo test --workspace -- --list` lists the same total | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -101,6 +101,12 @@ claims pinned by the docs-snippet tests.
 | B14 | MPM/SSA acceptance bands 5% / 10% | `5` | `physis-mpm` `wave_speed` and `physis-reaction` `spatial` tests | verified |
 | B15 | GPU benchmark protocol 512×512, 100 iterations, 5 warm-up | `512` | `throughput` example and `crates/physis-gpu/examples/throughput.rs` constants | verified |
 | B16 | Baseline commit and date | `2abf4a0` | `docs/benchmarks.json` `"commit"` and `"measured_at_unix"` | verified |
+| B17 | `pressure_3d_warm_iterations` baseline | `7.0` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_pressure` test | verified |
+| B18 | `cavity_2d_ghia_error` baseline | `0.0355` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_cavity` test | verified |
+| B19 | `conjugate_3d_temperature_error` baseline | `3.701e-3` | `cargo run -p xtask -- bench`; `physis-discir` `conjugate3d` test | verified |
+| B20 | `mms_coupled_velocity_order` baseline | `1.9074` | `cargo run -p xtask -- bench`; `physis-discir` `mms_coupled` test | verified |
+| B21 | `tau_leap_accuracy` baseline | `3.787e-3` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
+| B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 
 ## ADR 0006: GPU compute model
 
@@ -301,7 +307,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `767` | `cargo test --workspace` reports 767 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `810` | `cargo test --workspace` reports 810 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
@@ -337,6 +343,35 @@ claims pinned by the docs-snippet tests.
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
 | A35 | Adaptive conduction relative energy drift | `1.553410460575873e-15` | same run and test | verified |
 
+## TVD advection, the validation wave and `--spatial-tau`
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| T01 | 2D coupled manufactured solution mean velocity L2 order | `1.907` | `cargo test -p physis-discir --test mms_coupled -- --nocapture` prints `mean orders: velocity 1.907, temperature 1.972` | verified |
+| T02 | 2D coupled manufactured solution mean temperature L2 order | `1.972` | same test | verified |
+| T03 | 3D thermal manufactured solution mean temperature L2 order | `1.911` | `cargo test -p physis-discir --test mms_coupled3d -- --nocapture` prints `3D mean temperature order 1.911` | verified |
+| T04 | 3D Rayleigh–Bénard interpolated critical Rayleigh number vs continuum 1707.762 | `1677.0` | `cargo test -p physis-discir --test rayleigh_benard3d -- --nocapture`; growth -1.39 at Ra=1500, +0.97 at Ra=1800 | verified |
+| T05 | 3D lid-driven cavity 16³ mid-plane vs 2D max absolute Δu | `0.05109` | `cargo test -p physis-discir --test flow3d_cavity -- --nocapture` | verified |
+| T06 | 3D lid-driven cavity 16³ 2D vs Ghia max absolute Δu | `0.03546` | same test | verified |
+| T07 | 3D lid-driven cavity 16³ 3D vs Ghia max absolute Δu | `0.05406` | same test | verified |
+| T08 | High-Re cavity Re = 400 steps on 32² | `3162` | `cargo test -p physis-discir --test flow_cavity_high_re -- --nocapture` | verified |
+| T09 | High-Re cavity Re = 1000 steps on 32² | `4205` | same test | verified |
+| T10 | High-Re cavity Re = 1000 max absolute Δu vs Ghia | `0.10615` | same test | verified |
+| T11 | 3D natural convection 20³ steady Nusselt estimate (Churchill 6.21) | `4.70` | `cargo test -p physis-discir --test natural_convection3d -- --nocapture` | verified |
+| T12 | 3D natural convection 20³ plume peak upward velocity | `0.3636` | same test prints `3.6362e-1`; mean 0.1911 | verified |
+| T13 | 3D MPM coupling settling sphere terminal velocity | `4.326728e-3` | `cargo test -p physis-mpm --test coupling3d -- --nocapture`; Stokes 4.360000e-3, Schiller–Naumann 4.320076e-3 | verified |
+| T14 | 3D MPM coupling Schiller–Naumann sphere error | `0.15` | same test | verified |
+| T15 | GPU coupled limiter: 50-step GPU vs CPU max relative difference | `1.429e-10` | `cargo test -p physis-gpu --test coupled_transport -- --nocapture` | verified |
+| T16 | GPU coupled limiter: smooth-field 50-step max relative difference | `2.637e-11` | same test | verified |
+| T17 | GPU coupled limiter: 500-step coupled energy drift | `1.910e-15` | same test | verified |
+| T18 | `--spatial-tau` 3D tissue diffusion length (m) | `1.1889037853277545e-4` | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu`; pinned in `docs_snippets.rs` | verified |
+| T19 | `--spatial-tau` 3D tissue diffusion-length error (%) | `5.63` | same run and test | verified |
+| T20 | `--spatial-tau` 3D tissue O2 molecules before | `32454260274` | same run and test | verified |
+| T21 | `--spatial-tau` 3D tissue O2 inflow through wall | `61177699066` | same run and test | verified |
+| T22 | `--spatial-tau` 3D tissue O2 outflow through wall | `39276072246` | same run and test | verified |
+| T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `20275984722` | same run and test | verified |
+| T24 | `--spatial-tau` 3D tissue O2 molecules after | `34079902372` | same run and test | verified |
+
 ## Excluded (non-deterministic or hardware-dependent)
 
 All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
@@ -371,7 +406,9 @@ cargo test -p physis-cli --test acceptance -- --nocapture
 # Per-crate measured fixtures
 cargo test -p physis-discir --test advection --test hot_sphere -- --nocapture
 cargo test -p physis-discir --test flow_cavity --test flow3d_pressure -- --nocapture
-cargo test -p physis-mpm --test free_fall --test wave_speed --test energy --test mass --test material_3d -- --nocapture
+cargo test -p physis-discir --test mms_coupled --test mms_coupled3d --test flux_direction --test flux_direction_3d -- --nocapture
+cargo test -p physis-discir --test rayleigh_benard3d --test flow3d_cavity --test flow_cavity_high_re --test natural_convection3d -- --nocapture
+cargo test -p physis-mpm --test free_fall --test wave_speed --test energy --test mass --test material_3d --test coupling3d -- --nocapture
 cargo test -p physis-reaction -- --nocapture
 cargo test -p physis-space -- --nocapture
 cargo test -p physis-scale -- --nocapture
@@ -387,13 +424,17 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 108 claims and
-exits 0 on the current tree (`check-claims: all 108 checked claims match
-docs/claims-audit.md`). The 26 new guards cover the 3D wave: the seventh
+measured value falls outside the documented tolerance. It checks 137 claims and
+exits 0 on the current tree (`check-claims: all 137 checked claims match
+docs/claims-audit.md`). The 26 guards from the 3D wave cover the seventh
 example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity
 benchmark, 3D refinement, tau-leaping, upscaling, the 3D surrogate regime and
-the z-bar MPM validation. To demonstrate the guard, R08 was temporarily changed
+the z-bar MPM validation. The 29 guards added for the TVD and validation wave
+cover the 2D and 3D manufactured-solution orders, the 3D Rayleigh–Bénard
+critical-Rayleigh bracket, the 3D and high-Re cavities, 3D natural convection,
+3D MPM coupling, the GPU coupled limiter, `--spatial-tau`, and the new
+benchmark baselines. To demonstrate the guard, R08 was temporarily changed
 from `598.9964179535083` to `600.0`; the script exited 1 with `STALE R08:
 documented 600.0, tree produces 598.9964179535083`, and exit 0 was restored
 after reverting the value. Unguarded and excluded claims are not in the
