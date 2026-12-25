@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Function, Item, Law, Material, Member, Population, Reaction, Solve,
-    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, Field, FieldType, Function, Item, Law, Material, Member, Phase, Population, Reaction,
+    Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -83,12 +83,31 @@ fn format_material(out: &mut String, material: &Material) {
     out.push_str(&material.name);
     out.push_str(" {\n");
     format_bindings(out, &material.entries);
+    for phase in &material.phases {
+        format_phase(out, phase);
+    }
     out.push('}');
 }
 
+fn format_phase(out: &mut String, phase: &Phase) {
+    out.push_str(INDENT);
+    out.push_str("phase ");
+    out.push_str(&phase.name);
+    out.push_str(" {\n");
+    format_bindings_at(out, &phase.entries, 2);
+    out.push_str(INDENT);
+    out.push_str("}\n");
+}
+
 fn format_bindings(out: &mut String, entries: &[Binding]) {
+    format_bindings_at(out, entries, 1);
+}
+
+fn format_bindings_at(out: &mut String, entries: &[Binding], depth: usize) {
     for (index, entry) in entries.iter().enumerate() {
-        out.push_str(INDENT);
+        for _ in 0..depth {
+            out.push_str(INDENT);
+        }
         out.push_str(&entry.name);
         out.push_str(": ");
         write_expr(out, &entry.value, 0);

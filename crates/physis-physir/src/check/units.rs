@@ -82,6 +82,9 @@ fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {
 
 fn check_material(material: &Material, diagnostics: &mut Vec<CheckDiagnostic>) {
     check_bindings(&material.name, &material.entries, diagnostics);
+    for phase in &material.phases {
+        check_bindings(&material.name, &phase.entries, diagnostics);
+    }
 }
 
 fn check_species(species: &Species, diagnostics: &mut Vec<CheckDiagnostic>) {

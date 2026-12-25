@@ -59,7 +59,9 @@ Notes on the lexer:
 domain-decl     = "domain", ident, ":", type-ref,
                   [ "embedded_in", ident ], [ attributes ] ;
 
-material-decl   = "material", ident, "{", bindings, "}" ;
+material-decl   = "material", ident, "{", material-entries, "}" ;
+material-entries = { ( binding | phase-decl ), binding-separator } ;
+phase-decl      = "phase", ident, "{", bindings, "}" ;
 
 species-decl    = "species", ident,
                   [ ( "in" | "over" ), ident ],

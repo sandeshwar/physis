@@ -34,6 +34,70 @@ fn contains(source: &str, predicate: impl Fn(&DiagnosticKind) -> bool) -> bool {
 }
 
 #[test]
+fn material_phases_are_typed_and_distinct() {
+    let valid = "\
+material Water {
+    rho0: 998.0<kg/m³>
+    phase Solid { rho: 920.0<kg/m³>, cp: 2100.0<J/(kg*K)> }
+    phase Gas { rho: 1.2<kg/m³>, k: 0.025<W/(m*K)> }
+}
+";
+    assert_eq!(diagnostics(valid), Vec::new());
+
+    let bad_binding = "\
+material Water {
+    phase Solid { rho: 920.0<s> }
+}
+";
+    let found = diagnostics(bad_binding);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::BindingDimension { binding, .. } if binding == "rho"
+        )),
+        "{found:#?}"
+    );
+
+    let duplicate = "\
+material Water {
+    phase Solid { rho: 920.0<kg/m³> }
+    phase Solid { rho: 900.0<kg/m³> }
+}
+";
+    let found = diagnostics(duplicate);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::DuplicatePhase { phase } if phase == "Solid"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_phase_must_be_declared_to_be_referenced() {
+    let valid = "\
+domain Tank : Volume3D<m>
+material Water {
+    phase Solid { rho: 920.0<kg/m³> }
+}
+law Density(m: Water) over Tank {
+    m.Solid.rho == 920.0<kg/m³>
+}
+";
+    assert_eq!(diagnostics(valid), Vec::new());
+
+    let invalid = valid.replace("m.Solid.rho", "m.Gas.rho");
+    let found = diagnostics(&invalid);
+    assert!(
+        found
+            .iter()
+            .any(|diagnostic| diagnostic.diagnostic.message.contains("Gas")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn wrong_unit_on_a_let_is_a_dimension_mismatch() {
     let source = r#"
 domain Tank : Volume3D<m>

@@ -104,17 +104,32 @@ impl PartialEq for Binding {
     }
 }
 
-/// `material Water { rho0: 998.0<kg/m³>, ... }`
+/// `phase Solid { rho: 900.0<kg/m³>, ... }` inside a material.
 #[derive(Debug, Clone)]
-pub struct Material {
+pub struct Phase {
     pub name: String,
     pub entries: Vec<Binding>,
     pub span: Span,
 }
 
-impl PartialEq for Material {
+impl PartialEq for Phase {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.entries == other.entries
+    }
+}
+
+/// `material Water { rho0: 998.0<kg/m³>, ... phase Solid { ... } }`
+#[derive(Debug, Clone)]
+pub struct Material {
+    pub name: String,
+    pub entries: Vec<Binding>,
+    pub phases: Vec<Phase>,
+    pub span: Span,
+}
+
+impl PartialEq for Material {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.entries == other.entries && self.phases == other.phases
     }
 }
 

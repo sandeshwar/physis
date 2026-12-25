@@ -525,23 +525,36 @@ an `adaptive` range, and rejects every other `domain` attribute or
 ### `material`
 
 ```text
-material-decl = "material" ident "{" bindings "}" ;
-bindings      = { binding [ "," | ";" ] } ;
-binding       = ident ":" expression ;
+material-decl    = "material" ident "{" material-entries "}" ;
+material-entries = { ( binding | phase-decl ) [ "," | ";" ] } ;
+phase-decl       = "phase" ident "{" bindings "}" ;
+bindings         = { binding [ "," | ";" ] } ;
+binding          = ident ":" expression ;
 ```
 
-A material is a flat list of named values. Each value is an arbitrary
-expression, normally a quantity. Separators are optional; the next `name:`
-starts the next binding. `physis check` type-checks the known material
+A material is a list of named values plus optional phase blocks. Each value is
+an arbitrary expression, normally a quantity. Separators are optional; the next
+`name:` starts the next binding. `physis check` type-checks the known material
 properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` in
 `Pa*s`, `cp` in `J/(kg*K)`, `k` in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`,
 `E` in `Pa`, and `nu` dimensionless. Other binding names are accepted as
 arbitrary expressions.
 
+A `phase` block declares a named phase of the material with its own bindings.
+The checker type-checks each phase's known bindings with the same dimensions as
+the material's flat bindings, and rejects duplicate phase names within a
+material. Phase bindings can be referenced from laws with a phase-qualified
+path such as `m.Solid.rho`; a reference to an undeclared phase is rejected.
+
 ```phys
 material Water {
-    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
-    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+    rho0: 998.0<kg/m³>,
+    phase Liquid {
+        rho: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>
+    }
+    phase Ice {
+        rho: 917.0<kg/m³>, cp: 2090.0<J/(kg*K)>, k: 2.22<W/(m*K)>
+    }
 }
 ```
 
@@ -555,9 +568,9 @@ material Water { rho0 998.0<kg/m³> }
 diag/material.phys:1:23: error: expected `:`
 ```
 
-There are no phase blocks or constitutive-equation blocks in the AST; a
-material is only a name and a list of bindings. The blueprint's phase curves are
-not represented.
+There are no constitutive-equation blocks in the AST yet; a material is a name,
+a list of bindings, and optional phase blocks. The blueprint's constitutive
+phase curves are not represented.
 
 ### `species`
 
@@ -1062,9 +1075,11 @@ cover.
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
-- **Material and species semantics.** Materials are flat bindings, with no
-  phase blocks or constitutive equations. Species gain atom and charge data
-  only from a `formula` and `charge` binding. Reactions may declare a typed
+- **Material and species semantics.** Materials carry flat bindings and
+  optional `phase` blocks whose known bindings are type-checked, with duplicate
+  phase names and undeclared phase references rejected; constitutive equations
+  are not represented yet. Species gain atom and charge data only from a
+  `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
   `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other
   reaction bindings remain uninterpreted.
