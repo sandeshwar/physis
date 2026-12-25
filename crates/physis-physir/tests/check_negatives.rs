@@ -78,10 +78,105 @@ domain Tank : Volume3D<m>
 field T : Scalar<K> @Cell over Tank = 293.15<K>
 law Fake over Tank conserves momentum { ∇ · (∇T) == 0<K/m²> }
 "#;
+    let found = diagnostics(source);
+    let mismatch = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationFluxMismatch { quantity, .. } if quantity == "momentum"
+            )
+        })
+        .expect("a divergence of the wrong quantity is reported");
+    assert!(
+        mismatch
+            .diagnostic
+            .message
+            .contains("every divergence carries another quantity"),
+        "{}",
+        mismatch.diagnostic.message
+    );
+}
+
+#[test]
+fn conserves_energy_with_the_wrong_flux_sign_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == -(∇ · (m.k * ∇T))
+}
+"#;
+    let found = diagnostics(source);
+    let sign = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
+            )
+        })
+        .expect("the wrong flux sign is reported");
+    assert!(
+        sign.diagnostic.message.contains("same sign"),
+        "{}",
+        sign.diagnostic.message
+    );
+}
+
+#[test]
+fn conserves_energy_with_the_same_side_flux_sign_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t + ∇ · (m.k * ∇T) == 0<W/m³>
+}
+"#;
     assert!(contains(source, |kind| matches!(
         kind,
-        DiagnosticKind::ConservationFluxMismatch { quantity, .. } if quantity == "momentum"
+        DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
     )));
+}
+
+#[test]
+fn conserves_energy_balanced_only_by_a_source_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field q : Scalar<W/m³> @Cell over Tank = 1<W/m³>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == q
+}
+"#;
+    let found = diagnostics(source);
+    let issue = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationSource { quantity } if quantity == "energy"
+            )
+        })
+        .expect("a source-only balance is reported");
+    assert!(
+        issue.diagnostic.message.contains("source"),
+        "{}",
+        issue.diagnostic.message
+    );
+}
+
+#[test]
+fn a_zero_flux_density_rate_still_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field e : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+law Balanced over Tank conserves energy { ∂e/∂t == 0<W/m³> }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
 }
 
 #[test]

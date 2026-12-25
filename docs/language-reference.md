@@ -107,7 +107,8 @@ source span because the AST does not retain spans. They report:
 - illegal differential-operator operands and inconsistent topological forms;
 - Eulerian/Lagrangian frame mistakes;
 - `conserves` claims with no matching divergence or conserved-density time
-  derivative;
+  derivative, a flux divergence with the same sign as the time derivative, or a
+  density rate balanced only by a source;
 - reaction atom, molar-mass and charge imbalances;
 - `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
 
@@ -770,9 +771,10 @@ A law declares parameters, an optional domain set, an optional list of names in
 `conserves`, and a statement block. The checker resolves each parameter's
 material, checks the domain set, translates every `let` and equation, checks
 dimensions, forms and frames, and validates each `conserves` claim against a
-divergence or a conserved-density time derivative in the equations. A `let`
-type is a `type-ref`: it can name a type and a unit text, but it cannot carry a
-`@marker`. A marked field must be declared with `field`. The left side of a
+sign-consistent divergence of the claimed flux or a conserved-density time
+derivative in the equations. A `let` type is a `type-ref`: it can name a type
+and a unit text, but it cannot carry a `@marker`. A marked field must be
+declared with `field`. The left side of a
 statement is parsed below comparison precedence, so a top-level comparison on
 the left must be parenthesised. The right side is a full expression.
 
@@ -949,11 +951,14 @@ cover.
   phase blocks or constitutive equations. Species gain atom and charge data
   only from a `formula` and `charge` binding; there is no activation-energy
   field or rate-law declaration in the language.
-- **Conservation proofs beyond the check heuristic.** `conserves` is accepted
-  when a divergence of the claimed flux, or a time derivative of the claimed
-  density, appears with the right dimension. The checker does not prove flux
-  signs, boundary terms, or that the whole equation is a conservative
-  discretisation.
+- **Conservation proofs beyond the check heuristic.** `conserves` checks that
+  the flux named by the claim appears in a divergence whose sign balances the
+  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), and rejects a
+  claim whose density rate is balanced only by a source or sink. A zero-flux
+  density rate (`∂ρ/∂t == 0`) is accepted; a source written alongside a
+  divergence is accepted as a balance with sources rather than a strict
+  conservation law. The checker does not prove boundary terms, constitutive flux
+  signs, or that the whole equation is a conservative discretisation.
 - **Explicit frames and conversions.** Frames are inferred (top-level fields
   Eulerian, body fields Lagrangian) and derivative misuse is rejected, but there
   is no `frame` syntax and no conversion other than an explicit material
