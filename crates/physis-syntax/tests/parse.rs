@@ -1,5 +1,10 @@
-use physis_syntax::ast::{AssignOp, BinOp, Expr, Frame, Item, Stmt, StringPart};
+use physis_syntax::Span;
+use physis_syntax::ast::{AssignOp, BinOp, Expr, ExprKind, Frame, Item, Stmt, StringPart};
 use physis_syntax::{format, parse};
+
+fn expr(kind: ExprKind) -> Expr {
+    Expr::new(kind, Span::new(0, 0))
+}
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
 const CAPILLARY: &str = include_str!("../../../examples/capillary_o2.phys");
@@ -77,6 +82,45 @@ material Water {
 }
 
 #[test]
+fn constitutive_equations_round_trip_through_the_formatter() {
+    let source = "\
+material Steel {
+    rho: 7850.0<kg/m³>,
+    k0: 45.0<W/(m*K)>,
+    T_ref: 293.15<K>,
+    constitutive k = k0 * (1.0 - 0.001<1/K> * (T - T_ref))
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        constitutive cp = 490.0<J/(kg*K)> * (1.0 + 0.001<1/K> * (T - T_ref))
+    }
+}
+";
+    let items = parse_module(source);
+    assert_eq!(items.len(), 1);
+    match &items[0] {
+        Item::Material(material) => {
+            assert_eq!(material.entries.len(), 3);
+            assert_eq!(material.constitutive.len(), 1);
+            assert_eq!(material.constitutive[0].target, "k");
+            assert_eq!(material.phases.len(), 1);
+            assert_eq!(material.phases[0].constitutive.len(), 1);
+            assert_eq!(material.phases[0].constitutive[0].target, "cp");
+        }
+        other => panic!("unexpected item: {other:?}"),
+    }
+
+    let formatted = format(&items);
+    assert!(formatted.contains("    constitutive k = "), "{formatted}");
+    assert!(
+        formatted.contains("        constitutive cp = "),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
 fn function_declarations_round_trip_through_the_formatter() {
     let source = "\
 function speed(d: Scalar<m>, t: Scalar<s>) = d / t
@@ -109,11 +153,11 @@ fn average(a, b) = (a + b) / 2
 fn string_literals_and_escapes_parse_and_round_trip() {
     assert_eq!(
         parse_initializer(r#""hello""#),
-        Expr::String("hello".to_string())
+        expr(ExprKind::String("hello".to_string()))
     );
     assert_eq!(
         parse_initializer(r#""a\nb\tc\"d\\e\{f\}""#),
-        Expr::String("a\nb\tc\"d\\e{f}".to_string())
+        expr(ExprKind::String("a\nb\tc\"d\\e{f}".to_string()))
     );
     let items = parse_module("material Water { title: \"Hot \\{water\\}\" }\n");
     let formatted = format(&items);
@@ -136,19 +180,19 @@ fn a_function_requires_an_expression_body() {
 fn interpolated_strings_parse_and_round_trip() {
     assert_eq!(
         parse_initializer(r#""T = {T} K""#),
-        Expr::InterpolatedString(vec![
+        expr(ExprKind::InterpolatedString(vec![
             StringPart::Literal("T = ".to_string()),
-            StringPart::Expr(Expr::Ident("T".to_string())),
+            StringPart::Expr(expr(ExprKind::Ident("T".to_string()))),
             StringPart::Literal(" K".to_string()),
-        ])
+        ]))
     );
     assert_eq!(
         parse_initializer(r#""a{"b"}c""#),
-        Expr::InterpolatedString(vec![
+        expr(ExprKind::InterpolatedString(vec![
             StringPart::Literal("a".to_string()),
-            StringPart::Expr(Expr::String("b".to_string())),
+            StringPart::Expr(expr(ExprKind::String("b".to_string()))),
             StringPart::Literal("c".to_string()),
-        ])
+        ]))
     );
     let items = parse_module("material Water { title: \"Hot {phase} at {T} K\" }\n");
     let formatted = format(&items);
@@ -258,6 +302,24 @@ fn a_reaction_type_requires_an_arrow() {
 }
 
 #[test]
+fn expression_nodes_carry_the_spans_of_new_syntax() {
+    fn initializer_text(expression: &str) -> String {
+        let source = format!("field F : Scalar<K> @Cell over D = {expression}\n");
+        let items = parse_module(&source);
+        let Some(Item::Field(field)) = items.first() else {
+            panic!("expected a field");
+        };
+        let span = field.init.as_ref().expect("field initializer").span();
+        source[span.start..span.end].to_string()
+    }
+
+    assert_eq!(initializer_text("v[0]"), "v[0]");
+    assert_eq!(initializer_text("eulerian(T)"), "eulerian(T)");
+    assert_eq!(initializer_text("\"T = {T}\""), "\"T = {T}\"");
+    assert_eq!(initializer_text("5 % 2"), "5 % 2");
+}
+
+#[test]
 fn ascii_and_unicode_operators_produce_equal_asts() {
     assert_eq!(parse_initializer("grad(T)"), parse_initializer("∇T"));
     assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));
@@ -294,7 +356,7 @@ couple Interface on S = ∂(Tank ∩ Sphere) {
         unreachable!();
     };
     assert!(
-        matches!(target, Expr::Member { name, .. } if name == "ext_force"),
+        matches!(&target.kind, ExprKind::Member { name, .. } if name == "ext_force"),
         "{target:?}"
     );
 
@@ -311,20 +373,20 @@ couple Interface on S = ∂(Tank ∩ Sphere) {
 fn indexing_parses_and_round_trips_through_the_formatter() {
     assert_eq!(
         parse_initializer("v[i]"),
-        Expr::Index {
-            base: Box::new(Expr::Ident("v".to_string())),
-            index: Box::new(Expr::Ident("i".to_string())),
-        }
+        expr(ExprKind::Index {
+            base: Box::new(expr(ExprKind::Ident("v".to_string()))),
+            index: Box::new(expr(ExprKind::Ident("i".to_string()))),
+        })
     );
     assert_eq!(
         parse_initializer("v[0][1]"),
-        Expr::Index {
-            base: Box::new(Expr::Index {
-                base: Box::new(Expr::Ident("v".to_string())),
-                index: Box::new(Expr::Number("0".to_string())),
-            }),
-            index: Box::new(Expr::Number("1".to_string())),
-        }
+        expr(ExprKind::Index {
+            base: Box::new(expr(ExprKind::Index {
+                base: Box::new(expr(ExprKind::Ident("v".to_string()))),
+                index: Box::new(expr(ExprKind::Number("0".to_string()))),
+            })),
+            index: Box::new(expr(ExprKind::Number("1".to_string()))),
+        })
     );
 
     let source = "law L over Tank { v[0] + v[i + 1] == 0<m/s> }\n";
@@ -340,15 +402,15 @@ fn indexing_parses_and_round_trips_through_the_formatter() {
 fn modulo_parses_with_multiplicative_precedence_and_round_trips() {
     assert_eq!(
         parse_initializer("a % b + 1"),
-        Expr::Binary {
+        expr(ExprKind::Binary {
             op: BinOp::Add,
-            lhs: Box::new(Expr::Binary {
+            lhs: Box::new(expr(ExprKind::Binary {
                 op: BinOp::Mod,
-                lhs: Box::new(Expr::Ident("a".to_string())),
-                rhs: Box::new(Expr::Ident("b".to_string())),
-            }),
-            rhs: Box::new(Expr::Number("1".to_string())),
-        }
+                lhs: Box::new(expr(ExprKind::Ident("a".to_string()))),
+                rhs: Box::new(expr(ExprKind::Ident("b".to_string()))),
+            })),
+            rhs: Box::new(expr(ExprKind::Number("1".to_string()))),
+        })
     );
     let items = parse_module("field F : Scalar<K> @Cell over D = 5 % 2\n");
     let formatted = format(&items);
@@ -377,10 +439,8 @@ fn ascii_integral_spellings_produce_the_unicode_ast() {
 
 #[test]
 fn integral_call_syntax_stays_an_ordinary_call() {
-    assert!(matches!(
-        parse_initializer("integral(T)"),
-        Expr::Call { .. }
-    ));
+    let call = parse_initializer("integral(T)");
+    assert!(matches!(&call.kind, ExprKind::Call { .. }));
 }
 
 #[test]
@@ -626,10 +686,10 @@ law Conversions over Tank {
         .body
         .iter()
         .filter_map(|stmt| match stmt {
-            physis_syntax::ast::Stmt::Equation {
-                lhs: Expr::FrameConversion { target, .. },
-                ..
-            } => Some(*target),
+            physis_syntax::ast::Stmt::Equation { lhs, .. } => match &lhs.kind {
+                ExprKind::FrameConversion { target, .. } => Some(*target),
+                _ => None,
+            },
             _ => None,
         })
         .collect();

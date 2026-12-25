@@ -1,10 +1,10 @@
 //! AST nodes for the seven declaration forms in the language reference.
 //!
-//! Declarations, bindings and law statements carry their source [`Span`].
-//! [`PartialEq`] ignores spans so that structural equality and formatter
-//! round-trip tests keep comparing the shape of the tree rather than where it
-//! appeared. Expressions do not carry spans; checker diagnostics point at the
-//! enclosing statement or declaration.
+//! Declarations, bindings, law statements and expression nodes carry their
+//! source [`Span`]. [`PartialEq`] ignores spans so that structural equality
+//! and formatter round-trip tests keep comparing the shape of the tree rather
+//! than where it appeared. Checker diagnostics use the span of the offending
+//! expression when one is known, falling back to the statement or declaration.
 //!
 //! [`Span`]: crate::Span
 
@@ -104,17 +104,34 @@ impl PartialEq for Binding {
     }
 }
 
+/// `constitutive k = k0 * (T / T_ref)` inside a material or phase.
+#[derive(Debug, Clone)]
+pub struct Constitutive {
+    pub target: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+impl PartialEq for Constitutive {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.value == other.value
+    }
+}
+
 /// `phase Solid { rho: 900.0<kg/m³>, ... }` inside a material.
 #[derive(Debug, Clone)]
 pub struct Phase {
     pub name: String,
     pub entries: Vec<Binding>,
+    pub constitutive: Vec<Constitutive>,
     pub span: Span,
 }
 
 impl PartialEq for Phase {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.entries == other.entries
+        self.name == other.name
+            && self.entries == other.entries
+            && self.constitutive == other.constitutive
     }
 }
 
@@ -124,12 +141,16 @@ pub struct Material {
     pub name: String,
     pub entries: Vec<Binding>,
     pub phases: Vec<Phase>,
+    pub constitutive: Vec<Constitutive>,
     pub span: Span,
 }
 
 impl PartialEq for Material {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.entries == other.entries && self.phases == other.phases
+        self.name == other.name
+            && self.entries == other.entries
+            && self.phases == other.phases
+            && self.constitutive == other.constitutive
     }
 }
 
@@ -521,9 +542,34 @@ pub enum StringPart {
     Expr(Expr),
 }
 
-/// An expression inside a declaration.
+/// An expression inside a declaration, with the source span it covers.
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl Expr {
+    /// Builds an expression node covering `span`.
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+
+    /// The source span of the whole expression.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+/// The shape of an expression node.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     Ident(String),
     Number(String),
     Bool(bool),

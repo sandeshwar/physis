@@ -114,8 +114,9 @@ run reports as many independent syntax mistakes as it can find.
 
 Semantic diagnostics use the same `path:line:column: error: Declaration: message`
 or `path:line:column: warning: Declaration: message` form. The span points at the
-offending statement when one can be identified, and otherwise at the declaration
-header. They report:
+offending expression when the checker narrows one down (for example the term
+whose operands disagree), then at the enclosing statement or binding, and
+otherwise at the declaration header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
 - unparseable units and dimensionally unbalanced equations, assignments,
@@ -566,8 +567,10 @@ an `adaptive` range, and rejects every other `domain` attribute or
 
 ```text
 material-decl    = "material" ident "{" material-entries "}" ;
-material-entries = { ( binding | phase-decl ) [ "," | ";" ] } ;
-phase-decl       = "phase" ident "{" bindings "}" ;
+material-entries = { ( binding | phase-decl | constitutive-decl ) [ "," | ";" ] } ;
+phase-decl       = "phase" ident "{" phase-entries "}" ;
+phase-entries    = { ( binding | constitutive-decl ) [ "," | ";" ] } ;
+constitutive-decl = "constitutive" ident "=" expression ;
 bindings         = { binding [ "," | ";" ] } ;
 binding          = ident ":" expression ;
 ```
@@ -608,9 +611,25 @@ material Water { rho0 998.0<kg/m³> }
 diag/material.phys:1:23: error: expected `:`
 ```
 
-There are no constitutive-equation blocks in the AST yet; a material is a name,
-a list of bindings, and optional phase blocks. The blueprint's constitutive
-phase curves are not represented.
+A `constitutive` declaration states a constitutive relation for one target
+binding of the material or phase:
+
+```phys
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>,
+    k0: 45.0<W/(m*K)>, T_ref: 293.15<K>,
+    constitutive k = k0 * (1.0 - 0.001<1/K> * (T - T_ref))
+}
+```
+
+The checker types the right-hand side with the dimensions of the known
+material properties and the material's bindings (a phase also sees the
+material's flat bindings), then compares it with the target binding's
+dimension. A relation whose dimension disagrees with its target is rejected.
+Identifiers the checker cannot type, such as the field `T`, leave the
+dependent subexpression untyped, as elsewhere in the checker. A `constitutive`
+declaration is a relation, not a replacement for the binding's value: the
+binding remains the value that laws read (`m.k`).
 
 ### `species`
 
@@ -1032,7 +1051,11 @@ for an unknown member or a dimension mismatch. Every rigid body carries the
 can update with `+=`. It requires the `on` set to be a `∂` boundary, compares
 the form and sign of both sides of a flux-continuity equation (a `flux(…)` call
 or a `… · n_out` normal component), and type-checks a `traction` binding as a
-force per area (`Vector<Pa>`). For a flux-continuity equation it also
+force per area (`Vector<Pa>`). `physis run` applies a constant `traction`
+binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as a uniform
+surface force on the 2D body; a stress-derived expression such as
+`sigma · n_out` is typed but not integrated, and the Brinkman penalization
+traction stays the default. For a flux-continuity equation it also
 cross-checks each flux side against the `conserves` laws over the coupled
 entities: the flux dimension must match the conserved flux dimension of the law
 on that side, and when the law's divergence names symbols (a material
@@ -1139,10 +1162,11 @@ cover.
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
-- **Material and species semantics.** Materials carry flat bindings and
-  optional `phase` blocks whose known bindings are type-checked, with duplicate
-  phase names and undeclared phase references rejected; constitutive equations
-  are not represented yet. Species gain atom and charge data only from a
+- **Material and species semantics.** Materials carry flat bindings, optional
+  `phase` blocks whose known bindings are type-checked, with duplicate phase
+  names and undeclared phase references rejected, and `constitutive` equations
+  that are dimension-checked against their target binding but are not yet
+  evaluated or lowered. Species gain atom and charge data only from a
   `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
   `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other
@@ -1182,7 +1206,9 @@ cover.
   carries (it remains opaque), whether a couple-local alias denotes the law's
   flux, the orientation of an additive flux difference, or a traction balance
   beyond the binding's own type; the grammar has a single `traction` binding
-  and no per-side traction equation.
+  and no per-side traction equation. `physis run` integrates a constant
+  `traction` binding as a uniform surface force on the 2D body (the Brinkman
+  penalty is the default when the binding is absent or stress-derived).
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
@@ -1203,11 +1229,14 @@ cover.
   slope limiter): it is second order on smooth monotone fields and falls back
   to first-order upwind across the immersed-body temperature jump, so the
   advected temperature stays inside the known range. A body that
-  declares `gravity: (…)`, `vel` or `omega` is released: the net weight, the
-  declared initial velocity/angular velocity and the momentum the Brinkman
+  declares `gravity: (…)`, `vel`, `omega` or a constant couple `traction` is
+  released: the net weight, the declared initial velocity/angular velocity, the
+  uniform interface traction (integrated as `traction × 2πR` N on the
+  unit-depth disk) and the momentum the Brinkman
   penalty removes from the fluid move it, the body region is re-rasterised each
-  step, and its position, velocity, force, torque and distance are reported. A
-  body that declares none of them is held at its initial position. Without a
+  step, and its position, velocity, force, torque, declared traction and
+  distance are reported. A body that declares none of them is held at its
+  initial position. Without a
   momentum law the run is conduction-only with a fixed initial velocity. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a

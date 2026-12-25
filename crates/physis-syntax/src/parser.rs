@@ -5,10 +5,10 @@
 //! with several mistakes reports all of them in one pass.
 
 use crate::ast::{
-    Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member, Param,
-    Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
-    StringPart, TypeRef, UnaryOp,
+    Argument, AssignOp, Attribute, BinOp, Binding, Body, Constitutive, Couple, Dimension, Domain,
+    DomainSet, Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law,
+    Material, Member, Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause,
+    Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -286,9 +286,12 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut entries = Vec::new();
         let mut phases = Vec::new();
+        let mut constitutive = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
             if self.check_word("phase") && matches!(self.peek_n(1), TokenKind::Ident(_)) {
                 phases.push(self.parse_phase()?);
+            } else if self.at_constitutive() {
+                constitutive.push(self.parse_constitutive()?);
             } else {
                 entries.push(self.parse_binding()?);
             }
@@ -300,6 +303,7 @@ impl<'a> Parser<'a> {
             name,
             entries,
             phases,
+            constitutive,
             span: Span::new(start, self.last_span.end),
         })
     }
@@ -309,11 +313,41 @@ impl<'a> Parser<'a> {
         self.expect_word("phase")?;
         let name = self.expect_ident("a phase name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let entries = self.parse_bindings()?;
+        let mut entries = Vec::new();
+        let mut constitutive = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.at_constitutive() {
+                constitutive.push(self.parse_constitutive()?);
+            } else {
+                entries.push(self.parse_binding()?);
+            }
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(Phase {
             name,
             entries,
+            constitutive,
+            span: Span::new(start, self.last_span.end),
+        })
+    }
+
+    fn at_constitutive(&self) -> bool {
+        self.check_word("constitutive")
+            && matches!(self.peek_n(1), TokenKind::Ident(_))
+            && matches!(self.peek_n(2), TokenKind::Eq)
+    }
+
+    fn parse_constitutive(&mut self) -> Result<Constitutive, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_word("constitutive")?;
+        let target = self.expect_ident("a binding name")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        Ok(Constitutive {
+            target,
+            value,
             span: Span::new(start, self.last_span.end),
         })
     }
@@ -923,11 +957,15 @@ impl<'a> Parser<'a> {
             self.bump();
             let next_bp = if right_assoc { bp } else { bp + 1 };
             let rhs = self.parse_expr_bp(next_bp)?;
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            let span = Span::new(lhs.span.start, rhs.span.end);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
         }
         Ok(lhs)
     }
@@ -957,30 +995,40 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
         match self.peek_kind().clone() {
             TokenKind::Minus => {
                 self.bump();
                 let expr = self.parse_expr_bp(P_UNARY)?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(expr),
-                })
+                Ok(Expr::new(
+                    ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(expr),
+                    },
+                    Span::new(start, self.last_span.end),
+                ))
             }
             TokenKind::Plus => {
                 self.bump();
                 let expr = self.parse_expr_bp(P_UNARY)?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Pos,
-                    expr: Box::new(expr),
-                })
+                Ok(Expr::new(
+                    ExprKind::Unary {
+                        op: UnaryOp::Pos,
+                        expr: Box::new(expr),
+                    },
+                    Span::new(start, self.last_span.end),
+                ))
             }
             TokenKind::Bang => {
                 self.bump();
                 let expr = self.parse_expr_bp(P_UNARY)?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(expr),
-                })
+                Ok(Expr::new(
+                    ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(expr),
+                    },
+                    Span::new(start, self.last_span.end),
+                ))
             }
             TokenKind::Nabla => self.parse_nabla(),
             TokenKind::Partial => self.parse_partial(),
@@ -996,35 +1044,55 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::Bar, "`|`")?;
-                Ok(Expr::Abs(Box::new(expr)))
+                Ok(Expr::new(
+                    ExprKind::Abs(Box::new(expr)),
+                    Span::new(start, self.last_span.end),
+                ))
             }
             TokenKind::Ident(word) if word == "where" => {
                 self.bump();
                 let expr = self.parse_expr_bp(P_OR)?;
-                Ok(Expr::Where(Box::new(expr)))
+                Ok(Expr::new(
+                    ExprKind::Where(Box::new(expr)),
+                    Span::new(start, self.last_span.end),
+                ))
             }
             _ => self.parse_postfix(),
         }
     }
 
     fn parse_nabla(&mut self) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
         self.bump();
         if self.eat(&TokenKind::MiddleDot) {
             let expr = self.parse_expr_bp(P_UNARY)?;
-            return Ok(Expr::Divergence(Box::new(expr)));
+            return Ok(Expr::new(
+                ExprKind::Divergence(Box::new(expr)),
+                Span::new(start, self.last_span.end),
+            ));
         }
         if self.eat(&TokenKind::Times) {
             let expr = self.parse_expr_bp(P_UNARY)?;
-            return Ok(Expr::Curl(Box::new(expr)));
+            return Ok(Expr::new(
+                ExprKind::Curl(Box::new(expr)),
+                Span::new(start, self.last_span.end),
+            ));
         }
         if !self.starts_primary() {
-            return Ok(Expr::GradOp);
+            return Ok(Expr::new(
+                ExprKind::GradOp,
+                Span::new(start, self.last_span.end),
+            ));
         }
         let expr = self.parse_expr_bp(P_UNARY)?;
-        Ok(Expr::Grad(Box::new(expr)))
+        Ok(Expr::new(
+            ExprKind::Grad(Box::new(expr)),
+            Span::new(start, self.last_span.end),
+        ))
     }
 
     fn parse_partial(&mut self) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
         self.bump();
         if self.eat(&TokenKind::Slash) {
             self.expect(&TokenKind::Partial, "`∂`")?;
@@ -1033,34 +1101,42 @@ impl<'a> Parser<'a> {
                 return Err(self.error_here("expected an expression after `∂/∂`"));
             }
             let expr = self.parse_expr_bp(P_UNARY)?;
-            return Ok(Expr::Partial {
-                var,
-                expr: Box::new(expr),
-            });
+            return Ok(Expr::new(
+                ExprKind::Partial {
+                    var,
+                    expr: Box::new(expr),
+                },
+                Span::new(start, self.last_span.end),
+            ));
         }
         let numerator = self.parse_expr_bp(P_UNARY)?;
         self.expect(&TokenKind::Slash, "`/`")?;
         self.expect(&TokenKind::Partial, "`∂`")?;
         let var = self.expect_ident("a derivative variable")?;
-        Ok(Expr::Partial {
-            var,
-            expr: Box::new(numerator),
-        })
+        Ok(Expr::new(
+            ExprKind::Partial {
+                var,
+                expr: Box::new(numerator),
+            },
+            Span::new(start, self.last_span.end),
+        ))
     }
 
     fn parse_integral(&mut self) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
         self.bump();
         let surface = self.parse_integral_surface()?;
-        self.finish_integral(surface)
+        self.finish_integral(surface, start)
     }
 
     fn parse_ascii_integral(&mut self, word: &str) -> Result<Expr, ParseError> {
+        let start = self.peek().span.start;
         self.bump();
         let surface = match word.strip_prefix("integral_") {
             Some(name) => Some(name.to_string()),
             None => self.parse_integral_surface()?,
         };
-        self.finish_integral(surface)
+        self.finish_integral(surface, start)
     }
 
     fn parse_integral_surface(&mut self) -> Result<Option<String>, ParseError> {
@@ -1077,7 +1153,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn finish_integral(&mut self, surface: Option<String>) -> Result<Expr, ParseError> {
+    fn finish_integral(
+        &mut self,
+        surface: Option<String>,
+        start: usize,
+    ) -> Result<Expr, ParseError> {
         let integrand = self.parse_expr()?;
         let measure = match self.peek_kind().clone() {
             TokenKind::Ident(name) if is_measure(&name) => {
@@ -1086,36 +1166,49 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
-        Ok(Expr::Integral {
-            surface,
-            integrand: Box::new(integrand),
-            measure,
-        })
+        Ok(Expr::new(
+            ExprKind::Integral {
+                surface,
+                integrand: Box::new(integrand),
+                measure,
+            },
+            Span::new(start, self.last_span.end),
+        ))
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
+        let start = expr.span.start;
         loop {
             if self.eat(&TokenKind::Dot) {
                 let name = self.expect_ident("a member name")?;
-                expr = Expr::Member {
-                    base: Box::new(expr),
-                    name,
-                };
+                let span = Span::new(start, self.last_span.end);
+                expr = Expr::new(
+                    ExprKind::Member {
+                        base: Box::new(expr),
+                        name,
+                    },
+                    span,
+                );
                 continue;
             }
             if self.eat(&TokenKind::LBracket) {
                 let index = self.parse_expr()?;
                 self.expect(&TokenKind::RBracket, "`]`")?;
-                expr = Expr::Index {
-                    base: Box::new(expr),
-                    index: Box::new(index),
-                };
+                let span = Span::new(start, self.last_span.end);
+                expr = Expr::new(
+                    ExprKind::Index {
+                        base: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                );
                 continue;
             }
             if self.check(&TokenKind::LParen) && self.is_adjacent() {
                 let args = self.parse_call_args()?;
-                expr = reshape_call(expr, args);
+                let span = Span::new(start, self.last_span.end);
+                expr = reshape_call(expr, args, span);
                 continue;
             }
             if self.check(&TokenKind::Bar)
@@ -1125,10 +1218,14 @@ impl<'a> Parser<'a> {
                 for _ in 0..consume {
                     self.bump();
                 }
-                expr = Expr::Restrict {
-                    base: Box::new(expr),
-                    surface,
-                };
+                let span = Span::new(start, self.last_span.end);
+                expr = Expr::new(
+                    ExprKind::Restrict {
+                        base: Box::new(expr),
+                        surface,
+                    },
+                    span,
+                );
                 continue;
             }
             return Ok(expr);
@@ -1182,13 +1279,17 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         match self.peek_kind().clone() {
             TokenKind::Number(text) => {
-                self.bump();
-                let mut expr = Expr::Number(text);
+                let token = self.bump();
+                let span = token.span;
+                let mut expr = Expr::new(ExprKind::Number(text), span);
                 if let Some(unit) = self.parse_quantity_suffix()? {
-                    expr = Expr::Quantity {
-                        value: Box::new(expr),
-                        unit,
-                    };
+                    expr = Expr::new(
+                        ExprKind::Quantity {
+                            value: Box::new(expr),
+                            unit,
+                        },
+                        Span::new(span.start, self.last_span.end),
+                    );
                 }
                 Ok(expr)
             }
@@ -1198,12 +1299,12 @@ impl<'a> Parser<'a> {
                     Some(raw) if raw_contains_interpolation(raw) => {
                         self.parse_interpolated_string(raw, token.span)
                     }
-                    _ => Ok(Expr::String(text)),
+                    _ => Ok(Expr::new(ExprKind::String(text), token.span)),
                 }
             }
             TokenKind::Ident(name) => {
-                self.bump();
-                self.parse_word_primary(name)
+                let token = self.bump();
+                self.parse_word_primary(name, token.span)
             }
             TokenKind::LParen => self.parse_group_or_tuple(),
             _ => Err(self.error_here("expected an expression")),
@@ -1273,7 +1374,7 @@ impl<'a> Parser<'a> {
         if !literal.is_empty() {
             parts.push(StringPart::Literal(literal));
         }
-        Ok(Expr::InterpolatedString(parts))
+        Ok(Expr::new(ExprKind::InterpolatedString(parts), token_span))
     }
 
     fn parse_expression_fragment(&self, source: &str, offset: usize) -> Result<Expr, ParseError> {
@@ -1295,15 +1396,15 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_word_primary(&mut self, name: String) -> Result<Expr, ParseError> {
+    fn parse_word_primary(&mut self, name: String, span: Span) -> Result<Expr, ParseError> {
         if name == "true" {
-            return Ok(Expr::Bool(true));
+            return Ok(Expr::new(ExprKind::Bool(true), span));
         }
         if name == "false" {
-            return Ok(Expr::Bool(false));
+            return Ok(Expr::new(ExprKind::Bool(false), span));
         }
         if self.is_ascii_derivative(&name) {
-            return self.parse_ascii_derivative(&name);
+            return self.parse_ascii_derivative(&name, span);
         }
         if name.len() > 1
             && name.starts_with('D')
@@ -1313,9 +1414,15 @@ impl<'a> Parser<'a> {
             self.bump();
             self.bump();
             let inner = name.get(1..).unwrap_or_default().to_string();
-            return Ok(Expr::MaterialDerivative(Box::new(Expr::Ident(inner))));
+            return Ok(Expr::new(
+                ExprKind::MaterialDerivative(Box::new(Expr::new(
+                    ExprKind::Ident(inner),
+                    Span::new(span.start + 1, span.end),
+                ))),
+                Span::new(span.start, self.last_span.end),
+            ));
         }
-        Ok(Expr::Ident(name))
+        Ok(Expr::new(ExprKind::Ident(name), span))
     }
 
     fn is_ascii_derivative(&self, name: &str) -> bool {
@@ -1329,26 +1436,37 @@ impl<'a> Parser<'a> {
             && matches!(self.peek_n(2), TokenKind::LParen)
     }
 
-    fn parse_ascii_derivative(&mut self, name: &str) -> Result<Expr, ParseError> {
+    fn parse_ascii_derivative(&mut self, name: &str, span: Span) -> Result<Expr, ParseError> {
         self.bump();
         self.bump();
         let args = self.parse_call_args()?;
         let expr = single_positional(args)
             .ok_or_else(|| self.error_here("derivative takes exactly one argument"))?;
+        let span = Span::new(span.start, self.last_span.end);
         if name == "d" {
-            Ok(Expr::Partial {
-                var: "t".to_string(),
-                expr: Box::new(expr),
-            })
+            Ok(Expr::new(
+                ExprKind::Partial {
+                    var: "t".to_string(),
+                    expr: Box::new(expr),
+                },
+                span,
+            ))
         } else {
-            Ok(Expr::MaterialDerivative(Box::new(expr)))
+            Ok(Expr::new(
+                ExprKind::MaterialDerivative(Box::new(expr)),
+                span,
+            ))
         }
     }
 
     fn parse_group_or_tuple(&mut self) -> Result<Expr, ParseError> {
-        self.expect(&TokenKind::LParen, "`(`")?;
+        let open = self.expect(&TokenKind::LParen, "`(`")?;
+        let start = open.span.start;
         if self.eat(&TokenKind::RParen) {
-            return Ok(Expr::Tuple(Vec::new()));
+            return Ok(Expr::new(
+                ExprKind::Tuple(Vec::new()),
+                Span::new(start, self.last_span.end),
+            ));
         }
         let first = self.parse_expr()?;
         let mut grouped = false;
@@ -1360,27 +1478,38 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            Expr::Tuple(items)
+            Expr::new(ExprKind::Tuple(items), Span::new(start, self.last_span.end))
         } else {
             grouped = true;
             first
         };
         self.expect(&TokenKind::RParen, "`)`")?;
+        if !grouped {
+            expr.span = Span::new(start, self.last_span.end);
+        }
 
         if let Some(unit) = self.parse_bracket_unit_suffix()? {
-            expr = Expr::Quantity {
-                value: Box::new(expr),
-                unit,
-            };
+            let span = Span::new(expr.span.start, self.last_span.end);
+            expr = Expr::new(
+                ExprKind::Quantity {
+                    value: Box::new(expr),
+                    unit,
+                },
+                span,
+            );
         }
 
         if grouped && is_advection_group(&expr) && self.starts_primary() {
             let rhs = self.parse_expr_bp(P_UNARY)?;
-            expr = Expr::Binary {
-                op: BinOp::Mul,
-                lhs: Box::new(expr),
-                rhs: Box::new(rhs),
-            };
+            let span = Span::new(start, rhs.span.end);
+            expr = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(expr),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
         }
         Ok(expr)
     }
@@ -1498,13 +1627,13 @@ fn is_bare_unit(name: &str) -> bool {
 
 fn is_advection_group(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::Binary {
+        &expr.kind,
+        ExprKind::Binary {
             op: BinOp::Dot,
             rhs,
             ..
-        } if matches!(rhs.as_ref(), Expr::GradOp)
-    ) || matches!(expr, Expr::GradOp)
+        } if matches!(&rhs.kind, ExprKind::GradOp)
+    ) || matches!(&expr.kind, ExprKind::GradOp)
 }
 
 fn single_positional(args: Vec<Argument>) -> Option<Expr> {
@@ -1518,8 +1647,8 @@ fn single_positional(args: Vec<Argument>) -> Option<Expr> {
     if exprs.len() == 1 { exprs.pop() } else { None }
 }
 
-fn reshape_call(callee: Expr, args: Vec<Argument>) -> Expr {
-    if let Expr::Ident(name) = &callee {
+fn reshape_call(callee: Expr, args: Vec<Argument>, span: Span) -> Expr {
+    if let ExprKind::Ident(name) = &callee.kind {
         let mut positional = Vec::new();
         let mut all_positional = true;
         for arg in &args {
@@ -1533,43 +1662,64 @@ fn reshape_call(callee: Expr, args: Vec<Argument>) -> Expr {
         }
         if all_positional {
             match (name.as_str(), positional.len()) {
-                ("grad", 1) => return Expr::Grad(Box::new(positional[0].clone())),
-                ("div", 1) => return Expr::Divergence(Box::new(positional[0].clone())),
-                ("curl", 1) => return Expr::Curl(Box::new(positional[0].clone())),
+                ("grad", 1) => {
+                    return Expr::new(ExprKind::Grad(Box::new(positional[0].clone())), span);
+                }
+                ("div", 1) => {
+                    return Expr::new(ExprKind::Divergence(Box::new(positional[0].clone())), span);
+                }
+                ("curl", 1) => {
+                    return Expr::new(ExprKind::Curl(Box::new(positional[0].clone())), span);
+                }
                 ("eulerian", 1) => {
-                    return Expr::FrameConversion {
-                        target: Frame::Eulerian,
-                        expr: Box::new(positional[0].clone()),
-                    };
+                    return Expr::new(
+                        ExprKind::FrameConversion {
+                            target: Frame::Eulerian,
+                            expr: Box::new(positional[0].clone()),
+                        },
+                        span,
+                    );
                 }
                 ("lagrangian", 1) => {
-                    return Expr::FrameConversion {
-                        target: Frame::Lagrangian,
-                        expr: Box::new(positional[0].clone()),
-                    };
+                    return Expr::new(
+                        ExprKind::FrameConversion {
+                            target: Frame::Lagrangian,
+                            expr: Box::new(positional[0].clone()),
+                        },
+                        span,
+                    );
                 }
                 ("dot", 2) => {
-                    return Expr::Binary {
-                        op: BinOp::Dot,
-                        lhs: Box::new(positional[0].clone()),
-                        rhs: Box::new(positional[1].clone()),
-                    };
+                    return Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Dot,
+                            lhs: Box::new(positional[0].clone()),
+                            rhs: Box::new(positional[1].clone()),
+                        },
+                        span,
+                    );
                 }
                 ("cross", 2) => {
-                    return Expr::Binary {
-                        op: BinOp::Cross,
-                        lhs: Box::new(positional[0].clone()),
-                        rhs: Box::new(positional[1].clone()),
-                    };
+                    return Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Cross,
+                            lhs: Box::new(positional[0].clone()),
+                            rhs: Box::new(positional[1].clone()),
+                        },
+                        span,
+                    );
                 }
                 _ => {}
             }
         }
     }
-    Expr::Call {
-        callee: Box::new(callee),
-        args,
-    }
+    Expr::new(
+        ExprKind::Call {
+            callee: Box::new(callee),
+            args,
+        },
+        span,
+    )
 }
 
 /// Whether the raw content of a string literal contains an unescaped `{`.
