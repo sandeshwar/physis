@@ -504,10 +504,59 @@ fn an_unknown_frame_is_a_parse_error() {
     for source in [
         "field T : Scalar<K> @Cell [frame: comoving] over Tank\n",
         "field T : Scalar<K> @Cell [motion: eulerian] over Tank\n",
+        "material Steel { k: 45.0<W/(m*K)> [frame: comoving] }\n",
     ] {
         let errors = parse(source).expect_err("unknown frame must fail to parse");
         assert!(!errors.is_empty());
     }
+}
+
+#[test]
+fn binding_frame_attributes_round_trip_through_the_formatter() {
+    let source = "\
+material Steel {
+    k: 45.0<W/(m*K)> [frame: lagrangian]
+    phase Solid {
+        rho: 7850.0<kg/m³> [frame: eulerian],
+        mu: 1.0e-3<Pa*s>
+    }
+}
+";
+    let items = parse_module(source);
+    let frames: Vec<Option<Frame>> = match &items[0] {
+        Item::Material(material) => {
+            let mut frames: Vec<Option<Frame>> = material
+                .entries
+                .iter()
+                .map(|binding| binding.frame)
+                .collect();
+            frames.extend(
+                material.phases[0]
+                    .entries
+                    .iter()
+                    .map(|binding| binding.frame),
+            );
+            frames
+        }
+        other => panic!("unexpected item: {other:?}"),
+    };
+    assert_eq!(
+        frames,
+        vec![Some(Frame::Lagrangian), Some(Frame::Eulerian), None]
+    );
+
+    let formatted = format(&items);
+    assert!(
+        formatted.contains("k: 45.0<W/(m*K)> [frame: lagrangian]"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("rho: 7850.0<kg/m³> [frame: eulerian]"),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
 }
 
 #[test]

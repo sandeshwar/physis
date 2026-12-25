@@ -127,6 +127,11 @@ fn format_bindings_at(out: &mut String, entries: &[Binding], depth: usize) {
         out.push_str(&entry.name);
         out.push_str(": ");
         write_expr(out, &entry.value, 0);
+        if let Some(frame) = entry.frame {
+            out.push_str(" [frame: ");
+            out.push_str(frame.as_str());
+            out.push(']');
+        }
         if index + 1 < entries.len() {
             out.push(',');
         }

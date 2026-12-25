@@ -91,16 +91,20 @@ impl PartialEq for Domain {
 }
 
 /// `name: value` inside a material, species or body.
+///
+/// A material or phase binding may carry an explicit reference frame, as in
+/// `k: 45.0<W/(m*K)> [frame: lagrangian]`.
 #[derive(Debug, Clone)]
 pub struct Binding {
     pub name: String,
     pub value: Expr,
+    pub frame: Option<Frame>,
     pub span: Span,
 }
 
 impl PartialEq for Binding {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.value == other.value
+        self.name == other.name && self.value == other.value && self.frame == other.frame
     }
 }
 

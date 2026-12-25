@@ -293,7 +293,7 @@ impl<'a> Parser<'a> {
             } else if self.at_constitutive() {
                 constitutive.push(self.parse_constitutive()?);
             } else {
-                entries.push(self.parse_binding()?);
+                entries.push(self.parse_binding(true)?);
             }
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
@@ -319,7 +319,7 @@ impl<'a> Parser<'a> {
             if self.at_constitutive() {
                 constitutive.push(self.parse_constitutive()?);
             } else {
-                entries.push(self.parse_binding()?);
+                entries.push(self.parse_binding(true)?);
             }
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
@@ -352,26 +352,60 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_bindings(&mut self) -> Result<Vec<Binding>, ParseError> {
+    fn parse_bindings(&mut self, allow_frame: bool) -> Result<Vec<Binding>, ParseError> {
         let mut entries = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
-            entries.push(self.parse_binding()?);
+            entries.push(self.parse_binding(allow_frame)?);
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
         }
         Ok(entries)
     }
 
-    fn parse_binding(&mut self) -> Result<Binding, ParseError> {
+    fn parse_binding(&mut self, allow_frame: bool) -> Result<Binding, ParseError> {
         let start = self.peek().span.start;
         let name = self.expect_ident("a field name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
         let value = self.parse_expr()?;
+        let frame = if allow_frame {
+            self.parse_binding_frame()?
+        } else {
+            None
+        };
         Ok(Binding {
             name,
             value,
+            frame,
             span: Span::new(start, self.last_span.end),
         })
+    }
+
+    /// Whether the parser is looking at `[frame: …]`. A postfix index never
+    /// has a colon after its identifier, so this cannot shadow `x[i]`.
+    fn at_frame_attribute(&self) -> bool {
+        self.check(&TokenKind::LBracket)
+            && matches!(self.peek_n(1), TokenKind::Ident(name) if name == "frame")
+            && matches!(self.peek_n(2), TokenKind::Colon)
+    }
+
+    fn parse_binding_frame(&mut self) -> Result<Option<Frame>, ParseError> {
+        if !self.at_frame_attribute() {
+            return Ok(None);
+        }
+        self.bump();
+        self.bump();
+        self.bump();
+        let value_span = self.peek().span;
+        let value = self.expect_ident("`eulerian` or `lagrangian`")?;
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        match value.as_str() {
+            "eulerian" => Ok(Some(Frame::Eulerian)),
+            "lagrangian" => Ok(Some(Frame::Lagrangian)),
+            other => Err(self.error_at(
+                value_span,
+                format!("unknown frame `{other}`: expected `eulerian` or `lagrangian`"),
+            )),
+        }
     }
 
     fn parse_species(&mut self) -> Result<Species, ParseError> {
@@ -388,7 +422,7 @@ impl<'a> Parser<'a> {
             domain = Some(self.expect_ident("a domain name")?);
         }
         let entries = if self.eat(&TokenKind::LBrace) {
-            let entries = self.parse_bindings()?;
+            let entries = self.parse_bindings(false)?;
             self.expect(&TokenKind::RBrace, "`}`")?;
             entries
         } else {
@@ -556,6 +590,7 @@ impl<'a> Parser<'a> {
                 entries.push(Member::Property(Binding {
                     name,
                     value,
+                    frame: None,
                     span: Span::new(start, self.last_span.end),
                 }));
             }
@@ -758,7 +793,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(&TokenKind::LBrace, "`{`")?;
         let (reactants, products) = self.parse_stoichiometry()?;
-        let entries = self.parse_bindings()?;
+        let entries = self.parse_bindings(false)?;
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(Reaction {
             name,
@@ -1192,7 +1227,7 @@ impl<'a> Parser<'a> {
                 );
                 continue;
             }
-            if self.eat(&TokenKind::LBracket) {
+            if !self.at_frame_attribute() && self.eat(&TokenKind::LBracket) {
                 let index = self.parse_expr()?;
                 self.expect(&TokenKind::RBracket, "`]`")?;
                 let span = Span::new(start, self.last_span.end);

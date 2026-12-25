@@ -125,13 +125,16 @@ param           = ident, ":", type-ref ;
 name-list       = ident, { ",", ident }, [ "," ] ;
 
 bindings        = { binding, binding-separator } ;
-binding         = ident, ":", expression ;
+binding         = ident, ":", expression, [ frame-attribute ] ;
 
 members         = { member, binding-separator } ;
 member          = field-decl | ( ident, ":", expression ) ;
 
 binding-separator = [ "," ], [ ";" ] ;
 ```
+
+A `frame-attribute` on a `binding` is accepted only inside a `material` or
+`phase` block; a `species` or `reaction` binding cannot declare a frame.
 
 `dimension` is a raw angle-bracketed literal:
 
@@ -400,7 +403,9 @@ character column.
   synonym in the same position).
 - There is no `frame` declaration. A field may carry an explicit
   `[frame: eulerian|lagrangian]` attribute after its type; it must match the
-  frame inferred from its declaration site. Frame conversions use the calls
+  frame inferred from its declaration site. A material or phase binding may
+  also carry the attribute after its value, recording which frame its
+  constitutive quantity is evaluated in. Frame conversions use the calls
   `eulerian(f)` and `lagrangian(f)`. There is no type or topological check in
   the grammar: `Scalar`, `Flux`, `Vector`, and `SymTensor` are ordinary type
   names, and `@Cell` is an ordinary marker.
