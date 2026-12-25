@@ -27,6 +27,7 @@ const EXPECTATIONS: &[(&str, Expect)] = &[
     ("conduction_2d.phys", Expect::Runs),
     ("hot_sphere_2d.phys", Expect::Runs),
     ("hot_sphere_3d.phys", Expect::Runs),
+    ("population_growth.phys", Expect::Runs),
     ("soft_bar_yield_3d.phys", Expect::Runs),
     ("soft_block_2d.phys", Expect::Runs),
     ("soft_block_fluid_3d.phys", Expect::Runs),

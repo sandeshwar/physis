@@ -20,6 +20,7 @@ mod balance;
 mod conservation;
 mod geometry;
 mod interface;
+mod population;
 mod stoichiometry;
 mod world;
 
@@ -190,6 +191,18 @@ pub enum DiagnosticKind {
         /// The domain whose box it escapes.
         domain: String,
     },
+    /// A population omits its species, or names an undeclared species.
+    PopulationSpecies {
+        /// The species name as written, when one was supplied.
+        name: Option<String>,
+    },
+    /// A population property is missing or malformed.
+    PopulationProperty {
+        /// The property name, e.g. `count`, `birth` or `death`.
+        property: String,
+        /// Why the value was rejected.
+        detail: String,
+    },
 }
 
 /// A checker diagnostic with its declaration name and typed category.
@@ -267,6 +280,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                     &population.name,
                     &population.entries,
                 ));
+                diagnostics.extend(population::check_population(&world, population));
             }
             Item::Law(law) => diagnostics.extend(balance::check_law(&world, law)),
             Item::Reaction(reaction) => {

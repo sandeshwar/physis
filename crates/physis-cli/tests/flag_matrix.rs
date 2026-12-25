@@ -19,6 +19,7 @@ const EXAMPLES: &[&str] = &[
     "conduction_2d.phys",
     "hot_sphere_2d.phys",
     "hot_sphere_3d.phys",
+    "population_growth.phys",
     "soft_bar_yield_3d.phys",
     "soft_block_2d.phys",
     "soft_block_fluid_3d.phys",

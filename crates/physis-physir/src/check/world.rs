@@ -60,6 +60,8 @@ pub(crate) struct World {
     pub(crate) laws: BTreeSet<String>,
     /// Declared reactions.
     pub(crate) reactions: BTreeSet<String>,
+    /// Declared species names, including those without a formula.
+    pub(crate) declared_species: BTreeSet<String>,
     /// Builtin and declared species.
     pub(crate) species: BTreeMap<String, SpeciesInfo>,
     /// Fields and the domain they are restricted to.
@@ -79,6 +81,7 @@ impl World {
             populations: BTreeSet::new(),
             laws: BTreeSet::new(),
             reactions: BTreeSet::new(),
+            declared_species: BTreeSet::new(),
             species: builtin_species(),
             fields: BTreeMap::new(),
             scope: Scope::from_items(items),
@@ -148,6 +151,11 @@ impl World {
         self.fields.get(name)
     }
 
+    /// Whether `name` was declared by a `species` item.
+    pub(crate) fn declares_species(&self, name: &str) -> bool {
+        self.declared_species.contains(name)
+    }
+
     /// A species by exact name, then by stripping `_domain` suffixes used for
     /// field spellings such as `O2_tissue`.
     pub(crate) fn species(&self, name: &str) -> Option<&SpeciesInfo> {
@@ -165,6 +173,7 @@ impl World {
     }
 
     fn declare_species(&mut self, species: &Species) {
+        self.declared_species.insert(species.name.clone());
         let Some(atoms) = species_formula(species) else {
             return;
         };

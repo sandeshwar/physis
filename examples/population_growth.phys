@@ -1,0 +1,20 @@
+// Linear birth–death growth of a bacterial colony.
+//
+// A well-mixed population of `Bacterium` starts at 100 molecules and divides
+// at 0.5 /s while dying at 0.1 /s. The chemical master equation has
+// E[N(t)] = N0 e^((b - d) t), so over 5 s the mean grows from 100 to ~739,
+// and the variance is N0 (b + d)/(b - d) e^((b - d) t) (e^((b - d) t) - 1).
+domain Dish : Volume3D<mm> [box: (0..1, 0..1, 0..1)]
+
+species Bacterium in Dish
+
+population Colony : Agents<Bacterium> over Dish {
+    species: Bacterium
+    count: 100
+    birth: 0.5<1/s>
+    death: 0.1<1/s>
+    replicates: 400
+    seed: 42
+}
+
+solve Growth for 5.0<s> { }

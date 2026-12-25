@@ -275,6 +275,7 @@ pub fn execute_gpu(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -560,6 +561,7 @@ pub fn execute_gpu_3d(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -1056,6 +1058,7 @@ fn finish_coupled_3d_gpu(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity: stats.max_velocity,

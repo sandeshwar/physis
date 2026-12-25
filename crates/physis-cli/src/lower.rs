@@ -46,7 +46,7 @@ use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
-    Material as AstMaterial, Member, Solve, SolveClause, Species, Stmt, UnaryOp,
+    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, UnaryOp,
 };
 
 /// How many cells we want across the diameter of a body before accepting a
@@ -146,6 +146,9 @@ pub enum Config {
     ReactionSpatial3D(Box<ReactionSpatial3DConfig>),
     /// A soft body lowered to material points on a 3D MPM grid.
     Mpm(Box<MpmCase>),
+    /// A well-mixed stochastic population lowered to a Gillespie birth–death
+    /// process.
+    Population(Box<PopulationConfig>),
 }
 
 impl Config {
@@ -160,8 +163,38 @@ impl Config {
             Self::Reaction(config) => &config.notes,
             Self::ReactionSpatial3D(config) => &config.notes,
             Self::Mpm(config) => &config.notes,
+            Self::Population(config) => &config.notes,
         }
     }
+}
+
+/// Default number of independent sample paths in a population run.
+pub const POPULATION_DEFAULT_REPLICATES: usize = 400;
+
+/// Default base seed for a population run.
+pub const POPULATION_DEFAULT_SEED: u64 = 42;
+
+/// A population lowered to a linear birth–death process.
+#[derive(Debug)]
+pub struct PopulationConfig {
+    /// Species whose molecules make up the population.
+    pub species: String,
+    /// Domain the population is declared `over`, when one is given.
+    pub domain: Option<String>,
+    /// Initial molecule count.
+    pub initial_count: u64,
+    /// Per-capita birth rate, in `1/s`.
+    pub birth_rate: f64,
+    /// Per-capita death rate, in `1/s`.
+    pub death_rate: f64,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Number of independent sample paths.
+    pub replicates: usize,
+    /// Base seed; replicate `k` uses `seed + k`.
+    pub seed: u64,
+    /// Properties accepted but not used by the population run.
+    pub notes: Vec<String>,
 }
 
 /// How many material points the default lattice puts across the smallest
@@ -545,6 +578,9 @@ pub struct ReactionSpatial3DConfig {
 ///
 /// Returns the first unsupported or malformed declaration.
 pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    if items.iter().any(|item| matches!(item, Item::Population(_))) {
+        return lower_population(items);
+    }
     if has_soft_body(items) {
         return lower_mpm(items, cells);
     }
@@ -565,6 +601,191 @@ pub fn has_soft_body(items: &[Item]) -> bool {
     items
         .iter()
         .any(|item| matches!(item, Item::Body(body) if body.ty.name == "SoftBody"))
+}
+
+/// Lowers a `population` module to a well-mixed linear birth–death process.
+///
+/// The block supplies the species, initial count and per-capita birth and
+/// death rates; the `solve` block supplies the horizon. All molecules live in
+/// a unit volume, so mass-action propensities `b·n` and `d·n` match the
+/// canonical linear birth–death process.
+fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
+    let mut population: Option<&Population> = None;
+    let mut solves: Vec<&Solve> = Vec::new();
+    let mut domains: Vec<&str> = Vec::new();
+
+    for item in items {
+        match item {
+            Item::Population(found) => {
+                if let Some(first) = population.replace(found) {
+                    return Err(LowerError::new(
+                        &first.name,
+                        "multiple populations are not supported yet",
+                    ));
+                }
+            }
+            Item::Solve(found) => solves.push(found),
+            Item::Domain(found) => domains.push(found.name.as_str()),
+            Item::Material(_)
+            | Item::Species(_)
+            | Item::Field(_)
+            | Item::Body(_)
+            | Item::Law(_)
+            | Item::Reaction(_)
+            | Item::Couple(_) => {}
+        }
+    }
+
+    let population = population.ok_or_else(|| {
+        LowerError::new(
+            "module",
+            "a `population` declaration is required for a population run",
+        )
+    })?;
+    let solve = *solves.first().ok_or_else(|| {
+        LowerError::new(
+            &population.name,
+            "a `solve` block is required to give the population horizon",
+        )
+    })?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+    if let Some(domain) = &population.over
+        && !domains.contains(&domain.as_str())
+    {
+        return Err(LowerError::new(
+            &population.name,
+            format!("population is declared over unknown domain `{domain}`"),
+        ));
+    }
+
+    let species = match population_property(population, "species") {
+        Some(Expr::Ident(name)) => name.clone(),
+        Some(_) => {
+            return Err(LowerError::new(
+                &population.name,
+                "`species` must be a species name, e.g. `species: Bacterium`",
+            ));
+        }
+        None => population.ty.arg.clone().ok_or_else(|| {
+            LowerError::new(
+                &population.name,
+                "a population needs a species, e.g. `species: Bacterium` or `Agents<Bacterium>`",
+            )
+        })?,
+    };
+
+    let count_expr = population_property(population, "count").ok_or_else(|| {
+        LowerError::new(
+            &population.name,
+            "a population needs an initial `count`, e.g. `count: 100`",
+        )
+    })?;
+    let initial_count = integer_literal(count_expr, &population.name, "count")?;
+    if initial_count == 0 {
+        return Err(LowerError::new(
+            &population.name,
+            "`count` must be positive",
+        ));
+    }
+
+    let birth_rate = population_rate(population, "birth")?;
+    let death_rate = population_rate(population, "death")?;
+    if birth_rate <= 0.0 && death_rate <= 0.0 {
+        return Err(LowerError::new(
+            &population.name,
+            "a population needs a positive `birth` and/or `death` rate",
+        ));
+    }
+
+    let replicates = match population_property(population, "replicates") {
+        Some(expr) => {
+            let value = integer_literal(expr, &population.name, "replicates")?;
+            if value == 0 {
+                return Err(LowerError::new(
+                    &population.name,
+                    "`replicates` must be positive",
+                ));
+            }
+            value as usize
+        }
+        None => POPULATION_DEFAULT_REPLICATES,
+    };
+    let seed = match population_property(population, "seed") {
+        Some(expr) => integer_literal(expr, &population.name, "seed")?,
+        None => POPULATION_DEFAULT_SEED,
+    };
+
+    let duration = quantity_in(&solve.horizon, None, "s", &solve.name, "solve horizon")?;
+    if !(duration.is_finite() && duration > 0.0) {
+        return Err(LowerError::new(
+            &solve.name,
+            "the solve horizon must be positive",
+        ));
+    }
+    let mut notes = Vec::new();
+    for clause in &solve.clauses {
+        let label = match clause {
+            SolveClause::Refine { target, .. } => format!("refine `{target}`"),
+            SolveClause::Surrogate { target, .. } => format!("surrogate `{target}`"),
+            SolveClause::Setting { name, .. } => format!("`{name}`"),
+        };
+        notes.push(format!(
+            "solve clause {label} is ignored by the stochastic population solver"
+        ));
+    }
+
+    Ok(Config::Population(Box::new(PopulationConfig {
+        species,
+        domain: population.over.clone(),
+        initial_count,
+        birth_rate,
+        death_rate,
+        duration,
+        replicates,
+        seed,
+        notes,
+    })))
+}
+
+fn population_property<'a>(population: &'a Population, name: &str) -> Option<&'a Expr> {
+    population.entries.iter().find_map(|member| match member {
+        Member::Property(binding) if binding.name == name => Some(&binding.value),
+        _ => None,
+    })
+}
+
+fn integer_literal(expr: &Expr, declaration: &str, what: &str) -> Result<u64, LowerError> {
+    match expr {
+        Expr::Number(text) => text.parse::<u64>().map_err(|_| {
+            LowerError::new(
+                declaration,
+                format!("`{what}` must be a non-negative integer"),
+            )
+        }),
+        _ => Err(LowerError::new(
+            declaration,
+            format!("`{what}` must be an integer literal"),
+        )),
+    }
+}
+
+fn population_rate(population: &Population, name: &str) -> Result<f64, LowerError> {
+    let Some(expr) = population_property(population, name) else {
+        return Ok(0.0);
+    };
+    let rate = quantity_in(expr, None, "1/s", &population.name, &format!("`{name}`"))?;
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(LowerError::new(
+            &population.name,
+            format!("`{name}` must be a positive rate"),
+        ));
+    }
+    Ok(rate)
 }
 
 /// Lowers a `SoftBody` module to MPM material points.

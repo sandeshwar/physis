@@ -51,13 +51,16 @@ use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_mpm::{Mpm, ResampleConfig, ResampledMpm, max_extent};
 use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
-use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
+use physis_reaction::{
+    Formula, MassAction, RateLaw, ReactionNetwork, ReactionSpec, Rng, Wall, element_imbalance,
+    element_totals, gillespie_direct, relative_drift,
+};
 
 #[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
     AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid, MpmModel,
-    ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
+    PopulationConfig, ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -93,6 +96,8 @@ pub struct Outcome {
     pub flow3d: Option<FlowOutcome3D>,
     /// MPM figures, for a soft-body run.
     pub mpm: Option<MpmOutcome>,
+    /// Final-count statistics and ledger, for a stochastic population run.
+    pub population: Option<PopulationOutcome>,
     /// How a declared `surrogate` clause was resolved.
     pub surrogate: Option<SurrogateOutcome>,
     /// Final scalar field of the run, when the solver can export one.
@@ -755,7 +760,218 @@ pub fn execute_with_sink_engine(
             execute_reaction_spatial3d(config, step_cap, sink, spatial_engine)
         }
         Config::Mpm(config) => execute_mpm(config, step_cap),
+        Config::Population(config) => execute_population(config),
     }
+}
+
+/// Integer ledger for a population ensemble.
+///
+/// Every sample path starts at `initial`, gains one molecule per birth event
+/// and loses one per death event, so the final count must close
+/// `initial + births - deaths == final` exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PopulationLedger {
+    /// Sum of the ensemble's initial counts.
+    pub initial: u64,
+    /// Total birth events across the ensemble.
+    pub births: u64,
+    /// Total death events across the ensemble.
+    pub deaths: u64,
+    /// Sum of the ensemble's final counts.
+    pub final_counts: u64,
+    /// Whether the integer ledger closes exactly.
+    pub exact: bool,
+}
+
+/// Final-count statistics and ledger from a stochastic population run.
+#[derive(Debug, Clone)]
+pub struct PopulationOutcome {
+    /// Species whose molecules make up the population.
+    pub species: String,
+    /// Domain the population was declared over, when one was given.
+    pub domain: Option<String>,
+    /// Initial molecule count per replicate.
+    pub initial_count: u64,
+    /// Number of independent sample paths.
+    pub replicates: usize,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Per-capita birth rate, in `1/s`.
+    pub birth_rate: f64,
+    /// Per-capita death rate, in `1/s`.
+    pub death_rate: f64,
+    /// Ensemble mean of the final count.
+    pub mean_final: f64,
+    /// Sample standard deviation of the final count.
+    pub std_final: f64,
+    /// Analytic mean `N0 exp((b - d) t)`.
+    pub analytic_mean: f64,
+    /// Analytic standard deviation of the linear birth–death process.
+    pub analytic_std: f64,
+    /// Relative error of the ensemble mean against the analytic mean.
+    pub mean_relative_error: f64,
+    /// Relative error of the ensemble standard deviation against the analytic
+    /// standard deviation.
+    pub std_relative_error: f64,
+    /// Integer ledger across the ensemble.
+    pub ledger: PopulationLedger,
+    /// Total Gillespie events across the ensemble.
+    pub events: usize,
+}
+
+/// Analytic mean and standard deviation of a linear birth–death process.
+///
+/// With per-capita birth rate `b` and death rate `d` from `initial` molecules,
+/// the mean at time `t` is `N0 exp((b - d) t)` and the variance is
+/// `N0 (b + d)/(b - d) exp((b - d) t) (exp((b - d) t) - 1)`, with the `b = d`
+/// limit `2 N0 b t`.
+#[must_use]
+pub fn analytic_birth_death(initial: f64, birth: f64, death: f64, time: f64) -> (f64, f64) {
+    let growth = birth - death;
+    let exp = (growth * time).exp();
+    let mean = initial * exp;
+    let factor = if growth.abs() < 1.0e-12 {
+        (birth + death) * time
+    } else {
+        (birth + death) / growth * (exp - 1.0)
+    };
+    let variance = (initial * exp * factor).max(0.0);
+    (mean, variance.sqrt())
+}
+
+fn execute_population(config: &PopulationConfig) -> Result<Outcome, String> {
+    let species = config.species.as_str();
+    let mut network = ReactionNetwork::new([species]).map_err(|error| error.to_string())?;
+    if config.birth_rate > 0.0 {
+        network
+            .add_reaction(
+                ReactionSpec::new("birth", [(species, 1.0)], [(species, 2.0)])
+                    .with_law(MassAction::new(config.birth_rate)),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    if config.death_rate > 0.0 {
+        network
+            .add_reaction(
+                ReactionSpec::new("death", [(species, 1.0)], Vec::<(&str, f64)>::new())
+                    .with_law(MassAction::new(config.death_rate)),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+
+    const MAX_EVENTS: usize = 10_000_000;
+    let mut ledger = PopulationLedger::default();
+    let mut final_counts = Vec::with_capacity(config.replicates);
+    let mut total_events = 0usize;
+
+    for replicate in 0..config.replicates {
+        let mut rng = Rng::from_seed(config.seed.wrapping_add(replicate as u64));
+        let run = gillespie_direct(
+            &network,
+            &[config.initial_count],
+            1.0,
+            config.duration,
+            MAX_EVENTS,
+            &mut rng,
+        )
+        .map_err(|error| format!("replicate {replicate}: {error}"))?;
+
+        let mut births = 0_u64;
+        let mut deaths = 0_u64;
+        for window in run.counts.windows(2) {
+            let before = window[0][0];
+            let after = window[1][0];
+            if after >= before {
+                births += after - before;
+            } else {
+                deaths += before - after;
+            }
+        }
+        let final_count = run
+            .final_counts()
+            .first()
+            .copied()
+            .unwrap_or(config.initial_count);
+        ledger.initial += config.initial_count;
+        ledger.births += births;
+        ledger.deaths += deaths;
+        ledger.final_counts += final_count;
+        total_events += run.events();
+        final_counts.push(final_count as f64);
+    }
+
+    ledger.exact = i128::from(ledger.initial) + i128::from(ledger.births)
+        - i128::from(ledger.deaths)
+        == i128::from(ledger.final_counts);
+
+    let replicates = config.replicates as f64;
+    let mean = final_counts.iter().sum::<f64>() / replicates;
+    let variance = if config.replicates > 1 {
+        final_counts
+            .iter()
+            .map(|count| (count - mean).powi(2))
+            .sum::<f64>()
+            / (replicates - 1.0)
+    } else {
+        0.0
+    };
+    let std = variance.sqrt();
+    let (analytic_mean, analytic_std) = analytic_birth_death(
+        config.initial_count as f64,
+        config.birth_rate,
+        config.death_rate,
+        config.duration,
+    );
+    let relative_error = |found: f64, expected: f64| {
+        if expected > 0.0 {
+            (found - expected).abs() / expected
+        } else {
+            0.0
+        }
+    };
+
+    let conservation = ConservationReport {
+        mass_initial: ledger.initial as f64,
+        mass_final: ledger.final_counts as f64,
+        mass_in: ledger.births as f64,
+        mass_out: ledger.deaths as f64,
+        ..ConservationReport::default()
+    };
+
+    Ok(Outcome {
+        backend: "cpu (Gillespie direct)".to_owned(),
+        steps: config.replicates,
+        simulated_seconds: config.duration,
+        max_courant: 0.0,
+        conservation,
+        sphere_mean: f64::NAN,
+        water_mean: f64::NAN,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        reaction_spatial3d: None,
+        population: Some(PopulationOutcome {
+            species: config.species.clone(),
+            domain: config.domain.clone(),
+            initial_count: config.initial_count,
+            replicates: config.replicates,
+            duration: config.duration,
+            birth_rate: config.birth_rate,
+            death_rate: config.death_rate,
+            mean_final: mean,
+            std_final: std,
+            analytic_mean,
+            analytic_std,
+            mean_relative_error: relative_error(mean, analytic_mean),
+            std_relative_error: relative_error(std, analytic_std),
+            ledger,
+            events: total_events,
+        }),
+        flow: None,
+        flow3d: None,
+        mpm: None,
+        surrogate: None,
+        field: None,
+    })
 }
 
 /// Clamps a requested step to the tighter of the momentum, thermal and
@@ -1284,6 +1500,7 @@ where
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: Some(FlowOutcome {
             max_velocity,
             mean_upward_velocity: plume.mean,
@@ -1530,6 +1747,7 @@ fn execute_flow3d_held(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity,
@@ -1713,6 +1931,7 @@ fn execute_flow3d_free(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: Some(FlowOutcome3D {
             max_velocity,
@@ -2193,6 +2412,7 @@ where
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -2284,6 +2504,7 @@ fn execute_thermal_fvm(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -2718,6 +2939,7 @@ fn execute_thermal3d(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -3228,6 +3450,7 @@ fn finish_mpm_outcome(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: Some(MpmOutcome {
@@ -3481,6 +3704,7 @@ where
             stoichiometry_balanced,
         }),
         reaction_spatial3d: None,
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -3748,6 +3972,7 @@ fn execute_reaction_spatial3d(
             stoichiometry_balanced,
             elements,
         }),
+        population: None,
         flow: None,
         flow3d: None,
         mpm: None,
@@ -4211,11 +4436,64 @@ impl fmt::Display for Report<'_> {
             Config::Reaction(config) => self.fmt_reaction(f, config),
             Config::ReactionSpatial3D(config) => self.fmt_reaction_spatial3d(f, config),
             Config::Mpm(config) => self.fmt_mpm(f, config),
+            Config::Population(config) => self.fmt_population(f, config),
         }
     }
 }
 
 impl Report<'_> {
+    fn fmt_population(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        _config: &PopulationConfig,
+    ) -> fmt::Result {
+        let outcome = self.outcome;
+        let population = outcome
+            .population
+            .as_ref()
+            .expect("a population run has population figures");
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(f, "species: {}", population.species)?;
+        if let Some(domain) = &population.domain {
+            writeln!(f, "domain: {domain}")?;
+        }
+        writeln!(f, "initial count: {}", population.initial_count)?;
+        writeln!(f, "replicates: {}", population.replicates)?;
+        writeln!(f, "simulated seconds: {:?}", population.duration)?;
+        writeln!(f, "birth rate: {:?} 1/s", population.birth_rate)?;
+        writeln!(f, "death rate: {:?} 1/s", population.death_rate)?;
+        writeln!(
+            f,
+            "mean final count: {:?} (analytic {:?}, relative error {:.2}%)",
+            population.mean_final,
+            population.analytic_mean,
+            100.0 * population.mean_relative_error
+        )?;
+        writeln!(
+            f,
+            "std final count: {:?} (analytic {:?}, relative error {:.2}%)",
+            population.std_final,
+            population.analytic_std,
+            100.0 * population.std_relative_error
+        )?;
+        let ledger = population.ledger;
+        let residual = i128::from(ledger.initial) + i128::from(ledger.births)
+            - i128::from(ledger.deaths)
+            - i128::from(ledger.final_counts);
+        writeln!(
+            f,
+            "ledger: initial {} + births {} - deaths {} = final {} (exact: {}, residual {})",
+            ledger.initial,
+            ledger.births,
+            ledger.deaths,
+            ledger.final_counts,
+            ledger.exact,
+            residual
+        )?;
+        writeln!(f, "events: {}", population.events)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
     fn fmt_mpm(&self, f: &mut fmt::Formatter<'_>, config: &MpmCase) -> fmt::Result {
         let outcome = self.outcome;
         let mpm = outcome.mpm.expect("an MPM run has MPM figures");
@@ -6008,6 +6286,47 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(config.grid.spacing())
             ));
         }
+        Config::Population(_config) => {
+            let population = outcome
+                .population
+                .as_ref()
+                .expect("a population run has population figures");
+            let domain = population
+                .domain
+                .as_deref()
+                .map_or_else(|| "null".to_string(), json_string);
+            let ledger = population.ledger;
+            out.push_str(&format!(
+                "  \"population\": {{\"species\": {}, \"domain\": {}, \
+                 \"initial_count\": {}, \"replicates\": {}, \"duration\": {}, \
+                 \"birth_rate\": {}, \"death_rate\": {}, \
+                 \"mean_final_count\": {}, \"std_final_count\": {}, \
+                 \"analytic_mean\": {}, \"analytic_std\": {}, \
+                 \"mean_relative_error\": {}, \"std_relative_error\": {}, \
+                 \"events\": {}, \
+                 \"ledger\": {{\"initial\": {}, \"births\": {}, \"deaths\": {}, \
+                 \"final\": {}, \"exact\": {}}}}},\n",
+                json_string(&population.species),
+                domain,
+                population.initial_count,
+                population.replicates,
+                json_number(population.duration),
+                json_number(population.birth_rate),
+                json_number(population.death_rate),
+                json_number(population.mean_final),
+                json_number(population.std_final),
+                json_number(population.analytic_mean),
+                json_number(population.analytic_std),
+                json_number(population.mean_relative_error),
+                json_number(population.std_relative_error),
+                population.events,
+                ledger.initial,
+                ledger.births,
+                ledger.deaths,
+                ledger.final_counts,
+                ledger.exact
+            ));
+        }
         Config::Mpm(config) => {
             let mpm = outcome.mpm.expect("an MPM run has MPM figures");
             out.push_str(&format!("  \"particles\": {},\n", mpm.particles));
@@ -6477,5 +6796,51 @@ mod surrogate_tests {
         let clause = config.surrogate.as_ref().unwrap();
         let reason = plan_surrogate_thermal(&config, clause).unwrap_err();
         assert!(reason.contains("above the trained limit"), "{reason}");
+    }
+
+    fn analytic_birth_death_handles_equal_rates_and_pure_death() {
+        let (mean, std) = super::analytic_birth_death(10.0, 2.0, 2.0, 3.0);
+        assert!((mean - 10.0).abs() < 1.0e-12);
+        assert!((std * std - 120.0).abs() < 1.0e-9);
+
+        let (mean, std) = super::analytic_birth_death(200.0, 0.0, 0.5, 2.0);
+        let decay = (-1.0_f64).exp();
+        assert!((mean - 200.0 * decay).abs() < 1.0e-12);
+        assert!((std * std - 200.0 * decay * (1.0 - decay)).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn pure_death_population_matches_the_analytic_mean_and_std() {
+        let config = super::PopulationConfig {
+            species: "Bacterium".to_owned(),
+            domain: None,
+            initial_count: 200,
+            birth_rate: 0.0,
+            death_rate: 0.5,
+            duration: 2.0,
+            replicates: 400,
+            seed: 7,
+            notes: Vec::new(),
+        };
+        let outcome = super::execute_population(&config).unwrap();
+        let population = outcome.population.expect("a population outcome");
+        let decay = (-1.0_f64).exp();
+        let analytic_mean = 200.0 * decay;
+        let analytic_std = (200.0 * decay * (1.0 - decay)).sqrt();
+        assert!(
+            (population.mean_final - analytic_mean).abs() / analytic_mean < 0.05,
+            "pure-death mean {} vs analytic {analytic_mean}",
+            population.mean_final
+        );
+        assert!(
+            (population.std_final - analytic_std).abs() / analytic_std < 0.15,
+            "pure-death std {} vs analytic {analytic_std}",
+            population.std_final
+        );
+        assert!(population.ledger.exact);
+        assert_eq!(
+            population.ledger.initial - population.ledger.deaths,
+            population.ledger.final_counts
+        );
     }
 }
