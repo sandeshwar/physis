@@ -60,6 +60,7 @@ pub struct Scope {
     aliases: BTreeMap<String, String>,
     functions: BTreeMap<String, Function>,
     disabled_functions: BTreeSet<String>,
+    resolving_members: BTreeSet<String>,
 }
 
 impl Scope {
@@ -605,7 +606,14 @@ impl Scope {
         match self.owners.get(&owner) {
             Some(members) => match members.get(name) {
                 Some(member) => {
-                    let term = self.translate(&member.value)?;
+                    if self.resolving_members.contains(&qualified) {
+                        return Err(diagnostic(format!(
+                            "recursive member reference to `{qualified}` is not supported"
+                        )));
+                    }
+                    let mut scope = self.clone();
+                    scope.resolving_members.insert(qualified.clone());
+                    let term = scope.translate(&member.value)?;
                     Ok(match member.frame {
                         Some(frame) => Term::symbol(
                             qualified,
