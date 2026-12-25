@@ -68,7 +68,7 @@ fn run_3d(n: usize) -> CavityRun {
     let config = FlowConfig3D::new(VISCOSITY)
         .with_bounds(FlowBounds3D::no_slip())
         .with_lid_velocity([LID_SPEED, 0.0, 0.0])
-        .with_advection(AdvectionScheme::Upwind);
+        .with_advection(AdvectionScheme::LimitedSecondOrderUpwind);
     let mut flow = IncompressibleFlow3D::new(grid.clone(), config).unwrap();
     let cfl = CflControl3D::new(MAX_COURANT);
     let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());

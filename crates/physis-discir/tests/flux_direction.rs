@@ -148,31 +148,24 @@ fn run_mode(
     state
 }
 
-/// The shipped second-order upwind reconstruction is the same stencil on both
-/// axes, so all four cardinal directions must advect a single Fourier mode
-/// identically after undoing the `u * t / h = 2` cell shift.
-#[test]
-fn second_order_upwind_is_direction_symmetric() {
+/// Worst mirror and axis-transpose mismatch across the four cardinal
+/// directions after undoing the `u * t / h = 2` cell shift.
+///
+/// Reversing the flow must mirror the profile about the domain, and the two
+/// axes must carry the same operator (one profile is the transpose of the
+/// other). Both are exact identities of the discrete stencil for any scheme
+/// that reads the same cells along `x` and `y`.
+fn direction_mismatch(scheme: AdvectionScheme) -> (f64, f64) {
     let grid = Grid2D::square(1.0, N).unwrap();
     let h = grid.dx();
     let steps = 8;
 
     let mut results = Vec::new();
     for (sx, sy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let state = run_mode(
-            sx,
-            sy,
-            AdvectionScheme::SecondOrderUpwind,
-            TimeScheme::Heun,
-            steps,
-            0.25 * h,
-        );
+        let state = run_mode(sx, sy, scheme, TimeScheme::Heun, steps, 0.25 * h);
         results.push((sx, sy, state));
     }
 
-    // Reversing the flow must mirror the profile about the domain, and the two
-    // axes must carry the same operator (one profile is the transpose of the
-    // other). Both are exact identities of the discrete stencil.
     let refl = |index: isize| (-index - 1).rem_euclid(N as isize);
     let mut mirror = 0.0f64;
     for j in 0..N as isize {
@@ -187,9 +180,89 @@ fn second_order_upwind_is_direction_symmetric() {
             transpose = transpose.max((results[2].2.value(i, j) - results[0].2.value(j, i)).abs());
         }
     }
+    (mirror, transpose)
+}
+
+/// The shipped second-order upwind reconstruction is the same stencil on both
+/// axes, so all four cardinal directions must advect a single Fourier mode
+/// identically after undoing the `u * t / h = 2` cell shift.
+#[test]
+fn second_order_upwind_is_direction_symmetric() {
+    let (mirror, transpose) = direction_mismatch(AdvectionScheme::SecondOrderUpwind);
     println!("second-order: mirror mismatch {mirror:e}, +x vs transpose(+y) {transpose:e}");
     assert!(
         mirror <= 1e-13 && transpose <= 1e-13,
         "second-order upwind is not direction-symmetric: mirror {mirror:e}, transpose {transpose:e}"
+    );
+}
+
+/// The TVD limiter is a function of the two one-sided differences, so it is
+/// applied identically on either axis and at either sign of the velocity. The
+/// limited scheme must therefore keep the same mirror and transpose symmetries
+/// as the unlimited stencil.
+#[test]
+fn limited_second_order_upwind_is_direction_symmetric() {
+    let (mirror, transpose) = direction_mismatch(AdvectionScheme::LimitedSecondOrderUpwind);
+    println!("limited second-order: mirror mismatch {mirror:e}, +x vs transpose(+y) {transpose:e}");
+    assert!(
+        mirror <= 1e-13 && transpose <= 1e-13,
+        "limited second-order upwind is not direction-symmetric: mirror {mirror:e}, transpose {transpose:e}"
+    );
+}
+
+/// Conservation and monotonicity of the TVD-limited reconstruction.
+///
+/// The unlimited second-order stencil extrapolates across a jump and leaves
+/// fluid overshooting on both sides of it. The limited stencil must instead
+/// stay inside the initial range of the profile: no value above the peak and
+/// none below the floor. The transport is also flux conservative, so the
+/// domain integral is preserved to round-off.
+#[test]
+fn limited_second_order_upwind_stays_within_the_initial_range() {
+    let grid = Grid2D::square(1.0, N).unwrap();
+    let h = grid.dx();
+    let mut state = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, _| {
+        if x < 0.25 {
+            1.0
+        } else if x < 0.5 {
+            0.0
+        } else {
+            0.25
+        }
+    });
+    state.set_bounds(Bounds::periodic());
+    let before = state.volume_integral();
+    let model = AdvectionDiffusion::uniform(&grid, [0.5, 0.25], 0.0)
+        .with_scheme(AdvectionScheme::LimitedSecondOrderUpwind)
+        .with_bounds(Bounds::periodic());
+
+    for _ in 0..12 {
+        state = state.advance(&model, 0.5 * h).unwrap().state;
+    }
+
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for (i, j) in grid.iter_cells() {
+        let value = state.value(i as isize, j as isize);
+        low = low.min(value);
+        high = high.max(value);
+    }
+    let after = state.volume_integral();
+    println!(
+        "limited step profile: range [{low:.6}, {high:.6}] (initial [0, 1]), integral drift {:e}",
+        after - before
+    );
+    assert!(
+        low >= -1e-13,
+        "the limited reconstruction undershot the floor, low = {low:e}"
+    );
+    assert!(
+        high <= 1.0 + 1e-13,
+        "the limited reconstruction overshot the peak, high = {high:e}"
+    );
+    assert!(
+        (after - before).abs() <= 1e-12,
+        "the limited update is not conservative: drift {:e}",
+        after - before
     );
 }

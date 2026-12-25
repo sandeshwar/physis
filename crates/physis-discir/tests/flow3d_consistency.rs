@@ -187,7 +187,7 @@ fn one_cell_deep_box_reproduces_the_2d_flow() {
             back: FlowBc3D::Periodic,
             front: FlowBc3D::Periodic,
         })
-        .with_advection(AdvectionScheme::Upwind)
+        .with_advection(AdvectionScheme::LimitedSecondOrderUpwind)
         .with_pressure_tolerance(1.0e-13);
     let mut flow_3d = IncompressibleFlow3D::new(grid_3d.clone(), config_3d).unwrap();
 

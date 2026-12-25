@@ -151,9 +151,9 @@ fn unit_advection_shifts_exactly_in_all_six_directions() {
 }
 
 /// Runs `steps` substeps of unit advection along `axis` in direction `sign`
-/// with the shipped second-order reconstruction, returning the final profile
-/// of a single Fourier mode aligned with the flow.
-fn run_mode(axis: usize, sign: isize, steps: usize, dt: f64) -> Scalar3D {
+/// with the requested reconstruction, returning the final profile of a single
+/// Fourier mode aligned with the flow.
+fn run_mode(axis: usize, sign: isize, scheme: AdvectionScheme, steps: usize, dt: f64) -> Scalar3D {
     let grid = Grid3D::cube(1.0, N).unwrap();
     let mut state = Scalar3D::from_fn(grid.clone(), Location3D::Cell, |x, y, z| {
         let along = match axis {
@@ -167,7 +167,7 @@ fn run_mode(axis: usize, sign: isize, steps: usize, dt: f64) -> Scalar3D {
     let mut velocity = [0.0; 3];
     velocity[axis] = sign as f64;
     let model = AdvectionDiffusion3D::uniform(&grid, velocity, 0.0)
-        .with_scheme(AdvectionScheme::SecondOrderUpwind)
+        .with_scheme(scheme)
         .with_time(TimeScheme::Heun)
         .with_bounds(Bounds3D::periodic());
     for _ in 0..steps {
@@ -176,11 +176,9 @@ fn run_mode(axis: usize, sign: isize, steps: usize, dt: f64) -> Scalar3D {
     state
 }
 
-/// The shipped second-order upwind reconstruction is the same stencil on all
-/// three axes, so reversing the flow must mirror the profile about the domain
-/// and the axes must carry the same operator.
-#[test]
-fn second_order_upwind_is_direction_symmetric() {
+/// Worst mirror and axis-transpose mismatch across the six cardinal
+/// directions after undoing the `u * t / h = 2` cell shift.
+fn direction_mismatch(scheme: AdvectionScheme) -> (f64, f64) {
     let grid = Grid3D::cube(1.0, N).unwrap();
     let h = grid.dx();
     let steps = 8;
@@ -188,7 +186,7 @@ fn second_order_upwind_is_direction_symmetric() {
     let mut results = Vec::new();
     for axis in 0..3 {
         for sign in [1, -1] {
-            results.push((axis, sign, run_mode(axis, sign, steps, 0.25 * h)));
+            results.push((axis, sign, run_mode(axis, sign, scheme, steps, 0.25 * h)));
         }
     }
 
@@ -233,10 +231,31 @@ fn second_order_upwind_is_direction_symmetric() {
             }
         }
     }
+    (mirror, transpose)
+}
 
+/// The shipped second-order upwind reconstruction is the same stencil on all
+/// three axes, so reversing the flow must mirror the profile about the domain
+/// and the axes must carry the same operator.
+#[test]
+fn second_order_upwind_is_direction_symmetric() {
+    let (mirror, transpose) = direction_mismatch(AdvectionScheme::SecondOrderUpwind);
     println!("second-order: mirror mismatch {mirror:e}, axis transposition {transpose:e}");
     assert!(
         mirror <= 1e-13 && transpose <= 1e-13,
         "second-order upwind is not direction-symmetric: mirror {mirror:e}, transpose {transpose:e}"
+    );
+}
+
+/// The TVD limiter reads the same two one-sided differences on every axis and
+/// at either sign of the velocity, so the limited reconstruction must keep the
+/// same direction symmetries as the unlimited stencil.
+#[test]
+fn limited_second_order_upwind_is_direction_symmetric() {
+    let (mirror, transpose) = direction_mismatch(AdvectionScheme::LimitedSecondOrderUpwind);
+    println!("limited second-order: mirror mismatch {mirror:e}, axis transposition {transpose:e}");
+    assert!(
+        mirror <= 1e-13 && transpose <= 1e-13,
+        "limited second-order upwind is not direction-symmetric: mirror {mirror:e}, transpose {transpose:e}"
     );
 }

@@ -12,8 +12,11 @@
 //!
 //! then removes the divergence with a pressure projection `v ← v* - dt ∇φ`.
 //!
-//! - **Advection** reuses the crate's second-order upwind reconstruction
-//!   ([`crate::field::Scalar2D::advect_upwind`]).
+//! - **Advection** is flux form with the TVD-limited second-order upwind face
+//!   value ([`crate::flux::AdvectionScheme::LimitedSecondOrderUpwind`]): the
+//!   cell-centred tendency `-div(u ⊗ u)` is interpolated back to the faces it
+//!   drives, and the same limiter keeps the advected temperature inside the
+//!   range of the known field across the immersed-body jump.
 //! - **Diffusion** is an explicit three-point stencil with the no-slip mirror
 //!   ghost in the transverse direction.
 //! - **Pressure** is a matrix-free preconditioned conjugate-gradient Poisson
@@ -550,21 +553,24 @@ impl IncompressibleFlow {
     /// The scalar transport model for advecting temperature with the current
     /// velocity, using the supplied diffusivity and capacity fields.
     ///
-    /// Temperature is advected with monotone first-order upwind. The coupled
-    /// path carries a temperature discontinuity at every immersed body (a
-    /// 600 K solid against 293 K water), and the unlimited second-order
-    /// reconstruction extrapolates across that jump: it leaves fluid below
-    /// ambient beside the body. Buoyancy turns a temperature error into a
-    /// force, `a = -β (T - T_ref) g`, so a handful of kelvin of overshoot
+    /// Temperature is advected with the TVD-limited second-order upwind
+    /// reconstruction. The coupled path carries a temperature discontinuity at
+    /// every immersed body (a 600 K solid against 293 K water), and an
+    /// unlimited reconstruction extrapolates across that jump: it leaves fluid
+    /// below ambient beside the body. Buoyancy turns a temperature error into
+    /// a force, `a = -β (T - T_ref) g`, so a handful of kelvin of overshoot
     /// becomes a flow several times stronger than the physical O(1 K) signal
-    /// and sets the direction of the velocity field. Upwind keeps an advected
-    /// face value a convex blend of the two cells it separates, so the
-    /// transported temperature — and with it the buoyant force — stays inside
-    /// the range of the known field.
+    /// and sets the direction of the velocity field. The minmod limiter in
+    /// [`AdvectionScheme::LimitedSecondOrderUpwind`] caps the reconstruction
+    /// slope at the smaller one-sided difference, so across the jump the face
+    /// value collapses to the upstream cell and the transported temperature —
+    /// and with it the buoyant force — stays inside the range of the known
+    /// field. On the smooth parts of the plume the limiter is inactive and the
+    /// scheme is second-order accurate.
     pub fn thermal_model(&self, capacity: &Scalar2D, diffusivity: &Scalar2D) -> AdvectionDiffusion {
         AdvectionDiffusion::from_fields(self.velocity.clone(), diffusivity.clone())
             .with_capacity(capacity.clone())
-            .with_scheme(AdvectionScheme::Upwind)
+            .with_scheme(AdvectionScheme::LimitedSecondOrderUpwind)
             .with_bounds(momentum::cell_bounds(self.config.bounds))
     }
 

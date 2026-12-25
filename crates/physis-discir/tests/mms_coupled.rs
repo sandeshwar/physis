@@ -39,11 +39,13 @@
 //! short fixed physical time, long enough for the spatial truncation error to
 //! dominate without waiting out the slow diffusive decay.
 //!
-//! The study exposes the order of the shipped schemes: both the momentum
-//! advection (`Scalar2D::advect_upwind` in the flow momentum operator) and the
-//! thermal advection (`IncompressibleFlow::thermal_model` selects
-//! `AdvectionScheme::Upwind`) are first order in space. The measured rates are
-//! reported rather than tuned to look second order.
+//! The study exposes the order of the shipped coupled schemes. Both the
+//! momentum advection (`flow::momentum`'s TVD-limited second-order upwind
+//! reconstruction) and the thermal advection (`IncompressibleFlow::thermal_model`
+//! selects `AdvectionScheme::LimitedSecondOrderUpwind`) are second order in
+//! space: the manufactured solution is smooth, so the limiter stays inactive
+//! over most of the domain and the measured rate is close to two. The measured
+//! rates are reported rather than tuned to look second order.
 
 use physis_discir::flow::{Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{Bounds, CflControl, Grid2D, Location, Scalar2D};
@@ -203,7 +205,7 @@ fn run(n: usize) -> Errors {
 }
 
 #[test]
-fn coupled_manufactured_solution_order_is_first_order() {
+fn coupled_manufactured_solution_order_is_second_order() {
     let mut previous: Option<Errors> = None;
     let mut velocity_orders = Vec::new();
     let mut temperature_orders = Vec::new();
@@ -235,18 +237,18 @@ fn coupled_manufactured_solution_order_is_first_order() {
         temperature_mean >= 1.8
     );
     println!(
-        "limiter: first-order upwind advection in the momentum operator and in thermal_model; neither periodic BCs nor time integration limit the rate"
+        "limiter: TVD-limited second-order upwind in the momentum operator and in thermal_model; neither periodic BCs nor time integration limit the rate"
     );
     for order in &velocity_orders {
         assert!(
-            (0.8..1.2).contains(order),
-            "velocity should show first-order upwind convergence, got {velocity_orders:?}"
+            *order >= 1.8,
+            "velocity should show second-order convergence (>= 1.8), got {velocity_orders:?}"
         );
     }
     for order in &temperature_orders {
         assert!(
-            (0.8..1.2).contains(order),
-            "temperature should show first-order upwind convergence, got {temperature_orders:?}"
+            *order >= 1.8,
+            "temperature should show second-order convergence (>= 1.8), got {temperature_orders:?}"
         );
     }
 }
