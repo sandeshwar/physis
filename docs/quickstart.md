@@ -91,8 +91,9 @@ Momentum prediction and Brinkman penalization stay on the host either way. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
 laws and no momentum law) and for the 3D conduction path. The reaction path
 puts its diffusion step on the device at 65,536 cells or more. A 3D coupled
-thermal–flow run uses the device pressure projection and thermal diffusion at
-32,768 cells or more and stays on the host below, with a note.
+thermal–flow run uses the device pressure projection and coupled
+advection–diffusion at 32,768 cells or more and stays on the host below, with
+a note.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -299,8 +300,9 @@ With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
 the GPU run takes 0.093 s against 0.300 s for the CPU (release, 3.2×). A 3D
-*coupled flow* run uses the device pressure projection and thermal diffusion at
-32,768 cells or more and stays on the host below, with a note.
+*coupled flow* run uses the device pressure projection and coupled
+advection–diffusion at 32,768 cells or more and stays on the host below, with
+a note.
 
 Its stable CPU lines are:
 
@@ -371,21 +373,21 @@ sphere mean temperature: 599.5167872879864 K
 water mean temperature: 293.15005434316697 K
 ```
 
-With `--backend gpu` the same 32³ run puts the pressure projection and thermal
-diffusion on the Metal device and keeps the staggered advection flux on the
-host:
+With `--backend gpu` the same 32³ run puts the pressure projection and the
+advection–diffusion thermal step on the Metal device, advecting against the
+projected staggered velocity:
 
 <!-- quickstart-3d-coupled-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
 
 ```text
-note: the 3D coupled pressure projection runs on the device (32768 cells, at or above the 32768 cell threshold); the 3D thermal diffusion step runs on the device while the staggered advection flux stays on the host
+note: the 3D coupled pressure projection runs on the device (32768 cells, at or above the 32768 cell threshold); the 3D thermal advection-diffusion step runs on the device with the projected staggered velocity
 grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: gpu (metal)
 steps: 32
 simulated seconds: 5.0
 pressure CG iterations per step: mean 9.75, max 12
 energy drift: 3.814697265625e-6 (relative 3.895032077081651e-16)
-sphere mean temperature: 599.5167872879883 K
+sphere mean temperature: 599.5167872879917 K
 water mean temperature: 293.1500543431671 K
 ```
 

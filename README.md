@@ -22,11 +22,12 @@ Metal with `--backend gpu` in both
 coupled path. A 2D coupled run also puts the pressure projection on the device
 when the grid has at least 65,536 cells (256×256). Below that threshold the
 projection stays on the host and the run prints a note. The 3D coupled path
-uses the device pressure projection and thermal diffusion at 32,768 cells or
-more (32³) and stays on the host below with a note. A reaction–diffusion run
-puts its diffusion step on the device at 65,536 cells or more and keeps it on
-the host below with a note; the capillary wall exchange, Michaelis–Menten
-uptake and conservation ledger stay on the host with one readback per step.
+uses the device pressure projection and coupled thermal advection–diffusion at
+32,768 cells or more (32³) and stays on the host below with a note. A
+reaction–diffusion run puts its diffusion step on the device at 65,536 cells or
+more and keeps it on the host below with a note; the capillary wall exchange,
+Michaelis–Menten uptake and conservation ledger stay on the host with one
+readback per step.
 The 3D tissue module instead runs on the spatial 3D compartment solver (SSA),
 which is CPU-only. Momentum prediction and Brinkman penalization remain host
 steps either way. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`)
@@ -126,9 +127,10 @@ water mean temperature: 293.1517366517635 K
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
   steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device pressure projection
-  and thermal diffusion at that size, agreeing with the CPU, while below
-  32,768 cells both stay on the host with a note. A gravity-declared 3D body
-  translates and rotates through the grid; a body without `gravity` is held.
+  and coupled thermal advection–diffusion at that size, agreeing with the CPU,
+  while below 32,768 cells both stay on the host with a note. A gravity-declared
+  3D body translates and rotates through the grid; a body without `gravity` is
+  held.
   The GPU report's stable lines are pinned below.
 
 <!-- readme-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
@@ -271,11 +273,11 @@ conjugate error, coupled MMS order, and tau-leap accuracy and speedup.
 integrates momentum with buoyancy, Brinkman no-slip, body motion for a
 gravity-declared body (translation and rotation), a multigrid-preconditioned
 pressure projection, and advection–diffusion through the 3D staggered
-velocity; above 32,768 cells the projection and thermal diffusion move to the
-Metal device, with a geometric V-cycle cutting the 3D device projection's
-iterations about 32× at 64³. A 3D reaction module takes the spatial 3D
-compartment SSA solver with permeable walls and tau-leaping, and the new
-seventh example `examples/tissue_oxygen_3d.phys` runs on it (and checks with
+velocity; above 32,768 cells the projection and the coupled advection–diffusion
+thermal step move to the Metal device, with a geometric V-cycle cutting the 3D
+device projection's iterations about 32× at 64³. A 3D reaction module takes the
+spatial 3D compartment SSA solver with permeable walls and tau-leaping, and the
+new seventh example `examples/tissue_oxygen_3d.phys` runs on it (and checks with
 `--spatial`). The library gained a 3D tiled solver, 3D adaptive refinement
 (octree split/merge with reflux), 3D upscaling and zoom, a 3D periodic
 surrogate regime, and 3D MPM material validation against the z-bar and J2
@@ -355,14 +357,15 @@ device at 65,536 cells or more, keeps it on the host below with a note, and
 always keeps the capillary wall exchange, Michaelis–Menten uptake and
 conservation ledger on the host (one readback per step). Momentum prediction
 and Brinkman penalization stay on the host. The 3D coupled path puts its
-projection and thermal diffusion on the device at 32,768 cells or more and
-keeps them on the host below with a note; the 3D spatial reaction solver and
-`Config::Mpm` stay on the CPU with a note. `--tiles BX BY [BZ]` and `--amr` run
-the 2D and 3D conduction paths on the brick decomposition; coupled and reaction
-runs are rejected with status `2` and a message naming the lowering.
-Inflow/outflow boundary conditions and MPM resampling remain library-level: the
-CLI lowers no-slip flow domains and does not expose resampling. The 3D momentum
-operator uses the TVD-limited second-order upwind scheme.
+projection and coupled advection–diffusion thermal step on the device at
+32,768 cells or more and keeps it on the host below with a note; the 3D
+spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
+`--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
+brick decomposition; coupled and reaction runs are rejected with status `2`
+and a message naming the lowering. Inflow/outflow boundary conditions and MPM
+resampling remain library-level: the CLI lowers no-slip flow domains and does
+not expose resampling. The 3D momentum operator uses the TVD-limited
+second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
@@ -406,7 +409,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D and 3D, dense, tiled or adaptive), coupled incompressible flow in 2D and 3D, multigrid-preconditioned 3D pressure, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled projection and diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA in 2D and 3D with permeable walls, spatial 3D tau-leaping, 1D reaction–diffusion bridge; supplies the 2D tissue network and the 3D spatial solver for `physis run` |
 | `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D) |

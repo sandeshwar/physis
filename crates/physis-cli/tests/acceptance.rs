@@ -1897,8 +1897,8 @@ fn a_3d_gravity_declared_body_settles_like_the_library() {
     );
 }
 
-/// A 3D coupled run at `--grid 96` puts the projection and thermal diffusion
-/// on the device and agrees with the CPU reference.
+/// A 3D coupled run at `--grid 96` puts the projection and coupled thermal
+/// advection–diffusion on the device and agrees with the CPU reference.
 #[test]
 fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
     if !has_adapter() {
@@ -1940,7 +1940,7 @@ fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
         stderr(&gpu)
     );
     assert!(
-        stderr(&gpu).contains("the 3D thermal diffusion step runs on the device"),
+        stderr(&gpu).contains("the 3D thermal advection-diffusion step runs on the device"),
         "the 3D GPU run must name the device thermal step:\n{}",
         stderr(&gpu)
     );
