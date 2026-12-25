@@ -289,9 +289,8 @@ fn run(path: &Path, options: RunOptions) -> u8 {
 
     // The GPU backend implements the thermal, coupled thermal–flow,
     // reaction-diffusion and 3D conduction thermal steps. A reaction or 3D
-    // thermal run whose grid is below the device threshold (or whose wall needs
-    // a Dirichlet face) stays on the host and says why, without requiring an
-    // adapter.
+    // thermal run whose grid is below the device threshold stays on the host
+    // and says why, without requiring an adapter.
     #[cfg(feature = "surrogate")]
     let surrogate_resolution = simulate::resolve_surrogate(&config);
     #[cfg(feature = "surrogate")]

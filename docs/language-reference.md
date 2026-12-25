@@ -1100,7 +1100,8 @@ cover.
   diffusion step, capillary wall exchange, implicit Michaelis–Menten uptake
   and conservation accumulators on the device at 65,536 cells or more and
   keeps them on the host below with a note; the device field is read back only
-  at census, and a fixed-concentration wall stays entirely on the host. The 3D conduction thermal step also runs on the device
+  at census, and a fixed-concentration (Dirichlet) wall also runs on the device
+  with the same boundary ledger. The 3D conduction thermal step also runs on the device
   at 65,536 cells or more, agreeing with the CPU sphere mean to `4.8e-15`
   relative with a `3.9e-16` relative energy drift; the 3D coupled flow path
   uses the device projection and thermal diffusion at 32,768 cells or more and

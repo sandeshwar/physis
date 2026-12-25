@@ -785,15 +785,17 @@ through `Flow3DBody`.
 
 `execute_reaction` handles `Config::Reaction`: each step is one double-single
 pointwise dispatch from `physis_gpu::ReactionSolver` that combines the explicit
-Euler diffusion (clamped Neumann walls), the capillary wall exchange on the
+Euler diffusion (clamped Neumann walls, or a Dirichlet ghost on the `x = 0`
+face for a fixed-concentration wall), the capillary wall exchange on the
 `x = 0` column (using the pre-diffusion value) and the implicit
 Michaelis–Menten uptake in the reaction region, advancing the product species
-by the same extent. Consumption and the wall-channel inflow/outflow accumulate
-on the device, so the field is only read back at warm-up convergence
-checkpoints, at a census frame and at the end of the run. It runs on the
-device at **65,536 cells or more** and stays on the host below with a note; the
-fixed-concentration `p → ∞` wall also stays on the host because the device
-kernel implements no Dirichlet face. The 3D spatial reaction solver
+by the same extent. The fixed-concentration `p → ∞` wall computes the same
+`2 * wall - interior` ghost and boundary diffusive flux as the host
+`Bc::Dirichlet` and records that flux in the wall inflow/outflow totals.
+Consumption and the wall-channel inflow/outflow accumulate on the device, so
+the field is only read back at warm-up convergence checkpoints, at a census
+frame and at the end of the run. It runs on the device at **65,536 cells or
+more** and stays on the host below with a note. The 3D spatial reaction solver
 (`Config::ReactionSpatial3D`) stays on the CPU.
 
 The thresholds are measured crossovers, not guesses. The 2D device solve is a
@@ -820,8 +822,9 @@ measurement.
 3D conduction path and the 3D coupled path when an adapter is present and the
 grid is above the path's threshold; `auto` falls back to the CPU without one
 and an explicit `gpu` exits 3. A 2D reaction run resolves to the device only
-when the grid has at least 65,536 cells and the wall is finite-permeability;
-otherwise the run stays on the host and a note says why.
+when the grid has at least 65,536 cells (whether the wall is finite-permeability
+or fixed-concentration); otherwise the run stays on the host and a note says
+why.
 `Config::Mpm` has no device kernels and stays on the CPU with a printed note.
 A copy of `hot_sphere_2d.phys` with the
 `FluidMomentum` law removed still reaches the uniform-velocity path: the run
@@ -1050,17 +1053,16 @@ about the discrete fluxes and the census arithmetic, not about sum order.
 Host: parse, check, lower; below the 2D coupled threshold, run the momentum
 prediction and Brinkman penalization and the pressure projection; in the 3D
 coupled path, run the momentum prediction and Brinkman penalization; in the 2D
-reaction path, run the capillary wall exchange, the
-implicit Michaelis–Menten uptake, the conservation ledger and (below 65,536
-cells) diffusion; the 3D spatial reaction path runs entirely on the host;
+reaction path, run the operator split and conservation ledger below 65,536
+cells; the 3D spatial reaction path runs entirely on the host;
 compute the CFL mask and `stable_dt` in `f64`; upload state, velocity and
 material values; run the step loop; read the field back at census intervals
 (`run / 8` steps, at least one) and at the end; accumulate energy, drift and
 phase means. At 65,536 cells or more the 2D coupled host uploads the face
 velocities to the device momentum predictor, receives the predicted and
 projected velocity and warm-start pressure from the device, and uploads the
-projected velocity to the thermal solver. A reaction run reads the diffused
-field back once per step for the host uptake and ledger.
+projected velocity to the thermal solver. A device reaction run reads the
+field back only at warm-up checkpoints, census frames and the end.
 
 Device: assemble face fluxes, update fine and coarse cells, combine them and
 total the wall balance, all in double-single arithmetic; in the coupled path
@@ -1069,8 +1071,9 @@ upwind advection and the
 body mask for zero-speed penalized faces. From 65,536 cells the device also
 runs the double-single momentum prediction (advection, viscosity, buoyancy and
 Brinkman penalization) and the V-cycle-preconditioned double-single 2D pressure
-projection, and the reaction path runs its zero-velocity
-diffusion step on the same transport kernel. The 3D coupled path reaches the
+projection, and the 2D reaction path runs its diffusion, finite-permeability or
+Dirichlet wall exchange, uptake and conservation accumulators in one
+double-single kernel. The 3D coupled path reaches the
 device at 32,768 cells: a geometric V-cycle projects the pressure, the
 projected velocity stays device-resident, and the 3D coupled transport kernel
 advances the temperature against it with the same TVD-limited staggered
@@ -1078,10 +1081,10 @@ advection and diffusion as the host.
 
 Both 2D thermal paths reach the device, conduction-only and coupled; the 3D
 conduction path reaches it at 65,536 cells, the 3D coupled path at 32,768, and
-the 2D reaction path at 65,536. Below a path's threshold, or for a reaction run
-whose wall needs a Dirichlet face, a `--backend gpu` request prints a note and
-keeps the host solve. `Config::Mpm`, `Config::ReactionSpatial3D` and an
-out-of-regime `surrogate` run stay on the CPU with a note. A 2D coupled run
+the 2D reaction path at 65,536. Below a path's threshold, a `--backend gpu`
+request prints a note and keeps the host solve. `Config::Mpm`,
+`Config::ReactionSpatial3D` and an out-of-regime `surrogate` run stay on the CPU
+with a note. A 2D coupled run
 predicts momentum and projects pressure on the device at 65,536 cells or more
 and keeps both on the host below, stating the projection choice in a note: at
 80×80 the device solve is
@@ -1111,7 +1114,7 @@ runs the coupled solve.
 | Tiled and adaptive execution on the GPU | `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` run the brick schedules on the CPU; the CLI wires both 2D and 3D conduction lowerings to `--tiles` and `--amr` | A `--backend gpu` request with either flag prints a note and steps on the CPU; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `acceptance.rs::tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition`, `amr_3d_conduction_run_reports_splits_merges_and_conservation`; a `--tiles 4 4 --backend gpu` run prints the CPU note |
 | MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity or scalar damage from body properties, and couples an elastic body to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | Fluid coupling is accepted on an elastic `SoftBody` only, and J2 plasticity and scalar damage cannot both be declared on one body | `rg -n "only supported for an elastic" crates/physis-cli/src/lower.rs`; `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` tests |
 | Learned surrogate outside the 2D diffusion and periodic-advection regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs a 2D learned step when the problem is inside a regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference, as do 2D solves on a non-unit grid, with non-uniform diffusivity/capacity or with a velocity outside the trained speed band; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`; `acceptance.rs::surrogate_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
-| Reaction GPU fixed-concentration wall and 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, capillary wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
+| Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` and `gpu_reaction_dirichlet_wall_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
 | 3D momentum prediction on GPU | `physis-gpu` has a 2D device momentum predictor (`momentum.rs`, used by `gpu::DeviceFlow` at ≥ 65,536 cells), `DsTransportSolver3D`, `PressureProjection3D` with the geometric V-cycle, and device-resident projected velocity; the CLI's 3D thermal step advects with the projected staggered faces through `new_coupled_with_velocity`; a 3D momentum law lowers to `Config::Flow3D` | 3D momentum prediction and Brinkman penalization stay on the host; the device projection and coupled thermal advection–diffusion run at ≥ 32,768 cells | `gpu::execute_coupled_3d`; `acceptance.rs::a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal`; a `--grid 32 --backend gpu` run prints the device-projection and coupled-thermal note, while below the threshold the host note |
 | Upscaling and zoom outside the 2D steady conduction path | `physis-scale` 2D/3D upscaling, bounds, zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the 2D conduction steady comparison through `physis-scale` | 3D upscaling/zoom and the unsteady `runtime`/`runtime3d` loops are crate-level; `--upscale` runs on the CPU steady reference only and rejects other lowerings with exit code `2` | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
 
