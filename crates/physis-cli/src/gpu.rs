@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use physis_discir::flow::{FlowAngularImpulse, FlowImpulse, FlowStep, IncompressibleFlow};
+use physis_discir::flow::{
+    FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
+};
 use physis_discir::flow3d::{
     Flow3DBody, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, RigidBody3D,
 };
@@ -17,9 +19,10 @@ use physis_discir::{
 };
 use physis_gpu::{
     CoupledModel, CoupledModel3D, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
-    Grid3D as GpuGrid3D, PressureProjection, PressureProjection3D, ProjectionBounds,
-    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, StaggeredVelocity3D, TransportModel,
-    TransportModel3D,
+    Grid3D as GpuGrid3D, MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy,
+    MomentumConfig, MomentumInflowProfile, MomentumPredictor, PressureProjection,
+    PressureProjection3D, ProjectionBounds, ProjectionBounds3D, ProjectionConfig,
+    ProjectionConfig3D, StaggeredVelocity3D, TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
@@ -1565,12 +1568,13 @@ pub fn execute_coupled(
     }
 }
 
-/// The device momentum step: host prediction, device pressure projection and
-/// the velocity update back onto the staggered grid.
+/// The device momentum step: device momentum prediction, device pressure
+/// projection and the velocity update back onto the staggered grid.
 struct DeviceFlow<'a> {
     device: &'a Device,
     region: Option<Region>,
     projection: Option<PressureProjection<'a>>,
+    momentum: Option<MomentumPredictor<'a>>,
     warm_start: Option<Vec<f64>>,
 }
 
@@ -1580,6 +1584,7 @@ impl<'a> DeviceFlow<'a> {
             device,
             region: None,
             projection: None,
+            momentum: None,
             warm_start: None,
         }
     }
@@ -1600,22 +1605,52 @@ impl CoupledFlow for DeviceFlow<'_> {
         let density = flow.config().density;
         let tolerance = flow.config().pressure_tolerance;
         let max_iterations = flow.config().pressure_max_iterations.max(25_000);
-
-        let prediction = flow
-            .predict_velocity(cfl, dt, Some(temperature), Some(region))
+        let dt = flow
+            .clamp_dt(cfl, dt)
             .map_err(|error| format!("flow step failed: {error}"))?;
+        let gpu_grid = GpuGrid::new(
+            u32::try_from(nx).map_err(|_| "grid too large for the GPU".to_owned())?,
+            u32::try_from(ny).map_err(|_| "grid too large for the GPU".to_owned())?,
+        )
+        .map_err(|error| format!("GPU grid rejected: {error}"))?;
+
         let velocity_before = flow.velocity().clone();
         let momentum_before = flow.momentum();
         let angular_before = flow.angular_momentum();
-        let momentum_pred = face_momentum(&prediction.velocity, &grid, density);
-        let angular_pred = face_angular_momentum(&prediction.velocity, &grid, pivot, density);
+        let momentum_config = momentum_config(&grid, flow);
+        if self.momentum.is_none() {
+            self.momentum = Some(
+                MomentumPredictor::new(self.device, gpu_grid, &momentum_config)
+                    .map_err(|error| format!("GPU momentum predictor setup failed: {error}"))?,
+            );
+        }
+        let velocity_x = flatten_x(&velocity_before, nx, ny);
+        let velocity_y = flatten_y(&velocity_before, nx, ny);
+        let mut temperature_flat = Vec::with_capacity(nx * ny);
+        for j in 0..ny {
+            for i in 0..nx {
+                temperature_flat.push(temperature.value(i as isize, j as isize));
+            }
+        }
+        let body = body_mask(&grid, region);
+        let prediction = self
+            .momentum
+            .as_mut()
+            .expect("the momentum predictor is built above")
+            .predict(
+                &momentum_config,
+                dt,
+                &velocity_x,
+                &velocity_y,
+                Some(&temperature_flat),
+                Some(&body),
+            )
+            .map_err(|error| format!("GPU momentum prediction failed: {error}"))?;
+        let predicted = velocity_from_slices(&grid, &prediction.velocity_x, &prediction.velocity_y);
+        let momentum_pred = face_momentum(&predicted, &grid, density);
+        let angular_pred = face_angular_momentum(&predicted, &grid, pivot, density);
 
         if self.region.as_ref() != Some(region) {
-            let gpu_grid = GpuGrid::new(
-                u32::try_from(nx).map_err(|_| "grid too large for the GPU".to_owned())?,
-                u32::try_from(ny).map_err(|_| "grid too large for the GPU".to_owned())?,
-            )
-            .map_err(|error| format!("GPU grid rejected: {error}"))?;
             let mask = body_mask(&grid, region);
             let config = ProjectionConfig::new(grid.dx(), grid.dy())
                 .with_bounds(ProjectionBounds::no_slip())
@@ -1629,17 +1664,15 @@ impl CoupledFlow for DeviceFlow<'_> {
             self.warm_start = None;
         }
 
-        let velocity_x = flatten_x(&prediction.velocity, nx, ny);
-        let velocity_y = flatten_y(&prediction.velocity, nx, ny);
         let projection = self
             .projection
             .as_mut()
             .expect("the projection is built above");
         let outcome = projection
             .project(
-                &velocity_x,
-                &velocity_y,
-                prediction.dt,
+                &prediction.velocity_x,
+                &prediction.velocity_y,
+                dt,
                 self.warm_start.as_deref(),
             )
             .map_err(|error| format!("GPU pressure projection failed: {error}"))?;
@@ -1650,22 +1683,11 @@ impl CoupledFlow for DeviceFlow<'_> {
             ));
         }
 
-        let mut x_face = Scalar2D::x_face(grid.clone());
-        let mut y_face = Scalar2D::y_face(grid.clone());
-        for j in 0..ny {
-            for i in 0..=nx {
-                x_face.set(i, j, [outcome.velocity_x[j * (nx + 1) + i]]);
-            }
-        }
-        for j in 0..=ny {
-            for i in 0..nx {
-                y_face.set(i, j, [outcome.velocity_y[j * nx + i]]);
-            }
-        }
-        flow.set_velocity(FaceVector2D {
-            x: x_face,
-            y: y_face,
-        });
+        flow.set_velocity(velocity_from_slices(
+            &grid,
+            &outcome.velocity_x,
+            &outcome.velocity_y,
+        ));
         self.warm_start = Some(outcome.pressure);
 
         let projected = flow.velocity();
@@ -1682,11 +1704,11 @@ impl CoupledFlow for DeviceFlow<'_> {
             let mut model =
                 AdvectionDiffusion::uniform(&grid, [0.0, 0.0], flow.config().kinematic_viscosity);
             model.velocity = velocity_before;
-            cfl.local_cfl(&model, prediction.dt).max_abs()
+            cfl.local_cfl(&model, dt).max_abs()
         };
 
         Ok(FlowStep {
-            dt: prediction.dt,
+            dt,
             pressure_iterations: outcome.iterations,
             pressure_residual: outcome.residual,
             max_divergence,
@@ -1755,6 +1777,73 @@ fn flatten_y(velocity: &FaceVector2D, nx: usize, ny: usize) -> Vec<f64> {
         }
     }
     values
+}
+
+/// Builds a staggered `FaceVector2D` from flat MAC slices.
+fn velocity_from_slices(grid: &Grid2D, velocity_x: &[f64], velocity_y: &[f64]) -> FaceVector2D {
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let mut x_face = Scalar2D::x_face(grid.clone());
+    let mut y_face = Scalar2D::y_face(grid.clone());
+    for j in 0..ny {
+        for i in 0..=nx {
+            x_face.set(i, j, [velocity_x[j * (nx + 1) + i]]);
+        }
+    }
+    for j in 0..=ny {
+        for i in 0..nx {
+            y_face.set(i, j, [velocity_y[j * nx + i]]);
+        }
+    }
+    FaceVector2D {
+        x: x_face,
+        y: y_face,
+    }
+}
+
+/// Maps the host flow configuration onto the device momentum configuration.
+fn momentum_config(grid: &Grid2D, flow: &IncompressibleFlow) -> MomentumConfig {
+    let config = flow.config();
+    let bounds = config.bounds;
+    let map_bc = |bc: FlowBc| match bc {
+        FlowBc::NoSlip => MomentumBc::NoSlip,
+        FlowBc::Periodic => MomentumBc::Periodic,
+        FlowBc::Inflow => MomentumBc::Inflow,
+        FlowBc::Outflow => MomentumBc::Outflow,
+    };
+    let inflow_profile = match config.inflow_profile {
+        InflowProfile::Uniform => MomentumInflowProfile::Uniform,
+        InflowProfile::Parabolic => MomentumInflowProfile::Parabolic,
+    };
+    let mut momentum = MomentumConfig::new(grid.dx(), grid.dy())
+        .with_origin(grid.origin())
+        .with_viscosity(config.kinematic_viscosity)
+        .with_density(config.density)
+        .with_body_force(config.body_force)
+        .with_bounds(MomentumBounds {
+            left: map_bc(bounds.left),
+            right: map_bc(bounds.right),
+            bottom: map_bc(bounds.bottom),
+            top: map_bc(bounds.top),
+        })
+        .with_lid_velocity(config.lid_velocity)
+        .with_inflow(config.inflow_velocity, inflow_profile);
+    if let Some(buoyancy) = config.buoyancy {
+        momentum = momentum.with_buoyancy(MomentumBuoyancy {
+            gravity: buoyancy.gravity,
+            beta: buoyancy.beta,
+            t_ref: buoyancy.t_ref,
+        });
+    }
+    if let Some(brinkman) = config.brinkman {
+        momentum = momentum.with_brinkman(MomentumBrinkman {
+            penalty_time: brinkman.penalty_time,
+            solid_velocity: brinkman.solid_velocity,
+            solid_angular_velocity: brinkman.solid_angular_velocity,
+            solid_pivot: brinkman.solid_pivot,
+            passes: brinkman.passes,
+        });
+    }
+    momentum
 }
 
 /// Face-weighted total momentum `∫ ρ v dV`, matching the host ledger.
