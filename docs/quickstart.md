@@ -531,7 +531,11 @@ speed.
 With `--backend gpu`, the 2D `--tiles 4 4` run instead steps the brick
 decomposition on the device through `DsTiledTransportSolver`: the halo gather
 and two-level cell buckets run on the GPU, every brick advances together, and
-brick-level sleeping stays on the CPU tiled path. Its stable report lines are:
+brick-level sleeping stays on the CPU tiled path. A 3D `--tiles BX BY BZ` run
+with `--backend gpu` takes the same device path through
+`DsTiledTransportSolver3D`, running the dense 3D transport kernels over the
+packed cubic bricks with a device-side halo gather. The 2D run's stable report
+lines are:
 
 <!-- quickstart-tiled-gpu-run-output: docs_snippets.rs checks these lines -->
 
@@ -550,9 +554,9 @@ tiling: the 2D brick decomposition steps on the device with a device-side halo g
 `--tiles BX BY [BZ]` is wired for the 2D and 3D conduction lowerings. Coupled
 and reaction modules exit `2` and print one `error:` line naming the lowering
 that was refused; `--tiles` also requires two brick counts in 2D (three in 3D)
-and a decomposition that divides the grid evenly. A 3D `--tiles` run or any
-`--amr` run with `--backend gpu` prints a note and stays on the CPU. The exact
-rejection lines are pinned in the
+and a decomposition that divides the grid evenly. An `--amr` run with
+`--backend gpu` prints a note and stays on the CPU. The exact rejection lines are
+pinned in the
 [architecture page](architecture.md#the-tiled-conduction-run).
 
 ### Run the upscaled conduction comparison

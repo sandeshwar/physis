@@ -73,6 +73,7 @@ mod reaction;
 mod stencil;
 mod support;
 mod tiled_transport;
+mod tiled_transport3d;
 mod transport;
 mod transport3d;
 mod velocity3d;
@@ -104,6 +105,7 @@ pub use stencil::{
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,
 };
 pub use tiled_transport::DsTiledTransportSolver;
+pub use tiled_transport3d::DsTiledTransportSolver3D;
 pub use transport::{CoupledModel, DsTransportSolver, GpuTiming, LocalStep, TransportModel};
 pub use transport3d::{
     AdvectionScheme3D, ConservationAudit3D, CoupledModel3D, DsTransportSolver3D, GpuTiming3D,

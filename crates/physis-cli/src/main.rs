@@ -652,10 +652,41 @@ fn run_tiled(
                 );
             }
             if backend == BackendRequest::Gpu {
+                let device = match backend::resolve(BackendRequest::Gpu, physis_gpu::Device::new) {
+                    Ok(Resolution::Gpu(device)) => device,
+                    Ok(Resolution::Cpu { .. }) => {
+                        unreachable!("an explicit GPU request cannot resolve to the CPU")
+                    }
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                };
                 eprintln!(
-                    "note: the 3D tiled conduction schedule steps on the CPU; \
-                     the GPU tiled solver covers the 2D path"
+                    "note: the 3D tiled conduction schedule steps on the device \
+                     (device-side halo gather, every brick advancing together); \
+                     brick-level sleeping stays on the CPU tiled path"
                 );
+                let mut outcome = match gpu::execute_tiled3d(thermal, bricks, steps, &device) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return 2;
+                    }
+                };
+                outcome.elapsed = started.elapsed();
+                if json {
+                    print!("{}", simulate::tiled3d_gpu_to_json(&outcome, thermal));
+                } else {
+                    println!(
+                        "{}",
+                        simulate::Tiled3dGpuReport {
+                            outcome: &outcome,
+                            config: thermal,
+                        }
+                    );
+                }
+                return 0;
             }
             let mut outcome = match simulate::execute_tiled3d(thermal, bricks, steps) {
                 Ok(outcome) => outcome,
