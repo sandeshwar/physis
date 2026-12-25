@@ -4,7 +4,8 @@ use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
 use crate::calculus::{
-    Equation, Term, check_equation, check_forms, check_frames, divergence_form, simplify,
+    Equation, FieldFormError, Form, Term, check_equation, check_forms, check_frames,
+    divergence_form, field_form, simplify,
 };
 use crate::check::conservation::check_conservation;
 use crate::check::geometry::{
@@ -12,8 +13,7 @@ use crate::check::geometry::{
     domain_space, length_components, length_value, named_argument, parse_box, shape_space,
 };
 use crate::check::world::{
-    World, domain_names, error, expressions_identifiers, form_of, removed_names,
-    statics_from_type_ref,
+    World, domain_names, error, expressions_identifiers, removed_names, statics_from_type_ref,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -419,22 +419,41 @@ pub(crate) fn check_field(world: &World, declaration: &str, field: &Field) -> Ve
             ),
         ));
     }
-    let known_form =
-        form_of(&field.ty.name).or_else(|| field.ty.marker.as_deref().and_then(form_of));
-    if known_form.is_none() {
-        diagnostics.push(error(
-            declaration,
-            DiagnosticKind::TopologicalForm {
-                detail: format!(
-                    "field `{}` has unknown topological type `{}`",
-                    field.name, field.ty.name
-                ),
-            },
-            format!(
-                "field `{}` has unknown topological type `{}`",
-                field.name, field.ty.name
-            ),
-        ));
+    match field_form(&field.ty) {
+        Ok(_) => {}
+        Err(FieldFormError::Contradiction {
+            name,
+            type_form,
+            marker,
+            marker_form,
+        }) => {
+            let detail = format!(
+                "field `{}` has a contradictory type `{name}` and marker `@{marker}`: `{name}` is a {} but `@{marker}` is a {}",
+                field.name,
+                form_description(type_form),
+                form_description(marker_form),
+            );
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::TopologicalForm {
+                    detail: detail.clone(),
+                },
+                detail,
+            ));
+        }
+        Err(FieldFormError::Unknown { name, .. }) => {
+            let detail = format!(
+                "field `{}` has unknown topological type `{name}`",
+                field.name
+            );
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::TopologicalForm {
+                    detail: detail.clone(),
+                },
+                detail,
+            ));
+        }
     }
     if let Some(over) = &field.over
         && !world.is_spatial_entity(over)
@@ -450,6 +469,14 @@ pub(crate) fn check_field(world: &World, declaration: &str, field: &Field) -> Ve
         ));
     }
     diagnostics
+}
+
+/// A human-readable grade for a topological form.
+fn form_description(form: Form) -> String {
+    match form.degree() {
+        Some(degree) => format!("{degree}-form ({form})"),
+        None => format!("rank-2 symmetric tensor ({form})"),
+    }
 }
 
 /// Checks the member fields of a body or population.

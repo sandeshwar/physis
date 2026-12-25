@@ -27,6 +27,7 @@
 use std::fmt;
 
 use physis_core::{Base, Dimension, Quantity, Rational, Unit};
+use physis_syntax::ast::FieldType;
 
 use crate::Diagnostic;
 use crate::calculus::diagnostic;
@@ -64,7 +65,7 @@ impl Form {
     /// form.
     pub fn from_name(name: &str) -> Option<Form> {
         match name {
-            "Point" | "Scalar" | "Vertex" => Some(Form::Point),
+            "Node" | "Point" | "Scalar" | "Vertex" => Some(Form::Point),
             "Edge" | "Vector" | "Line" => Some(Form::Edge),
             "Face" | "Flux" => Some(Form::Face),
             "Cell" | "Volume" => Some(Form::Cell),
@@ -72,6 +73,71 @@ impl Form {
             _ => None,
         }
     }
+}
+
+/// Why a field type's name and marker do not resolve to one topological form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldFormError {
+    /// Neither the type name nor the marker denotes a known form.
+    Unknown {
+        /// The type name as written.
+        name: String,
+        /// The marker as written, without the leading `@`.
+        marker: Option<String>,
+    },
+    /// A known type name and a known marker denote different forms.
+    Contradiction {
+        /// The type name as written.
+        name: String,
+        /// The form the type name denotes.
+        type_form: Form,
+        /// The marker as written, without the leading `@`.
+        marker: String,
+        /// The form the marker denotes.
+        marker_form: Form,
+    },
+}
+
+/// Resolves a field type's topological form from its marker and type name.
+///
+/// The marker is the primary topological form: `@Cell` is a 3-form (`Cell`),
+/// `@Face` a 2-form (`Face`), `@Edge` a 1-form (`Edge`) and `@Point`,
+/// `@Vertex` or `@Node` a 0-form (`Point`). A known type name is cross-checked
+/// against the marker, and a contradiction such as `Scalar @Edge` is reported
+/// instead of silently picking one side.
+///
+/// `Scalar @Cell` is the conventional cell-centred scalar and remains a
+/// 0-form (`Point`) sampled at cells, so `∇T` and `∇ · (k∇T)` stay legal. An
+/// unknown type name falls back to the marker's form, and a known type with an
+/// unrecognised marker keeps its type form.
+pub fn field_form(ty: &FieldType) -> Result<Form, FieldFormError> {
+    let type_form = Form::from_name(&ty.name);
+    let marker_form = ty.marker.as_deref().and_then(Form::from_name);
+    match (type_form, marker_form) {
+        (Some(type_form), Some(marker_form)) => {
+            if type_form == marker_form || is_cell_centred_scalar(type_form, marker_form) {
+                Ok(type_form)
+            } else {
+                Err(FieldFormError::Contradiction {
+                    name: ty.name.clone(),
+                    type_form,
+                    marker: ty.marker.clone().unwrap_or_default(),
+                    marker_form,
+                })
+            }
+        }
+        (Some(type_form), None) => Ok(type_form),
+        (None, Some(marker_form)) => Ok(marker_form),
+        (None, None) => Err(FieldFormError::Unknown {
+            name: ty.name.clone(),
+            marker: ty.marker.clone(),
+        }),
+    }
+}
+
+/// The cell-centred scalar convention: a 0-form stored at cells.
+fn is_cell_centred_scalar(type_form: Form, marker_form: Form) -> bool {
+    type_form == Form::Point && marker_form == Form::Cell
 }
 
 impl fmt::Display for Form {

@@ -110,6 +110,24 @@ law Broken over Tank { 1<m> == 1<s> }
 }
 
 #[test]
+fn consistent_type_and_marker_combinations_check_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+field p : Scalar<Pa> @Point over Tank
+field q : Scalar<Pa> @Vertex over Tank
+field r : Scalar<Pa> @Node over Tank
+field v : Vector<m/s> @Edge over Tank
+field heat : Flux<W/(m*K)> @Face over Tank
+field rho : Cell<kg/m³> @Cell over Tank
+field unknown : Mystery @Face over Tank
+field arbitrary : Scalar<K> @Hinge over Tank
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
 fn exterior_identities_check_clean_against_zero() {
     let source = r#"
 domain Tank : Volume3D<m>
