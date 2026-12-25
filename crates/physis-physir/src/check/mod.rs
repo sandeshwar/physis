@@ -28,7 +28,7 @@ use physis_core::Dimension;
 use physis_syntax::{Item, Span};
 
 use self::world::World;
-
+use crate::calculus::Form;
 use crate::{Diagnostic, Severity};
 
 /// The category of a checker diagnostic.
@@ -122,6 +122,37 @@ pub enum DiagnosticKind {
         left: Dimension,
         /// Right-hand dimension.
         right: Dimension,
+    },
+    /// A `couple`'s named surface is not declared as a boundary.
+    CoupleSurfaceNotBoundary {
+        /// The surface name as written.
+        surface: String,
+    },
+    /// Two sides of a flux-continuity couple carry opposite signs.
+    CoupleFluxSignMismatch {
+        /// Whether the left-hand side is negated.
+        left_negated: bool,
+        /// Whether the right-hand side is negated.
+        right_negated: bool,
+    },
+    /// Two sides of a flux-continuity couple carry different topological forms.
+    CoupleFluxFormMismatch {
+        /// Left-hand form.
+        left: Form,
+        /// Right-hand form.
+        right: Form,
+    },
+    /// A traction binding does not carry force per area.
+    CoupleTractionMismatch {
+        /// The dimension a traction must have (`Pa`).
+        expected: Dimension,
+        /// The dimension that was found instead.
+        found: Dimension,
+    },
+    /// A traction binding is not a vector (Force-per-area / Traction).
+    CoupleTractionFormMismatch {
+        /// The form that was found instead of a vector.
+        found: Form,
     },
     /// A restricted boundary variable is not declared.
     UndeclaredBoundaryVariable {

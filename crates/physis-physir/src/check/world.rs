@@ -7,7 +7,7 @@ use crate::check::geometry::{DomainBox, box_attribute, coordinate_unit, domain_s
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 use physis_core::{Dimension, parse_unit};
 use physis_syntax::ast::{
-    Body, DomainSet, Expr, Field, Item, Member, Population, Species, TypeRef,
+    Body, DomainSet, Expr, Field, Item, Law, Member, Population, Species, Stmt, TypeRef,
 };
 
 /// The atom counts, charge and molar mass of a chemical species.
@@ -66,6 +66,9 @@ pub(crate) struct World {
     pub(crate) species: BTreeMap<String, SpeciesInfo>,
     /// Fields and the domain they are restricted to.
     pub(crate) fields: BTreeMap<String, FieldSite>,
+    /// Law-local `let` bindings, which a `couple` may refer to across the
+    /// interface (for example `sigma` in a traction balance).
+    pub(crate) law_locals: BTreeMap<String, Statics>,
     /// The symbolic scope used to translate expressions.
     pub(crate) scope: Scope,
 }
@@ -84,6 +87,7 @@ impl World {
             declared_species: BTreeSet::new(),
             species: builtin_species(),
             fields: BTreeMap::new(),
+            law_locals: BTreeMap::new(),
             scope: Scope::from_items(items),
         };
         for item in items {
@@ -118,7 +122,31 @@ impl World {
                 _ => {}
             }
         }
+        for item in items {
+            if let Item::Law(law) = item {
+                world.declare_law_locals(law);
+            }
+        }
         world
+    }
+
+    /// Indexes the `let` locals of a law so a `couple` can resolve terms that
+    /// the law declared across the interface.
+    fn declare_law_locals(&mut self, law: &Law) {
+        let mut scope = self.scope.for_law(law);
+        for stmt in &law.body {
+            let Stmt::Let { name, ty, value } = stmt else {
+                continue;
+            };
+            let statics = ty
+                .as_ref()
+                .and_then(|ty| statics_from_type_ref(ty).ok())
+                .or_else(|| scope.translate(value).ok().map(|term| term.statics()));
+            if let Some(statics) = statics {
+                scope.define(name.clone(), statics);
+                self.law_locals.insert(name.clone(), statics);
+            }
+        }
     }
 
     /// Indexes a domain's `box:` attribute when both the type name and the box

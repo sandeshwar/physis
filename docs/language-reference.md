@@ -849,9 +849,13 @@ diag/couple.phys:1:10: error: expected `on`
 
 The checker resolves the surface identifiers in the set, resolves every
 restricted boundary variable such as `T|_S`, and rejects an equation whose two
-sides carry different dimensions. It does not enforce flux continuity, Newton's
-third law, or that the named surface is actually the boundary of the declared
-set; those remain blueprint intent.
+sides carry different dimensions. It requires the `on` set to be a `∂`
+boundary, compares the form and sign of both sides of a flux-continuity
+equation (a `flux(…)` call or a `… · n_out` normal component), and type-checks a
+`traction` binding as a force per area (`Vector<Pa>`). It does not prove that
+the boundary is the geometric interface of the named domains or bodies, type
+`flux(…)` calls, read the orientation of an additive flux difference, or check
+a traction balance beyond that binding.
 
 ### `solve`
 
@@ -937,9 +941,13 @@ cover.
   Eulerian, body fields Lagrangian) and derivative misuse is rejected, but there
   is no `frame` syntax and no conversion other than an explicit material
   derivative.
-- **Couple enforcement.** Couples check boundary variables and dimensions.
-  They do not enforce flux continuity, traction balance, or that the named
-  surface is the boundary of the set.
+- **Couple enforcement.** Couples require the named surface to be a `∂`
+  boundary, require flux-continuity equations to match in sign and (when
+  typeable) form, and require a `traction` binding to be a `Vector<Pa>` force
+  per area. The checker cannot decide whether the boundary is geometrically the
+  interface between the coupled domains/bodies, what a `flux(…)` call carries
+  (it remains opaque), the orientation of an additive flux difference, or a
+  traction balance beyond the binding's own type.
 - **Solve validation.** Only `refine`, `surrogate`, and arbitrary settings are
   parsed. Target references and guard parameters are checked; setting names and
   values are not. `physis run` supports only a horizon and
