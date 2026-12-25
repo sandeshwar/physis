@@ -71,6 +71,7 @@ pub(crate) fn solve_with_initial(
     // divergence or to its potential equation.
     let mut diagonal = vec![0.0; count];
     let mut links: Vec<[(usize, f64); 4]> = vec![[(0, 0.0); 4]; count];
+    let mut boundary_rhs = vec![0.0; count];
     for j in 0..ny {
         for i in 0..nx {
             let idx = index(i, j);
@@ -89,6 +90,12 @@ pub(crate) fn solve_with_initial(
             } else if i == 0 && wrap_x && is_fluid(nx - 1, j) {
                 west = (index(nx - 1, j), inv_dx2);
                 sum += inv_dx2;
+            } else if i == 0
+                && !wrap_x
+                && let Bc::Dirichlet(value) = bounds.left
+            {
+                sum += 2.0 * inv_dx2;
+                boundary_rhs[idx] += 2.0 * value * inv_dx2;
             }
             if i + 1 < nx && is_fluid(i + 1, j) {
                 east = (index(i + 1, j), inv_dx2);
@@ -96,6 +103,12 @@ pub(crate) fn solve_with_initial(
             } else if i + 1 == nx && wrap_x && is_fluid(0, j) {
                 east = (index(0, j), inv_dx2);
                 sum += inv_dx2;
+            } else if i + 1 == nx
+                && !wrap_x
+                && let Bc::Dirichlet(value) = bounds.right
+            {
+                sum += 2.0 * inv_dx2;
+                boundary_rhs[idx] += 2.0 * value * inv_dx2;
             }
             if j > 0 && is_fluid(i, j - 1) {
                 south = (index(i, j - 1), inv_dy2);
@@ -103,6 +116,12 @@ pub(crate) fn solve_with_initial(
             } else if j == 0 && wrap_y && is_fluid(i, ny - 1) {
                 south = (index(i, ny - 1), inv_dy2);
                 sum += inv_dy2;
+            } else if j == 0
+                && !wrap_y
+                && let Bc::Dirichlet(value) = bounds.bottom
+            {
+                sum += 2.0 * inv_dy2;
+                boundary_rhs[idx] += 2.0 * value * inv_dy2;
             }
             if j + 1 < ny && is_fluid(i, j + 1) {
                 north = (index(i, j + 1), inv_dy2);
@@ -110,6 +129,12 @@ pub(crate) fn solve_with_initial(
             } else if j + 1 == ny && wrap_y && is_fluid(i, 0) {
                 north = (index(i, 0), inv_dy2);
                 sum += inv_dy2;
+            } else if j + 1 == ny
+                && !wrap_y
+                && let Bc::Dirichlet(value) = bounds.top
+            {
+                sum += 2.0 * inv_dy2;
+                boundary_rhs[idx] += 2.0 * value * inv_dy2;
             }
             links[idx] = [west, east, south, north];
             diagonal[idx] = sum;
@@ -127,6 +152,10 @@ pub(crate) fn solve_with_initial(
         }
     };
 
+    let has_dirichlet = [bounds.left, bounds.right, bounds.bottom, bounds.top]
+        .iter()
+        .any(|bc| matches!(bc, Bc::Dirichlet(_)));
+
     let mut fluid_count = 0usize;
     let mut sum = KahanSum::new();
     for j in 0..ny {
@@ -137,7 +166,9 @@ pub(crate) fn solve_with_initial(
             }
         }
     }
-    let mean = if fluid_count == 0 {
+    // A Dirichlet pressure boundary anchors the gauge and makes the operator
+    // nonsingular; subtracting the mean would corrupt that boundary value.
+    let mean = if has_dirichlet || fluid_count == 0 {
         0.0
     } else {
         sum.value() / fluid_count as f64
@@ -146,24 +177,25 @@ pub(crate) fn solve_with_initial(
     for j in 0..ny {
         for i in 0..nx {
             if is_fluid(i, j) {
-                b[index(i, j)] = rhs.value(i as isize, j as isize) - mean;
+                let idx = index(i, j);
+                b[idx] = rhs.value(i as isize, j as isize) + boundary_rhs[idx] - mean;
             }
         }
     }
 
     let mut x = vec![0.0; count];
     if let Some(guess) = initial.filter(|guess| guess.len() == count) {
-        let mut total = 0.0;
-        for j in 0..ny {
-            for i in 0..nx {
-                if is_fluid(i, j) {
-                    total += guess[index(i, j)];
-                }
-            }
-        }
-        let guess_mean = if fluid_count == 0 {
+        let guess_mean = if has_dirichlet || fluid_count == 0 {
             0.0
         } else {
+            let mut total = 0.0;
+            for j in 0..ny {
+                for i in 0..nx {
+                    if is_fluid(i, j) {
+                        total += guess[index(i, j)];
+                    }
+                }
+            }
             total / fluid_count as f64
         };
         for j in 0..ny {
@@ -276,18 +308,20 @@ pub(crate) fn solve_with_initial(
     }
 
     let mut gauge = 0.0;
-    for j in 0..ny {
-        for i in 0..nx {
-            if is_fluid(i, j) {
-                gauge += x[index(i, j)];
+    if !has_dirichlet {
+        for j in 0..ny {
+            for i in 0..nx {
+                if is_fluid(i, j) {
+                    gauge += x[index(i, j)];
+                }
             }
         }
+        gauge = if fluid_count == 0 {
+            0.0
+        } else {
+            gauge / fluid_count as f64
+        };
     }
-    gauge = if fluid_count == 0 {
-        0.0
-    } else {
-        gauge / fluid_count as f64
-    };
     let mut pressure = Scalar2D::cell(grid);
     pressure.set_bounds(bounds);
     for j in 0..ny {

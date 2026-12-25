@@ -453,7 +453,7 @@ impl IncompressibleFlow {
         }
         let velocity = FaceVector2D::zero(&grid);
         let mut pressure = Scalar2D::cell(grid.clone());
-        pressure.set_bounds(momentum::cell_bounds(config.bounds));
+        pressure.set_bounds(momentum::pressure_bounds(config.bounds));
         Ok(Self {
             grid,
             config,
@@ -836,6 +836,7 @@ impl IncompressibleFlow {
         let rho = self.config.density;
         let body_force = self.config.body_force;
         let centre = momentum::cell_bounds(bounds);
+        let pressure_bc = momentum::pressure_bounds(bounds);
         let (u0, u1) = momentum::u_face_range(&grid, bounds);
         let (jv0, jv1) = momentum::v_face_range(&grid, bounds);
 
@@ -862,7 +863,7 @@ impl IncompressibleFlow {
             Some(&guess),
             self.config.pressure_tolerance,
             self.config.pressure_max_iterations,
-            centre,
+            pressure_bc,
             body,
         );
         if poisson.residual > self.config.pressure_tolerance
@@ -927,7 +928,7 @@ impl IncompressibleFlow {
         for (i, j) in grid.iter_cells() {
             physical_pressure.set_value(i, j, rho * poisson.pressure.value(i as isize, j as isize));
         }
-        physical_pressure.set_bounds(centre);
+        physical_pressure.set_bounds(pressure_bc);
 
         // Book only the faces the update actually evolved. A face pinned by a
         // wall or held by the immersed body does not move under the pressure
@@ -1180,6 +1181,7 @@ pub fn project_velocity(
         return Err(FlowError::SolidGridMismatch);
     }
     let centre = momentum::cell_bounds(bounds);
+    let pressure_bc = momentum::pressure_bounds(bounds);
     let (nx, ny) = (grid.nx(), grid.ny());
 
     let mut u_pred = predicted.x.clone();
@@ -1209,7 +1211,7 @@ pub fn project_velocity(
         initial_pressure,
         tolerance,
         max_iterations,
-        centre,
+        pressure_bc,
         body,
     );
     let gradient = poisson.pressure.gradient();
