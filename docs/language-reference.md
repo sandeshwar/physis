@@ -272,22 +272,24 @@ field-type = ident [ "<" unit-text ">" ] [ "@" marker ] ;
 The parser does not reserve type names. The checker maps type names and markers
 onto five forms:
 
-| Type names | Marker fallback | Form | Blueprint's meaning |
+| Marker (primary) | Compatible type names | Form | Blueprint's meaning |
 | --- | --- | --- | --- |
-| `Scalar`, `Point`, `Vertex` | `@Point` | 0-form (`Point`) | temperature, pressure, concentration |
-| `Vector`, `Edge`, `Line` | `@Edge` | 1-form (`Edge`) | velocity, electric field |
-| `Flux`, `Face` | `@Face` | 2-form (`Face`) | heat flux, mass flux, membrane current |
-| `Cell`, `Volume` | `@Cell` | 3-form (`Cell`) | density, volumetric charge |
-| `SymTensor`, `Symmetric2` | none | rank-2 symmetric (`Symmetric2`) | Cauchy stress, strain |
+| `@Point`, `@Vertex`, `@Node` | `Scalar`, `Point`, `Vertex` | 0-form (`Point`) | temperature, pressure, concentration |
+| `@Edge` | `Vector`, `Edge`, `Line` | 1-form (`Edge`) | velocity, electric field |
+| `@Face` | `Flux`, `Face` | 2-form (`Face`) | heat flux, mass flux, membrane current |
+| `@Cell` | `Cell`, `Volume`, and cell-centred `Scalar`/`Point` | 3-form (`Cell`), except 0-form for `Scalar`/`Point` | density, volumetric charge |
+| none | `SymTensor`, `Symmetric2` | rank-2 symmetric (`Symmetric2`) | Cauchy stress, strain |
 
-The type name decides the form whenever it is one of those names. The marker is
-only a fallback for a type name the table does not know, so
-`Temperature<K> @Cell` becomes a `Cell` term while `Scalar<K> @Cell` remains a
-`Point` term sampled at cells. That is deliberate: the examples integrate
-`∇T` and add `p` as scalars, so `@Cell` cannot turn a scalar into a 3-form.
-A known type with an arbitrary marker (`Scalar<K> @Hinge`) is accepted and the
-marker is ignored. A declaration with neither a known type name nor a known
-marker is rejected with a topological-form error.
+The marker is the primary topological form: `@Cell` is a 3-form, `@Face` a
+2-form, `@Edge` a 1-form and `@Point`/`@Vertex`/`@Node` a 0-form. When the type
+name is known, the checker cross-checks it against the marker and reports a
+topological-form error for a contradiction such as `Scalar @Edge`. The
+conventional cell-centred scalar `Scalar @Cell` is accepted: a scalar sampled at
+cells stays a `Point` (0-form) term, so `∇T` and `∇ · (k∇T)` remain legal. A
+known type with an arbitrary marker (`Scalar @Hinge`) is accepted and the
+unknown marker is ignored. An unknown type name falls back to the marker's form.
+A declaration with neither a known type name nor a known marker is rejected with
+a topological-form error.
 
 The blueprint's `Reaction<A -> B>` type construct still has no dedicated AST
 node. The parser would store `A -> B` as opaque dimension-literal text if it
@@ -582,8 +584,10 @@ diag/field.phys:1:9: error: expected `:`
 
 Fields carry no frame annotation; a top-level field is Eulerian by
 construction. The checker validates the unit and resolves the `over` domain.
-The topological form comes from the type name, not the `@` marker when the type
-name is known: `Scalar<K> @Cell` is a 0-form sampled at cells, as described in
+The topological form comes from the `@` marker, cross-checked against a known
+type name: `@Cell` is a 3-form and `@Edge` a 1-form, so the checker rejects a
+contradiction such as `Scalar @Edge`. The conventional cell-centred
+`Scalar @Cell` remains a 0-form sampled at cells, as described in
 [Topological forms](#topological-forms-and-operator-legality).
 
 ### `body`
@@ -934,11 +938,6 @@ cover.
   type is type-checked. Units in untyped positions, such as a domain type
   argument, escape `physis check`; `physis run` validates the coordinate unit of
   the one domain it supports.
-- **Markers as the primary topological form.** The type name decides the form
-  when it is known, so `Scalar @Cell` is a 0-form at cells and cannot be used as
-  a 3-form. The marker is only a fallback for an unknown type name. There is no
-  requirement that `@Cell` means a volume form, and no cross-check between a
-  type name and a contradictory marker.
 - **`Reaction<A -> B>` type construct.** Reactions are declarations, not a field
   type. The angle-bracket form would be stored as opaque text.
 - **Material and species semantics.** Materials are flat bindings, with no

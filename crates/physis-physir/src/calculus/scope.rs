@@ -21,7 +21,7 @@ use physis_syntax::ast::{
 
 use crate::Diagnostic;
 use crate::calculus::diagnostic;
-use crate::calculus::term::{Form, Frame, Statics, Term};
+use crate::calculus::term::{FieldFormError, Form, Frame, Statics, Term, field_form};
 
 /// A named quantity the translator can resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,13 +534,12 @@ fn unit_dimension(text: &str) -> Dimension {
 
 /// The type of a declared field.
 ///
-/// The scalar/vector/tensor type names decide the algebraic form: a `Scalar`
-/// magnitude is a 0-form (`Point`) sampled per cell, a `Vector` is a 1-form
-/// (`Edge`) and a `Flux` is a 2-form (`Face`). The `@Cell` marker therefore
-/// says where the value is stored discretely and does not turn a temperature
-/// into a 3-form: the blueprint's laws differentiate `T` and add `p` as
-/// ordinary scalars. Markers only decide the form for type names this table
-/// does not know.
+/// The `@` marker is the primary topological form (`@Cell` is a 3-form, `@Face`
+/// a 2-form, `@Edge` a 1-form and `@Point`/`@Vertex`/`@Node` a 0-form) and is
+/// cross-checked against a known type name. The cell-centred scalar
+/// `Scalar @Cell` stays a 0-form in laws because a scalar sampled at cells has
+/// no flux of its own; the declaration check reports a contradictory pair such
+/// as `Scalar @Edge`.
 fn field_statics(ty: &FieldType, frame: Option<Frame>) -> Result<Statics, Diagnostic> {
     let dimension = match &ty.unit {
         Some(unit) => *parse_unit(&unit.text)
@@ -548,15 +547,15 @@ fn field_statics(ty: &FieldType, frame: Option<Frame>) -> Result<Statics, Diagno
             .dimension(),
         None => Dimension::dimensionless(),
     };
-    let form = Form::from_name(&ty.name)
-        .or_else(|| ty.marker.as_deref().and_then(Form::from_name))
-        .ok_or_else(|| {
-            diagnostic(format!(
-                "cannot determine the topological form of field type `{ty_name}` (marker {marker:?})",
-                ty_name = ty.name,
-                marker = ty.marker
-            ))
-        })?;
+    let form = match field_form(ty) {
+        Ok(form) => form,
+        Err(FieldFormError::Contradiction { type_form, .. }) => type_form,
+        Err(FieldFormError::Unknown { name, marker }) => {
+            return Err(diagnostic(format!(
+                "cannot determine the topological form of field type `{name}` (marker {marker:?})"
+            )));
+        }
+    };
     Ok(Statics::new(dimension, form, frame))
 }
 

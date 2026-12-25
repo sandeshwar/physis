@@ -112,6 +112,59 @@ law Bad over Tank { ∇ · c == 0<1/m> }
 }
 
 #[test]
+fn a_contradictory_type_and_marker_is_a_topological_error() {
+    for (ty, marker) in [
+        ("Scalar", "Edge"),
+        ("Vector", "Face"),
+        ("Flux", "Cell"),
+        ("Cell", "Edge"),
+    ] {
+        let source = format!(
+            r#"
+domain Tank : Volume3D<m>
+field Bad : {ty}<K> @{marker} over Tank
+"#
+        );
+        let found = diagnostics(&source);
+        let contradiction = found
+            .iter()
+            .find(|found| matches!(found.kind, DiagnosticKind::TopologicalForm { .. }))
+            .unwrap_or_else(|| panic!("`{ty} @{marker}` must be a topological-form error"));
+        assert!(
+            contradiction
+                .diagnostic
+                .message
+                .contains(&format!("contradictory type `{ty}` and marker `@{marker}`")),
+            "{}",
+            contradiction.diagnostic.message
+        );
+    }
+}
+
+#[test]
+fn a_scalar_with_an_edge_marker_names_both_forms() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field Bad : Scalar<K> @Edge over Tank
+"#;
+    let found = diagnostics(source);
+    let contradiction = found
+        .iter()
+        .find(|found| matches!(found.kind, DiagnosticKind::TopologicalForm { .. }))
+        .expect("`Scalar @Edge` must be a topological-form error");
+    assert!(
+        contradiction.diagnostic.message.contains("0-form (Point)"),
+        "{}",
+        contradiction.diagnostic.message
+    );
+    assert!(
+        contradiction.diagnostic.message.contains("1-form (Edge)"),
+        "{}",
+        contradiction.diagnostic.message
+    );
+}
+
+#[test]
 fn mismatched_couple_dimensions_are_reported() {
     let source = r#"
 domain A : Volume3D<m>
@@ -335,7 +388,6 @@ material Water {
 species O2 in Channel { formula: O2, D: 2.0e-9<m²/s>, charge: 0, atoms: 2 }
 "#;
     assert_eq!(diagnostics(source), Vec::new());
-
 }
 
 #[test]

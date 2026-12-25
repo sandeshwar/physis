@@ -10,16 +10,16 @@ difference or a boundary variable means. The checker settles them in
 `crates/physis-physir/src/check/`; this record states the decisions so the
 grammar and the checker stay aligned.
 
-## 1. Type constructs, not `@` markers, decide the topological form
+## 1. `@` markers are the primary topological form and are cross-checked
 
-A field's algebra comes from its type name: `Scalar` is a Point (0-form),
-`Vector` an Edge (1-form), `Flux` a Face (2-form), `SymTensor` a rank-2
-symmetric tensor, and `Cell` a Cell (3-form). The `@Cell`/`@Edge`/`@Face`
-marker is a storage hint and only selects the form when the type name is not
-one the table knows. The language-reference table calls `Scalar<U> @Cell` a
-3-form, but the reference laws differentiate and add temperatures as ordinary
-scalars; treating the marker as the form would make `∇T` and `∇ · (k∇T)`
-illegal. The type construct wins.
+The `@` marker is the primary topological form: `@Cell` is a Cell (3-form),
+`@Face` a Face (2-form), `@Edge` an Edge (1-form), and `@Point`/`@Vertex`/`@Node`
+a Point (0-form). A known type name is cross-checked against the marker, and a
+contradiction such as `Scalar @Edge` is a topological-form error. `Scalar @Cell`
+is the conventional cell-centred scalar and remains a Point (0-form) so the
+reference laws can differentiate and add temperatures as ordinary scalars. An
+unknown type name falls back to the marker's form; a known type with an
+unrecognised marker keeps its type form.
 
 ## 2. A `conserves` claim needs a matching flux or density rate
 
@@ -73,9 +73,9 @@ instead of being rejected as unknown fields.
 
 - The checker's decisions are explicit and testable; the negative corpus pins
   each one to a typed diagnostic.
-- `Scalar<U> @Cell` remains a scalar in laws even though the reference table
-  calls it a 3-form; a future discrete-forms stage may reintroduce a separate
-  storage form without changing the symbolic algebra.
+- `Scalar<U> @Cell` remains a scalar in laws as the cell-centred 0-form even
+  though the marker is otherwise primary; a future discrete-forms stage may
+  reintroduce a separate storage form without changing the symbolic algebra.
 - Unknown species and conservation names degrade to warnings, so a partially
   modelled reaction still parses and checks.
 - Interface equations are exempt from the frame-mixing rule by construction,

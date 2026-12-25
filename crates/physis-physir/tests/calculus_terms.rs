@@ -66,6 +66,22 @@ fn divergence_of_velocity_is_per_second() {
 }
 
 #[test]
+fn a_marker_decides_the_form_of_an_unknown_type() {
+    let item = parse_items("field q : Mystery @Face over Tank\n").remove(0);
+    let scope = Scope::from_items(&[item]);
+    let form = scope.symbol("q").expect("q is declared").statics.form;
+    assert_eq!(form, Form::Face);
+}
+
+#[test]
+fn a_cell_centred_scalar_remains_a_point_form() {
+    let item = parse_items("field T : Scalar<K> @Cell over Tank\n").remove(0);
+    let scope = Scope::from_items(&[item]);
+    let form = scope.symbol("T").expect("T is declared").statics.form;
+    assert_eq!(form, Form::Point);
+}
+
+#[test]
 fn curl_of_grad_simplifies_to_zero() {
     let scope = Scope::from_items(&[scalar_field("T", "K")]);
     let curl_grad = scope

@@ -41,7 +41,7 @@ use physis_syntax::Span;
 pub use analysis::{DivergenceForm, check_equation, check_forms, check_frames, divergence_form};
 pub use scope::{Equation, Scope, Symbol};
 pub use simplify::{curl_of_grad, div_of_curl, grad_of_grad, simplify};
-pub use term::{Form, Frame, Statics, Term, TermKind};
+pub use term::{FieldFormError, Form, Frame, Statics, Term, TermKind, field_form};
 
 use crate::{Diagnostic, Severity};
 
