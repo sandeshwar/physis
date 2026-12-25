@@ -222,8 +222,28 @@ pub struct MpmCase {
     pub material_name: String,
     /// Declared material mass in kg.
     pub mass: f64,
+    /// Fluid the body is coupled to, when the body declares `fluid: <name>`.
+    pub fluid: Option<MpmFluid>,
     /// Properties accepted but not integrated by the MPM path.
     pub notes: Vec<String>,
+}
+
+/// Fluid coupling lowered from a `fluid: <material>` body property.
+///
+/// The named material supplies the fluid's density `rho` (or `rho0`) and
+/// dynamic viscosity `mu` (or `viscosity`). The body's shape supplies the
+/// effective radius `a = (3V / 4π)^(1/3)` of the volume-matched sphere the
+/// Stokes and Schiller–Naumann drag laws use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MpmFluid {
+    /// Name of the fluid's material declaration.
+    pub name: String,
+    /// Fluid density `ρ_f` in kg/m³.
+    pub density: f64,
+    /// Dynamic viscosity `μ` in Pa·s.
+    pub dynamic_viscosity: f64,
+    /// Effective radius `a` of the volume-matched sphere in metres.
+    pub effective_radius: f64,
 }
 
 /// A `solve` block's `surrogate <target> via learned_operator(...)` clause.
@@ -856,6 +876,21 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         MpmModel::Elastic
     };
 
+    let body_volume = (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2]);
+    let fluid = match body_property(body, "fluid") {
+        Some(expr) => {
+            if model != MpmModel::Elastic {
+                return Err(LowerError::new(
+                    &body.name,
+                    "fluid coupling is only supported for an elastic `SoftBody` (it cannot be \
+                     combined with J2 plasticity or scalar damage yet)",
+                ));
+            }
+            Some(lower_mpm_fluid(expr, &materials, &body.name, body_volume)?)
+        }
+        None => None,
+    };
+
     let grip_expr =
         body_property(body, "grip_velocity").or_else(|| body_property(body, "pull_velocity"));
     let axis_expr = body_property(body, "load_axis");
@@ -1016,7 +1051,13 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         "timestep: {dt:e} s from the MPM wave-speed limit at max_courant {}",
         cfl.max_courant
     ));
-    if matches!(model, MpmModel::Damage { .. }) {
+    if let Some(fluid) = &fluid {
+        notes.push(format!(
+            "coupled: body `{}` exchanges momentum with fluid `{}` (rho = {:e} kg/m³, mu = {:e} Pa·s) \
+             on the same 3D grid; effective sphere radius {:e} m, Schiller–Naumann drag",
+            body.name, fluid.name, fluid.density, fluid.dynamic_viscosity, fluid.effective_radius
+        ));
+    } else if matches!(model, MpmModel::Damage { .. }) {
         notes.push(
             "not coupled: the MPM body is not coupled to a fluid solve; scalar damage is integrated"
                 .to_string(),
@@ -1051,8 +1092,78 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         body_name: body.name.clone(),
         material_name: material_name.to_string(),
         mass,
+        fluid,
         notes,
     })))
+}
+
+/// Lowers a `fluid: <material>` body property to an [`MpmFluid`].
+///
+/// The referenced material supplies the fluid's density (`rho`/`rho0`) and
+/// dynamic viscosity (`mu`/`viscosity`). The body's volume `V` sets the
+/// effective sphere radius `a = (3V / 4π)^(1/3)` used by the drag closure.
+fn lower_mpm_fluid(
+    expr: &Expr,
+    materials: &[&AstMaterial],
+    body_name: &str,
+    body_volume: f64,
+) -> Result<MpmFluid, LowerError> {
+    let Expr::Ident(fluid_name) = expr else {
+        return Err(LowerError::new(
+            body_name,
+            "`fluid` must name a material declaration, as in `fluid: Water`",
+        ));
+    };
+    let material = materials
+        .iter()
+        .copied()
+        .find(|material| material.name == *fluid_name)
+        .ok_or_else(|| {
+            LowerError::new(
+                body_name,
+                format!("`fluid` names unknown material `{fluid_name}`"),
+            )
+        })?;
+    let density_expr = binding(material, &["rho", "rho0"]).ok_or_else(|| {
+        LowerError::new(
+            fluid_name,
+            "a coupled fluid needs a density, e.g. `rho: 1000<kg/m³>`",
+        )
+    })?;
+    let density = quantity_in(density_expr, None, "kg/m^3", fluid_name, "`rho`")?;
+    let viscosity_expr =
+        binding(material, &["mu", "dynamic_viscosity", "viscosity"]).ok_or_else(|| {
+            LowerError::new(
+                fluid_name,
+                "a coupled fluid needs a dynamic viscosity, e.g. `mu: 1.0e-3<Pa*s>`",
+            )
+        })?;
+    let dynamic_viscosity = quantity_in(viscosity_expr, None, "Pa*s", fluid_name, "`mu`")?;
+    if !(density.is_finite() && density > 0.0) {
+        return Err(LowerError::new(
+            fluid_name,
+            "the fluid density must be positive and finite",
+        ));
+    }
+    if !(dynamic_viscosity.is_finite() && dynamic_viscosity > 0.0) {
+        return Err(LowerError::new(
+            fluid_name,
+            "the fluid dynamic viscosity must be positive and finite",
+        ));
+    }
+    let effective_radius = (3.0 * body_volume / (4.0 * std::f64::consts::PI)).cbrt();
+    if !(effective_radius.is_finite() && effective_radius > 0.0) {
+        return Err(LowerError::new(
+            body_name,
+            "the body volume must be positive to derive an effective radius",
+        ));
+    }
+    Ok(MpmFluid {
+        name: fluid_name.clone(),
+        density,
+        dynamic_viscosity,
+        effective_radius,
+    })
 }
 
 fn binding<'a>(material: &'a AstMaterial, names: &[&str]) -> Option<&'a Expr> {
