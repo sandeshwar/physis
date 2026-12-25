@@ -430,6 +430,32 @@ mod tests {
     }
 
     #[test]
+    fn arrhenius_order_selects_the_reacting_substrates() {
+        let law = Arrhenius::new(1.0e6, 5.0e4, 300.0).with_order(2);
+        let k = law.rate_constant();
+        let rate = law.rate(&[2.0, 3.0, 100.0]);
+        assert!((rate - k * 6.0).abs() <= 1e-15 * rate.abs());
+        // A third substrate must not enter a second-order product.
+        assert_eq!(law.rate(&[2.0, 3.0, 100.0]), rate);
+        assert_eq!(law.validate(3), Ok(()));
+        // Zero order needs at least one substrate; asking for more substrates
+        // than the reaction offers is reported with the counts.
+        assert_eq!(
+            Arrhenius::new(1.0e6, 5.0e4, 300.0)
+                .with_order(0)
+                .validate(1),
+            Err(RateError::NoSubstrates)
+        );
+        assert_eq!(
+            law.validate(1),
+            Err(RateError::SubstrateCount {
+                expected: 2,
+                found: 1
+            })
+        );
+    }
+
+    #[test]
     fn power_law_scales_with_exponents() {
         let law = PowerLaw::new(0.5, vec![1.0, 2.0]);
         assert!((law.rate(&[2.0, 3.0]) - 9.0).abs() < 1e-15);
