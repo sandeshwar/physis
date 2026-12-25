@@ -1207,12 +1207,14 @@ fn gpu_reaction_diffusion_matches_the_cpu() {
         stderr(&gpu)
     );
     assert!(
-        stderr(&gpu).contains("the reaction diffusion step runs on the device"),
+        stderr(&gpu).contains(
+            "the reaction diffusion step, capillary wall exchange and Michaelis–Menten uptake"
+        ),
         "the forced device run must name the diffusion path:\n{}",
         stderr(&gpu)
     );
     assert!(
-        stderr(&gpu).contains("Michaelis–Menten uptake stay on the host"),
+        stderr(&gpu).contains("reads the field back only at census"),
         "the note must say what stays on the host:\n{}",
         stderr(&gpu)
     );

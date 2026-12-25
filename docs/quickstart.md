@@ -276,11 +276,9 @@ prints:
 note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
 ```
 
-The capillary wall exchange, the Michaelis–Menten uptake and the conservation
-ledger stay on the host on both paths, with one readback per step on the device
-route. At 256² the device run is 1.32× faster than the CPU reference (495 s
-against 655 s over the full 20 s tissue horizon) and agrees with it to `1.5e-8`
-relative in penetration depth and in supplied and consumed O₂.
+On the device route above the threshold, the diffusion step, capillary wall
+exchange, Michaelis–Menten uptake and conservation accumulators all run on the
+device and the field is read back only at census.
 
 ### Run the 3D example
 

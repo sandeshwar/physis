@@ -776,12 +776,14 @@ transport the projected 3D velocity stays device-resident
 no host velocity round trip. Below 32,768 cells the 3D coupled run stays on the
 host with a note. A gravity-declared body moves through `Flow3DBody`.
 
-`execute_reaction` handles `Config::Reaction`: it builds a zero-velocity,
-unit-capacity double-single transport model with an unreachable substep
-threshold, which makes the kernel take one explicit Euler diffusion step
-matching the CPU reference. It uploads the state, steps, reads back, and lets
-the host apply the capillary wall exchange, the implicit Michaelis–Menten
-uptake and the conservation ledger before the next step. Diffusion runs on the
+`execute_reaction` handles `Config::Reaction`: each step is one double-single
+pointwise dispatch from `physis_gpu::ReactionSolver` that combines the explicit
+Euler diffusion (clamped Neumann walls), the capillary wall exchange on the
+`x = 0` column (using the pre-diffusion value) and the implicit
+Michaelis–Menten uptake in the reaction region, advancing the product species
+by the same extent. Consumption and the wall-channel inflow/outflow accumulate
+on the device, so the field is only read back at warm-up convergence
+checkpoints, at a census frame and at the end of the run. It runs on the
 device at **65,536 cells or more** and stays on the host below with a note; the
 fixed-concentration `p → ∞` wall also stays on the host because the device
 kernel implements no Dirichlet face. The 3D spatial reaction solver
@@ -797,11 +799,12 @@ Measured end to end in release (`--steps 2`, best of three), the GPU backend is
 at 512²** (0.28 s against 12.8 s); against the mixed path (device thermal step,
 host projection) the device projection is **5.4× faster at 256²** (0.93 s) and
 **47× faster at 512²** (13.3 s). The earlier 4.5×/25.8× predated the 2D
-coarse-grid V-cycle. At 256² the
-reaction diffusion path is **1.32× faster** than the CPU reference (495 s
-against 655 s over the full tissue horizon), despite the one host readback per
-step, and agrees with it to **1.5e-8** relative in penetration depth and in
-supplied and consumed O₂. The 3D crossover is lower (32³ vs 256²) because a 3D
+coarse-grid V-cycle. At 256² the reaction step on the device is **111× faster**
+than the CPU reference in this run (8.8 s against 977 s over the full tissue
+horizon; the CPU run shared the machine with other worktree jobs, and the
+earlier clean 655 s reference gives ≈74×), and agrees with it to **2.6e-8**
+relative in consumed O₂, **1.6e-8** in mean tissue O₂ and **7.2e-9** in
+penetration depth. The 3D crossover is lower (32³ vs 256²) because a 3D
 grid has three times as many faces per cell: the 28³ grid was 1.13× slower on
 the device, 30³ was 1.05× faster and 32³ was 1.24× faster in the README's
 measurement.
@@ -1095,7 +1098,7 @@ runs the coupled solve.
 | Learned surrogate outside the 2D pure-diffusion regime | `physis-surrogate` 2D learned step (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs the 2D learned step when in regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `physis-surrogate` `three_d` tests; `acceptance.rs` surrogate fallback tests |
 | Inflow/outflow flow boundaries in the CLI | `FlowBc::Inflow`/`FlowBc::Outflow`, `FlowBounds::inflow_outflow()` (2D, homogeneous Dirichlet pressure outlet) and `FlowBounds3D::inflow_outflow()` (3D, outlet flux balance) are validated by the Poiseuille channel tests | The 2D and 3D CLI flow configurations build no-slip bounds for the hot-sphere examples; no module syntax or CLI flag selects an open boundary | `rg -n "inflow_outflow" crates/physis-cli/src` → no matches; `inflow_outflow_channel.rs` and `flow3d_inflow.rs` |
 | MPM resampling in the CLI | `physis-mpm` has `resample`/`ResampleConfig` and 2D/3D resampling validations (mass exact, energy neutral) | `Config::Mpm` never calls resampling and the CLI has no resampling flag or module setting | `rg -n "resample" crates/physis-cli/src` → no matches; `resample3d.rs` |
-| Reaction GPU host steps | `physis-gpu` runs the 2D zero-velocity diffusion step at ≥ 65,536 cells; the capillary wall exchange, implicit Michaelis–Menten uptake and conservation ledger stay on the host | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the device diffusion route pays one host readback per step for the uptake and ledger; the 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
+| Reaction GPU fixed-concentration wall and 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, capillary wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
 | Coupled momentum prediction on GPU | `physis-gpu` has the coupled thermal kernels and the device 2D pressure projection; the CLI runs momentum prediction and Brinkman penalization on the host | `gpu::DeviceFlow` calls `IncompressibleFlow::predict_velocity` on the host, then `PressureProjection` on the device at ≥ 65,536 cells and the host solve below | `rg -n Brinkman crates/physis-gpu/src` → no matches; a `--grid 256 --backend gpu` run prints `note: the coupled pressure projection runs on the device`, while `--grid 80` prints the host note |
 | 3D momentum prediction on GPU | `physis-gpu` has `DsTransportSolver3D`, `PressureProjection3D` with the geometric V-cycle, and device-resident projected velocity; the CLI's 3D thermal step advects with the projected staggered faces through `new_coupled_with_velocity`; a 3D momentum law lowers to `Config::Flow3D` | 3D momentum prediction and Brinkman penalization stay on the host; the device projection and coupled thermal advection–diffusion run at ≥ 32,768 cells | `gpu::execute_coupled_3d`; `acceptance.rs::a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal`; a `--grid 32 --backend gpu` run prints the device-projection and coupled-thermal note, while below the threshold the host note |
 | Upscaling and zoom in the CLI | `physis-scale` 2D/3D upscaling, bounds, zoom and unsteady zoom runtime | No CLI flag reaches tensors or patches; `physis run` has no renormalised mode | `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests; `rg -n "physis_scale" crates/physis-cli/src` → no matches |
@@ -1162,7 +1165,7 @@ steps one uniform grid.
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys --backend cpu` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Reaction diffusion threshold | 65,536 cells (256×256); 961 cells prints the host note | `DEVICE_DIFFUSION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run examples/tissue_oxygen_2d.phys --backend gpu` |
-| Reaction GPU result at 256² | 196,738 warm-up + 11,651 steps, 1.32× faster (495 s GPU vs 655 s CPU, release), depth/supplied/consumed agree to 1.5e-8 relative | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu`; timing-dependent |
+| Reaction GPU result at 256² | 196,864 warm-up + 11,651 steps, 8.8 s GPU vs 977 s CPU in this run (≈111× under concurrent load; the earlier clean 655 s reference gives ≈74×), mean O₂/depth/consumed agree to 1.6e-8/7.2e-9/2.6e-8 relative | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu`; timing-dependent |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
 | Double-single overhead | 1.30–1.56× the `f32` throughput at about `1e-13` accuracy | ADR 0009 |
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |

@@ -43,11 +43,11 @@ The short version of the current state:
   path and, at 32,768 cells or more, the 3D coupled path. A coupled 2D run also
   puts the pressure projection on the device at 65,536 cells or more and keeps
   it on the host below, stating which in a note. A 2D reaction run puts its
-  diffusion step on the device at 65,536 cells or more and keeps it on the host
-  below with a note; the capillary wall exchange, Michaelis–Menten uptake and
-  conservation ledger stay on the host with one readback per step. Momentum
-  prediction and Brinkman penalization stay on the CPU, and the 3D spatial
-  reaction solver has no GPU path. The reaction kinetics, spatial SSA and
+  diffusion step, capillary wall exchange, Michaelis–Menten uptake and
+  conservation accumulators on the device at 65,536 cells or more and keeps
+  them on the host below with a note; the device field is read back only at
+  census. Momentum prediction and Brinkman penalization stay on the CPU, and
+  the 3D spatial reaction solver has no GPU path. The reaction kinetics, spatial SSA and
   bridge in `physis-reaction` are implemented and tested; `physis run` uses the
   Michaelis–Menten network and integrates the declared finite-permeability wall
   (an undeclared permeability is the fixed-concentration `p → ∞` limit).
@@ -1024,12 +1024,10 @@ cover.
   at 256² and 45× faster at 512², and the device projection is 5.4× (47×)
   faster than the mixed path there. Momentum prediction and Brinkman
   penalization stay on the CPU. A 2D reaction run puts its zero-velocity
-  diffusion step on the device at 65,536 cells or more and keeps it on the host
-  below with a note; the capillary wall exchange, implicit Michaelis–Menten
-  uptake and conservation ledger stay on the host with one readback per step,
-  and a fixed-concentration wall stays entirely on the host. At 256² the device
-  run is 1.32× faster than the CPU reference (495 s against 655 s) and agrees
-  to `1.5e-8` relative. The 3D conduction thermal step also runs on the device
+  diffusion step, capillary wall exchange, implicit Michaelis–Menten uptake
+  and conservation accumulators on the device at 65,536 cells or more and
+  keeps them on the host below with a note; the device field is read back only
+  at census, and a fixed-concentration wall stays entirely on the host. The 3D conduction thermal step also runs on the device
   at 65,536 cells or more, agreeing with the CPU sphere mean to `4.8e-15`
   relative with a `3.9e-16` relative energy drift; the 3D coupled flow path
   uses the device projection and thermal diffusion at 32,768 cells or more and

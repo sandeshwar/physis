@@ -24,10 +24,10 @@ when the grid has at least 65,536 cells (256×256). Below that threshold the
 projection stays on the host and the run prints a note. The 3D coupled path
 uses the device pressure projection and coupled thermal advection–diffusion at
 32,768 cells or more (32³) and stays on the host below with a note. A
-reaction–diffusion run puts its diffusion step on the device at 65,536 cells or
-more and keeps it on the host below with a note; the capillary wall exchange,
-Michaelis–Menten uptake and conservation ledger stay on the host with one
-readback per step.
+reaction–diffusion run puts its diffusion step, capillary wall exchange,
+Michaelis–Menten uptake and conservation accumulators on the device at 65,536
+cells or more and keeps them on the host below with a note; the field is read
+back only at census.
 The 3D tissue module instead runs on the spatial 3D compartment solver (SSA),
 which is CPU-only. Momentum prediction and Brinkman penalization remain host
 steps either way. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`)
@@ -91,12 +91,13 @@ water mean temperature: 293.1517366517635 K
   simulated seconds after 3942 steady-state warm-up steps, with
   `1.4942020171648122e-9 mol` of O₂ supplied through the capillary wall and
   `1.4942019373283121e-9 mol` consumed by respiration. At 961 cells
-  `--backend gpu` keeps diffusion on the host and says so in a note; from
-  65,536 cells the diffusion step moves to the device while the wall exchange,
-  Michaelis–Menten uptake and ledger stay on the host. At 256², selected with
-  `--grid 256`, the device run is 1.32× faster than the CPU reference (495 s
-  against 655 s over the full tissue horizon) and agrees with it to `1.5e-8`
-  relative in penetration depth and in supplied and consumed O₂.
+  `--backend gpu` keeps the reaction step on the host and says so in a note;
+  from 65,536 cells the diffusion, wall exchange, Michaelis–Menten uptake and
+  ledger all run on the device and the field is read back only at census. At
+  256², selected with `--grid 256`, the device run takes 8.8 s against the CPU
+  reference (≈111× in a run where the CPU shared the machine; the clean 655 s
+  baseline gives ≈74×) and agrees with it to `2.6e-8` relative in consumed O₂
+  and `1.6e-8` in mean tissue O₂.
 - `physis run examples/tissue_oxygen_3d.phys --backend cpu` runs the 3D
   reaction–diffusion path on the spatial 3D compartment solver: a 16×8×8 grid
   in 202 steps over 5.0 simulated seconds after 555 steady-state warm-up
@@ -351,10 +352,10 @@ steps the adaptive brick path. The GPU runs the thermal step for the 2D
 conduction-only and coupled paths, for the 3D conduction path, and for the 3D
 coupled path at 32,768 cells or more; a coupled 2D GPU run also projects
 pressure on the device at 65,536 cells or more and keeps it on the host below,
-saying which in a note. A 2D reaction run puts its diffusion step on the
-device at 65,536 cells or more, keeps it on the host below with a note, and
-always keeps the capillary wall exchange, Michaelis–Menten uptake and
-conservation ledger on the host (one readback per step). Momentum prediction
+saying which in a note. A 2D reaction run puts its diffusion step, capillary wall exchange,
+Michaelis–Menten uptake and conservation accumulators on the device at 65,536
+cells or more, keeps them on the host below with a note, and reads the field
+back only at census. Momentum prediction
 and Brinkman penalization stay on the host. The 3D coupled path puts its
 projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps it on the host below with a note; the 3D

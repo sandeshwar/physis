@@ -131,9 +131,11 @@ thermal CPU run is the 9.14 s documented one.
 
 The reaction GPU route is measured separately at 256² in release, since the
 stage table only exercises the 31×31 host path. With `--grid 256` the device
-run takes 494.97 s against 654.57 s for the CPU reference (196,738 warm-up +
-11,651 steps each), 1.32× faster; penetration depth, supplied and consumed O₂
-agree to `1.5e-8` relative. That pair is not a fresh-build stage.
+run takes 8.81 s against 977.45 s for the CPU reference (196,864 and 196,738
+warm-up steps plus 11,651 accounting steps, release), ≈111× faster; the CPU
+run shared the machine with other worktree jobs, and against the earlier clean
+654.57 s CPU timing the speedup is ≈74×. Mean tissue O₂, penetration depth and
+consumed O₂ agree to `2.6e-8` relative. That pair is not a fresh-build stage.
 
 ### Output checked by the run
 
