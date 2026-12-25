@@ -114,4 +114,6 @@
 mod solver;
 
 pub use crate::spatial::{Diffusivity, SpatialRunReport, SpatialStep};
-pub use solver::{SpatialError3, SpatialGrid3, SpatialSsa3, WallSide3};
+pub use solver::{
+    EdgeDiffuser, EdgeDiffusion, SpatialError3, SpatialGrid3, SpatialSsa3, WallSide3,
+};

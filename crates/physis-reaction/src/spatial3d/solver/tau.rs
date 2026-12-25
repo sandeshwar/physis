@@ -343,6 +343,7 @@ impl SpatialSsa3 {
                         &mut wall_inflow,
                         &mut wall_outflow,
                         &mut continuum_touched,
+                        None::<&mut dyn EdgeDiffuser>,
                     )?;
                 }
                 accepted = true;

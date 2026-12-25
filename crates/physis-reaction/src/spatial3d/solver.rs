@@ -347,6 +347,8 @@ pub enum SpatialError3 {
         /// Smallest leap attempted.
         tau: f64,
     },
+    /// A caller-supplied diffusion backend rejected the step.
+    DiffusionBackend(String),
 }
 
 impl std::fmt::Display for SpatialError3 {
@@ -381,6 +383,7 @@ impl std::fmt::Display for SpatialError3 {
             Self::LeapRejected { time, tau } => {
                 write!(f, "tau-leap rejected at t={time} down to tau={tau:e}")
             }
+            Self::DiffusionBackend(why) => write!(f, "diffusion backend failed: {why}"),
         }
     }
 }
@@ -397,6 +400,59 @@ impl From<physis_space::SpaceError3> for SpatialError3 {
     fn from(err: physis_space::SpaceError3) -> Self {
         Self::Space(err)
     }
+}
+
+/// A caller-supplied implementation of the continuum edge diffusion.
+///
+/// [`SpatialSsa3::step_with_diffuser`] invokes the backend once per step
+/// instead of running the residual-carrying rounded edge flux on the host, so
+/// a device kernel can take over the diffusion part while the continuum
+/// reactions, the permeable wall, and the stochastic event loop stay on the
+/// host.
+pub trait EdgeDiffuser {
+    /// Advances the diffusive edge fluxes carried by `view`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend rejects the step.
+    fn diffuse(&mut self, view: &mut EdgeDiffusion<'_>) -> Result<(), SpatialError3>;
+}
+
+/// The per-slot continuum state supplied to an [`EdgeDiffuser`].
+///
+/// Slots are the solver's sparse cells in insertion order (all seeded cells
+/// plus their one-cell halo). `counts` is slot-major
+/// `[slot * species + kind]`, and `residuals` carries the fractional flux of
+/// the three positive axes, `[(slot * 3 + axis) * species + kind]`. The solver
+/// packs these views out of its slots before the call and unpacks the updated
+/// values afterwards, so an implementation does not need to know the solver's
+/// internal layout.
+pub struct EdgeDiffusion<'a> {
+    /// Number of allocated slots, including halos.
+    pub slots: usize,
+    /// Species in the network.
+    pub species: usize,
+    /// Cell spacing `h`, metres.
+    pub spacing: f64,
+    /// Face area `h²`, square metres.
+    pub area: f64,
+    /// Time step, seconds.
+    pub dt: f64,
+    /// Slot-major molecule counts, `[slot * species + kind]`.
+    pub counts: &'a mut [u64],
+    /// Slot-major carried fluxes for the positive `x`, `y` and `z` faces.
+    pub residuals: &'a mut [f64],
+    /// Whether a slot is a pinned reservoir.
+    pub pinned: &'a [bool],
+    /// Whether a slot stays on the stochastic side of the hybrid threshold.
+    pub stochastic: &'a [bool],
+    /// Neighbour slot for each direction (`+x, -x, +y, -y, +z, -z`),
+    /// `[slot * 6 + dir]`; `u32::MAX` when the neighbour has no slot.
+    pub neighbours: &'a [u32],
+    /// Per-species diffusivity, `m²/s`.
+    pub diffusivities: &'a [f64],
+    /// Slots whose counts changed, to have their propensities refreshed.
+    pub touched: &'a mut Vec<usize>,
 }
 
 /// One occupied or halo cell.
@@ -748,6 +804,25 @@ impl SpatialSsa3 {
 
     /// Advances one step of size `dt` and reports what happened.
     pub fn step(&mut self, dt: f64) -> Result<SpatialStep, SpatialError3> {
+        self.step_with_diffuser::<dyn EdgeDiffuser>(dt, None)
+    }
+
+    /// Runs one reaction step, delegating the continuum edge diffusion to
+    /// `diffuser` when one is supplied.
+    ///
+    /// The continuum reactions, the permeable wall, the stochastic event loop
+    /// and the integer ledger are unchanged; only the residual-carrying edge
+    /// flux of [`Self::advance_continuum`] is handed to the backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the solver rejects the step or the backend
+    /// fails.
+    pub fn step_with_diffuser<D: EdgeDiffuser + ?Sized>(
+        &mut self,
+        dt: f64,
+        diffuser: Option<&mut D>,
+    ) -> Result<SpatialStep, SpatialError3> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(SpatialError3::InvalidTime(dt));
         }
@@ -795,6 +870,7 @@ impl SpatialSsa3 {
                 &mut wall_inflow,
                 &mut wall_outflow,
                 &mut touched,
+                diffuser,
             )?;
             touched.sort_unstable();
             touched.dedup();
@@ -881,6 +957,21 @@ impl SpatialSsa3 {
 
     /// Advances to `t_end` in steps no larger than `dt`.
     pub fn run(&mut self, t_end: f64, dt: f64) -> Result<SpatialRunReport, SpatialError3> {
+        self.run_with_diffuser::<dyn EdgeDiffuser>(t_end, dt, None)
+    }
+
+    /// Advances to `t_end` in steps no larger than `dt`, delegating the
+    /// continuum edge diffusion to `diffuser` when one is supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the solver or the backend rejects a step.
+    pub fn run_with_diffuser<D: EdgeDiffuser + ?Sized>(
+        &mut self,
+        t_end: f64,
+        dt: f64,
+        mut diffuser: Option<&mut D>,
+    ) -> Result<SpatialRunReport, SpatialError3> {
         if !(t_end.is_finite() && t_end > self.time) {
             return Err(SpatialError3::InvalidTime(t_end));
         }
@@ -888,7 +979,7 @@ impl SpatialSsa3 {
         let mut steps = Vec::new();
         while self.time < t_end {
             let step = dt.min(t_end - self.time);
-            steps.push(self.step(step)?);
+            steps.push(self.step_with_diffuser(step, diffuser.as_deref_mut())?);
         }
         Ok(SpatialRunReport {
             steps,
@@ -1157,13 +1248,14 @@ impl SpatialSsa3 {
 
     /// Deterministic update of the continuum cells, of every edge that touches
     /// one, and of the wall on a continuum boundary cell.
-    fn advance_continuum(
+    fn advance_continuum<D: EdgeDiffuser + ?Sized>(
         &mut self,
         dt: f64,
         firings: &mut [u64],
         wall_inflow: &mut [u64],
         wall_outflow: &mut [u64],
         touched: &mut Vec<usize>,
+        diffuser: Option<&mut D>,
     ) -> Result<(), SpatialError3> {
         let species = self.net.species_count();
         let reactions = self.net.reactions().len();
@@ -1258,63 +1350,133 @@ impl SpatialSsa3 {
         // apply the same diffusive transfer twice.
         let spacing = self.grid.spacing();
         let area = self.grid.face_area();
-        for slot in 0..self.slots.len() {
-            for axis in POSITIVE_AXES {
-                let Some(target) = self.neighbours[slot][axis] else {
-                    continue;
-                };
-                let left_pinned = self.slots[slot].pinned;
-                let right_pinned = self.slots[target].pinned;
-                if (left_pinned && right_pinned)
-                    || (self.stochastic[slot] && self.stochastic[target])
-                {
-                    continue;
-                }
-                for kind in 0..species {
-                    let source = self.slots[slot].counts[kind];
-                    let sink = self.slots[target].counts[kind];
-                    if source == 0 && sink == 0 {
+        if let Some(backend) = diffuser {
+            self.diffuse_edges_with(backend, dt, spacing, area, touched)?;
+        } else {
+            for slot in 0..self.slots.len() {
+                for axis in POSITIVE_AXES {
+                    let Some(target) = self.neighbours[slot][axis] else {
+                        continue;
+                    };
+                    let left_pinned = self.slots[slot].pinned;
+                    let right_pinned = self.slots[target].pinned;
+                    if (left_pinned && right_pinned)
+                        || (self.stochastic[slot] && self.stochastic[target])
+                    {
                         continue;
                     }
-                    let left = source as f64 / volume;
-                    let right = sink as f64 / volume;
-                    let flux = self.diffusivities[kind] * (left - right) / spacing;
-                    let residual = &mut self.edge_residual[(slot * 6 + axis) * species + kind];
-                    *residual += flux * area * dt;
-                    let mut moved = residual.trunc();
-                    if moved > 0.0 {
-                        moved = moved.min(source as f64);
-                    } else if moved < 0.0 {
-                        moved = -(-moved).min(sink as f64);
+                    for kind in 0..species {
+                        let source = self.slots[slot].counts[kind];
+                        let sink = self.slots[target].counts[kind];
+                        if source == 0 && sink == 0 {
+                            continue;
+                        }
+                        let left = source as f64 / volume;
+                        let right = sink as f64 / volume;
+                        let flux = self.diffusivities[kind] * (left - right) / spacing;
+                        let residual = &mut self.edge_residual[(slot * 6 + axis) * species + kind];
+                        *residual += flux * area * dt;
+                        let mut moved = residual.trunc();
+                        if moved > 0.0 {
+                            moved = moved.min(source as f64);
+                        } else if moved < 0.0 {
+                            moved = -(-moved).min(sink as f64);
+                        }
+                        *residual -= moved;
+                        let moved = moved as i64;
+                        if moved == 0 {
+                            continue;
+                        }
+                        let amount = moved.unsigned_abs();
+                        if moved > 0 {
+                            if !left_pinned {
+                                self.slots[slot].counts[kind] -= amount;
+                            }
+                            if !right_pinned {
+                                self.slots[target].counts[kind] += amount;
+                            }
+                        } else {
+                            if !right_pinned {
+                                self.slots[target].counts[kind] -= amount;
+                            }
+                            if !left_pinned {
+                                self.slots[slot].counts[kind] += amount;
+                            }
+                        }
+                        touched.push(slot);
+                        touched.push(target);
                     }
-                    *residual -= moved;
-                    let moved = moved as i64;
-                    if moved == 0 {
-                        continue;
-                    }
-                    let amount = moved.unsigned_abs();
-                    if moved > 0 {
-                        if !left_pinned {
-                            self.slots[slot].counts[kind] -= amount;
-                        }
-                        if !right_pinned {
-                            self.slots[target].counts[kind] += amount;
-                        }
-                    } else {
-                        if !right_pinned {
-                            self.slots[target].counts[kind] -= amount;
-                        }
-                        if !left_pinned {
-                            self.slots[slot].counts[kind] += amount;
-                        }
-                    }
-                    touched.push(slot);
-                    touched.push(target);
                 }
             }
         }
         for state in &mut self.slots {
             state.total = state.counts.iter().sum();
+        }
+        Ok(())
+    }
+
+    /// Packs the slot graph into flat views, hands the edge diffusion to
+    /// `backend`, and unpacks the updated counts and residuals.
+    fn diffuse_edges_with<D: EdgeDiffuser + ?Sized>(
+        &mut self,
+        backend: &mut D,
+        dt: f64,
+        spacing: f64,
+        area: f64,
+        touched: &mut Vec<usize>,
+    ) -> Result<(), SpatialError3> {
+        let species = self.net.species_count();
+        let slots = self.slots.len();
+        let mut counts = vec![0_u64; slots * species];
+        for (slot, state) in self.slots.iter().enumerate() {
+            counts[slot * species..(slot + 1) * species].copy_from_slice(&state.counts);
+        }
+        let mut residuals = vec![0.0_f64; slots * 3 * species];
+        for slot in 0..slots {
+            for (axis, dir) in POSITIVE_AXES.into_iter().enumerate() {
+                let from = (slot * 6 + dir) * species;
+                let to = (slot * 3 + axis) * species;
+                residuals[to..to + species]
+                    .copy_from_slice(&self.edge_residual[from..from + species]);
+            }
+        }
+        let pinned: Vec<bool> = self.slots.iter().map(|state| state.pinned).collect();
+        let neighbours: Vec<u32> = self
+            .neighbours
+            .iter()
+            .flatten()
+            .map(|slot| match slot {
+                Some(slot) => u32::try_from(*slot).unwrap_or(u32::MAX),
+                None => u32::MAX,
+            })
+            .collect();
+        let mut view = EdgeDiffusion {
+            slots,
+            species,
+            spacing,
+            area,
+            dt,
+            counts: &mut counts,
+            residuals: &mut residuals,
+            pinned: &pinned,
+            stochastic: &self.stochastic,
+            neighbours: &neighbours,
+            diffusivities: &self.diffusivities,
+            touched,
+        };
+        backend.diffuse(&mut view)?;
+        for (slot, state) in self.slots.iter_mut().enumerate() {
+            let range = slot * species..(slot + 1) * species;
+            state.counts.copy_from_slice(&counts[range]);
+            state.total = state.counts.iter().sum();
+        }
+        for slot in 0..slots {
+            for (axis, dir) in POSITIVE_AXES.into_iter().enumerate() {
+                let from = (slot * 3 + axis) * species;
+                let to = (slot * 6 + dir) * species;
+                self.edge_residual[to..to + species]
+                    .copy_from_slice(&residuals[from..from + species]);
+            }
         }
         Ok(())
     }
@@ -1486,5 +1648,88 @@ mod tests {
             (a - analytic).abs() / analytic < 0.01,
             "continuum A={a} analytic={analytic}"
         );
+    }
+
+    /// A host gather implementation of the same residual-carrying flux, the
+    /// shape of the device kernel.
+    struct GatherDiffuser;
+
+    impl EdgeDiffuser for GatherDiffuser {
+        fn diffuse(&mut self, view: &mut EdgeDiffusion<'_>) -> Result<(), SpatialError3> {
+            let species = view.species;
+            let slots = view.slots;
+            let scale = view.dt / (view.spacing * view.spacing);
+            let alpha: Vec<f64> = view
+                .diffusivities
+                .iter()
+                .map(|diffusivity| diffusivity * scale)
+                .collect();
+            let mut moved = vec![0_i64; slots * 3 * species];
+            let old = view.counts.to_vec();
+            for slot in 0..slots {
+                for axis in 0..3 {
+                    let neighbour = view.neighbours[slot * 6 + axis * 2];
+                    if neighbour == u32::MAX {
+                        continue;
+                    }
+                    let neighbour = neighbour as usize;
+                    if (view.pinned[slot] && view.pinned[neighbour])
+                        || (view.stochastic[slot] && view.stochastic[neighbour])
+                    {
+                        continue;
+                    }
+                    for kind in 0..species {
+                        let residual = &mut view.residuals[(slot * 3 + axis) * species + kind];
+                        *residual += alpha[kind]
+                            * (old[slot * species + kind] as f64
+                                - old[neighbour * species + kind] as f64);
+                        let whole = residual.trunc();
+                        *residual -= whole;
+                        moved[(slot * 3 + axis) * species + kind] = whole as i64;
+                    }
+                }
+            }
+            for slot in 0..slots {
+                if view.pinned[slot] {
+                    continue;
+                }
+                for kind in 0..species {
+                    let mut count = i128::from(old[slot * species + kind]);
+                    for axis in 0..3 {
+                        count -= i128::from(moved[(slot * 3 + axis) * species + kind]);
+                        let neighbour = view.neighbours[slot * 6 + axis * 2 + 1];
+                        if neighbour != u32::MAX {
+                            count += i128::from(
+                                moved[((neighbour as usize) * 3 + axis) * species + kind],
+                            );
+                        }
+                    }
+                    view.counts[slot * species + kind] = count.max(0) as u64;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_custom_diffuser_advances_the_continuum_diffusion_step() {
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = SpatialGrid3::uniform(3, 1, 1, 1.0, 0.5).unwrap();
+        let mut host = SpatialSsa3::with_threshold(net.clone(), grid.clone(), 1, 1).unwrap();
+        let mut device = SpatialSsa3::with_threshold(net, grid, 1, 1).unwrap();
+        for solver in [&mut host, &mut device] {
+            solver.seed(Cell3::new(0, 0, 0), &[100]).unwrap();
+        }
+        let host_step = host.step(0.1).unwrap();
+        let device_step = device
+            .step_with_diffuser(0.1, Some(&mut GatherDiffuser))
+            .unwrap();
+        assert_eq!(host_step.totals_before, device_step.totals_before);
+        assert_eq!(host_step.totals_after, device_step.totals_after);
+        assert_eq!(
+            device.counts(Cell3::new(1, 0, 0)).unwrap()[0],
+            host.counts(Cell3::new(1, 0, 0)).unwrap()[0]
+        );
+        assert!(device.counts(Cell3::new(0, 0, 0)).unwrap()[0] < 100);
     }
 }
