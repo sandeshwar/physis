@@ -431,3 +431,295 @@ fn upscale_3d_rejects_unsupported_inputs() {
         stderr(&flow)
     );
 }
+
+/// A small 3D conduction module whose hot sphere sits off-centre so the
+/// 2x2x2 coarse grid carries a macro gradient and the runtime spawns patches.
+const CONDUCTION_3D_OFFSET: &str = r"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 2mm..10cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 25<cm>), pos: (0.25, 0.25, 0.25)<m>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+";
+
+#[test]
+fn zoom_runtime_2d_reports_rounds_steps_retired_and_l2() {
+    let output = run_conduction(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "64",
+        "--steps",
+        "4",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--zoom-runtime must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("backend: cpu (upscale runtime)"), "{text}");
+    assert!(text.contains("upscale ratio: 8"), "{text}");
+    assert!(text.contains("coarse grid: 8 x 8 cells"), "{text}");
+    assert_eq!(value_after(&text, "zoom steps:"), 4.0);
+    let rounds = value_after(&text, "zoom rounds:");
+    assert!(rounds >= 4.0, "each step takes at least one round:\n{text}");
+    let created = value_after(&text, "zoom created:") as usize;
+    let retired = value_after(&text, "zoom retired:") as usize;
+    assert!(created > 0, "the hot sphere must spawn patches:\n{text}");
+    assert!(retired > 0, "the run must retire some patches:\n{text}");
+    let coarse = value_after(&text, "L2 error (coarse):");
+    let zoomed = value_after(&text, "L2 error (zoomed):");
+    assert!(
+        coarse.is_finite() && coarse >= 0.0,
+        "coarse L2 error {coarse} is not finite"
+    );
+    assert!(
+        zoomed.is_finite() && zoomed >= 0.0,
+        "zoomed L2 error {zoomed} is not finite"
+    );
+}
+
+#[test]
+fn zoom_runtime_2d_json_matches_the_text_report() {
+    let text_output = run_conduction(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "64",
+        "--steps",
+        "4",
+    ]);
+    let json_output = run_conduction(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "64",
+        "--steps",
+        "4",
+        "--json",
+    ]);
+    assert_eq!(
+        text_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&text_output)
+    );
+    assert_eq!(
+        json_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&json_output)
+    );
+    let text = stdout(&text_output);
+    let body = stdout(&json_output);
+
+    assert!(
+        body.contains("\"backend\": \"cpu (upscale runtime)\""),
+        "{body}"
+    );
+    assert_eq!(json_number(&body, "upscale_ratio"), 8.0);
+    assert_eq!(
+        json_number(&body, "steps"),
+        value_after(&text, "zoom steps:")
+    );
+    assert_eq!(
+        json_number(&body, "rounds"),
+        value_after(&text, "zoom rounds:")
+    );
+    assert_eq!(
+        json_number(&body, "retired"),
+        value_after(&text, "zoom retired:")
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_coarse"),
+        value_after(&text, "L2 error (coarse):")
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_zoomed"),
+        value_after(&text, "L2 error (zoomed):")
+    );
+}
+
+#[test]
+fn zoom_runtime_3d_reports_rounds_steps_retired_and_l2() {
+    let module = TempPhys::new(CONDUCTION_3D_OFFSET);
+    let output = module.run_with(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "16",
+        "--steps",
+        "3",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--zoom-runtime must succeed on the 3D conduction path:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("grid: 16 x 16 x 16 cells"), "{text}");
+    assert!(text.contains("backend: cpu (upscale runtime)"), "{text}");
+    assert!(text.contains("coarse grid: 2 x 2 x 2 cells"), "{text}");
+    assert_eq!(value_after(&text, "zoom steps:"), 3.0);
+    let rounds = value_after(&text, "zoom rounds:");
+    assert!(rounds >= 3.0, "each step takes at least one round:\n{text}");
+    let created = value_after(&text, "zoom created:") as usize;
+    assert!(created > 0, "the hot sphere must spawn patches:\n{text}");
+    let coarse = value_after(&text, "L2 error (coarse):");
+    let zoomed = value_after(&text, "L2 error (zoomed):");
+    assert!(
+        coarse.is_finite() && coarse >= 0.0,
+        "coarse L2 error {coarse} is not finite"
+    );
+    assert!(
+        zoomed.is_finite() && zoomed >= 0.0,
+        "zoomed L2 error {zoomed} is not finite"
+    );
+}
+
+#[test]
+fn zoom_runtime_3d_json_matches_the_text_report() {
+    let module = TempPhys::new(CONDUCTION_3D_OFFSET);
+    let text_output = module.run_with(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "16",
+        "--steps",
+        "3",
+    ]);
+    let json_output = module.run_with(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "16",
+        "--steps",
+        "3",
+        "--json",
+    ]);
+    assert_eq!(
+        text_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&text_output)
+    );
+    assert_eq!(
+        json_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&json_output)
+    );
+    let text = stdout(&text_output);
+    let body = stdout(&json_output);
+
+    assert!(
+        body.contains("\"coarse_grid\": {\"nx\": 2, \"ny\": 2, \"nz\": 2}"),
+        "{body}"
+    );
+    assert_eq!(
+        json_number(&body, "steps"),
+        value_after(&text, "zoom steps:")
+    );
+    assert_eq!(
+        json_number(&body, "rounds"),
+        value_after(&text, "zoom rounds:")
+    );
+    assert_eq!(
+        json_number(&body, "created"),
+        value_after(&text, "zoom created:")
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_coarse"),
+        value_after(&text, "L2 error (coarse):")
+    );
+    assert_eq!(
+        json_number(&body, "l2_error_zoomed"),
+        value_after(&text, "L2 error (zoomed):")
+    );
+}
+
+#[test]
+fn zoom_runtime_rejects_unsupported_inputs() {
+    let coupled = example("hot_sphere_2d.phys");
+    let flow = physis(&[
+        "run",
+        coupled.to_str().expect("utf-8 path"),
+        "--grid",
+        "32",
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+    ]);
+    assert_eq!(flow.status.code(), Some(2), "{}", stderr(&flow));
+    assert!(
+        stderr(&flow)
+            .contains("--zoom-runtime only supports the 2D and 3D conduction thermal paths"),
+        "{}",
+        stderr(&flow)
+    );
+
+    let missing = run_conduction(&["--zoom-runtime"]);
+    assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+
+    let ratio = run_conduction(&["--upscale", "4", "--zoom-runtime", "--grid", "64"]);
+    assert_eq!(ratio.status.code(), Some(2), "{}", stderr(&ratio));
+    assert!(
+        stderr(&ratio).contains("not one physis-space tile"),
+        "{}",
+        stderr(&ratio)
+    );
+
+    let zero = run_conduction(&[
+        "--upscale",
+        "8",
+        "--zoom-runtime",
+        "--grid",
+        "64",
+        "--steps",
+        "0",
+    ]);
+    assert_eq!(zero.status.code(), Some(2), "{}", stderr(&zero));
+    assert!(
+        stderr(&zero).contains("at least one step"),
+        "{}",
+        stderr(&zero)
+    );
+}

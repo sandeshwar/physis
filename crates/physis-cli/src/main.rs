@@ -64,10 +64,14 @@ enum Command {
         /// `K` fine cells per coarse effective cell
         #[arg(long, value_name = "K", conflicts_with_all = ["amr", "tiles"])]
         upscale: Option<usize>,
-        /// Zoom coarse cells whose steady gradient magnitude exceeds this
-        /// threshold (default: 1.0 in unit-box coordinates)
+        /// Zoom coarse cells whose gradient magnitude exceeds this threshold
+        /// (default: 1.0 in unit-box coordinates)
         #[arg(long, value_name = "GRADIENT", requires = "upscale")]
         zoom_threshold: Option<f64>,
+        /// Run the unsteady upscaling zoom runtime instead of the steady
+        /// comparison, with `--upscale K` as the fine-to-coarse ratio
+        #[arg(long, requires = "upscale")]
+        zoom_runtime: bool,
         /// Run the MPM path (automatic when a `SoftBody` is declared)
         #[arg(long)]
         mpm: bool,
@@ -116,6 +120,7 @@ fn main() -> ExitCode {
             amr_max_level,
             upscale,
             zoom_threshold,
+            zoom_runtime,
             mpm,
             spatial,
             spatial_exact,
@@ -144,6 +149,7 @@ fn main() -> ExitCode {
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
                     upscale: *upscale,
                     zoom_threshold: *zoom_threshold,
+                    zoom_runtime: *zoom_runtime,
                     mpm: *mpm,
                     spatial: *spatial || *spatial_exact || *spatial_tau,
                     spatial_engine: if *spatial_tau {
@@ -174,6 +180,7 @@ struct RunOptions {
     amr_max_level: Option<u8>,
     upscale: Option<usize>,
     zoom_threshold: Option<f64>,
+    zoom_runtime: bool,
     mpm: bool,
     spatial: bool,
     spatial_engine: simulate::SpatialEngine,
@@ -190,6 +197,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         amr_max_level,
         upscale,
         zoom_threshold,
+        zoom_runtime,
         mpm,
         spatial,
         spatial_engine,
@@ -265,6 +273,9 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         if export.requested() {
             eprintln!("error: export flags are not supported with --upscale");
             return 2;
+        }
+        if zoom_runtime {
+            return run_zoom_runtime(&config, ratio, zoom_threshold, steps, json, backend);
         }
         return run_upscale(&config, ratio, zoom_threshold, json, backend);
     }
@@ -831,6 +842,89 @@ fn run_upscale(
         other => {
             eprintln!(
                 "error: --upscale only supports the 2D and 3D conduction thermal paths; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            2
+        }
+    }
+}
+
+/// Runs the unsteady zoom runtime on a lowered 2D or 3D conduction thermal
+/// configuration: patches spawn over `--zoom-threshold`, advance with the
+/// coarse step, retire when they flatten, and both the zoomed and coarse-only
+/// histories are compared with the dense fine reference.
+///
+/// Only the 2D and 3D conduction thermal paths carry a conductivity field to
+/// upscale; every other lowering is rejected with exit code 2.
+fn run_zoom_runtime(
+    config: &lower::Config,
+    ratio: usize,
+    zoom_threshold: Option<f64>,
+    steps: Option<u32>,
+    json: bool,
+    backend: BackendRequest,
+) -> u8 {
+    if backend == BackendRequest::Gpu {
+        eprintln!("note: --zoom-runtime runs on the CPU; the GPU backend is not used");
+    }
+    let options = upscale::RuntimeOptions {
+        ratio,
+        zoom_threshold,
+        steps,
+    };
+    match config {
+        lower::Config::Thermal(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --zoom-runtime runs the unsteady FVM reference; \
+                     the declared surrogate is not used"
+                );
+            }
+            let outcome = match upscale::execute_runtime(thermal, options) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            if json {
+                print!("{}", upscale::runtime_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    upscale::RuntimeReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        lower::Config::Thermal3D(thermal) => {
+            let outcome = match upscale::execute_runtime_3d(thermal, options) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            if json {
+                print!("{}", upscale::runtime_3d_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    upscale::Runtime3DReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!(
+                "error: --zoom-runtime only supports the 2D and 3D conduction thermal paths; \
                  this module lowers to {}",
                 config_kind(other)
             );
