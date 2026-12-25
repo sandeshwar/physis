@@ -41,7 +41,7 @@ use physis_discir::{
 };
 use physis_mpm::damage::{FractureParams, Grips};
 use physis_mpm::plasticity::J2Plasticity;
-use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, Walls, block};
+use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, ResampleConfig, Walls, block};
 use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
@@ -208,8 +208,12 @@ pub struct MpmCase {
     pub model: MpmModel,
     /// Material points filling the declared shape.
     pub particles: Vec<Particle>,
+    /// Material-point spacing declared by the body (m).
+    pub spacing: f64,
     /// Gravity, initial velocity, scheme and walls for the run.
     pub config: MpmRunConfig,
+    /// Particle resampling, when the body declares `max_stretch`.
+    pub resample: Option<ResampleConfig>,
     /// Prescribed end-layer velocities for a loaded plastic or damaging body.
     pub grips: Option<Grips>,
     /// Loading and axial-reporting axis, when `grips` is set.
@@ -779,6 +783,20 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             "the material-point spacing must be positive",
         ));
     }
+    let max_stretch = match body_property(body, "max_stretch") {
+        Some(expr) => {
+            let ratio = dimensionless_in(expr, &body.name, "`max_stretch`")?;
+            if !(ratio.is_finite() && ratio > 1.0) {
+                return Err(LowerError::new(
+                    &body.name,
+                    "`max_stretch` must be a finite ratio greater than 1: it bounds the current \
+                     particle axis in multiples of the material-point spacing",
+                ));
+            }
+            Some(ratio)
+        }
+        None => None,
+    };
     let mut particles = block(low, high, spacing, density).map_err(|error| {
         LowerError::new(
             &body.name,
@@ -887,6 +905,33 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
                 ));
             }
             Some(lower_mpm_fluid(expr, &materials, &body.name, body_volume)?)
+        }
+        None => None,
+    };
+
+    let resample = match max_stretch {
+        Some(ratio) => {
+            if model != MpmModel::Elastic || fluid.is_some() {
+                return Err(LowerError::new(
+                    &body.name,
+                    "`max_stretch` resampling is only supported for an elastic `SoftBody` without \
+                     fluid coupling yet (it cannot be combined with J2 plasticity, scalar damage \
+                     or `fluid`)",
+                ));
+            }
+            let resolution = ratio * spacing;
+            let config = ResampleConfig::new(resolution).map_err(|error| {
+                LowerError::new(
+                    &body.name,
+                    format!("cannot configure `max_stretch` resampling: {error}"),
+                )
+            })?;
+            notes.push(format!(
+                "resampling: particles split when their current axis (V0)^(1/3) λ_max(F) exceeds \
+                 {ratio}× spacing = {resolution:e} m (up to {} split levels, {} particle cap)",
+                config.max_split_depth, config.max_particles
+            ));
+            Some(config)
         }
         None => None,
     };
@@ -1086,7 +1131,9 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         material: elasticity,
         model,
         particles,
+        spacing,
         config,
+        resample,
         grips,
         load_axis,
         duration,

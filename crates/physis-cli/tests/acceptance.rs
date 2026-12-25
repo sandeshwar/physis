@@ -3419,6 +3419,131 @@ solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
     );
 }
 
+/// An elastic block that declares `max_stretch`. Falling under gravity is a
+/// rigid translation, so the bound is reported with zero splits here; the
+/// splitting path itself is exercised by the in-crate stretched-bar fixture.
+const MPM_RESAMPLED_BLOCK: &str = r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+
+material Rubber {
+    rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3
+}
+
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>,
+    gravity: (0.0, 0.0, -9.81)<m/s^2>,
+    max_stretch: 1.25
+}
+
+solve Fall for 0.05<s> {
+    timestep : local_cfl(max_courant: 0.1)
+}
+"#;
+
+#[test]
+fn mpm_max_stretch_lowers_and_reports_resampling() {
+    let fixture = TempPhys::new(MPM_RESAMPLED_BLOCK);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the resampled soft-body run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("resampling threshold: 1.25 x spacing (0.025 m)"),
+        "the report states the resampling threshold in units of spacing:\n{report}"
+    );
+    assert!(
+        value_after(&report, "resampling stretch bound:") <= 1.25 + 1e-12,
+        "the largest particle axis must stay under the threshold:\n{report}"
+    );
+    assert!(
+        report.contains("resampling mass exact: true"),
+        "the resampling passes must conserve mass exactly:\n{report}"
+    );
+    let drift = relative_after(&report, "mass drift:");
+    assert!(
+        drift < 1e-12,
+        "relative mass drift {drift:e} must stay at machine precision\n{report}"
+    );
+    assert!(
+        stderr(&output).contains("resampling: particles split when their current axis"),
+        "the lowering notes describe resampling:\n{}",
+        stderr(&output)
+    );
+
+    let json = fixture.run_with(&["--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the resampled JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(
+        body.contains("\"resample\": {") && body.contains("\"mass_exact\": true"),
+        "the JSON report must carry the resampling figures:\n{body}"
+    );
+}
+
+#[test]
+fn max_stretch_requires_an_elastic_body_and_a_threshold_above_one() {
+    let plastic = TempPhys::new(
+        r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Steel { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
+body Bar : SoftBody<Steel> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    yield_stress: 1000<Pa>,
+    max_stretch: 1.25
+}
+solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+"#,
+    );
+    let output = plastic.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "resampling a plastic body must fail lowering:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("`max_stretch` resampling is only supported for an elastic"),
+        "{}",
+        stderr(&output)
+    );
+
+    let below_one = TempPhys::new(
+        r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Rubber { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    max_stretch: 1.0
+}
+solve Fall for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+"#,
+    );
+    let output = below_one.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a threshold at or below one spacing must fail lowering:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("`max_stretch` must be a finite ratio greater than 1"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[test]
 fn a_soft_body_missing_its_material_or_shape_is_a_checker_error() {
     let missing_material = TempPhys::new(
