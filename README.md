@@ -120,7 +120,7 @@ water mean temperature: 293.1517366517635 K
   relative. At 96³ the GPU run takes 0.091 s against 0.340 s for the CPU
   (release). An explicit `--grid` on the 3D module runs the coupled 3D flow
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
-  steps to 599.5167872879977 K sphere and 293.15005434316697 K water with
+  steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device pressure projection
   and thermal diffusion at that size, agreeing with the CPU, while below
   32,768 cells both stay on the host with a note. A gravity-declared 3D body
@@ -207,8 +207,10 @@ checkout to a checked module and a running simulation.
 ## What changed most recently
 
 2026-12-25: the coupled advection is now TVD-limited second-order upwind (a
-minmod slope limiter) in the 2D momentum and thermal operators and the 3D
-thermal operator. Across the immersed-body temperature jump the limiter
+minmod slope limiter) in the 2D momentum and thermal operators, the 3D thermal
+operator and the CLI's 3D momentum operator (`flow_config_3d` selects
+`LimitedSecondOrderUpwind`, matching the 2D coupled path). Across the
+immersed-body temperature jump the limiter
 collapses to first-order upwind, so the buoyant plume stays inside the
 physical temperature range; on smooth fields it is second order, and the
 manufactured solutions measure velocity order 1.907 and temperature order 1.972
@@ -297,11 +299,12 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   GPU path.
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
-under its declared `gravity`. The 2D momentum operator and the 2D and 3D
-thermal models advect with a TVD-limited second-order upwind reconstruction:
-the minmod limiter falls back to first-order upwind across the immersed-body
-temperature jump and is second order on smooth monotone fields, so the buoyant
-plume cannot manufacture a new temperature extremum. `refine`/`sleep`/`target`
+under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
+2D and 3D thermal models advect with a TVD-limited second-order upwind
+reconstruction: the minmod limiter falls back to first-order upwind across the
+immersed-body temperature jump and is second order on smooth monotone fields,
+so the buoyant plume cannot manufacture a new temperature extremum.
+`refine`/`sleep`/`target`
 are advisory notes;
 `refine` is reported as advisory while the explicit `--amr` driver is what
 steps the adaptive brick path. The GPU runs the thermal step for the 2D
