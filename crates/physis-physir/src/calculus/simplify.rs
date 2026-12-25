@@ -14,7 +14,7 @@ use physis_core::{Quantity, Rational};
 
 use crate::Diagnostic;
 use crate::calculus::diagnostic;
-use crate::calculus::term::{Form, Statics, Term, TermKind, per_square_length};
+use crate::calculus::term::{Form, Frame, Statics, Term, TermKind, per_square_length};
 
 /// The zero term produced by `grad(grad(f))`.
 ///
@@ -175,6 +175,9 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
                 term.statics(),
             )
         }
+        TermKind::FrameConversion { target, expr } => {
+            simplify_frame_conversion(term, *target, expr, inner)
+        }
         TermKind::Restrict { expr, surface } => {
             let expr = simplify_at(expr, inner);
             Term::from_parts(
@@ -231,6 +234,21 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             }
         }
     }
+}
+
+#[inline(never)]
+fn simplify_frame_conversion(term: &Term, target: Frame, expr: &Term, depth: usize) -> Term {
+    let expr = simplify_at(expr, depth);
+    if expr.is_zero() {
+        return Term::zero(term.dimension(), term.form(), term.frame());
+    }
+    Term::from_parts(
+        TermKind::FrameConversion {
+            target,
+            expr: Box::new(expr),
+        },
+        term.statics(),
+    )
 }
 
 fn simplify_sum(terms: Vec<Term>, statics: Statics) -> Term {

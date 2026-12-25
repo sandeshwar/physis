@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Item, Law, Material, Member, Population, Reaction, Solve, SolveClause,
-    Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, Field, FieldType, Frame, Item, Law, Material, Member, Population, Reaction, Solve,
+    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -521,6 +521,14 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             write_expr(out, inner, 0);
             out.push(')');
         }
+        Expr::FrameConversion { target, expr } => {
+            out.push_str(match target {
+                Frame::Eulerian => "eulerian(",
+                Frame::Lagrangian => "lagrangian(",
+            });
+            write_expr(out, expr, 0);
+            out.push(')');
+        }
         Expr::Integral {
             surface,
             integrand,
@@ -578,6 +586,7 @@ fn expr_prec(expr: &Expr) -> u8 {
         | Expr::Curl(_)
         | Expr::Partial { .. }
         | Expr::MaterialDerivative(_)
+        | Expr::FrameConversion { .. }
         | Expr::Integral { .. }
         | Expr::Abs(_) => P_UNARY,
         Expr::Call { .. } | Expr::Member { .. } | Expr::Restrict { .. } => P_POSTFIX,

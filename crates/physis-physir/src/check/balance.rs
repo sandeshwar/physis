@@ -810,6 +810,14 @@ pub(crate) fn classify_translation(declaration: &str, found: crate::Diagnostic) 
             DiagnosticKind::UndefinedReference { name },
             message,
         )
+    } else if message.contains("frame conversion") || message.contains("frame-agnostic") {
+        error(
+            declaration,
+            DiagnosticKind::FrameViolation {
+                detail: message.clone(),
+            },
+            message,
+        )
     } else if message.contains("unknown unit") {
         let unit = backticked(&message).unwrap_or_else(|| message.clone());
         error(
@@ -863,6 +871,8 @@ fn is_builtin_name(name: &str) -> bool {
             | "abs"
             | "sqrt"
             | "transpose"
+            | "eulerian"
+            | "lagrangian"
             | "min"
             | "max"
             | "exp"

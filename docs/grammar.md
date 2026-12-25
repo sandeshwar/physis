@@ -330,6 +330,19 @@ corresponding calculus or binary AST nodes when all arguments are positional
 and the arity matches (one, one, one, two, two). Any other call keeps the
 generic `Expr::Call` form. This is why `grad(T)` and `∇T` produce equal ASTs.
 
+The frame conversions are written as calls too:
+
+```text
+frame-conversion = ( "eulerian" | "lagrangian" ), "(", expression, ")" ;
+```
+
+With one positional argument, `eulerian(f)` and `lagrangian(f)` are rewritten
+into `Expr::FrameConversion` nodes. The parser does not decide whether the
+operand's frame is right; `physis-physir` checks that the conversion changes
+frame, preserves dimension and topological form, and is not a no-op. A call
+with another arity stays in the generic `Expr::Call` form and is rejected by
+the checker.
+
 ## Parser recovery
 
 `parse` never stops at the first error. A failed item is discarded until the
@@ -344,11 +357,12 @@ character column.
 - The blueprint talks about seven declaration groups; the parser has ten
   keywords: `domain`, `material`, `species`, `field`, `body`, `population`,
   `law`, `reaction`, `couple`, and `solve`.
-- There is no `frame` declaration or frame conversion operator. A field may
-  carry an explicit `[frame: eulerian|lagrangian]` attribute after its type;
-  it must match the frame inferred from its declaration site. There is no type
-  or topological check in the grammar: `Scalar`, `Flux`, `Vector`, and
-  `SymTensor` are ordinary type names, and `@Cell` is an ordinary marker.
+- There is no `frame` declaration. A field may carry an explicit
+  `[frame: eulerian|lagrangian]` attribute after its type; it must match the
+  frame inferred from its declaration site. Frame conversions use the calls
+  `eulerian(f)` and `lagrangian(f)`. There is no type or topological check in
+  the grammar: `Scalar`, `Flux`, `Vector`, and `SymTensor` are ordinary type
+  names, and `@Cell` is an ordinary marker.
 - Unit literals are opaque text. `physis-core::parse_unit` defines the real unit
   language, but the syntax grammar accepts any non-empty balanced text.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,

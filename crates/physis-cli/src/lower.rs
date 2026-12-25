@@ -5250,6 +5250,7 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
         | Expr::Divergence(inner)
         | Expr::Curl(inner)
         | Expr::MaterialDerivative(inner)
+        | Expr::FrameConversion { expr: inner, .. }
         | Expr::Abs(inner)
         | Expr::Where(inner) => visit_expr(inner, visit),
         Expr::Partial { expr, .. } => visit_expr(expr, visit),

@@ -265,6 +265,81 @@ law Bad over Tank { ∂T/∂t == 0<K/s> }
 }
 
 #[test]
+fn converted_fields_check_clean_in_their_target_frames() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Eulerianize over Tank { ∂(eulerian(T_s))/∂t == 0<K/s> }
+law Lagrangianize over Tank { D/Dt(lagrangian(T)) == 0<K/s> }
+"#;
+    let found = diagnostics(source);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_converted_field_used_in_the_wrong_frame_is_still_rejected() {
+    for source in [
+        r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { ∂(lagrangian(T))/∂t == 0<K/s> }
+"#,
+        r#"
+domain Sphere : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Bad over Sphere { D/Dt(eulerian(T_s)) == 0<K/s> }
+"#,
+    ] {
+        assert!(contains(source, |kind| matches!(
+            kind,
+            DiagnosticKind::FrameViolation { .. }
+        )));
+    }
+}
+
+#[test]
+fn a_no_op_frame_conversion_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { eulerian(T) == 0<K> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::FrameViolation { detail } if detail.contains("no-op")
+    )));
+}
+
+#[test]
+fn converting_a_frame_agnostic_quantity_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Bad over Tank { eulerian(300.0) == 0 }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::FrameViolation { detail } if detail.contains("frame-agnostic")
+    )));
+}
+
+#[test]
+fn a_frame_conversion_that_breaks_dimensional_balance_is_reported() {
+    let source = r#"
+domain Sphere : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Bad over Sphere { eulerian(T_s) == 0<K/s> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
+}
+
+#[test]
 fn divergence_of_a_cell_is_a_topological_error() {
     let source = r#"
 domain Tank : Volume3D<m>

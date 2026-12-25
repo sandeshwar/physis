@@ -261,6 +261,9 @@ impl Scope {
             Expr::Curl(inner) => self.translate(inner)?.curl(),
             Expr::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
             Expr::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
+            Expr::FrameConversion { target, expr } => {
+                Ok(self.translate(expr)?.convert_frame(Frame::from(*target)))
+            }
             Expr::Integral {
                 surface,
                 integrand,
@@ -400,6 +403,8 @@ impl Scope {
             "abs" => Ok(expect_args(name, positional, 1)?.magnitude()),
             "sqrt" => Ok(expect_args(name, positional, 1)?.pow(half())?),
             "transpose" => expect_args(name, positional, 1)?.transpose(),
+            "eulerian" => Ok(expect_args(name, positional, 1)?.convert_frame(Frame::Eulerian)),
+            "lagrangian" => Ok(expect_args(name, positional, 1)?.convert_frame(Frame::Lagrangian)),
             other => Term::apply(other, positional),
         }
     }

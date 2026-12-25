@@ -1363,6 +1363,18 @@ fn reshape_call(callee: Expr, args: Vec<Argument>) -> Expr {
                 ("grad", 1) => return Expr::Grad(Box::new(positional[0].clone())),
                 ("div", 1) => return Expr::Divergence(Box::new(positional[0].clone())),
                 ("curl", 1) => return Expr::Curl(Box::new(positional[0].clone())),
+                ("eulerian", 1) => {
+                    return Expr::FrameConversion {
+                        target: Frame::Eulerian,
+                        expr: Box::new(positional[0].clone()),
+                    };
+                }
+                ("lagrangian", 1) => {
+                    return Expr::FrameConversion {
+                        target: Frame::Lagrangian,
+                        expr: Box::new(positional[0].clone()),
+                    };
+                }
                 ("dot", 2) => {
                     return Expr::Binary {
                         op: BinOp::Dot,

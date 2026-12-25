@@ -447,6 +447,7 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
         | Expr::Divergence(expr)
         | Expr::Curl(expr)
         | Expr::MaterialDerivative(expr)
+        | Expr::FrameConversion { expr, .. }
         | Expr::Abs(expr)
         | Expr::Where(expr) => collect_identifiers(expr, names),
         Expr::Binary { lhs, rhs, .. } => {
@@ -507,6 +508,7 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
         | Expr::Divergence(expr)
         | Expr::Curl(expr)
         | Expr::MaterialDerivative(expr)
+        | Expr::FrameConversion { expr, .. }
         | Expr::Abs(expr)
         | Expr::Where(expr)
         | Expr::Restrict { base: expr, .. }
