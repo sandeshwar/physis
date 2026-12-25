@@ -14,11 +14,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use physis_discir::flow::{Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
-use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
+use physis_discir::flow3d::{
+    Brinkman3D, Buoyancy3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D,
+};
 use physis_discir::{
-    AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bounds, Bounds3D, CflControl,
+    AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, DURATION, FaceVector3D, Grid2D, Grid3D,
-    HotSphereCase, Location, Location3D, Material, Region3D, Scalar2D, Scalar3D,
+    HeatCapacity3D, HotSphereCase, Location, Location3D, Material, Region3D, Scalar2D, Scalar3D,
 };
 use physis_gpu::{Device, Grid, StencilSolver, smooth_field};
 use physis_mpm::{Mat3, Mpm, MpmConfig, NeoHookean, block};
@@ -50,14 +52,20 @@ const SSA_LENGTH_BAND: f64 = 0.10;
 const PRESSURE_ITERATIONS_BAND: f64 = 3.0;
 /// Allowed absolute change of the 2D cavity error against Ghia.
 const CAVITY_ERROR_BAND: f64 = 0.01;
+/// Allowed absolute change of the 3D cavity mid-plane error against 2D.
+const CAVITY_3D_ERROR_BAND: f64 = 0.01;
 /// Allowed relative change of the 3D conjugate temperature error.
 const CONJUGATE_ERROR_BAND: f64 = 0.20;
+/// Allowed relative change of the 3D Rayleigh-Benard critical Rayleigh number.
+const RAYLEIGH_CRITICAL_BAND: f64 = 0.05;
+/// Allowed relative change of the 3D natural-convection plume peak speed.
+const PLUME_PEAK_BAND: f64 = 0.20;
 /// Allowed absolute change of the tau-leap relative error against the continuum.
 const TAU_ACCURACY_BAND: f64 = 0.01;
 /// Allowed relative change of the tau-leap speedup over exact SSA.
 const TAU_SPEEDUP_BAND: f64 = 0.50;
 
-const METRIC_KEYS: [&str; 13] = [
+const METRIC_KEYS: [&str; 17] = [
     "advection_2d_order",
     "advection_3d_order",
     "hot_sphere_energy_drift",
@@ -67,8 +75,12 @@ const METRIC_KEYS: [&str; 13] = [
     "gpu_f32_throughput",
     "pressure_3d_warm_iterations",
     "cavity_2d_ghia_error",
+    "cavity_3d_midplane_error",
     "conjugate_3d_temperature_error",
     "mms_coupled_velocity_order",
+    "mms_coupled3d_temperature_order",
+    "rayleigh_benard3d_critical_ra",
+    "natural_convection3d_plume_peak",
     "tau_leap_accuracy",
     "tau_leap_speedup",
 ];
@@ -234,8 +246,12 @@ struct Measurements {
     gpu_f32_throughput: Option<f64>,
     pressure_3d_warm_iterations: f64,
     cavity_2d_ghia_error: f64,
+    cavity_3d_midplane_error: f64,
     conjugate_3d_temperature_error: f64,
     mms_coupled_velocity_order: f64,
+    mms_coupled3d_temperature_order: f64,
+    rayleigh_benard3d_critical_ra: f64,
+    natural_convection3d_plume_peak: f64,
     tau_leap_accuracy: f64,
     tau_leap_speedup: Option<f64>,
     environment: Environment,
@@ -253,8 +269,12 @@ impl Measurements {
             "gpu_f32_throughput": self.gpu_f32_throughput,
             "pressure_3d_warm_iterations": self.pressure_3d_warm_iterations,
             "cavity_2d_ghia_error": self.cavity_2d_ghia_error,
+            "cavity_3d_midplane_error": self.cavity_3d_midplane_error,
             "conjugate_3d_temperature_error": self.conjugate_3d_temperature_error,
             "mms_coupled_velocity_order": self.mms_coupled_velocity_order,
+            "mms_coupled3d_temperature_order": self.mms_coupled3d_temperature_order,
+            "rayleigh_benard3d_critical_ra": self.rayleigh_benard3d_critical_ra,
+            "natural_convection3d_plume_peak": self.natural_convection3d_plume_peak,
             "tau_leap_accuracy": self.tau_leap_accuracy,
             "tau_leap_speedup": self.tau_leap_speedup,
         })
@@ -289,11 +309,23 @@ fn measure() -> Result<Measurements, String> {
     eprintln!("xtask bench: 2D cavity error against Ghia (16²)…");
     let cavity_2d_ghia_error = cavity_2d_ghia_error();
 
+    eprintln!("xtask bench: 3D cavity mid-plane error (16³)…");
+    let cavity_3d_midplane_error = cavity_3d_midplane_error();
+
     eprintln!("xtask bench: 3D conjugate error (n=48)…");
     let conjugate_3d_temperature_error = conjugate_3d_error(CONJUGATE_N);
 
     eprintln!("xtask bench: coupled MMS order (velocity)…");
     let mms_coupled_velocity_order = mms_coupled_velocity_order();
+
+    eprintln!("xtask bench: coupled 3D MMS order (temperature)…");
+    let mms_coupled3d_temperature_order = mms_coupled3d_temperature_order();
+
+    eprintln!("xtask bench: 3D Rayleigh-Benard critical Ra…");
+    let rayleigh_benard3d_critical_ra = rayleigh_benard3d_critical_ra();
+
+    eprintln!("xtask bench: natural-convection 3D plume (n=12)…");
+    let natural_convection3d_plume_peak = natural_convection3d_plume_peak(NATURAL_N);
 
     eprintln!("xtask bench: tau-leaping speed and accuracy…");
     let (tau_leap_accuracy, tau_leap_speedup) = tau_leap_metrics();
@@ -308,8 +340,12 @@ fn measure() -> Result<Measurements, String> {
         gpu_f32_throughput,
         pressure_3d_warm_iterations,
         cavity_2d_ghia_error,
+        cavity_3d_midplane_error,
         conjugate_3d_temperature_error,
         mms_coupled_velocity_order,
+        mms_coupled3d_temperature_order,
+        rayleigh_benard3d_critical_ra,
+        natural_convection3d_plume_peak,
         tau_leap_accuracy,
         tau_leap_speedup,
         environment: Environment { gpu_adapter },
@@ -606,8 +642,8 @@ const GHIA_RE100_U: &[(f64, f64)] = &[
     (0.0547, -0.03717),
 ];
 
-fn cavity_2d_ghia_error() -> f64 {
-    let grid = Grid2D::square(1.0, CAVITY_N).unwrap();
+fn cavity_2d_run(n: usize) -> (usize, Vec<(f64, f64)>) {
+    let grid = Grid2D::square(1.0, n).unwrap();
     let viscosity = CAVITY_LID_SPEED / CAVITY_REYNOLDS;
     let config = FlowConfig::new(viscosity)
         .with_bounds(FlowBounds::no_slip())
@@ -644,11 +680,85 @@ fn cavity_2d_ghia_error() -> f64 {
     }
     assert!(
         rate < CAVITY_STEADY_TOLERANCE,
-        "2D cavity n={CAVITY_N} did not reach steady state within {CAVITY_MAX_STEPS} steps (rate {rate:e})"
+        "2D cavity n={n} did not reach steady state within {CAVITY_MAX_STEPS} steps (rate {rate:e})"
     );
-    let error = ghia_error(&cavity_centreline_profile_2d(&flow));
+    (steps, cavity_centreline_profile_2d(&flow))
+}
+
+fn cavity_2d_ghia_error() -> f64 {
+    let (steps, profile) = cavity_2d_run(CAVITY_N);
+    let error = ghia_error(&profile);
     eprintln!("xtask bench:   2D cavity n={CAVITY_N}: {steps} steps, max |Δu| vs Ghia {error:.5}");
     error
+}
+
+/// Integrates the 3D cube from rest until the velocity field stops changing,
+/// matching `crates/physis-discir/tests/flow3d_cavity.rs`.
+fn cavity_3d_run(n: usize) -> (usize, Vec<(f64, f64)>) {
+    let grid = Grid3D::cube(1.0, n).unwrap();
+    let viscosity = CAVITY_LID_SPEED / CAVITY_REYNOLDS;
+    let config = FlowConfig3D::new(viscosity)
+        .with_bounds(FlowBounds3D::no_slip())
+        .with_lid_velocity([CAVITY_LID_SPEED, 0.0, 0.0])
+        .with_advection(AdvectionScheme::LimitedSecondOrderUpwind);
+    let mut flow = IncompressibleFlow3D::new(grid.clone(), config).unwrap();
+    let cfl = CflControl3D::new(CAVITY_MAX_COURANT);
+    let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+    let mut previous = flow.velocity().clone();
+    let mut steps = 0usize;
+    let mut rate;
+    loop {
+        let step = flow.step(&cfl, 1.0, None, None).unwrap();
+        steps += 1;
+        let mut change: f64 = 0.0;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..=nx {
+                    let now = flow.velocity().x.value(i as isize, j as isize, k as isize);
+                    let old = previous.x.value(i as isize, j as isize, k as isize);
+                    change = change.max((now - old).abs());
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..=ny {
+                for i in 0..nx {
+                    let now = flow.velocity().y.value(i as isize, j as isize, k as isize);
+                    let old = previous.y.value(i as isize, j as isize, k as isize);
+                    change = change.max((now - old).abs());
+                }
+            }
+        }
+        for k in 0..=nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let now = flow.velocity().z.value(i as isize, j as isize, k as isize);
+                    let old = previous.z.value(i as isize, j as isize, k as isize);
+                    change = change.max((now - old).abs());
+                }
+            }
+        }
+        rate = change / step.dt;
+        previous = flow.velocity().clone();
+        if rate < CAVITY_STEADY_TOLERANCE || steps >= CAVITY_MAX_STEPS {
+            break;
+        }
+    }
+    assert!(
+        rate < CAVITY_STEADY_TOLERANCE,
+        "3D cavity n={n} did not reach steady state within {CAVITY_MAX_STEPS} steps (rate {rate:e})"
+    );
+    (steps, cavity_centreline_profile_3d(&flow))
+}
+
+fn cavity_3d_midplane_error() -> f64 {
+    let (steps_3d, profile_3d) = cavity_3d_run(CAVITY_N);
+    let (steps_2d, profile_2d) = cavity_2d_run(CAVITY_N);
+    let difference = max_profile_difference(&profile_3d, &profile_2d);
+    eprintln!(
+        "xtask bench:   3D cavity n={CAVITY_N}: {steps_3d} steps vs 2D {steps_2d} steps, mid-plane max |Δu| {difference:.5}"
+    );
+    difference
 }
 
 /// `u` along the vertical centreline `x = 0.5` of the 2D cavity as `(y, u)`
@@ -693,6 +803,45 @@ fn ghia_error(profile: &[(f64, f64)]) -> f64 {
     GHIA_RE100_U
         .iter()
         .map(|(z, reference)| (ghia_interpolate(profile, *z) - reference).abs())
+        .fold(0.0, f64::max)
+}
+
+/// `u` along the vertical centreline `x = y = 0.5` of the 3D cube as `(z, u)`
+/// pairs at the cell-centred rows, averaged across the mid-plane in `y`.
+fn cavity_centreline_profile_3d(flow: &IncompressibleFlow3D) -> Vec<(f64, f64)> {
+    let grid = flow.grid();
+    let (nx, nz) = (grid.nx(), grid.nz());
+    let dz = grid.dz();
+    let half = nx / 2;
+    let east_weight = if nx.is_multiple_of(2) { 0.0 } else { 0.5 };
+    let mut profile = Vec::with_capacity(nz);
+    for k in 0..nz {
+        let west = cavity_u_at_mid_plane(flow, half, k);
+        let east = cavity_u_at_mid_plane(flow, (half + 1).min(nx), k);
+        let u = (1.0 - east_weight) * west + east_weight * east;
+        profile.push(((k as f64 + 0.5) * dz, u));
+    }
+    profile
+}
+
+/// `u` averaged across the mid-plane in `y`: the two cells straddling
+/// `y = 0.5` when the resolution is even, or the single centre cell otherwise.
+fn cavity_u_at_mid_plane(flow: &IncompressibleFlow3D, i: usize, k: usize) -> f64 {
+    let ny = flow.grid().ny();
+    let velocity = flow.velocity();
+    if ny.is_multiple_of(2) {
+        let j = ny / 2;
+        0.5 * (velocity.x.value(i as isize, j as isize - 1, k as isize)
+            + velocity.x.value(i as isize, j as isize, k as isize))
+    } else {
+        velocity.x.value(i as isize, (ny / 2) as isize, k as isize)
+    }
+}
+
+fn max_profile_difference(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|((_, ua), (_, ub))| (ua - ub).abs())
         .fold(0.0, f64::max)
 }
 
@@ -1457,6 +1606,287 @@ fn mms_coupled_velocity_order() -> f64 {
     mean
 }
 
+// --- coupled 3D MMS --------------------------------------------------------
+
+const MMS3D_K: f64 = std::f64::consts::TAU;
+const MMS3D_U: f64 = 0.2;
+const MMS3D_B: f64 = 1.0;
+const MMS3D_ALPHA: f64 = 0.01;
+const MMS3D_FINAL_TIME: f64 = 0.05;
+const MMS3D_SIZES: [usize; 3] = [16, 32, 64];
+
+fn mms3d_exact_velocity(x: f64, y: f64, z: f64) -> [f64; 3] {
+    [
+        MMS3D_U * (MMS3D_K * x).sin() * (MMS3D_K * y).cos() * (MMS3D_K * z).cos(),
+        -MMS3D_U * (MMS3D_K * x).cos() * (MMS3D_K * y).sin() * (MMS3D_K * z).cos(),
+        0.0,
+    ]
+}
+
+fn mms3d_exact_temperature(x: f64, y: f64, z: f64) -> f64 {
+    MMS3D_B * (MMS3D_K * x).cos() * (MMS3D_K * y).sin() * (MMS3D_K * z).cos()
+}
+
+fn mms3d_temperature_source(x: f64, y: f64, z: f64) -> f64 {
+    let (_, cx) = (MMS3D_K * x).sin_cos();
+    let (sy, cy) = (MMS3D_K * y).sin_cos();
+    let (_, cz) = (MMS3D_K * z).sin_cos();
+    let advective = -MMS3D_U * MMS3D_B * MMS3D_K * cz * cz * sy * cy;
+    let diffusive = 3.0 * MMS3D_ALPHA * MMS3D_K * MMS3D_K * MMS3D_B * cx * sy * cz;
+    advective + diffusive
+}
+
+/// Relative temperature L2 error of the 3D coupled manufactured solution,
+/// mirroring `crates/physis-discir/tests/mms_coupled3d.rs::run`.
+fn mms3d_run(n: usize) -> f64 {
+    let grid = Grid3D::cube(1.0, n).unwrap();
+    let config = FlowConfig3D::new(MMS3D_ALPHA)
+        .with_bounds(FlowBounds3D::periodic())
+        .with_pressure_tolerance(1.0e-11);
+    let mut flow = IncompressibleFlow3D::new(grid.clone(), config).unwrap();
+    flow.set_velocity_fn(mms3d_exact_velocity);
+
+    let mut temperature =
+        Scalar3D::from_fn(grid.clone(), Location3D::Cell, mms3d_exact_temperature);
+    temperature.set_bounds(Bounds3D::periodic());
+
+    let capacity = Scalar3D::constant(grid.clone(), Location3D::Cell, 1.0);
+    let diffusivity = Scalar3D::constant(grid.clone(), Location3D::Cell, MMS3D_ALPHA);
+    let mut source = Scalar3D::cell(grid.clone());
+    for (i, j, k) in grid.iter_cells() {
+        let [x, y, z] = grid.cell_center(i, j, k);
+        source.set_value(i, j, k, mms3d_temperature_source(x, y, z));
+    }
+    source.set_bounds(Bounds3D::periodic());
+
+    let cfl = CflControl3D::new(0.5);
+    let mut time = 0.0;
+    while time < MMS3D_FINAL_TIME - 1.0e-12 {
+        let model = flow.thermal_model(&capacity, &diffusivity);
+        let Some(stable) = cfl.stable_dt(&model) else {
+            break;
+        };
+        let dt = stable.min(MMS3D_FINAL_TIME - time);
+        let tstep = temperature.advance(&model, dt).unwrap();
+        temperature = tstep.state;
+        temperature.axpy(dt, &source);
+        temperature.set_bounds(Bounds3D::periodic());
+        time += dt;
+    }
+
+    let mut errors = Vec::new();
+    let mut norm = Vec::new();
+    for (i, j, k) in grid.iter_cells() {
+        let [x, y, z] = grid.cell_center(i, j, k);
+        let exact = mms3d_exact_temperature(x, y, z);
+        errors.push(temperature.value(i as isize, j as isize, k as isize) - exact);
+        norm.push(exact);
+    }
+    mms_relative_l2(&errors, &norm)
+}
+
+fn mms_coupled3d_temperature_order() -> f64 {
+    let mut previous: Option<f64> = None;
+    let mut orders = Vec::new();
+    for &n in &MMS3D_SIZES {
+        let error = mms3d_run(n);
+        if let Some(previous) = previous {
+            let order = (previous / error).log2();
+            eprintln!(
+                "xtask bench:   3D MMS n={n:3}: temperature L2 {error:.3e}, order {order:.3}"
+            );
+            orders.push(order);
+        }
+        previous = Some(error);
+    }
+    let mean = orders.iter().sum::<f64>() / orders.len() as f64;
+    eprintln!("xtask bench:   coupled 3D MMS mean temperature order {mean:.3}");
+    mean
+}
+
+// --- 3D Rayleigh-Benard ----------------------------------------------------
+
+const RB3D_ASPECT: f64 = 2.0;
+const RB3D_DEPTH: f64 = 1.0;
+const RB3D_HOT: f64 = 1.0;
+const RB3D_COLD: f64 = 0.0;
+const RB3D_PERTURBATION: f64 = 1.0e-4;
+const RB3D_DURATION: f64 = 2.5;
+const RB3D_SAMPLE_INTERVAL: f64 = 0.5;
+const RB3D_GROWTH_WINDOW: (f64, f64) = (1.0, 2.5);
+const RB3D_NX: usize = 16;
+const RB3D_NY: usize = 16;
+const RB3D_NZ: usize = 4;
+const RB3D_RA_LOW: f64 = 1500.0;
+const RB3D_RA_HIGH: f64 = 1800.0;
+
+/// Exponential growth rate of the peak speed over the linear window, mirroring
+/// `crates/physis-discir/tests/rayleigh_benard3d.rs::run_case`.
+fn rb3d_growth(ra: f64) -> f64 {
+    let grid = Grid3D::new(
+        0.0,
+        0.0,
+        0.0,
+        RB3D_ASPECT,
+        1.0,
+        RB3D_DEPTH,
+        RB3D_NX,
+        RB3D_NY,
+        RB3D_NZ,
+    )
+    .unwrap();
+    let mut temperature = Scalar3D::cell(grid.clone());
+    for (i, j, k) in grid.iter_cells() {
+        let [x, y, _] = grid.cell_center(i, j, k);
+        let conductive = RB3D_COLD + (RB3D_HOT - RB3D_COLD) * (1.0 - y);
+        let seed = RB3D_PERTURBATION * (2.0 * PI * x / RB3D_ASPECT).cos() * (PI * y).sin();
+        temperature.set_value(i, j, k, conductive + seed);
+    }
+    temperature.set_bounds(Bounds3D {
+        left: Bc::Periodic,
+        right: Bc::Periodic,
+        bottom: Bc::Dirichlet(RB3D_HOT),
+        top: Bc::Dirichlet(RB3D_COLD),
+        back: Bc::Periodic,
+        front: Bc::Periodic,
+    });
+
+    let diffusivity = Scalar3D::constant(grid.clone(), Location3D::Cell, 1.0);
+    let capacity = Scalar3D::constant(grid.clone(), Location3D::Cell, 1.0);
+    let config = FlowConfig3D::new(1.0)
+        .with_buoyancy(Buoyancy3D::new([0.0, -ra, 0.0], 1.0, RB3D_COLD))
+        .with_bounds(FlowBounds3D::channel())
+        .with_pressure_tolerance(1.0e-9);
+    let mut flow = IncompressibleFlow3D::new(grid.clone(), config).unwrap();
+    let cfl = CflControl3D::new(0.8);
+
+    let mut history = Vec::new();
+    let mut next_sample = 0.0;
+    while flow.time() < RB3D_DURATION - 1.0e-9 {
+        let fstep = flow.step(&cfl, 1.0, Some(&temperature), None).unwrap();
+        let model = flow.thermal_model(&capacity, &diffusivity);
+        let tstep = temperature.advance(&model, fstep.dt).unwrap();
+        temperature = tstep.state;
+        if flow.time() + 1.0e-9 >= next_sample {
+            history.push((flow.time(), flow.velocity().max_speed()));
+            next_sample += RB3D_SAMPLE_INTERVAL;
+        }
+    }
+
+    let sample_at = |target: f64| {
+        history
+            .iter()
+            .find(|(time, _)| *time >= target - 1.0e-9)
+            .copied()
+            .unwrap()
+    };
+    let (t0, v0) = sample_at(RB3D_GROWTH_WINDOW.0);
+    let (t1, v1) = sample_at(RB3D_GROWTH_WINDOW.1);
+    (v1 / v0).ln() / (t1 - t0)
+}
+
+fn rayleigh_benard3d_critical_ra() -> f64 {
+    let below = rb3d_growth(RB3D_RA_LOW);
+    let above = rb3d_growth(RB3D_RA_HIGH);
+    assert!(
+        below < 0.0,
+        "Ra={RB3D_RA_LOW} should be below critical but has growth rate {below:+.3}"
+    );
+    assert!(
+        above > 0.0,
+        "Ra={RB3D_RA_HIGH} should be above critical but has growth rate {above:+.3}"
+    );
+    let critical = RB3D_RA_LOW + (RB3D_RA_HIGH - RB3D_RA_LOW) * (-below) / (above - below);
+    eprintln!(
+        "xtask bench:   3D Rayleigh-Benard Ra_c {critical:.1} (growth {below:+.3} at {RB3D_RA_LOW}, {above:+.3} at {RB3D_RA_HIGH})"
+    );
+    critical
+}
+
+// --- 3D natural convection -------------------------------------------------
+
+const NATURAL_EXTENT: f64 = 1.0;
+const NATURAL_RADIUS: f64 = 0.2;
+const NATURAL_CENTRE: [f64; 3] = [0.5, 0.5, 0.5];
+const NATURAL_HOT: f64 = 1.0;
+const NATURAL_COLD: f64 = 0.0;
+const NATURAL_BETA: f64 = 1.0;
+const NATURAL_GRAVITY: f64 = 10.0;
+const NATURAL_VISCOSITY: f64 = 0.01;
+const NATURAL_DIFFUSIVITY: f64 = 0.01;
+const NATURAL_PENALTY_TIME: f64 = 0.002;
+const NATURAL_DURATION: f64 = 0.6;
+const NATURAL_DT_REQUEST: f64 = 0.01;
+const NATURAL_CFL: f64 = 0.5;
+const NATURAL_N: usize = 12;
+
+/// Peak upward velocity in the plume column above the hot sphere, mirroring
+/// `crates/physis-discir/tests/natural_convection3d.rs::run_case`.
+fn natural_convection3d_plume_peak(n: usize) -> f64 {
+    let grid = Grid3D::cube(NATURAL_EXTENT, n).unwrap();
+    let sphere = Region3D::sphere(&grid, NATURAL_CENTRE, NATURAL_RADIUS);
+    let fluid = sphere.complement();
+
+    let mut temperature = Scalar3D::constant(grid.clone(), Location3D::Cell, NATURAL_COLD);
+    for (i, j, k) in sphere.cells() {
+        temperature.set_value(i, j, k, NATURAL_HOT);
+    }
+
+    let capacity = HeatCapacity3D::uniform(&grid, &Material::water());
+    let diffusivity = Scalar3D::constant(grid.clone(), Location3D::Cell, NATURAL_DIFFUSIVITY);
+
+    let config = FlowConfig3D::new(NATURAL_VISCOSITY)
+        .with_buoyancy(Buoyancy3D::new(
+            [0.0, -NATURAL_GRAVITY, 0.0],
+            NATURAL_BETA,
+            NATURAL_COLD,
+        ))
+        .with_brinkman(Brinkman3D::new(NATURAL_PENALTY_TIME))
+        .with_bounds(FlowBounds3D::no_slip());
+    let mut flow = IncompressibleFlow3D::new(grid.clone(), config).unwrap();
+
+    let cfl = CflControl3D::new(NATURAL_CFL);
+    while flow.time() < NATURAL_DURATION - 1.0e-12 {
+        let remaining = NATURAL_DURATION - flow.time();
+        let thermal: AdvectionDiffusion3D = flow.thermal_model(capacity.field(), &diffusivity);
+        let dt = cfl
+            .clamp_dt(
+                flow.clamp_dt(&cfl, NATURAL_DT_REQUEST.min(remaining))
+                    .unwrap(),
+                &thermal,
+            )
+            .unwrap();
+        let fstep = flow
+            .step(&cfl, dt, Some(&temperature), Some(&sphere))
+            .unwrap();
+        let model = flow.thermal_model(capacity.field(), &diffusivity);
+        let tstep = temperature.advance(&model, fstep.dt).unwrap();
+        let mut state = tstep.state;
+        for (i, j, k) in sphere.cells() {
+            state.set_value(i, j, k, NATURAL_HOT);
+        }
+        temperature = state;
+    }
+
+    let velocity = flow.velocity();
+    let mut plume_peak: f64 = 0.0;
+    for (i, j, k) in fluid.cells() {
+        let [x, y, z] = grid.cell_center(i, j, k);
+        let v = 0.5
+            * (velocity.y_at(i as isize, j as isize, k as isize)
+                + velocity.y_at(i as isize, j as isize + 1, k as isize));
+        let in_plume = (x - NATURAL_CENTRE[0]).abs() <= NATURAL_RADIUS
+            && (z - NATURAL_CENTRE[2]).abs() <= NATURAL_RADIUS
+            && y > NATURAL_CENTRE[1] + NATURAL_RADIUS
+            && y < NATURAL_EXTENT - grid.dy();
+        if in_plume {
+            plume_peak = plume_peak.max(v);
+        }
+    }
+    eprintln!("xtask bench:   natural convection 3D n={n}: plume peak {plume_peak:.4e} m/s");
+    plume_peak
+}
+
 // --- tau-leaping -----------------------------------------------------------
 
 const TAU_SEED: u64 = 0x7A0_3A11;
@@ -1621,8 +2051,12 @@ fn read_baseline(path: &Path) -> Result<Measurements, String> {
         gpu_f32_throughput: metrics.get("gpu_f32_throughput").and_then(Value::as_f64),
         pressure_3d_warm_iterations: required("pressure_3d_warm_iterations")?,
         cavity_2d_ghia_error: required("cavity_2d_ghia_error")?,
+        cavity_3d_midplane_error: required("cavity_3d_midplane_error")?,
         conjugate_3d_temperature_error: required("conjugate_3d_temperature_error")?,
         mms_coupled_velocity_order: required("mms_coupled_velocity_order")?,
+        mms_coupled3d_temperature_order: required("mms_coupled3d_temperature_order")?,
+        rayleigh_benard3d_critical_ra: required("rayleigh_benard3d_critical_ra")?,
+        natural_convection3d_plume_peak: required("natural_convection3d_plume_peak")?,
         tau_leap_accuracy: required("tau_leap_accuracy")?,
         tau_leap_speedup: metrics.get("tau_leap_speedup").and_then(Value::as_f64),
         environment: Environment {
@@ -1740,6 +2174,12 @@ fn compare(baseline: &Measurements, measured: &Measurements) -> Vec<Outcome> {
         measured.cavity_2d_ghia_error,
         CAVITY_ERROR_BAND,
     ));
+    outcomes.push(absolute_band(
+        "cavity_3d_midplane_error",
+        baseline.cavity_3d_midplane_error,
+        measured.cavity_3d_midplane_error,
+        CAVITY_3D_ERROR_BAND,
+    ));
     outcomes.push(relative_band(
         "conjugate_3d_temperature_error",
         baseline.conjugate_3d_temperature_error,
@@ -1751,6 +2191,24 @@ fn compare(baseline: &Measurements, measured: &Measurements) -> Vec<Outcome> {
         baseline.mms_coupled_velocity_order,
         measured.mms_coupled_velocity_order,
         ORDER_BAND,
+    ));
+    outcomes.push(absolute_band(
+        "mms_coupled3d_temperature_order",
+        baseline.mms_coupled3d_temperature_order,
+        measured.mms_coupled3d_temperature_order,
+        ORDER_BAND,
+    ));
+    outcomes.push(relative_band(
+        "rayleigh_benard3d_critical_ra",
+        baseline.rayleigh_benard3d_critical_ra,
+        measured.rayleigh_benard3d_critical_ra,
+        RAYLEIGH_CRITICAL_BAND,
+    ));
+    outcomes.push(relative_band(
+        "natural_convection3d_plume_peak",
+        baseline.natural_convection3d_plume_peak,
+        measured.natural_convection3d_plume_peak,
+        PLUME_PEAK_BAND,
     ));
     outcomes.push(absolute_band(
         "tau_leap_accuracy",
@@ -1945,8 +2403,12 @@ mod tests {
             gpu_f32_throughput: Some(1.0e9),
             pressure_3d_warm_iterations: 8.0,
             cavity_2d_ghia_error: 0.056,
+            cavity_3d_midplane_error: 0.037,
             conjugate_3d_temperature_error: 3.7e-3,
             mms_coupled_velocity_order: 0.95,
+            mms_coupled3d_temperature_order: 1.91,
+            rayleigh_benard3d_critical_ra: 1677.0,
+            natural_convection3d_plume_peak: 0.1,
             tau_leap_accuracy: 0.0038,
             tau_leap_speedup: Some(7.8),
             environment: Environment {
@@ -2084,6 +2546,36 @@ mod tests {
         let mut measured = healthy();
         measured.tau_leap_speedup = None;
         assert!(failures(&baseline, &measured).is_empty());
+    }
+
+    #[test]
+    fn three_d_validation_bands_catch_a_regression() {
+        let baseline = healthy();
+
+        let mut measured = healthy();
+        measured.cavity_3d_midplane_error = 0.05;
+        assert_eq!(failures(&baseline, &measured), ["cavity_3d_midplane_error"]);
+
+        let mut measured = healthy();
+        measured.mms_coupled3d_temperature_order = 1.5;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["mms_coupled3d_temperature_order"]
+        );
+
+        let mut measured = healthy();
+        measured.rayleigh_benard3d_critical_ra = 1850.0;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["rayleigh_benard3d_critical_ra"]
+        );
+
+        let mut measured = healthy();
+        measured.natural_convection3d_plume_peak = 0.15;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["natural_convection3d_plume_peak"]
+        );
     }
 
     #[test]

@@ -33,8 +33,12 @@ be tried locally, which is how the guard itself is exercised.
 | `gpu_f32_throughput` | Plain-`f32` stencil throughput in cells/s: 512×512 cells, 100 iterations after 5 warm-up, median of 5 batches | `crates/physis-gpu/examples/throughput.rs` protocol |
 | `pressure_3d_warm_iterations` | Mean warm-started multigrid-preconditioned CG iterations of the 3D pressure projection over a sphere-carved predictor at 32³ (after a cold first step) | `crates/physis-discir/tests/flow3d_pressure.rs` (`body_in_fluid_pressure_solve_at_64_cubed`, run at 32³) |
 | `cavity_2d_ghia_error` | Max `|Δu|` against Ghia et al. (1982) Table I for the 2D lid-driven cavity at Re = 100 and 16² | `crates/physis-discir/tests/flow3d_cavity.rs` (`run_2d(16)` and `ghia_error`) |
+| `cavity_3d_midplane_error` | Max `|Δu|` between the 3D lid-driven cavity mid-plane profile and the 2D cavity at Re = 100 and 16³ | `crates/physis-discir/tests/flow3d_cavity.rs` (`lid_driven_cavity_re100_matches_2d`) |
 | `conjugate_3d_temperature_error` | Max temperature error at `r = 0.25` m, relative to the 306.85 K hot–cold span, for the steady 3D steel-sphere-in-water problem at `n = 48` | `crates/physis-discir/tests/conjugate3d.rs` (`solve_steady(48)`) |
 | `mms_coupled_velocity_order` | Mean observed order of the coupled Boussinesq manufactured solution's velocity L2 error on 32/64/128² grids | `crates/physis-discir/tests/mms_coupled.rs` (`coupled_manufactured_solution_order_is_second_order`) |
+| `mms_coupled3d_temperature_order` | Mean observed order of the 3D coupled thermal manufactured solution's temperature L2 error on 16/32/64³ grids | `crates/physis-discir/tests/mms_coupled3d.rs` (`coupled_3d_manufactured_solution_order_is_second_order`) |
+| `rayleigh_benard3d_critical_ra` | Interpolated critical Rayleigh number from the linear growth rates at Ra = 1500 and Ra = 1800 on the 16×16×4 periodic slab | `crates/physis-discir/tests/rayleigh_benard3d.rs` (`onset_brackets_the_critical_rayleigh_number_in_3d`) |
+| `natural_convection3d_plume_peak` | Peak upward velocity in the plume column above the hot sphere at `n = 12` for the 3D natural-convection case | `crates/physis-discir/tests/natural_convection3d.rs` (`run_case(12)`) |
 | `tau_leap_accuracy` | Relative error of the tau-leaped mean O2 against the threshold-1 continuum reference on the 5×2×2 tissue slab | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
 | `tau_leap_speedup` | Exact-SSA wall clock divided by tau-leap wall clock on the same tissue slab (skipped in debug builds) | `crates/physis-reaction/tests/spatial3d_tau.rs` (same test) |
 
@@ -43,7 +47,10 @@ energy drift is the meaningful conservation measurement there; the tissue case
 carries the mass (oxygen) balance. The CPU accuracy and iteration metrics are
 deterministic: they come from fixed grids, fixed seeds and fixed step counts, so
 a re-run reproduces the same bits. Only the GPU throughput and the tau-leap
-speedup are timing-sensitive.
+speedup are timing-sensitive. The 3D cavity, 3D MMS, Rayleigh–Bénard and
+natural-convection measurements are deterministic but release-only in practice:
+their steady-state and growth-rate runs are slow enough that `bench --check` is
+always run with `--release`.
 
 `xtask` is an xtask-style workspace binary: it calls the library APIs directly
 rather than parsing test output, and mirrors the fixture constants. If a
@@ -64,18 +71,23 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `gpu_f32_throughput` | 7.304e9 cells/s | ±30% of baseline |
 | `pressure_3d_warm_iterations` | 7.0 | ±3.0 iterations absolute |
 | `cavity_2d_ghia_error` | 0.0355 | ±0.01 absolute |
+| `cavity_3d_midplane_error` | 0.0511 | ±0.01 absolute |
 | `conjugate_3d_temperature_error` | 3.701e-3 | ±20% of baseline |
 | `mms_coupled_velocity_order` | 1.9074 | ±0.2 absolute |
+| `mms_coupled3d_temperature_order` | 1.9108 | ±0.2 absolute |
+| `rayleigh_benard3d_critical_ra` | 1677.0 | ±5% of baseline |
+| `natural_convection3d_plume_peak` | 0.2619 m/s | ±20% of baseline |
 | `tau_leap_accuracy` | 3.787e-3 | ±0.01 absolute |
 | `tau_leap_speedup` | 6.28× | ±50% of baseline |
 
 Bands in detail:
 
 - **Orders** move by at most `0.2` in measured order of accuracy. A second-order
-  scheme that degrades to first order is a breach. The coupled MMS velocity
-  order is second order now that both advection operators use the TVD-limited
-  reconstruction, so its band asserts second order on the smooth manufactured
-  solution and catches a fall back to first order in either direction.
+  scheme that degrades to first order is a breach. The coupled 2D MMS velocity
+  order and the 3D thermal MMS temperature order are second order now that the
+  advection operators use the TVD-limited reconstruction, so their bands assert
+  second order on the smooth manufactured solutions and catch a fall back to
+  first order in either direction.
 - **Drifts** may grow to `10×` the baseline, with an absolute floor of `1e-12`.
   A round-off-level baseline would otherwise give a zero-width band and flag
   pure noise; the floor still catches the real regressions the acceptance tests
@@ -83,9 +95,15 @@ Bands in detail:
 - **3D pressure iterations** are deterministic, so the band is a tight absolute
   ±3 warm CG iterations around the 32³ baseline. This is far tighter than the
   test's `< 64` assertion and catches a preconditioner that stops helping.
-- **2D cavity error**, **3D conjugate error** and **tau-leap accuracy** use
-  bands that are tighter than the corresponding acceptance thresholds (0.07,
-  1% and 5%) while leaving room for cross-platform floating-point variation.
+- **2D and 3D cavity errors**, **3D conjugate error** and **tau-leap accuracy**
+  use bands that are tighter than the corresponding acceptance thresholds
+  (0.07, 0.06, 1% and 5%) while leaving room for cross-platform floating-point
+  variation.
+- **Rayleigh–Bénard and natural-convection baselines** record the deterministic
+  3D validation outputs: the interpolated critical Rayleigh number at the
+  16×16×4 onset grid (±5%, matching the test's tolerance against the continuum
+  value) and the `n = 12` plume peak velocity (±20%, leaving room for the
+  resolution study while catching a stalled or unbounded plume).
 - **Tau-leap speedup** compares exact SSA and tau-leaping on the same machine
   in the same process, so it is robust to absolute speed. The ±50% relative band
   still catches a regression toward the test's 4× floor.
