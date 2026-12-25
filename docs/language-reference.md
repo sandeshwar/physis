@@ -27,11 +27,11 @@ The short version of the current state:
   hot-sphere, conduction, tissue, 3D, spatial-tissue and soft-block examples
   run end to end; `capillary_o2.phys` checks but is not lowered because its
   `SoftVolume3D` domain is outside the subset.
-- `--tiles BX BY` runs the 2D conduction path on a `BX x BY` brick
+- `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
-  brick refinement. Coupled, 3D and reaction runs reject either flag with exit
-  code `2` and an error naming the lowering; `--tiles` also requires two brick
-  counts that divide the grid evenly.
+  brick refinement. Coupled and reaction runs reject either flag with exit code
+  `2` and an error naming the lowering; `--tiles` also requires two brick
+  counts in 2D (three in 3D) that divide the grid evenly.
 - `--spatial` selects the 3D spatial reaction solver explicitly and rejects a
   non-3D-reaction lowering with exit code `2`; it is automatic for a
   `Volume3D` reaction module. `--mpm` is an explicit opt-in for the MPM path
@@ -924,12 +924,13 @@ cover.
   explicitly). `--grid`, `--steps` and `--json` apply to all paths (for the
   reaction path `--grid N` overrides the analytic-depth grid with an `N × N`
   grid, so `--grid 256` reaches the device diffusion path), and
-  `--tiles BX BY` and `--amr` (with `--amr-max-level N`) apply to the 2D
-  conduction path only: they step the same `Grid2D` as a brick decomposition,
-  report bricks, level distribution, splits/merges and skipped brick-steps,
-  and reject coupled, 3D and reaction lowerings with status `2`. Tiling is
-  measured about 1.5× slower at 4,000 cells; the win is adaptivity and skipped
-  work. `refine`, `sleep` and the accelerator `target` are advisory notes, and
+  `--tiles BX BY [BZ]` and `--amr` (with `--amr-max-level N`) apply to the 2D
+  and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
+  decomposition, report bricks, level distribution, splits/merges and skipped
+  brick-steps, and reject coupled and reaction lowerings with status `2`.
+  Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
+  and skipped work. `refine`, `sleep` and the accelerator `target` are
+  advisory notes, and
   mass is reported as constant because no path transports mass through the
   closed domain. A `surrogate` solve clause is accepted: the CLI runs the
   learned 2D step when the problem is inside the operator's regime, and falls

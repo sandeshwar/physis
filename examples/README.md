@@ -222,12 +222,13 @@ skipped brick-steps: 30
 tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x slower at 4k cells
 ```
 
-`--tiles BX BY` runs the 2D conduction path on `BX x BY` bricks and takes the
-same number of steps as the dense path with the same energy drift. The tiling
-note is deliberate: tiling is measured about 1.5× slower at 4,000 cells, and
-the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
-`--tiles` with exit code `2` and an `error:` line naming the lowering; see the
-exact messages in the
+`--tiles BX BY` runs a 2D conduction path on `BX x BY` bricks, and
+`--tiles BX BY BZ` runs a 3D conduction path on `BX x BY x BZ` bricks; either
+takes the same number of steps as the dense path with the same energy drift.
+The tiling note is deliberate: tiling is measured about 1.5× slower at 4,000
+cells, and the win is adaptivity and skipped work. Coupled and reaction
+modules reject `--tiles` with exit code `2` and an `error:` line naming the
+lowering; see the exact messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
 
 The adaptive 2D conduction run:
@@ -257,8 +258,8 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Like tiling, the adaptive driver covers only the 2D conduction lowering and
-rejects coupled, 3D and reaction modules with exit code `2`.
+Like tiling, the adaptive driver covers the 2D and 3D conduction lowerings and
+rejects coupled and reaction modules with exit code `2`.
 
 The reaction report has no `backend:` line on the host path. A `--backend gpu`
 request below 65,536 cells adds a note saying diffusion stays on the host; at
@@ -317,8 +318,8 @@ The limits behind this split — body motion released only by a declared body
 `--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
 thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
 the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
-and diffusion), tiled and adaptive execution for the 2D conduction path only
-(`--tiles` and `--amr` reject coupled, 3D and reaction modules), the CPU-only
+and diffusion), tiled and adaptive execution for the 2D and 3D conduction paths
+(`--tiles` and `--amr` reject coupled and reaction modules), the CPU-only
 spatial 3D reaction solver, and the limits of the MPM path (one
 `SoftBody<Material>` box, no fluid coupling, no damage integration) — are
 listed in [Runtime limits](../docs/language-reference.md#runtime-limits).

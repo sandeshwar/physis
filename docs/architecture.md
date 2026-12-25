@@ -3,7 +3,7 @@
 This page follows one source file through the workspace as it exists on `main`:
 the crates that touch it, the checks that can reject it, the configuration the
 CLI builds from it, the seven lowered numerical paths that can advance it
-(plus the tiled and adaptive 2D conduction modes), and the report that comes
+(plus the tiled and adaptive conduction modes), and the report that comes
 out. It is written against the code, not the ADRs; where the prose and the code
 disagree, the code wins. Every command and output block below was executed on
 this worktree with the debug binary built from it.
@@ -26,7 +26,7 @@ of them, and the `xtask` repository task runner. Two of the libraries
 (`physis-scale` and `physis-io`) never execute on `physis run`; the diagram
 draws them dashed. `physis-mpm` runs through the `SoftBody<Material>` lowering,
 `physis-space` runs through `physis-discir`'s tiled and adaptive brick modules
-when `--tiles BX BY` or `--amr` is passed for the 2D conduction path,
+when `--tiles BX BY [BZ]` or `--amr` is passed for a 2D or 3D conduction path,
 `physis-reaction`'s spatial 2D and 3D solvers run through the reaction
 lowerings, and `physis-surrogate` runs a 2D learned step when a `surrogate`
 solve clause lies inside the operator's regime (and otherwise reports the FVM
@@ -38,10 +38,10 @@ fallback).
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm`, optional `surrogate` | yes |
-| `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D conduction) |
+| `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow; the coupled 2D projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
-| `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled` and `discir::tiled3d` for `--tiles` on 2D conduction |
+| `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | no |
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
@@ -298,14 +298,14 @@ an `IncompressibleFlow` or `IncompressibleFlow3D`.
   however the domain is cut. Bricks are placed in the schedule's fine and
   coarse buckets by activity and sleep when quiet. `tiled3d` provides the 3D
   analogue (2×2×2 cubic bricks, bitwise-equivalent to the dense stencil, with
-  the same bucket schedule and conservation). The CLI calls the 2D driver for
-  `--tiles BX BY` and `--amr` on the 2D conduction lowering; coupled, 3D and
-  reaction lowerings reject those flags with exit code `2`.
+  the same bucket schedule and conservation). The CLI calls the 2D and 3D
+  drivers for `--tiles BX BY [BZ]` on the 2D and 3D conduction lowerings;
+  coupled and reaction lowerings reject those flags with exit code `2`.
 - **Adaptive bricks.** `amr::AmrDomain` and `amr3d::AmrDomain3D` split and
   merge bricks on a gradient or flux-residual indicator and carry pending
   coarse–fine register mass across a split/merge (reflux). `--amr` and
-  `--amr-max-level N` expose the 2D driver; the 3D driver and the
-  `physis-space::refine3d` octree geometry are library APIs.
+  `--amr-max-level N` expose both drivers; the `physis-space::refine3d` octree
+  geometry is a library API.
 - **Conservation ledger.** `ConservationLedger` (`conservation.rs:87`)
   accumulates boundary in/out per step and reports
   `drift = (final − initial) − (in − out)`, with every sum through a
@@ -356,17 +356,20 @@ body centre, velocity, torque, angular velocity and distance; a body without
 lid-driven cavity at Re = 100 is the 3D flow benchmark
 (`crates/physis-discir/tests/flow_cavity.rs`): on a 32×32 grid it reaches
 steady state in 1711 steps with a maximum u-profile error of 0.0225 against
-Ghia, Ghia & Shin (1982). The CLI does not expose the 3D tiled or AMR drivers;
-they are library APIs with `discir::tiled3d`, `discir::amr3d` and
-`physis-space::refine3d`.
+Ghia, Ghia & Shin (1982). The CLI exposes the 3D tiled and adaptive conduction
+drivers through `--tiles BX BY BZ` and `--amr`; `physis-space::refine3d`'s
+octree geometry stays a library API.
 
 ### The tiled conduction run
 
-Passing `--tiles BX BY` routes the 2D conduction lowering to
-`discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`. The
-brick counts must divide the grid evenly. The new fifth example,
-`examples/conduction_2d.phys`, lowers to 128×128 cells and at `--tiles 4 4`
-becomes 16 bricks of 32×32 cells. Its stable tiled report lines are:
+Passing `--tiles BX BY` routes a 2D conduction lowering to
+`discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`, and
+`--tiles BX BY BZ` routes a 3D conduction lowering to
+`discir::tiled3d::TiledDomain3D` via `run_tiled` / `simulate::execute_tiled3d`.
+The brick counts must divide the grid evenly (two in 2D, three in 3D). The new
+fifth example, `examples/conduction_2d.phys`, lowers to 128×128 cells and at
+`--tiles 4 4` becomes 16 bricks of 32×32 cells. Its stable tiled report lines
+are:
 
 <!-- architecture-tiled-run-output: docs_snippets.rs checks these lines -->
 
@@ -386,32 +389,37 @@ tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x
 The `tiling:` line is the honest speed story: the brick decomposition is
 measured about 1.5× slower than the dense grid at 4,000 cells; its value is
 adaptivity and skipped work. The tiled report omits `max CFL`, temperature and
-`operator split` lines. Every other lowering is rejected with exit code `2`:
+`operator split` lines. Coupled and reaction lowerings are rejected with exit
+code `2`:
 
 <!-- architecture-tiled-rejection-output: docs_snippets.rs checks these error lines -->
 
 ```text
 $ ./target/debug/physis run examples/hot_sphere_2d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a 2D coupled thermal–flow run
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a 2D coupled thermal–flow run
 exit: 2
-$ ./target/debug/physis run examples/hot_sphere_3d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a 3D thermal run
+$ ./target/debug/physis run examples/hot_sphere_3d.phys --grid 32 --tiles 2 2 2; echo "exit: $?"
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a 3D coupled thermal–flow run
 exit: 2
 $ ./target/debug/physis run examples/tissue_oxygen_2d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a reaction–diffusion run
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a reaction–diffusion run
 exit: 2
 ```
 
-`--tiles` also rejects a decomposition that does not evenly divide the grid and
-a missing `BY` brick count.
+`--tiles` also rejects a decomposition that does not evenly divide the grid, a
+wrong brick count (`--tiles takes two brick counts, BX and BY` in 2D,
+`--tiles takes three brick counts, BX, BY and BZ, for 3D` in 3D), and a
+missing `BY` count.
 
 ### The adaptive conduction run
 
-Passing `--amr` routes the 2D conduction lowering to
-`discir::amr::AmrDomain` via `run_amr` / `simulate::execute_amr`;
-`--amr-max-level N` sets the split limit. The reference run reports 268 bricks
-(16×16 base, up to level 1), 4 splits, 1024 fine cells, zero register residual
-and a relative energy drift of `1.553410460575873e-15`. Its stable lines are:
+Passing `--amr` routes a 2D conduction lowering to
+`discir::amr::AmrDomain` via `run_amr` / `simulate::execute_amr`, and a 3D
+conduction lowering to `discir::amr3d::AmrDomain3D` via `run_amr` /
+`simulate::execute_amr3d`; `--amr-max-level N` sets the split limit. The
+reference 2D run reports 268 bricks (16×16 base, up to level 1), 4 splits, 1024
+fine cells, zero register residual and a relative energy drift of
+`1.553410460575873e-15`. Its stable lines are:
 
 <!-- architecture-amr-run-output: docs_snippets.rs checks these lines -->
 
@@ -431,9 +439,9 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Like `--tiles`, `--amr` rejects the coupled, 3D and reaction lowerings with
-exit code `2`. The 3D adaptive driver (`discir::amr3d`, `physis-space::refine3d`)
-exists at library level and is not wired to a CLI flag.
+Like `--tiles`, `--amr` rejects the coupled and reaction lowerings with exit
+code `2`. The 3D adaptive driver (`discir::amr3d`) is wired to the same flag
+for the 3D conduction lowering.
 
 ### The 3D spatial reaction run
 
@@ -646,9 +654,9 @@ Attach point: the space stage sits *between* DiscIR and execution in the
 blueprint. `physis-discir` links the crate for its 2D/3D tiled bricks, bucket
 report and adaptive drivers, and `physis-reaction` links it for the spatial
 SSA's on-demand tiles, so the crate is compiled into the CLI and executed on
-`--tiles` and `--amr`. `physis run` constructs a `TiledDomain`/`AmrDomain`
-through `discir` for those flags; no CLI code constructs a `Space` or
-`Schedule` directly.
+`--tiles` and `--amr`. `physis run` constructs a 2D
+`TiledDomain`/`AmrDomain` or 3D `TiledDomain3D`/`AmrDomain3D` through `discir`
+for those flags; no CLI code constructs a `Space` or `Schedule` directly.
 
 ### `physis-scale`
 
@@ -839,8 +847,7 @@ runs the coupled solve.
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
 | General interface traction and held-body motion | `vel`/`omega` are parsed; a gravity-declared 2D body moves through `RigidBody2D` (translation and interface torque) and a gravity-declared 3D body through `Flow3DBody` (translation and rotation) | A body without `gravity` is held at its initial position and its initial `vel`/`omega` seed the flow instead of moving the body; the couple lowers temperature continuity via piecewise material properties, with interface traction coming from the Brinkman penalty rather than a declared traction | The body note states whether motion is integrated; `acceptance.rs::a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
-| 3D tiled execution from the CLI | `physis_space::Space3D`, `schedule3d`, `discir::tiled3d` with 2×2×2 bricks (bitwise-equivalent to the dense 3D stencil) | `--tiles BX BY` only accepts the 2D conduction lowering; coupled, 3D and reaction runs reject it with exit code `2`; there is no tiled GPU path | `discir::tiled3d` tests `tiled3d_conservation`, `tiled3d_equivalence`, `tiled3d_buckets`; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two` |
-| 3D adaptive resolution from the CLI | `discir::amr3d` (flux-residual AMR, 4-bucket reporting), `physis-space::refine3d` octree split/merge with reflux; the CLI wires the 2D driver through `--amr` and `--amr-max-level` | Coupled, 3D and reaction runs reject `--amr` with exit code `2`; the `refine` solve setting is an advisory note | `physis-space::refine3d`, `discir::amr3d_front`; `acceptance.rs::spatial_and_3d_reaction_unsupported_combinations_exit_two`; a 2D `--amr` run prints `backend: cpu (amr)` and the split/merge lines |
+| Tiled and adaptive execution on the GPU | `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` run the brick schedules on the CPU; the CLI wires both 2D and 3D conduction lowerings to `--tiles` and `--amr` | A `--backend gpu` request with either flag prints a note and steps on the CPU; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `acceptance.rs::tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition`, `amr_3d_conduction_run_reports_splits_merges_and_conservation`; a `--tiles 4 4 --backend gpu` run prints the CPU note |
 | MPM fluid coupling and damage in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the material_3d tests validate the z-bar and J2 material; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
 | Learned surrogate outside the 2D pure-diffusion regime | `physis-surrogate` 2D learned step (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs the 2D learned step when in regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `physis-surrogate` `three_d` tests; `acceptance.rs` surrogate fallback tests |
 | Spatial 3D tau-leaping from the CLI | `SpatialSsa3::tau_step`/`run_tau` (large-population leap) and the hybrid `step`; the 3D tissue CLI uses `with_threshold(..., 1)` and the hybrid `step` | Tau-leaping is a crate-level API, not a CLI flag | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
@@ -851,9 +858,9 @@ runs the coupled solve.
 
 The same evidence says `physis-io` export is a crate-level feature: the crate
 is a dependency of neither `physis-cli` nor the FFI path. `physis-space` runs
-through `discir::tiled` and `physis-space::refine` on the 2D conduction flags,
-and through the 3D tiled/refinement library modules, but the CLI exposes only
-the 2D drivers; `physis run` on the default paths steps one uniform grid.
+through `discir::tiled` and `discir::tiled3d` and `discir::amr`/`discir::amr3d`
+on the conduction `--tiles`/`--amr` flags; `physis run` on the default paths
+steps one uniform grid.
 
 ## Numbers in this page, and where they came from
 
