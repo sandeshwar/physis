@@ -176,7 +176,10 @@ water mean temperature: 293.15009736380557 K
   tensors are checked against their arithmetic/harmonic bounds, coarse cells
   above `--zoom-threshold` are zoomed, and the report
   (`backend: cpu (upscale)`) compares both fields with the dense fine
-  reference. Other lowerings reject the flag with exit code `2`.
+  reference. Adding `--zoom-runtime` runs the unsteady zoom runtime instead
+  (`backend: cpu (upscale runtime)`), reporting the coupling rounds, steps,
+  created and retired patches, and the zoomed and coarse-only L2 errors against
+  the fine reference. Other lowerings reject the flags with exit code `2`.
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
   block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
@@ -387,8 +390,9 @@ Coupled and reaction runs are rejected with status `2`
 and a message naming the lowering. Inflow/outflow boundary conditions and MPM
 resampling remain library-level: the CLI lowers no-slip flow domains and does
 not expose resampling. `--upscale K` (with `--zoom-threshold`) runs the steady
-2D and 3D conduction comparison through `physis-scale`; unsteady upscaling stays
-library-level. The 3D momentum operator uses the TVD-limited
+2D and 3D conduction comparison through `physis-scale`, and `--zoom-runtime`
+runs the unsteady zoom runtime on the same paths; unsteady upscaling outside
+them stays library-level. The 3D momentum operator uses the TVD-limited
 second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a

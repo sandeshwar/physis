@@ -10,6 +10,14 @@
 //! Both coarse and zoomed fields are compared with the dense fine reference on
 //! the same two-point flux discretisation, so the reported L2 error measures
 //! the coefficient model rather than a difference of schemes.
+//!
+//! `--zoom-runtime` runs the unsteady `physis-scale` runtime (`runtime` in 2D,
+//! `runtime3d` in 3D): patches spawn where a coarse step's gradient exceeds
+//! `--zoom-threshold`, evolve the fine heat equation on each step, retire when
+//! the internal gradient flattens, and override the coarse face conductance.
+//! The report gives the coupling rounds, steps, retired patches and the L2
+//! error of both the zoomed and coarse-only histories against the dense fine
+//! reference.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -19,6 +27,13 @@ use physis_scale::field::FineField;
 use physis_scale::field3d::FineField3D;
 use physis_scale::grid::{Edge, IsotropicProblem, Sides};
 use physis_scale::grid3d::{IsotropicProblem3, Sides3, relative_l2_3d};
+use physis_scale::runtime::{
+    RunReport, Runtime, RuntimeConfig, fine_reference, relative_l2 as runtime_relative_l2,
+};
+use physis_scale::runtime3d::{
+    RunReport3, Runtime3, RuntimeConfig3, fine_reference3d,
+    relative_l2_3d as runtime_relative_l2_3d,
+};
 use physis_scale::zoom::{Model, ZoomConfig, relative_l2};
 use physis_scale::zoom3d::ZoomConfig3;
 
@@ -334,6 +349,478 @@ pub fn execute_3d(
         zoom,
         elapsed: started.elapsed(),
     })
+}
+
+/// Coarse steps an unsteady `--zoom-runtime` run advances when `--steps` is
+/// not supplied.
+pub const DEFAULT_RUNTIME_STEPS: usize = 10;
+
+/// Options for an unsteady `--zoom-runtime` conduction run.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeOptions {
+    /// Fine cells per coarse cell side.
+    pub ratio: usize,
+    /// Macro gradient magnitude above which a coarse cell spawns a patch.
+    pub zoom_threshold: Option<f64>,
+    /// Coarse steps to advance; defaults to [`DEFAULT_RUNTIME_STEPS`].
+    pub steps: Option<u32>,
+}
+
+/// Summary of an unsteady zoom runtime session.
+#[derive(Debug, Clone)]
+pub struct RuntimeSummary {
+    pub threshold: f64,
+    pub dt: f64,
+    pub steps: usize,
+    pub rounds: usize,
+    pub created: usize,
+    pub retired: usize,
+    pub peak_live: usize,
+    pub patch_solves: usize,
+    pub converged: bool,
+    pub energy_drift: f64,
+}
+
+/// Result of an unsteady 2D `--zoom-runtime` run.
+#[derive(Debug)]
+pub struct RuntimeOutcome {
+    pub ratio: usize,
+    pub coarse_grid: [usize; 2],
+    pub coarse_l2: f64,
+    pub zoom_l2: f64,
+    pub runtime: RuntimeSummary,
+    pub elapsed: Duration,
+}
+
+/// Result of an unsteady 3D `--zoom-runtime` run.
+#[derive(Debug)]
+pub struct Runtime3DOutcome {
+    pub ratio: usize,
+    pub coarse_grid: [usize; 3],
+    pub coarse_l2: f64,
+    pub zoom_l2: f64,
+    pub runtime: RuntimeSummary,
+    pub elapsed: Duration,
+}
+
+fn runtime_threshold(options: RuntimeOptions) -> Result<f64, String> {
+    let threshold = options.zoom_threshold.unwrap_or(DEFAULT_ZOOM_THRESHOLD);
+    if !threshold.is_finite() || threshold < 0.0 {
+        return Err(format!(
+            "--zoom-threshold needs a finite non-negative value; got {threshold}"
+        ));
+    }
+    Ok(threshold)
+}
+
+fn runtime_steps(options: RuntimeOptions) -> Result<usize, String> {
+    let steps = options
+        .steps
+        .map_or(DEFAULT_RUNTIME_STEPS, |steps| steps as usize);
+    if steps == 0 {
+        return Err("--zoom-runtime needs at least one step".to_owned());
+    }
+    Ok(steps)
+}
+
+fn initial_temperature(config: &ThermalConfig) -> Vec<f64> {
+    let (nx, ny) = (config.grid.nx(), config.grid.ny());
+    let mut values = Vec::with_capacity(nx * ny);
+    for j in 0..ny {
+        for i in 0..nx {
+            values.push(config.temperature.value(i as isize, j as isize));
+        }
+    }
+    values
+}
+
+fn initial_temperature_3d(config: &Thermal3DConfig) -> Vec<f64> {
+    let (nx, ny, nz) = (config.grid.nx(), config.grid.ny(), config.grid.nz());
+    let mut values = Vec::with_capacity(nx * ny * nz);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                values.push(config.temperature.value(i as isize, j as isize, k as isize));
+            }
+        }
+    }
+    values
+}
+
+fn summarize_runtime(report: &RunReport, threshold: f64, dt: f64, steps: usize) -> RuntimeSummary {
+    RuntimeSummary {
+        threshold,
+        dt,
+        steps,
+        rounds: report.steps.iter().map(|step| step.picard_rounds).sum(),
+        created: report.created(),
+        retired: report.retired(),
+        peak_live: report.peak_live(),
+        patch_solves: report.patch_solves,
+        converged: report.steps.iter().all(|step| step.converged),
+        energy_drift: report.energy_drift,
+    }
+}
+
+fn summarize_runtime_3d(
+    report: &RunReport3,
+    threshold: f64,
+    dt: f64,
+    steps: usize,
+) -> RuntimeSummary {
+    RuntimeSummary {
+        threshold,
+        dt,
+        steps,
+        rounds: report.steps.iter().map(|step| step.picard_rounds).sum(),
+        created: report.created(),
+        retired: report.retired(),
+        peak_live: report.peak_live(),
+        patch_solves: report.patch_solves,
+        converged: report.steps.iter().all(|step| step.converged),
+        energy_drift: report.energy_drift,
+    }
+}
+
+/// Runs the unsteady zoom runtime for a lowered 2D conduction configuration
+/// and compares the zoomed and coarse-only histories with the dense fine
+/// reference.
+///
+/// The coarse step is the module's horizon divided by the step count, so the
+/// run covers the declared horizon in `--steps` steps. Patches spawn when a
+/// coarse cell's temperature drop exceeds `--zoom-threshold` times the coarse
+/// cell width, and retire at a fifth of that threshold.
+///
+/// # Errors
+///
+/// Returns a message when the grid cannot be upscaled by the requested ratio,
+/// when the threshold or step count is invalid, or when the runtime or fine
+/// reference solve fails.
+pub fn execute_runtime(
+    config: &ThermalConfig,
+    options: RuntimeOptions,
+) -> Result<RuntimeOutcome, String> {
+    let started = Instant::now();
+    let ratio = options.ratio;
+    if ratio == 0 {
+        return Err("--upscale needs a positive factor".to_owned());
+    }
+    let threshold = runtime_threshold(options)?;
+    let steps = runtime_steps(options)?;
+    let fine = conductivity(config)?;
+    let (nx, ny) = (fine.nx(), fine.ny());
+    if nx != ny {
+        return Err(format!(
+            "--upscale needs a square conduction grid; got {nx} x {ny}"
+        ));
+    }
+    if !nx.is_multiple_of(ratio) {
+        return Err(format!(
+            "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny}"
+        ));
+    }
+    let dt = config.duration / steps as f64;
+    let coarse_n = nx / ratio;
+    let h = 1.0 / coarse_n as f64;
+    let create_tol = (threshold * h).max(f64::EPSILON);
+    let retire_tol = 0.2 * create_tol;
+    let initial = initial_temperature(config);
+
+    let mut runtime = Runtime::new(
+        fine.clone(),
+        initial.clone(),
+        RuntimeConfig {
+            ratio,
+            dt,
+            create_tol,
+            retire_tol,
+            ..RuntimeConfig::default()
+        },
+    )
+    .map_err(|error| format!("zoom runtime rejected the field: {error}"))?;
+    let mut baseline = Runtime::new(
+        fine.clone(),
+        initial.clone(),
+        RuntimeConfig {
+            dt,
+            ..RuntimeConfig::coarse_only(ratio)
+        },
+    )
+    .map_err(|error| format!("coarse runtime rejected the field: {error}"))?;
+
+    let fine_run = fine_reference(&fine, &initial, dt, steps, 1e-12)
+        .map_err(|error| format!("fine runtime reference failed: {error}"))?;
+    let report = runtime
+        .run(steps)
+        .map_err(|error| format!("zoom runtime failed: {error}"))?;
+    let coarse_report = baseline
+        .run(steps)
+        .map_err(|error| format!("coarse runtime failed: {error}"))?;
+
+    let coarse_l2 = runtime_relative_l2(
+        &coarse_report.final_state,
+        &fine_run.values,
+        (nx, ny),
+        ratio,
+    );
+    let zoom_l2 = runtime_relative_l2(&report.final_state, &fine_run.values, (nx, ny), ratio);
+
+    Ok(RuntimeOutcome {
+        ratio,
+        coarse_grid: [coarse_n, coarse_n],
+        coarse_l2,
+        zoom_l2,
+        runtime: summarize_runtime(&report, threshold, dt, steps),
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Runs the unsteady zoom runtime for a lowered 3D conduction configuration
+/// and compares the zoomed and coarse-only histories with the dense fine
+/// reference.
+///
+/// # Errors
+///
+/// Returns a message when the grid is not cubic or cannot be upscaled by the
+/// requested ratio, when the threshold or step count is invalid, or when the
+/// runtime or fine reference solve fails.
+pub fn execute_runtime_3d(
+    config: &Thermal3DConfig,
+    options: RuntimeOptions,
+) -> Result<Runtime3DOutcome, String> {
+    let started = Instant::now();
+    let ratio = options.ratio;
+    if ratio == 0 {
+        return Err("--upscale needs a positive factor".to_owned());
+    }
+    let threshold = runtime_threshold(options)?;
+    let steps = runtime_steps(options)?;
+    let fine = conductivity_3d(config)?;
+    let (nx, ny, nz) = (fine.nx(), fine.ny(), fine.nz());
+    if nx != ny || ny != nz {
+        return Err(format!(
+            "--upscale needs a cubic conduction grid; got {nx} x {ny} x {nz}"
+        ));
+    }
+    if !nx.is_multiple_of(ratio) {
+        return Err(format!(
+            "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny} x {nz}"
+        ));
+    }
+    let dt = config.duration / steps as f64;
+    let coarse_n = nx / ratio;
+    let h = 1.0 / coarse_n as f64;
+    let create_tol = (threshold * h).max(f64::EPSILON);
+    let retire_tol = 0.2 * create_tol;
+    let initial = initial_temperature_3d(config);
+
+    let mut runtime = Runtime3::new(
+        fine.clone(),
+        initial.clone(),
+        RuntimeConfig3 {
+            ratio,
+            dt,
+            create_tol,
+            retire_tol,
+            ..RuntimeConfig3::default()
+        },
+    )
+    .map_err(|error| format!("zoom runtime rejected the field: {error}"))?;
+    let mut baseline = Runtime3::new(
+        fine.clone(),
+        initial.clone(),
+        RuntimeConfig3 {
+            dt,
+            ..RuntimeConfig3::coarse_only3(ratio)
+        },
+    )
+    .map_err(|error| format!("coarse runtime rejected the field: {error}"))?;
+
+    let fine_run = fine_reference3d(&fine, &initial, dt, steps, 1e-10)
+        .map_err(|error| format!("fine runtime reference failed: {error}"))?;
+    let report = runtime
+        .run(steps)
+        .map_err(|error| format!("zoom runtime failed: {error}"))?;
+    let coarse_report = baseline
+        .run(steps)
+        .map_err(|error| format!("coarse runtime failed: {error}"))?;
+
+    let coarse_l2 = runtime_relative_l2_3d(
+        &coarse_report.final_state,
+        &fine_run.values,
+        (nx, ny, nz),
+        ratio,
+    );
+    let zoom_l2 =
+        runtime_relative_l2_3d(&report.final_state, &fine_run.values, (nx, ny, nz), ratio);
+
+    Ok(Runtime3DOutcome {
+        ratio,
+        coarse_grid: [coarse_n, coarse_n, coarse_n],
+        coarse_l2,
+        zoom_l2,
+        runtime: summarize_runtime_3d(&report, threshold, dt, steps),
+        elapsed: started.elapsed(),
+    })
+}
+
+/// An unsteady `--zoom-runtime` run report as the text the CLI prints.
+pub struct RuntimeReport<'a> {
+    pub outcome: &'a RuntimeOutcome,
+    pub config: &'a ThermalConfig,
+}
+
+fn write_runtime_lines(f: &mut fmt::Formatter<'_>, runtime: &RuntimeSummary) -> fmt::Result {
+    writeln!(f, "zoom threshold: {:?}", runtime.threshold)?;
+    writeln!(f, "zoom steps: {}", runtime.steps)?;
+    writeln!(f, "zoom rounds: {}", runtime.rounds)?;
+    writeln!(f, "zoom created: {}", runtime.created)?;
+    writeln!(f, "zoom retired: {}", runtime.retired)?;
+    writeln!(f, "zoom peak live: {}", runtime.peak_live)?;
+    writeln!(f, "zoom patch solves: {}", runtime.patch_solves)?;
+    writeln!(f, "zoom energy drift: {:?}", runtime.energy_drift)?;
+    writeln!(f, "zoom converged: {}", runtime.converged)
+}
+
+impl fmt::Display for RuntimeReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = self.outcome;
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: cpu (upscale runtime)")?;
+        writeln!(f, "upscale ratio: {}", outcome.ratio)?;
+        writeln!(
+            f,
+            "coarse grid: {} x {} cells",
+            outcome.coarse_grid[0], outcome.coarse_grid[1]
+        )?;
+        write_runtime_lines(f, &outcome.runtime)?;
+        writeln!(f, "L2 error (coarse): {:?}", outcome.coarse_l2)?;
+        writeln!(f, "L2 error (zoomed): {:?}", outcome.zoom_l2)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// A 3D unsteady `--zoom-runtime` run report as the text the CLI prints.
+pub struct Runtime3DReport<'a> {
+    pub outcome: &'a Runtime3DOutcome,
+    pub config: &'a Thermal3DConfig,
+}
+
+impl fmt::Display for Runtime3DReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = self.outcome;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.nz(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: cpu (upscale runtime)")?;
+        writeln!(f, "upscale ratio: {}", outcome.ratio)?;
+        writeln!(
+            f,
+            "coarse grid: {} x {} x {} cells",
+            outcome.coarse_grid[0], outcome.coarse_grid[1], outcome.coarse_grid[2]
+        )?;
+        write_runtime_lines(f, &outcome.runtime)?;
+        writeln!(f, "L2 error (coarse): {:?}", outcome.coarse_l2)?;
+        writeln!(f, "L2 error (zoomed): {:?}", outcome.zoom_l2)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+}
+
+fn write_runtime_json(out: &mut String, runtime: &RuntimeSummary) {
+    out.push_str(&format!(
+        "  \"zoom\": {{\n    \"threshold\": {},\n    \"dt\": {},\n    \"steps\": {},\n    \
+         \"rounds\": {},\n    \"created\": {},\n    \"retired\": {},\n    \
+         \"peak_live\": {},\n    \"patch_solves\": {},\n    \"energy_drift\": {},\n    \
+         \"converged\": {}\n  }},\n",
+        json_number(runtime.threshold),
+        json_number(runtime.dt),
+        runtime.steps,
+        runtime.rounds,
+        runtime.created,
+        runtime.retired,
+        runtime.peak_live,
+        runtime.patch_solves,
+        json_number(runtime.energy_drift),
+        runtime.converged
+    ));
+}
+
+/// The same unsteady `--zoom-runtime` report as one JSON object.
+pub fn runtime_to_json(outcome: &RuntimeOutcome, config: &ThermalConfig) -> String {
+    let mut out = String::from("{\n");
+    out.push_str("  \"backend\": \"cpu (upscale runtime)\",\n");
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+        config.grid.nx(),
+        config.grid.ny(),
+        json_number(config.grid.dx())
+    ));
+    out.push_str(&format!("  \"upscale_ratio\": {},\n", outcome.ratio));
+    out.push_str(&format!(
+        "  \"coarse_grid\": {{\"nx\": {}, \"ny\": {}}},\n",
+        outcome.coarse_grid[0], outcome.coarse_grid[1]
+    ));
+    write_runtime_json(&mut out, &outcome.runtime);
+    out.push_str(&format!(
+        "  \"l2_error_coarse\": {},\n",
+        json_number(outcome.coarse_l2)
+    ));
+    out.push_str(&format!(
+        "  \"l2_error_zoomed\": {},\n",
+        json_number(outcome.zoom_l2)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {}\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("}\n");
+    out
+}
+
+/// The same 3D unsteady `--zoom-runtime` report as one JSON object.
+pub fn runtime_3d_to_json(outcome: &Runtime3DOutcome, config: &Thermal3DConfig) -> String {
+    let mut out = String::from("{\n");
+    out.push_str("  \"backend\": \"cpu (upscale runtime)\",\n");
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
+        config.grid.nx(),
+        config.grid.ny(),
+        config.grid.nz(),
+        json_number(config.grid.dx()),
+        json_number(config.grid.dy()),
+        json_number(config.grid.dz())
+    ));
+    out.push_str(&format!("  \"upscale_ratio\": {},\n", outcome.ratio));
+    out.push_str(&format!(
+        "  \"coarse_grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}}},\n",
+        outcome.coarse_grid[0], outcome.coarse_grid[1], outcome.coarse_grid[2]
+    ));
+    write_runtime_json(&mut out, &outcome.runtime);
+    out.push_str(&format!(
+        "  \"l2_error_coarse\": {},\n",
+        json_number(outcome.coarse_l2)
+    ));
+    out.push_str(&format!(
+        "  \"l2_error_zoomed\": {},\n",
+        json_number(outcome.zoom_l2)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {}\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("}\n");
+    out
 }
 
 /// An `--upscale` run report as the text the CLI prints.

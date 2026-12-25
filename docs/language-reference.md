@@ -40,7 +40,9 @@ The short version of the current state:
   conduction comparison through `physis-scale`: it checks the upscaled effective
   tensors against their arithmetic/harmonic bounds, compares the coarse solve
   with the dense fine reference, and zooms coarse cells above the gradient
-  threshold. Other lowerings reject it with exit code `2`.
+  threshold. Adding `--zoom-runtime` runs the unsteady zoom runtime on those
+  paths instead and reports the coupling rounds, steps, retired patches and L2
+  errors. Other lowerings reject the flag with exit code `2`.
 - `--spatial` selects the 3D spatial reaction solver explicitly and rejects a
   non-3D-reaction lowering with exit code `2`; it is automatic for a
   `Volume3D` reaction module. `--spatial-exact` names the default exact hybrid
@@ -1071,8 +1073,9 @@ cover.
   on the CPU and print a note when the GPU is requested.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
-  and 3D conduction comparison through `physis-scale` and rejects other
-  lowerings with status `2`. `refine`, `sleep` and the accelerator `target` are
+  and 3D conduction comparison through `physis-scale` and `--zoom-runtime` runs
+  the unsteady zoom runtime on those paths; other lowerings are rejected with
+  status `2`. `refine`, `sleep` and the accelerator `target` are
   advisory notes, and
   mass is reported as constant because no path transports mass through the
   closed domain. A `surrogate` solve clause is accepted: the CLI runs the

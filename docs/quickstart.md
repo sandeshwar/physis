@@ -571,6 +571,21 @@ reference. Coarse cells whose macro gradient exceeds `--zoom-threshold`
 uses `backend: cpu (upscale)`; `--json` emits the same figures. Other lowerings
 reject the flag with exit code `2`.
 
+Add `--zoom-runtime` to run the unsteady zoom runtime on the same 2D or 3D
+conduction path instead. `--upscale K` sets the fine-to-coarse ratio, coarse
+cells above `--zoom-threshold` spawn patches that evolve with the coarse step
+and retire when their internal gradient flattens, and `--steps N` (default 10)
+sets the number of coarse steps over the module horizon:
+
+```sh
+./target/debug/physis run examples/conduction_2d.phys --upscale 8 --zoom-runtime --steps 4
+```
+
+The report (`backend: cpu (upscale runtime)`) gives the coupling rounds, steps,
+created and retired patches, and both the zoomed and coarse-only L2 errors
+against the dense fine reference. Other lowerings reject `--zoom-runtime` with
+exit code `2`.
+
 ### Run the soft-body example
 
 ```sh
