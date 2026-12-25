@@ -948,8 +948,11 @@ cover.
   that declares `gravity` translates and rotates through the grid; a body
   without gravity is held. The coupled path puts the projection and thermal
   diffusion on the device at 32,768 cells or more and keeps them on the host
-  below with a note. A single `reaction` declaration selects the
-  reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
+  below with a note. The 2D and 3D flow lowerings always use no-slip bounds:
+  the library's inflow/outflow boundaries (with the 2D homogeneous Dirichlet
+  pressure outlet), the 3D momentum advection-scheme choice and MPM resampling
+  are not reachable from `physis run` yet. A single `reaction` declaration
+  selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
   compartment SSA solver with the same `∂(Vessel ∩ Tissue)` permeable-wall
   couple and an exact integer molecule ledger (`--spatial` names it
@@ -983,15 +986,16 @@ cover.
   solve.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a double-single
-  Jacobi-preconditioned pressure projection, and a geometric V-cycle for the
+  V-cycle-preconditioned pressure projection, and a geometric V-cycle for the
   3D projection (32× fewer iterations at 64³) with device-resident 3D velocity.
   `physis run --backend gpu` dispatches a 2D module's thermal step to it, by
   itself or inside the coupled flow solve. A coupled run projects pressure on
   the device when the grid has at least 65,536 cells (256×256) and keeps the
   host projection below, stating the choice in a `note:` line: at 80×80 the
   device solve is dispatch-bound and 2.3× slower, while measured end to end in
-  release it is 4.5× faster at 256² and 25.8× faster at 512² than the mixed
-  path (device thermal step, host projection). Momentum prediction and Brinkman
+  release (`--steps 2`, best of three) the GPU run is 5.3× faster than the CPU
+  at 256² and 45× faster at 512², and the device projection is 5.4× (47×)
+  faster than the mixed path there. Momentum prediction and Brinkman
   penalization stay on the CPU. A 2D reaction run puts its zero-velocity
   diffusion step on the device at 65,536 cells or more and keeps it on the host
   below with a note; the capillary wall exchange, implicit Michaelis–Menten

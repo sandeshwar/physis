@@ -115,6 +115,14 @@ run_cached cavity "cargo test --quiet -p physis-discir --test flow_cavity -- --n
 run_cached flow3dp "cargo test --quiet -p physis-discir --test flow3d_pressure -- --nocapture"
 run_cached tau3d "cargo test --quiet -p physis-reaction --test spatial3d_tau -- --nocapture"
 run_cached gpu2d "cargo test --quiet -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture"
+run_cached inflow2d "cargo test --quiet -p physis-discir --test inflow_outflow_channel -- --nocapture"
+run_cached ioflow3d "cargo test --quiet -p physis-discir --test flow3d_inflow -- --nocapture"
+run_cached duct3d "cargo test --quiet -p physis-discir --test flow3d_duct -- --nocapture"
+run_cached poisson3d "cargo test --quiet -p physis-discir --test poisson3d_order -- --nocapture"
+run_cached dvd "cargo test --quiet -p physis-discir --test natural_convection_cavity -- --nocapture"
+run_cached temporal "cargo test --quiet -p physis-discir --test mms_temporal -- --nocapture"
+run_cached resample3d "cargo test --quiet -p physis-mpm --test resample3d -- --nocapture"
+run_cached thresh3d "cargo test --quiet -p physis-reaction --test spatial3d_threshold -- --nocapture"
 run_cached mms2d "cargo test --quiet -p physis-discir --test mms_coupled -- --nocapture"
 run_cached mms3d "cargo test --quiet -p physis-discir --test mms_coupled3d -- --nocapture"
 run_cached rb3d "cargo test --quiet -p physis-discir --test rayleigh_benard3d -- --nocapture"
@@ -299,6 +307,20 @@ check_sed B18 bench '"cavity_2d_ghia_error": ([^,]+)' 0.001 abs
 check_sed B19 bench '"conjugate_3d_temperature_error": ([^,]+)' 0.01 rel
 check_sed B20 bench '"mms_coupled_velocity_order": ([^,]+)' 0.01 abs
 check_sed B21 bench '"tau_leap_accuracy": ([^,]+)' 0.001 abs
+
+# Newest validation wave
+check_sed V01 inflow2d 'mid-channel L2 error vs analytic parabola: ([0-9.]+)%' 1e-4 abs
+check_sed V02 inflow2d 'relative mismatch=([-0-9.eE+]+)' 0.05 rel
+check_sed V03 inflow2d 'x = 1\.938: L2 error vs Poiseuille = ([0-9.]+)%' 1e-3 abs
+check_sed V10 poisson3d '3D multigrid Poisson mean observed order ([-0-9.eE+]+)' 0.01 abs
+check_sed V11 dvd 'natural convection Ra=1000 n=32: Nu=([0-9.]+)' 0.001 rel
+check_sed V12 dvd 'natural convection Ra=10000 n=32: Nu=([0-9.]+)' 0.001 rel
+check_sed V14 resample3d 'without resampling: max particle axis ([-0-9.eE+]+) m' 1e-6 rel
+check_sed V15 temporal 'temporal orders \(fixed grid, vs dt=0\.00025\): u=\[([0-9.]+)' 0.01 abs
+check_sed V16 temporal 'heun-only temporal orders: T=\[([0-9.]+)' 0.01 abs
+check_sed V17 duct3d 'duct n=2x16x16: L2 error ([-0-9.eE+]+)%' 0.01 rel
+check_sed V18 ioflow3d 'mid-channel L2 error ([-0-9.eE+]+)%' 0.01 rel
+check_sed V19 thresh3d 'spread across thresholds .* \(([0-9.]+)% of the mean\)' 0.05 abs
 
 if [ "$fail" -ne 0 ]; then
     echo "check-claims: FAILED ($checked claims checked)" >&2
