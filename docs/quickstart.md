@@ -4,6 +4,117 @@ This is the shortest path from a checkout to a checked module and a running
 thermal simulation. It takes about five minutes on a machine with a Rust
 toolchain.
 
+## Walkthrough
+
+This tour exercises the current CLI on the hot-sphere module. Run every command
+from the repository root; the sections below link to the reference pages for
+the full flag list and report fields.
+
+Build the release binary:
+
+```sh
+cargo build --release -p physis-cli
+```
+
+The first build ends with (timing depends on your machine and cache):
+
+```text
+    Finished `release` profile [optimized] target(s) in 42.46s
+```
+
+Type-check the module. `check` prints one summary line and exits `0`:
+
+```text
+$ ./target/release/physis check examples/hot_sphere_2d.phys
+ok: 12 items
+```
+
+`fmt` prints the canonically formatted module to stdout without changing the
+file. Pipe or redirect it to save the result; the first lines are:
+
+```text
+$ ./target/release/physis fmt examples/hot_sphere_2d.phys | head -n 3
+domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2<mm>..5<cm>]
+
+material Water {
+```
+
+Run the simulation with the default `--backend auto`:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys
+```
+
+On this Metal machine `auto` selects the GPU. The stdout report starts:
+
+```text
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+```
+
+and ends with:
+
+```text
+mass drift: 0.0 (relative 0.0)
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964179535209 K
+water mean temperature: 293.1517366517635 K
+```
+
+Advisory `note:` lines go to stderr and `elapsed:` varies per run. Without a
+GPU adapter, `auto` chooses `backend: cpu` and the CPU energy drift is `0.0`;
+the pinned CPU reference and a reading guide are in
+[the hot-sphere section](#4-run-the-hot-sphere-example).
+
+To require the device, ask for it explicitly:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys --backend gpu
+```
+
+It reports `backend: gpu (metal)` and exits `3` when no adapter exists. At this
+80×80 grid the pressure projection stays on the host:
+
+```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
+backend: gpu (metal)
+```
+
+Add `--png PATH` to the run to write the final temperature field as a PNG
+heatmap:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys --png hot_sphere_2d.png
+```
+
+The run writes the file and reports its size on stderr:
+
+```text
+export: hot_sphere_2d.png (25748 bytes)
+```
+
+`--vti PATH` writes the final scalar field as a VTK XML image, and `--pvd DIR`
+writes a step-indexed `.vti` series; see
+[ADR 0012](adr/0012-field-export.md) for the export formats.
+
+For scripts, add `--json`. It prints one pretty-printed JSON object on stdout
+that mirrors the text report plus `operator_split`, `grid` and `notes` (the
+notes are still written to stderr as well). Shortening the run with `--steps`
+keeps this first look small:
+
+```text
+$ ./target/release/physis run examples/hot_sphere_2d.phys --json --steps 1 --backend cpu | head -n 5
+{
+  "backend": "cpu",
+  "steps": 1,
+  "simulated_seconds": 0.0994335153889575,
+  "max_courant": 0.000637649798085499,
+```
+
+Drop `--steps` to run the full 51-step horizon.
+
 ## 1. Install the pinned toolchain
 
 The workspace pins Rust 1.95.0 with `rustfmt` and `clippy` in
