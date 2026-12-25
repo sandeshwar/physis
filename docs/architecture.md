@@ -499,6 +499,10 @@ run by `cargo test`:
 - **3D multigrid Poisson** (`poisson3d_order.rs`): a manufactured pressure on
   16/32/64³ converges at mean observed order `2.001` with `10`/`11`/`13` CG
   iterations.
+- **3D heat mode** (`heat3d_mode.rs`): the lowest Fourier mode on the unit cube
+  with zero Dirichlet walls decays against the separable analytic solution
+  `sin(πx) sin(πy) sin(πz) e^{-3π²αt}` with relative L2 errors `2.402e-4` at
+  16³ and `5.961e-5` at 32³, an observed second-order rate of `2.011`.
 - **3D square duct** (`flow3d_duct.rs`): Poiseuille flow against the series
   solution reaches `0.8920%` relative L2 error at `2×16×16` with a `3.89×`
   coarse/fine error ratio at `2×8×8` vs `2×16×16`.
@@ -1266,6 +1270,7 @@ steps one uniform grid.
 | Conjugate convection | Ra_D 1382; solid temperature drops 0.2803/0.2825/0.2838 on 32²/48²/64²; 64² plume peak 0.27168 m/s; energy drift 1.528e-16 | `physis-discir` `conjugate_convection` test |
 | 3D Taylor–Green | 16/32/64³ relative L2 errors 2.535e-5, 6.499e-6, 1.632e-6; orders 1.964 and 1.993; mean 1.979 | `physis-discir` `taylor_green3d_order` test |
 | 3D multigrid Poisson | 16/32/64³ relative L2 3.219e-3, 8.036e-4, 2.008e-4; orders 2.002 and 2.001; CG 10/11/13 | `physis-discir` `poisson3d_order` test |
+| 3D heat mode (unit cube) | 16/32³ relative L2 2.402e-4, 5.961e-5; order 2.011 | `physis-discir` `heat3d_mode` test |
 | 3D square duct | 2×16×16 L2 error 0.8920%, peak u 0.734458 vs 0.736714; coarse/fine ratio 3.89 | `physis-discir` `flow3d_duct` test |
 | Temporal order | Coupled split: u order 1.101/1.098, T 1.042/1.081 on 32²; Heun thermal alone: T 1.947/1.968 | `physis-discir` `mms_temporal` test |
 | 3D MPM resampling | 90 → 144 particles by 54 splits; max particle axis 0.0298 → 0.0250 m; max stretch 1.492 → 1.499; mass exact, energy change 0; total-energy drift 6.866e-2 vs 3.002e-1 J | `physis-mpm` `resample3d` test |

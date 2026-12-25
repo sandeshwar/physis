@@ -122,6 +122,7 @@ run_cached inflow2d "cargo test --quiet -p physis-discir --test inflow_outflow_c
 run_cached ioflow3d "cargo test --quiet -p physis-discir --test flow3d_inflow -- --nocapture"
 run_cached duct3d "cargo test --quiet -p physis-discir --test flow3d_duct -- --nocapture"
 run_cached poisson3d "cargo test --quiet -p physis-discir --test poisson3d_order -- --nocapture"
+run_cached heat3d "cargo test --quiet -p physis-discir --test heat3d_mode -- --nocapture"
 run_cached dvd "cargo test --quiet -p physis-discir --test natural_convection_cavity -- --nocapture"
 run_cached temporal "cargo test --quiet -p physis-discir --test mms_temporal -- --nocapture"
 run_cached resample3d "cargo test --quiet -p physis-mpm --test resample3d -- --nocapture"
@@ -333,6 +334,7 @@ check_sed V16 temporal 'heun-only temporal orders: T=\[([0-9.]+)' 0.01 abs
 check_sed V17 duct3d 'duct n=2x16x16: L2 error ([-0-9.eE+]+)%' 0.01 rel
 check_sed V18 ioflow3d 'mid-channel L2 error ([-0-9.eE+]+)%' 0.01 rel
 check_sed V19 thresh3d 'spread across thresholds .* \(([0-9.]+)% of the mean\)' 0.05 abs
+check_sed V22 heat3d '3d heat mode observed order \(16->32\): ([-0-9.eE+]+)' 0.01 abs
 
 if [ "$fail" -ne 0 ]; then
     echo "check-claims: FAILED ($checked claims checked)" >&2
