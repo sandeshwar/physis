@@ -16,7 +16,10 @@ incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
 can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
-the coupled and reaction lowerings reject both flags. The thermal step runs on
+the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
+2D `--tiles BX BY` run steps its bricks on the device through
+`DsTiledTransportSolver`; 3D tiled and `--amr` execution stay on the CPU. The
+thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
 coupled path. A 2D coupled run also puts the momentum prediction, Brinkman
@@ -153,9 +156,14 @@ water mean temperature: 293.15009736380557 K
   path on a 4×4 brick decomposition: a 128×128 grid in 3 steps, 16 bricks of
   32×32 cells, 30 skipped brick-steps, and zero energy drift. The report states
   the honest speed story: tiling is measured about 1.5× slower at 4,000 cells
-  and the win is adaptivity and skipped work, not raw speed. `--tiles BX BY BZ`
-  also runs the 3D conduction path, and `--tiles` rejects coupled and reaction
-  runs with exit code `2` and a message naming the lowering it refused.
+  and the win is adaptivity and skipped work, not raw speed. With `--backend
+  gpu`, the same 2D `--tiles 4 4` run steps the brick layout on the device
+  through `DsTiledTransportSolver` (a device-side halo gather with two-level
+  cell buckets and every brick advancing together; brick-level sleeping stays
+  on the CPU tiled path). `--tiles BX BY BZ` also runs the 3D conduction path
+  on the CPU (with a note when the GPU is requested), and `--tiles` rejects
+  coupled and reaction runs with exit code `2` and a message naming the
+  lowering it refused.
 - `physis run examples/conduction_2d.phys --amr` runs the same 128×128 grid on
   the adaptive brick path: 3 steps, 268 bricks (16×16 base, up to level 1), 4
   splits, 1024 fine cells, zero register residual and a relative energy drift
@@ -371,7 +379,10 @@ projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps it on the host below with a note; the 3D
 spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
 `--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
-brick decomposition; coupled and reaction runs are rejected with status `2`
+brick decomposition; a 2D `--tiles BX BY` run with `--backend gpu` uses
+`DsTiledTransportSolver` so the brick layout steps on the device, while 3D
+`--tiles` and `--amr` stay on the CPU with a note when the GPU is requested.
+Coupled and reaction runs are rejected with status `2`
 and a message naming the lowering. Inflow/outflow boundary conditions and MPM
 resampling remain library-level: the CLI lowers no-slip flow domains and does
 not expose resampling. `--upscale K` (with `--zoom-threshold`) runs the steady

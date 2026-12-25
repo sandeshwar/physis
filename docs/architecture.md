@@ -40,7 +40,7 @@ fallback).
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil, transport, 2D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and advection–diffusion at ≥ 32,768 cells) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D transport, 2D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow and the 2D `--tiles` brick layout; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D conduction `--upscale` steady comparison and zoom |
@@ -510,8 +510,16 @@ Passing `--tiles BX BY` routes a 2D conduction lowering to
 `discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`, and
 `--tiles BX BY BZ` routes a 3D conduction lowering to
 `discir::tiled3d::TiledDomain3D` via `run_tiled` / `simulate::execute_tiled3d`.
-The brick counts must divide the grid evenly (two in 2D, three in 3D). The new
-fifth example, `examples/conduction_2d.phys`, lowers to 128×128 cells and at
+With `--backend gpu`, a 2D `--tiles BX BY` run instead routes to
+`physis_gpu::DsTiledTransportSolver` via `run_tiled` / `gpu::execute_tiled`:
+the bricks are packed into one device field with a device-side halo gather and
+step through the same two-level transport kernel as the dense device path.
+Every brick advances together in that driver, so brick-level sleeping and
+skipped brick-steps stay on the CPU `discir::tiled` schedule; the GPU path also
+requires each brick extent to be a multiple of eight. A 3D `--tiles` run or any
+`--amr` run with `--backend gpu` prints a note and steps on the CPU. The brick
+counts must divide the grid evenly (two in 2D, three in 3D). The new fifth
+example, `examples/conduction_2d.phys`, lowers to 128×128 cells and at
 `--tiles 4 4` becomes 16 bricks of 32×32 cells. Its stable tiled report lines
 are:
 
@@ -533,7 +541,27 @@ tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x
 The `tiling:` line is the honest speed story: the brick decomposition is
 measured about 1.5× slower than the dense grid at 4,000 cells; its value is
 adaptivity and skipped work. The tiled report omits `max CFL`, temperature and
-`operator split` lines. Coupled and reaction lowerings are rejected with exit
+`operator split` lines. On the device the 2D `--tiles` run uses
+`DsTiledTransportSolver` for the brick layout: the halo gather and two-level
+cell buckets run on the GPU, every brick advances together, and the report
+names the cell buckets and dispatches instead of brick-level sleeps and skipped
+brick-steps:
+
+<!-- architecture-tiled-gpu-run-output: docs_snippets.rs checks these lines -->
+
+```text
+note: the 2D tiled conduction schedule steps on the device (device-side halo gather, every brick advancing together); brick-level sleeping stays on the CPU tiled path
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: gpu (metal) (tiled)
+steps: 3
+simulated seconds: 5.0
+bricks: 16 (4 x 4 of 32 x 32 cells)
+cell buckets: fine 0.3% / coarse 99.7%
+dispatches per step: 6
+tiling: the 2D brick decomposition steps on the device with a device-side halo gather; every brick advances together, so brick-level sleeping and skipped brick-steps stay on the CPU tiled path
+```
+
+Coupled and reaction lowerings are rejected with exit
 code `2`:
 
 <!-- architecture-tiled-rejection-output: docs_snippets.rs checks these error lines -->
@@ -1108,7 +1136,7 @@ runs the coupled solve.
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
 | General interface traction and held-body motion | `vel`/`omega`/`gravity` release a body in the coupled 2D (`RigidBody2D`, translation and interface torque) and 3D (`Flow3DBody`, translation and rotation) paths; a body that declares none of them is held at its initial position | Declared interface traction is still not wired: the couple lowers temperature continuity via piecewise material properties and the interface traction comes from the Brinkman penalty rather than a declared `traction`/force term | The body note states whether motion is integrated; `acceptance.rs::a_body_with_a_declared_velocity_moves_without_gravity`, `a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
-| Tiled and adaptive execution on the GPU | `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` run the brick schedules on the CPU; the CLI wires both 2D and 3D conduction lowerings to `--tiles` and `--amr` | A `--backend gpu` request with either flag prints a note and steps on the CPU; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `acceptance.rs::tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition`, `amr_3d_conduction_run_reports_splits_merges_and_conservation`; a `--tiles 4 4 --backend gpu` run prints the CPU note |
+| Tiled and adaptive execution on the GPU | `physis-gpu::DsTiledTransportSolver` runs the 2D `--tiles BX BY` conduction brick layout on the device (device-side halo gather, two-level cell buckets, every brick advancing together); `discir::tiled3d`, `discir::amr` and `discir::amr3d` still run their brick schedules on the CPU | A 3D `--tiles` or any `--amr` run with `--backend gpu` prints a note and steps on the CPU; brick-level sleeping and skipped brick-steps exist only on the CPU 2D tiled schedule; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`; `gpu::execute_tiled`; `acceptance.rs::tiled_gpu_conduction_matches_the_dense_cpu_and_reports_the_device`; a `--tiles 4 4 --backend gpu` run prints the device note and reports `backend: gpu (metal) (tiled)` |
 | MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity or scalar damage from body properties, and couples an elastic body to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | Fluid coupling is accepted on an elastic `SoftBody` only, and J2 plasticity and scalar damage cannot both be declared on one body | `rg -n "only supported for an elastic" crates/physis-cli/src/lower.rs`; `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` tests |
 | Learned surrogate outside the 2D diffusion and periodic-advection regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs a 2D learned step when the problem is inside a regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference, as do 2D solves on a non-unit grid, with non-uniform diffusivity/capacity or with a velocity outside the trained speed band; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`; `acceptance.rs::surrogate_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
 | Reaction GPU fixed-concentration wall and 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, capillary wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |

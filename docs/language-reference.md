@@ -29,7 +29,11 @@ The short version of the current state:
   `SoftVolume3D` domain is outside the subset.
 - `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
-  brick refinement. Coupled and reaction runs reject either flag with exit code
+  brick refinement. With `--backend gpu`, a 2D `--tiles BX BY` run steps the
+  brick layout on the device through `DsTiledTransportSolver` (device-side
+  halo gather, two-level cell buckets, every brick advancing together);
+  3D `--tiles` and `--amr` stay on the CPU and print a note when the GPU is
+  requested. Coupled and reaction runs reject either flag with exit code
   `2` and an error naming the lowering; `--tiles` also requires two brick
   counts in 2D (three in 3D) that divide the grid evenly.
 - `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D
@@ -1052,6 +1056,9 @@ cover.
   and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
+  With `--backend gpu`, a 2D `--tiles BX BY` run steps that brick decomposition
+  on the device through `DsTiledTransportSolver`; 3D `--tiles` and `--amr` stay
+  on the CPU and print a note when the GPU is requested.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
   conduction comparison through `physis-scale` and rejects other lowerings

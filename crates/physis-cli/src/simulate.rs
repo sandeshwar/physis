@@ -298,6 +298,71 @@ pub struct TiledOutcome {
     pub elapsed: Duration,
 }
 
+/// A completed 2D `--tiles` run on the device.
+#[derive(Debug)]
+pub struct TiledGpuOutcome {
+    /// Device backend that produced the run, e.g. `gpu (metal)`.
+    pub backend: String,
+    /// Grid width and height in cells.
+    pub grid: [usize; 2],
+    /// Bricks along `x` and `y`.
+    pub bricks_xy: [usize; 2],
+    /// Real cells inside one brick, along `x` and `y`.
+    pub brick_extents: [usize; 2],
+    /// Local two-level steps taken.
+    pub steps: u32,
+    /// Simulated seconds covered.
+    pub simulated_seconds: f64,
+    /// Fine substep length.
+    pub dt: f64,
+    /// Unweighted volume integral of temperature at the start.
+    pub scalar_start: f64,
+    /// Unweighted volume integral of temperature at the end.
+    pub scalar_end: f64,
+    /// Capacity-weighted energy at the start.
+    pub energy_start: f64,
+    /// Capacity-weighted energy at the end.
+    pub energy_end: f64,
+    /// Cells that advance twice per local step.
+    pub fine_cells: usize,
+    /// Cells that advance once per local step.
+    pub coarse_cells: usize,
+    /// Compute dispatches issued per local step.
+    pub dispatches_per_step: u32,
+    /// Mean temperature over the body.
+    pub sphere_mean: f64,
+    /// Mean temperature over the fluid.
+    pub water_mean: f64,
+    /// Wall-clock duration of parse, check, lowering and stepping.
+    pub elapsed: Duration,
+}
+
+impl TiledGpuOutcome {
+    /// Absolute change in the unweighted temperature integral.
+    pub fn scalar_drift(&self) -> f64 {
+        self.scalar_end - self.scalar_start
+    }
+
+    /// [`Self::scalar_drift`] relative to the initial total.
+    pub fn scalar_drift_relative(&self) -> f64 {
+        relative_thermal_drift(self.scalar_drift(), self.scalar_start)
+    }
+
+    /// Absolute change in `sum(capacity * temperature * volume)`.
+    pub fn energy_drift(&self) -> f64 {
+        self.energy_end - self.energy_start
+    }
+
+    /// [`Self::energy_drift`] relative to the initial total.
+    pub fn energy_drift_relative(&self) -> f64 {
+        relative_thermal_drift(self.energy_drift(), self.energy_start)
+    }
+}
+
+fn relative_thermal_drift(drift: f64, initial: f64) -> f64 {
+    drift.abs() / initial.abs().max(f64::MIN_POSITIVE)
+}
+
 /// A completed 3D `--amr` run.
 #[derive(Debug)]
 pub struct Amr3dOutcome {
@@ -5741,6 +5806,163 @@ pub fn tiled_to_json(outcome: &TiledOutcome, config: &ThermalConfig) -> String {
         json_number(report.elapsed.as_secs_f64())
     ));
     out.push_str(&format!("    \"note\": {}\n", json_string(TILING_NOTE)));
+    out.push_str("  }\n}\n");
+    out
+}
+
+/// Honest statement about what the 2D GPU tiled driver runs on the device.
+pub const TILING_GPU_NOTE: &str = "the 2D brick decomposition steps on the device \
+     with a device-side halo gather; every brick advances together, so brick-level \
+     sleeping and skipped brick-steps stay on the CPU tiled path";
+
+/// A 2D GPU `--tiles` run report as the text the CLI prints.
+pub struct TiledGpuReport<'a> {
+    pub outcome: &'a TiledGpuOutcome,
+    pub config: &'a ThermalConfig,
+}
+
+impl fmt::Display for TiledGpuReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = self.outcome;
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: {} (tiled)", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
+        writeln!(
+            f,
+            "temperature integral drift: {:?} (relative {:?})",
+            outcome.scalar_drift(),
+            outcome.scalar_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            outcome.energy_drift(),
+            outcome.energy_drift_relative()
+        )?;
+        writeln!(f, "note: {THERMAL_INTEGRAL_NOTE}")?;
+        writeln!(
+            f,
+            "bricks: {} ({} x {} of {} x {} cells)",
+            outcome.bricks_xy[0] * outcome.bricks_xy[1],
+            outcome.bricks_xy[0],
+            outcome.bricks_xy[1],
+            outcome.brick_extents[0],
+            outcome.brick_extents[1]
+        )?;
+        let total = outcome.fine_cells + outcome.coarse_cells;
+        let fine_share = if total == 0 {
+            0.0
+        } else {
+            outcome.fine_cells as f64 / total as f64
+        };
+        let coarse_share = if total == 0 {
+            0.0
+        } else {
+            outcome.coarse_cells as f64 / total as f64
+        };
+        writeln!(
+            f,
+            "cell buckets: fine {:.1}% / coarse {:.1}%",
+            fine_share * 100.0,
+            coarse_share * 100.0
+        )?;
+        writeln!(f, "dispatches per step: {}", outcome.dispatches_per_step)?;
+        writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
+        writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        writeln!(f, "tiling: {TILING_GPU_NOTE}")?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// The 2D GPU `--tiles` report as one JSON object.
+pub fn tiled_gpu_to_json(outcome: &TiledGpuOutcome, config: &ThermalConfig) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"backend\": {},\n",
+        json_string(&format!("{} (tiled)", outcome.backend))
+    ));
+    out.push_str(&format!("  \"steps\": {},\n", outcome.steps));
+    out.push_str(&format!(
+        "  \"simulated_seconds\": {},\n",
+        json_number(outcome.simulated_seconds)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("  \"mass_drift\": 0.0,\n");
+    out.push_str("  \"mass_drift_relative\": 0.0,\n");
+    out.push_str(&format!(
+        "  \"temperature_integral_drift\": {},\n",
+        json_number(outcome.scalar_drift())
+    ));
+    out.push_str(&format!(
+        "  \"temperature_integral_drift_relative\": {},\n",
+        json_number(outcome.scalar_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"thermal_integral_note\": {},\n",
+        json_string(THERMAL_INTEGRAL_NOTE)
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift\": {},\n",
+        json_number(outcome.energy_drift())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift_relative\": {},\n",
+        json_number(outcome.energy_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"sphere_mean_temperature\": {},\n",
+        json_number(outcome.sphere_mean)
+    ));
+    out.push_str(&format!(
+        "  \"water_mean_temperature\": {},\n",
+        json_number(outcome.water_mean)
+    ));
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
+        outcome.grid[0],
+        outcome.grid[1],
+        json_number(config.grid.dx())
+    ));
+    out.push_str("  \"tiling\": {\n");
+    out.push_str(&format!(
+        "    \"bricks\": {},\n",
+        outcome.bricks_xy[0] * outcome.bricks_xy[1]
+    ));
+    out.push_str(&format!(
+        "    \"bricks_xy\": [{}, {}],\n",
+        outcome.bricks_xy[0], outcome.bricks_xy[1]
+    ));
+    out.push_str(&format!(
+        "    \"brick_extents\": [{}, {}],\n",
+        outcome.brick_extents[0], outcome.brick_extents[1]
+    ));
+    out.push_str(&format!("    \"steps\": {},\n", outcome.steps));
+    out.push_str(&format!("    \"dt\": {},\n", json_number(outcome.dt)));
+    out.push_str(&format!("    \"fine_cells\": {},\n", outcome.fine_cells));
+    out.push_str(&format!(
+        "    \"coarse_cells\": {},\n",
+        outcome.coarse_cells
+    ));
+    out.push_str(&format!(
+        "    \"dispatches_per_step\": {},\n",
+        outcome.dispatches_per_step
+    ));
+    out.push_str(&format!(
+        "    \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str(&format!("    \"note\": {}\n", json_string(TILING_GPU_NOTE)));
     out.push_str("  }\n}\n");
     out
 }
