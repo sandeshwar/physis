@@ -7,7 +7,7 @@
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
     Expr, Field, FieldType, Frame, Function, Item, Law, Material, Member, Population, Reaction, Solve,
-    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    SolveClause, Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -450,6 +450,20 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         Expr::Number(text) => out.push_str(text),
         Expr::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Expr::String(value) => write_string(out, value),
+        Expr::InterpolatedString(parts) => {
+            out.push('"');
+            for part in parts {
+                match part {
+                    StringPart::Literal(text) => write_string_body(out, text),
+                    StringPart::Expr(expr) => {
+                        out.push('{');
+                        write_expr(out, expr, 0);
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+        }
         Expr::Tuple(items) => {
             out.push('(');
             for (index, item) in items.iter().enumerate() {
@@ -589,6 +603,11 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
 
 fn write_string(out: &mut String, value: &str) {
     out.push('"');
+    write_string_body(out, value);
+    out.push('"');
+}
+
+fn write_string_body(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -596,10 +615,11 @@ fn write_string(out: &mut String, value: &str) {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
             other => out.push(other),
         }
     }
-    out.push('"');
 }
 
 fn expr_prec(expr: &Expr) -> u8 {
@@ -622,6 +642,7 @@ fn expr_prec(expr: &Expr) -> u8 {
         | Expr::Number(_)
         | Expr::Bool(_)
         | Expr::String(_)
+        | Expr::InterpolatedString(_)
         | Expr::Tuple(_)
         | Expr::Quantity { .. }
         | Expr::GradOp => 10,

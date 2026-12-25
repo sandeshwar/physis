@@ -1,4 +1,4 @@
-use physis_syntax::ast::{BinOp, Expr, Frame, Item};
+use physis_syntax::ast::{BinOp, Expr, Frame, Item, StringPart};
 use physis_syntax::{format, parse};
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
@@ -67,9 +67,71 @@ fn average(a, b) = (a + b) / 2
 }
 
 #[test]
+fn string_literals_and_escapes_parse_and_round_trip() {
+    assert_eq!(
+        parse_initializer(r#""hello""#),
+        Expr::String("hello".to_string())
+    );
+    assert_eq!(
+        parse_initializer(r#""a\nb\tc\"d\\e\{f\}""#),
+        Expr::String("a\nb\tc\"d\\e{f}".to_string())
+    );
+    let items = parse_module("material Water { title: \"Hot \\{water\\}\" }\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains(r#"title: "Hot \{water\}""#),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
 fn a_function_requires_an_expression_body() {
     let errors = parse("function f(x: Scalar<m>) =\n").expect_err("expected a parse error");
     assert!(!errors.is_empty());
+}
+
+#[test]
+fn interpolated_strings_parse_and_round_trip() {
+    assert_eq!(
+        parse_initializer(r#""T = {T} K""#),
+        Expr::InterpolatedString(vec![
+            StringPart::Literal("T = ".to_string()),
+            StringPart::Expr(Expr::Ident("T".to_string())),
+            StringPart::Literal(" K".to_string()),
+        ])
+    );
+    assert_eq!(
+        parse_initializer(r#""a{"b"}c""#),
+        Expr::InterpolatedString(vec![
+            StringPart::Literal("a".to_string()),
+            StringPart::Expr(Expr::String("b".to_string())),
+            StringPart::Literal("c".to_string()),
+        ])
+    );
+    let items = parse_module("material Water { title: \"Hot {phase} at {T} K\" }\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains(r#"title: "Hot {phase} at {T} K""#),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn unterminated_string_interpolation_is_a_parse_error() {
+    let errors = parse("material M { title: \"a {T\" }\n")
+        .expect_err("an unclosed interpolation must fail to parse");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("unterminated string")),
+        "{errors:#?}"
+    );
 }
 
 #[test]

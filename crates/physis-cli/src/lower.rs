@@ -46,7 +46,8 @@ use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, Field, Item, Law,
-    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, UnaryOp,
+    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, StringPart,
+    UnaryOp,
 };
 
 /// How many cells we want across the diameter of a body before accepting a
@@ -5264,6 +5265,13 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
         | Expr::Where(inner) => visit_expr(inner, visit),
         Expr::Partial { expr, .. } => visit_expr(expr, visit),
         Expr::Integral { integrand, .. } => visit_expr(integrand, visit),
+        Expr::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    visit_expr(expr, visit);
+                }
+            }
+        }
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }
 }

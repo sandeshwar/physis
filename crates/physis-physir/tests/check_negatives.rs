@@ -34,6 +34,65 @@ fn contains(source: &str, predicate: impl Fn(&DiagnosticKind) -> bool) -> bool {
 }
 
 #[test]
+fn a_string_where_a_material_quantity_is_expected_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: "heavy", title: "a label" }
+"#;
+    let found = diagnostics(source);
+    let error = found
+        .iter()
+        .find(|diagnostic| diagnostic.declaration == "Water")
+        .expect("the string-valued binding is reported");
+    assert!(
+        error.diagnostic.message.contains("rho0")
+            && error.diagnostic.message.contains("not a string"),
+        "{}",
+        error.diagnostic.message
+    );
+}
+
+#[test]
+fn a_string_where_a_body_quantity_is_expected_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m^3> }
+body Ball : RigidBody<Water> {
+    shape: Sphere3D(radius: 1<m>),
+    pos: (0, 0, 0)<m>,
+    gravity: "down"
+}
+"#;
+    let found = diagnostics(source);
+    let error = found
+        .iter()
+        .find(|diagnostic| diagnostic.declaration == "Ball")
+        .expect("the string-valued body property is reported");
+    assert!(
+        error.diagnostic.message.contains("gravity")
+            && error.diagnostic.message.contains("not a string"),
+        "{}",
+        error.diagnostic.message
+    );
+}
+
+#[test]
+fn a_string_in_a_law_is_not_a_term() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { T == "hot" }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found
+            .iter()
+            .any(|diagnostic| diagnostic.diagnostic.message.contains("not a term")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn wrong_unit_on_a_let_is_a_dimension_mismatch() {
     let source = r#"
 domain Tank : Volume3D<m>

@@ -33,9 +33,11 @@ number      = digit, { digit },
               [ ".", digit, { digit } ],
               [ ( "e" | "E" ), [ "+" | "-" ], digit, { digit } ] ;
 
-string      = '"', { string-char }, '"' ;
-string-char = ? any character except '"' and "\" ?
-            | "\", ( "n" | "t" | "r" | '"' | "\" ) ;
+string      = '"', { string-part }, '"' ;
+string-part = literal-char
+            | "\", ( "n" | "t" | "r" | '"' | "\" | "{" | "}" )
+            | "{", expression, "}" ;
+literal-char = ? any character except '"', "\", and "{" ? ;
 
 comment     = "//", { ? any character except newline ? }
             | "/*", { ? any character ? }, "*/" ;
@@ -47,7 +49,9 @@ Notes on the lexer:
   trailing dot is not part of a number either: `1.` is `1`, then `.`.
 - `..` is a single token (`DotDot`), and `1..2` scans as `1`, `..`, `2`.
 - An unrecognised escape after `\` is preserved literally: the backslash and the
-  following character both become part of the string value.
+  following character both become part of the string value. `\{` and `\}` are
+  literal braces; an unescaped `{` starts an interpolation expression that runs
+  to its matching `}`.
 - `/* ... */` comments do not nest. An unterminated block comment or string is a
   lexical error.
 - Single characters outside the token set are lexical errors. `%` is the modulo
@@ -311,6 +315,18 @@ and `false`. Thus `5<cm>`, `5cm`, and `293.15<K>` are quantities, but `5 <cm>`
 is a comparison and `5 < cm` does not form a quantity. A bracket suffix may
 follow a parenthesised tuple, as in `(0, 0)<m/s>`; a bare unit may not.
 
+### Strings
+
+A double-quoted string without an unescaped `{` is an `Expr::String`. A string
+with one or more `{expression}` slots is an `Expr::InterpolatedString` whose
+parts are `StringPart::Literal` and `StringPart::Expr` entries. The slot
+expressions use the full expression grammar, so nested strings and braces are
+allowed. Escapes are `\n`, `\t`, `\r`, `\"`, `\\`, `\{`, and `\}`. Only an
+unescaped `{` starts a slot, so a bare `}` is literal text; the formatter emits
+`\{` and `\}` for literal braces so a plain string cannot be mistaken for an
+interpolated one. Strings are accepted as values for labels and name-like
+bindings (for example a species `formula`), but a string is not a quantity.
+
 ### Groups, tuples, and advection
 
 ```text
@@ -384,5 +400,6 @@ character column.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,
   `D/Dt`, and the `integral` prefix. Call syntax still takes precedence, so
   `integral(x)` is an ordinary call.
-- There is no control-flow production and no string interpolation. A `function`
-  declaration is a single expression, not a block, and its parameters are positional.
+- There is no control-flow production. A `function` declaration is a single
+  expression, not a block, and its parameters are positional. String literals
+  interpolate `{expr}`.

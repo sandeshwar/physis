@@ -47,6 +47,36 @@ couple Good on S = ∂(A ∩ B) { u|_S == w|_S }
 }
 
 #[test]
+fn string_labels_and_interpolations_check_clean() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Water {
+    title: "Water at {T_ref}",
+    rho0: 998.0<kg/m³>,
+    cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>
+}
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+body Ball : RigidBody<Water> {
+    shape: Circle2D(radius: 5<cm>),
+    pos: (0.5, 0.5)<m>,
+    fluid: "Water",
+    load_axis: "y",
+    label: "Ball at {T}"
+}
+species O2 in Tank { formula: "O2", label: "oxygen" }
+population Colony : Agents<O2> over Tank {
+    species: "O2",
+    count: 100,
+    birth: 0.5<1/s>,
+    title: "colony-{T}"
+}
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
 fn every_example_program_checks_clean() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<_> = std::fs::read_dir(&directory)

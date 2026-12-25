@@ -12,7 +12,7 @@
 use physis_core::parse_unit;
 use physis_syntax::ast::{
     Argument, Binding, Body, Couple, Domain, Expr, Field, Function, Item, Law, Material, Member,
-    Population, Reaction, Solve, SolveClause, Species, Stmt,
+    Population, Reaction, Solve, SolveClause, Species, Stmt, StringPart,
 };
 
 use crate::check::world::error;
@@ -254,6 +254,13 @@ fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec
             check_expr(declaration, place, index, diagnostics);
         }
         Expr::Integral { integrand, .. } => check_expr(declaration, place, integrand, diagnostics),
+        Expr::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    check_expr(declaration, place, expr, diagnostics);
+                }
+            }
+        }
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }
 }

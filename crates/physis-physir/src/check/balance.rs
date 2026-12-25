@@ -760,7 +760,12 @@ fn infer_parameter(scope: &crate::calculus::Scope, expr: &Expr, param: &str) -> 
         Expr::Index { base, index } => infer_parameter(scope, base, param)
             .or_else(|| infer_parameter(scope, index, param)),
         Expr::Integral { integrand, .. } => infer_parameter(scope, integrand, param),
-        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => None,
+        Expr::Ident(_)
+        | Expr::Number(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::InterpolatedString(_)
+        | Expr::GradOp => None,
     }
 }
 

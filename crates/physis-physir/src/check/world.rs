@@ -7,7 +7,7 @@ use crate::check::geometry::{DomainBox, box_attribute, coordinate_unit, domain_s
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 use physis_core::{Dimension, parse_unit};
 use physis_syntax::ast::{
-    Body, DomainSet, Expr, Field, Item, Law, Member, Population, Species, Stmt, TypeRef,
+    Body, DomainSet, Expr, Field, Item, Law, Member, Population, Species, Stmt, StringPart, TypeRef,
 };
 
 /// The atom counts, charge and molar mass of a chemical species.
@@ -436,6 +436,13 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
             collect_identifiers(base, names);
         }
         Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+        Expr::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    collect_identifiers(expr, names);
+                }
+            }
+        }
         Expr::Tuple(items) => {
             for item in items {
                 collect_identifiers(item, names);
@@ -544,6 +551,13 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
         } => {
             collect_restricted(integrand, found);
             let _ = measure;
+        }
+        Expr::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    collect_restricted(expr, found);
+                }
+            }
         }
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }

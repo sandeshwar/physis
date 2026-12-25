@@ -459,6 +459,24 @@ scalar, a dimensioned index such as `v[1<m>]`, and a non-integer index such as
 `v[0.5]` are rejected. `%` is modulo, at the same precedence as `*` and `/`; it
 requires two dimensionless scalars and produces a dimensionless scalar.
 
+### String literals
+
+Strings are written in double quotes and support the escapes `\n`, `\t`, `\r`,
+`\"`, `\\`, `\{`, and `\}`; any other backslash sequence is preserved
+literally. A string with `{expr}` slots is interpolated, so `"T = {T}"` parses
+to `Expr::InterpolatedString` with literal and expression parts; the slot
+expressions use the full expression grammar and may contain nested strings.
+Literal braces are written `\{` and `\}`. Strings are accepted where a name or
+label is expected, such as a `title` binding or a species `formula`, while a
+string used where a quantity is expected is rejected by the checker.
+
+```phys
+material Water {
+    title: "Water at {T_ref}",
+    rho0: 998.0<kg/m³>
+}
+```
+
 ### Calculus and vector operators
 
 Unicode operators and their ASCII call spellings produce the same AST:
@@ -484,8 +502,8 @@ takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
-There is no `if`/`for`/`while` expression and no string interpolation. Calls to
-top-level `function` declarations are ordinary expression calls.
+There is no `if`/`for`/`while` expression. Calls to top-level `function`
+declarations are ordinary expression calls, and string literals interpolate `{expr}`.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -1134,10 +1152,10 @@ cover.
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No string interpolation or raw strings, no member
-  assignment beyond `=`/`+=`/`-=` statements, and no implicit multiplication
-  except the special `(v · ∇)v` advection case. User-defined functions are pure
-  expressions only: recursion and statement blocks are not supported.
+- **Expression language.** No raw strings, no member assignment beyond
+  `=`/`+=`/`-=` statements, and no implicit multiplication except the special
+  `(v · ∇)v` advection case. User-defined functions are pure expressions only:
+  recursion and statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
