@@ -80,6 +80,24 @@ pub enum DiagnosticKind {
         /// The claimed invariant.
         quantity: String,
     },
+    /// A `conserves` clause has a non-zero boundary term that the checker
+    /// cannot prove cancels.
+    ConservationBoundary {
+        /// The claimed invariant.
+        quantity: String,
+        /// The boundary surface, when one is written.
+        surface: Option<String>,
+    },
+    /// A `conserves` clause matches divergences whose named flux symbols are
+    /// not the same, or a boundary flux that is not the divergence flux.
+    ConservationFluxSymbol {
+        /// The claimed invariant.
+        quantity: String,
+        /// The flux symbol expected from the divergence.
+        expected: String,
+        /// The conflicting flux symbol that was found.
+        found: String,
+    },
     /// A conservation claim the checker has no dimension table for.
     UnknownConservation {
         /// The claimed invariant.
@@ -141,6 +159,22 @@ pub enum DiagnosticKind {
     CoupleSurfaceNotBoundary {
         /// The surface name as written.
         surface: String,
+    },
+    /// A `couple`'s surface names an entity the couple body never references.
+    CoupleSurfaceUnrelatedEntity {
+        /// The domain or body named by the surface.
+        entity: String,
+    },
+    /// A `couple` body references an entity its surface does not name.
+    CoupleSurfaceMissingEntity {
+        /// The domain or body referenced by the couple body.
+        entity: String,
+    },
+    /// A boundary intersection names the same entity on both sides, as in
+    /// `∂(A ∩ A)`.
+    CoupleSurfaceSelfIntersection {
+        /// The repeated entity.
+        entity: String,
     },
     /// Two sides of a flux-continuity couple carry opposite signs.
     CoupleFluxSignMismatch {
@@ -224,6 +258,16 @@ pub enum DiagnosticKind {
         expected: Dimension,
         /// The dimension found on the value.
         found: Dimension,
+    },
+    /// A reaction's `rate` names a rate law the checker does not know.
+    UnknownRateLaw {
+        /// The rate-law name as written.
+        name: String,
+    },
+    /// A reaction's `rate` law is malformed or has a missing argument.
+    RateLaw {
+        /// Why the rate law was rejected.
+        detail: String,
     },
     /// A body shape call does not have one coordinate per space dimension.
     ShapeArity {
@@ -386,6 +430,9 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),
             Item::Solve(solve) => diagnostics.extend(interface::check_solve(&world, solve)),
+            Item::Function(function) => {
+                diagnostics.extend(balance::check_function(&world, function));
+            }
         }
         for diagnostic in &mut diagnostics[before..] {
             diagnostic.fill_span(item.span());

@@ -1,5 +1,10 @@
-use physis_syntax::ast::{Expr, ExprKind, Frame, Item};
+use physis_syntax::Span;
+use physis_syntax::ast::{BinOp, Expr, ExprKind, Frame, Item, StringPart};
 use physis_syntax::{format, parse};
+
+fn expr(kind: ExprKind) -> Expr {
+    Expr::new(kind, Span::new(0, 0))
+}
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
 const CAPILLARY: &str = include_str!("../../../examples/capillary_o2.phys");
@@ -35,6 +40,103 @@ fn every_byte_prefix_parses_without_panicking() {
             let _ = parse(&prefix);
         }
     }
+}
+
+#[test]
+fn function_declarations_round_trip_through_the_formatter() {
+    let source = "\
+function speed(d: Scalar<m>, t: Scalar<s>) = d / t
+fn area(r: <m>) = 3 * r ^ 2
+fn average(a, b) = (a + b) / 2
+";
+    let items = parse_module(source);
+    assert_eq!(items.len(), 3);
+
+    let formatted = format(&items);
+    assert!(
+        formatted.contains("function speed(d: Scalar<m>, t: Scalar<s>) = d / t"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("function area(r: Scalar<m>) = "),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("function average(a, b) = "),
+        "{formatted}"
+    );
+
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn string_literals_and_escapes_parse_and_round_trip() {
+    assert_eq!(
+        parse_initializer(r#""hello""#),
+        expr(ExprKind::String("hello".to_string()))
+    );
+    assert_eq!(
+        parse_initializer(r#""a\nb\tc\"d\\e\{f\}""#),
+        expr(ExprKind::String("a\nb\tc\"d\\e{f}".to_string()))
+    );
+    let items = parse_module("material Water { title: \"Hot \\{water\\}\" }\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains(r#"title: "Hot \{water\}""#),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn a_function_requires_an_expression_body() {
+    let errors = parse("function f(x: Scalar<m>) =\n").expect_err("expected a parse error");
+    assert!(!errors.is_empty());
+}
+
+#[test]
+fn interpolated_strings_parse_and_round_trip() {
+    assert_eq!(
+        parse_initializer(r#""T = {T} K""#),
+        expr(ExprKind::InterpolatedString(vec![
+            StringPart::Literal("T = ".to_string()),
+            StringPart::Expr(expr(ExprKind::Ident("T".to_string()))),
+            StringPart::Literal(" K".to_string()),
+        ]))
+    );
+    assert_eq!(
+        parse_initializer(r#""a{"b"}c""#),
+        expr(ExprKind::InterpolatedString(vec![
+            StringPart::Literal("a".to_string()),
+            StringPart::Expr(expr(ExprKind::String("b".to_string()))),
+            StringPart::Literal("c".to_string()),
+        ]))
+    );
+    let items = parse_module("material Water { title: \"Hot {phase} at {T} K\" }\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains(r#"title: "Hot {phase} at {T} K""#),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn unterminated_string_interpolation_is_a_parse_error() {
+    let errors = parse("material M { title: \"a {T\" }\n")
+        .expect_err("an unclosed interpolation must fail to parse");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("unterminated string")),
+        "{errors:#?}"
+    );
 }
 
 #[test]
@@ -122,11 +224,80 @@ fn a_reaction_type_requires_an_arrow() {
 }
 
 #[test]
+fn expression_nodes_carry_the_spans_of_new_syntax() {
+    fn initializer_text(expression: &str) -> String {
+        let source = format!("field F : Scalar<K> @Cell over D = {expression}\n");
+        let items = parse_module(&source);
+        let Some(Item::Field(field)) = items.first() else {
+            panic!("expected a field");
+        };
+        let span = field.init.as_ref().expect("field initializer").span();
+        source[span.start..span.end].to_string()
+    }
+
+    assert_eq!(initializer_text("v[0]"), "v[0]");
+    assert_eq!(initializer_text("eulerian(T)"), "eulerian(T)");
+    assert_eq!(initializer_text("\"T = {T}\""), "\"T = {T}\"");
+    assert_eq!(initializer_text("5 % 2"), "5 % 2");
+}
+
+#[test]
 fn ascii_and_unicode_operators_produce_equal_asts() {
     assert_eq!(parse_initializer("grad(T)"), parse_initializer("∇T"));
     assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));
     assert_eq!(parse_initializer("dot(a, b)"), parse_initializer("a · b"));
     assert_eq!(parse_initializer("d/dt(T)"), parse_initializer("∂T/∂t"));
+}
+
+#[test]
+fn indexing_parses_and_round_trips_through_the_formatter() {
+    assert_eq!(
+        parse_initializer("v[i]"),
+        expr(ExprKind::Index {
+            base: Box::new(expr(ExprKind::Ident("v".to_string()))),
+            index: Box::new(expr(ExprKind::Ident("i".to_string()))),
+        })
+    );
+    assert_eq!(
+        parse_initializer("v[0][1]"),
+        expr(ExprKind::Index {
+            base: Box::new(expr(ExprKind::Index {
+                base: Box::new(expr(ExprKind::Ident("v".to_string()))),
+                index: Box::new(expr(ExprKind::Number("0".to_string()))),
+            })),
+            index: Box::new(expr(ExprKind::Number("1".to_string()))),
+        })
+    );
+
+    let source = "law L over Tank { v[0] + v[i + 1] == 0<m/s> }\n";
+    let items = parse_module(source);
+    let formatted = format(&items);
+    assert!(formatted.contains("v[0] + v[i + 1]"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn modulo_parses_with_multiplicative_precedence_and_round_trips() {
+    assert_eq!(
+        parse_initializer("a % b + 1"),
+        expr(ExprKind::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(expr(ExprKind::Binary {
+                op: BinOp::Mod,
+                lhs: Box::new(expr(ExprKind::Ident("a".to_string()))),
+                rhs: Box::new(expr(ExprKind::Ident("b".to_string()))),
+            })),
+            rhs: Box::new(expr(ExprKind::Number("1".to_string()))),
+        })
+    );
+    let items = parse_module("field F : Scalar<K> @Cell over D = 5 % 2\n");
+    let formatted = format(&items);
+    assert!(formatted.contains("5 % 2"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
 }
 
 #[test]
@@ -148,8 +319,8 @@ fn ascii_integral_spellings_produce_the_unicode_ast() {
 
 #[test]
 fn integral_call_syntax_stays_an_ordinary_call() {
-    let expr = parse_initializer("integral(T)");
-    assert!(matches!(&expr.kind, ExprKind::Call { .. }));
+    let call = parse_initializer("integral(T)");
+    assert!(matches!(&call.kind, ExprKind::Call { .. }));
 }
 
 #[test]
@@ -291,6 +462,7 @@ solve S2 for 1<s> { target : gpu_auto(precision: f32) }
             Item::Reaction(_) => "reaction",
             Item::Couple(_) => "couple",
             Item::Solve(_) => "solve",
+            Item::Function(_) => "function",
         })
         .collect();
     assert_eq!(
@@ -374,4 +546,39 @@ fn reaction_stoichiometry_has_the_blueprint_coefficients() {
     assert_eq!(coefficients, [None, Some("6")]);
     assert_eq!(reaction.products.len(), 3);
     assert_eq!(reaction.entries.len(), 1);
+}
+
+#[test]
+fn frame_conversions_round_trip_as_calculus_nodes() {
+    let source = "\
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Conversions over Tank {
+    eulerian(T) == 0<K>
+    lagrangian(T) == 0<K>
+}
+";
+    let items = parse_module(source);
+    let Item::Law(law) = &items[2] else {
+        panic!("expected a law");
+    };
+    let targets: Vec<Frame> = law
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            physis_syntax::ast::Stmt::Equation { lhs, .. } => match &lhs.kind {
+                ExprKind::FrameConversion { target, .. } => Some(*target),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, vec![Frame::Eulerian, Frame::Lagrangian]);
+
+    let formatted = format(&items);
+    assert!(formatted.contains("eulerian(T)"), "{formatted}");
+    assert!(formatted.contains("lagrangian(T)"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
 }

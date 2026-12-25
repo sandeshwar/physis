@@ -10,12 +10,12 @@
 //! [`Diagnostic`] anchored at the smallest offending expression; callers fill
 //! the enclosing statement or field declaration when no expression span is set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use physis_core::{Dimension, Quantity, Rational, Unit, parse_unit};
 use physis_syntax::ast::{
-    Argument, AssignOp, BinOp, Expr, ExprKind, Field, FieldType, Item, Law, Member, Population,
-    Stmt, TypeRef, UnaryOp,
+    Argument, AssignOp, BinOp, Expr, ExprKind, Field, FieldType, Function, Item, Law, Member,
+    Population, Stmt, TypeRef, UnaryOp,
 };
 
 use crate::Diagnostic;
@@ -50,6 +50,8 @@ pub struct Scope {
     symbols: BTreeMap<String, Symbol>,
     owners: BTreeMap<String, BTreeMap<String, Expr>>,
     aliases: BTreeMap<String, String>,
+    functions: BTreeMap<String, Function>,
+    disabled_functions: BTreeSet<String>,
 }
 
 impl Scope {
@@ -158,6 +160,10 @@ impl Scope {
                     }
                     self.owners.insert(material.name.clone(), members);
                 }
+                Item::Function(function) => {
+                    self.functions
+                        .insert(function.name.clone(), function.clone());
+                }
                 _ => {}
             }
         }
@@ -250,6 +256,9 @@ impl Scope {
             ExprKind::Number(text) => Ok(Term::number(parse_number(text)?)),
             ExprKind::Bool(_) => Err(diagnostic("a boolean has no physical dimension")),
             ExprKind::String(_) => Err(diagnostic("a string literal is not a term")),
+            ExprKind::InterpolatedString(_) => {
+                Err(diagnostic("an interpolated string is not a term"))
+            }
             ExprKind::Tuple(items) => Ok(Term::vector(
                 numeric_components(items)?,
                 Unit::dimensionless(),
@@ -263,6 +272,7 @@ impl Scope {
             ExprKind::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs),
             ExprKind::Call { callee, args } => self.translate_call(callee, args),
             ExprKind::Member { base, name } => self.translate_member(base, name),
+            ExprKind::Index { base, index } => self.translate_index(base, index),
             ExprKind::Restrict { base, surface } => {
                 Ok(self.translate(base)?.restrict(surface.clone()))
             }
@@ -272,6 +282,9 @@ impl Scope {
             ExprKind::Curl(inner) => self.translate(inner)?.curl(),
             ExprKind::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
             ExprKind::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
+            ExprKind::FrameConversion { target, expr } => {
+                Ok(self.translate(expr)?.convert_frame(Frame::from(*target)))
+            }
             ExprKind::Integral {
                 surface,
                 integrand,
@@ -372,6 +385,7 @@ impl Scope {
             BinOp::Sub => self.translate(lhs)?.sub(self.translate(rhs)?),
             BinOp::Mul => self.translate(lhs)?.mul(self.translate(rhs)?),
             BinOp::Div => self.translate(lhs)?.div(self.translate(rhs)?),
+            BinOp::Mod => self.translate(lhs)?.modulo(self.translate(rhs)?),
             BinOp::Dot => self.translate(lhs)?.dot(self.translate(rhs)?),
             BinOp::Cross => self.translate(lhs)?.cross(self.translate(rhs)?),
             BinOp::Pow => {
@@ -411,8 +425,73 @@ impl Scope {
             "abs" => Ok(expect_args(name, positional, 1)?.magnitude()),
             "sqrt" => Ok(expect_args(name, positional, 1)?.pow(half())?),
             "transpose" => expect_args(name, positional, 1)?.transpose(),
-            other => Term::apply(other, positional),
+            "eulerian" => Ok(expect_args(name, positional, 1)?.convert_frame(Frame::Eulerian)),
+            "lagrangian" => Ok(expect_args(name, positional, 1)?.convert_frame(Frame::Lagrangian)),
+            other => match self.functions.get(other) {
+                Some(function) => self.translate_function(function, positional),
+                None => Term::apply(other, positional),
+            },
         }
+    }
+
+    /// Translates a call to a user-defined function by binding its parameters
+    /// to the arguments and translating the body.
+    ///
+    /// Annotated parameters are checked against the argument's dimension and
+    /// form; an unannotated parameter takes the argument's statics.
+    fn translate_function(&self, function: &Function, args: Vec<Term>) -> Result<Term, Diagnostic> {
+        if self.disabled_functions.contains(&function.name) {
+            return Err(diagnostic(format!(
+                "recursive call to `{}` is not supported",
+                function.name
+            )));
+        }
+        if args.len() != function.params.len() {
+            return Err(diagnostic(format!(
+                "`{}` takes {} argument(s), found {}",
+                function.name,
+                function.params.len(),
+                args.len()
+            )));
+        }
+        let mut scope = self.clone();
+        scope.disabled_functions.insert(function.name.clone());
+        for (param, arg) in function.params.iter().zip(args) {
+            let statics = match &param.ty {
+                Some(ty) => {
+                    let expected = statics_from_type_ref(ty).map_err(|error| {
+                        diagnostic(format!(
+                            "`{}` parameter `{}`: {}",
+                            function.name, param.name, error.message
+                        ))
+                    })?;
+                    if arg.dimension() != expected.dimension {
+                        return Err(diagnostic(format!(
+                            "argument `{}` of `{}` has dimension `{}` but parameter `{}` expects `{}`",
+                            arg,
+                            function.name,
+                            arg.dimension(),
+                            param.name,
+                            expected.dimension
+                        )));
+                    }
+                    if arg.form() != expected.form {
+                        return Err(diagnostic(format!(
+                            "argument `{}` of `{}` is a {} but parameter `{}` expects a {}",
+                            arg,
+                            function.name,
+                            arg.form(),
+                            param.name,
+                            expected.form
+                        )));
+                    }
+                    expected
+                }
+                None => Statics::new(arg.dimension(), arg.form(), None),
+            };
+            scope.define(param.name.clone(), statics);
+        }
+        scope.translate(&function.body)
     }
 
     fn translate_member(&self, base: &Expr, name: &str) -> Result<Term, Diagnostic> {
@@ -443,6 +522,18 @@ impl Scope {
                 "`{path}` is not a declared material or body, so `{dotted}` cannot be resolved"
             ))),
         }
+    }
+
+    fn translate_index(&self, base: &Expr, index: &Expr) -> Result<Term, Diagnostic> {
+        let base_term = self.translate(base)?;
+        let index_term = self.translate(index)?;
+        let indexed = base_term.index(index_term)?;
+        if !is_integer_literal(index) {
+            return Err(diagnostic(
+                "an index must be a dimensionless integer literal",
+            ));
+        }
+        Ok(indexed)
     }
 }
 
@@ -503,6 +594,22 @@ fn literal_statics(expr: &Expr) -> Option<Statics> {
 fn parse_number(text: &str) -> Result<f64, Diagnostic> {
     text.parse::<f64>()
         .map_err(|_| diagnostic(format!("`{text}` is not a numeric literal")))
+}
+
+/// Whether `expr` is a literal integer (optionally negated or prefixed with
+/// `+`). The language has no integer type, so this is the only statically
+/// known integer index.
+fn is_integer_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Number(text) => text
+            .parse::<f64>()
+            .is_ok_and(|value| value.is_finite() && value.fract() == 0.0),
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            expr,
+        } => is_integer_literal(expr),
+        _ => false,
+    }
 }
 
 fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
@@ -636,6 +743,7 @@ fn binop_name(op: BinOp) -> &'static str {
         BinOp::Sub => "-",
         BinOp::Mul => "*",
         BinOp::Div => "/",
+        BinOp::Mod => "%",
         BinOp::Dot => "·",
         BinOp::Cross => "×",
         BinOp::Pow => "^",
@@ -655,8 +763,9 @@ fn binop_name(op: BinOp) -> &'static str {
 mod tests {
     use super::{Scope, statics_from_type_ref};
     use physis_core::parse_unit;
+    use physis_syntax::Span;
     use physis_syntax::ast::{BinOp, Expr, ExprKind, TypeRef};
-    use physis_syntax::{Span, ast::Dimension, parse};
+    use physis_syntax::{ast::Dimension, parse};
 
     fn scope() -> Scope {
         let items = parse("field T : Scalar<K> @Cell over Tank = 293.15<K>").unwrap();

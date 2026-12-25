@@ -32,6 +32,10 @@
 //! double-single pointwise dispatch, with the consumption and wall-channel
 //! totals accumulated on the device so a step needs no host readback.
 //!
+//! [`SpatialDiffusion3D`] is the 3D spatial reaction solver's continuum edge
+//! diffusion: the residual-carrying rounded face flux over its slot graph,
+//! leaving the reactions, wall exchange and stochastic SSA on the host.
+//!
 //! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
 //! conjugate-gradient solve of the cell-centred pressure Poisson equation over
 //! the 2D flow's fluid mask, plus the staggered velocity update
@@ -70,6 +74,7 @@ mod momentum3d;
 mod projection;
 mod projection3d;
 mod reaction;
+mod spatial3d_diffusion;
 mod stencil;
 mod support;
 mod tiled_transport;
@@ -100,6 +105,7 @@ pub use projection3d::{
     ProjectionOutcome3D,
 };
 pub use reaction::{ReactionModel, ReactionSolver};
+pub use spatial3d_diffusion::SpatialDiffusion3D;
 pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,

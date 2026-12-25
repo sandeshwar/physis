@@ -46,7 +46,8 @@ use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, ExprKind, Field, Item, Law,
-    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, UnaryOp,
+    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, StringPart,
+    UnaryOp,
 };
 
 /// How many cells we want across the diameter of a body before accepting a
@@ -515,6 +516,9 @@ pub struct FlowThermal3DConfig {
     pub mass: f64,
     /// Properties accepted but not integrated by the reference solver.
     pub notes: Vec<String>,
+    /// The `surrogate` clause the solve requested, if any.
+    #[allow(dead_code)]
+    pub surrogate: Option<SurrogateClause>,
 }
 
 impl FlowThermal3DConfig {
@@ -719,6 +723,7 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -859,7 +864,8 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
             | Item::Body(_)
             | Item::Law(_)
             | Item::Reaction(_)
-            | Item::Couple(_) => {}
+            | Item::Couple(_)
+            | Item::Function(_) => {}
         }
     }
 
@@ -1057,7 +1063,11 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             Item::Solve(found) => solves.push(found),
             Item::Law(_) => ignored_laws += 1,
             Item::Couple(_) => ignored_couples += 1,
-            Item::Field(_) | Item::Species(_) | Item::Population(_) | Item::Reaction(_) => {}
+            Item::Field(_)
+            | Item::Species(_)
+            | Item::Population(_)
+            | Item::Reaction(_)
+            | Item::Function(_) => {}
         }
     }
 
@@ -1785,6 +1795,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -2254,6 +2265,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
                     "reaction declarations are not supported yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -2553,14 +2565,6 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let (duration, cfl, solve_notes, surrogate) =
         lower_solve3d(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
-    if coupled && let Some(clause) = &surrogate {
-        notes.push(format!(
-            "surrogate `{}`: the learned operator covers the 2D thermal regimes and 16x16x16 \
-             3D periodic conduction only; this 3D coupled thermal–flow solve falls back to the \
-             FVM reference",
-            clause.target
-        ));
-    }
 
     for field in &fields {
         if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
@@ -2694,6 +2698,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             duration,
             mass,
             notes,
+            surrogate,
         })));
     }
 
@@ -2760,6 +2765,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     "laws are not supported by the reaction solve yet",
                 ));
             }
+            Item::Function(_) => {}
         }
     }
 
@@ -5248,14 +5254,26 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
             }
         }
         ExprKind::Member { base, .. } | ExprKind::Restrict { base, .. } => visit_expr(base, visit),
+        ExprKind::Index { base, index } => {
+            visit_expr(base, visit);
+            visit_expr(index, visit);
+        }
         ExprKind::Grad(inner)
         | ExprKind::Divergence(inner)
         | ExprKind::Curl(inner)
         | ExprKind::MaterialDerivative(inner)
+        | ExprKind::FrameConversion { expr: inner, .. }
         | ExprKind::Abs(inner)
         | ExprKind::Where(inner) => visit_expr(inner, visit),
         ExprKind::Partial { expr, .. } => visit_expr(expr, visit),
         ExprKind::Integral { integrand, .. } => visit_expr(integrand, visit),
+        ExprKind::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    visit_expr(expr, visit);
+                }
+            }
+        }
         ExprKind::Ident(_)
         | ExprKind::Number(_)
         | ExprKind::Bool(_)

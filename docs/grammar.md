@@ -20,7 +20,7 @@ module      = { item }, EOF ;
 
 item        = domain-decl | material-decl | species-decl | field-decl
             | body-decl | population-decl | law-decl | reaction-decl
-            | couple-decl | solve-decl ;
+            | couple-decl | solve-decl | function-decl ;
 
 ident       = ident-start, { ident-part } ;
 ident-start = letter | "_" ;
@@ -33,9 +33,11 @@ number      = digit, { digit },
               [ ".", digit, { digit } ],
               [ ( "e" | "E" ), [ "+" | "-" ], digit, { digit } ] ;
 
-string      = '"', { string-char }, '"' ;
-string-char = ? any character except '"' and "\" ?
-            | "\", ( "n" | "t" | "r" | '"' | "\" ) ;
+string      = '"', { string-part }, '"' ;
+string-part = literal-char
+            | "\", ( "n" | "t" | "r" | '"' | "\" | "{" | "}" )
+            | "{", expression, "}" ;
+literal-char = ? any character except '"', "\", and "{" ? ;
 
 comment     = "//", { ? any character except newline ? }
             | "/*", { ? any character ? }, "*/" ;
@@ -47,11 +49,13 @@ Notes on the lexer:
   trailing dot is not part of a number either: `1.` is `1`, then `.`.
 - `..` is a single token (`DotDot`), and `1..2` scans as `1`, `..`, `2`.
 - An unrecognised escape after `\` is preserved literally: the backslash and the
-  following character both become part of the string value.
+  following character both become part of the string value. `\{` and `\}` are
+  literal braces; an unescaped `{` starts an interpolation expression that runs
+  to its matching `}`.
 - `/* ... */` comments do not nest. An unterminated block comment or string is a
   lexical error.
-- Single characters outside the token set are lexical errors. `%` in
-  particular is not a modulo operator.
+- Single characters outside the token set are lexical errors. `%` is the modulo
+  operator.
 
 ## Declarations
 
@@ -88,6 +92,11 @@ couple-decl     = "couple", ident, "on", ident, "=", domain-set,
 
 solve-decl      = "solve", ident, "for", expression,
                   "{", { solve-clause, binding-separator }, "}" ;
+
+function-decl   = ( "function" | "fn" ), ident, "(", [ fn-params ], ")",
+                  "=", expression ;
+fn-params       = fn-param, { ",", fn-param }, [ "," ] ;
+fn-param        = ident, [ ":", ( type-ref | dimension ) ] ;
 ```
 
 Shared pieces:
@@ -167,9 +176,11 @@ solve-clause    = "refine", ident, "where", expression
 ```
 
 A stoichiometric coefficient is a bare number token. A reaction body has one
-required arrow and then ordinary `bindings` (`rate: ...`, for example). An
-`activation_energy` binding is typed in `J/mol`; other bindings are
-uninterpreted.
+required arrow and then ordinary `bindings`. An `activation_energy` binding is
+typed in `J/mol`, and a `rate` binding is a typed rate law: a call such as
+`arrhenius(A: …, Ea: …)`, `mass_action(k: …)` or `michaelis_menten(…)`, or a
+plain expression whose dimension is the reaction's rate constant (`1/s` for a
+first-order reaction). Other bindings are uninterpreted.
 
 ### Domain sets
 
@@ -198,7 +209,7 @@ and-expression  = comparison, { "&&", comparison } ;
 comparison      = range-expression, { comparison-op, range-expression } ;
 range-expression= additive, { "..", additive } ;
 additive        = multiplicative, { ( "+" | "-" ), multiplicative } ;
-multiplicative  = unary, { ( "*" | "/" | "·" | "×" ), unary } ;
+multiplicative  = unary, { ( "*" | "/" | "%" | "·" | "×" ), unary } ;
 
 unary           = ( "-" | "+" | "!" ), unary
                 | where-expression
@@ -256,6 +267,7 @@ adjacent to a parenthesis stays an ordinary call; write `integral (f)` or
 postfix         = primary, { postfix-op } ;
 postfix-op      = ".", ident
                 | call
+                | index
                 | restriction ;
 
 primary         = number, [ quantity-suffix ]
@@ -271,6 +283,8 @@ call            = "(", [ call-args ], ")" ;
 call-args       = argument, { ",", argument }, [ "," ] ;
 argument        = [ ident, ":" ], expression ;
 
+index           = "[", expression, "]" ;
+
 restriction     = "|", ( underscore-ident | "_", ident ) ;
 underscore-ident= ? an identifier whose first character is "_" and whose
                     length is greater than one ? ;
@@ -279,6 +293,11 @@ underscore-ident= ? an identifier whose first character is "_" and whose
 `call` is only a call when the `(` immediately follows the callee; `f (x)` is
 not a call. The same adjacency rule applies to `quantity-suffix`. `restriction`
 does not require adjacency, so `v|_S`, `v |_S`, and `v | _ S` all parse.
+`index` is written `v[i]` and likewise does not require adjacency. In the typed
+calculus the base must be a vector (`Edge`) and the index a dimensionless
+integer literal; the result is a scalar (`Point`) of the vector's dimension.
+`%` binds like `*` and `/`, requires two dimensionless scalars, and yields a
+dimensionless scalar.
 
 ### Quantity suffixes
 
@@ -295,6 +314,18 @@ The reserved words that cannot be bare units are `in`, `over`, `where`,
 and `false`. Thus `5<cm>`, `5cm`, and `293.15<K>` are quantities, but `5 <cm>`
 is a comparison and `5 < cm` does not form a quantity. A bracket suffix may
 follow a parenthesised tuple, as in `(0, 0)<m/s>`; a bare unit may not.
+
+### Strings
+
+A double-quoted string without an unescaped `{` is an `Expr::String`. A string
+with one or more `{expression}` slots is an `Expr::InterpolatedString` whose
+parts are `StringPart::Literal` and `StringPart::Expr` entries. The slot
+expressions use the full expression grammar, so nested strings and braces are
+allowed. Escapes are `\n`, `\t`, `\r`, `\"`, `\\`, `\{`, and `\}`. Only an
+unescaped `{` starts a slot, so a bare `}` is literal text; the formatter emits
+`\{` and `\}` for literal braces so a plain string cannot be mistaken for an
+interpolated one. Strings are accepted as values for labels and name-like
+bindings (for example a species `formula`), but a string is not a quantity.
 
 ### Groups, tuples, and advection
 
@@ -330,6 +361,19 @@ corresponding calculus or binary AST nodes when all arguments are positional
 and the arity matches (one, one, one, two, two). Any other call keeps the
 generic `Expr::Call` form. This is why `grad(T)` and `∇T` produce equal ASTs.
 
+The frame conversions are written as calls too:
+
+```text
+frame-conversion = ( "eulerian" | "lagrangian" ), "(", expression, ")" ;
+```
+
+With one positional argument, `eulerian(f)` and `lagrangian(f)` are rewritten
+into `Expr::FrameConversion` nodes. The parser does not decide whether the
+operand's frame is right; `physis-physir` checks that the conversion changes
+frame, preserves dimension and topological form, and is not a no-op. A call
+with another arity stays in the generic `Expr::Call` form and is rejected by
+the checker.
+
 ## Parser recovery
 
 `parse` never stops at the first error. A failed item is discarded until the
@@ -341,18 +385,21 @@ character column.
 
 ## Differences from the blueprint
 
-- The blueprint talks about seven declaration groups; the parser has ten
+- The blueprint talks about seven declaration groups; the parser has eleven
   keywords: `domain`, `material`, `species`, `field`, `body`, `population`,
-  `law`, `reaction`, `couple`, and `solve`.
-- There is no `frame` declaration or frame conversion operator. A field may
-  carry an explicit `[frame: eulerian|lagrangian]` attribute after its type;
-  it must match the frame inferred from its declaration site. There is no type
-  or topological check in the grammar: `Scalar`, `Flux`, `Vector`, and
-  `SymTensor` are ordinary type names, and `@Cell` is an ordinary marker.
+  `law`, `reaction`, `couple`, `solve`, and `function` (`fn` is accepted as a
+  synonym in the same position).
+- There is no `frame` declaration. A field may carry an explicit
+  `[frame: eulerian|lagrangian]` attribute after its type; it must match the
+  frame inferred from its declaration site. Frame conversions use the calls
+  `eulerian(f)` and `lagrangian(f)`. There is no type or topological check in
+  the grammar: `Scalar`, `Flux`, `Vector`, and `SymTensor` are ordinary type
+  names, and `@Cell` is an ordinary marker.
 - Unit literals are opaque text. `physis-core::parse_unit` defines the real unit
   language, but the syntax grammar accepts any non-empty balanced text.
 - The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,
   `D/Dt`, and the `integral` prefix. Call syntax still takes precedence, so
   `integral(x)` is an ordinary call.
-- There are no control-flow or function-definition productions, no indexing, no
-  modulo, and no string interpolation.
+- There is no control-flow production. A `function` declaration is a single
+  expression, not a block, and its parameters are positional. String literals
+  interpolate `{expr}`.

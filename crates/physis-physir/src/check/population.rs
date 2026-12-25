@@ -110,7 +110,7 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
 fn check_species(world: &World, population: &Population, diagnostics: &mut Vec<CheckDiagnostic>) {
     let named = match property(population, "species") {
         Some(expr) => match &expr.kind {
-            ExprKind::Ident(name) => Some(name.clone()),
+            ExprKind::Ident(name) | ExprKind::String(name) => Some(name.clone()),
             _ => {
                 let mut diagnostic = error(
                     &population.name,

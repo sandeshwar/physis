@@ -7,7 +7,8 @@ use crate::check::geometry::{DomainBox, box_attribute, coordinate_unit, domain_s
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 use physis_core::{Dimension, parse_unit};
 use physis_syntax::ast::{
-    Body, DomainSet, Expr, ExprKind, Field, Item, Law, Member, Population, Species, Stmt, TypeRef,
+    Body, DomainSet, Expr, ExprKind, Field, Item, Law, Member, Population, Species, Stmt,
+    StringPart, TypeRef,
 };
 
 /// The atom counts, charge and molar mass of a chemical species.
@@ -436,6 +437,13 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
             collect_identifiers(base, names);
         }
         ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::GradOp => {}
+        ExprKind::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    collect_identifiers(expr, names);
+                }
+            }
+        }
         ExprKind::Tuple(items) => {
             for item in items {
                 collect_identifiers(item, names);
@@ -447,6 +455,7 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
         | ExprKind::Divergence(expr)
         | ExprKind::Curl(expr)
         | ExprKind::MaterialDerivative(expr)
+        | ExprKind::FrameConversion { expr, .. }
         | ExprKind::Abs(expr)
         | ExprKind::Where(expr) => collect_identifiers(expr, names),
         ExprKind::Binary { lhs, rhs, .. } => {
@@ -468,6 +477,10 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
         }
         ExprKind::Restrict { base, .. } | ExprKind::Partial { expr: base, .. } => {
             collect_identifiers(base, names);
+        }
+        ExprKind::Index { base, index } => {
+            collect_identifiers(base, names);
+            collect_identifiers(index, names);
         }
         ExprKind::Integral {
             integrand, measure, ..
@@ -507,6 +520,7 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
         | ExprKind::Divergence(expr)
         | ExprKind::Curl(expr)
         | ExprKind::MaterialDerivative(expr)
+        | ExprKind::FrameConversion { expr, .. }
         | ExprKind::Abs(expr)
         | ExprKind::Where(expr)
         | ExprKind::Restrict { base: expr, .. }
@@ -529,11 +543,22 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
             }
         }
         ExprKind::Member { base, .. } => collect_restricted(base, found),
+        ExprKind::Index { base, index } => {
+            collect_restricted(base, found);
+            collect_restricted(index, found);
+        }
         ExprKind::Integral {
             integrand, measure, ..
         } => {
             collect_restricted(integrand, found);
             let _ = measure;
+        }
+        ExprKind::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    collect_restricted(expr, found);
+                }
+            }
         }
         ExprKind::Ident(_)
         | ExprKind::Number(_)

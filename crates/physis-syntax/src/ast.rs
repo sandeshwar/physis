@@ -23,6 +23,7 @@ pub enum Item {
     Reaction(Reaction),
     Couple(Couple),
     Solve(Solve),
+    Function(Function),
 }
 
 impl Item {
@@ -39,6 +40,7 @@ impl Item {
             Item::Reaction(item) => item.span,
             Item::Couple(item) => item.span,
             Item::Solve(item) => item.span,
+            Item::Function(item) => item.span,
         }
     }
 }
@@ -244,6 +246,28 @@ impl PartialEq for Population {
 pub struct Param {
     pub name: String,
     pub ty: TypeRef,
+}
+
+/// A parameter of a user-defined function, with an optional type annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParam {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+}
+
+/// `function average(a: Scalar<m>, b: Scalar<m>) = (a + b) / 2`
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<FunctionParam>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.params == other.params && self.body == other.body
+    }
 }
 
 /// A set expression over domains, used by `over` and `on` clauses.
@@ -453,6 +477,7 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Dot,
     Cross,
     Pow,
@@ -472,6 +497,13 @@ pub enum BinOp {
 pub enum Argument {
     Positional(Expr),
     Named { name: String, value: Expr },
+}
+
+/// One piece of an interpolated string: literal text or a `{expr}` slot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StringPart {
+    Literal(String),
+    Expr(Expr),
 }
 
 /// An expression inside a declaration, with the source span it covers.
@@ -506,6 +538,8 @@ pub enum ExprKind {
     Number(String),
     Bool(bool),
     String(String),
+    /// A string with `{…}` interpolation slots, e.g. `"T = {T}"`.
+    InterpolatedString(Vec<StringPart>),
     Tuple(Vec<Expr>),
     Quantity {
         value: Box<Expr>,
@@ -528,6 +562,11 @@ pub enum ExprKind {
         base: Box<Expr>,
         name: String,
     },
+    /// `v[i]`, one component of a vector.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     /// A restriction such as `v|_S`.
     Restrict {
         base: Box<Expr>,
@@ -548,6 +587,13 @@ pub enum ExprKind {
     },
     /// `D/Dt(x)` or `Dx/Dt`.
     MaterialDerivative(Box<Expr>),
+    /// `eulerian(x)` or `lagrangian(x)`: an explicit change of reference frame.
+    FrameConversion {
+        /// The target frame.
+        target: Frame,
+        /// The converted expression.
+        expr: Box<Expr>,
+    },
     /// `∫_S x dA`.
     Integral {
         surface: Option<String>,

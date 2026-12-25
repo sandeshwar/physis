@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, ExprKind, Field, FieldType, Item, Law, Material, Member, Population, Reaction, Solve,
-    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, ExprKind, Field, FieldType, Frame, Function, Item, Law, Material, Member, Population,
+    Reaction, Solve, SolveClause, Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -47,6 +47,7 @@ fn format_item(out: &mut String, item: &Item) {
         Item::Reaction(reaction) => format_reaction(out, reaction),
         Item::Couple(couple) => format_couple(out, couple),
         Item::Solve(solve) => format_solve(out, solve),
+        Item::Function(function) => format_function(out, function),
     }
 }
 
@@ -211,6 +212,25 @@ fn format_members(out: &mut String, entries: &[Member]) {
         }
         out.push('\n');
     }
+}
+
+fn format_function(out: &mut String, function: &Function) {
+    out.push_str("function ");
+    out.push_str(&function.name);
+    out.push('(');
+    for (index, param) in function.params.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&param.name);
+        if let Some(ty) = &param.ty {
+            out.push_str(": ");
+            write_type_ref(out, ty);
+        }
+    }
+    out.push(')');
+    out.push_str(" = ");
+    write_expr(out, &function.body, 0);
 }
 
 fn format_law(out: &mut String, law: &Law) {
@@ -430,6 +450,20 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         ExprKind::Number(text) => out.push_str(text),
         ExprKind::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         ExprKind::String(value) => write_string(out, value),
+        ExprKind::InterpolatedString(parts) => {
+            out.push('"');
+            for part in parts {
+                match part {
+                    StringPart::Literal(text) => write_string_body(out, text),
+                    StringPart::Expr(expr) => {
+                        out.push('{');
+                        write_expr(out, expr, 0);
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+        }
         ExprKind::Tuple(items) => {
             out.push('(');
             for (index, item) in items.iter().enumerate() {
@@ -492,6 +526,12 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             out.push('.');
             out.push_str(name);
         }
+        ExprKind::Index { base, index } => {
+            write_expr(out, base, P_POSTFIX);
+            out.push('[');
+            write_expr(out, index, 0);
+            out.push(']');
+        }
         ExprKind::Restrict { base, surface } => {
             write_expr(out, base, P_POSTFIX);
             out.push_str("|_");
@@ -519,6 +559,14 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         ExprKind::MaterialDerivative(inner) => {
             out.push_str("D/Dt(");
             write_expr(out, inner, 0);
+            out.push(')');
+        }
+        ExprKind::FrameConversion { target, expr } => {
+            out.push_str(match target {
+                Frame::Eulerian => "eulerian(",
+                Frame::Lagrangian => "lagrangian(",
+            });
+            write_expr(out, expr, 0);
             out.push(')');
         }
         ExprKind::Integral {
@@ -555,6 +603,11 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
 
 fn write_string(out: &mut String, value: &str) {
     out.push('"');
+    write_string_body(out, value);
+    out.push('"');
+}
+
+fn write_string_body(out: &mut String, value: &str) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -562,10 +615,11 @@ fn write_string(out: &mut String, value: &str) {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
             other => out.push(other),
         }
     }
-    out.push('"');
 }
 
 fn expr_prec(expr: &Expr) -> u8 {
@@ -578,13 +632,18 @@ fn expr_prec(expr: &Expr) -> u8 {
         | ExprKind::Curl(_)
         | ExprKind::Partial { .. }
         | ExprKind::MaterialDerivative(_)
+        | ExprKind::FrameConversion { .. }
         | ExprKind::Integral { .. }
         | ExprKind::Abs(_) => P_UNARY,
-        ExprKind::Call { .. } | ExprKind::Member { .. } | ExprKind::Restrict { .. } => P_POSTFIX,
+        ExprKind::Call { .. }
+        | ExprKind::Member { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::Restrict { .. } => P_POSTFIX,
         ExprKind::Ident(_)
         | ExprKind::Number(_)
         | ExprKind::Bool(_)
         | ExprKind::String(_)
+        | ExprKind::InterpolatedString(_)
         | ExprKind::Tuple(_)
         | ExprKind::Quantity { .. }
         | ExprKind::GradOp => 10,
@@ -598,7 +657,7 @@ fn bin_prec(op: BinOp) -> u8 {
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => P_CMP,
         BinOp::Range => P_RANGE,
         BinOp::Add | BinOp::Sub => P_ADD,
-        BinOp::Mul | BinOp::Div | BinOp::Dot | BinOp::Cross => P_MUL,
+        BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Dot | BinOp::Cross => P_MUL,
         BinOp::Pow => P_POW,
     }
 }
@@ -624,6 +683,7 @@ fn bin_symbol(op: BinOp) -> &'static str {
         BinOp::Sub => " - ",
         BinOp::Mul => " * ",
         BinOp::Div => " / ",
+        BinOp::Mod => " % ",
         BinOp::Dot => " · ",
         BinOp::Cross => " × ",
         BinOp::Pow => "^",

@@ -252,3 +252,52 @@ fn simplify_does_not_panic_on_large_nesting() {
     let simplified = simplify(&term);
     assert!(!simplified.is_zero());
 }
+
+#[test]
+fn indexing_a_vector_gives_a_scalar_of_its_dimension() {
+    let scope = Scope::from_items(&[field("v", "m/s", "Edge")]);
+    let indexed = scope
+        .translate(&law_expr("law L over Tank { v[0] == 0<m/s> }"))
+        .expect("indexing a vector");
+    assert_eq!(indexed.form(), Form::Point);
+    assert_eq!(indexed.dimension(), dimension("m/s"));
+    assert!(check_forms(&indexed).is_empty());
+}
+
+#[test]
+fn indexing_a_vector_literal_folds_to_its_component() {
+    let scope = Scope::from_items(&[scalar_field("T", "K")]);
+    let indexed = scope
+        .translate(&law_expr("law L over Tank { (2, 4, 6)<m/s>[1] == 0<m/s> }"))
+        .expect("indexing a vector literal");
+    assert_eq!(indexed.form(), Form::Point);
+    assert_eq!(indexed.dimension(), dimension("m/s"));
+    let folded = simplify(&indexed);
+    match folded.kind() {
+        TermKind::Constant(quantity) => assert_eq!(quantity.value(), 4.0),
+        other => panic!("expected the second component, found {other:?}"),
+    }
+}
+
+#[test]
+fn modulo_of_dimensionless_literals_folds() {
+    let scope = Scope::from_items(&[scalar_field("T", "K")]);
+    let remainder = scope
+        .translate(&law_expr("law L over Tank { 5 % 2 == 1 }"))
+        .expect("5 % 2");
+    assert_eq!(remainder.form(), Form::Point);
+    assert_eq!(remainder.dimension(), Dimension::dimensionless());
+    match simplify(&remainder).kind() {
+        TermKind::Constant(quantity) => assert_eq!(quantity.value(), 1.0),
+        other => panic!("expected a folded remainder, found {other:?}"),
+    }
+}
+
+#[test]
+fn modulo_rejects_dimensioned_operands() {
+    let scope = Scope::from_items(&[scalar_field("T", "K")]);
+    let error = scope
+        .translate(&law_expr("law L over Tank { 5<K> % 2 == 0 }"))
+        .expect_err("modulo of a dimensioned quantity must fail");
+    assert!(error.message.contains("dimensionless"), "{}", error.message);
+}

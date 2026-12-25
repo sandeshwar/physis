@@ -58,10 +58,10 @@ The short version of the current state:
   diffusion step, capillary wall exchange, Michaelis–Menten uptake and
   conservation accumulators on the device at 65,536 cells or more and keeps
   them on the host below with a note; the device field is read back only at
-  census. In 3D, the coupled path puts the momentum prediction, Brinkman
-  penalization, pressure projection and coupled thermal step on the device at
-  32,768 cells or more, and the 3D spatial reaction solver has no GPU path. The
-  reaction kinetics,
+  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU;
+  the 3D spatial reaction solver's continuum diffusion step runs on the device
+  at 65,536 cells or more, while its reactions, wall exchange and stochastic
+  SSA stay on the host. The reaction kinetics,
   spatial SSA and bridge in `physis-reaction` are implemented and tested;
   `physis run` uses the Michaelis–Menten network and integrates the declared
   finite-permeability wall (an undeclared permeability is the
@@ -124,8 +124,9 @@ otherwise at the declaration header. They report:
 - illegal differential-operator operands and inconsistent topological forms;
 - Eulerian/Lagrangian frame mistakes;
 - `conserves` claims with no matching divergence or conserved-density time
-  derivative, a flux divergence with the same sign as the time derivative, or a
-  density rate balanced only by a source;
+  derivative, a flux divergence with the same sign as the time derivative, a
+  density rate balanced only by a source, a non-zero boundary term, or
+  inconsistent named flux symbols;
 - reaction atom, molar-mass and charge imbalances;
 - `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
 
@@ -382,7 +383,25 @@ The spelling of a derivative and the effective frame are then checked:
 
 `d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
-is rejected: use an explicit `D/Dt` to convert the body-local quantity.
+is rejected: use an explicit frame conversion or a material derivative to make
+the relationship explicit.
+
+A frame conversion re-expresses a quantity in the other reference frame:
+
+| Conversion | Source frame | Result frame | Dimension |
+| --- | --- | --- | --- |
+| `eulerian(f)` | Lagrangian | Eulerian | unchanged |
+| `lagrangian(f)` | Eulerian | Lagrangian | unchanged |
+
+The conversion keeps the dimension and topological form, and its result carries
+the target frame. Physically it is the change of description along the material
+motion, whose differential relation is the material derivative
+`D/Dt = ∂/∂t + (v·∇)`; because it is a conversion rather than a derivative, the
+dimension is not divided by time. A conversion of a quantity that already has
+the target frame is a no-op and is rejected, as is a conversion of a
+frame-agnostic value such as a numeric literal or a material binding. The
+converted value still obeys the ordinary derivative and mixing rules, so
+`∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
 
 ```phys
 domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
@@ -407,8 +426,10 @@ frames.phys:8:5: error: Frames: frame error in an equation
 
 An explicit `[frame: lagrangian]` on a free field contradicts its Eulerian
 declaration site and is rejected, so there is still no way to declare a
-Lagrangian free field. The material derivative `D/Dt` remains the only frame
-conversion operator, and a material's constitutive bindings carry no frame.
+Lagrangian free field. The explicit conversions `eulerian(f)` and
+`lagrangian(f)` are the frame conversion operators; `D/Dt` remains the
+explicit material derivative, and a material's constitutive bindings carry no
+frame.
 
 ## Expressions
 
@@ -423,15 +444,39 @@ binary operators are left-associative except `^`, which is right-associative.
 | 3 | `==`, `≡`, `!=`, `<`, `<=`, `>`, `>=` | comparison operators |
 | 4 | `..` | `BinOp::Range` |
 | 5 | `+`, `-` | `BinOp::Add`, `BinOp::Sub` |
-| 6 | `*`, `/`, `·`, `×` | multiply, divide, dot, cross |
+| 6 | `*`, `/`, `%`, `·`, `×` | multiply, divide, modulo, dot, cross |
 | 7 (prefix) | `-`, `+`, `!` | negation, unary plus, logical not |
 | 8 (tightest) | `^` | power |
 
 Postfix operations bind tighter than all of these: member access `a.b`,
-function-call syntax `f(...)`, and restriction `v|_S`. A call must be adjacent
-to its callee (`f (x)` is not a call). A restriction is written `|_S` or `|_ S`.
-A quantity suffix must be adjacent: `5<cm>` is a quantity, while `5 <cm>` is a
-comparison.
+function-call syntax `f(...)`, indexing `v[i]`, and restriction `v|_S`. A call
+must be adjacent to its callee (`f (x)` is not a call). A restriction is
+written `|_S` or `|_ S`. A quantity suffix must be adjacent: `5<cm>` is a
+quantity, while `5 <cm>` is a comparison.
+
+`v[i]` indexes a vector (`Vector`/`Edge`) by a dimensionless integer literal;
+the result is a scalar (`Scalar`/`Point`) of the element's dimension. Indexing a
+scalar, a dimensioned index such as `v[1<m>]`, and a non-integer index such as
+`v[0.5]` are rejected. `%` is modulo, at the same precedence as `*` and `/`; it
+requires two dimensionless scalars and produces a dimensionless scalar.
+
+### String literals
+
+Strings are written in double quotes and support the escapes `\n`, `\t`, `\r`,
+`\"`, `\\`, `\{`, and `\}`; any other backslash sequence is preserved
+literally. A string with `{expr}` slots is interpolated, so `"T = {T}"` parses
+to `Expr::InterpolatedString` with literal and expression parts; the slot
+expressions use the full expression grammar and may contain nested strings.
+Literal braces are written `\{` and `\}`. Strings are accepted where a name or
+label is expected, such as a `title` binding or a species `formula`, while a
+string used where a quantity is expected is rejected by the checker.
+
+```phys
+material Water {
+    title: "Water at {T_ref}",
+    rho0: 998.0<kg/m³>
+}
+```
 
 ### Calculus and vector operators
 
@@ -458,8 +503,8 @@ takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
-There are no user-defined functions, no indexing with `[]`, no `if`/`for`/`while`
-expressions, no string interpolation, and no modulo operator.
+There is no `if`/`for`/`while` expression. Calls to top-level `function`
+declarations are ordinary expression calls, and string literals interpolate `{expr}`.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -668,7 +713,8 @@ diag/body.phys:1:13: error: expected `:`
 `self` resolves to the containing body when the field's site is recorded for
 the removed-set check, and a field nested in a body is Lagrangian for frame
 checking; an explicit `[frame: eulerian]` on it is rejected. There is still no
-run-time body-local domain.
+run-time body-local domain. A body-local field can be used in a Eulerian
+equation through the explicit `eulerian(...)` conversion.
 
 #### `SoftBody`
 
@@ -824,7 +870,9 @@ A law declares parameters, an optional domain set, an optional list of names in
 material, checks the domain set, translates every `let` and equation, checks
 dimensions, forms and frames, and validates each `conserves` claim against a
 sign-consistent divergence of the claimed flux or a conserved-density time
-derivative in the equations. A `let` type is a `type-ref`: it can name a type
+derivative in the equations. Non-zero boundary terms (surface integrals or
+surface traces) and matching divergences that name different flux symbols are
+reported as unproven. A `let` type is a `type-ref`: it can name a type
 and a unit text, but it cannot carry a `@marker`. A marked field must be
 declared with `field`. The left side of a
 statement is parsed below comparison precedence, so a top-level comparison on
@@ -892,8 +940,39 @@ come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and `ATP` as a
 zero-atom energy carrier) plus any `species` declaration with a `formula`
 binding. An unknown species produces a warning and skips atom balance for the
 whole side. A reaction's `activation_energy` binding is typed in `J/mol` (for
-example `activation_energy: 40.0<kJ/mol>`). Other bindings such as `rate` are
-ordinary, uninterpreted bindings; there is no typed rate-law declaration.
+example `activation_energy: 40.0<kJ/mol>`).
+
+A `rate` binding is a typed rate law. The accepted forms are:
+
+- `arrhenius(A: …, Ea: …, T: …)` — `A` is the rate constant, `Ea` is an
+  activation energy in `J/mol`, and `T` (optional) is a temperature in `K`.
+  `Ea` may be a quantity or the reaction's `activation_energy` binding; if
+  `Ea` is omitted, the `activation_energy` binding is used.
+- `mass_action(k: …)` — `k` has the rate-constant dimension for the reaction's
+  order.
+- `michaelis_menten(Vmax: …, Km: …, substrate: …)` — `Vmax` is a volumetric
+  rate in `mol/(m³*s)`, `Km` is a concentration in `mol/m³`, and `substrate`
+  names a species.
+- A plain expression whose dimension is the reaction's rate constant.
+
+The rate constant is `1/s` for a first-order reaction and `(m³/mol)^(n−1)/s`
+for order `n`, where `n` is the sum of the reactant stoichiometric
+coefficients. A value with any other dimension is rejected, and an unknown
+rate-law name is reported.
+
+```phys
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+}
+```
+
+A first-order reaction may also write the rate constant directly, as in
+`rate: 0.5<1/s>`.
 
 ### `couple`
 
@@ -925,15 +1004,19 @@ couple C S = ∂(A ∩ B) { a == b }
 diag/couple.phys:1:10: error: expected `on`
 ```
 
-The checker resolves the surface identifiers in the set, resolves every
-restricted boundary variable such as `T|_S`, and rejects an equation whose two
-sides carry different dimensions. It requires the `on` set to be a `∂`
-boundary, compares the form and sign of both sides of a flux-continuity
-equation (a `flux(…)` call or a `… · n_out` normal component), and type-checks a
-`traction` binding as a force per area (`Vector<Pa>`). It does not prove that
-the boundary is the geometric interface of the named domains or bodies, type
-`flux(…)` calls, read the orientation of an additive flux difference, or check
-a traction balance beyond that binding.
+The checker resolves the surface identifiers in the set, checks that the surface
+really bounds the coupled set (the entities named in `on` must be referenced by
+the couple body, every domain or body the body references must appear in `on`,
+and an intersection must name two distinct entities rather than `∂(A ∩ A)`),
+resolves every restricted boundary variable such as `T|_S`, and rejects an
+equation whose two sides carry different dimensions. It requires the `on` set
+to be a `∂` boundary, compares the form and sign of both sides of a
+flux-continuity equation (a `flux(…)` call or a `… · n_out` normal component),
+and type-checks a `traction` binding as a force per area (`Vector<Pa>`). Because
+it reasons over declarations, it does not prove that the named boundaries touch
+or overlap geometrically, type `flux(…)` calls, read the orientation of an
+additive flux difference, or check a traction balance beyond that binding; the
+grammar has a single `traction` binding and no per-side traction equation.
 
 ### `solve`
 
@@ -982,6 +1065,36 @@ check time. `physis run` accepts a horizon and `timestep:
 local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target` as
 advisory notes.
 
+### `function`
+
+```text
+function-decl = ( "function" | "fn" ) ident "(" [ fn-params ] ")" "=" expression ;
+fn-params     = fn-param { "," fn-param } [ "," ] ;
+fn-param      = ident [ ":" ( type-ref | dimension ) ] ;
+```
+
+A function defines a reusable expression over positional parameters. `fn` is
+accepted as a synonym for `function`; the formatter always writes `function`.
+A parameter can be annotated with a `type-ref` or a bare dimension such as
+`x: <m/s>` (shorthand for `Scalar<m/s>`). An unannotated parameter takes its
+dimension and form from an additive context in the body when one exists, and
+otherwise from the argument at each call site.
+
+```phys
+domain Tank : Volume3D<m>
+function speed(d: Scalar<m>, t: Scalar<s>) = d / t
+fn offset(x) = x + 1<m>
+
+law Flow over Tank {
+    speed(2<m>, 4<s>) == 0.5<m/s>
+    offset(1<m>) == 2<m>
+}
+```
+
+The checker types the body in a scope with its parameters and checks each call
+for the right argument count, dimension and topological form. A function is a
+pure expression: it has no statement block, and recursive calls are rejected.
+
 ## Not yet implemented
 
 This list is the remaining gap between the blueprint and the code. The semantic
@@ -991,47 +1104,59 @@ cover.
 
 - **Full semantic checking of every declaration.** Domains check their known
   attributes (`box`, `adaptive`, `inflow`) for shape, dimension and range,
-  known material, species and reaction bindings are typed, and body and
-  population properties are checked: body `gravity`, `vel`, `omega`, lengths,
+  known material, species and reaction bindings are typed (including a typed
+  `rate` law), and body and population properties are checked: body `gravity`, `vel`, `omega`, lengths,
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
 - **Material and species semantics.** Materials are flat bindings, with no
   phase blocks or constitutive equations. Species gain atom and charge data
   only from a `formula` and `charge` binding. Reactions may declare a typed
-  `activation_energy` in `J/mol`, but there is no rate-law declaration and
-  `rate` remains an ordinary uninterpreted binding.
-- **Conservation proofs beyond the check heuristic.** `conserves` checks that
-  the flux named by the claim appears in a divergence whose sign balances the
-  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), and rejects a
-  claim whose density rate is balanced only by a source or sink. A zero-flux
-  density rate (`∂ρ/∂t == 0`) is accepted; a source written alongside a
-  divergence is accepted as a balance with sources rather than a strict
-  conservation law. The checker does not prove boundary terms, constitutive flux
-  signs, or that the whole equation is a conservative discretisation.
-- **Frame conversions.** Fields accept an explicit
-  `[frame: eulerian|lagrangian]` attribute, which must agree with the
-  declaration site (top-level Eulerian, body and population fields Lagrangian)
-  and is used for derivative checks. There is still no frame conversion
-  operator other than the explicit material derivative `D/Dt`, and
-  constitutive bindings carry no frame.
+  `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
+  `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other
+  reaction bindings remain uninterpreted.
+- **Conservation proofs beyond the check heuristic.** `conserves X` checks the
+  canonical density and flux dimensions of `X`: an equation must contain a
+  divergence of a flux with those dimensions whose sign balances the
+  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), or a zero-flux
+  density rate (`∂ρ/∂t == 0`). A claim whose density rate is balanced only by a
+  source or sink is rejected. A source written alongside a divergence is
+  accepted as a balance with sources rather than a strict conservation law.
+  Non-zero boundary terms (surface integrals and surface traces) in a law that
+  claims conservation, and named divergences that use different flux symbols,
+  are diagnosed because the checker cannot prove their cancellation or
+  constitutive equivalence. The `conserves` clause names a quantity, not a flux
+  symbol, so the checker cannot prove that a divergence's flux is the
+  constitutive flux the author intended, that boundary fluxes match across
+  coupled domains, or that the whole equation is a conservative discretisation.
+  Multiple laws conserving the same quantity are checked independently.
+- **Constitutive frames.** Fields accept an explicit
+  `[frame: eulerian|lagrangian]` attribute that must agree with the declaration
+  site (top-level Eulerian, body and population fields Lagrangian), and
+  `eulerian(f)` / `lagrangian(f)` convert a quantity to the other frame.
+  A material's constitutive bindings still carry no frame, so a constitutive
+  law cannot yet declare which frame its rate is evaluated in.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
-  boundary, require flux-continuity equations to match in sign and (when
-  typeable) form, and require a `traction` binding to be a `Vector<Pa>` force
-  per area. The checker cannot decide whether the boundary is geometrically the
-  interface between the coupled domains/bodies, what a `flux(…)` call carries
-  (it remains opaque), the orientation of an additive flux difference, or a
-  traction balance beyond the binding's own type.
+  boundary whose declared domains/bodies match the coupled set (a surface
+  naming an unrelated entity, omitting an entity the couple body references, or
+  intersecting one entity with itself as `∂(A ∩ A)` is rejected), require
+  flux-continuity equations to match in sign and (when typeable) form, and
+  require a `traction` binding to be a `Vector<Pa>` force per area. The checker
+  cannot decide whether the declared domains/bodies actually touch or overlap
+  geometrically, what a `flux(…)` call carries (it remains opaque), the
+  orientation of an additive flux difference, or a traction balance beyond the
+  binding's own type; the grammar has a single `traction` binding and no
+  per-side traction equation.
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No indexing (`v[i]`), no user-defined functions, no
-  string interpolation or raw strings, no modulo, no member assignment beyond
+- **Expression language.** No raw strings, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special
-  `(v · ∇)v` advection case.
+  `(v · ∇)v` advection case. User-defined functions are pure expressions only:
+  recursion and statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a

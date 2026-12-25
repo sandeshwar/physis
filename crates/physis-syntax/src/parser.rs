@@ -6,8 +6,9 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, ExprKind, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population,
-    Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member,
+    Param, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
+    StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -234,6 +235,7 @@ impl<'a> Parser<'a> {
             "reaction" => self.parse_reaction().map(Item::Reaction),
             "couple" => self.parse_couple().map(Item::Couple),
             "solve" => self.parse_solve().map(Item::Solve),
+            "function" | "fn" => self.parse_function().map(Item::Function),
             other => Err(self.error_here(format!("unknown declaration `{other}`"))),
         }
     }
@@ -544,6 +546,46 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokenKind::RParen, "`)`")?;
         Ok(params)
+    }
+
+    fn parse_function(&mut self) -> Result<Function, ParseError> {
+        let start = self.peek().span.start;
+        self.bump();
+        let name = self.expect_ident("a function name")?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.at_eof() {
+            let param_name = self.expect_ident("a parameter name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                if self.check(&TokenKind::Lt) {
+                    let unit = self.parse_dimension_literal()?;
+                    Some(TypeRef {
+                        name: "Scalar".to_string(),
+                        arg: Some(unit.text),
+                    })
+                } else {
+                    Some(self.parse_type_ref()?)
+                }
+            } else {
+                None
+            };
+            params.push(FunctionParam {
+                name: param_name,
+                ty,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let body = self.parse_expr()?;
+        Ok(Function {
+            name,
+            params,
+            body,
+            span: Span::new(start, self.last_span.end),
+        })
     }
 
     fn parse_name_list(&mut self) -> Result<Vec<String>, ParseError> {
@@ -880,6 +922,7 @@ impl<'a> Parser<'a> {
             TokenKind::Minus => (BinOp::Sub, P_ADD, false),
             TokenKind::Star => (BinOp::Mul, P_MUL, false),
             TokenKind::Slash => (BinOp::Div, P_MUL, false),
+            TokenKind::Percent => (BinOp::Mod, P_MUL, false),
             TokenKind::MiddleDot => (BinOp::Dot, P_MUL, false),
             TokenKind::Times => (BinOp::Cross, P_MUL, false),
             TokenKind::Caret => (BinOp::Pow, P_POW, true),
@@ -1086,6 +1129,19 @@ impl<'a> Parser<'a> {
                 );
                 continue;
             }
+            if self.eat(&TokenKind::LBracket) {
+                let index = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                let span = Span::new(start, self.last_span.end);
+                expr = Expr::new(
+                    ExprKind::Index {
+                        base: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                );
+                continue;
+            }
             if self.check(&TokenKind::LParen) && self.is_adjacent() {
                 let args = self.parse_call_args()?;
                 let span = Span::new(start, self.last_span.end);
@@ -1176,7 +1232,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Str(text) => {
                 let token = self.bump();
-                Ok(Expr::new(ExprKind::String(text), token.span))
+                match self.raw_string_content(token.span) {
+                    Some(raw) if raw_contains_interpolation(raw) => {
+                        self.parse_interpolated_string(raw, token.span)
+                    }
+                    _ => Ok(Expr::new(ExprKind::String(text), token.span)),
+                }
             }
             TokenKind::Ident(name) => {
                 let token = self.bump();
@@ -1185,6 +1246,91 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => self.parse_group_or_tuple(),
             _ => Err(self.error_here("expected an expression")),
         }
+    }
+
+    fn raw_string_content(&self, span: Span) -> Option<&'a str> {
+        let quote_end = span.end.checked_sub(1)?;
+        if self.source.as_bytes().get(span.start) != Some(&b'"')
+            || self.source.as_bytes().get(quote_end) != Some(&b'"')
+        {
+            return None;
+        }
+        self.source.get(span.start + 1..quote_end)
+    }
+
+    fn parse_interpolated_string(&self, raw: &str, token_span: Span) -> Result<Expr, ParseError> {
+        let raw_offset = token_span.start + 1;
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut index = 0;
+        while index < raw.len() {
+            let Some(ch) = raw[index..].chars().next() else {
+                break;
+            };
+            match ch {
+                '\\' => {
+                    let escape_at = index + ch.len_utf8();
+                    if let Some(escaped) = raw[escape_at..].chars().next() {
+                        if let Some(decoded) = decode_escape(escaped) {
+                            literal.push(decoded);
+                            index = escape_at + escaped.len_utf8();
+                        } else {
+                            literal.push(ch);
+                            index = escape_at;
+                        }
+                    } else {
+                        literal.push(ch);
+                        index = escape_at;
+                    }
+                }
+                '{' => {
+                    if !literal.is_empty() {
+                        parts.push(StringPart::Literal(std::mem::take(&mut literal)));
+                    }
+                    let expression_start = index + ch.len_utf8();
+                    let expression_end = lexer::interpolation_end(raw, expression_start)
+                        .ok_or_else(|| {
+                            self.error_at(
+                                Span::new(raw_offset + expression_start, token_span.end),
+                                "unterminated string interpolation",
+                            )
+                        })?;
+                    let expression = self.parse_expression_fragment(
+                        &raw[expression_start..expression_end],
+                        raw_offset + expression_start,
+                    )?;
+                    parts.push(StringPart::Expr(expression));
+                    index = expression_end + 1;
+                }
+                other => {
+                    literal.push(other);
+                    index += other.len_utf8();
+                }
+            }
+        }
+        if !literal.is_empty() {
+            parts.push(StringPart::Literal(literal));
+        }
+        Ok(Expr::new(ExprKind::InterpolatedString(parts), token_span))
+    }
+
+    fn parse_expression_fragment(&self, source: &str, offset: usize) -> Result<Expr, ParseError> {
+        let (mut tokens, mut errors) = lexer::lex(source);
+        for token in &mut tokens {
+            token.span = Span::new(token.span.start + offset, token.span.end + offset);
+        }
+        for error in &mut errors {
+            error.span = Span::new(error.span.start + offset, error.span.end + offset);
+        }
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        let mut parser = Parser::new(self.source, tokens);
+        let expr = parser.parse_expr()?;
+        if !parser.check(&TokenKind::Eof) {
+            return Err(parser.error_here("expected the end of the interpolated expression"));
+        }
+        Ok(expr)
     }
 
     fn parse_word_primary(&mut self, name: String, span: Span) -> Result<Expr, ParseError> {
@@ -1373,6 +1519,8 @@ fn is_item_start(word: &str) -> bool {
             | "reaction"
             | "couple"
             | "solve"
+            | "function"
+            | "fn"
     )
 }
 
@@ -1460,6 +1608,24 @@ fn reshape_call(callee: Expr, args: Vec<Argument>, span: Span) -> Expr {
                 ("curl", 1) => {
                     return Expr::new(ExprKind::Curl(Box::new(positional[0].clone())), span);
                 }
+                ("eulerian", 1) => {
+                    return Expr::new(
+                        ExprKind::FrameConversion {
+                            target: Frame::Eulerian,
+                            expr: Box::new(positional[0].clone()),
+                        },
+                        span,
+                    );
+                }
+                ("lagrangian", 1) => {
+                    return Expr::new(
+                        ExprKind::FrameConversion {
+                            target: Frame::Lagrangian,
+                            expr: Box::new(positional[0].clone()),
+                        },
+                        span,
+                    );
+                }
                 ("dot", 2) => {
                     return Expr::new(
                         ExprKind::Binary {
@@ -1491,4 +1657,32 @@ fn reshape_call(callee: Expr, args: Vec<Argument>, span: Span) -> Expr {
         },
         span,
     )
+}
+
+/// Whether the raw content of a string literal contains an unescaped `{`.
+fn raw_contains_interpolation(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '{' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn decode_escape(ch: char) -> Option<char> {
+    match ch {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        '"' => Some('"'),
+        '\\' => Some('\\'),
+        '{' => Some('{'),
+        '}' => Some('}'),
+        _ => None,
+    }
 }

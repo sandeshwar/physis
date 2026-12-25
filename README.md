@@ -111,9 +111,11 @@ water mean temperature: 293.1517366517635 K
   consumed by respiration and 34,730,359,364 after (outflow zero). The
   diffusion length is `1.2221565628142982e-4 m` against the analytic
   `1.2598815766974242e-4 m` (2.99% error). `--spatial` selects the same solver
-  explicitly; it rejects a 2D reaction module with exit code `2`, and the
-  spatial SSA has no GPU path, so `--backend gpu` prints a note and stays on
-  the CPU. `--spatial-tau` instead keeps every cell stochastic and advances it
+  explicitly; it rejects a 2D reaction module with exit code `2`. At 65,536
+  cells or more, `--backend gpu` runs the exact hybrid engine's continuum
+  diffusion step on the device and keeps the reactions, wall exchange and
+  stochastic SSA on the host, reporting that split in a note; below the
+  threshold it stays on the CPU with a note. `--spatial-tau` instead keeps every cell stochastic and advances it
   with tau-leaping (the default exact hybrid switches the large populations to
   the continuum limit): the integer ledger still closes exactly (32,454,260,274
   before, 61,177,699,066 in, 39,276,072,246 out, 20,275,984,722 consumed,
@@ -223,7 +225,7 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **974 tests** (940 library/integration plus 34
+- `cargo test --workspace` passes **1011 tests** (977 library/integration plus 34
   doctests; one ignored cylinder refinement), with every non-ignored test
   passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and

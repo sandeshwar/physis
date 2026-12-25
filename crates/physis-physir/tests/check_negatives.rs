@@ -34,6 +34,65 @@ fn contains(source: &str, predicate: impl Fn(&DiagnosticKind) -> bool) -> bool {
 }
 
 #[test]
+fn a_string_where_a_material_quantity_is_expected_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: "heavy", title: "a label" }
+"#;
+    let found = diagnostics(source);
+    let error = found
+        .iter()
+        .find(|diagnostic| diagnostic.declaration == "Water")
+        .expect("the string-valued binding is reported");
+    assert!(
+        error.diagnostic.message.contains("rho0")
+            && error.diagnostic.message.contains("not a string"),
+        "{}",
+        error.diagnostic.message
+    );
+}
+
+#[test]
+fn a_string_where_a_body_quantity_is_expected_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m^3> }
+body Ball : RigidBody<Water> {
+    shape: Sphere3D(radius: 1<m>),
+    pos: (0, 0, 0)<m>,
+    gravity: "down"
+}
+"#;
+    let found = diagnostics(source);
+    let error = found
+        .iter()
+        .find(|diagnostic| diagnostic.declaration == "Ball")
+        .expect("the string-valued body property is reported");
+    assert!(
+        error.diagnostic.message.contains("gravity")
+            && error.diagnostic.message.contains("not a string"),
+        "{}",
+        error.diagnostic.message
+    );
+}
+
+#[test]
+fn a_string_in_a_law_is_not_a_term() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { T == "hot" }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found
+            .iter()
+            .any(|diagnostic| diagnostic.diagnostic.message.contains("not a term")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn wrong_unit_on_a_let_is_a_dimension_mismatch() {
     let source = r#"
 domain Tank : Volume3D<m>
@@ -198,6 +257,96 @@ law Balanced over Tank conserves energy { ∂e/∂t == 0<W/m³> }
 }
 
 #[test]
+fn conserves_with_a_boundary_surface_integral_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+    ∫_S q dA == 0<W>
+}
+"#;
+    let found = diagnostics(source);
+    let boundary = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationBoundary { quantity, .. } if quantity == "energy"
+            )
+        })
+        .expect("a boundary term is reported");
+    assert!(
+        boundary.diagnostic.message.contains("boundary"),
+        "{}",
+        boundary.diagnostic.message
+    );
+}
+
+#[test]
+fn a_boundary_flux_of_a_different_symbol_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · J
+    ∫_S q dA == 0<W>
+}
+"#;
+    let found = diagnostics(source);
+    let mismatch = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationFluxSymbol { quantity, .. } if quantity == "energy"
+            )
+        })
+        .expect("a mismatched boundary flux name is reported");
+    assert!(
+        mismatch.diagnostic.message.contains("boundary flux"),
+        "{}",
+        mismatch.diagnostic.message
+    );
+}
+
+#[test]
+fn divergences_with_different_flux_symbols_are_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · J - ∇ · q
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::ConservationFluxSymbol { quantity, .. } if quantity == "energy"
+    )));
+}
+
+#[test]
+fn two_laws_conserving_the_same_quantity_check_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field e : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law First over Tank conserves energy { ∂e/∂t == ∇ · J }
+law Second over Tank conserves energy { ∂e/∂t == ∇ · q }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
 fn partial_time_of_a_body_field_is_a_frame_error() {
     let source = r#"
 domain Sphere : Volume3D<m>
@@ -262,6 +411,81 @@ law Bad over Tank { ∂T/∂t == 0<K/s> }
         )),
         "{found:#?}"
     );
+}
+
+#[test]
+fn converted_fields_check_clean_in_their_target_frames() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Eulerianize over Tank { ∂(eulerian(T_s))/∂t == 0<K/s> }
+law Lagrangianize over Tank { D/Dt(lagrangian(T)) == 0<K/s> }
+"#;
+    let found = diagnostics(source);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_converted_field_used_in_the_wrong_frame_is_still_rejected() {
+    for source in [
+        r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { ∂(lagrangian(T))/∂t == 0<K/s> }
+"#,
+        r#"
+domain Sphere : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Bad over Sphere { D/Dt(eulerian(T_s)) == 0<K/s> }
+"#,
+    ] {
+        assert!(contains(source, |kind| matches!(
+            kind,
+            DiagnosticKind::FrameViolation { .. }
+        )));
+    }
+}
+
+#[test]
+fn a_no_op_frame_conversion_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank { eulerian(T) == 0<K> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::FrameViolation { detail } if detail.contains("no-op")
+    )));
+}
+
+#[test]
+fn converting_a_frame_agnostic_quantity_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Bad over Tank { eulerian(300.0) == 0 }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::FrameViolation { detail } if detail.contains("frame-agnostic")
+    )));
+}
+
+#[test]
+fn a_frame_conversion_that_breaks_dimensional_balance_is_reported() {
+    let source = r#"
+domain Sphere : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 600.0<K> }
+law Bad over Sphere { eulerian(T_s) == 0<K/s> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
 }
 
 #[test]
@@ -377,6 +601,48 @@ couple Bad on S = A ∩ B { u|_S == w|_S }
             .message
             .contains("not the boundary")),
         "expected a surface-not-a-boundary diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_surface_naming_an_unrelated_domain_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+domain C : Volume3D<m>
+field u : Scalar<K> @Cell over A
+field w : Scalar<K> @Cell over B
+couple Bad on S = ∂(A ∩ C) { u|_S == w|_S }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceUnrelatedEntity { entity } if entity == "C"
+        )) && found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceMissingEntity { entity } if entity == "B"
+        )),
+        "expected the unrelated surface entity and the omitted coupled domain, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_surface_intersecting_one_entity_with_itself_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+field u : Scalar<K> @Cell over A
+couple Bad on S = ∂(A ∩ A) { u|_S == u|_S }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceSelfIntersection { entity } if entity == "A"
+        )) && found
+            .iter()
+            .any(|diagnostic| diagnostic.diagnostic.message.contains("two distinct")),
+        "expected a self-intersection diagnostic, got {found:#?}"
     );
 }
 
@@ -630,6 +896,89 @@ reaction Respire over Tissue conserves atoms {
     assert!(contains(source, |kind| matches!(
         kind,
         DiagnosticKind::BindingDimension { binding, .. } if binding == "activation_energy"
+    )));
+}
+
+#[test]
+fn a_reaction_rate_law_is_typed() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Respire over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+}
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: 0.5<1/s>
+}
+reaction IsomeriseMassAction over Tissue conserves atoms {
+    A -> B
+    rate: mass_action(k: 0.5<1/s>)
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_reaction_arrhenius_law_uses_the_reaction_activation_energy() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Respire over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>)
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_reaction_rate_with_the_wrong_dimension_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: 0.5<m/s>
+}
+"#;
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::BindingDimension { binding, .. } if binding == "rate"
+            )
+        })
+        .unwrap_or_else(|| panic!("expected a rate-dimension diagnostic, got {found:#?}"));
+    assert!(
+        diagnostic.diagnostic.message.contains("1/s"),
+        "{}",
+        diagnostic.diagnostic.message
+    );
+}
+
+#[test]
+fn an_unknown_rate_law_name_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    rate: vogel(A: 0.5<1/s>)
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::UnknownRateLaw { name } if name == "vogel"
     )));
 }
 

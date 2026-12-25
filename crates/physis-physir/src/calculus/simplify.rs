@@ -14,7 +14,7 @@ use physis_core::{Quantity, Rational};
 
 use crate::Diagnostic;
 use crate::calculus::diagnostic;
-use crate::calculus::term::{Form, Statics, Term, TermKind, per_square_length};
+use crate::calculus::term::{Form, Frame, Statics, Term, TermKind, per_square_length};
 
 /// The zero term produced by `grad(grad(f))`.
 ///
@@ -95,6 +95,7 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             let rhs = simplify_at(rhs, inner);
             simplify_quotient(lhs, rhs, term, depth)
         }
+        TermKind::Modulo(lhs, rhs) => simplify_modulo(lhs, rhs, inner, term),
         TermKind::Power(base, exponent) => {
             let base = simplify_at(base, inner);
             simplify_power(base, *exponent, term, depth)
@@ -175,6 +176,9 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
                 term.statics(),
             )
         }
+        TermKind::FrameConversion { target, expr } => {
+            simplify_frame_conversion(term, *target, expr, inner)
+        }
         TermKind::Restrict { expr, surface } => {
             let expr = simplify_at(expr, inner);
             Term::from_parts(
@@ -214,6 +218,7 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             let operand = simplify_at(operand, inner);
             Term::from_parts(TermKind::Magnitude(Box::new(operand)), term.statics())
         }
+        TermKind::Index { base, index } => simplify_index(base, index, inner, term),
         TermKind::Apply { function, args } => {
             let args = args
                 .iter()
@@ -231,6 +236,58 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
             }
         }
     }
+}
+
+fn simplify_modulo(lhs: &Term, rhs: &Term, inner: usize, term: &Term) -> Term {
+    let lhs = simplify_at(lhs, inner);
+    let rhs = simplify_at(rhs, inner);
+    if lhs.is_zero() {
+        return Term::zero(term.dimension(), term.form(), term.frame());
+    }
+    if let (TermKind::Constant(a), TermKind::Constant(b)) = (&lhs.kind, &rhs.kind)
+        && b.value() != 0.0
+    {
+        return Term::number(a.value() % b.value());
+    }
+    Term::from_parts(
+        TermKind::Modulo(Box::new(lhs), Box::new(rhs)),
+        term.statics(),
+    )
+}
+
+fn simplify_index(base: &Term, index: &Term, inner: usize, term: &Term) -> Term {
+    let base = simplify_at(base, inner);
+    let index = simplify_at(index, inner);
+    if let TermKind::Vector(components, unit) = &base.kind
+        && let TermKind::Constant(position) = &index.kind
+        && position.value().fract() == 0.0
+        && position.value() >= 0.0
+        && let Some(component) = components.get(position.value() as usize)
+    {
+        return Term::constant(Quantity::new(*component, unit.clone()));
+    }
+    Term::from_parts(
+        TermKind::Index {
+            base: Box::new(base),
+            index: Box::new(index),
+        },
+        term.statics(),
+    )
+}
+
+#[inline(never)]
+fn simplify_frame_conversion(term: &Term, target: Frame, expr: &Term, depth: usize) -> Term {
+    let expr = simplify_at(expr, depth);
+    if expr.is_zero() {
+        return Term::zero(term.dimension(), term.form(), term.frame());
+    }
+    Term::from_parts(
+        TermKind::FrameConversion {
+            target,
+            expr: Box::new(expr),
+        },
+        term.statics(),
+    )
 }
 
 fn simplify_sum(terms: Vec<Term>, statics: Statics) -> Term {

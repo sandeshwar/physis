@@ -34,6 +34,49 @@ law Turn over Tank { 1<rad> == 1<sr> }
 }
 
 #[test]
+fn a_couple_bounding_the_coupled_domains_checks_clean() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field u : Scalar<K> @Cell over A
+field w : Scalar<K> @Cell over B
+couple Good on S = ∂(A ∩ B) { u|_S == w|_S }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn string_labels_and_interpolations_check_clean() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Water {
+    title: "Water at {T_ref}",
+    rho0: 998.0<kg/m³>,
+    cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>
+}
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+body Ball : RigidBody<Water> {
+    shape: Circle2D(radius: 5<cm>),
+    pos: (0.5, 0.5)<m>,
+    fluid: "Water",
+    load_axis: "y",
+    label: "Ball at {T}"
+}
+species O2 in Tank { formula: "O2", label: "oxygen" }
+population Colony : Agents<O2> over Tank {
+    species: "O2",
+    count: 100,
+    birth: 0.5<1/s>,
+    title: "colony-{T}"
+}
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
 fn every_example_program_checks_clean() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<_> = std::fs::read_dir(&directory)
@@ -151,4 +194,92 @@ law CurlGrad over Tank { ∇ × (∇T) == 0<K/(m*m)> }
 "#;
     assert_eq!(check(&items(source)), Vec::new());
     assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn vector_indexing_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+field v : Vector<m/s> @Edge over Tank
+law Indexed over Tank {
+    let vx : Scalar<m/s> = v[0]
+    vx == 0<m/s>
+}
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn indexing_rejects_a_dimensioned_index() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { v[1<m>] == 0<m/s> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("dimensionless"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn indexing_rejects_a_non_integer_index() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { v[0.5] == 0<m/s> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("integer"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn indexing_rejects_a_scalar() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+law Bad over Tank { T[0] == 0<K> }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("scalar"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
+}
+
+#[test]
+fn modulo_of_dimensionless_operands_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Mod over Tank { (5 % 2) == 1 }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn modulo_rejects_dimensioned_operands() {
+    let source = r#"
+domain Tank : Volume3D<m>
+law Mod over Tank { (5<m> % 2) == 0 }
+"#;
+    let diagnostics = diagnose(&items(source));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert!(
+        diagnostics[0].diagnostic.message.contains("dimensionless"),
+        "{}",
+        diagnostics[0].diagnostic.message
+    );
 }

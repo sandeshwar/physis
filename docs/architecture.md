@@ -48,7 +48,7 @@ fallback).
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
-| `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction clause on the trained 16³ unit cube |
+| `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
@@ -228,12 +228,13 @@ explicitly and rejects a 2D reaction module.
 
 A `surrogate` solve clause is accepted: lowering records it and the run checks
 the problem against the learned operator's regime. In-regime 2D thermal solves
-and in-regime 3D conduction on the trained 16³ periodic unit cube run the
-learned step; anything else (including coupled flow, MPM, reaction, and 3D
-problems off the trained cube, diffusivity, capacity or step) reports a note
-and falls back to the FVM reference. The 3D `capillary_o2.phys` still checks
-without running because its `SoftVolume3D` domain is outside the lowering
-subset.
+and in-regime 3D conduction or coupled thermal–flow solves on the trained 16³
+periodic unit cube run the learned step; anything else (including 2D coupled
+flow, MPM, reaction, a 3D coupled solve with a moving or buoyant body or a
+non-uniform velocity, and 3D problems off the trained cube, diffusivity,
+capacity or step) reports a note and falls back to the FVM reference. The 3D
+`capillary_o2.phys` still checks without running because its `SoftVolume3D`
+domain is outside the lowering subset.
 
 ### MPM lowering (`lower.rs:427`)
 
@@ -663,9 +664,15 @@ mean tissue O2: 0.0017649362896744352 mol/m³
 diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
 ```
 
-The spatial SSA has no GPU path: `--backend gpu` prints
-`note: the 3D spatial reaction solve runs on the CPU backend; the spatial SSA has no GPU path`
-and reports `backend: cpu (spatial 3D)`.
+The spatial SSA has no full GPU path, but the exact hybrid engine's continuum
+diffusion step runs on the device (`physis_gpu::SpatialDiffusion3D`) at 65,536
+cells or more, leaving the continuum reactions, the permeable wall exchange
+and the stochastic SSA on the host. `--backend gpu` prints a note naming the
+device diffusion step and the host part; below the threshold it prints the
+host note. The device updates every face from the pre-step counts while the
+host sweep visits slots in order, so the integer-residual limit cycles differ
+slightly: the steady tissue figures agree to a percent and the integer ledger
+stays exact. `--spatial-tau` keeps the whole step on the CPU and says so.
 
 With `--spatial-tau` every cell stays stochastic and the state advances with
 tau-leaping; the integer ledger still closes exactly and the sampling noise
@@ -839,8 +846,11 @@ by the same extent. The fixed-concentration `p → ∞` wall computes the same
 Consumption and the wall-channel inflow/outflow accumulate on the device, so
 the field is only read back at warm-up convergence checkpoints, at a census
 frame and at the end of the run. It runs on the device at **65,536 cells or
-more** and stays on the host below with a note. The 3D spatial reaction solver
-(`Config::ReactionSpatial3D`) stays on the CPU.
+more** and stays on the host below with a note. In the 3D spatial reaction
+solver (`Config::ReactionSpatial3D`) the exact hybrid engine's continuum
+diffusion step runs on the device (`physis_gpu::SpatialDiffusion3D`) at 65,536
+cells or more; the continuum reactions, the permeable wall exchange and the
+stochastic SSA stay on the host.
 
 The thresholds are measured crossovers, not guesses. The 2D device solve is a
 V-cycle-preconditioned double-single CG, while the host solve uses an
@@ -1076,10 +1086,16 @@ learned step when the problem is inside a regime (32×32 Neumann pure diffusion
 or 32×32 periodic uniform advection–diffusion, uniform diffusivity and
 capacity), or the 3D learned step on the trained periodic 16×16×16 unit cube
 when the conduction problem has uniform diffusivity `1e-3` m²/s, uniform
-capacity, a smooth field inside `[0.5, 1.5]` and the trained coarse step.
-Otherwise it reports a note and falls back to the FVM reference; coupled,
-MPM and reaction solves always fall back. The 3D CLI conduction path does not
-advect, so it only exercises the zero-velocity 3D regime.
+capacity, a smooth field inside `[0.5, 1.5]` and the trained coarse step. The 3D
+coupled thermal–flow path uses the same operator for its held-body,
+zero-velocity, non-buoyant slice on that cube (uniform material and the coupled
+CFL step at `max_courant: 0.3`): the shipped 3D operator advects with one
+uniform velocity, while the coupled projection on the tank walls makes any
+declared velocity non-uniform, so the coupled surrogate stays in the
+zero-velocity regime. Otherwise it reports a note and falls back to the FVM
+reference; 2D coupled flow, MPM and reaction solves still always fall back.
+The 3D CLI conduction path does not advect, so it only exercises the
+zero-velocity 3D regime too.
 
 ## Where conservation is enforced
 
@@ -1108,8 +1124,9 @@ Host: parse, check, lower; below the 2D coupled threshold, run the momentum
 prediction and Brinkman penalization and the pressure projection; in the 3D
 coupled path below 32,768 cells, run the momentum prediction and Brinkman
 penalization; in the 2D reaction path, run the operator split and conservation
-ledger below 65,536 cells; the 3D spatial reaction path runs entirely on the
-host;
+ledger below 65,536 cells; in a 3D spatial reaction run, run the continuum
+reactions, the wall exchange and the stochastic SSA, with the continuum
+diffusion step uploaded to the device at 65,536 cells or more;
 compute the CFL mask and `stable_dt` in `f64`; upload state, velocity and
 material values; run the step loop; read the field back at census intervals
 (`run / 8` steps, at least one) and at the end; accumulate energy, drift and
@@ -1169,8 +1186,8 @@ runs the coupled solve.
 | General interface traction and held-body motion | `vel`/`omega`/`gravity` release a body in the coupled 2D (`RigidBody2D`, translation and interface torque) and 3D (`Flow3DBody`, translation and rotation) paths; a body that declares none of them is held at its initial position | Declared interface traction is still not wired: the couple lowers temperature continuity via piecewise material properties and the interface traction comes from the Brinkman penalty rather than a declared `traction`/force term | The body note states whether motion is integrated; `acceptance.rs::a_body_with_a_declared_velocity_moves_without_gravity`, `a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
 | Tiled and adaptive execution on the GPU | `physis-gpu::DsTiledTransportSolver` runs the 2D `--tiles BX BY` and `physis-gpu::DsTiledTransportSolver3D` runs the 3D `--tiles BX BY BZ` conduction brick layouts on the device (device-side halo gather, every brick advancing together); `discir::amr` and `discir::amr3d` still run their adaptive schedules on the CPU | Any `--amr` run with `--backend gpu` prints a note and steps on the CPU; brick-level sleeping and skipped brick-steps exist only on the CPU tiled schedules; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`; `gpu::execute_tiled`; `gpu::execute_tiled3d`; `acceptance.rs::tiled_gpu_conduction_matches_the_dense_cpu_and_reports_the_device`; `acceptance.rs::tiled_3d_gpu_conduction_matches_the_dense_cpu_and_reports_the_device`; a `--tiles 2 2 2 --backend gpu` run prints the device note and reports `backend: gpu (metal) (tiled)` |
 | MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow for elastic, plastic and damaging bodies; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity or scalar damage from body properties, and couples any of those bodies to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | J2 plasticity and scalar damage cannot both be declared on one body: `physis-mpm` has no combined plastic-damage solver | `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `acceptance.rs::mpm_coupled_plastic_block_settles_in_water`; `acceptance.rs::mpm_coupled_damage_block_settles_in_water`; `acceptance.rs::mpm_rejects_plasticity_and_damage_on_one_body`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` tests |
-| Learned surrogate outside the 2D diffusion, 2D periodic-advection and 3D periodic-diffusion regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes, plus the 3D periodic 16³ operator/regime/runtime; the CLI runs a `surrogate` clause in 2D when inside a regime and in 3D conduction on the trained 16³ unit cube (uniform diffusivity 1e-3 m²/s, uniform capacity, smooth field in `[0.5, 1.5]`, trained step under `max_courant: 0.3`), reporting the regime, FVM agreement and per-step drift | The CLI 3D coupled, MPM and reaction solves report a note and fall back to the FVM reference, as do 3D solves off the trained unit cube or with non-uniform or other diffusivity or capacity, a field outside the band, or another step; 2D solves fall back off the 32×32 unit grid or outside the trained band. The 3D conduction path applies no velocity, so its surrogate slice is the zero-velocity regime | `simulate::plan_surrogate_thermal`/`plan_surrogate_thermal3d`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_inside_regime_runs_with_the_periodic_operator`, `surrogate_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
-| Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` and `gpu_reaction_dirichlet_wall_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
+| Learned surrogate outside the 2D diffusion, 2D periodic-advection and 3D periodic-advection–diffusion regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes, plus the 3D periodic 16³ operator/regime/runtime; the CLI runs a `surrogate` clause in 2D when inside a regime, in 3D conduction and in the held-body, zero-velocity, non-buoyant slice of the 3D coupled thermal–flow path on the trained 16³ unit cube (uniform diffusivity 1e-3 m²/s, uniform capacity, smooth field in `[0.5, 1.5]`, trained step under `max_courant: 0.3`), reporting the regime, FVM agreement and per-step drift | The CLI 2D coupled, MPM and reaction solves report a note and fall back to the FVM reference, as do 3D coupled solves with a moving or buoyant body or a non-uniform velocity, 3D solves off the trained unit cube or with non-uniform or other diffusivity or capacity, a field outside the band, or another step; 2D solves fall back off the 32×32 unit grid or outside the trained band. Harnessing a non-uniform velocity needs a different learned operator, and the 3D conduction and coupled surrogate slices both apply no velocity, so they only exercise the zero-velocity regime | `simulate::plan_surrogate_thermal`/`plan_surrogate_thermal3d`/`plan_surrogate_flow3d`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_coupled_inside_regime_runs_with_the_periodic_operator`, `surrogate_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_coupled_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
+| Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census; `physis-gpu::SpatialDiffusion3D` runs the 3D spatial reaction solver's exact hybrid continuum diffusion step on the device at ≥ 65,536 cells (`PHYSIS_GPU_SPATIAL3D_MIN_CELLS` overrides) | The 3D spatial reactions, permeable wall exchange and stochastic SSA stay on the host, and tau-leaping stays CPU | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`, `gpu_reaction_dirichlet_wall_matches_the_cpu` and `gpu_spatial_3d_diffusion_matches_the_cpu`; a 3D tissue `--backend gpu` run prints the split note |
 | Unsteady upscaling and zoom outside the 2D/3D conduction paths | `physis-scale` 2D/3D upscaling, bounds, steady zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the steady comparison and `--zoom-runtime` runs the unsteady runtime on the 2D and 3D conduction paths through `physis-scale` | Coupled thermal–flow, reaction and MPM lowerings reject both flags with exit code `2`; both run on the CPU and ignore a GPU or surrogate request with a note | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`, `upscale_3d_reports_bounds_zoom_and_l2_errors`, `zoom_runtime_2d_reports_rounds_steps_retired_and_l2`, `zoom_runtime_3d_reports_rounds_steps_retired_and_l2`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
 
 The same evidence says `physis-io` export is a crate-level feature: the crate
@@ -1183,7 +1200,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 974 passed, 0 failed (940 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
+| Workspace tests | 1011 passed, 0 failed (977 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1237,6 +1254,7 @@ steps one uniform grid.
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Reaction diffusion threshold | 65,536 cells (256×256); 961 cells prints the host note | `DEVICE_DIFFUSION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run examples/tissue_oxygen_2d.phys --backend gpu` |
 | Reaction GPU result at 256² | 196,864 warm-up + 11,651 steps, 8.8 s GPU vs 977 s CPU in this run (≈111× under concurrent load; the earlier clean 655 s reference gives ≈74×), mean O₂/depth/consumed agree to 1.6e-8/7.2e-9/2.6e-8 relative | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu`; timing-dependent |
+| 3D spatial reaction GPU diffusion | 16×8×8 tissue forced to the device: mean O₂ 1.7472e-3 vs 1.7649e-3 mol/m³ CPU (1.0% at this CFL), diffusion length 1.1883e-4 m vs 1.2222e-4 m (2.8%), integer ledger exact on both; the device gathers from pre-step counts while the host sweeps slots in order, so the integer-residual limit cycles differ slightly | `PHYSIS_GPU_SPATIAL3D_MIN_CELLS=1 physis run examples/tissue_oxygen_3d.phys --backend gpu`; `acceptance.rs::gpu_spatial_3d_diffusion_matches_the_cpu` |
 | Metal stencil throughput | 2.6e9 cell updates/s, 512 × 512, 100 iterations | ADR 0006 measured table |
 | Double-single overhead | 1.30–1.56× the `f32` throughput at about `1e-13` accuracy | ADR 0009 |
 | Census buckets | 8 readbacks per run | `CENSUS_BUCKETS` in `crates/physis-cli/src/gpu.rs:16` |
@@ -1252,7 +1270,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 974 failed 0
+passed 1011 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

@@ -6,8 +6,9 @@ use crate::Diagnostic;
 use crate::calculus::diagnostic;
 use crate::calculus::term::{
     Form, Frame, Shape, Term, TermKind, cross_shape, curl_shape, divergence_shape, dot_shape,
-    gradient_shape, integral_shape, magnitude_shape, material_derivative_shape, partial_shape,
-    power_shape, product_shape, quotient_shape, sum_shape, transpose_shape,
+    gradient_shape, index_shape, integral_shape, magnitude_shape, material_derivative_shape,
+    modulo_shape, partial_shape, power_shape, product_shape, quotient_shape, sum_shape,
+    transpose_shape,
 };
 
 /// One divergence subterm of a conservation law, with the dimensions a
@@ -102,8 +103,9 @@ impl Frames {
 ///
 /// - `∂/∂t` applied to a Lagrangian (body-local) quantity;
 /// - `D/Dt` applied to a Eulerian field;
+/// - a frame conversion that is a no-op or has no source frame;
 /// - one term that combines Eulerian and Lagrangian quantities without an
-///   explicit material derivative.
+///   explicit conversion.
 pub fn check_frames(term: &Term) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let frames = walk_frames(term, &mut diagnostics);
@@ -130,7 +132,7 @@ pub fn check_equation(lhs: &Term, rhs: &Term) -> Vec<Diagnostic> {
 
 fn mixing_diagnostic() -> Diagnostic {
     diagnostic(
-        "term mixes Eulerian and Lagrangian quantities; separate them or make the conversion explicit with a material derivative D/Dt",
+        "term mixes Eulerian and Lagrangian quantities; separate them or make the conversion explicit with eulerian(…), lagrangian(…) or a material derivative D/Dt",
     )
 }
 
@@ -152,8 +154,14 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
         TermKind::Sum(terms) | TermKind::Product(terms) | TermKind::Apply { args: terms, .. } => {
             combine_frames(terms.iter(), diagnostics)
         }
-        TermKind::Quotient(lhs, rhs) | TermKind::Dot(lhs, rhs) | TermKind::Cross(lhs, rhs) => {
+        TermKind::Quotient(lhs, rhs)
+        | TermKind::Modulo(lhs, rhs)
+        | TermKind::Dot(lhs, rhs)
+        | TermKind::Cross(lhs, rhs) => {
             combine_frames([lhs.as_ref(), rhs.as_ref()].into_iter(), diagnostics)
+        }
+        TermKind::Index { base, index } => {
+            combine_frames([base.as_ref(), index.as_ref()].into_iter(), diagnostics)
         }
         TermKind::Partial { var, expr } => {
             let inner = walk_frames(expr.as_ref(), diagnostics);
@@ -178,6 +186,37 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
             Frames {
                 reported: inner.reported,
                 ..Frames::default()
+            }
+        }
+        TermKind::FrameConversion { target, expr } => {
+            let inner = walk_frames(expr.as_ref(), diagnostics);
+            let converted = Frames::from_frame(Some(*target));
+            if inner.reported {
+                return Frames {
+                    reported: true,
+                    ..converted
+                };
+            }
+            match expr.frame() {
+                None => {
+                    diagnostics.push(diagnostic(format!(
+                        "cannot convert a frame-agnostic quantity to the {target} frame: it has no reference frame"
+                    )));
+                    Frames {
+                        reported: true,
+                        ..converted
+                    }
+                }
+                Some(source) if source == *target => {
+                    diagnostics.push(diagnostic(format!(
+                        "no-op frame conversion: the quantity is already {target}"
+                    )));
+                    Frames {
+                        reported: true,
+                        ..converted
+                    }
+                }
+                Some(_) => converted,
             }
         }
     }
@@ -233,6 +272,8 @@ fn walk_forms(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Option<Shape> {
         TermKind::Sum(_) => fold(shapes, sum_shape),
         TermKind::Product(_) => fold(shapes, product_shape),
         TermKind::Quotient(..) => quotient_shape(shapes[0], shapes[1]),
+        TermKind::Modulo(..) => modulo_shape(shapes[0], shapes[1]),
+        TermKind::Index { .. } => index_shape(shapes[0], shapes[1]),
         TermKind::Power(_, exponent) => power_shape(shapes[0], *exponent),
         TermKind::Dot(..) => dot_shape(shapes[0], shapes[1]),
         TermKind::Cross(..) => cross_shape(shapes[0], shapes[1]),
@@ -241,6 +282,7 @@ fn walk_forms(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Option<Shape> {
         TermKind::Curl(_) => curl_shape(shapes[0]),
         TermKind::Partial { .. } => Ok(partial_shape(shapes[0])),
         TermKind::MaterialDerivative(_) => Ok(material_derivative_shape(shapes[0])),
+        TermKind::FrameConversion { .. } => Ok(shapes[0]),
         TermKind::Restrict { .. } => Ok(shapes[0]),
         TermKind::Integral { measure, .. } => Ok(integral_shape(shapes[0], measure.as_deref())),
         TermKind::Transpose(_) => transpose_shape(shapes[0]),
@@ -341,6 +383,56 @@ mod tests {
         let converted = body.material_derivative();
         assert!(check_frames(&converted).is_empty());
         assert!(check_frames(&fluid.magnitude()).is_empty());
+    }
+
+    #[test]
+    fn frame_conversion_retags_a_field() {
+        let body = field("T_s", "K", Form::Point, Frame::Lagrangian);
+        let dimension = body.dimension();
+        let form = body.form();
+        let converted = body.convert_frame(Frame::Eulerian);
+        assert_eq!(converted.frame(), Some(Frame::Eulerian));
+        assert_eq!(converted.dimension(), dimension);
+        assert_eq!(converted.form(), form);
+        assert!(check_frames(&converted).is_empty());
+        assert!(check_frames(&converted.partial("t")).is_empty());
+
+        let fluid = field("T", "K", Form::Point, Frame::Eulerian);
+        let converted = fluid.convert_frame(Frame::Lagrangian);
+        assert_eq!(converted.frame(), Some(Frame::Lagrangian));
+        assert!(check_frames(&converted).is_empty());
+        assert!(check_frames(&converted.material_derivative()).is_empty());
+    }
+
+    #[test]
+    fn no_op_frame_conversion_is_reported() {
+        let fluid = field("T", "K", Form::Point, Frame::Eulerian);
+        let diagnostics = check_frames(&fluid.convert_frame(Frame::Eulerian));
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("no-op"));
+    }
+
+    #[test]
+    fn frame_conversion_of_a_frame_agnostic_quantity_is_reported() {
+        let literal = Term::number(300.0);
+        let diagnostics = check_frames(&literal.convert_frame(Frame::Eulerian));
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("frame-agnostic"));
+    }
+
+    #[test]
+    fn a_converted_field_still_obeys_derivative_rules() {
+        let body = field("T_s", "K", Form::Point, Frame::Lagrangian);
+        let eulerian = body.convert_frame(Frame::Eulerian);
+        let diagnostics = check_frames(&eulerian.material_derivative());
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("Eulerian"));
+
+        let fluid = field("T", "K", Form::Point, Frame::Eulerian);
+        let lagrangian = fluid.convert_frame(Frame::Lagrangian);
+        let diagnostics = check_frames(&lagrangian.partial("t"));
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("Lagrangian"));
     }
 
     #[test]

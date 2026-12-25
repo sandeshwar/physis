@@ -212,8 +212,8 @@ fn check_angular_rate(
 
 fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
     match &value.kind {
-        ExprKind::Ident(name) if world.materials.contains(name) => {}
-        ExprKind::Ident(name) => {
+        ExprKind::Ident(name) | ExprKind::String(name) if world.materials.contains(name) => {}
+        ExprKind::Ident(name) | ExprKind::String(name) => {
             let mut diagnostic = error(
                 &body.name,
                 DiagnosticKind::UndefinedReference { name: name.clone() },
@@ -225,17 +225,22 @@ fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<C
             diagnostic.fill_span(value.span);
             diagnostics.push(diagnostic);
         }
-        _ => diagnostics.push(property_error(
-            body,
-            "fluid",
-            "must name a declared material, as in `fluid: Water`",
-        )),
+        _ => {
+            let mut diagnostic = property_error(
+                body,
+                "fluid",
+                "must name a declared material, as in `fluid: Water`",
+            );
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
     }
 }
 
 fn check_load_axis(body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
     match &value.kind {
-        ExprKind::Ident(name) if matches!(name.as_str(), "x" | "y" | "z") => {}
+        ExprKind::Ident(name) | ExprKind::String(name)
+            if matches!(name.as_str(), "x" | "y" | "z") => {}
         _ => {
             let mut diagnostic = property_error(body, "load_axis", "must be `x`, `y` or `z`");
             diagnostic.fill_span(value.span);
@@ -330,6 +335,9 @@ fn scalar_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
         ExprKind::Unary { .. } => Err(ValueError::new(ValueErrorKind::Shape(
             "must be a numeric scalar".to_string(),
         ))),
+        ExprKind::String(_) | ExprKind::InterpolatedString(_) => Err(ValueError::new(
+            ValueErrorKind::Shape("must be a quantity, not a string".to_string()),
+        )),
         ExprKind::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
         ExprKind::Ident(_) | ExprKind::Call { .. } | ExprKind::Member { .. } => Ok(None),
         _ => Ok(None),

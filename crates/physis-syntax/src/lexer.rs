@@ -32,6 +32,7 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
     Caret,
     Backslash,
     At,
@@ -128,6 +129,8 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
                                 'r' => Some('\r'),
                                 '"' => Some('"'),
                                 '\\' => Some('\\'),
+                                '{' => Some('{'),
+                                '}' => Some('}'),
                                 _ => None,
                             };
                             if let Some(decoded) = decoded {
@@ -138,6 +141,18 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
                         }
                         value.push(c);
                         j = escape_at;
+                    }
+                    '{' => {
+                        let expression_start = j + c.len_utf8();
+                        if let Some(end) = interpolation_end(source, expression_start) {
+                            value.push('{');
+                            value.push_str(&source[expression_start..end]);
+                            value.push('}');
+                            j = end + 1;
+                        } else {
+                            value.push('{');
+                            j = source.len();
+                        }
                     }
                     other => {
                         value.push(other);
@@ -286,6 +301,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
                 }
             }
             '/' => (TokenKind::Slash, 1),
+            '%' => (TokenKind::Percent, 1),
             _ => (TokenKind::Error, ch.len_utf8()),
         };
 
@@ -314,6 +330,69 @@ fn starts_with(source: &str, at: usize, needle: &str) -> bool {
     source
         .get(at..)
         .is_some_and(|rest| rest.starts_with(needle))
+}
+
+/// Finds the `}` that closes an interpolation whose expression starts at
+/// `start`, skipping nested braces and string literals.
+pub(crate) fn interpolation_end(source: &str, start: usize) -> Option<usize> {
+    enum Frame {
+        Code(usize),
+        Text,
+    }
+    let mut frames = vec![Frame::Code(1)];
+    let mut index = start;
+    while index < source.len() {
+        let ch = source[index..].chars().next()?;
+        if matches!(frames.last(), Some(Frame::Text)) {
+            match ch {
+                '\\' => {
+                    index += ch.len_utf8();
+                    if let Some(escaped) = source[index..].chars().next() {
+                        index += escaped.len_utf8();
+                    }
+                }
+                '"' => {
+                    frames.pop();
+                    index += ch.len_utf8();
+                }
+                '{' => {
+                    frames.push(Frame::Code(1));
+                    index += ch.len_utf8();
+                }
+                _ => index += ch.len_utf8(),
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                frames.push(Frame::Text);
+                index += ch.len_utf8();
+            }
+            '{' => {
+                if let Some(Frame::Code(depth)) = frames.last_mut() {
+                    *depth += 1;
+                }
+                index += ch.len_utf8();
+            }
+            '}' => {
+                let closes = if let Some(Frame::Code(depth)) = frames.last_mut() {
+                    *depth -= 1;
+                    *depth == 0
+                } else {
+                    false
+                };
+                if closes {
+                    frames.pop();
+                    if frames.is_empty() {
+                        return Some(index);
+                    }
+                }
+                index += ch.len_utf8();
+            }
+            _ => index += ch.len_utf8(),
+        }
+    }
+    None
 }
 
 fn find_line_end(source: &str, mut at: usize) -> usize {
