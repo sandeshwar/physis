@@ -1061,8 +1061,10 @@ cover.
   closed domain. A `surrogate` solve clause is accepted: the CLI runs the
   learned 2D step when the problem is inside the 32×32 pure-diffusion or
   periodic uniform-advection regime (unit lattice, uniform diffusivity and
-  capacity, trained step), and falls back to the FVM reference with a note
-  otherwise. Populations, multiple
+  capacity, trained step), and the learned 3D step for a conduction solve on
+  the 16×16×16 periodic unit cube with diffusivity `1e-3` m²/s, uniform
+  capacity, a smooth field in `[0.5, 1.5]` and the trained step; it falls back
+  to the FVM reference with a note otherwise. Populations, multiple
   domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
   rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a

@@ -448,6 +448,11 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 .as_ref()
                 .map(|clause| clause.target.clone())
                 .unwrap_or_default(),
+            lower::Config::Thermal3D(thermal) => thermal
+                .surrogate
+                .as_ref()
+                .map(|clause| clause.target.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         };
         outcome.surrogate = Some(simulate::SurrogateOutcome {
@@ -606,6 +611,11 @@ fn run_tiled(
                     return 2;
                 }
             };
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --tiles runs the tiled FVM reference; the declared surrogate is not used"
+                );
+            }
             let mut outcome = match simulate::execute_tiled3d(thermal, bricks, steps) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -683,6 +693,11 @@ fn run_amr(
             0
         }
         lower::Config::Thermal3D(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
+                );
+            }
             let mut outcome = match simulate::execute_amr3d(thermal, max_level, steps) {
                 Ok(outcome) => outcome,
                 Err(error) => {
