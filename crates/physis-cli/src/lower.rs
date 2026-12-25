@@ -1035,7 +1035,8 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
         notes.push(format!(
-            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+            "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
+             (Neumann conduction or periodic uniform advection); \
              this MPM soft-body solve falls back to the FVM reference",
             clause.target
         ));
@@ -1655,7 +1656,8 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         let fluid_dynamic_viscosity = fluid_material.dynamic_viscosity();
         if let Some(clause) = &surrogate {
             notes.push(format!(
-                "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+                "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
+                 (Neumann conduction or periodic uniform advection); \
                  this 2D coupled thermal–flow solve falls back to the FVM reference",
                 clause.target
             ));
@@ -2037,7 +2039,8 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
         notes.push(format!(
-            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+            "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
+             (Neumann conduction or periodic uniform advection); \
              this 3D thermal solve falls back to the FVM reference",
             clause.target
         ));
@@ -2692,7 +2695,8 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
         notes.push(format!(
-            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+            "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
+             (Neumann conduction or periodic uniform advection); \
              this reaction–diffusion solve falls back to the FVM reference",
             clause.target
         ));
@@ -2877,7 +2881,8 @@ fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config,
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
         notes.push(format!(
-            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+            "surrogate `{}`: the learned operator covers 32x32 2D thermal solves only \
+             (Neumann conduction or periodic uniform advection); \
              this reaction–diffusion solve falls back to the reference solver",
             clause.target
         ));

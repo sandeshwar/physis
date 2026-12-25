@@ -444,6 +444,8 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         outcome.surrogate = Some(simulate::SurrogateOutcome {
             target,
             ran: false,
+            regime: None,
+            agreement: None,
             fallback: Some(reason.clone()),
             audit: None,
         });
