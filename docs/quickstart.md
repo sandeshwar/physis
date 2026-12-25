@@ -879,6 +879,8 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
+- [JSON report reference](reference/json.md) for every field of
+  `physis run --json` by solver kind.
 - [Examples](../examples/README.md) for the ten reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the seven lowered paths,
