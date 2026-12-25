@@ -48,11 +48,11 @@ enum Command {
         /// overriding the grid chosen from the adaptive range
         #[arg(long)]
         grid: Option<usize>,
-        /// Decompose the 2D thermal grid into BX by BY square bricks and step
-        /// it with the tiled schedule
-        #[arg(long, num_args = 2, value_names = ["BX", "BY"], conflicts_with = "amr")]
+        /// Decompose the 2D or 3D conduction thermal grid into bricks and step
+        /// it with the tiled schedule (two counts for 2D, three for 3D)
+        #[arg(long, num_args = 2..=3, value_names = ["BX", "BY", "BZ"], conflicts_with = "amr")]
         tiles: Option<Vec<usize>>,
-        /// Run the 2D conduction thermal path with adaptive brick refinement
+        /// Run the 2D or 3D conduction thermal path with adaptive brick refinement
         #[arg(long, conflicts_with = "tiles")]
         amr: bool,
         /// Finest level `--amr` may split a brick to
@@ -483,9 +483,9 @@ fn parse_pixel_size(text: &str) -> Result<(u32, u32), String> {
 
 /// Runs a lowered configuration on the tiled brick decomposition.
 ///
-/// The tiled path only carries the 2D conduction thermal model; every other
-/// lowering (coupled flow, 3D, reaction) is rejected with exit code 2 instead
-/// of being silently stepped on the dense grid.
+/// The tiled path carries the 2D and 3D conduction thermal models; every other
+/// lowering (coupled flow, reaction) is rejected with exit code 2 instead of
+/// being silently stepped on the dense grid.
 fn run_tiled(
     config: &lower::Config,
     tiles: &[usize],
@@ -494,59 +494,89 @@ fn run_tiled(
     backend: BackendRequest,
     started: Instant,
 ) -> u8 {
-    let thermal = match config {
-        lower::Config::Thermal(thermal) => thermal,
-        other => {
-            eprintln!(
-                "error: --tiles only supports the 2D conduction thermal path; \
-                 this module lowers to {}",
-                config_kind(other)
-            );
-            return 2;
-        }
-    };
-    let bricks = match tiles {
-        [bx, by] => [*bx, *by],
-        _ => {
-            eprintln!("error: --tiles takes two brick counts, BX and BY");
-            return 2;
-        }
-    };
     if backend == BackendRequest::Gpu {
         eprintln!("note: --tiles steps on the CPU tiled path; the GPU backend is not used");
     }
-    if thermal.surrogate.is_some() {
-        eprintln!("note: --tiles runs the tiled FVM reference; the declared surrogate is not used");
-    }
-
-    let mut outcome = match simulate::execute_tiled(thermal, bricks, steps) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
-        }
-    };
-    outcome.elapsed = started.elapsed();
-
-    if json {
-        print!("{}", simulate::tiled_to_json(&outcome, thermal));
-    } else {
-        println!(
-            "{}",
-            simulate::TiledReport {
-                outcome: &outcome,
-                config: thermal,
+    match config {
+        lower::Config::Thermal(thermal) => {
+            let bricks = match tiles {
+                [bx, by] => [*bx, *by],
+                _ => {
+                    eprintln!("error: --tiles takes two brick counts, BX and BY");
+                    return 2;
+                }
+            };
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --tiles runs the tiled FVM reference; the declared surrogate is not used"
+                );
             }
-        );
+            let mut outcome = match simulate::execute_tiled(thermal, bricks, steps) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            outcome.elapsed = started.elapsed();
+            if json {
+                print!("{}", simulate::tiled_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    simulate::TiledReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        lower::Config::Thermal3D(thermal) => {
+            let bricks = match tiles {
+                [bx, by, bz] => [*bx, *by, *bz],
+                _ => {
+                    eprintln!("error: --tiles takes three brick counts, BX, BY and BZ, for 3D");
+                    return 2;
+                }
+            };
+            let mut outcome = match simulate::execute_tiled3d(thermal, bricks, steps) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            outcome.elapsed = started.elapsed();
+            if json {
+                print!("{}", simulate::tiled3d_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    simulate::Tiled3dReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!(
+                "error: --tiles only supports the 2D and 3D conduction thermal paths; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            2
+        }
     }
-    0
 }
 
 /// Runs a lowered configuration with adaptive brick refinement.
 ///
-/// Like `--tiles`, the adaptive driver only carries the 2D conduction thermal
-/// model; every other lowering (coupled flow, 3D, reaction) is rejected with
-/// exit code 2 instead of being silently stepped on the dense grid.
+/// Like `--tiles`, the adaptive driver carries the 2D and 3D conduction
+/// thermal models; every other lowering (coupled flow, reaction) is rejected
+/// with exit code 2 instead of being silently stepped on the dense grid.
 fn run_amr(
     config: &lower::Config,
     max_level: u8,
@@ -555,47 +585,68 @@ fn run_amr(
     backend: BackendRequest,
     started: Instant,
 ) -> u8 {
-    let thermal = match config {
-        lower::Config::Thermal(thermal) => thermal,
-        other => {
-            eprintln!(
-                "error: --amr only supports the 2D conduction thermal path; \
-                 this module lowers to {}",
-                config_kind(other)
-            );
-            return 2;
-        }
-    };
     if backend == BackendRequest::Gpu {
         eprintln!("note: --amr steps on the CPU adaptive path; the GPU backend is not used");
     }
-    if thermal.surrogate.is_some() {
-        eprintln!(
-            "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
-        );
-    }
-
-    let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
-        }
-    };
-    outcome.elapsed = started.elapsed();
-
-    if json {
-        print!("{}", simulate::amr_to_json(&outcome, thermal));
-    } else {
-        println!(
-            "{}",
-            simulate::AmrReport {
-                outcome: &outcome,
-                config: thermal,
+    match config {
+        lower::Config::Thermal(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
+                );
             }
-        );
+            let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            outcome.elapsed = started.elapsed();
+            if json {
+                print!("{}", simulate::amr_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    simulate::AmrReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        lower::Config::Thermal3D(thermal) => {
+            let mut outcome = match simulate::execute_amr3d(thermal, max_level, steps) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            outcome.elapsed = started.elapsed();
+            if json {
+                print!("{}", simulate::amr3d_to_json(&outcome, thermal));
+            } else {
+                println!(
+                    "{}",
+                    simulate::Amr3dReport {
+                        outcome: &outcome,
+                        config: thermal,
+                    }
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!(
+                "error: --amr only supports the 2D and 3D conduction thermal paths; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            2
+        }
     }
-    0
 }
 
 fn config_kind(config: &lower::Config) -> &'static str {

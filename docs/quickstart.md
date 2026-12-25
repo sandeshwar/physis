@@ -468,11 +468,11 @@ temperature or `operator split` lines. Its honest speed story is in the
 slower than the dense grid, and the win is adaptivity and skipped work, not raw
 speed.
 
-`--tiles` is only wired for the 2D conduction lowering. Coupled, 3D and
+`--tiles` is wired for the 2D and 3D conduction lowerings. Coupled and
 reaction modules exit `2` and print one `error:` line naming the lowering that
-was refused; `--tiles` also requires two brick counts and a decomposition that
-divides the grid evenly. The exact rejection lines are pinned in the
-[architecture page](architecture.md#the-tiled-conduction-run).
+was refused; `--tiles` also requires two brick counts in 2D (three in 3D) and
+a decomposition that divides the grid evenly. The exact rejection lines are
+pinned in the [architecture page](architecture.md#the-tiled-conduction-run).
 
 ### Run the soft-body example
 

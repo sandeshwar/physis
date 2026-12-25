@@ -2454,7 +2454,7 @@ fn tiled_rejects_unsupported_combinations_with_exit_two() {
     );
     let message = stderr(&coupled);
     assert!(
-        message.contains("--tiles only supports the 2D conduction thermal path"),
+        message.contains("--tiles only supports the 2D and 3D conduction thermal paths"),
         "{message}"
     );
     assert!(message.contains("coupled thermal–flow"), "{message}");
@@ -2745,7 +2745,7 @@ fn amr_rejects_unsupported_paths_with_exit_two() {
     );
     let message = stderr(&coupled);
     assert!(
-        message.contains("--amr only supports the 2D conduction thermal path"),
+        message.contains("--amr only supports the 2D and 3D conduction thermal paths"),
         "{message}"
     );
     assert!(message.contains("2D coupled thermal–flow run"), "{message}");
@@ -2759,7 +2759,7 @@ fn amr_rejects_unsupported_paths_with_exit_two() {
     );
     let message = stderr(&three_d);
     assert!(
-        message.contains("--amr only supports the 2D conduction thermal path"),
+        message.contains("--amr only supports the 2D and 3D conduction thermal paths"),
         "{message}"
     );
     assert!(message.contains("3D coupled thermal–flow run"), "{message}");
@@ -2773,10 +2773,279 @@ fn amr_rejects_unsupported_paths_with_exit_two() {
     );
     let message = stderr(&reaction);
     assert!(
-        message.contains("--amr only supports the 2D conduction thermal path"),
+        message.contains("--amr only supports the 2D and 3D conduction thermal paths"),
         "{message}"
     );
     assert!(message.contains("reaction–diffusion run"), "{message}");
+}
+
+/// A 3D conduction-only thermal run that the dense, tiled and adaptive paths
+/// all share.
+const THERMAL_3D_SOURCE: &str = r"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 5mm..5cm]
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
+}
+
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 20<cm>), pos: (0.5, 0.5, 0.5)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 600.0<K>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve ThermalDrop for 60<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+";
+
+#[test]
+fn tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition() {
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let dense = fixture.run_with(&["--backend", "cpu", "--grid", "16"]);
+    assert_eq!(
+        dense.status.code(),
+        Some(0),
+        "the dense 3D thermal run must succeed:\nstderr:\n{}",
+        stderr(&dense)
+    );
+    let tiled = fixture.run_with(&["--grid", "16", "--tiles", "2", "2", "2"]);
+    assert_eq!(
+        tiled.status.code(),
+        Some(0),
+        "the tiled 3D thermal run must succeed:\nstderr:\n{}",
+        stderr(&tiled)
+    );
+
+    let dense_report = stdout(&dense);
+    let tiled_report = stdout(&tiled);
+    let dense_drift = relative_after(&dense_report, "energy drift:");
+    let tiled_drift = relative_after(&tiled_report, "energy drift:");
+    assert!(
+        (tiled_drift - dense_drift).abs() < 1e-9,
+        "tiled relative energy drift {tiled_drift:e} must match dense {dense_drift:e}\n\
+         dense:\n{dense_report}\ntiled:\n{tiled_report}"
+    );
+    assert_eq!(
+        number_after(&dense_report, "steps:"),
+        number_after(&tiled_report, "steps:"),
+        "both paths must take the same number of steps"
+    );
+    assert!(
+        tiled_report.contains("grid: 16 x 16 x 16 cells"),
+        "the report names the 3D grid:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("bricks: 8 (2 x 2 x 2 of 8 x 8 x 8 cells, level 0)"),
+        "the report names the brick decomposition:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("level distribution:"),
+        "the report carries the level distribution:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("skipped brick-steps:"),
+        "the report counts skipped brick-steps:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("not a speedup"),
+        "the report must not imply a speedup:\n{tiled_report}"
+    );
+    assert!(
+        tiled_report.contains("backend: cpu (tiled)"),
+        "the tiled path names itself:\n{tiled_report}"
+    );
+}
+
+#[test]
+fn tiled_3d_json_carries_the_same_tiling_fields() {
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let output = fixture.run_with(&[
+        "--grid", "16", "--tiles", "2", "2", "2", "--steps", "2", "--json",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D tiled JSON run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    for expected in [
+        "\"backend\": \"cpu (tiled)\"",
+        "\"nz\": 16",
+        "\"bricks\": 8",
+        "\"bricks_xyz\": [2, 2, 2]",
+        "\"level_distribution\"",
+        "\"skipped_brick_steps\"",
+        "\"energy_drift\"",
+        "\"note\": \"a brick decomposition for adaptivity, not a speedup",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the 3D tiled JSON report is missing {expected}:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn amr_3d_conduction_run_reports_splits_merges_and_conservation() {
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let output = fixture.run_with(&["--grid", "16", "--amr"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the adaptive 3D conduction run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("backend: cpu (amr)"),
+        "the adaptive path names itself:\n{report}"
+    );
+    assert!(
+        report.contains("grid: 16 x 16 x 16 cells"),
+        "the report names the 3D grid:\n{report}"
+    );
+    assert_eq!(number_after(&report, "steps:"), 3.0);
+    assert!((number_after(&report, "simulated seconds:") - 60.0).abs() < 1e-9);
+    assert!(
+        report.contains("amr bricks: 64 (2 x 2 x 2 base bricks, up to level 1)"),
+        "the report names the adaptive layout:\n{report}"
+    );
+    assert_eq!(number_after(&report, "amr splits:"), 8.0);
+    assert_eq!(number_after(&report, "amr merges:"), 0.0);
+    assert!(
+        report.contains("amr cells per level: [0, 32768]"),
+        "the report carries the cells per level:\n{report}"
+    );
+    assert!(
+        report.contains("amr register residual: 0.0 (relative 0.0)"),
+        "the closing flush left no register mass:\n{report}"
+    );
+    assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
+    assert!(
+        relative_after(&report, "temperature integral drift:") < 1e-12,
+        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+    );
+    assert!(
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
+    );
+    assert!(
+        report.contains("rather than a speedup"),
+        "the report must not imply a speedup:\n{report}"
+    );
+}
+
+#[test]
+fn amr_3d_max_level_controls_how_far_bricks_split() {
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let output = fixture.run_with(&["--grid", "16", "--amr", "--amr-max-level", "2"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the deeper adaptive 3D run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert_eq!(number_after(&report, "amr splits:"), 16.0);
+    assert_eq!(number_after(&report, "amr merges:"), 0.0);
+    assert!(
+        report.contains("amr cells per level: [0, 28672, 32768]"),
+        "the deeper run reports three levels:\n{report}"
+    );
+    assert!(
+        relative_after(&report, "temperature integral drift:") < 1e-12,
+        "the deeper run stays conservative:\n{report}"
+    );
+
+    let json = fixture.run_with(&["--grid", "16", "--amr", "--amr-max-level", "2", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the adaptive 3D JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    for expected in [
+        "\"backend\": \"cpu (amr)\"",
+        "\"nz\": 16",
+        "\"splits\": 16",
+        "\"merges\": 0",
+        "\"cells_per_level\": [0, 28672, 32768]",
+        "\"register_residual\": 0.0",
+        "\"max_level\": 2",
+    ] {
+        assert!(
+            body.contains(expected),
+            "the adaptive 3D JSON report is missing {expected}:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn tiled_and_amr_3d_reject_wrong_arity_and_coupled_3d() {
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let two_bricks = fixture.run_with(&["--grid", "16", "--tiles", "2", "2"]);
+    assert_eq!(
+        two_bricks.status.code(),
+        Some(2),
+        "two brick counts on a 3D run must be rejected:\nstderr:\n{}",
+        stderr(&two_bricks)
+    );
+    assert!(
+        stderr(&two_bricks).contains("--tiles takes three brick counts"),
+        "{}",
+        stderr(&two_bricks)
+    );
+
+    let coupled = run_example_3d(&["--grid", "32", "--tiles", "2", "2", "2", "--steps", "1"]);
+    assert_eq!(
+        coupled.status.code(),
+        Some(2),
+        "a 3D coupled run must be rejected by --tiles:\nstderr:\n{}",
+        stderr(&coupled)
+    );
+    let message = stderr(&coupled);
+    assert!(
+        message.contains("--tiles only supports the 2D and 3D conduction thermal paths"),
+        "{message}"
+    );
+    assert!(message.contains("3D coupled thermal–flow run"), "{message}");
+
+    let coupled = run_example_3d(&["--grid", "32", "--amr", "--steps", "1"]);
+    assert_eq!(
+        coupled.status.code(),
+        Some(2),
+        "a 3D coupled run must be rejected by --amr:\nstderr:\n{}",
+        stderr(&coupled)
+    );
+    let message = stderr(&coupled);
+    assert!(
+        message.contains("--amr only supports the 2D and 3D conduction thermal paths"),
+        "{message}"
+    );
+    assert!(message.contains("3D coupled thermal–flow run"), "{message}");
 }
 
 fn example_soft_block() -> PathBuf {
