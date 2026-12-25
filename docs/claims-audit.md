@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `974` | `cargo test --workspace -- --list` lists 975 tests (940 library/integration + 34 doctests; one ignored cylinder refinement → 974 passed) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `1011` | `cargo test --workspace -- --list` lists 1012 tests (977 library/integration + 34 doctests; one ignored cylinder refinement → 1011 passed) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -317,7 +317,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `974` | `cargo test --workspace` reports 974 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `1011` | `cargo test --workspace` reports 1011 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
