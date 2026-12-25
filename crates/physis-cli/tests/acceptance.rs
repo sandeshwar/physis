@@ -3577,14 +3577,13 @@ fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
         );
     }
 
-    let moving_source = SURROGATE_CONDUCTION.replace("= (0, 0)<m/s>", "= (0.05, 0)<m/s>");
+    let moving_source = SURROGATE_CONDUCTION.replace("= (0, 0)<m/s>", "= (0.5, 0)<m/s>");
     let moving = TempPhys::new(&moving_source);
     let moving_output = moving.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "5"]);
     assert_eq!(moving_output.status.code(), Some(0));
     assert!(
-        stderr(&moving_output)
-            .contains("the learned operator covers pure diffusion (zero velocity)"),
-        "a moving Neumann solve must fall back:\n{}",
+        stderr(&moving_output).contains("above the trained limit"),
+        "a solve above the trained speed band must fall back:\n{}",
         stderr(&moving_output)
     );
     assert!(
@@ -3592,4 +3591,66 @@ fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
         "{}",
         stdout(&moving_output)
     );
+}
+
+#[test]
+fn surrogate_advection_inside_regime_runs_with_the_periodic_operator() {
+    let source = SURROGATE_CONDUCTION
+        .replace("= (0, 0)<m/s>", "= (0.032, 0)<m/s>")
+        .replace("max_courant: 0.8", "max_courant: 0.3");
+    let case = TempPhys::new(&source);
+    let output = case.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "200"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the advection surrogate run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("solver: surrogate (learned_operator)"),
+        "the report must name the solver that ran:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate regime: advection–diffusion (32x32 periodic)"),
+        "the report must name the advection regime:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate conservation: 200/200 steps audited, max drift 0.0 (bitwise)"),
+        "the report must carry the per-step conservation audit:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate agreement vs FVM:"),
+        "the report must carry the FVM agreement:\n{report}"
+    );
+    assert!(report.contains("steps: 200"), "{report}");
+
+    let json = case.run_with(&[
+        "--grid",
+        "32",
+        "--backend",
+        "cpu",
+        "--steps",
+        "200",
+        "--json",
+    ]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the JSON advection surrogate run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(
+        body.contains("\"solver\": \"surrogate (learned_operator)\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("\"surrogate_regime\": \"advection\""),
+        "{body}"
+    );
+    assert!(body.contains("\"max_drift\": 0.0"), "{body}");
+    assert!(body.contains("\"max_drift_bits\": 0"), "{body}");
+    assert!(body.contains("\"zero_drift_steps\": 200"), "{body}");
+    assert!(body.contains("\"surrogate_agreement\":"), "{body}");
 }
