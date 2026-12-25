@@ -376,6 +376,14 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 Resolution::Cpu { note: None }
             }
             (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Channel(_), BackendRequest::Gpu) => {
+                eprintln!(
+                    "note: the open channel solve runs on the CPU backend; \
+                     the momentum projection has no GPU path for it"
+                );
+                Resolution::Cpu { note: None }
+            }
+            (lower::Config::Channel(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
                 match backend::resolve(backend, physis_gpu::Device::new) {
                     Ok(resolution) => resolution,
@@ -498,8 +506,12 @@ fn validate_export(config: &lower::Config, options: &export::ExportOptions) -> R
     if !options.requested() {
         return Ok(());
     }
+    if matches!(config, lower::Config::Channel(_)) {
+        return Err("an open channel momentum run has no scalar field to export".to_owned());
+    }
     let is_3d = match config {
         lower::Config::Thermal(_) | lower::Config::Flow(_) | lower::Config::Reaction(_) => false,
+        lower::Config::Channel(_) => false,
         lower::Config::Thermal3D(_)
         | lower::Config::Flow3D(_)
         | lower::Config::ReactionSpatial3D(_) => true,
@@ -760,6 +772,7 @@ fn config_kind(config: &lower::Config) -> &'static str {
         lower::Config::Thermal3D(_) => "a 3D thermal run",
         lower::Config::Flow(_) => "a 2D coupled thermal–flow run",
         lower::Config::Flow3D(_) => "a 3D coupled thermal–flow run",
+        lower::Config::Channel(_) => "an open channel momentum run",
         lower::Config::Reaction(_) => "a reaction–diffusion run",
         lower::Config::ReactionSpatial3D(_) => "a 3D spatial reaction run",
         lower::Config::Mpm(_) => "an MPM soft-body run",
