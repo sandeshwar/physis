@@ -819,12 +819,21 @@ impl IncompressibleFlow3D {
     /// The scalar transport model for advecting temperature with the current
     /// velocity, using the supplied diffusivity and capacity fields.
     ///
-    /// Temperature is advected with monotone first-order upwind, as in 2D: a
-    /// coupled path carries a temperature discontinuity at every immersed body,
-    /// and the unlimited second-order reconstruction extrapolates across it.
-    /// Upwind keeps the advected face value a convex blend of the two cells it
-    /// separates, so the buoyant force stays inside the range of the known
-    /// field.
+    /// Temperature is advected with the TVD-limited second-order upwind
+    /// reconstruction, as in 2D. The coupled path carries a temperature
+    /// discontinuity at every immersed body (a 600 K solid against 293 K
+    /// water), and an unlimited reconstruction extrapolates across that jump:
+    /// it leaves fluid below ambient beside the body. Buoyancy turns a
+    /// temperature error into a force, `a = -β (T - T_ref) g`, so a handful of
+    /// kelvin of overshoot becomes a flow several times stronger than the
+    /// physical O(1 K) signal and sets the direction of the velocity field.
+    /// The minmod limiter in
+    /// [`AdvectionScheme::LimitedSecondOrderUpwind`] caps the reconstruction
+    /// slope at the smaller one-sided difference, so across the jump the face
+    /// value collapses to the upstream cell and the transported temperature —
+    /// and with it the buoyant force — stays inside the range of the known
+    /// field. On the smooth parts of the plume the limiter is inactive and the
+    /// scheme is second-order accurate.
     pub fn thermal_model(
         &self,
         capacity: &Scalar3D,
@@ -832,7 +841,7 @@ impl IncompressibleFlow3D {
     ) -> AdvectionDiffusion3D {
         AdvectionDiffusion3D::from_fields(self.velocity.clone(), diffusivity.clone())
             .with_capacity(capacity.clone())
-            .with_scheme(AdvectionScheme::Upwind)
+            .with_scheme(AdvectionScheme::LimitedSecondOrderUpwind)
             .with_bounds(momentum3d::cell_bounds(self.config.bounds))
     }
 

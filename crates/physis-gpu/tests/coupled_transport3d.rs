@@ -3,9 +3,9 @@
 //!
 //! The device step is compared directly with `physis-discir`'s
 //! `AdvectionDiffusion3D` driven by a time-varying analytic incompressible
-//! velocity field (direction-consistent second-order upwind, harmonic
-//! conductivity, piecewise capacity, Neumann walls, Heun). Every test skips
-//! cleanly when no GPU adapter is available.
+//! velocity field (direction-consistent TVD-limited second-order upwind,
+//! harmonic conductivity, piecewise capacity, Neumann walls, Heun). Every test
+//! skips cleanly when no GPU adapter is available.
 
 use std::f64::consts::PI;
 
@@ -204,7 +204,7 @@ fn fixture(n: u32) -> Fixture {
 fn cpu_model(fixture: &Fixture, velocity: &FaceVector3D) -> AdvectionDiffusion3D {
     AdvectionDiffusion3D::from_fields(velocity.clone(), fixture.cpu_diffusivity.clone())
         .with_capacity(fixture.cpu_capacity.clone())
-        .with_scheme(AdvectionScheme::SecondOrderUpwind)
+        .with_scheme(AdvectionScheme::LimitedSecondOrderUpwind)
         .with_time(TimeScheme::Heun)
         .with_bounds(Bounds3D::neumann())
 }
@@ -221,7 +221,7 @@ fn gpu_model(fixture: &Fixture) -> CoupledModel3D {
         fixture.gpu_diffusivity.clone(),
         MAX_COURANT,
     )
-    .with_scheme(AdvectionScheme3D::SecondOrderUpwind)
+    .with_scheme(AdvectionScheme3D::LimitedSecondOrderUpwind)
     .with_time(TimeScheme3D::Heun)
 }
 
@@ -279,7 +279,11 @@ fn coupled_step_matches_the_cpu_reference_with_time_varying_velocity() {
     let out = solver.read_f64().expect("read");
     let error = max_relative(&out, &reference, &fixture);
     println!("50-step 3D coupled GPU vs CPU f64: {error:.3e}");
-    assert!(error < 1.0e-9, "3D coupled step drifted to {error:.3e}");
+    // The minmod branch is discontinuous at a local extremum: when the two
+    // one-sided differences are both round-off near zero, the double-single
+    // limit can take the other branch from f64 and shift a face value by
+    // ~1e-9 relative, which then diffuses away.
+    assert!(error < 1.0e-8, "3D coupled step drifted to {error:.3e}");
 }
 
 #[test]

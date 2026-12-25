@@ -246,6 +246,12 @@ fn euler_and_upwind_match_the_cpu_reference() {
             TimeScheme3D::Heun,
             TimeScheme::Heun,
         ),
+        (
+            AdvectionScheme3D::LimitedSecondOrderUpwind,
+            AdvectionScheme::LimitedSecondOrderUpwind,
+            TimeScheme3D::Heun,
+            TimeScheme::Heun,
+        ),
     ] {
         let fixture = fixture(16, VELOCITY, false);
         let cpu_model = cpu_model(&fixture, scheme_cpu, time_cpu);
@@ -265,8 +271,17 @@ fn euler_and_upwind_match_the_cpu_reference() {
         let out = solver.read_f64().expect("read");
         let error = max_relative(&out, &reference, &fixture);
         println!("{scheme3d:?}/{time3d:?} 20-step max relative difference: {error:.3e}");
+        // The minmod branch is discontinuous at a local extremum: when both
+        // one-sided differences are round-off near zero, double-single and
+        // f64 can pick opposite branches and shift a face value by ~1e-9
+        // relative, which then diffuses away.
+        let tolerance = if scheme3d == AdvectionScheme3D::LimitedSecondOrderUpwind {
+            1.0e-8
+        } else {
+            1.0e-9
+        };
         assert!(
-            error < 1.0e-9,
+            error < tolerance,
             "{scheme3d:?}/{time3d:?} drifted to {error:.3e}"
         );
     }
