@@ -890,13 +890,61 @@ fn documented_run_flags_match_cli() {
         .expect("the physis binary runs");
     assert_eq!(
         output.status.code(),
+        Some(0),
+        "the 3D conduction path should run with --amr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("backend: cpu (amr)"),
+        "--amr should report the adaptive backend on the 3D conduction path"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_3d.phys",
+            "--grid",
+            "32",
+            "--amr",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
         Some(2),
-        "--amr must reject a 3D thermal module"
+        "--amr must reject a 3D coupled module"
     );
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--amr only supports the 2D conduction thermal path"),
+            .contains("--amr only supports the 2D and 3D conduction thermal paths"),
         "--amr should name the supported path"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--tiles",
+            "4",
+            "4",
+            "4",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--tiles must reject three counts on a 2D module"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--tiles takes two brick counts"),
+        "--tiles should state the 2D arity"
     );
 }
 
@@ -1094,7 +1142,7 @@ fn mpm_soft_block_run_matches_docs() {
     }
 }
 
-/// `--tiles` rejects coupled, 3D and reaction modules with the error lines
+/// `--tiles` rejects coupled and reaction modules with the error lines
 /// pinned in the architecture page.
 #[test]
 fn tiled_rejections_match_docs() {
