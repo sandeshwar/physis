@@ -7,7 +7,8 @@
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
     Expr, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member, Param,
-    Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, StringPart,
+    Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
+    StringPart,
     TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
@@ -284,9 +285,34 @@ impl<'a> Parser<'a> {
         self.expect_word("material")?;
         let name = self.expect_ident("a material name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let entries = self.parse_bindings()?;
+        let mut entries = Vec::new();
+        let mut phases = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.check_word("phase") && matches!(self.peek_n(1), TokenKind::Ident(_)) {
+                phases.push(self.parse_phase()?);
+            } else {
+                entries.push(self.parse_binding()?);
+            }
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(Material {
+            name,
+            entries,
+            phases,
+            span: Span::new(start, self.last_span.end),
+        })
+    }
+
+    fn parse_phase(&mut self) -> Result<Phase, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_word("phase")?;
+        let name = self.expect_ident("a phase name")?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let entries = self.parse_bindings()?;
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(Phase {
             name,
             entries,
             span: Span::new(start, self.last_span.end),
@@ -296,19 +322,23 @@ impl<'a> Parser<'a> {
     fn parse_bindings(&mut self) -> Result<Vec<Binding>, ParseError> {
         let mut entries = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
-            let start = self.peek().span.start;
-            let name = self.expect_ident("a field name")?;
-            self.expect(&TokenKind::Colon, "`:`")?;
-            let value = self.parse_expr()?;
-            entries.push(Binding {
-                name,
-                value,
-                span: Span::new(start, self.last_span.end),
-            });
+            entries.push(self.parse_binding()?);
             self.eat(&TokenKind::Comma);
             self.eat(&TokenKind::Semicolon);
         }
         Ok(entries)
+    }
+
+    fn parse_binding(&mut self) -> Result<Binding, ParseError> {
+        let start = self.peek().span.start;
+        let name = self.expect_ident("a field name")?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let value = self.parse_expr()?;
+        Ok(Binding {
+            name,
+            value,
+            span: Span::new(start, self.last_span.end),
+        })
     }
 
     fn parse_species(&mut self) -> Result<Species, ParseError> {

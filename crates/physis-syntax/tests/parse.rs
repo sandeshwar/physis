@@ -38,6 +38,45 @@ fn every_byte_prefix_parses_without_panicking() {
 }
 
 #[test]
+fn material_phases_round_trip_through_the_formatter() {
+    let source = "\
+material Water {
+    rho0: 998.0<kg/m³>
+    phase Solid {
+        rho: 920.0<kg/m³>,
+        cp: 2100.0<J/(kg*K)>
+    }
+    phase Gas {
+        rho: 1.2<kg/m³>
+    }
+}
+";
+    let items = parse_module(source);
+    assert_eq!(items.len(), 1);
+    match &items[0] {
+        Item::Material(material) => {
+            assert_eq!(material.entries.len(), 1);
+            assert_eq!(material.phases.len(), 2);
+            assert_eq!(material.phases[0].name, "Solid");
+            assert_eq!(material.phases[0].entries.len(), 2);
+            assert_eq!(material.phases[1].name, "Gas");
+            assert_eq!(material.phases[1].entries.len(), 1);
+        }
+        other => panic!("unexpected item: {other:?}"),
+    }
+
+    let formatted = format(&items);
+    assert!(formatted.contains("    phase Solid {"), "{formatted}");
+    assert!(
+        formatted.contains("        rho: 920.0<kg/m³>,"),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
 fn function_declarations_round_trip_through_the_formatter() {
     let source = "\
 function speed(d: Scalar<m>, t: Scalar<s>) = d / t

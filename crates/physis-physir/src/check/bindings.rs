@@ -111,7 +111,29 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
 
 /// Checks that the known bindings of a material match their dimensions.
 pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
-    check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS)
+    let mut diagnostics = check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS);
+    let mut seen = std::collections::BTreeSet::new();
+    for phase in &material.phases {
+        if !seen.insert(phase.name.as_str()) {
+            diagnostics.push(error(
+                &material.name,
+                DiagnosticKind::DuplicatePhase {
+                    phase: phase.name.clone(),
+                },
+                format!(
+                    "phase `{}` is declared more than once in material `{}`",
+                    phase.name, material.name
+                ),
+            ));
+        }
+        diagnostics.extend(check_bindings_in(
+            &material.name,
+            Some(&phase.name),
+            &phase.entries,
+            MATERIAL_BINDINGS,
+        ));
+    }
+    diagnostics
 }
 
 /// Checks that the known bindings of a species declaration match their
@@ -476,6 +498,18 @@ fn check_bindings(
     bindings: &[Binding],
     known: &[TypedName],
 ) -> Vec<CheckDiagnostic> {
+    check_bindings_in(declaration, None, bindings, known)
+}
+
+fn check_bindings_in(
+    declaration: &str,
+    phase: Option<&str>,
+    bindings: &[Binding],
+    known: &[TypedName],
+) -> Vec<CheckDiagnostic> {
+    let context = phase
+        .map(|phase| format!(" in phase `{phase}`"))
+        .unwrap_or_default();
     let mut diagnostics = Vec::new();
     for binding in bindings {
         let Some(spec) = known.iter().find(|spec| spec.name == binding.name) else {
@@ -491,14 +525,14 @@ fn check_bindings(
                     found,
                 },
                 format!(
-                    "binding `{}` has dimension `{found}` but needs a `{}` quantity",
+                    "binding `{}`{context} has dimension `{found}` but needs a `{}` quantity",
                     binding.name, spec.unit
                 ),
             )),
             Ok(_) => {}
             Err(problem) => report_value_error(
                 declaration,
-                &format!("binding `{}`", binding.name),
+                &format!("binding `{}`{context}", binding.name),
                 problem,
                 &mut diagnostics,
             ),

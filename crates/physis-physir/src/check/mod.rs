@@ -259,6 +259,11 @@ pub enum DiagnosticKind {
         /// The dimension found on the value.
         found: Dimension,
     },
+    /// A material declares the same phase more than once.
+    DuplicatePhase {
+        /// The phase name as written.
+        phase: String,
+    },
     /// A reaction's `rate` names a rate law the checker does not know.
     UnknownRateLaw {
         /// The rate-law name as written.

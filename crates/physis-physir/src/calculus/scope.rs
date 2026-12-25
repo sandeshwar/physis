@@ -159,6 +159,25 @@ impl Scope {
                         }
                     }
                     self.owners.insert(material.name.clone(), members);
+                    for phase in &material.phases {
+                        let mut phase_members = BTreeMap::new();
+                        for binding in &phase.entries {
+                            phase_members.insert(binding.name.clone(), binding.value.clone());
+                            if let Some(statics) = literal_statics(&binding.value) {
+                                let qualified =
+                                    format!("{}.{}.{}", material.name, phase.name, binding.name);
+                                self.symbols.insert(
+                                    qualified.clone(),
+                                    Symbol {
+                                        name: qualified,
+                                        statics,
+                                    },
+                                );
+                            }
+                        }
+                        self.owners
+                            .insert(format!("{}.{}", material.name, phase.name), phase_members);
+                    }
                 }
                 Item::Function(function) => {
                     self.functions
@@ -491,16 +510,12 @@ impl Scope {
         if let Some(symbol) = self.symbols.get(&dotted) {
             return Ok(Term::symbol(symbol.name.clone(), symbol.statics));
         }
-        let owner = self
-            .aliases
-            .get(&path)
-            .map(String::as_str)
-            .unwrap_or(path.as_str());
+        let owner = self.resolve_owner(&path);
         let qualified = format!("{owner}.{name}");
         if let Some(symbol) = self.symbols.get(&qualified) {
             return Ok(Term::symbol(symbol.name.clone(), symbol.statics));
         }
-        match self.owners.get(owner) {
+        match self.owners.get(&owner) {
             Some(members) => match members.get(name) {
                 Some(value) => self.translate(value),
                 None => Err(diagnostic(format!("`{owner}` has no member `{name}`"))),
@@ -509,6 +524,18 @@ impl Scope {
                 "`{path}` is not a declared material or body, so `{dotted}` cannot be resolved"
             ))),
         }
+    }
+
+    fn resolve_owner(&self, path: &str) -> String {
+        if let Some(owner) = self.aliases.get(path) {
+            return owner.clone();
+        }
+        if let Some((head, rest)) = path.split_once('.')
+            && let Some(owner) = self.aliases.get(head)
+        {
+            return format!("{owner}.{rest}");
+        }
+        path.to_string()
     }
 
     fn translate_index(&self, base: &Expr, index: &Expr) -> Result<Term, Diagnostic> {
