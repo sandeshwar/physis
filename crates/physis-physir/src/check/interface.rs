@@ -3,7 +3,8 @@
 
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{
-    Argument, BinOp, Couple, DomainSet, Expr, Solve, SolveClause, Stmt, TypeRef, UnaryOp,
+    Argument, BinOp, Couple, DomainSet, Expr, Solve, SolveClause, Stmt, StringPart, TypeRef,
+    UnaryOp,
 };
 
 use crate::calculus::{Form, Scope, Statics, Term};
@@ -290,6 +291,10 @@ fn contains_flux_marker(expr: &Expr) -> bool {
         Expr::Binary { lhs, rhs, .. } => contains_flux_marker(lhs) || contains_flux_marker(rhs),
         Expr::Tuple(items) => items.iter().any(contains_flux_marker),
         Expr::Integral { integrand, .. } => contains_flux_marker(integrand),
+        Expr::InterpolatedString(parts) => parts.iter().any(|part| match part {
+            StringPart::Expr(expr) => contains_flux_marker(expr),
+            StringPart::Literal(_) => false,
+        }),
         Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => false,
     }
 }
@@ -350,9 +355,12 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
         | Expr::Partial { expr: base, .. }
         | Expr::Quantity { value: base, .. } => explicit_negation(base),
         Expr::Integral { integrand, .. } => explicit_negation(integrand),
-        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {
-            Some(false)
-        }
+        Expr::Ident(_)
+        | Expr::Number(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::InterpolatedString(_)
+        | Expr::GradOp => Some(false),
     }
 }
 

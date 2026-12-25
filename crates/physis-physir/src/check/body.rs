@@ -211,8 +211,8 @@ fn check_angular_rate(
 
 fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
     match value {
-        Expr::Ident(name) if world.materials.contains(name) => {}
-        Expr::Ident(name) => diagnostics.push(error(
+        Expr::Ident(name) | Expr::String(name) if world.materials.contains(name) => {}
+        Expr::Ident(name) | Expr::String(name) => diagnostics.push(error(
             &body.name,
             DiagnosticKind::UndefinedReference { name: name.clone() },
             format!(
@@ -230,7 +230,7 @@ fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<C
 
 fn check_load_axis(body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
     match value {
-        Expr::Ident(name) if matches!(name.as_str(), "x" | "y" | "z") => {}
+        Expr::Ident(name) | Expr::String(name) if matches!(name.as_str(), "x" | "y" | "z") => {}
         _ => diagnostics.push(property_error(body, "load_axis", "must be `x`, `y` or `z`")),
     }
 }
@@ -308,6 +308,9 @@ fn scalar_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
             expr,
         } => scalar_dimension(expr),
         Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
+        Expr::String(_) | Expr::InterpolatedString(_) => Err(ValueError::Shape(
+            "must be a quantity, not a string".to_string(),
+        )),
         Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
         Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } => Ok(None),
         _ => Ok(None),

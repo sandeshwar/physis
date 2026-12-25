@@ -322,6 +322,9 @@ fn expression_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
             expr,
         } => expression_dimension(expr),
         Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
+        Expr::String(_) | Expr::InterpolatedString(_) => Err(ValueError::Shape(
+            "must be a quantity, not a string".to_string(),
+        )),
         Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
         Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } => Ok(None),
         _ => Ok(None),

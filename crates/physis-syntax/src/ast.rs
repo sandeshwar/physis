@@ -474,6 +474,13 @@ pub enum Argument {
     Named { name: String, value: Expr },
 }
 
+/// One piece of an interpolated string: literal text or a `{expr}` slot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StringPart {
+    Literal(String),
+    Expr(Expr),
+}
+
 /// An expression inside a declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -481,6 +488,8 @@ pub enum Expr {
     Number(String),
     Bool(bool),
     String(String),
+    /// A string with `{…}` interpolation slots, e.g. `"T = {T}"`.
+    InterpolatedString(Vec<StringPart>),
     Tuple(Vec<Expr>),
     Quantity {
         value: Box<Expr>,

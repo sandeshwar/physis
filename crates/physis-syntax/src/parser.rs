@@ -7,7 +7,7 @@
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
     Expr, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population, Reaction,
-    ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -1112,8 +1112,13 @@ impl<'a> Parser<'a> {
                 Ok(expr)
             }
             TokenKind::Str(text) => {
-                self.bump();
-                Ok(Expr::String(text))
+                let token = self.bump();
+                match self.raw_string_content(token.span) {
+                    Some(raw) if raw_contains_interpolation(raw) => {
+                        self.parse_interpolated_string(raw, token.span)
+                    }
+                    _ => Ok(Expr::String(text)),
+                }
             }
             TokenKind::Ident(name) => {
                 self.bump();
@@ -1122,6 +1127,91 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => self.parse_group_or_tuple(),
             _ => Err(self.error_here("expected an expression")),
         }
+    }
+
+    fn raw_string_content(&self, span: Span) -> Option<&'a str> {
+        let quote_end = span.end.checked_sub(1)?;
+        if self.source.as_bytes().get(span.start) != Some(&b'"')
+            || self.source.as_bytes().get(quote_end) != Some(&b'"')
+        {
+            return None;
+        }
+        self.source.get(span.start + 1..quote_end)
+    }
+
+    fn parse_interpolated_string(&self, raw: &str, token_span: Span) -> Result<Expr, ParseError> {
+        let raw_offset = token_span.start + 1;
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut index = 0;
+        while index < raw.len() {
+            let Some(ch) = raw[index..].chars().next() else {
+                break;
+            };
+            match ch {
+                '\\' => {
+                    let escape_at = index + ch.len_utf8();
+                    if let Some(escaped) = raw[escape_at..].chars().next() {
+                        if let Some(decoded) = decode_escape(escaped) {
+                            literal.push(decoded);
+                            index = escape_at + escaped.len_utf8();
+                        } else {
+                            literal.push(ch);
+                            index = escape_at;
+                        }
+                    } else {
+                        literal.push(ch);
+                        index = escape_at;
+                    }
+                }
+                '{' => {
+                    if !literal.is_empty() {
+                        parts.push(StringPart::Literal(std::mem::take(&mut literal)));
+                    }
+                    let expression_start = index + ch.len_utf8();
+                    let expression_end = lexer::interpolation_end(raw, expression_start)
+                        .ok_or_else(|| {
+                            self.error_at(
+                                Span::new(raw_offset + expression_start, token_span.end),
+                                "unterminated string interpolation",
+                            )
+                        })?;
+                    let expression = self.parse_expression_fragment(
+                        &raw[expression_start..expression_end],
+                        raw_offset + expression_start,
+                    )?;
+                    parts.push(StringPart::Expr(expression));
+                    index = expression_end + 1;
+                }
+                other => {
+                    literal.push(other);
+                    index += other.len_utf8();
+                }
+            }
+        }
+        if !literal.is_empty() {
+            parts.push(StringPart::Literal(literal));
+        }
+        Ok(Expr::InterpolatedString(parts))
+    }
+
+    fn parse_expression_fragment(&self, source: &str, offset: usize) -> Result<Expr, ParseError> {
+        let (mut tokens, mut errors) = lexer::lex(source);
+        for token in &mut tokens {
+            token.span = Span::new(token.span.start + offset, token.span.end + offset);
+        }
+        for error in &mut errors {
+            error.span = Span::new(error.span.start + offset, error.span.end + offset);
+        }
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        let mut parser = Parser::new(self.source, tokens);
+        let expr = parser.parse_expr()?;
+        if !parser.check(&TokenKind::Eof) {
+            return Err(parser.error_here("expected the end of the interpolated expression"));
+        }
+        Ok(expr)
     }
 
     fn parse_word_primary(&mut self, name: String) -> Result<Expr, ParseError> {
@@ -1384,5 +1474,33 @@ fn reshape_call(callee: Expr, args: Vec<Argument>) -> Expr {
     Expr::Call {
         callee: Box::new(callee),
         args,
+    }
+}
+
+/// Whether the raw content of a string literal contains an unescaped `{`.
+fn raw_contains_interpolation(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '{' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn decode_escape(ch: char) -> Option<char> {
+    match ch {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        '"' => Some('"'),
+        '\\' => Some('\\'),
+        '{' => Some('{'),
+        '}' => Some('}'),
+        _ => None,
     }
 }

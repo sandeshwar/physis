@@ -241,6 +241,7 @@ impl Scope {
             Expr::Number(text) => Ok(Term::number(parse_number(text)?)),
             Expr::Bool(_) => Err(diagnostic("a boolean has no physical dimension")),
             Expr::String(_) => Err(diagnostic("a string literal is not a term")),
+            Expr::InterpolatedString(_) => Err(diagnostic("an interpolated string is not a term")),
             Expr::Tuple(items) => Ok(Term::vector(
                 numeric_components(items)?,
                 Unit::dimensionless(),

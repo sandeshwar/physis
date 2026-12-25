@@ -432,6 +432,24 @@ to its callee (`f (x)` is not a call). A restriction is written `|_S` or `|_ S`.
 A quantity suffix must be adjacent: `5<cm>` is a quantity, while `5 <cm>` is a
 comparison.
 
+### String literals
+
+Strings are written in double quotes and support the escapes `\n`, `\t`, `\r`,
+`\"`, `\\`, `\{`, and `\}`; any other backslash sequence is preserved
+literally. A string with `{expr}` slots is interpolated, so `"T = {T}"` parses
+to `Expr::InterpolatedString` with literal and expression parts; the slot
+expressions use the full expression grammar and may contain nested strings.
+Literal braces are written `\{` and `\}`. Strings are accepted where a name or
+label is expected, such as a `title` binding or a species `formula`, while a
+string used where a quantity is expected is rejected by the checker.
+
+```phys
+material Water {
+    title: "Water at {T_ref}",
+    rho0: 998.0<kg/m³>
+}
+```
+
 ### Calculus and vector operators
 
 Unicode operators and their ASCII call spellings produce the same AST:
@@ -458,7 +476,7 @@ an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
 There are no user-defined functions, no indexing with `[]`, no `if`/`for`/`while`
-expressions, no string interpolation, and no modulo operator.
+expressions, and no modulo operator.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -1028,9 +1046,8 @@ cover.
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
 - **Expression language.** No indexing (`v[i]`), no user-defined functions, no
-  string interpolation or raw strings, no modulo, no member assignment beyond
-  `=`/`+=`/`-=` statements, and no implicit multiplication except the special
-  `(v · ∇)v` advection case.
+  raw strings, no modulo, no member assignment beyond `=`/`+=`/`-=` statements,
+  and no implicit multiplication except the special `(v · ∇)v` advection case.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
