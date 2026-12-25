@@ -515,6 +515,9 @@ pub struct FlowThermal3DConfig {
     pub mass: f64,
     /// Properties accepted but not integrated by the reference solver.
     pub notes: Vec<String>,
+    /// The `surrogate` clause the solve requested, if any.
+    #[allow(dead_code)]
+    pub surrogate: Option<SurrogateClause>,
 }
 
 impl FlowThermal3DConfig {
@@ -2551,14 +2554,6 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let (duration, cfl, solve_notes, surrogate) =
         lower_solve3d(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
-    if coupled && let Some(clause) = &surrogate {
-        notes.push(format!(
-            "surrogate `{}`: the learned operator covers the 2D thermal regimes and 16x16x16 \
-             3D periodic conduction only; this 3D coupled thermal–flow solve falls back to the \
-             FVM reference",
-            clause.target
-        ));
-    }
 
     for field in &fields {
         if field.name != fluid_temperature.name && Some(field.name.as_str()) != velocity_name {
@@ -2692,6 +2687,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             duration,
             mass,
             notes,
+            surrogate,
         })));
     }
 
