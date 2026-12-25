@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::dimension::{Base, Dimension, Rational};
+use crate::dimension::{Base, Dimension, RatioKind, Rational};
 
 /// A named unit: a symbol, a scale relative to SI base units, and a dimension.
 ///
@@ -415,7 +415,7 @@ fn resolve_symbol(symbol: &str) -> Option<(f64, Dimension)> {
         "K" => Some((1.0, dim(&[(Base::Temperature, 1)]))),
         "mol" => Some((1.0, dim(&[(Base::Amount, 1)]))),
         "cd" => Some((1.0, dim(&[(Base::Luminous, 1)]))),
-        "rad" | "sr" => Some((1.0, Dimension::dimensionless())),
+        "rad" | "sr" => Some((1.0, Dimension::ratio(RatioKind::Angle))),
         "N" => Some((
             1.0,
             dim(&[(Base::Mass, 1), (Base::Length, 1), (Base::Time, -2)]),
@@ -922,7 +922,7 @@ pub fn parse_unit(source: &str) -> Result<Unit, UnitError> {
 #[cfg(test)]
 mod tests {
     use super::{Unit, parse_unit};
-    use crate::dimension::{Base, Dimension, Rational};
+    use crate::dimension::{Base, Dimension, RatioKind, Rational};
 
     fn dimension(source: &str) -> Dimension {
         *parse_unit(source).unwrap().dimension()
@@ -1092,9 +1092,21 @@ mod tests {
     }
 
     #[test]
-    fn radians_are_dimensionless() {
-        assert!(parse_unit("rad").unwrap().is_dimensionless());
+    fn radians_and_steradians_are_angle_kind() {
+        let rad = parse_unit("rad").unwrap();
+        let sr = parse_unit("sr").unwrap();
+        assert!(rad.is_dimensionless());
+        assert_eq!(rad.dimension().kind(), RatioKind::Angle);
+        assert_eq!(rad.dimension(), sr.dimension());
+        assert_ne!(rad.dimension(), &Dimension::dimensionless());
+        assert!(!rad.compatible(&parse_unit("1").unwrap()));
+        assert_eq!(rad.conversion_factor(&parse_unit("1").unwrap()), None);
+
+        assert_eq!(dimension("2*rad"), dimension("rad"));
         assert_eq!(dimension("rad/s"), dimension("1/s"));
+        assert_eq!(dimension("rad*rad"), Dimension::dimensionless());
+        assert_eq!(dimension("rad/rad"), Dimension::dimensionless());
+        assert_eq!(dimension(&dimension("rad").to_string()), dimension("rad"));
     }
 
     #[test]

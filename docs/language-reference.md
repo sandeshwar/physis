@@ -151,8 +151,19 @@ rational exponents over the SI base dimensions, stored in this order:
 `Rational` stores an `i64` numerator and denominator, always reduced, with a
 positive denominator. Every arithmetic operation is checked and returns `None`
 on overflow or division by zero rather than panicking. Two dimensions are equal
-exactly when their seven exponents are equal, so `Pa`, `N/m²`, and
-`kg/(m*s²)` are the same `Dimension`.
+exactly when their seven exponents and their ratio kind are equal, so `Pa`,
+`N/m²`, and `kg/(m*s²)` are the same `Dimension` while an angle is not the same
+`Dimension` as a plain number.
+
+A dimensionless `Dimension` also carries a `RatioKind`: `Plain` (the default),
+`Angle`, `Strain`, or `Stoichiometry`. The ratio kinds do not unify with plain
+numbers or with each other. A kind survives multiplication or division by a
+plain scalar; multiplying or dividing two ratios of the same kind, or two
+different kinds, yields a plain dimensionless result, and combining a ratio
+with a dimensioned quantity drops the kind (`rad/s` has the dimension `s^-1`).
+The parser gives `rad` and `sr` the `Angle` kind. An angle is still
+dimensionless in the SI-exponent sense, but it is not assignable to a plain
+`Scalar` and cannot be converted to `1` without an explicit conversion.
 
 A `Unit` adds an `f64` scale relative to SI base units. A `Quantity` is an
 `f64` magnitude plus a `Unit`. Addition and subtraction require equal
@@ -205,7 +216,9 @@ m  kg  g  s  A  K  mol  cd  rad  sr
 N  Pa  J  W  Hz  C  V  F  L  l
 ```
 
-`rad` and `sr` are dimensionless. `g` is `1e-3 kg`; `L` and `l` are `1e-3 m³`.
+`rad` and `sr` have no SI exponents and carry the `Angle` ratio kind; they are
+not interchangeable with the plain dimensionless unit `1`. `g` is `1e-3 kg`;
+`L` and `l` are `1e-3 m³`.
 The derived symbols expand to base dimensions, for example `Pa` is
 `kg/(m*s²)`, `J` is `kg*m²/s²`, and `W` is `kg*m²/s³`.
 
@@ -242,10 +255,10 @@ the text is malformed; the core function returns
 `ZeroDivisor`, `NonFiniteScale`, `NestingTooDeep`, and `Overflow`, and carries
 the original text and a byte offset.
 
-The blueprint additionally asks for `Angle`, `Strain`, and `Stoichiometry` as
-distinct dimensionless ratio types that convert to numbers explicitly. The
-implementation has only one dimensionless dimension; `rad` and `sr` parse to
-it. That separation is not implemented.
+The blueprint's `Angle`, `Strain`, and `Stoichiometry` dimensionless ratios are
+distinct `RatioKind`s rather than plain dimensionless numbers. `rad` and `sr`
+parse to the `Angle` kind; the checker rejects mixing an angle with a plain
+number.
 
 ## Topological forms and operator legality
 
@@ -913,9 +926,6 @@ cover.
   a 3-form. The marker is only a fallback for an unknown type name. There is no
   requirement that `@Cell` means a volume form, and no cross-check between a
   type name and a contradictory marker.
-- **Distinct dimensionless ratios.** `Angle`, `Strain`, and `Stoichiometry` are
-  not separate types; the implementation has one dimensionless dimension, and
-  `rad`/`sr` are dimensionless units.
 - **`Reaction<A -> B>` type construct.** Reactions are declarations, not a field
   type. The angle-bracket form would be stored as opaque text.
 - **Material and species semantics.** Materials are flat bindings, with no
