@@ -7,21 +7,26 @@
 //! a regression shows up both as a failing test and as a failing baseline
 //! check with an explicit tolerance band.
 
+use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use physis_discir::flow::{Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
+use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
 use physis_discir::{
-    AdvectionDiffusion, AdvectionDiffusion3D, Bounds, Bounds3D, CflControl, CflControl3D,
-    ConservationLedger, ConservationLedger3D, DURATION, Grid2D, Grid3D, HotSphereCase, Location,
-    Location3D, Scalar2D, Scalar3D,
+    AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bounds, Bounds3D, CflControl,
+    CflControl3D, ConservationLedger, ConservationLedger3D, DURATION, FaceVector3D, Grid2D, Grid3D,
+    HotSphereCase, Location, Location3D, Material, Region3D, Scalar2D, Scalar3D,
 };
 use physis_gpu::{Device, Grid, StencilSolver, smooth_field};
 use physis_mpm::{Mat3, Mpm, MpmConfig, NeoHookean, block};
+use physis_reaction::bridge::Wall;
 use physis_reaction::spatial::{Diffusivity, SpatialGrid, SpatialSsa};
+use physis_reaction::spatial3d::{SpatialGrid3, SpatialSsa3, WallSide3};
 use physis_reaction::{MassAction, ReactionNetwork, ReactionSpec};
-use physis_space::Cell;
+use physis_space::{Cell, Cell3};
 use serde_json::{Map, Value, json};
 
 /// Version of the baseline file format.
@@ -41,8 +46,18 @@ const THROUGHPUT_BAND: f64 = 0.30;
 const MPM_ERROR_BAND: f64 = 0.01;
 /// Allowed relative change of the spatial-SSA fitted diffusion length.
 const SSA_LENGTH_BAND: f64 = 0.10;
+/// Allowed absolute change of the 3D pressure warm CG iteration count.
+const PRESSURE_ITERATIONS_BAND: f64 = 3.0;
+/// Allowed absolute change of the 2D cavity error against Ghia.
+const CAVITY_ERROR_BAND: f64 = 0.01;
+/// Allowed relative change of the 3D conjugate temperature error.
+const CONJUGATE_ERROR_BAND: f64 = 0.20;
+/// Allowed absolute change of the tau-leap relative error against the continuum.
+const TAU_ACCURACY_BAND: f64 = 0.01;
+/// Allowed relative change of the tau-leap speedup over exact SSA.
+const TAU_SPEEDUP_BAND: f64 = 0.50;
 
-const METRIC_KEYS: [&str; 7] = [
+const METRIC_KEYS: [&str; 13] = [
     "advection_2d_order",
     "advection_3d_order",
     "hot_sphere_energy_drift",
@@ -50,6 +65,12 @@ const METRIC_KEYS: [&str; 7] = [
     "mpm_wave_speed_error",
     "ssa_diffusion_length",
     "gpu_f32_throughput",
+    "pressure_3d_warm_iterations",
+    "cavity_2d_ghia_error",
+    "conjugate_3d_temperature_error",
+    "mms_coupled_velocity_order",
+    "tau_leap_accuracy",
+    "tau_leap_speedup",
 ];
 
 #[derive(Parser)]
@@ -211,6 +232,12 @@ struct Measurements {
     mpm_wave_speed_error: f64,
     ssa_diffusion_length: f64,
     gpu_f32_throughput: Option<f64>,
+    pressure_3d_warm_iterations: f64,
+    cavity_2d_ghia_error: f64,
+    conjugate_3d_temperature_error: f64,
+    mms_coupled_velocity_order: f64,
+    tau_leap_accuracy: f64,
+    tau_leap_speedup: Option<f64>,
     environment: Environment,
 }
 
@@ -224,6 +251,12 @@ impl Measurements {
             "mpm_wave_speed_error": self.mpm_wave_speed_error,
             "ssa_diffusion_length": self.ssa_diffusion_length,
             "gpu_f32_throughput": self.gpu_f32_throughput,
+            "pressure_3d_warm_iterations": self.pressure_3d_warm_iterations,
+            "cavity_2d_ghia_error": self.cavity_2d_ghia_error,
+            "conjugate_3d_temperature_error": self.conjugate_3d_temperature_error,
+            "mms_coupled_velocity_order": self.mms_coupled_velocity_order,
+            "tau_leap_accuracy": self.tau_leap_accuracy,
+            "tau_leap_speedup": self.tau_leap_speedup,
         })
     }
 }
@@ -250,6 +283,21 @@ fn measure() -> Result<Measurements, String> {
     eprintln!("xtask bench: GPU stencil throughput…");
     let (gpu_f32_throughput, gpu_adapter) = gpu_throughput();
 
+    eprintln!("xtask bench: 3D pressure iterations (32³)…");
+    let pressure_3d_warm_iterations = pressure_3d_warm_iterations();
+
+    eprintln!("xtask bench: 2D cavity error against Ghia (16²)…");
+    let cavity_2d_ghia_error = cavity_2d_ghia_error();
+
+    eprintln!("xtask bench: 3D conjugate error (n=48)…");
+    let conjugate_3d_temperature_error = conjugate_3d_error(CONJUGATE_N);
+
+    eprintln!("xtask bench: coupled MMS order (velocity)…");
+    let mms_coupled_velocity_order = mms_coupled_velocity_order();
+
+    eprintln!("xtask bench: tau-leaping speed and accuracy…");
+    let (tau_leap_accuracy, tau_leap_speedup) = tau_leap_metrics();
+
     Ok(Measurements {
         advection_2d_order,
         advection_3d_order,
@@ -258,6 +306,12 @@ fn measure() -> Result<Measurements, String> {
         mpm_wave_speed_error,
         ssa_diffusion_length,
         gpu_f32_throughput,
+        pressure_3d_warm_iterations,
+        cavity_2d_ghia_error,
+        conjugate_3d_temperature_error,
+        mms_coupled_velocity_order,
+        tau_leap_accuracy,
+        tau_leap_speedup,
         environment: Environment { gpu_adapter },
     })
 }
@@ -394,6 +448,252 @@ fn advection_order_2d() -> f64 {
 
 fn advection_order_3d() -> f64 {
     refinement_order(advection_3d_error, &[24, 48, 96])
+}
+
+// --- 3D pressure -----------------------------------------------------------
+
+const PRESSURE_N: usize = 32;
+const PRESSURE_TOLERANCE: f64 = 1.0e-11;
+const PRESSURE_DT: f64 = 1.0e-10;
+const PRESSURE_SCALE: f64 = 1.0e-10;
+
+/// Divergence-laden predictor over a sphere carved out of the box, the same
+/// fixture `crates/physis-discir/tests/flow3d_pressure.rs` runs at 64³.
+fn pressure_fixture(n: usize) -> (Grid3D, Region3D, FaceVector3D) {
+    let grid = Grid3D::cube(1.0, n).unwrap();
+    let body = Region3D::sphere(&grid, [0.5, 0.5, 0.5], 0.16);
+    let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
+    let mut x = Scalar3D::x_face(grid.clone());
+    let mut y = Scalar3D::y_face(grid.clone());
+    let mut z = Scalar3D::z_face(grid.clone());
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..=n {
+                let px = i as f64 * dx;
+                let py = (j as f64 + 0.5) * dy;
+                let pz = (k as f64 + 0.5) * dz;
+                let raw = 0.2 * (PI * px).sin() * (PI * py).cos() * (PI * pz).cos()
+                    + 0.05 * (3.0 * PI * px).sin() * (py - 0.5);
+                let wall = i == 0 || i == n;
+                let west = i > 0 && body.contains(i - 1, j, k);
+                let east = i < n && body.contains(i, j, k);
+                let value = if wall || west || east {
+                    0.0
+                } else {
+                    PRESSURE_SCALE * raw
+                };
+                x.set_value(i, j, k, value);
+            }
+        }
+    }
+    for k in 0..n {
+        for j in 0..=n {
+            for i in 0..n {
+                let px = (i as f64 + 0.5) * dx;
+                let py = j as f64 * dy;
+                let pz = (k as f64 + 0.5) * dz;
+                let raw = 0.2 * (PI * px).cos() * (PI * py).sin() * (PI * pz).cos()
+                    + 0.05 * (px - 0.5) * (2.0 * PI * py).sin();
+                let wall = j == 0 || j == n;
+                let south = j > 0 && body.contains(i, j - 1, k);
+                let north = j < n && body.contains(i, j, k);
+                let value = if wall || south || north {
+                    0.0
+                } else {
+                    PRESSURE_SCALE * raw
+                };
+                y.set_value(i, j, k, value);
+            }
+        }
+    }
+    for k in 0..=n {
+        for j in 0..n {
+            for i in 0..n {
+                let px = (i as f64 + 0.5) * dx;
+                let py = (j as f64 + 0.5) * dy;
+                let pz = k as f64 * dz;
+                let raw = 0.2 * (PI * px).cos() * (PI * py).cos() * (PI * pz).sin()
+                    + 0.03 * (PI * px).sin() * (py - 0.5) * (2.0 * PI * pz).cos();
+                let wall = k == 0 || k == n;
+                let back = k > 0 && body.contains(i, j, k - 1);
+                let front = k < n && body.contains(i, j, k);
+                let value = if wall || back || front {
+                    0.0
+                } else {
+                    PRESSURE_SCALE * raw
+                };
+                z.set_value(i, j, k, value);
+            }
+        }
+    }
+    (grid, body, FaceVector3D { x, y, z })
+}
+
+/// Mean warm-started CG iterations of the multigrid-preconditioned 3D
+/// pressure solve at `PRESSURE_N³`, after a cold first step.
+fn pressure_3d_warm_iterations() -> f64 {
+    let (grid, body, predict) = pressure_fixture(PRESSURE_N);
+    let config = FlowConfig3D::new(0.0)
+        .with_bounds(FlowBounds3D::no_slip())
+        .with_advection(AdvectionScheme::Upwind)
+        .with_pressure_tolerance(PRESSURE_TOLERANCE);
+    let mut flow = IncompressibleFlow3D::new(grid, config).unwrap();
+    let cfl = CflControl3D::default();
+
+    let steps = 3usize;
+    let mut cold_iterations = 0usize;
+    let mut warm_iterations = 0usize;
+    let mut worst_divergence: f64 = 0.0;
+    let mut worst_residual: f64 = 0.0;
+    for step in 0..steps {
+        let scale = 1.0 + 1.0e-4 * (step + 1) as f64;
+        flow.set_velocity(FaceVector3D {
+            x: predict.x.plus_scaled(scale - 1.0, &predict.x),
+            y: predict.y.plus_scaled(scale - 1.0, &predict.y),
+            z: predict.z.plus_scaled(scale - 1.0, &predict.z),
+        });
+        let outcome = flow.step(&cfl, PRESSURE_DT, None, Some(&body)).unwrap();
+        if step == 0 {
+            cold_iterations = outcome.pressure_iterations;
+        } else {
+            warm_iterations += outcome.pressure_iterations;
+        }
+        worst_divergence = worst_divergence.max(outcome.max_divergence);
+        worst_residual = worst_residual.max(outcome.pressure_residual);
+    }
+    let mean_warm = warm_iterations as f64 / (steps - 1) as f64;
+    eprintln!(
+        "xtask bench:   3D pressure n={PRESSURE_N}^3: cold {cold_iterations}, warm mean {mean_warm:.1} CG, \
+         max residual {worst_residual:.3e}, max |div v| {worst_divergence:.3e}"
+    );
+    assert!(
+        worst_residual < PRESSURE_TOLERANCE,
+        "pressure relative residual {worst_residual:e} exceeds {PRESSURE_TOLERANCE:e}"
+    );
+    assert!(
+        worst_divergence < 1.0e-10,
+        "post-projection divergence {worst_divergence:e} exceeds 1e-10 1/s"
+    );
+    mean_warm
+}
+
+// --- 2D cavity -------------------------------------------------------------
+
+const CAVITY_N: usize = 16;
+const CAVITY_REYNOLDS: f64 = 100.0;
+const CAVITY_LID_SPEED: f64 = 1.0;
+const CAVITY_STEADY_TOLERANCE: f64 = 1.0e-5;
+const CAVITY_MAX_STEPS: usize = 200_000;
+const CAVITY_MAX_COURANT: f64 = 0.9;
+
+/// Published `u`-velocity along the vertical centreline `x = 0.5` at Re = 100,
+/// from Ghia et al. (1982) Table I: `(y, u)`.
+const GHIA_RE100_U: &[(f64, f64)] = &[
+    (0.9766, 0.84123),
+    (0.9688, 0.78871),
+    (0.9609, 0.73722),
+    (0.9531, 0.68717),
+    (0.8516, 0.23151),
+    (0.7344, 0.00332),
+    (0.6172, -0.13641),
+    (0.5000, -0.20581),
+    (0.4531, -0.21090),
+    (0.2813, -0.15662),
+    (0.1719, -0.10150),
+    (0.1016, -0.06434),
+    (0.0703, -0.04775),
+    (0.0625, -0.04192),
+    (0.0547, -0.03717),
+];
+
+fn cavity_2d_ghia_error() -> f64 {
+    let grid = Grid2D::square(1.0, CAVITY_N).unwrap();
+    let viscosity = CAVITY_LID_SPEED / CAVITY_REYNOLDS;
+    let config = FlowConfig::new(viscosity)
+        .with_bounds(FlowBounds::no_slip())
+        .with_lid_velocity(CAVITY_LID_SPEED);
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    let cfl = CflControl::new(CAVITY_MAX_COURANT);
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let mut previous = flow.velocity().clone();
+    let mut steps = 0usize;
+    let mut rate;
+    loop {
+        let step = flow.step(&cfl, 1.0, None, None).unwrap();
+        steps += 1;
+        let mut change: f64 = 0.0;
+        for j in 0..ny {
+            for i in 0..=nx {
+                let now = flow.velocity().x.value(i as isize, j as isize);
+                let old = previous.x.value(i as isize, j as isize);
+                change = change.max((now - old).abs());
+            }
+        }
+        for j in 0..=ny {
+            for i in 0..nx {
+                let now = flow.velocity().y.value(i as isize, j as isize);
+                let old = previous.y.value(i as isize, j as isize);
+                change = change.max((now - old).abs());
+            }
+        }
+        rate = change / step.dt;
+        previous = flow.velocity().clone();
+        if rate < CAVITY_STEADY_TOLERANCE || steps >= CAVITY_MAX_STEPS {
+            break;
+        }
+    }
+    assert!(
+        rate < CAVITY_STEADY_TOLERANCE,
+        "2D cavity n={CAVITY_N} did not reach steady state within {CAVITY_MAX_STEPS} steps (rate {rate:e})"
+    );
+    let error = ghia_error(&cavity_centreline_profile_2d(&flow));
+    eprintln!("xtask bench:   2D cavity n={CAVITY_N}: {steps} steps, max |Δu| vs Ghia {error:.5}");
+    error
+}
+
+/// `u` along the vertical centreline `x = 0.5` of the 2D cavity as `(y, u)`
+/// pairs at the cell-centred rows.
+fn cavity_centreline_profile_2d(flow: &IncompressibleFlow) -> Vec<(f64, f64)> {
+    let grid = flow.grid();
+    let (nx, ny) = (grid.nx(), grid.ny());
+    let dy = grid.dy();
+    let half = nx / 2;
+    let east_weight = if nx.is_multiple_of(2) { 0.0 } else { 0.5 };
+    let mut profile = Vec::with_capacity(ny);
+    for j in 0..ny {
+        let west = flow.velocity().x.value(half as isize, j as isize);
+        let east = flow
+            .velocity()
+            .x
+            .value((half + 1).min(nx) as isize, j as isize);
+        let u = (1.0 - east_weight) * west + east_weight * east;
+        profile.push(((j as f64 + 0.5) * dy, u));
+    }
+    profile
+}
+
+fn ghia_interpolate(profile: &[(f64, f64)], z: f64) -> f64 {
+    if let Some((_, u)) = profile.iter().find(|(z0, _)| (z0 - z).abs() < 1e-12) {
+        return *u;
+    }
+    let upper = profile
+        .iter()
+        .position(|(z0, _)| *z0 > z)
+        .unwrap_or(profile.len() - 1);
+    if upper == 0 {
+        return profile[0].1;
+    }
+    let (z0, u0) = profile[upper - 1];
+    let (z1, u1) = profile[upper];
+    let weight = (z - z0) / (z1 - z0);
+    u0 + weight * (u1 - u0)
+}
+
+fn ghia_error(profile: &[(f64, f64)]) -> f64 {
+    GHIA_RE100_U
+        .iter()
+        .map(|(z, reference)| (ghia_interpolate(profile, *z) - reference).abs())
+        .fold(0.0, f64::max)
 }
 
 // --- hot sphere ------------------------------------------------------------
@@ -759,6 +1059,511 @@ fn gpu_throughput() -> (Option<f64>, Option<String>) {
     (Some(throughput), Some(adapter))
 }
 
+// --- 3D conjugate ----------------------------------------------------------
+
+const CONJUGATE_N: usize = 48;
+const CONJUGATE_EXTENT: f64 = 1.0;
+const CONJUGATE_CORE_RADIUS: f64 = 0.05;
+const CONJUGATE_SPHERE_RADIUS: f64 = 0.15;
+const CONJUGATE_FAR_RADIUS: f64 = 0.35;
+const CONJUGATE_HOT: f64 = 600.0;
+const CONJUGATE_COLD: f64 = 293.15;
+const CONJUGATE_MEASURE_RADIUS: f64 = 0.25;
+
+/// The analytic piecewise `A + B/r` steady solution.
+struct ConjugateAnalytic {
+    r0: f64,
+    r2: f64,
+    k_steel: f64,
+    k_water: f64,
+    heat_over_4pi: f64,
+}
+
+impl ConjugateAnalytic {
+    fn new(r0: f64, r1: f64, r2: f64, k_steel: f64, k_water: f64) -> Self {
+        let resistance = (1.0 / r0 - 1.0 / r1) / k_steel + (1.0 / r1 - 1.0 / r2) / k_water;
+        Self {
+            r0,
+            r2,
+            k_steel,
+            k_water,
+            heat_over_4pi: (CONJUGATE_HOT - CONJUGATE_COLD) / resistance,
+        }
+    }
+
+    fn temperature(&self, r: f64) -> f64 {
+        if r <= self.r0 {
+            CONJUGATE_HOT
+        } else if r <= CONJUGATE_SPHERE_RADIUS {
+            CONJUGATE_HOT - self.heat_over_4pi * (1.0 / r - 1.0 / self.r0) / self.k_steel
+        } else {
+            CONJUGATE_COLD + self.heat_over_4pi * (1.0 / r - 1.0 / self.r2) / self.k_water
+        }
+    }
+}
+
+fn harmonic_mean(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum > 0.0 { 2.0 * a * b / sum } else { 0.0 }
+}
+
+fn volume_equivalent_radius(cells: usize, h: f64) -> f64 {
+    (3.0 * cells as f64 / (4.0 * PI)).cbrt() * h
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Steady conjugate conduction error on an `n³` grid: the largest temperature
+/// error in a shell around `CONJUGATE_MEASURE_RADIUS`, relative to the hot-cold
+/// span. Mirrors `crates/physis-discir/tests/conjugate3d.rs::solve_steady`.
+fn conjugate_3d_error(n: usize) -> f64 {
+    let h = CONJUGATE_EXTENT / n as f64;
+    let half = 0.5 * CONJUGATE_EXTENT;
+    let grid = Grid3D::new(-half, -half, -half, half, half, half, n, n, n)
+        .expect("the test grid is valid");
+    let steel = Material::steel();
+    let water = Material::water();
+    let k_steel = steel.conductivity();
+    let k_water = water.conductivity();
+
+    let total = n * n * n;
+    let mut radius = vec![0.0f64; total];
+    let mut conductivity = vec![0.0f64; total];
+    let mut clamped = vec![false; total];
+    let mut core_cells = 0usize;
+    let mut steel_cells = 0usize;
+    let mut enclosed_cells = 0usize;
+
+    for (i, j, k) in grid.iter_cells() {
+        let [x, y, z] = grid.cell_center(i, j, k);
+        let r = (x * x + y * y + z * z).sqrt();
+        let flat = grid.flat_index(i, j, k);
+        radius[flat] = r;
+        conductivity[flat] = if r <= CONJUGATE_SPHERE_RADIUS {
+            k_steel
+        } else {
+            k_water
+        };
+        clamped[flat] = r <= CONJUGATE_CORE_RADIUS || r >= CONJUGATE_FAR_RADIUS;
+        if r <= CONJUGATE_CORE_RADIUS {
+            core_cells += 1;
+        }
+        if r <= CONJUGATE_SPHERE_RADIUS {
+            steel_cells += 1;
+        }
+        if r < CONJUGATE_FAR_RADIUS {
+            enclosed_cells += 1;
+        }
+    }
+
+    let r0 = volume_equivalent_radius(core_cells, h);
+    let r1 = volume_equivalent_radius(steel_cells, h);
+    let r2 = volume_equivalent_radius(enclosed_cells, h);
+    let analytic = ConjugateAnalytic::new(r0, r1, r2, k_steel, k_water);
+
+    // Assemble the SPD conduction operator over the unclamped cells. A face
+    // conductance is the harmonic mean of the two cell conductivities, exactly
+    // as in `face_fluxes3d`.
+    let mut active_cells = Vec::new();
+    let mut position = vec![usize::MAX; total];
+    for (i, j, k) in grid.iter_cells() {
+        let flat = grid.flat_index(i, j, k);
+        if !clamped[flat] {
+            position[flat] = active_cells.len();
+            active_cells.push((i, j, k));
+        }
+    }
+    let unknown = active_cells.len();
+    let mut diagonal = vec![0.0f64; unknown];
+    let mut rhs = vec![0.0f64; unknown];
+    let mut neighbours: Vec<[(usize, f64); 6]> = Vec::with_capacity(unknown);
+    let offsets: [(isize, isize, isize); 6] = [
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ];
+
+    for (slot, &(i, j, k)) in active_cells.iter().enumerate() {
+        let flat = grid.flat_index(i, j, k);
+        let mut faces = [(0usize, 0.0f64); 6];
+        for (face, (di, dj, dk)) in offsets.iter().enumerate() {
+            let ni = (i as isize + di) as usize;
+            let nj = (j as isize + dj) as usize;
+            let nk = (k as isize + dk) as usize;
+            let nflat = grid.flat_index(ni, nj, nk);
+            let conductance = harmonic_mean(conductivity[flat], conductivity[nflat]);
+            diagonal[slot] += conductance;
+            if clamped[nflat] {
+                rhs[slot] += conductance * analytic.temperature(radius[nflat]);
+            }
+            faces[face] = (nflat, conductance);
+        }
+        neighbours.push(faces);
+    }
+
+    let apply = |vector: &[f64], out: &mut [f64]| {
+        for slot in 0..unknown {
+            let mut value = diagonal[slot] * vector[slot];
+            for &(nflat, conductance) in &neighbours[slot] {
+                let neighbour = position[nflat];
+                if neighbour != usize::MAX {
+                    value -= conductance * vector[neighbour];
+                }
+            }
+            out[slot] = value;
+        }
+    };
+
+    // Start from the analytic profile: the remaining correction is only the
+    // discretisation error, so the Krylov solve converges quickly.
+    let mut solution: Vec<f64> = active_cells
+        .iter()
+        .map(|&(i, j, k)| analytic.temperature(radius[grid.flat_index(i, j, k)]))
+        .collect();
+    let mut operator_solution = vec![0.0f64; unknown];
+    apply(&solution, &mut operator_solution);
+    let mut residual: Vec<f64> = rhs
+        .iter()
+        .zip(&operator_solution)
+        .map(|(b, ax)| b - ax)
+        .collect();
+    let mut direction = residual.clone();
+    let mut residual_norm_squared = dot(&residual, &residual);
+    let rhs_norm = dot(&rhs, &rhs).sqrt();
+    let tolerance = 1e-10 * rhs_norm.max(1.0);
+    let mut iterations = 0;
+
+    while residual_norm_squared.sqrt() > tolerance && iterations < 5_000 {
+        apply(&direction, &mut operator_solution);
+        let curvature = dot(&direction, &operator_solution);
+        assert!(curvature > 0.0, "the conduction operator must be SPD");
+        let step = residual_norm_squared / curvature;
+        for slot in 0..unknown {
+            solution[slot] += step * direction[slot];
+            residual[slot] -= step * operator_solution[slot];
+        }
+        let next_norm_squared = dot(&residual, &residual);
+        let beta = next_norm_squared / residual_norm_squared;
+        for slot in 0..unknown {
+            direction[slot] = residual[slot] + beta * direction[slot];
+        }
+        residual_norm_squared = next_norm_squared;
+        iterations += 1;
+    }
+    assert!(
+        residual_norm_squared.sqrt() <= tolerance,
+        "steady-state solve did not converge in {iterations} iterations"
+    );
+
+    let mut field = Scalar3D::cell(grid.clone());
+    field.set_bounds(Bounds3D::neumann());
+    for (i, j, k) in grid.iter_cells() {
+        let flat = grid.flat_index(i, j, k);
+        let value = if clamped[flat] {
+            analytic.temperature(radius[flat])
+        } else {
+            solution[position[flat]]
+        };
+        field.set_value(i, j, k, value);
+    }
+
+    let mut max_error = 0.0f64;
+    for (i, j, k) in grid.iter_cells() {
+        let flat = grid.flat_index(i, j, k);
+        if (radius[flat] - CONJUGATE_MEASURE_RADIUS).abs() <= 0.5 * h {
+            let exact = analytic.temperature(radius[flat]);
+            let error = (field.value(i as isize, j as isize, k as isize) - exact).abs();
+            max_error = max_error.max(error);
+        }
+    }
+    let relative_to_span = max_error / (CONJUGATE_HOT - CONJUGATE_COLD);
+    eprintln!(
+        "xtask bench:   conjugate 3D n={n}: CG={iterations}, max temperature error relative to span {relative_to_span:.3e}"
+    );
+    relative_to_span
+}
+
+// --- coupled MMS -----------------------------------------------------------
+
+const MMS_K: f64 = std::f64::consts::TAU;
+const MMS_U: f64 = 0.2;
+const MMS_B: f64 = 1.0;
+const MMS_NU: f64 = 0.01;
+const MMS_ALPHA: f64 = 0.01;
+const MMS_BETA: f64 = 0.1;
+const MMS_GRAVITY: f64 = 9.81;
+const MMS_T_REF: f64 = 0.0;
+const MMS_FINAL_TIME: f64 = 0.05;
+const MMS_SIZES: [usize; 3] = [32, 64, 128];
+
+struct MmsErrors {
+    velocity: f64,
+}
+
+fn mms_exact_velocity(x: f64, y: f64) -> [f64; 2] {
+    [
+        MMS_U * (MMS_K * x).sin() * (MMS_K * y).cos(),
+        -MMS_U * (MMS_K * x).cos() * (MMS_K * y).sin(),
+    ]
+}
+
+fn mms_exact_temperature(x: f64, y: f64) -> f64 {
+    MMS_B * (MMS_K * x).cos() * (MMS_K * y).sin()
+}
+
+fn mms_source_streamfunction(x: f64, y: f64, coefficient: f64) -> f64 {
+    coefficient / MMS_K * (MMS_K * x).sin() * (MMS_K * y).sin()
+}
+
+fn mms_momentum_source_coefficient() -> f64 {
+    2.0 * MMS_NU * MMS_K * MMS_K * MMS_U + 0.5 * MMS_BETA * MMS_GRAVITY * MMS_B
+}
+
+fn mms_temperature_source(x: f64, y: f64) -> f64 {
+    -0.5 * MMS_U * MMS_B * MMS_K * (2.0 * MMS_K * y).sin()
+        + 2.0 * MMS_ALPHA * MMS_K * MMS_K * MMS_B * (MMS_K * x).cos() * (MMS_K * y).sin()
+}
+
+/// Face-sampled momentum source whose discrete divergence vanishes exactly.
+fn mms_source_faces(grid: &Grid2D) -> (Scalar2D, Scalar2D) {
+    let (dx, dy) = (grid.dx(), grid.dy());
+    let [x0, y0] = grid.origin();
+    let coefficient = mms_momentum_source_coefficient();
+    let mut sx = Scalar2D::x_face(grid.clone());
+    let mut sy = Scalar2D::y_face(grid.clone());
+    for j in 0..grid.ny() {
+        for i in 0..=grid.nx() {
+            let x = x0 + i as f64 * dx;
+            let y = y0 + j as f64 * dy;
+            let low = mms_source_streamfunction(x, y, coefficient);
+            let high = mms_source_streamfunction(x, y + dy, coefficient);
+            sx.set(i, j, [(high - low) / dy]);
+        }
+    }
+    for j in 0..=grid.ny() {
+        for i in 0..grid.nx() {
+            let x = x0 + i as f64 * dx;
+            let y = y0 + j as f64 * dy;
+            let low = mms_source_streamfunction(x, y, coefficient);
+            let high = mms_source_streamfunction(x + dx, y, coefficient);
+            sy.set(i, j, [-(high - low) / dx]);
+        }
+    }
+    sx.set_bounds(Bounds::periodic());
+    sy.set_bounds(Bounds::periodic());
+    (sx, sy)
+}
+
+fn mms_relative_l2(errors: &[f64], norm: &[f64]) -> f64 {
+    let numerator: f64 = errors.iter().map(|value| value * value).sum();
+    let denominator: f64 = norm.iter().map(|value| value * value).sum();
+    (numerator / denominator).sqrt()
+}
+
+fn mms_run(n: usize) -> MmsErrors {
+    let grid = Grid2D::square(1.0, n).unwrap();
+    let config = FlowConfig::new(MMS_NU)
+        .with_buoyancy(Buoyancy::new([0.0, -MMS_GRAVITY], MMS_BETA, MMS_T_REF))
+        .with_bounds(FlowBounds::periodic());
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    flow.set_velocity_fn(mms_exact_velocity);
+
+    let mut temperature = Scalar2D::from_fn(grid.clone(), Location::Cell, mms_exact_temperature);
+    temperature.set_bounds(Bounds::periodic());
+
+    let capacity = Scalar2D::constant(grid.clone(), Location::Cell, 1.0);
+    let diffusivity = Scalar2D::constant(grid.clone(), Location::Cell, MMS_ALPHA);
+    let (source_x, source_y) = mms_source_faces(&grid);
+    let mut source_t = Scalar2D::cell(grid.clone());
+    for (i, j) in grid.iter_cells() {
+        let [x, y] = grid.cell_center(i, j);
+        source_t.set_value(i, j, mms_temperature_source(x, y));
+    }
+    source_t.set_bounds(Bounds::periodic());
+
+    let cfl = CflControl::new(0.5);
+    while flow.time() < MMS_FINAL_TIME - 1.0e-12 {
+        let fstep = flow
+            .step(&cfl, MMS_FINAL_TIME - flow.time(), Some(&temperature), None)
+            .unwrap();
+        let dt = fstep.dt;
+
+        let mut velocity = flow.velocity().clone();
+        velocity.x.set_bounds(Bounds::periodic());
+        velocity.y.set_bounds(Bounds::periodic());
+        velocity.x.axpy(dt, &source_x);
+        velocity.y.axpy(dt, &source_y);
+        flow.set_velocity(velocity);
+
+        let model = flow.thermal_model(&capacity, &diffusivity);
+        let tstep = temperature.advance(&model, dt).unwrap();
+        temperature = tstep.state;
+        temperature.axpy(dt, &source_t);
+        temperature.set_bounds(Bounds::periodic());
+    }
+
+    let [x0, y0] = grid.origin();
+    let mut velocity_errors = Vec::new();
+    let mut velocity_norm = Vec::new();
+    for j in 0..grid.ny() {
+        for i in 0..=grid.nx() {
+            let x = x0 + i as f64 * grid.dx();
+            let y = y0 + (j as f64 + 0.5) * grid.dy();
+            let exact = mms_exact_velocity(x, y)[0];
+            velocity_errors.push(flow.velocity().x_at(i as isize, j as isize) - exact);
+            velocity_norm.push(exact);
+        }
+    }
+    for j in 0..=grid.ny() {
+        for i in 0..grid.nx() {
+            let x = x0 + (i as f64 + 0.5) * grid.dx();
+            let y = y0 + j as f64 * grid.dy();
+            let exact = mms_exact_velocity(x, y)[1];
+            velocity_errors.push(flow.velocity().y_at(i as isize, j as isize) - exact);
+            velocity_norm.push(exact);
+        }
+    }
+
+    MmsErrors {
+        velocity: mms_relative_l2(&velocity_errors, &velocity_norm),
+    }
+}
+
+/// Mean observed velocity order of the coupled Boussinesq manufactured
+/// solution across `MMS_SIZES`. Both upwind advection operators are first
+/// order, so the expected value is about 1.
+fn mms_coupled_velocity_order() -> f64 {
+    let mut previous: Option<MmsErrors> = None;
+    let mut orders = Vec::new();
+    for &n in &MMS_SIZES {
+        let result = mms_run(n);
+        if let Some(previous) = &previous {
+            let order = (previous.velocity / result.velocity).log2();
+            eprintln!(
+                "xtask bench:   mms n={n:3}: velocity L2 {:.3e}, order {order:.3}",
+                result.velocity
+            );
+            orders.push(order);
+        }
+        previous = Some(result);
+    }
+    let mean = orders.iter().sum::<f64>() / orders.len() as f64;
+    eprintln!("xtask bench:   coupled MMS mean velocity order {mean:.3}");
+    mean
+}
+
+// --- tau-leaping -----------------------------------------------------------
+
+const TAU_SEED: u64 = 0x7A0_3A11;
+/// A threshold high enough that no cell enters the continuum regime, so the
+/// exact run is pure Gillespie and the tau run is pure tau-leaping.
+const TAU_HIGH_THRESHOLD: u64 = u64::MAX;
+
+fn tau_tissue_network(decay: f64) -> ReactionNetwork {
+    let mut net = ReactionNetwork::new(["O2", "CO2"]).unwrap();
+    net.add_reaction(
+        ReactionSpec::new("respiration", [("O2", 1.0)], [("CO2", 1.0)])
+            .with_law(MassAction::new(decay)),
+    )
+    .unwrap();
+    net
+}
+
+fn tau_tissue_grid() -> SpatialGrid3 {
+    SpatialGrid3::new(5, 2, 2, 1.0, Diffusivity::PerSpecies(vec![1.0, 0.0])).unwrap()
+}
+
+fn tau_all_cells(grid: &SpatialGrid3) -> Vec<Cell3> {
+    (0..grid.cells()).map(|i| grid.cell_of(i)).collect()
+}
+
+fn tau_mean_o2(solver: &SpatialSsa3, grid: &SpatialGrid3) -> f64 {
+    let cells = tau_all_cells(grid);
+    let sum: f64 = cells
+        .iter()
+        .map(|cell| solver.mean_counts(*cell).unwrap()[0])
+        .sum();
+    sum / cells.len() as f64
+}
+
+/// Steady-state mean O2 from the threshold-1 continuum reference solver.
+fn tau_continuum_mean_o2(net: &ReactionNetwork, grid: &SpatialGrid3, t_end: f64) -> f64 {
+    let mut continuum =
+        SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, 1).unwrap();
+    continuum.seed_cells(&tau_all_cells(grid), &[0, 0]).unwrap();
+    continuum
+        .set_wall(WallSide3::Left, Wall::permeable(2, 1000.0, 1.0))
+        .unwrap();
+    continuum.run(t_end, 0.01).unwrap();
+    tau_all_cells(grid)
+        .iter()
+        .map(|cell| continuum.counts(*cell).unwrap()[0] as f64)
+        .sum::<f64>()
+        / grid.cells() as f64
+}
+
+/// Relative tau-leap error against the continuum tissue slab, plus the measured
+/// speedup over exact SSA. The speedup is timing-dependent and therefore
+/// skipped in a debug build.
+fn tau_leap_metrics() -> (f64, Option<f64>) {
+    let decay = 0.4;
+    let dt = 0.1;
+    let burn_in = 30.0;
+    let window = 20.0;
+    let net = tau_tissue_network(decay);
+    let grid = tau_tissue_grid();
+    let cells = tau_all_cells(&grid);
+    let wall = Wall::permeable(2, 1000.0, 1.0);
+
+    let mut tau =
+        SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, TAU_HIGH_THRESHOLD)
+            .unwrap();
+    tau.seed_cells(&cells, &[0, 0]).unwrap();
+    tau.set_wall(WallSide3::Left, wall.clone()).unwrap();
+
+    let mut ssa =
+        SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, TAU_HIGH_THRESHOLD)
+            .unwrap();
+    ssa.seed_cells(&cells, &[0, 0]).unwrap();
+    ssa.set_wall(WallSide3::Left, wall).unwrap();
+
+    let continuum = tau_continuum_mean_o2(&net, &grid, burn_in + window);
+
+    let tau_started = Instant::now();
+    tau.run_tau(burn_in, dt).unwrap();
+    tau.reset_statistics();
+    tau.run_tau(burn_in + window, dt).unwrap();
+    let tau_elapsed = tau_started.elapsed();
+
+    let ssa_started = Instant::now();
+    ssa.run(burn_in, dt).unwrap();
+    ssa.reset_statistics();
+    ssa.run(burn_in + window, dt).unwrap();
+    let ssa_elapsed = ssa_started.elapsed();
+
+    let tau_mean = tau_mean_o2(&tau, &grid);
+    let accuracy = (tau_mean - continuum).abs() / continuum;
+    let speedup = if cfg!(debug_assertions) {
+        None
+    } else {
+        Some(ssa_elapsed.as_secs_f64() / tau_elapsed.as_secs_f64().max(1e-9))
+    };
+    eprintln!(
+        "xtask bench:   tau mean O2 {tau_mean:.2} vs continuum {continuum:.2} \
+         (relative error {accuracy:.3}), speedup {}",
+        match speedup {
+            Some(speedup) => format!("{speedup:.1}x"),
+            None => "skipped in a debug build".into(),
+        }
+    );
+    (accuracy, speedup)
+}
+
 // ---------------------------------------------------------------------------
 // Baseline comparison
 // ---------------------------------------------------------------------------
@@ -814,6 +1619,12 @@ fn read_baseline(path: &Path) -> Result<Measurements, String> {
         mpm_wave_speed_error: required("mpm_wave_speed_error")?,
         ssa_diffusion_length: required("ssa_diffusion_length")?,
         gpu_f32_throughput: metrics.get("gpu_f32_throughput").and_then(Value::as_f64),
+        pressure_3d_warm_iterations: required("pressure_3d_warm_iterations")?,
+        cavity_2d_ghia_error: required("cavity_2d_ghia_error")?,
+        conjugate_3d_temperature_error: required("conjugate_3d_temperature_error")?,
+        mms_coupled_velocity_order: required("mms_coupled_velocity_order")?,
+        tau_leap_accuracy: required("tau_leap_accuracy")?,
+        tau_leap_speedup: metrics.get("tau_leap_speedup").and_then(Value::as_f64),
         environment: Environment {
             gpu_adapter: environment
                 .and_then(|environment| environment.get("gpu_adapter"))
@@ -917,6 +1728,37 @@ fn compare(baseline: &Measurements, measured: &Measurements) -> Vec<Outcome> {
         ),
     ];
     outcomes.push(gpu_outcome(baseline, measured));
+    outcomes.push(absolute_band(
+        "pressure_3d_warm_iterations",
+        baseline.pressure_3d_warm_iterations,
+        measured.pressure_3d_warm_iterations,
+        PRESSURE_ITERATIONS_BAND,
+    ));
+    outcomes.push(absolute_band(
+        "cavity_2d_ghia_error",
+        baseline.cavity_2d_ghia_error,
+        measured.cavity_2d_ghia_error,
+        CAVITY_ERROR_BAND,
+    ));
+    outcomes.push(relative_band(
+        "conjugate_3d_temperature_error",
+        baseline.conjugate_3d_temperature_error,
+        measured.conjugate_3d_temperature_error,
+        CONJUGATE_ERROR_BAND,
+    ));
+    outcomes.push(absolute_band(
+        "mms_coupled_velocity_order",
+        baseline.mms_coupled_velocity_order,
+        measured.mms_coupled_velocity_order,
+        ORDER_BAND,
+    ));
+    outcomes.push(absolute_band(
+        "tau_leap_accuracy",
+        baseline.tau_leap_accuracy,
+        measured.tau_leap_accuracy,
+        TAU_ACCURACY_BAND,
+    ));
+    outcomes.push(tau_speedup_outcome(baseline, measured));
     outcomes
 }
 
@@ -972,6 +1814,37 @@ fn gpu_outcome(baseline: &Measurements, measured: &Measurements) -> Outcome {
             status: Status::Skip(
                 "no throughput measured on this run (no adapter or unoptimised build)".into(),
             ),
+        },
+    }
+}
+
+fn tau_speedup_outcome(baseline: &Measurements, measured: &Measurements) -> Outcome {
+    let metric = "tau_leap_speedup";
+    let band = format!("within ±{:.0}% of baseline", TAU_SPEEDUP_BAND * 100.0);
+    match (&baseline.tau_leap_speedup, &measured.tau_leap_speedup) {
+        (Some(baseline_value), Some(measured_value)) => {
+            relative_band(metric, *baseline_value, *measured_value, TAU_SPEEDUP_BAND)
+        }
+        (None, None) => Outcome {
+            metric,
+            baseline: None,
+            measured: None,
+            band,
+            status: Status::Skip("no throughput measured on this run (unoptimised build)".into()),
+        },
+        (None, Some(_)) => Outcome {
+            metric,
+            baseline: None,
+            measured: measured.tau_leap_speedup,
+            band,
+            status: Status::Skip("baseline has no tau-leap speedup measurement".into()),
+        },
+        (Some(_), None) => Outcome {
+            metric,
+            baseline: baseline.tau_leap_speedup,
+            measured: None,
+            band,
+            status: Status::Skip("no throughput measured on this run (unoptimised build)".into()),
         },
     }
 }
@@ -1070,6 +1943,12 @@ mod tests {
             mpm_wave_speed_error: -0.0014,
             ssa_diffusion_length: 3.003,
             gpu_f32_throughput: Some(1.0e9),
+            pressure_3d_warm_iterations: 8.0,
+            cavity_2d_ghia_error: 0.056,
+            conjugate_3d_temperature_error: 3.7e-3,
+            mms_coupled_velocity_order: 0.95,
+            tau_leap_accuracy: 0.0038,
+            tau_leap_speedup: Some(7.8),
             environment: Environment {
                 gpu_adapter: Some("Test Adapter".into()),
             },
@@ -1166,6 +2045,48 @@ mod tests {
     }
 
     #[test]
+    fn new_capability_bands_catch_a_regression_and_skip_debug_speedup() {
+        let baseline = healthy();
+
+        let mut measured = healthy();
+        measured.pressure_3d_warm_iterations = 12.0;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["pressure_3d_warm_iterations"]
+        );
+
+        let mut measured = healthy();
+        measured.cavity_2d_ghia_error = 0.075;
+        assert_eq!(failures(&baseline, &measured), ["cavity_2d_ghia_error"]);
+
+        let mut measured = healthy();
+        measured.conjugate_3d_temperature_error = 0.005;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["conjugate_3d_temperature_error"]
+        );
+
+        let mut measured = healthy();
+        measured.mms_coupled_velocity_order = 0.6;
+        assert_eq!(
+            failures(&baseline, &measured),
+            ["mms_coupled_velocity_order"]
+        );
+
+        let mut measured = healthy();
+        measured.tau_leap_accuracy = 0.02;
+        assert_eq!(failures(&baseline, &measured), ["tau_leap_accuracy"]);
+
+        let mut measured = healthy();
+        measured.tau_leap_speedup = Some(2.0);
+        assert_eq!(failures(&baseline, &measured), ["tau_leap_speedup"]);
+
+        let mut measured = healthy();
+        measured.tau_leap_speedup = None;
+        assert!(failures(&baseline, &measured).is_empty());
+    }
+
+    #[test]
     fn a_baseline_round_trip_preserves_the_metrics() {
         let measured = healthy();
         let document = baseline_document(&measured, Some("test"), Some(0));
@@ -1178,5 +2099,10 @@ mod tests {
         assert_eq!(loaded.advection_2d_order, measured.advection_2d_order);
         assert_eq!(loaded.environment, measured.environment);
         assert_eq!(loaded.gpu_f32_throughput, measured.gpu_f32_throughput);
+        assert_eq!(
+            loaded.pressure_3d_warm_iterations,
+            measured.pressure_3d_warm_iterations
+        );
+        assert_eq!(loaded.tau_leap_speedup, measured.tau_leap_speedup);
     }
 }
