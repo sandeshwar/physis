@@ -16,30 +16,37 @@ The short version of the current state:
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
 - `physis run` lowers the supported subset onto the numerical solvers in
-  `physis-discir`, `physis-mpm` and `physis-reaction` and prints a run report:
-  a coupled incompressible-flow and thermal path when a module declares a
-  momentum law (2D, or 3D; the default 3D grid is capped at the coupled solver's
-  64,000-cell budget and an explicit `--grid` overrides it), a
-  conduction-only thermal path otherwise (including 3D above that budget), a
-  reaction–diffusion path when it declares a `reaction`,
-  or a material-point (MPM) path when it declares a `SoftBody<Material>`. The
-  hot-sphere, conduction, tissue, 3D and soft-block examples run end to end;
-  `capillary_o2.phys` checks but is not lowered because its `SoftVolume3D`
-  domain and `surrogate` clause are outside the subset.
+  `physis-discir`, `physis-mpm`, `physis-reaction` and `physis-surrogate` and
+  prints a run report: a coupled incompressible-flow and thermal path when a
+  module declares a momentum law (2D, or 3D; the default 3D grid is capped at
+  the coupled solver's 64,000-cell budget and an explicit `--grid` overrides
+  it), a conduction-only thermal path otherwise (including 3D above that
+  budget), a reaction–diffusion path when it declares a `reaction` (2D on the
+  finite-volume bridge; 3D on the spatial compartment SSA), or a
+  material-point (MPM) path when it declares a `SoftBody<Material>`. The
+  hot-sphere, conduction, tissue, 3D, spatial-tissue and soft-block examples
+  run end to end; `capillary_o2.phys` checks but is not lowered because its
+  `SoftVolume3D` domain is outside the subset.
 - `--tiles BX BY` runs the 2D conduction path on a `BX x BY` brick
-  decomposition. Coupled, 3D and reaction runs reject the flag with exit code
-  `2` and an error naming the lowering; the flag also requires two brick counts
-  that divide the grid evenly.
+  decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
+  brick refinement. Coupled, 3D and reaction runs reject either flag with exit
+  code `2` and an error naming the lowering; `--tiles` also requires two brick
+  counts that divide the grid evenly.
+- `--spatial` selects the 3D spatial reaction solver explicitly and rejects a
+  non-3D-reaction lowering with exit code `2`; it is automatic for a
+  `Volume3D` reaction module. `--mpm` is an explicit opt-in for the MPM path
+  (automatic for a `SoftBody`), and rejects a module without one.
 - The Metal step in `physis-gpu` runs the thermal step with
-  `--backend gpu`: the 2D coupled and conduction-only paths and the 3D
-  conduction path; a coupled 2D run also puts the pressure projection on the
-  device at 65,536 cells or more and keeps it on the host below, stating which
-  in a note. A reaction run puts its diffusion step on the device at 65,536
-  cells or more and keeps it on the host below with a note; the capillary wall
-  exchange, Michaelis–Menten uptake and conservation ledger stay on the host
-  with one readback per step. Momentum prediction and the 3D coupled flow path
-  stay on the CPU. The reaction kinetics, spatial SSA and bridge in
-  `physis-reaction` are implemented and tested; `physis run` uses the
+  `--backend gpu`: the 2D coupled and conduction-only paths, the 3D conduction
+  path and, at 32,768 cells or more, the 3D coupled path. A coupled 2D run also
+  puts the pressure projection on the device at 65,536 cells or more and keeps
+  it on the host below, stating which in a note. A 2D reaction run puts its
+  diffusion step on the device at 65,536 cells or more and keeps it on the host
+  below with a note; the capillary wall exchange, Michaelis–Menten uptake and
+  conservation ledger stay on the host with one readback per step. Momentum
+  prediction and Brinkman penalization stay on the CPU, and the 3D spatial
+  reaction solver has no GPU path. The reaction kinetics, spatial SSA and
+  bridge in `physis-reaction` are implemented and tested; `physis run` uses the
   Michaelis–Menten network and integrates the declared finite-permeability wall
   (an undeclared permeability is the fixed-concentration `p → ∞` limit).
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
@@ -897,8 +904,9 @@ cover.
   declares `gravity: (…)` releases its translation: the net weight and the
   momentum the Brinkman penalty removes from the fluid move it, the body region
   is re-rasterised each step, and its position, velocity, force, torque and
-  distance are reported. A body without `gravity` is held at its initial
-  position; rotation is not integrated either way. Without a momentum law the
+  distance are reported. A body without `gravity` keeps its initial translation
+  (and in 3D stays held); rotation about the centre is integrated from the
+  interface torque with the declared initial omega. Without a momentum law the
   run is conduction-only with a fixed initial velocity. A `Volume3D` domain
   instead takes the 3D path: one `Volume3D` box, one `Sphere3D` rigid body, the
   same fluid/solid thermal laws and couple, on a cell-centred `Grid3D`. A
@@ -909,56 +917,63 @@ cover.
   without gravity is held. The coupled path puts the projection and thermal
   diffusion on the device at 32,768 cells or more and keeps them on the host
   below with a note. A single `reaction` declaration selects the
-  reaction–diffusion path
-  instead: one tissue `Volume2D`, one Michaelis–Menten reaction consuming one
-  substrate, and a `∂(Vessel ∩ Tissue)` wall held at the reservoir
-  concentration. `--grid`, `--steps` and `--json` apply to all paths (for the
+  reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
+  finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
+  compartment SSA solver with the same `∂(Vessel ∩ Tissue)` permeable-wall
+  couple and an exact integer molecule ledger (`--spatial` names it
+  explicitly). `--grid`, `--steps` and `--json` apply to all paths (for the
   reaction path `--grid N` overrides the analytic-depth grid with an `N × N`
   grid, so `--grid 256` reaches the device diffusion path), and
-  `--tiles BX BY` applies to the 2D conduction path only: it steps the same
-  `Grid2D` as a brick decomposition, reports bricks, level distribution and
-  skipped brick-steps, and rejects coupled, 3D and reaction lowerings with
-  status `2`. Tiling is measured about 1.5× slower at 4,000 cells; the win is
-  adaptivity and skipped work. `refine`, `sleep` and the accelerator `target`
-  are advisory notes, and mass is reported as constant because no path
-  transports mass through the closed domain. Populations, multiple domains,
-  multiple bodies, general interfaces, `surrogate` solve clauses and
-  `SoftVolume3D` domains are rejected with status `2`. A `SoftBody<Material>`
-  declaration selects the MPM path instead: one `Volume2D` or `Volume3D`
-  domain, one `SoftBody` with a `Box2D` or `Box3D` shape, `pos` and a declared
-  material density, and one `solve` block. The body is filled with material
-  points and released under its declared `gravity` (or `vel`); the run reports
-  the particle count, centre-of-mass height and velocity, and mass drift with
-  `backend: cpu (mpm)`. That path is not coupled to a fluid solve, and damage
-  stays off because no damage declaration is integrated.
+  `--tiles BX BY` and `--amr` (with `--amr-max-level N`) apply to the 2D
+  conduction path only: they step the same `Grid2D` as a brick decomposition,
+  report bricks, level distribution, splits/merges and skipped brick-steps,
+  and reject coupled, 3D and reaction lowerings with status `2`. Tiling is
+  measured about 1.5× slower at 4,000 cells; the win is adaptivity and skipped
+  work. `refine`, `sleep` and the accelerator `target` are advisory notes, and
+  mass is reported as constant because no path transports mass through the
+  closed domain. A `surrogate` solve clause is accepted: the CLI runs the
+  learned 2D step when the problem is inside the operator's regime, and falls
+  back to the FVM reference with a note otherwise. Populations, multiple
+  domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
+  rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
+  path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a
+  `Box2D` or `Box3D` shape, `pos` and a declared material density, and one
+  `solve` block. The body is filled with material points and released under its
+  declared `gravity` (or `vel`); the run reports the particle count,
+  centre-of-mass height and velocity, and mass drift with `backend: cpu (mpm)`.
+  That path is not coupled to a fluid solve, and damage stays off because no
+  damage declaration is integrated.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
-  double-single transport and coupled-transport steps, and a double-single
-  Jacobi-preconditioned pressure projection. `physis run --backend gpu`
-  dispatches a 2D module's thermal step to it, by itself or inside the coupled
-  flow solve. A coupled run projects pressure on the device when the grid has
-  at least 65,536 cells (256×256) and keeps the host projection below, stating
-  the choice in a `note:` line: at 80×80 the device solve is dispatch-bound and
-  2.3× slower, while measured end to end in release it is 4.5× faster at 256²
-  and 25.8× faster at 512² than the mixed path (device thermal step, host
-  projection). Momentum prediction and Brinkman penalization stay on the CPU.
-  A reaction run puts its zero-velocity diffusion step on the device at 65,536
-  cells or more and keeps it on the host below with a note; the capillary wall
-  exchange, implicit Michaelis–Menten uptake and conservation ledger stay on
-  the host with one readback per step, and a fixed-concentration wall stays
-  entirely on the host. At 256² the device run is 1.32× faster than the CPU
-  reference (495 s against 655 s) and agrees to `1.5e-8` relative. The 3D
-  conduction thermal step also runs on the device at 65,536 cells or more,
-  agreeing with the CPU sphere mean to `4.8e-15` relative with a `3.9e-16`
-  relative energy drift; the 3D coupled flow path uses the device projection and
-  thermal diffusion at 32,768 cells or more and stays on the host below with a
-  note. See
+  double-single transport and coupled-transport steps, a double-single
+  Jacobi-preconditioned pressure projection, and a geometric V-cycle for the
+  3D projection (32× fewer iterations at 64³) with device-resident 3D velocity.
+  `physis run --backend gpu` dispatches a 2D module's thermal step to it, by
+  itself or inside the coupled flow solve. A coupled run projects pressure on
+  the device when the grid has at least 65,536 cells (256×256) and keeps the
+  host projection below, stating the choice in a `note:` line: at 80×80 the
+  device solve is dispatch-bound and 2.3× slower, while measured end to end in
+  release it is 4.5× faster at 256² and 25.8× faster at 512² than the mixed
+  path (device thermal step, host projection). Momentum prediction and Brinkman
+  penalization stay on the CPU. A 2D reaction run puts its zero-velocity
+  diffusion step on the device at 65,536 cells or more and keeps it on the host
+  below with a note; the capillary wall exchange, implicit Michaelis–Menten
+  uptake and conservation ledger stay on the host with one readback per step,
+  and a fixed-concentration wall stays entirely on the host. At 256² the device
+  run is 1.32× faster than the CPU reference (495 s against 655 s) and agrees
+  to `1.5e-8` relative. The 3D conduction thermal step also runs on the device
+  at 65,536 cells or more, agreeing with the CPU sphere mean to `4.8e-15`
+  relative with a `3.9e-16` relative energy drift; the 3D coupled flow path
+  uses the device projection and thermal diffusion at 32,768 cells or more and
+  stays on the host below with a note. The spatial 3D reaction solver has no
+  GPU path. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
-  deterministic and stochastic solvers, a spatial SSA with finite-permeability
-  walls, and a 1D continuum bridge with a capillary wall. `physis run` consumes
-  a `reaction` and a `∂(Vessel ∩ Tissue)` couple, integrates the declared
-  finite-permeability wall `J = p (c_blood - c_wall)` per boundary face (an
-  undeclared permeability is the `p → ∞` fixed-concentration limit), and keeps
-  the wall exchange, uptake and conservation ledger on the host;
-  `capillary_o2.phys` still checks without running because its
-  `SoftVolume3D` domain is outside the lowering subset.
+  deterministic and stochastic solvers, a spatial SSA (2D and 3D) with
+  finite-permeability walls, spatial 3D tau-leaping, and a 1D continuum bridge
+  with a capillary wall. `physis run` consumes a `reaction` and a
+  `∂(Vessel ∩ Tissue)` couple: the 2D path integrates the declared
+  finite-permeability wall `J = p (c_blood - c_wall)` per boundary face on the
+  host, and the 3D path runs the spatial 3D compartment SSA with permeable
+  walls on any axis and an exact integer ledger. `capillary_o2.phys` still
+  checks without running because its `SoftVolume3D` domain is outside the
+  lowering subset.

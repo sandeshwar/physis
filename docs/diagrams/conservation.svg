@@ -39,7 +39,7 @@
   <text class="t" x="18" y="170">physis-cli</text>
   <text class="n" x="18" y="184">lowering</text>
   <text class="n" x="148" y="164">Material mass is fixed once: V · (n_solid·rho_solid + n_fluid·rho_fluid).</text>
-  <text class="n" x="148" y="177">Momentum is integrated in the flow config; body motion is a note in both configs.</text>
+  <text class="n" x="148" y="177">Momentum is integrated in the 2D/3D flow config; a gravity body moves, otherwise it is held.</text>
   <rect class="chip" x="592" y="164" width="112" height="16" rx="8"/>
   <text class="c" x="600" y="175">by construction</text>
 
@@ -60,7 +60,7 @@
   <text class="n" x="18" y="312">device step</text>
   <text class="n" x="148" y="292">Same flux form in double-single f32; a balance kernel totals wall</text>
   <text class="n" x="148" y="305">in/out; host reads the field back every run/8 steps and Kahan-sums</text>
-  <text class="n" x="148" y="318">energy in f64. No device-wide barrier, so totals are host-side.</text>
+  <text class="n" x="148" y="318">energy in f64. 3D velocity stays device-resident between projection and transport.</text>
   <rect class="chip" x="592" y="292" width="112" height="16" rx="8"/>
   <text class="c" x="600" y="303">measured</text>
 
@@ -68,8 +68,8 @@
   <text class="t" x="18" y="362">report</text>
   <text class="n" x="18" y="376">stdout / JSON</text>
   <text class="n" x="148" y="356">Thermal mass drift prints 0 by construction because no mass is transported.</text>
-  <text class="n" x="148" y="369">Energy drift is the ledger residual; reaction runs report an O2 balance</text>
-  <text class="n" x="148" y="382">of initial + supplied - consumed - final.</text>
+  <text class="n" x="148" y="369">Energy drift is the ledger residual; 2D reaction runs report an O2 molar balance,</text>
+  <text class="n" x="148" y="382">and the 3D spatial reaction run reports an exact integer molecule balance.</text>
   <rect class="chip" x="592" y="356" width="112" height="16" rx="8"/>
   <text class="c" x="600" y="367">measured</text>
 
