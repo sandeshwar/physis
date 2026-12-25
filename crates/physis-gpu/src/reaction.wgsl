@@ -4,7 +4,8 @@
 // This is the device counterpart of the reaction operator split in
 // `physis-cli`'s `advance_reaction_step`: with zero velocity, unit capacity and
 // a uniform diffusivity the CPU reference's flat flux form reduces to the
-// five-point Laplacian with clamped Neumann walls, then the capillary wall
+// five-point Laplacian with clamped Neumann walls (or a Dirichlet ghost on the
+// `x = 0` face when the wall is fixed-concentration), then the capillary wall
 // exchange is applied to the wall column (x = 0) using the pre-diffusion value,
 // and the implicit Euler Michaelis-Menten root is solved in every region cell.
 // Product species are advanced by the same reaction extent and clamped at zero.
@@ -37,7 +38,9 @@ struct ReactionParams {
     // dx * dy
     volume: vec2<f32>,
     product_count: u32,
-    pad0: u32,
+    // 1 selects the fixed-concentration (Dirichlet) wall on x = 0, where the
+    // finite-permeability exchange is replaced by the ghost-face diffusion.
+    dirichlet: u32,
     pad1: u32,
     pad2: u32,
 };
@@ -119,6 +122,14 @@ fn ds_positive(value: Ds) -> Ds {
     return value;
 }
 
+fn record_wall_exchange(y: i32, exchanged: Ds, one: f32) {
+    if (exchanged.hi + exchanged.lo >= 0.0) {
+        wall_in[u32(y)] = pack(ds_add(unpack(wall_in[u32(y)]), exchanged, one));
+    } else {
+        wall_out[u32(y)] = pack(ds_add(unpack(wall_out[u32(y)]), ds_neg(exchanged), one));
+    }
+}
+
 @compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nx = i32(params.dims.x);
@@ -132,11 +143,19 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = slot(x, y);
     let old = unpack(state_in[idx]);
 
-    // Explicit Euler diffusion with clamped Neumann walls.
+    // Explicit Euler diffusion with clamped Neumann walls. A fixed-concentration
+    // wall puts the prescribed value on the x = 0 face, so its ghost is
+    // `2 * wall - old`; the boundary diffusive flux then comes straight out of
+    // the Laplacian below.
     let alpha_x = params.alpha_x;
     let alpha_y = params.alpha_y;
+    var west = state_at(x - 1, y);
+    if (x == 0 && params.dirichlet != 0u) {
+        let outside = unpack(params.wall_value);
+        west = ds_sub(ds_mul_f32(outside, 2.0), old, one);
+    }
     let laplacian_x = ds_sub(
-        ds_add(state_at(x - 1, y), state_at(x + 1, y), one),
+        ds_add(west, state_at(x + 1, y), one),
         ds_mul_f32(old, 2.0),
         one,
     );
@@ -156,23 +175,29 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 
     // Capillary wall exchange on the x = 0 column, using the pre-diffusion
-    // inside value, in series with the half-cell conductance.
+    // inside value. The finite-permeability exchange is in series with the
+    // half-cell conductance; the fixed-concentration wall already entered the
+    // Laplacian through the ghost, so only its boundary ledger is accumulated.
     if (x == 0) {
         let conductance = unpack(params.conductance);
-        let permeability = unpack(params.permeability);
         let outside = unpack(params.wall_value);
-        let face = ds_div(
-            ds_add(ds_mul(conductance, old), ds_mul(permeability, outside), one),
-            ds_add(conductance, permeability, one),
-            one,
-        );
-        let flux = ds_mul(permeability, ds_sub(outside, face, one));
-        let exchanged = ds_mul(flux, unpack(params.wall_time_area));
-        value = ds_add(value, ds_div(exchanged, unpack(params.volume), one), one);
-        if (exchanged.hi + exchanged.lo >= 0.0) {
-            wall_in[u32(y)] = pack(ds_add(unpack(wall_in[u32(y)]), exchanged, one));
+        if (params.dirichlet != 0u) {
+            let exchanged = ds_mul(
+                ds_mul(conductance, ds_sub(outside, old, one)),
+                unpack(params.wall_time_area),
+            );
+            record_wall_exchange(y, exchanged, one);
         } else {
-            wall_out[u32(y)] = pack(ds_add(unpack(wall_out[u32(y)]), ds_neg(exchanged), one));
+            let permeability = unpack(params.permeability);
+            let face = ds_div(
+                ds_add(ds_mul(conductance, old), ds_mul(permeability, outside), one),
+                ds_add(conductance, permeability, one),
+                one,
+            );
+            let flux = ds_mul(permeability, ds_sub(outside, face, one));
+            let exchanged = ds_mul(flux, unpack(params.wall_time_area));
+            value = ds_add(value, ds_div(exchanged, unpack(params.volume), one), one);
+            record_wall_exchange(y, exchanged, one);
         }
     }
 

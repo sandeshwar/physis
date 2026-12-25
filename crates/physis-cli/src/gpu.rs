@@ -99,8 +99,8 @@ fn device_diffusion_min_cells() -> usize {
 
 /// Whether a reaction run on `config` should put diffusion on the device.
 ///
-/// The fixed-concentration limit (`p -> infinity`) needs a Dirichlet face the
-/// device transport kernel does not implement, so that case stays on the host.
+/// Both finite-permeability walls and the fixed-concentration (`p → ∞`)
+/// Dirichlet wall run on the device.
 pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
     let mobile_species = config
         .species_fields
@@ -109,7 +109,6 @@ pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
         .count();
     config.network.reactions().len() == 1
         && mobile_species == 1
-        && config.permeability.is_finite()
         && config.grid.nx() * config.grid.ny() >= device_diffusion_min_cells()
 }
 
@@ -127,13 +126,14 @@ pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
         "multiple reactions or diffusing species keep the reaction diffusion step on the CPU \
          backend; the device kernel transports a single diffusing species"
             .to_owned()
-    } else if !config.permeability.is_finite() {
-        "the fixed-concentration vessel wall needs a Dirichlet diffusion step the device kernel \
-         does not implement; the reaction solve runs on the CPU backend"
-            .to_owned()
     } else if cells >= threshold {
+        let wall = if config.permeability.is_finite() {
+            "capillary wall exchange"
+        } else {
+            "fixed-concentration vessel wall"
+        };
         format!(
-            "the reaction diffusion step, capillary wall exchange and Michaelis–Menten uptake \
+            "the reaction diffusion step, {wall} and Michaelis–Menten uptake \
              run on the device ({cells} cells, at or above the {threshold} cell threshold); \
              the host reads the field back only at census"
         )
@@ -1464,7 +1464,8 @@ fn execute_coupled_3d_free(
 /// the device by at most `step_cap` steps.
 ///
 /// Each step is one double-single pointwise dispatch ([`ReactionSolver`]):
-/// explicit-Euler diffusion with clamped Neumann walls, the capillary wall
+/// explicit-Euler diffusion with clamped Neumann walls (or a Dirichlet ghost on
+/// the `x = 0` face for a fixed-concentration wall), the capillary wall
 /// exchange on the `x = 0` column using the pre-diffusion value, and the
 /// implicit Michaelis–Menten uptake in the reaction region, with product
 /// species advanced by the same extent. Consumption and the wall-channel

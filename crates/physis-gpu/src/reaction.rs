@@ -10,6 +10,11 @@
 //! wall-channel totals on the device too, so a step takes no host readback
 //! until the next census.
 //!
+//! A fixed-concentration wall (`p → ∞`, `permeability = f64::INFINITY`) uses
+//! the Dirichlet ghost on the `x = 0` face, `2 * wall - interior`, exactly as
+//! the host `Bc::Dirichlet` does; its boundary diffusive flux is accumulated
+//! into the same wall-channel totals.
+//!
 //! The operator split matches the CPU reference exactly: the wall exchange
 //! reads the pre-diffusion value (`old`), the uptake starts from the post-wall
 //! value, and the implicit root is the positive solution of
@@ -52,7 +57,8 @@ pub struct ReactionModel {
     pub diffusivity: f64,
     /// Fixed concentration held at the vessel wall, `mol/m³`.
     pub wall_value: f64,
-    /// Finite capillary-wall permeability, `m/s`.
+    /// Capillary-wall permeability, `m/s`. `f64::INFINITY` selects the
+    /// fixed-concentration (Dirichlet) wall.
     pub permeability: f64,
     /// Half-saturation concentration, `mol/m³`.
     pub km: f64,
@@ -116,9 +122,11 @@ impl<'a> ReactionSolver<'a> {
                 "diffusivity must be non-negative and finite".to_owned(),
             ));
         }
-        if !(model.permeability.is_finite() && model.permeability >= 0.0) {
+        if model.permeability.is_nan() || model.permeability < 0.0 {
             return Err(GpuError::InvalidConfig(
-                "wall permeability must be finite and non-negative".to_owned(),
+                "wall permeability must be non-negative (finite, or infinite for a \
+                 fixed-concentration wall)"
+                    .to_owned(),
             ));
         }
         if !(model.wall_value.is_finite() && model.wall_value >= 0.0) {
@@ -415,6 +423,12 @@ impl<'a> ReactionSolver<'a> {
         let four_km = 4.0 * self.model.km;
         let a_base = self.model.km + dt * self.model.stoichiometry * self.model.vmax;
         let volume = dx * dy;
+        let dirichlet = !self.model.permeability.is_finite();
+        let permeability = if dirichlet {
+            0.0
+        } else {
+            self.model.permeability
+        };
         let mut data = [0_u8; PARAMS_BYTES as usize];
         data[0..4].copy_from_slice(&self.grid.width().to_le_bytes());
         data[4..8].copy_from_slice(&self.grid.height().to_le_bytes());
@@ -425,13 +439,14 @@ impl<'a> ReactionSolver<'a> {
         put_ds(&mut data, 40, alpha_y);
         put_ds(&mut data, 48, wall_time_area);
         put_ds(&mut data, 56, conductance);
-        put_ds(&mut data, 64, self.model.permeability);
+        put_ds(&mut data, 64, permeability);
         put_ds(&mut data, 72, self.model.wall_value);
         put_ds(&mut data, 80, four_km);
         put_ds(&mut data, 88, a_base);
         put_ds(&mut data, 96, self.model.stoichiometry);
         put_ds(&mut data, 104, volume);
         data[112..116].copy_from_slice(&self.product_count.to_le_bytes());
+        data[116..120].copy_from_slice(&u32::from(dirichlet).to_le_bytes());
         self.device.queue().write_buffer(&self.params, 0, &data);
     }
 
