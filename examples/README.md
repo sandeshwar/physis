@@ -78,8 +78,8 @@ water mean temperature: 293.1517366517634 K
 The same coupled run with `--backend gpu` puts the thermal step on the Metal
 device. At 80×80 the grid is below the 65,536-cell threshold, so momentum
 prediction and the pressure projection stay on the host and the run prints a
-note; from 256×256 the pressure projection moves to the device. Its stable GPU
-lines are:
+note; from 256×256 momentum prediction, Brinkman penalization and the pressure
+projection move to the device. Its stable GPU lines are:
 
 <!-- examples-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
@@ -95,10 +95,10 @@ sphere mean temperature: 598.9964179535209 K
 water mean temperature: 293.1517366517635 K
 ```
 
-The 80×80 example stays on the host projection, where the device solve is
-dispatch-bound and 2.3× slower. Measured end to end in release against the
-mixed path (device thermal step, host projection), the device projection is
-4.5× faster at 256² and 25.8× faster at 512².
+The 80×80 example stays on the host prediction and projection, where the
+device solve is dispatch-bound and 2.3× slower. Measured end to end in release
+against the mixed path (device thermal step, host prediction and projection),
+the device path is 5.4× faster at 256² and 47× faster at 512².
 
 The reaction–diffusion run:
 
@@ -420,14 +420,15 @@ exit: 2
 The limits behind this split — body motion released only by a declared body
 `gravity`, 3D conduction without momentum on the default grid (an explicit
 `--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
-thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
-the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
-and advection–diffusion), tiled and adaptive execution for the 2D and 3D
-conduction paths (`--tiles` and `--amr` reject coupled and reaction modules),
-the CPU-only spatial 3D reaction solver, and the limits of the MPM path (one
-`SoftBody<Material>` box, optional fluid coupling via `fluid: <material>`, J2
-plasticity or scalar damage selected by body properties but not both, and grips
-on one axis) — are listed in
+thermal steps (and, at ≥ 65,536 cells, the coupled 2D momentum prediction,
+Brinkman penalization, pressure projection and the reaction diffusion step,
+and at ≥ 32,768 cells the coupled 3D projection and advection–diffusion),
+tiled and adaptive execution for the 2D and 3D conduction paths (`--tiles` and
+`--amr` reject coupled and reaction modules), the CPU-only spatial 3D reaction
+solver, and the limits of the MPM path (one
+`SoftBody<Material>` box, optional fluid coupling via `fluid: <material>` on an
+elastic body, J2 plasticity or scalar damage selected by body properties but
+not both, and grips on one axis) — are listed in
 [Runtime limits](../docs/language-reference.md#not-yet-implemented).
 
 ## Embedding example

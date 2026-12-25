@@ -79,15 +79,17 @@ exit code 3 when no adapter exists). The hot-sphere module declares a momentum
 law, so `physis run` lowers it to the coupled flow path. With an adapter
 present, `auto` and `gpu` run the thermal step of that coupled solve on the
 device: the report says `backend: gpu (metal)` and agrees with the CPU
-reference to round-off. The coupled run also puts the pressure projection on
-the device once the grid reaches 65,536 cells (256×256); below that it keeps
-the projection on the host and prints a note, because the device solve is
-dispatch-bound and 2.3× slower at 80×80. Measured end to end in release
+reference to round-off. The coupled run also puts the momentum prediction, Brinkman penalization and
+pressure projection on the device once the grid reaches 65,536 cells
+(256×256); below that it keeps them on the host and prints a note, because the
+device solve is dispatch-bound and 2.3× slower at 80×80. Measured end to end
+in release
 (`--steps 2`, best of three), the GPU backend is 5.3× faster than the CPU at
 256² (0.17 s against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s);
-against the mixed path (device thermal step, host projection) the device
-projection is 5.4× faster at 256² (0.93 s) and 47× faster at 512² (13.3 s).
-Momentum prediction and Brinkman penalization stay on the host either way. The
+against the mixed path (device thermal step, host prediction and projection)
+the device path is 5.4× faster at 256² (0.93 s) and 47× faster at 512²
+(13.3 s). Momentum prediction and Brinkman penalization stay on the host in the
+3D path. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
 laws and no momentum law) and for the 3D conduction path. The reaction path
 puts its diffusion step on the device at 65,536 cells or more. A 3D coupled
@@ -225,9 +227,9 @@ water mean temperature: 293.1517366517635 K
   argument), or states a solver choice. The momentum, buoyancy, no-slip and
   operator-split notes are there to state what *is* integrated, because those
   were notes-only in earlier revisions; the projection note states whether the
-  coupled run used the device projection or kept the host solve (the 80×80 grid
-  is below the 65,536-cell threshold). Notes are advisory and do not change the
-  exit status.
+  coupled run used the device path (momentum prediction and projection move
+  together) or kept the host solves (the 80×80 grid is below the 65,536-cell
+  threshold). Notes are advisory and do not change the exit status.
 
 For machine-readable output, add `--json`. To stop early, add `--steps 1`; the
 report then shows `steps: 1` and a shorter simulated time. To override the grid
@@ -338,7 +340,8 @@ water mean temperature: 293.15009736380557 K
 The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`
 exits `2`: its `SoftVolume3D` tissue domain is outside the lowering subset.
 (`surrogate` solve clauses are accepted now and fall back to the FVM
-reference when the problem leaves the learned operator's regime.)
+reference when the problem leaves the learned operator's diffusion or periodic
+advection regime.)
 
 ### Run the 3D coupled flow with an explicit grid
 
@@ -531,6 +534,21 @@ and reaction modules exit `2` and print one `error:` line naming the lowering
 that was refused; `--tiles` also requires two brick counts in 2D (three in 3D)
 and a decomposition that divides the grid evenly. The exact rejection lines are
 pinned in the [architecture page](architecture.md#the-tiled-conduction-run).
+
+### Run the upscaled conduction comparison
+
+```sh
+./target/debug/physis run examples/conduction_2d.phys --upscale 8
+```
+
+On the 2D conduction path, `--upscale K` groups the conductivity field into
+K×K blocks, solves the steady coarse problem with the periodic effective
+tensors from `physis-scale`, checks each tensor against its arithmetic/harmonic
+bounds, and compares the coarse field with the dense fine reference. Coarse
+cells whose macro gradient exceeds `--zoom-threshold` (default 1.0) are zoomed
+on the true `k(x)` and reported separately. The report uses
+`backend: cpu (upscale)`; `--json` emits the same figures. Other lowerings
+reject the flag with exit code `2`.
 
 ### Run the soft-body example
 

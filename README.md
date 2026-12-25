@@ -19,9 +19,10 @@ three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
 the coupled and reaction lowerings reject both flags. The thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
-coupled path. A 2D coupled run also puts the pressure projection on the device
-when the grid has at least 65,536 cells (256×256). Below that threshold the
-projection stays on the host and the run prints a note. The 3D coupled path
+coupled path. A 2D coupled run also puts the momentum prediction, Brinkman
+penalization and pressure projection on the device
+when the grid has at least 65,536 cells (256×256). Below that threshold they
+stay on the host and the run prints a note. The 3D coupled path
 uses the device pressure projection and coupled thermal advection–diffusion at
 32,768 cells or more (32³) and stays on the host below with a note. A
 reaction–diffusion run puts its diffusion step, capillary wall exchange,
@@ -29,9 +30,9 @@ Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more and keeps them on the host below with a note; the field is read
 back only at census.
 The 3D tissue module instead runs on the spatial 3D compartment solver (SSA),
-which is CPU-only. Momentum prediction and Brinkman penalization remain host
-steps either way. Only the 3D `SoftVolume3D` example (`capillary_o2.phys`)
-checks without being lowered.
+which is CPU-only. Momentum prediction and Brinkman penalization stay on the
+host in the 3D coupled path. Only the 3D `SoftVolume3D` example
+(`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
@@ -62,10 +63,10 @@ checks without being lowered.
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
-  projection runs on the device: measured end to end in release (`--steps 2`,
+  momentum prediction and projection run on the device: measured end to end in release (`--steps 2`,
   best of three), the GPU backend is 5.3× faster than the CPU at 256² (0.17 s
   against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s). Against the
-  mixed path (device thermal step, host projection) the device projection is
+  mixed path (device thermal step, host prediction and projection) the device path is
   5.4× faster at 256² (0.93 s) and 47× faster at 512² (13.3 s). The earlier
   4.5×/25.8× predated the 2D coarse-grid V-cycle. The GPU report's stable lines
   are pinned below.
@@ -161,6 +162,12 @@ water mean temperature: 293.15009736380557 K
   of `1.553410460575873e-15`. `--amr-max-level N` raises the split limit.
   Adaptive bricks are a resolvability demonstration, not a speedup; `--amr`
   rejects the coupled and reaction lowerings with exit code `2`.
+- `physis run examples/conduction_2d.phys --upscale 8` runs the steady 2D
+  conduction comparison through `physis-scale`: the K×K effective tensors are
+  checked against their arithmetic/harmonic bounds, coarse cells above
+  `--zoom-threshold` are zoomed, and the report (`backend: cpu (upscale)`)
+  compares both fields with the dense fine reference. Other lowerings reject
+  the flag with exit code `2`.
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
   block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
@@ -201,8 +208,9 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **875 tests** (841 library/integration plus 34
-  doctests; one ignored cylinder refinement). `cargo fmt --all --check` and
+- `cargo test --workspace` passes **922 tests** (888 library/integration plus 34
+  doctests; one ignored cylinder refinement), with every non-ignored test
+  passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records the clean-checkout
@@ -214,8 +222,9 @@ water mean temperature: 293.15009736380557 K
   `physis run`; declaring `fluid: <material>` on the body couples it two-way to
   a 3D incompressible flow. `physis-surrogate` implements one
   conservation-bounded learned coarse step
-  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and is not reachable from
-  `physis run`.
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a 2D
+  `surrogate` solve clause inside its pure-diffusion or periodic-advection
+  regime.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
@@ -350,13 +359,14 @@ are advisory notes;
 `refine` is reported as advisory while the explicit `--amr` driver is what
 steps the adaptive brick path. The GPU runs the thermal step for the 2D
 conduction-only and coupled paths, for the 3D conduction path, and for the 3D
-coupled path at 32,768 cells or more; a coupled 2D GPU run also projects
-pressure on the device at 65,536 cells or more and keeps it on the host below,
-saying which in a note. A 2D reaction run puts its diffusion step, capillary wall exchange,
+coupled path at 32,768 cells or more; a coupled 2D GPU run also puts momentum
+prediction, Brinkman penalization and pressure projection on the device at
+65,536 cells or more and keeps them on the host below, saying so in a note. A
+2D reaction run puts its diffusion step, capillary wall exchange,
 Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more, keeps them on the host below with a note, and reads the field
-back only at census. Momentum prediction
-and Brinkman penalization stay on the host. The 3D coupled path puts its
+back only at census. Momentum prediction and Brinkman penalization stay on
+the host in 3D. The 3D coupled path puts its
 projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps it on the host below with a note; the 3D
 spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
@@ -364,7 +374,9 @@ spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
 brick decomposition; coupled and reaction runs are rejected with status `2`
 and a message naming the lowering. Inflow/outflow boundary conditions and MPM
 resampling remain library-level: the CLI lowers no-slip flow domains and does
-not expose resampling. The 3D momentum operator uses the TVD-limited
+not expose resampling. `--upscale K` (with `--zoom-threshold`) runs the steady
+2D conduction comparison through `physis-scale`; 3D and unsteady upscaling stay
+library-level. The 3D momentum operator uses the TVD-limited
 second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
@@ -409,7 +421,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D and 3D, dense, tiled or adaptive), coupled incompressible flow in 2D and 3D, multigrid-preconditioned 3D pressure, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA in 2D and 3D with permeable walls, spatial 3D tau-leaping, 1D reaction–diffusion bridge; supplies the 2D tissue network and the 3D spatial solver for `physis run` |
 | `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D) |
