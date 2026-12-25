@@ -1,6 +1,6 @@
 # Physis examples
 
-Six complete `.phys` programs, plus a C embedding example. Five programs run
+Seven complete `.phys` programs, plus a C embedding example. Six programs run
 end to end through `physis run`; the 3D `SoftVolume3D` program and the
 embedding example only check.
 
@@ -9,9 +9,10 @@ embedding example only check.
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU/GPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
-| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU) | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
-| `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense or `--tiles`) | a momentum-free thermal module, the same fluid-solid couple, and a brick-decomposition run at `--tiles 4 4` |
+| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU); coupled 3D with an explicit `--grid` | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
+| `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense, `--tiles` or `--amr`) | a momentum-free thermal module, the same fluid-solid couple, and a tiled or adaptive brick run |
 | `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
+| `tissue_oxygen_3d.phys` | Example B, 3D | 3D spatial reaction path (CPU) | a `Volume3D` tissue slab, a `Volume3D` vessel, a Michaelis–Menten reaction, and a permeable capillary wall on the spatial 3D solver |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -31,6 +32,8 @@ $ cargo run --quiet -p physis-cli -- check examples/conduction_2d.phys
 ok: 10 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_block_2d.phys
 ok: 4 items
+$ cargo run --quiet -p physis-cli -- check examples/tissue_oxygen_3d.phys
+ok: 9 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -134,13 +137,17 @@ sphere mean temperature: 598.3089873403553 K
 water mean temperature: 293.15009736380546 K
 ```
 
-The 3D path is conduction only on the 80×80×80 grid: momentum, buoyancy and
-advection are notes, and the body stays at its initial position. With
-`--backend gpu` the 3D thermal step runs on the Metal device (`backend: gpu
-(metal)`), agrees with the CPU sphere mean to `4.8e-15` relative, and keeps the
-relative energy drift at `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for
-the CPU (release). A 3D coupled flow run uses the device projection and thermal diffusion at
-32,768 cells or more.
+The 3D path is conduction only on the default 80×80×80 grid: momentum,
+buoyancy and advection are notes, and the body stays at its initial position.
+An explicit `--grid` runs the coupled 3D solve; at `--grid 32` (32,768 cells)
+the run takes 32 steps and reaches 599.5167872704037 K in the sphere and
+293.15005434316896 K in the water with zero drift, and a gravity-declared body
+translates and rotates through the grid. With `--backend gpu` the 3D thermal
+step runs on the Metal device (`backend: gpu (metal)`), agrees with the CPU
+sphere mean to `4.8e-15` relative, and keeps the relative energy drift at
+`3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for the CPU (release). A 3D
+coupled flow run uses the device projection and thermal diffusion at 32,768
+cells or more and stays on the host below with a note.
 
 The stable GPU lines:
 
@@ -158,6 +165,41 @@ energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
 sphere mean temperature: 598.3089873403524 K
 water mean temperature: 293.15009736380557 K
 ```
+
+The 3D tissue example:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/tissue_oxygen_3d.phys --backend cpu
+```
+
+A `Volume3D` reaction module lowers to the spatial 3D compartment SSA solver;
+`--spatial` selects the same solver explicitly. Its stable lines are:
+
+<!-- examples-3d-tissue-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
+backend: cpu (spatial 3D)
+spatial solver: spatial3d continuum bridge (threshold 1 molecule)
+steps: 202
+simulated seconds: 5.0000000000001386
+max CFL: 0.1
+steady-state warm-up steps: 555
+O2 molecules before: 33068903301
+O2 inflow through wall: 22326835493 molecules
+O2 outflow through wall: 0 molecules
+O2 consumed by respiration: 20665379430 molecules
+O2 molecules after: 34730359364
+O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
+O2 wall flux: 1.1678493513484398e-7 mol/(m² s)
+min tissue O2: 0.00017263264164914374 mol/m³
+mean tissue O2: 0.0017649362896744352 mol/m³
+diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
+```
+
+The oxygen ledger closes in whole molecules, and the measured diffusion length
+is 2.99% from the analytic value. The spatial 3D solver has no GPU path:
+`--backend gpu` prints a note and stays on the CPU.
 
 The tiled 2D conduction run:
 
@@ -187,6 +229,36 @@ the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
 `--tiles` with exit code `2` and an `error:` line naming the lowering; see the
 exact messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
+
+The adaptive 2D conduction run:
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/conduction_2d.phys --amr
+```
+
+`--amr` steps the same 128×128 grid on an adaptive brick decomposition;
+`--amr-max-level N` sets the split limit. Its stable lines are:
+
+<!-- examples-amr-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu (amr)
+steps: 3
+simulated seconds: 5.0
+mass drift: 0.0 (relative 0.0)
+temperature integral drift: 7.450580596923828e-9 (relative 1.546108179736618e-15)
+energy drift: 0.03125 (relative 1.553410460575873e-15)
+amr bricks: 268 (16 x 16 base bricks, up to level 1)
+amr splits: 4
+amr merges: 0
+amr cells per level: [16128, 1024]
+amr register residual: 0.0 (relative 0.0)
+amr register traffic: 0.0 (peak pending 0.0)
+```
+
+Like tiling, the adaptive driver covers only the 2D conduction lowering and
+rejects coupled, 3D and reaction modules with exit code `2`.
 
 The reaction report has no `backend:` line on the host path. A `--backend gpu`
 request below 65,536 cells adds a note saying diffusion stays on the host; at
@@ -241,11 +313,13 @@ exit: 2
 ```
 
 The limits behind this split — body motion released only by a declared body
-`gravity`, 3D conduction without momentum on the default grid, the GPU running
-the 2D and 3D conduction thermal steps (and, at ≥ 65,536 cells, the coupled 2D
-pressure projection and the reaction diffusion step; 3D coupled flow stays on
-the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
-coupled, 3D and reaction modules), and the limits of the MPM path (one
+`gravity`, 3D conduction without momentum on the default grid (an explicit
+`--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
+thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
+the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
+and diffusion), tiled and adaptive execution for the 2D conduction path only
+(`--tiles` and `--amr` reject coupled, 3D and reaction modules), the CPU-only
+spatial 3D reaction solver, and the limits of the MPM path (one
 `SoftBody<Material>` box, no fluid coupling, no damage integration) — are
 listed in [Runtime limits](../docs/language-reference.md#runtime-limits).
 

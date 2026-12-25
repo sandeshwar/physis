@@ -46,6 +46,8 @@ $ ./target/debug/physis check examples/conduction_2d.phys
 ok: 10 items
 $ ./target/debug/physis check examples/soft_block_2d.phys
 ok: 4 items
+$ ./target/debug/physis check examples/tissue_oxygen_3d.phys
+ok: 9 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -309,8 +311,130 @@ water mean temperature: 293.15009736380557 K
 ```
 
 The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`
-exits `2`: its `SoftVolume3D` tissue domain and `surrogate` solve clause are
-outside the lowering subset.
+exits `2`: its `SoftVolume3D` tissue domain is outside the lowering subset.
+(`surrogate` solve clauses are accepted now and fall back to the FVM
+reference when the problem leaves the learned operator's regime.)
+
+### Run the 3D coupled flow with an explicit grid
+
+```sh
+./target/debug/physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu
+```
+
+The default 80×80×80 grid is above the coupled solver's 64,000-cell budget, so
+the module takes the conduction-only path. An explicit `--grid` selects the
+coupled 3D solve; at `--grid 32` (32,768 cells, the device threshold) the run
+takes 32 steps and reaches 599.5167872704037 K in the sphere and
+293.15005434316896 K in the water with zero drift. The body is held because it
+declares no `gravity`; a body that declares `gravity` translates and rotates
+through the grid. Its stable lines are:
+
+<!-- quickstart-3d-coupled-run-output: docs_snippets.rs compares these lines -->
+
+```text
+grid: 32 x 32 x 32 cells (0.0625 m per cell)
+backend: cpu
+steps: 32
+simulated seconds: 5.0
+max CFL: 0.002103260271109038
+pressure CG iterations per step: mean 9.84375, max 11
+body centre: (1.0, 1.0, 1.8) m (held; declare `gravity` to release translation and rotation)
+body velocity: (0.0, 0.0, 0.0) m/s
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 599.5167872704037 K
+water mean temperature: 293.15005434316896 K
+```
+
+With `--backend gpu` the same 32³ run puts the pressure projection and thermal
+diffusion on the Metal device and keeps the staggered advection flux on the
+host:
+
+<!-- quickstart-3d-coupled-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
+
+```text
+note: the 3D coupled pressure projection runs on the device (32768 cells, at or above the 32768 cell threshold); the 3D thermal diffusion step runs on the device while the staggered advection flux stays on the host
+grid: 32 x 32 x 32 cells (0.0625 m per cell)
+backend: gpu (metal)
+steps: 32
+simulated seconds: 5.0
+pressure CG iterations per step: mean 9.75, max 12
+energy drift: 3.814697265625e-6 (relative 3.895032077081651e-16)
+sphere mean temperature: 599.5167872704023 K
+water mean temperature: 293.1500543431691 K
+```
+
+Below 32,768 cells the 3D coupled run stays on the host and prints a note.
+The CPU pressure solve is a geometric multigrid-preconditioned CG: at 64³ the
+coarse hierarchy cuts the iteration count from 563 to 16 (ADR 0006).
+
+### Run the 3D tissue example
+
+```sh
+./target/debug/physis run examples/tissue_oxygen_3d.phys --backend cpu
+```
+
+`examples/tissue_oxygen_3d.phys` is the seventh reference example. A
+`Volume3D` reaction module lowers to the spatial 3D compartment SSA solver;
+`--spatial` selects the path explicitly and rejects a 2D reaction module with
+exit code `2`. The spatial SSA has no GPU path, so `--backend gpu` prints a
+note and runs on the CPU. Its stable lines are:
+
+<!-- quickstart-3d-tissue-run-output: docs_snippets.rs compares these lines -->
+
+```text
+grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
+backend: cpu (spatial 3D)
+spatial solver: spatial3d continuum bridge (threshold 1 molecule)
+steps: 202
+simulated seconds: 5.0000000000001386
+max CFL: 0.1
+steady-state warm-up steps: 555
+O2 molecules before: 33068903301
+O2 inflow through wall: 22326835493 molecules
+O2 outflow through wall: 0 molecules
+O2 consumed by respiration: 20665379430 molecules
+O2 molecules after: 34730359364
+O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
+O2 wall flux: 1.1678493513484398e-7 mol/(m² s)
+min tissue O2: 0.00017263264164914374 mol/m³
+mean tissue O2: 0.0017649362896744352 mol/m³
+diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
+```
+
+The integer ledger closes exactly, and the measured diffusion length is 2.99%
+from the analytic `√(D·Km/Vmax)` length.
+
+### Run the adaptive conduction example
+
+```sh
+./target/debug/physis run examples/conduction_2d.phys --amr
+```
+
+`--amr` steps the 2D conduction path on an adaptive brick decomposition;
+`--amr-max-level N` sets the split limit. Its stable lines are:
+
+<!-- quickstart-amr-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu (amr)
+steps: 3
+simulated seconds: 5.0
+mass drift: 0.0 (relative 0.0)
+temperature integral drift: 7.450580596923828e-9 (relative 1.546108179736618e-15)
+energy drift: 0.03125 (relative 1.553410460575873e-15)
+amr bricks: 268 (16 x 16 base bricks, up to level 1)
+amr splits: 4
+amr merges: 0
+amr cells per level: [16128, 1024]
+amr register residual: 0.0 (relative 0.0)
+amr register traffic: 0.0 (peak pending 0.0)
+```
+
+Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
+and covers only the 2D conduction lowering; the coupled, 3D and reaction
+lowerings reject it with exit code `2`.
 
 ### Run the tiled conduction example
 
@@ -417,10 +541,10 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the six reference programs and the C
+- [Examples](../examples/README.md) for the seven reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the five lowered paths,
-  the tiled conduction mode and what is not wired yet.
+- [Architecture](architecture.md) for the crate map, the seven lowered paths,
+  the 3D parity map and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal
   step.

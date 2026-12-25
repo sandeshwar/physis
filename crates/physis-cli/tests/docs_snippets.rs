@@ -167,6 +167,7 @@ fn example_programs_check_clean() {
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
         "examples/soft_block_2d.phys",
+        "examples/tissue_oxygen_3d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -225,6 +226,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
         "examples/soft_block_2d.phys",
+        "examples/tissue_oxygen_3d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -298,6 +300,76 @@ fn quickstart_3d_run_report_matches_cli() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_lines_present(&actual, &expected, "docs/quickstart.md 3D run");
+
+    let expected = text_block_after(&quickstart, "<!-- quickstart-3d-coupled-run-output");
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_3d.phys",
+            "--grid",
+            "32",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D coupled run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/quickstart.md 3D coupled run");
+
+    let expected = text_block_after(&quickstart, "<!-- quickstart-3d-tissue-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D tissue run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/quickstart.md 3D tissue run");
+
+    let expected = text_block_after(&quickstart, "<!-- quickstart-amr-run-output");
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--amr",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "AMR run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/quickstart.md AMR run");
 }
 
 /// Every documented `check <path>` command must print the `ok:` line below it.
@@ -461,6 +533,50 @@ fn examples_readme_run_outputs_match_cli() {
         stderr.contains(error_line),
         "examples/README.md: documented error `{error_line}` is missing from:\n{stderr}"
     );
+
+    let expected = text_block_after(&readme, "<!-- examples-3d-tissue-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D tissue run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "examples/README.md 3D tissue run");
+
+    let expected = text_block_after(&readme, "<!-- examples-amr-run-output");
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--amr",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "AMR run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "examples/README.md AMR run");
 }
 
 /// The architecture page pins the coupled, reaction and 3D reports, and the
@@ -526,6 +642,76 @@ fn architecture_outputs_match_cli() {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_lines_present(&actual, &expected, "docs/architecture.md 3D run");
+
+    let expected = text_block_after(&page, "<!-- architecture-3d-coupled-run-output");
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_3d.phys",
+            "--grid",
+            "32",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D coupled run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/architecture.md 3D coupled run");
+
+    let expected = text_block_after(&page, "<!-- architecture-3d-tissue-run-output");
+    let output = Command::new(EXE)
+        .args(["run", "examples/tissue_oxygen_3d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D tissue run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/architecture.md 3D tissue run");
+
+    let expected = text_block_after(&page, "<!-- architecture-amr-run-output");
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/conduction_2d.phys",
+            "--amr",
+            "--backend",
+            "cpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "AMR run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_lines_present(&actual, &expected, "docs/architecture.md AMR run");
 
     let output = Command::new(EXE)
         .args(["run", "examples/capillary_o2.phys"])
@@ -646,6 +832,72 @@ fn documented_run_flags_match_cli() {
         String::from_utf8_lossy(&output.stdout).contains("grid: 32 x 32 cells"),
         "--grid 32 should override the reaction path's adaptive grid"
     );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/tissue_oxygen_2d.phys",
+            "--spatial",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--spatial must reject a 2D reaction module"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--spatial only supports the 3D spatial reaction solver"),
+        "--spatial should name the supported path"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/tissue_oxygen_3d.phys",
+            "--spatial",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D tissue example should run with --spatial:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("backend: cpu (spatial 3D)"),
+        "--spatial should report the spatial 3D backend"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_3d.phys",
+            "--amr",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--amr must reject a 3D thermal module"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--amr only supports the 2D conduction thermal path"),
+        "--amr should name the supported path"
+    );
 }
 
 /// The GPU coupled run's pinned lines in README, quickstart, examples and
@@ -739,6 +991,35 @@ fn gpu_3d_thermal_run_outputs_match_cli() {
         let expected = text_block_after(&root.join(path), marker);
         assert_lines_present(&actual, &expected, path);
     }
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            "examples/hot_sphere_3d.phys",
+            "--grid",
+            "32",
+            "--backend",
+            "gpu",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "3D coupled GPU run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+    let expected = text_block_after(
+        &root.join("docs/quickstart.md"),
+        "<!-- quickstart-3d-coupled-gpu-run-output",
+    );
+    assert_lines_present(&actual, &expected, "docs/quickstart.md 3D coupled GPU run");
 }
 
 /// The tiled conduction run's stable lines, pinned in the quickstart, the

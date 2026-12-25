@@ -85,21 +85,33 @@ run_cached checkcap "./target/debug/physis check examples/capillary_o2.phys"
 run_cached check3d "./target/debug/physis check examples/hot_sphere_3d.phys"
 run_cached checkconduction "./target/debug/physis check examples/conduction_2d.phys"
 run_cached checksoft "./target/debug/physis check examples/soft_block_2d.phys"
+run_cached checktissue3d "./target/debug/physis check examples/tissue_oxygen_3d.phys"
 
 run_cached cli2d "./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu"
 run_cached cli3d "./target/debug/physis run examples/hot_sphere_3d.phys --backend cpu"
 run_cached clitissue "./target/debug/physis run examples/tissue_oxygen_2d.phys --backend cpu"
+run_cached clitissue3d "./target/debug/physis run examples/tissue_oxygen_3d.phys --backend cpu"
+run_cached cli3dcoupled "./target/debug/physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu"
 run_cached tile2d "./target/debug/physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu"
+run_cached amr2d "./target/debug/physis run examples/conduction_2d.phys --amr --backend cpu"
 run_cached mpmcli "./target/debug/physis run examples/soft_block_2d.phys"
 
 run_cached mpm "cargo test --quiet -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture"
+run_cached mpmmat "cargo test --quiet -p physis-mpm --test material_3d -- --nocapture"
 run_cached scale "cargo test --quiet -p physis-scale --test coarse --test zoom --test upscale -- --nocapture"
+run_cached scale3d "cargo test --quiet -p physis-scale --test upscale3d --test zoom3d -- --nocapture"
 run_cached space "cargo test --quiet -p physis-space --test conservation --test hierarchy -- --nocapture"
+run_cached space3d "cargo test --quiet -p physis-space --test refine3d -- --nocapture"
 run_cached surrogate "cargo test --quiet -p physis-surrogate --test acceptance -- --nocapture"
+run_cached surr3d "cargo test --quiet -p physis-surrogate --test three_d -- --nocapture"
 run_cached io "cargo test --quiet -p physis-io --test export -- --nocapture"
 run_cached gpumetal "cargo test --quiet -p physis-gpu --test metal_stencil -- --nocapture"
 run_cached gputs "cargo test --quiet -p physis-gpu --test transport -- --nocapture"
 run_cached gpuds "cargo test --quiet -p physis-gpu --test ds_precision -- --nocapture"
+run_cached proj3dc "cargo test --quiet -p physis-gpu --test projection3d_coarse -- --nocapture"
+run_cached cavity "cargo test --quiet -p physis-discir --test flow_cavity -- --nocapture"
+run_cached flow3dp "cargo test --quiet -p physis-discir --test flow3d_pressure -- --nocapture"
+run_cached tau3d "cargo test --quiet -p physis-reaction --test spatial3d_tau -- --nocapture"
 run_cached gpu2d "cargo test --quiet -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture"
 
 # docs/benchmarks.md baselines (deterministic CPU metrics from xtask bench)
@@ -142,6 +154,34 @@ check_sed A09 cli3d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
 check_sed A10 clitissue 'grid: (31) x 31' 0 abs
 check_sed A11 clitissue 'penetration depth: ([-0-9.eE+]+)' 1e-9 rel
 check_sed A20 clitissue 'O2 wall flux: ([-0-9.eE+]+)' 1e-9 rel
+
+# 3D wave: 7th example, spatial 3D solver, 3D coupled, adaptive conduction
+check_sed R34 checktissue3d 'ok: ([0-9]+) items' 0 abs
+check_sed R35 clitissue3d 'grid: (16) x 8 x 8' 0 abs
+check_sed R36 clitissue3d '^steps: ([0-9]+)' 0 abs
+check_sed R37 clitissue3d 'steady-state warm-up steps: ([0-9]+)' 0 abs
+check_sed R38 clitissue3d 'O2 molecules before: ([0-9]+)' 0 abs
+check_sed R39 clitissue3d 'O2 inflow through wall: ([0-9]+) molecules' 0 abs
+check_sed R40 clitissue3d 'O2 consumed by respiration: ([0-9]+) molecules' 0 abs
+check_sed R41 clitissue3d 'O2 molecules after: ([0-9]+)' 0 abs
+check_sed R42 clitissue3d 'diffusion length: ([-0-9.eE+]+) m' 1e-9 rel
+check_sed A32 clitissue3d 'O2 wall flux: ([-0-9.eE+]+) mol' 1e-9 rel
+check_sed R43 cli3dcoupled 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R44 cli3dcoupled 'steps: ([0-9]+)' 0 abs
+check_sed R45 cli3dcoupled 'max CFL: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A33 amr2d 'amr bricks: ([0-9]+) \(' 0 abs
+check_sed A34 amr2d 'amr splits: ([0-9]+)' 0 abs
+check_sed A35 amr2d 'energy drift: [^ ]+ \(relative ([-0-9.eE+]+)\)' 1e-9 rel
+check_sed A30 cavity 'max absolute error: ([-0-9.eE+]+)' 1e-9 rel
+check_sed A31 cavity 'cavity Re=100 n=32: ([0-9]+) steps' 0 abs
+check_sed A28 flow3dp 'n=64.3: cold ([0-9]+)' 0 abs
+check_sed A29 proj3dc 'coarse ([0-9]+) iters' 0 abs
+check_sed M13 mpmmat 'first yield at τ_zz ([-0-9.eE+]+) Pa' 1e-9 rel
+check_sed M14 mpmmat 'dissipated ([-0-9.eE+]+) J vs G_c' 1e-9 rel
+check_sed S08 space3d 'refined: splits ([0-9]+) merges' 0 abs
+check_sed K14 tau3d 'tau mean O2=([0-9.]+)' 1e-9 rel
+check_sed P21 scale3d 'layered_x \(series along x\): rel err xx ([-0-9.eE+]+)' 1e-9 rel
+check_sed Q22 surr3d 'worst 3D held-out error over the sweep: ([-0-9.eE+]+)' 1e-9 rel
 
 # ADR 0013 MPM measurements
 check_sed M01 mpm 'worst relative error = ([-0-9.eE+]+)' 0.05 rel
