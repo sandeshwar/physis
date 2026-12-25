@@ -128,7 +128,8 @@ otherwise at the declaration header. They report:
   density rate balanced only by a source, a non-zero boundary term, or
   inconsistent named flux symbols;
 - reaction atom, molar-mass and charge imbalances;
-- `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
+- `couple` boundary dimensions, flux-continuity agreement with conserving laws,
+  and unknown `refine`/`surrogate` targets.
 
 Warnings are advisory and do not fail the command; errors do. Exit status is
 `0` for a clean check, `1` for syntax or semantic errors, and `2` for an I/O
@@ -1086,11 +1087,21 @@ force per area (`Vector<Pa>`). `physis run` applies a constant `traction`
 binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as a uniform
 surface force on the 2D body; a stress-derived expression such as
 `sigma · n_out` is typed but not integrated, and the Brinkman penalization
-traction stays the default. Because it reasons over declarations, it does not
-prove that the named boundaries touch or overlap geometrically, type `flux(…)`
-calls, read the orientation of an additive flux difference, or check a traction
-balance beyond that binding; the grammar has a single `traction` binding and no
-per-side traction equation.
+traction stays the default. For a flux-continuity equation it also
+cross-checks each flux side against the `conserves` laws over the coupled
+entities: the flux dimension must match the conserved flux dimension of the law
+on that side, and when the law's divergence names symbols (a material
+constitutive constant, a declared field, or a named flux such as `J`), the
+boundary flux's known symbols must be those of the divergence. A qualified body
+field such as `Sphere.T_s` and the field name `T_s` a law uses are treated as
+the same symbol. A `flux(…)` call has no checkable dimension or symbols, and a
+couple-local `let` alias used as the flux hides the symbols it aliases; both
+remain opaque and are not diagnosed. Because it reasons over declarations, it
+does not prove that the named boundaries touch or overlap geometrically, type
+`flux(…)` calls, prove that a boundary flux is the constitutive flux beyond
+this dimension and symbol agreement, read the orientation of an additive flux
+difference, or check a traction balance beyond that binding; the grammar has a
+single `traction` binding and no per-side traction equation.
 
 ### `solve`
 
@@ -1204,9 +1215,11 @@ cover.
   are diagnosed because the checker cannot prove their cancellation or
   constitutive equivalence. The `conserves` clause names a quantity, not a flux
   symbol, so the checker cannot prove that a divergence's flux is the
-  constitutive flux the author intended, that boundary fluxes match across
-  coupled domains, or that the whole equation is a conservative discretisation.
-  Multiple laws conserving the same quantity are checked independently.
+  constitutive flux the author intended or that the whole equation is a
+  conservative discretisation; a `couple`'s flux-continuity equation is
+  cross-checked against the conserving laws' flux dimensions and known symbols,
+  but opaque expressions and couple-local aliases remain unproven. Multiple laws
+  conserving the same quantity are checked independently.
 - **Constitutive frames.** Fields accept an explicit
   `[frame: eulerian|lagrangian]` attribute that must agree with the declaration
   site (top-level Eulerian, body and population fields Lagrangian). Material
@@ -1221,15 +1234,17 @@ cover.
   boundary whose declared domains/bodies match the coupled set (a surface
   naming an unrelated entity, omitting an entity the couple body references, or
   intersecting one entity with itself as `∂(A ∩ A)` is rejected), require
-  flux-continuity equations to match in sign and (when typeable) form, and
-  require a `traction` binding to be a `Vector<Pa>` force per area. The checker
-  cannot decide whether the declared domains/bodies actually touch or overlap
-  geometrically, what a `flux(…)` call carries (it remains opaque), the
-  orientation of an additive flux difference, or a traction balance beyond the
-  binding's own type; the grammar has a single `traction` binding and no
-  per-side traction equation. `physis run` integrates a constant `traction`
-  binding as a uniform surface force on the 2D body (the Brinkman penalty is
-  the default when the binding is absent or stress-derived).
+  flux-continuity equations to match in sign and (when typeable) form and to
+  agree in flux dimension and known constitutive symbols with the `conserves`
+  laws over the coupled entities, and require a `traction` binding to be a
+  `Vector<Pa>` force per area. The checker cannot decide whether the declared
+  domains/bodies actually touch or overlap geometrically, what a `flux(…)` call
+  carries (it remains opaque), whether a couple-local alias denotes the law's
+  flux, the orientation of an additive flux difference, or a traction balance
+  beyond the binding's own type; the grammar has a single `traction` binding
+  and no per-side traction equation. `physis run` integrates a constant
+  `traction` binding as a uniform surface force on the 2D body (the Brinkman
+  penalty is the default when the binding is absent or stress-derived).
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments

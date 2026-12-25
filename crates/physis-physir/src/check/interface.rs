@@ -4,16 +4,17 @@
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::Span;
 use physis_syntax::ast::{
-    Argument, BinOp, Couple, DomainSet, Expr, ExprKind, Solve, SolveClause, Stmt, StringPart,
+    Argument, BinOp, Couple, DomainSet, Expr, ExprKind, Law, Solve, SolveClause, Stmt, StringPart,
     TypeRef, UnaryOp,
 };
 use std::collections::BTreeSet;
 
 use crate::calculus::{Form, Scope, Statics, Term};
 use crate::check::balance::{check_assignment, check_domain_set, classify_translation};
+use crate::check::conservation::{BUILTIN_SYMBOLS, ConservedFlux, conserved_fluxes, term_symbols};
 use crate::check::world::{
-    World, domain_names, dotted_name, error, expressions_identifiers, restricted_variables,
-    statics_from_type_ref,
+    World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
+    restricted_variables, statics_from_type_ref,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -30,6 +31,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
     check_domain_set(world, &couple.name, &couple.on, &mut diagnostics);
     check_interface_surface(couple, &mut diagnostics);
     check_interface_entities(world, couple, &mut diagnostics);
+    let conservation_laws = coupled_conservation_laws(world, couple);
     let mut scope = world.scope.clone();
     for (name, statics) in &world.law_locals {
         scope.define(name.clone(), *statics);
@@ -78,6 +80,22 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     right.as_ref().ok(),
                     &mut diagnostics,
                 );
+                if is_flux_continuity(lhs, rhs, left.as_ref().ok(), right.as_ref().ok()) {
+                    for (expr, term) in [(lhs, left.as_ref().ok()), (rhs, right.as_ref().ok())] {
+                        if is_flux_expression(expr, term)
+                            && let Some(term) = term
+                        {
+                            check_flux_against_laws(
+                                &couple.name,
+                                &couple.surface,
+                                world,
+                                &conservation_laws,
+                                term,
+                                &mut diagnostics,
+                            );
+                        }
+                    }
+                }
             }
             Stmt::Assign { target, value, .. } => {
                 diagnostics.extend(check_assignment(&couple.name, &scope, target, value));
@@ -338,6 +356,17 @@ fn check_traction(
     }
 }
 
+/// Whether an equation is a flux-continuity statement: either side is written
+/// as a flux or carries the face form.
+fn is_flux_continuity(lhs: &Expr, rhs: &Expr, left: Option<&Term>, right: Option<&Term>) -> bool {
+    is_flux_expression(lhs, left) || is_flux_expression(rhs, right)
+}
+
+/// Whether one side of a flux-continuity equation is a flux.
+fn is_flux_expression(expr: &Expr, term: Option<&Term>) -> bool {
+    contains_flux_marker(expr) || term.is_some_and(|term| term.form() == Form::Face)
+}
+
 /// Recognises a flux-continuity equation and checks that both sides carry the
 /// same form and the same orientation sign.
 fn check_flux_continuity(
@@ -349,10 +378,7 @@ fn check_flux_continuity(
     right: Option<&Term>,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let is_flux = |expr: &Expr, term: Option<&Term>| {
-        contains_flux_marker(expr) || term.is_some_and(|term| term.form() == Form::Face)
-    };
-    if !is_flux(lhs, left) && !is_flux(rhs, right) {
+    if !is_flux_continuity(lhs, rhs, left, right) {
         return;
     }
     if let (Some(left_negated), Some(right_negated)) =
@@ -386,6 +412,186 @@ fn check_flux_continuity(
             ),
         ));
     }
+}
+
+/// A conserving law that applies to one of the couple's coupled entities.
+struct CoupledLaw<'a> {
+    law: &'a Law,
+    /// Domains and bodies the law is over, after removing `\` operands.
+    entities: BTreeSet<String>,
+    /// The conserved fluxes the law declares.
+    fluxes: Vec<ConservedFlux>,
+}
+
+/// Every conserving law whose domain set overlaps the couple's coupled
+/// entities.
+fn coupled_conservation_laws<'a>(world: &'a World, couple: &Couple) -> Vec<CoupledLaw<'a>> {
+    let coupled = domain_names(&couple.on);
+    world
+        .law_decls
+        .iter()
+        .filter_map(|law| {
+            if law.conserves.is_empty() {
+                return None;
+            }
+            let entities = law_entities(law);
+            if !entities.is_empty() && entities.is_disjoint(&coupled) {
+                return None;
+            }
+            let fluxes = conserved_fluxes(&world.scope, law);
+            if fluxes.is_empty() {
+                return None;
+            }
+            Some(CoupledLaw {
+                law,
+                entities,
+                fluxes,
+            })
+        })
+        .collect()
+}
+
+/// The entities a law is over: the names in its `over` set minus the removed
+/// operands of `\`.
+fn law_entities(law: &Law) -> BTreeSet<String> {
+    let Some(over) = &law.over else {
+        return BTreeSet::new();
+    };
+    let mut entities = domain_names(over);
+    for removed in removed_names(over) {
+        entities.remove(&removed);
+    }
+    entities
+}
+
+/// Cross-checks one flux side of a couple against the conserving laws on the
+/// side's domain: the flux dimension must match one of their conserved flux
+/// dimensions, and the symbols it uses must be the symbols of that divergence.
+fn check_flux_against_laws(
+    declaration: &str,
+    surface: &str,
+    world: &World,
+    laws: &[CoupledLaw<'_>],
+    term: &Term,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    if laws.is_empty() {
+        return;
+    }
+    let symbols = term_symbols(term);
+    let side_entities: BTreeSet<String> = symbols
+        .iter()
+        .filter_map(|name| world.fields.get(name))
+        .filter_map(|site| site.domain.clone())
+        .collect();
+    let relevant: Vec<&CoupledLaw<'_>> = laws
+        .iter()
+        .filter(|law| {
+            side_entities.is_empty()
+                || law.entities.is_empty()
+                || !law.entities.is_disjoint(&side_entities)
+        })
+        .collect();
+    if relevant.is_empty() {
+        return;
+    }
+
+    let found_dimension = term.dimension();
+    let mut matching = Vec::new();
+    for law in &relevant {
+        for flux in &law.fluxes {
+            if flux.dimension == found_dimension {
+                matching.push((*law, flux));
+            }
+        }
+    }
+    if matching.is_empty() {
+        if let Some(law) = relevant.first()
+            && let Some(flux) = law.fluxes.first()
+        {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::CoupleFluxMismatch {
+                    quantity: flux.quantity.clone(),
+                    law: law.law.name.clone(),
+                    expected: flux.dimension,
+                    found: found_dimension,
+                },
+                format!(
+                    "the boundary flux across `{surface}` carries `{found_dimension}`, but `conserves {}` in law `{}` declares a flux of `{}`",
+                    flux.quantity, law.law.name, flux.dimension
+                ),
+            ));
+        }
+        return;
+    }
+
+    let found_symbols = flux_symbols(world, &symbols);
+    let mut fallback = None;
+    for (law, flux) in &matching {
+        let expected = flux_symbols(world, &flux.symbols);
+        if expected.is_empty() || found_symbols.is_subset(&expected) {
+            return;
+        }
+        if fallback.is_none() {
+            fallback = Some((*law, *flux, expected));
+        }
+    }
+    if let Some((law, flux, expected)) = fallback {
+        let expected = display_symbols(&expected);
+        let found = display_symbols(&found_symbols);
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::CoupleFluxSymbolMismatch {
+                quantity: flux.quantity.clone(),
+                law: law.law.name.clone(),
+                expected: expected.clone(),
+                found: found.clone(),
+            },
+            format!(
+                "the boundary flux across `{surface}` uses `{found}`, but `conserves {}` in law `{}` uses `{expected}` in its divergence",
+                flux.quantity, law.law.name
+            ),
+        ));
+    }
+}
+
+/// The known constitutive symbols of a flux expression: declared fields,
+/// material bindings and law locals, with scope builtins removed and
+/// qualified body fields reduced to the field name the law uses. Couple-local
+/// `let` aliases are opaque and are not compared.
+fn flux_symbols(world: &World, symbols: &BTreeSet<String>) -> BTreeSet<String> {
+    symbols
+        .iter()
+        .filter(|name| is_constitutive_symbol(world, name))
+        .map(|name| {
+            if world
+                .fields
+                .get(name)
+                .is_some_and(|site| site.domain.is_some())
+                && let Some((_, field)) = name.rsplit_once('.')
+            {
+                field.to_string()
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+fn is_constitutive_symbol(world: &World, name: &str) -> bool {
+    if BUILTIN_SYMBOLS.contains(&name) {
+        return false;
+    }
+    if world.fields.contains_key(name) || world.law_locals.contains_key(name) {
+        return true;
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(owner, _)| world.materials.contains(owner))
+}
+
+fn display_symbols(symbols: &BTreeSet<String>) -> String {
+    symbols.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
 /// Whether an expression is written as a flux: a `flux(…)` call or a normal
