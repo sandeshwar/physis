@@ -250,9 +250,10 @@ end layers apart (on `load_axis`, defaulting to the longest extent) and needs
 one of those inelastic models.
 
 The path emits notes naming the material, the `Box2D` extrusion, the particle
-count and mass, the inelastic model when declared, the stability timestep, that
-the body is not coupled to a fluid solve, and that damage is off unless a
-damage declaration is integrated. Ignored laws and couples are counted in a
+count and mass, the inelastic model when declared, the stability timestep, the
+fluid coupling when `fluid` is declared (or that the body is not coupled to a
+fluid solve), and that damage is off unless a damage declaration is integrated.
+Ignored laws and couples are counted in a
 note. `--mpm` is an explicit opt-in but a `SoftBody` selects the path
 automatically; `--mpm` on a module without a `SoftBody` exits `2` naming the
 body it found.
@@ -530,7 +531,7 @@ continuum hybrid where counts are large so the integer ledger closes exactly.
 `--spatial` (or `--spatial-exact`) selects that exact hybrid explicitly;
 `--spatial-tau` instead keeps every cell stochastic and advances it with
 tau-leaping (`SpatialSsa3::run_tau` / `tau_step`), which the CLI reports as
-`spatial engine: tau-leaping`. The seventh example
+`spatial engine: tau-leaping`. The 3D tissue example
 `examples/tissue_oxygen_3d.phys` lowers to a 16×8×8 grid and its stable lines
 are:
 
@@ -619,8 +620,11 @@ mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
-The path has no fluid coupling; `physis-mpm`'s two-way `Flow3D` coupling remains
-a library API. Body properties select J2 plasticity or scalar tensile damage,
+The path has no fluid coupling unless the body declares `fluid: <material>`;
+with that property `lower_mpm` builds an `MpmFluid` from the named material's
+density and dynamic viscosity and `execute_mpm` steps `physis-mpm`'s two-way
+`Flow3D` coupling on the same grid. Body properties select J2 plasticity or
+scalar tensile damage,
 and the report carries the resulting plasticity or damage figures. There is no
 GPU path: `--backend gpu` prints
 `note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend`
@@ -646,6 +650,34 @@ peak mean von Mises stress: 1000.9836892719228 Pa
 mean plastic strain: 0.01967378397597389
 plastic dissipation: 0.014172125934581416 J
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
+
+The coupled example `examples/soft_block_fluid_3d.phys` declares
+`fluid: Water` on a `SoftBody<Rubber>` block in a 3D tank. The fluid material
+supplies `rho` and `mu`; the body volume sets the effective sphere radius
+`a = (3V/4π)^(1/3)` for the Stokes / Schiller–Naumann drag closure. The block
+settles under gravity while exchanging momentum with the 3D incompressible
+flow on a 20×20×24 grid. Its stable report lines are:
+
+<!-- architecture-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 20 x 20 x 24 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Rubber)
+particles: 64
+steps: 33
+simulated seconds: 0.10055915103630728
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.5000000000000009 m
+centre of mass height: 0.49956568817344343 m
+centre of mass velocity: (1.2577131879755613e-23, -0.004324081066295037, 2.27236137192695e-23) m/s
+mass drift: 1.3552527156068805e-20 (relative 1.6176895428196529e-15)
+fluid coupling: Water (rho 1000.0 kg/m^3, mu 0.5 Pa*s), effective radius 0.0010000049913297998 m
+terminal velocity: 0.0043237826568003936 m/s
+Stokes terminal velocity: 0.004360043524504466 m/s
+Reynolds number: 0.017295216952902464 (Schiller-Naumann factor 1.0092373294027985)
+Schiller-Naumann terminal velocity: 0.004320136996007131 m/s (relative error 0.08438762003685638%)
 ```
 
 ## Stage 4b: `physis-gpu` — thermal and reaction diffusion on Metal
@@ -1010,7 +1042,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 810 passed, 0 failed | `cargo test --workspace` (below) |
+| Workspace tests | 864 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1046,6 +1078,7 @@ steps one uniform grid.
 | 3D refine (octree) | 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× vs flat, 0.0 register residual | `physis-space` `refine3d` test |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
 | MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
+| Coupled MPM soft block result | 64 particles on a 20 × 20 × 24 grid, 33 steps, terminal velocity 0.0043237826568003936 m/s vs Schiller–Naumann 0.004320136996007131 m/s (0.084% error), relative mass drift 1.6176895428196529e-15 | `physis run examples/soft_block_fluid_3d.phys` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys --backend cpu` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Reaction diffusion threshold | 65,536 cells (256×256); 961 cells prints the host note | `DEVICE_DIFFUSION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run examples/tissue_oxygen_2d.phys --backend gpu` |
@@ -1065,7 +1098,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 810 failed 0
+passed 864 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

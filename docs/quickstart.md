@@ -50,6 +50,8 @@ $ ./target/debug/physis check examples/tissue_oxygen_3d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
 ok: 4 items
+$ ./target/debug/physis check examples/soft_block_fluid_3d.phys
+ok: 5 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -383,7 +385,7 @@ coarse hierarchy cuts the iteration count from 563 to 16 (ADR 0006).
 ./target/debug/physis run examples/tissue_oxygen_3d.phys --backend cpu
 ```
 
-`examples/tissue_oxygen_3d.phys` is the seventh reference example. A
+`examples/tissue_oxygen_3d.phys` is the 3D tissue reference example. A
 `Volume3D` reaction module lowers to the spatial 3D compartment SSA solver;
 `--spatial` (or `--spatial-exact`) selects the path explicitly and rejects a
 2D reaction module with exit code `2`. The spatial SSA has no GPU path, so
@@ -544,9 +546,10 @@ mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
-The MPM path is not coupled to a fluid solve, and damage stays off because this
-module declares no damage model. `--backend gpu` prints a note that there is no
-GPU path for MPM and keeps the solve on the CPU.
+The MPM path is not coupled to a fluid solve unless the body declares a
+`fluid: <material>` property, and damage stays off because this module declares
+no damage model. `--backend gpu` prints a note that there is no GPU path for
+MPM and keeps the solve on the CPU.
 
 ### Run the yielding soft-body example
 
@@ -581,6 +584,44 @@ The same body properties select the other inelastic model:
 `yield_stress` with `hardening` enables J2 plasticity; a body cannot declare
 both yet. `spacing` sets the material-point lattice, and the run stays on the
 CPU with no fluid coupling.
+
+### Run the coupled soft-body example
+
+```sh
+./target/debug/physis run examples/soft_block_fluid_3d.phys
+```
+
+`examples/soft_block_fluid_3d.phys` adds `fluid: Water` to a `SoftBody<Rubber>`
+block in a `Volume3D` tank. The referenced material supplies the fluid density
+and dynamic viscosity, and the body's volume sets the effective sphere radius
+for the Stokes / Schiller–Naumann drag closure. The block settles under gravity
+and exchanges momentum with a 3D incompressible flow on the same grid. Its
+stable lines are:
+
+<!-- quickstart-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 20 x 20 x 24 cells (0.05 m per cell)
+backend: cpu (mpm)
+body: Block (material Rubber)
+particles: 64
+steps: 33
+simulated seconds: 0.10055915103630728
+gravity: (0.0, -9.81, 0.0) m/s^2
+initial centre of mass height: 0.5000000000000009 m
+centre of mass height: 0.49956568817344343 m
+centre of mass velocity: (1.2577131879755613e-23, -0.004324081066295037, 2.27236137192695e-23) m/s
+mass drift: 1.3552527156068805e-20 (relative 1.6176895428196529e-15)
+fluid coupling: Water (rho 1000.0 kg/m^3, mu 0.5 Pa*s), effective radius 0.0010000049913297998 m
+terminal velocity: 0.0043237826568003936 m/s
+Stokes terminal velocity: 0.004360043524504466 m/s
+Reynolds number: 0.017295216952902464 (Schiller-Naumann factor 1.0092373294027985)
+Schiller-Naumann terminal velocity: 0.004320136996007131 m/s (relative error 0.08438762003685638%)
+```
+
+`fluid:` names a material with `rho` (or `rho0`) and `mu` (or `viscosity`).
+The coupled path is 3D and runs on the CPU with `backend: cpu (mpm)`; omitting
+`fluid` keeps the MPM solve uncoupled.
 
 ## 5. Write a minimal module that checks clean
 
@@ -617,7 +658,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the eight reference programs and the C
+- [Examples](../examples/README.md) for the nine reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the seven lowered paths,
   the 3D parity map and what is not wired yet.

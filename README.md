@@ -9,7 +9,7 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers six reference examples
+semantically checks a module, and `physis run` lowers eight reference examples
 onto the finite-volume, spatial-reaction and material-point solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
@@ -34,15 +34,16 @@ checks without being lowered.
 
 ## Status
 
-- `physis check` accepts all eight reference examples:
+- `physis check` accepts all nine reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
   `examples/hot_sphere_3d.phys` (`ok: 12 items`),
   `examples/conduction_2d.phys` (`ok: 10 items`),
   `examples/soft_block_2d.phys` (`ok: 4 items`),
-  `examples/tissue_oxygen_3d.phys` (`ok: 9 items`) and
-  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`). It checks names, units,
+  `examples/tissue_oxygen_3d.phys` (`ok: 9 items`),
+  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`) and
+  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -160,7 +161,8 @@ water mean temperature: 293.15009736380557 K
   seconds, the centre of mass falling from 0.25 m to 0.24987722237812182 m
   with velocity -0.0490595760974307 m/s, and a relative mass drift of
   1.1314374773249987e-15. A `SoftBody<Material>` box declaration selects this
-  path automatically. It is not coupled to a fluid solve, and damage stays off
+  path automatically. It is not coupled to a fluid solve unless the body
+  declares `fluid: <material>`, and damage stays off
   because this module declares no damage model; `--backend gpu` prints a note
   and stays on the CPU.
 - `physis run examples/soft_bar_yield_3d.phys` selects J2 plasticity from
@@ -171,6 +173,14 @@ water mean temperature: 293.15009736380557 K
   plastic dissipation 0.014172125934581416 J. A `fracture_strength` /
   `fracture_energy` pair selects scalar tensile damage instead; `spacing` and
   `load_axis` tune the lattice and the loading axis.
+- `physis run examples/soft_block_fluid_3d.phys` adds `fluid: Water` to a
+  `SoftBody<Rubber>` block in a `Volume3D` tank and couples it two-way to a 3D
+  incompressible flow: 64 material points on a 20×20×24 grid, 33 steps over
+  0.10055915103630728 simulated seconds, terminal velocity 0.0043237826568003936
+  m/s against the Schiller–Naumann reference 0.004320136996007131 m/s (relative
+  error 0.08438762003685638%) and a relative mass drift of
+  1.6176895428196529e-15. The referenced fluid material supplies `rho` and
+  `mu`; the body volume sets the effective sphere radius for the drag closure.
 - `capillary_o2.phys` checks but is outside the current run subset: it declares
   a 3D `SoftVolume3D` tissue domain, which `physis run` does not lower. Its
   `surrogate` solve clause is accepted; when a solve falls outside the learned
@@ -185,7 +195,7 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **810 tests** (776 library/integration plus 34
+- `cargo test --workspace` passes **864 tests** (830 library/integration plus 34
   doctests). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
@@ -195,8 +205,8 @@ water mean temperature: 293.15009736380557 K
   elasticity, quadratic B-spline transfer and scalar damage with fracture
   energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)). A
   `SoftBody<Material>` body declaration lowers to MPM particles and runs from
-  `physis run`; its two-way coupling to a 3D incompressible flow and damage
-  integration remain library-level. `physis-surrogate` implements one
+  `physis run`; declaring `fluid: <material>` on the body couples it two-way to
+  a 3D incompressible flow. `physis-surrogate` implements one
   conservation-bounded learned coarse step
   ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and is not reachable from
   `physis run`.
@@ -206,7 +216,9 @@ checkout to a checked module and a running simulation.
 
 ## What changed most recently
 
-2026-12-25: the coupled advection is now TVD-limited second-order upwind (a
+2026-12-25: `examples/soft_block_fluid_3d.phys` adds an MPM–fluid coupling
+example: a `fluid: Water` body property couples a settling `SoftBody<Rubber>`
+block two-way to the 3D incompressible flow. The coupled advection is now TVD-limited second-order upwind (a
 minmod slope limiter) in the 2D momentum and thermal operators, the 3D thermal
 operator and the CLI's 3D momentum operator (`flow_config_3d` selects
 `LimitedSecondOrderUpwind`, matching the 2D coupled path). Across the
@@ -292,11 +304,11 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   with tau-leaping;
 - a 3D material-point (MPM) path for one `SoftBody<Material>` with a `Box2D`
   or `Box3D` shape, material density `rho`/`rho0`, optional `E` and `nu`,
-  optional `gravity`, `vel` and `spacing`, and body-property J2 plasticity
-  (`yield_stress`, `hardening`), scalar tensile damage (`fracture_strength`,
-  `fracture_energy`) or tension grips (`grip_velocity`); the body is filled
-  with particles on a background lattice, with no fluid coupling and no
-  GPU path.
+  optional `gravity`, `vel`, `spacing` and `fluid` (two-way coupling to an
+  incompressible 3D flow with Schiller–Naumann drag), and body-property J2
+  plasticity (`yield_stress`, `hardening`), scalar tensile damage
+  (`fracture_strength`, `fracture_energy`) or tension grips (`grip_velocity`);
+  the body is filled with particles on a background lattice, with no GPU path.
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
 under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
@@ -338,7 +350,7 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the eight reference programs and the C
+- [Examples](examples/README.md): the nine reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
@@ -349,7 +361,7 @@ does not retain spans.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all eight example programs, and the documented check/run output
+documentation, all nine example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
