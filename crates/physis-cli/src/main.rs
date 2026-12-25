@@ -31,11 +31,18 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Command {
     /// Type-check a Physis module
-    Check { file: PathBuf },
+    Check {
+        /// Path to the Physis module to check
+        file: PathBuf,
+    },
     /// Reformat a Physis module
-    Fmt { file: PathBuf },
+    Fmt {
+        /// Path to the Physis module to reformat
+        file: PathBuf,
+    },
     /// Run the simulation described by a Physis module
     Run {
+        /// Path to the Physis module to run
         file: PathBuf,
         /// Stop after this many time steps instead of running the horizon
         #[arg(long)]
@@ -138,6 +145,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let spatial_flag = if *spatial_tau {
+                Some("--spatial-tau")
+            } else if *spatial_exact {
+                Some("--spatial-exact")
+            } else if *spatial {
+                Some("--spatial")
+            } else {
+                None
+            };
             run(
                 file,
                 RunOptions {
@@ -151,7 +167,7 @@ fn main() -> ExitCode {
                     zoom_threshold: *zoom_threshold,
                     zoom_runtime: *zoom_runtime,
                     mpm: *mpm,
-                    spatial: *spatial || *spatial_exact || *spatial_tau,
+                    spatial: spatial_flag,
                     spatial_engine: if *spatial_tau {
                         simulate::SpatialEngine::Tau
                     } else {
@@ -182,7 +198,7 @@ struct RunOptions {
     zoom_threshold: Option<f64>,
     zoom_runtime: bool,
     mpm: bool,
-    spatial: bool,
+    spatial: Option<&'static str>,
     spatial_engine: simulate::SpatialEngine,
     export: export::ExportOptions,
 }
@@ -245,15 +261,10 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             return 2;
         }
     };
-    for note in config.notes() {
-        eprintln!("note: {note}");
-    }
 
-    if spatial && !matches!(config, lower::Config::ReactionSpatial3D(_)) {
-        let selector = match spatial_engine {
-            simulate::SpatialEngine::Exact => "--spatial",
-            simulate::SpatialEngine::Tau => "--spatial-tau",
-        };
+    if let Some(selector) = spatial
+        && !matches!(config, lower::Config::ReactionSpatial3D(_))
+    {
         eprintln!(
             "error: {selector} only supports the 3D spatial reaction solver; this module lowers to {}",
             config_kind(&config)
@@ -269,11 +280,14 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         eprintln!("error: export flags are not supported with --tiles or --amr");
         return 2;
     }
+    if upscale.is_some() && export.requested() {
+        eprintln!("error: export flags are not supported with --upscale");
+        return 2;
+    }
+    for note in config.notes() {
+        eprintln!("note: {note}");
+    }
     if let Some(ratio) = upscale {
-        if export.requested() {
-            eprintln!("error: export flags are not supported with --upscale");
-            return 2;
-        }
         if zoom_runtime {
             return run_zoom_runtime(&config, ratio, zoom_threshold, steps, json, backend);
         }
