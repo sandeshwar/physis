@@ -58,7 +58,7 @@ law SolidThermal(m: Steel) over Sphere conserves energy {
 
 couple FluidSolid on S = ∂(Tank ∩ Sphere) {
     T|_S == Sphere.T_s|_S
-    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇Sphere.T_s · n_out)|_S
+    (-Water.Liquid.k * ∇T · n_out)|_S == (-Steel.Solid.k * ∇Sphere.T_s · n_out)|_S
     Sphere.ext_force += (0, 0)<N>
 }
 
