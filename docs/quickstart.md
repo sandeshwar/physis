@@ -298,7 +298,7 @@ in the 2D conduction path.
 With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
-the GPU run takes 0.093 s against 0.300 s for the CPU (release, 3.2×). A 3D
+the GPU run takes 0.089 s against 0.301 s for the CPU (release, 3.4×). A 3D
 *coupled flow* run uses the device momentum prediction, Brinkman penalization,
 pressure projection and coupled advection–diffusion at 32,768 cells or more and
 stays on the host below, with a note.
