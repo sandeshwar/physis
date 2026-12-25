@@ -72,10 +72,10 @@ with a byte `Span`. The four modules split the work:
 | `parser.rs` | Recursive-descent parser for the grammar in `docs/grammar.md` |
 | `format.rs` | Canonical printer used by `physis fmt` and the docs round-trip test |
 
-Two properties matter for everything downstream. The AST keeps names and
-structure but deliberately drops source spans, so semantic diagnostics name a
-declaration and quote the offending construct instead of pointing at a term.
-And the parser accepts more than the runtime executes: `capillary_o2.phys`
+Two properties matter for everything downstream. The AST keeps names, structure
+and declaration/statement source spans, so semantic diagnostics can point at the
+offending statement or declaration; `PartialEq` ignores spans so structural
+round-trips still compare the tree. And the parser accepts more than the runtime executes: `capillary_o2.phys`
 parses and checks (`ok: 8 items`) even though its `SoftVolume3D` domains are
 not runnable (its `surrogate` solve clause is accepted, with an FVM fallback
 for this geometry).

@@ -9,6 +9,24 @@ fn diagnostics(source: &str) -> Vec<CheckDiagnostic> {
     diagnose(&items)
 }
 
+fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(source.len());
+    let mut line = 1;
+    let mut column = 1;
+    for (index, ch) in source.char_indices() {
+        if index >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
 fn contains(source: &str, predicate: impl Fn(&DiagnosticKind) -> bool) -> bool {
     diagnostics(source)
         .iter()
@@ -675,4 +693,18 @@ law Bad over Tank { ∇ · (∇ × v) == 0<1/s> }
         kind,
         DiagnosticKind::DimensionMismatch { .. }
     )));
+}
+
+#[test]
+fn a_dimension_mismatch_carries_the_offending_statement_span() {
+    let source = "domain Tank : Volume3D<m>\nlaw Broken over Tank {\n    1<m> == 1<s>\n}\n";
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::DimensionMismatch { .. }))
+        .expect("the seeded mismatch is reported");
+    let span = diagnostic.diagnostic.span;
+    assert!(span.start < span.end, "span must not be empty");
+    assert_eq!(line_column(source, span.start), (3, 5));
+    assert_eq!(&source[span.start..span.end], "1<m> == 1<s>");
 }

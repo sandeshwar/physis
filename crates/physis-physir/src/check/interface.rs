@@ -24,6 +24,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
         scope.define(name.clone(), *statics);
     }
     for stmt in &couple.body {
+        let before = diagnostics.len();
         match stmt {
             Stmt::Let {
                 name, ty, value, ..
@@ -35,7 +36,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     scope.define(name.clone(), term.statics());
                 }
             }
-            Stmt::Equation { lhs, rhs } => {
+            Stmt::Equation { lhs, rhs, .. } => {
                 for base in restricted_variables([lhs, rhs]) {
                     check_boundary_variable(&scope, &couple.name, base, &mut diagnostics);
                 }
@@ -68,6 +69,9 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                 );
             }
             Stmt::Assign { .. } => {}
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            diagnostic.fill_span(stmt.span());
         }
     }
     diagnostics

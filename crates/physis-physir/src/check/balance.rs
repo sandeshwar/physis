@@ -516,7 +516,11 @@ pub(crate) fn check_body(
     let mut diagnostics = Vec::new();
     for member in members {
         if let Member::Field(field) = member {
+            let before = diagnostics.len();
             diagnostics.extend(check_field(world, declaration, field, Frame::Lagrangian));
+            for diagnostic in &mut diagnostics[before..] {
+                diagnostic.fill_span(field.span);
+            }
         }
     }
     diagnostics
@@ -548,8 +552,11 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
     let mut scope = world.scope.for_law(law);
     let mut equations = Vec::new();
     for stmt in &law.body {
+        let before = diagnostics.len();
         match stmt {
-            Stmt::Let { name, ty, value } => match scope.translate(value) {
+            Stmt::Let {
+                name, ty, value, ..
+            } => match scope.translate(value) {
                 Ok(term) => {
                     if let Some(ty) = ty {
                         check_annotation(&law.name, name, ty, &term, &mut diagnostics);
@@ -576,7 +583,7 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                 }
                 Err(found) => diagnostics.push(classify_translation(&law.name, found)),
             },
-            Stmt::Equation { lhs, rhs } => match (scope.translate(lhs), scope.translate(rhs)) {
+            Stmt::Equation { lhs, rhs, .. } => match (scope.translate(lhs), scope.translate(rhs)) {
                 (Ok(lhs), Ok(rhs)) => {
                     if lhs.dimension() != rhs.dimension() && !identity_zero_matches(&lhs, &rhs) {
                         diagnostics.push(error(
@@ -598,6 +605,9 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                 }
             },
             Stmt::Assign { .. } => {}
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            diagnostic.fill_span(stmt.span());
         }
     }
     check_conservation(law, &equations, &mut diagnostics);
@@ -650,7 +660,7 @@ fn check_removed_fields(
     for stmt in &law.body {
         match stmt {
             Stmt::Let { value, .. } => references.push(value),
-            Stmt::Equation { lhs, rhs } => {
+            Stmt::Equation { lhs, rhs, .. } => {
                 references.push(lhs);
                 references.push(rhs);
             }

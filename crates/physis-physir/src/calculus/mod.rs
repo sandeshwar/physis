@@ -45,11 +45,11 @@ pub use term::{FieldFormError, Form, Frame, Statics, Term, TermKind, field_form}
 
 use crate::{Diagnostic, Severity};
 
-/// A diagnostic that is not tied to a source span.
+/// A diagnostic raised deep inside expression translation.
 ///
-/// The AST deliberately drops spans (see `physis_syntax::ast`), so terms
-/// translated from it name the offending construct in their message and carry
-/// an empty span. The CLI renders empty spans at the start of the file.
+/// Statements and declarations fill in the span of the enclosing construct
+/// when these reach the caller; the individual expression nodes do not carry
+/// spans yet, so the message still names the offending construct.
 pub(crate) fn diagnostic(message: impl Into<String>) -> Diagnostic {
     Diagnostic {
         span: Span::new(0, 0),
@@ -75,6 +75,7 @@ pub fn check(items: &[Item]) -> Vec<Diagnostic> {
         let Item::Law(law) = item else {
             continue;
         };
+        let before = diagnostics.len();
         match scope.for_law(law).translate_law(law) {
             Ok(equations) => {
                 for equation in &equations {
@@ -87,6 +88,11 @@ pub fn check(items: &[Item]) -> Vec<Diagnostic> {
                 }
             }
             Err(errors) => diagnostics.extend(errors),
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            if diagnostic.span.start == diagnostic.span.end {
+                diagnostic.span = law.span;
+            }
         }
     }
     diagnostics

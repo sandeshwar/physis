@@ -1,8 +1,14 @@
 //! AST nodes for the seven declaration forms in the language reference.
 //!
-//! Spans live on [`crate::ParseError`] rather than on AST nodes so that two
-//! spellings of the same construct (for example `grad(T)` and `∇T`) compare
-//! equal regardless of where they appear in the file.
+//! Declarations, bindings and law statements carry their source [`Span`].
+//! [`PartialEq`] ignores spans so that structural equality and formatter
+//! round-trip tests keep comparing the shape of the tree rather than where it
+//! appeared. Expressions do not carry spans; checker diagnostics point at the
+//! enclosing statement or declaration.
+//!
+//! [`Span`]: crate::Span
+
+use crate::Span;
 
 /// A top-level declaration.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +23,24 @@ pub enum Item {
     Reaction(Reaction),
     Couple(Couple),
     Solve(Solve),
+}
+
+impl Item {
+    /// The source span of the whole declaration.
+    pub fn span(&self) -> Span {
+        match self {
+            Item::Domain(item) => item.span,
+            Item::Material(item) => item.span,
+            Item::Species(item) => item.span,
+            Item::Field(item) => item.span,
+            Item::Body(item) => item.span,
+            Item::Population(item) => item.span,
+            Item::Law(item) => item.span,
+            Item::Reaction(item) => item.span,
+            Item::Couple(item) => item.span,
+            Item::Solve(item) => item.span,
+        }
+    }
 }
 
 /// The textual body of an angle-bracketed dimension literal (`<kg/m³>`).
@@ -46,35 +70,69 @@ pub struct Attribute {
 }
 
 /// `domain Tank : Volume3D<m> [box: ..., adaptive: ...]`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Domain {
     pub name: String,
     pub ty: TypeRef,
     pub embedded_in: Option<String>,
     pub attributes: Vec<Attribute>,
+    pub span: Span,
+}
+
+impl PartialEq for Domain {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.ty == other.ty
+            && self.embedded_in == other.embedded_in
+            && self.attributes == other.attributes
+    }
 }
 
 /// `name: value` inside a material, species or body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Binding {
     pub name: String,
     pub value: Expr,
+    pub span: Span,
+}
+
+impl PartialEq for Binding {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.value == other.value
+    }
 }
 
 /// `material Water { rho0: 998.0<kg/m³>, ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
     pub entries: Vec<Binding>,
+    pub span: Span,
+}
+
+impl PartialEq for Material {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.entries == other.entries
+    }
 }
 
 /// `species O2 in O2_blood { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Species {
     pub name: String,
     pub relation: Option<String>,
     pub domain: Option<String>,
     pub entries: Vec<Binding>,
+    pub span: Span,
+}
+
+impl PartialEq for Species {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.relation == other.relation
+            && self.domain == other.domain
+            && self.entries == other.entries
+    }
 }
 
 /// `Scalar<K> @Cell`
@@ -103,13 +161,23 @@ impl Frame {
 }
 
 /// `field T : Scalar<K> @Cell over Tank = 293.15<K>`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Field {
     pub name: String,
     pub ty: FieldType,
     pub frame: Option<Frame>,
     pub over: Option<String>,
     pub init: Option<Expr>,
+    pub span: Span,
+}
+
+impl PartialEq for Field {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.ty == other.ty
+            && self.over == other.over
+            && self.init == other.init
+    }
 }
 
 /// A member of a `body` or `population` block.
@@ -119,21 +187,48 @@ pub enum Member {
     Property(Binding),
 }
 
+impl Member {
+    /// The source span of the member.
+    pub fn span(&self) -> Span {
+        match self {
+            Member::Field(field) => field.span,
+            Member::Property(binding) => binding.span,
+        }
+    }
+}
+
 /// `body Sphere : RigidBody<Steel> { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Body {
     pub name: String,
     pub ty: TypeRef,
     pub entries: Vec<Member>,
+    pub span: Span,
+}
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.ty == other.ty && self.entries == other.entries
+    }
 }
 
 /// `population Cells : Agents<...> over Tissue { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Population {
     pub name: String,
     pub ty: TypeRef,
     pub over: Option<String>,
     pub entries: Vec<Member>,
+    pub span: Span,
+}
+
+impl PartialEq for Population {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.ty == other.ty
+            && self.over == other.over
+            && self.entries == other.entries
+    }
 }
 
 /// A parameter of a law header, e.g. `m: Water`.
@@ -154,22 +249,84 @@ pub enum DomainSet {
 }
 
 /// A statement inside a `law` or `couple` block.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Let {
         name: String,
         ty: Option<TypeRef>,
         value: Expr,
+        span: Span,
     },
     Equation {
         lhs: Expr,
         rhs: Expr,
+        span: Span,
     },
     Assign {
         target: Expr,
         op: AssignOp,
         value: Expr,
+        span: Span,
     },
+}
+
+impl Stmt {
+    /// The source span of the whole statement.
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Let { span, .. } | Stmt::Equation { span, .. } | Stmt::Assign { span, .. } => {
+                *span
+            }
+        }
+    }
+}
+
+impl PartialEq for Stmt {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Stmt::Let {
+                    name: left_name,
+                    ty: left_ty,
+                    value: left_value,
+                    ..
+                },
+                Stmt::Let {
+                    name: right_name,
+                    ty: right_ty,
+                    value: right_value,
+                    ..
+                },
+            ) => left_name == right_name && left_ty == right_ty && left_value == right_value,
+            (
+                Stmt::Equation {
+                    lhs: left_lhs,
+                    rhs: left_rhs,
+                    ..
+                },
+                Stmt::Equation {
+                    lhs: right_lhs,
+                    rhs: right_rhs,
+                    ..
+                },
+            ) => left_lhs == right_lhs && left_rhs == right_rhs,
+            (
+                Stmt::Assign {
+                    target: left_target,
+                    op: left_op,
+                    value: left_value,
+                    ..
+                },
+                Stmt::Assign {
+                    target: right_target,
+                    op: right_op,
+                    value: right_value,
+                    ..
+                },
+            ) => left_target == right_target && left_op == right_op && left_value == right_value,
+            _ => false,
+        }
+    }
 }
 
 /// The assignment operator of a [`Stmt::Assign`].
@@ -181,13 +338,24 @@ pub enum AssignOp {
 }
 
 /// `law FluidThermal(m: Water) over Tank conserves energy { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Law {
     pub name: String,
     pub params: Vec<Param>,
     pub over: Option<DomainSet>,
     pub conserves: Vec<String>,
     pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+impl PartialEq for Law {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.params == other.params
+            && self.over == other.over
+            && self.conserves == other.conserves
+            && self.body == other.body
+    }
 }
 
 /// A term on one side of a reaction arrow.
@@ -198,7 +366,7 @@ pub struct StoichTerm {
 }
 
 /// `reaction AerobicRespiration over Tissue conserves atoms, energy { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Reaction {
     pub name: String,
     pub over: Option<DomainSet>,
@@ -206,15 +374,37 @@ pub struct Reaction {
     pub reactants: Vec<StoichTerm>,
     pub products: Vec<StoichTerm>,
     pub entries: Vec<Binding>,
+    pub span: Span,
+}
+
+impl PartialEq for Reaction {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.over == other.over
+            && self.conserves == other.conserves
+            && self.reactants == other.reactants
+            && self.products == other.products
+            && self.entries == other.entries
+    }
 }
 
 /// `couple FluidSolid on S = ∂(Tank ∩ Sphere) { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Couple {
     pub name: String,
     pub surface: String,
     pub on: DomainSet,
     pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+impl PartialEq for Couple {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.surface == other.surface
+            && self.on == other.on
+            && self.body == other.body
+    }
 }
 
 /// One clause of a `solve` block.
@@ -226,11 +416,18 @@ pub enum SolveClause {
 }
 
 /// `solve ThermalDrop for 5.0<s> { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Solve {
     pub name: String,
     pub horizon: Expr,
     pub clauses: Vec<SolveClause>,
+    pub span: Span,
+}
+
+impl PartialEq for Solve {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.horizon == other.horizon && self.clauses == other.clauses
+    }
 }
 
 /// A prefix operator.

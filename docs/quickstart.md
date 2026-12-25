@@ -65,7 +65,7 @@ A semantic mistake instead prints one line per diagnostic and exits `1`:
 
 ```text
 $ ./target/debug/physis check broken.phys
-broken.phys: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
+broken.phys:2:5: error: Broken: equation `1<m> == 1<s>` is dimensionally unbalanced
 ```
 
 ## 4. Run the hot-sphere example

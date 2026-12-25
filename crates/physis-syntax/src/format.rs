@@ -245,7 +245,9 @@ fn format_statements(out: &mut String, body: &[Stmt]) {
     for statement in body {
         out.push_str(INDENT);
         match statement {
-            Stmt::Let { name, ty, value } => {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
                 out.push_str("let ");
                 out.push_str(name);
                 if let Some(ty) = ty {
@@ -255,12 +257,14 @@ fn format_statements(out: &mut String, body: &[Stmt]) {
                 out.push_str(" = ");
                 write_expr(out, value, 0);
             }
-            Stmt::Equation { lhs, rhs } => {
+            Stmt::Equation { lhs, rhs, .. } => {
                 write_expr(out, lhs, P_CMP + 1);
                 out.push_str(" == ");
                 write_expr(out, rhs, 0);
             }
-            Stmt::Assign { target, op, value } => {
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
                 write_expr(out, target, P_CMP + 1);
                 out.push(' ');
                 out.push_str(match op {

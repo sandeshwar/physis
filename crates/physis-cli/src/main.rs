@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use physis_physir::{Severity, check::check as check_items};
+use physis_physir::{Diagnostic, Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
 
 use crate::backend::{BackendRequest, Resolution};
@@ -208,17 +208,8 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         }
     };
 
-    let mut failed = false;
-    for diagnostic in check_items(&items) {
-        let severity = match diagnostic.severity {
-            Severity::Error => {
-                failed = true;
-                "error"
-            }
-            Severity::Warning => "warning",
-        };
-        eprintln!("{}: {severity}: {}", path.display(), diagnostic.message);
-    }
+    let (rendered, failed) = render_check_diagnostics(path, &source, &check_items(&items));
+    eprint!("{rendered}");
     if failed {
         return 1;
     }
@@ -798,17 +789,8 @@ fn check(path: &Path) -> u8 {
                 println!("ok: {} items", items.len());
                 return 0;
             }
-            let mut failed = false;
-            for diagnostic in &diagnostics {
-                let severity = match diagnostic.severity {
-                    Severity::Error => {
-                        failed = true;
-                        "error"
-                    }
-                    Severity::Warning => "warning",
-                };
-                eprintln!("{}: {severity}: {}", path.display(), diagnostic.message);
-            }
+            let (rendered, failed) = render_check_diagnostics(path, &source, &diagnostics);
+            eprint!("{rendered}");
             u8::from(failed)
         }
         Err(errors) => {
@@ -840,6 +822,31 @@ fn read_source(path: &Path) -> Result<String, u8> {
         eprintln!("physis: {}: {error}", path.display());
         2
     })
+}
+
+fn render_check_diagnostics(
+    path: &Path,
+    source: &str,
+    diagnostics: &[Diagnostic],
+) -> (String, bool) {
+    let mut rendered = String::new();
+    let mut failed = false;
+    for diagnostic in diagnostics {
+        let severity = match diagnostic.severity {
+            Severity::Error => {
+                failed = true;
+                "error"
+            }
+            Severity::Warning => "warning",
+        };
+        let (line, column) = line_column(source, diagnostic.span.start);
+        rendered.push_str(&format!(
+            "{}:{line}:{column}: {severity}: {}\n",
+            path.display(),
+            diagnostic.message
+        ));
+    }
+    (rendered, failed)
 }
 
 fn render_diagnostics(path: &Path, source: &str, errors: &[ParseError]) -> String {

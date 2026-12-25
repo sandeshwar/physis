@@ -10,11 +10,10 @@
 //! - illegal differential-operator forms and inconsistent `couple` interfaces;
 //! - references to domains, materials, bodies and fields that do not exist.
 //!
-//! The AST carries no spans, so every diagnostic names the declaration it came
-//! from and reproduces the offending construct in words. [`check`] returns the
-//! plain [`Diagnostic`] stream the rest of the compiler consumes;
-//! [`diagnose`] additionally exposes a typed [`DiagnosticKind`] for tests and
-//! tooling.
+//! Diagnostics carry the source span of the offending statement or declaration
+//! and name the declaration in their message. [`check`] returns the plain
+//! [`Diagnostic`] stream the rest of the compiler consumes; [`diagnose`]
+//! additionally exposes a typed [`DiagnosticKind`] for tests and tooling.
 
 mod balance;
 mod bindings;
@@ -314,6 +313,13 @@ impl CheckDiagnostic {
             },
         }
     }
+
+    /// Fills an unset span with the enclosing declaration or statement.
+    pub(crate) fn fill_span(&mut self, span: Span) {
+        if self.diagnostic.span.start == self.diagnostic.span.end {
+            self.diagnostic.span = span;
+        }
+    }
 }
 
 /// Type-checks a module and returns every diagnostic it finds.
@@ -331,6 +337,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
     let world = World::from_items(items);
     let mut diagnostics = Vec::new();
     for item in items {
+        let before = diagnostics.len();
         diagnostics.extend(units::check_item_units(item));
         match item {
             Item::Domain(domain) => {
@@ -369,6 +376,9 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),
             Item::Solve(solve) => diagnostics.extend(interface::check_solve(&world, solve)),
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            diagnostic.fill_span(item.span());
         }
     }
     diagnostics
