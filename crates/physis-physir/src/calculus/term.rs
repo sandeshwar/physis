@@ -273,6 +273,13 @@ pub enum TermKind {
     },
     /// A material derivative `Dx/Dt` following the matter.
     MaterialDerivative(Box<Term>),
+    /// An explicit frame conversion `eulerian(x)` or `lagrangian(x)`.
+    FrameConversion {
+        /// The target reference frame.
+        target: Frame,
+        /// The converted term.
+        expr: Box<Term>,
+    },
     /// The trace `x|_S` of a quantity on a surface.
     Restrict {
         /// The restricted term.
@@ -325,6 +332,7 @@ impl TermKind {
             | TermKind::MaterialDerivative(inner)
             | TermKind::Transpose(inner)
             | TermKind::Magnitude(inner) => vec![inner.as_ref()],
+            TermKind::FrameConversion { expr, .. } => vec![expr.as_ref()],
             TermKind::Sum(terms) | TermKind::Product(terms) => terms.iter().collect(),
             TermKind::Quotient(lhs, rhs)
             | TermKind::Modulo(lhs, rhs)
@@ -604,6 +612,21 @@ impl Term {
         }
     }
 
+    /// `eulerian(self)` or `lagrangian(self)`. The conversion preserves the
+    /// dimension and topological form and tags the result with `target`; the
+    /// frame rules in [`super::check_frames`] reject a no-op or a conversion
+    /// of a frame-agnostic quantity.
+    pub fn convert_frame(self, target: Frame) -> Term {
+        let statics = Statics::new(self.dimension(), self.form(), Some(target));
+        Term {
+            kind: TermKind::FrameConversion {
+                target,
+                expr: Box::new(self),
+            },
+            statics,
+        }
+    }
+
     /// The trace `self|_surface`. The trace keeps the dimension and the form.
     pub fn restrict(self, surface: impl Into<String>) -> Term {
         let statics = self.statics;
@@ -719,6 +742,16 @@ impl fmt::Display for Term {
             TermKind::GradOp => f.write_str("∇"),
             TermKind::Partial { var, expr } => write!(f, "∂({expr})/∂{var}"),
             TermKind::MaterialDerivative(inner) => write!(f, "D({inner})/Dt"),
+            TermKind::FrameConversion { target, expr } => {
+                write!(
+                    f,
+                    "{}({expr})",
+                    match target {
+                        Frame::Eulerian => "eulerian",
+                        Frame::Lagrangian => "lagrangian",
+                    }
+                )
+            }
             TermKind::Restrict { expr, surface } => write!(f, "({expr})|_{surface}"),
             TermKind::Integral {
                 surface: Some(surface),

@@ -229,6 +229,7 @@ fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec
         | Expr::Divergence(expr)
         | Expr::Curl(expr)
         | Expr::MaterialDerivative(expr)
+        | Expr::FrameConversion { expr, .. }
         | Expr::Abs(expr)
         | Expr::Where(expr)
         | Expr::Restrict { base: expr, .. }

@@ -756,6 +756,7 @@ fn infer_parameter(scope: &crate::calculus::Scope, expr: &Expr, param: &str) -> 
         }),
         Expr::Quantity { value, .. } => infer_parameter(scope, value, param),
         Expr::Member { base, .. } => infer_parameter(scope, base, param),
+        Expr::FrameConversion { expr, .. } => infer_parameter(scope, expr, param),
         Expr::Index { base, index } => infer_parameter(scope, base, param)
             .or_else(|| infer_parameter(scope, index, param)),
         Expr::Integral { integrand, .. } => infer_parameter(scope, integrand, param),
@@ -941,6 +942,14 @@ pub(crate) fn classify_translation(declaration: &str, found: crate::Diagnostic) 
             DiagnosticKind::UndefinedReference { name },
             message,
         )
+    } else if message.contains("frame conversion") || message.contains("frame-agnostic") {
+        error(
+            declaration,
+            DiagnosticKind::FrameViolation {
+                detail: message.clone(),
+            },
+            message,
+        )
     } else if message.contains("unknown unit") {
         let unit = backticked(&message).unwrap_or_else(|| message.clone());
         error(
@@ -994,6 +1003,8 @@ fn is_builtin_name(name: &str) -> bool {
             | "abs"
             | "sqrt"
             | "transpose"
+            | "eulerian"
+            | "lagrangian"
             | "min"
             | "max"
             | "exp"

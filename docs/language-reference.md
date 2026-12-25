@@ -381,7 +381,25 @@ The spelling of a derivative and the effective frame are then checked:
 
 `d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
-is rejected: use an explicit `D/Dt` to convert the body-local quantity.
+is rejected: use an explicit frame conversion or a material derivative to make
+the relationship explicit.
+
+A frame conversion re-expresses a quantity in the other reference frame:
+
+| Conversion | Source frame | Result frame | Dimension |
+| --- | --- | --- | --- |
+| `eulerian(f)` | Lagrangian | Eulerian | unchanged |
+| `lagrangian(f)` | Eulerian | Lagrangian | unchanged |
+
+The conversion keeps the dimension and topological form, and its result carries
+the target frame. Physically it is the change of description along the material
+motion, whose differential relation is the material derivative
+`D/Dt = ∂/∂t + (v·∇)`; because it is a conversion rather than a derivative, the
+dimension is not divided by time. A conversion of a quantity that already has
+the target frame is a no-op and is rejected, as is a conversion of a
+frame-agnostic value such as a numeric literal or a material binding. The
+converted value still obeys the ordinary derivative and mixing rules, so
+`∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
 
 ```phys
 domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
@@ -406,8 +424,10 @@ frames.phys:8:5: error: Frames: frame error in an equation
 
 An explicit `[frame: lagrangian]` on a free field contradicts its Eulerian
 declaration site and is rejected, so there is still no way to declare a
-Lagrangian free field. The material derivative `D/Dt` remains the only frame
-conversion operator, and a material's constitutive bindings carry no frame.
+Lagrangian free field. The explicit conversions `eulerian(f)` and
+`lagrangian(f)` are the frame conversion operators; `D/Dt` remains the
+explicit material derivative, and a material's constitutive bindings carry no
+frame.
 
 ## Expressions
 
@@ -673,7 +693,8 @@ diag/body.phys:1:13: error: expected `:`
 `self` resolves to the containing body when the field's site is recorded for
 the removed-set check, and a field nested in a body is Lagrangian for frame
 checking; an explicit `[frame: eulerian]` on it is rejected. There is still no
-run-time body-local domain.
+run-time body-local domain. A body-local field can be used in a Eulerian
+equation through the explicit `eulerian(...)` conversion.
 
 #### `SoftBody`
 
@@ -1076,12 +1097,12 @@ cover.
   divergence is accepted as a balance with sources rather than a strict
   conservation law. The checker does not prove boundary terms, constitutive flux
   signs, or that the whole equation is a conservative discretisation.
-- **Frame conversions.** Fields accept an explicit
-  `[frame: eulerian|lagrangian]` attribute, which must agree with the
-  declaration site (top-level Eulerian, body and population fields Lagrangian)
-  and is used for derivative checks. There is still no frame conversion
-  operator other than the explicit material derivative `D/Dt`, and
-  constitutive bindings carry no frame.
+- **Constitutive frames.** Fields accept an explicit
+  `[frame: eulerian|lagrangian]` attribute that must agree with the declaration
+  site (top-level Eulerian, body and population fields Lagrangian), and
+  `eulerian(f)` / `lagrangian(f)` convert a quantity to the other frame.
+  A material's constitutive bindings still carry no frame, so a constitutive
+  law cannot yet declare which frame its rate is evaluated in.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
   boundary, require flux-continuity equations to match in sign and (when
   typeable) form, and require a `traction` binding to be a `Vector<Pa>` force

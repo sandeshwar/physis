@@ -282,6 +282,7 @@ fn contains_flux_marker(expr: &Expr) -> bool {
         | Expr::Divergence(base)
         | Expr::Curl(base)
         | Expr::MaterialDerivative(base)
+        | Expr::FrameConversion { expr: base, .. }
         | Expr::Abs(base)
         | Expr::Where(base)
         | Expr::Restrict { base, .. }
@@ -346,6 +347,7 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
         | Expr::Divergence(base)
         | Expr::Curl(base)
         | Expr::MaterialDerivative(base)
+        | Expr::FrameConversion { expr: base, .. }
         | Expr::Abs(base)
         | Expr::Where(base)
         | Expr::Restrict { base, .. }
@@ -872,6 +874,8 @@ fn is_builtin_name(name: &str) -> bool {
             | "abs"
             | "sqrt"
             | "transpose"
+            | "eulerian"
+            | "lagrangian"
             | "min"
             | "max"
             | "exp"

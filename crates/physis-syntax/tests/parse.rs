@@ -464,3 +464,38 @@ fn reaction_stoichiometry_has_the_blueprint_coefficients() {
     assert_eq!(reaction.products.len(), 3);
     assert_eq!(reaction.entries.len(), 1);
 }
+
+#[test]
+fn frame_conversions_round_trip_as_calculus_nodes() {
+    let source = "\
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Conversions over Tank {
+    eulerian(T) == 0<K>
+    lagrangian(T) == 0<K>
+}
+";
+    let items = parse_module(source);
+    let Item::Law(law) = &items[2] else {
+        panic!("expected a law");
+    };
+    let targets: Vec<Frame> = law
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            physis_syntax::ast::Stmt::Equation {
+                lhs: Expr::FrameConversion { target, .. },
+                ..
+            } => Some(*target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, vec![Frame::Eulerian, Frame::Lagrangian]);
+
+    let formatted = format(&items);
+    assert!(formatted.contains("eulerian(T)"), "{formatted}");
+    assert!(formatted.contains("lagrangian(T)"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}

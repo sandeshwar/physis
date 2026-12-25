@@ -553,6 +553,13 @@ pub enum Expr {
     },
     /// `D/Dt(x)` or `Dx/Dt`.
     MaterialDerivative(Box<Expr>),
+    /// `eulerian(x)` or `lagrangian(x)`: an explicit change of reference frame.
+    FrameConversion {
+        /// The target frame.
+        target: Frame,
+        /// The converted expression.
+        expr: Box<Expr>,
+    },
     /// `∫_S x dA`.
     Integral {
         surface: Option<String>,
