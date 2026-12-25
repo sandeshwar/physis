@@ -306,6 +306,61 @@ fn hot_sphere_example_runs_and_conserves_energy() {
 }
 
 #[test]
+fn a_declared_open_channel_reproduces_poiseuille() {
+    let case = TempPhys::new(
+        r#"domain Channel : Volume2D<m> [box: (0..2, 0..1), adaptive: 1cm..5cm, inflow: 0.1<m/s>]
+
+material Water {
+    rho0: 1000.0<kg/m³>, mu: 10.0<Pa*s>
+}
+
+field v : Vector<m/s> @Edge over Channel = (0.1, 0)<m/s>
+field p : Scalar<Pa> @Cell over Channel = 0<Pa>
+
+law ChannelMomentum(m: Water) over Channel conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+solve ChannelFlow for 30.0<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#,
+    );
+    let output = case.run_with(&["--steps", "300"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the open channel must run:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let error = value_after(&report, "Poiseuille L2 error:");
+    assert!(
+        error < 1.0,
+        "the open-boundary outlet profile must match Poiseuille within 1%, got {error}%:\n{report}"
+    );
+    let inlet = value_after(&report, "inlet flux:");
+    let outlet = value_after(&report, "outlet flux:");
+    let mismatch = (outlet - inlet).abs() / inlet.abs();
+    assert!(
+        mismatch < 1e-9,
+        "the outlet flux must match the inlet flux, relative mismatch {mismatch:e}:\n{report}"
+    );
+    let divergence = value_after(&report, "max |div v| after projection:");
+    assert!(
+        divergence < 1e-9,
+        "post-projection divergence {divergence:e} 1/s must stay below 1e-9:\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("open boundary: left side inflow 0.1 m/s, right side zero-gradient outflow"),
+        "the report must name the declared open boundary:\n{notes}"
+    );
+}
+
+#[test]
 fn the_hot_sphere_run_integrates_buoyant_flow() {
     let output = run_example(&["--backend", "cpu"]);
     assert_eq!(

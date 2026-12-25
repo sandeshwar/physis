@@ -140,6 +140,8 @@ pub enum Config {
     Flow(Box<FlowThermalConfig>),
     /// Coupled incompressible flow and thermal transport on a 3D grid.
     Flow3D(Box<FlowThermal3DConfig>),
+    /// Incompressible momentum on an open channel with inflow/outflow bounds.
+    Channel(Box<ChannelConfig>),
     /// Reaction–diffusion of one substrate with a Michaelis–Menten sink.
     Reaction(Box<ReactionConfig>),
     /// Reaction–diffusion of one substrate on the 3D spatial compartment lattice.
@@ -160,6 +162,7 @@ impl Config {
             Self::Thermal3D(config) => &config.notes,
             Self::Flow(config) => &config.notes,
             Self::Flow3D(config) => &config.notes,
+            Self::Channel(config) => &config.notes,
             Self::Reaction(config) => &config.notes,
             Self::ReactionSpatial3D(config) => &config.notes,
             Self::Mpm(config) => &config.notes,
@@ -414,6 +417,34 @@ pub struct FlowThermalConfig {
     pub notes: Vec<String>,
 }
 
+/// Incompressible momentum on an open two-dimensional channel.
+///
+/// A body-less momentum module whose domain declares `inflow` lowers here:
+/// the low-`x` side is an inlet with the declared speed, the high-`x` side a
+/// zero-gradient outlet, and the top and bottom walls are no-slip. The
+/// velocity gradient is integrated by [`IncompressibleFlow`].
+///
+/// [`IncompressibleFlow`]: physis_discir::flow::IncompressibleFlow
+#[derive(Debug)]
+pub struct ChannelConfig {
+    /// Grid the module's domain box is discretised on.
+    pub grid: Grid2D,
+    /// Declared initial velocity in m/s.
+    pub velocity: [f64; 2],
+    /// Kinematic viscosity `mu / rho0` in m²/s.
+    pub kinematic_viscosity: f64,
+    /// Reference density in kg/m³.
+    pub density: f64,
+    /// Normal inflow speed on the low-`x` inlet, in m/s.
+    pub inflow: f64,
+    /// CFL control lowered from the `timestep` setting.
+    pub cfl: CflControl,
+    /// Simulated horizon in seconds.
+    pub duration: f64,
+    /// Properties accepted but not integrated by the reference solver.
+    pub notes: Vec<String>,
+}
+
 /// Coupled incompressible flow and thermal transport on a 3D fluid/solid grid.
 ///
 /// The momentum law lowers to an [`IncompressibleFlow3D`] with Boussinesq
@@ -593,7 +624,180 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
     {
         return lower_thermal3d(items, cells);
     }
+    if has_open_channel(items) {
+        return lower_channel(items, cells);
+    }
     lower_thermal(items, cells)
+}
+
+/// Whether the module is a body-less 2D momentum module with an `inflow`
+/// attribute on its domain.
+fn has_open_channel(items: &[Item]) -> bool {
+    let open = items.iter().any(|item| match item {
+        Item::Domain(domain) => domain
+            .attributes
+            .iter()
+            .any(|attribute| attribute.name == "inflow"),
+        _ => false,
+    });
+    let has_body = items.iter().any(|item| matches!(item, Item::Body(_)));
+    open && !has_body
+}
+
+/// Lowers a body-less 2D momentum module with an `inflow` domain attribute.
+fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    let mut domain: Option<&Domain> = None;
+    let mut materials: Vec<&AstMaterial> = Vec::new();
+    let mut fields: Vec<&Field> = Vec::new();
+    let mut laws: Vec<&Law> = Vec::new();
+    let mut solves: Vec<&Solve> = Vec::new();
+
+    for item in items {
+        match item {
+            Item::Domain(found) => {
+                if domain.replace(found).is_some() {
+                    return Err(LowerError::new(
+                        &found.name,
+                        "multiple domains are not supported yet",
+                    ));
+                }
+            }
+            Item::Material(found) => materials.push(found),
+            Item::Field(found) => fields.push(found),
+            Item::Law(found) => laws.push(found),
+            Item::Solve(found) => solves.push(found),
+            Item::Body(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "a body is not supported in an open channel module yet",
+                ));
+            }
+            Item::Couple(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "a `couple` is not supported in an open channel module yet",
+                ));
+            }
+            Item::Species(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "species declarations are not supported yet",
+                ));
+            }
+            Item::Population(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "population declarations are not supported yet",
+                ));
+            }
+            Item::Reaction(found) => {
+                return Err(LowerError::new(
+                    &found.name,
+                    "reaction declarations are not supported yet",
+                ));
+            }
+        }
+    }
+
+    let domain = domain.ok_or_else(|| LowerError::new("module", "a `domain` is required"))?;
+    let geometry = domain_geometry(domain)?;
+    let inflow = geometry.inflow.ok_or_else(|| {
+        LowerError::new(&domain.name, "an open channel needs an `inflow` attribute")
+    })?;
+    let solve = *solves
+        .first()
+        .ok_or_else(|| LowerError::new("module", "a `solve` block is required"))?;
+    if solves.len() > 1 {
+        return Err(LowerError::new(
+            &solve.name,
+            "multiple `solve` blocks are not supported yet",
+        ));
+    }
+
+    let mut momentum_law: Option<&Law> = None;
+    for law in &laws {
+        if law
+            .conserves
+            .iter()
+            .any(|quantity| quantity == "momentum" || quantity == "mass")
+        {
+            if momentum_law.is_some() {
+                return Err(LowerError::new(
+                    &law.name,
+                    "multiple momentum laws are not supported yet",
+                ));
+            }
+            if !matches!(&law.over, Some(DomainSet::Name(name)) if name == &domain.name) {
+                return Err(LowerError::new(
+                    &law.name,
+                    "an open channel law must be `over` the domain",
+                ));
+            }
+            momentum_law = Some(law);
+        } else {
+            let quantity = law.conserves.first().map_or("nothing", String::as_str);
+            return Err(LowerError::new(
+                &law.name,
+                format!("conserving `{quantity}` is not supported in an open channel module yet"),
+            ));
+        }
+    }
+    let momentum_law = momentum_law
+        .ok_or_else(|| LowerError::new("module", "an open channel needs a momentum `law`"))?;
+
+    let fluid_material_name = momentum_law
+        .params
+        .first()
+        .map(|param| param.ty.name.clone())
+        .ok_or_else(|| {
+            LowerError::new(
+                &momentum_law.name,
+                "a momentum law needs a material parameter (not supported yet)",
+            )
+        })?;
+    let fluid_material =
+        build_material(&materials, &fluid_material_name, MaterialRole::Flow, None)?;
+    let velocity = velocity_field(&fields, &domain.name)?;
+    let grid = choose_channel_grid(domain, &geometry, cells)?;
+    let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &domain.name, None)?;
+
+    let mut notes = solve_notes;
+    if let Some(clause) = &surrogate {
+        notes.push(format!(
+            "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
+             this open channel falls back to the FVM reference",
+            clause.target
+        ));
+    }
+    notes.push(format!(
+        "law `{}`: incompressible momentum on an open channel is integrated on the staggered grid",
+        momentum_law.name
+    ));
+    notes.push(format!(
+        "open boundary: left side inflow {inflow:?} m/s, right side zero-gradient outflow; \
+         bottom and top no-slip"
+    ));
+    notes.push(format!(
+        "grid: the open channel uses the adaptive cell size on {}x{} cells; `--grid` overrides it",
+        grid.nx(),
+        grid.ny()
+    ));
+    notes.push(format!(
+        "advection uses the projected velocity; the declared initial velocity {:?} m/s seeds the \
+         first step",
+        velocity
+    ));
+
+    Ok(Config::Channel(Box::new(ChannelConfig {
+        grid,
+        velocity,
+        kinematic_viscosity: fluid_material.dynamic_viscosity() / fluid_material.density(),
+        density: fluid_material.density(),
+        inflow,
+        cfl,
+        duration,
+        notes,
+    })))
 }
 
 /// Whether the module declares a `SoftBody`.
@@ -1595,6 +1799,13 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     }
 
     let geometry = domain_geometry(domain)?;
+    if geometry.inflow.is_some() {
+        return Err(LowerError::new(
+            &domain.name,
+            "an `inflow` boundary is only supported for a body-less momentum module \
+             (the coupled body–flow path keeps its no-slip tank)",
+        ));
+    }
     let body_shape = body_geometry(body)?;
     let coupled = resolves_momentum(&laws);
 
@@ -3518,6 +3729,7 @@ struct DomainGeometry {
     y1: f64,
     cell_min: f64,
     cell_max: f64,
+    inflow: Option<f64>,
 }
 
 fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
@@ -3550,10 +3762,27 @@ fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
 
     let mut box_value = None;
     let mut adaptive = None;
+    let mut inflow = None;
     for attribute in &domain.attributes {
         match attribute.name.as_str() {
             "box" => box_value = Some(attribute),
             "adaptive" => adaptive = Some(attribute),
+            "inflow" => {
+                let speed = quantity_in(
+                    &attribute.value,
+                    None,
+                    "m/s",
+                    &domain.name,
+                    "`inflow` boundary speed",
+                )?;
+                if !(speed.is_finite() && speed > 0.0) {
+                    return Err(LowerError::new(
+                        &domain.name,
+                        "the `inflow` boundary speed must be positive",
+                    ));
+                }
+                inflow = Some(speed);
+            }
             other => {
                 return Err(LowerError::new(
                     &domain.name,
@@ -3620,6 +3849,7 @@ fn domain_geometry(domain: &Domain) -> Result<DomainGeometry, LowerError> {
         y1,
         cell_min,
         cell_max,
+        inflow,
     })
 }
 
@@ -3731,6 +3961,46 @@ fn domain_geometry3d(domain: &Domain) -> Result<DomainGeometry3D, LowerError> {
         extent,
         cell_min,
         cell_max,
+    })
+}
+
+/// Picks the grid for an open channel: the adaptive coarsest cell, unless
+/// `--grid` asks for a square `N x N` lattice.
+fn choose_channel_grid(
+    domain: &Domain,
+    geometry: &DomainGeometry,
+    cells: Option<usize>,
+) -> Result<Grid2D, LowerError> {
+    if let Some(cells) = cells {
+        if cells == 0 {
+            return Err(LowerError::new(
+                &domain.name,
+                "`--grid` needs at least one cell per axis",
+            ));
+        }
+        return Grid2D::new(
+            geometry.x0,
+            geometry.y0,
+            geometry.x1,
+            geometry.y1,
+            cells,
+            cells,
+        )
+        .map_err(|error| {
+            LowerError::new(
+                &domain.name,
+                format!("the grid could not be built from `--grid`: {error}"),
+            )
+        });
+    }
+    let cell = geometry.cell_max;
+    let nx = (((geometry.x1 - geometry.x0) / cell).round() as usize).max(1);
+    let ny = (((geometry.y1 - geometry.y0) / cell).round() as usize).max(1);
+    Grid2D::new(geometry.x0, geometry.y0, geometry.x1, geometry.y1, nx, ny).map_err(|error| {
+        LowerError::new(
+            &domain.name,
+            format!("the grid could not be built from the box and adaptive range: {error}"),
+        )
     })
 }
 
@@ -4186,6 +4456,7 @@ fn check_couple(
 enum MaterialRole {
     Fluid,
     Solid,
+    Flow,
 }
 
 fn build_material(
@@ -4200,8 +4471,10 @@ fn build_material(
         .ok_or_else(|| LowerError::new(name, "material is not declared"))?;
 
     let allowed: &[&str] = match role {
-        MaterialRole::Fluid => &["rho", "rho0", "cp", "k", "mu", "beta", "T_ref"],
-        MaterialRole::Solid => &["rho", "rho0", "cp", "k", "mu", "beta", "T_ref"],
+        MaterialRole::Fluid | MaterialRole::Solid => {
+            &["rho", "rho0", "cp", "k", "mu", "beta", "T_ref"]
+        }
+        MaterialRole::Flow => &["rho", "rho0", "mu"],
     };
     for binding in &material.entries {
         if !allowed.contains(&binding.name.as_str()) {
@@ -4213,16 +4486,22 @@ fn build_material(
     }
 
     let density = required_property(material, &["rho", "rho0"], "kg/m^3", "density")?;
-    let heat_capacity = required_property(material, &["cp"], "J/(kg*K)", "heat capacity")?;
-    let conductivity = required_property(material, &["k"], "W/(m*K)", "conductivity")?;
+    let heat_capacity = match role {
+        MaterialRole::Flow => zero_quantity("J/(kg*K)"),
+        _ => required_property(material, &["cp"], "J/(kg*K)", "heat capacity")?,
+    };
+    let conductivity = match role {
+        MaterialRole::Flow => zero_quantity("W/(m*K)"),
+        _ => required_property(material, &["k"], "W/(m*K)", "conductivity")?,
+    };
 
     let viscosity = match role {
-        MaterialRole::Fluid => required_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
         MaterialRole::Solid => optional_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
+        _ => required_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
     };
     let expansion = match role {
         MaterialRole::Fluid => required_property(material, &["beta"], "1/K", "thermal expansion")?,
-        MaterialRole::Solid => optional_property(material, &["beta"], "1/K", "thermal expansion")?,
+        _ => optional_property(material, &["beta"], "1/K", "thermal expansion")?,
     };
     let reference_temperature = match (&role, reference) {
         (MaterialRole::Fluid, _) => {
@@ -4234,6 +4513,7 @@ fn build_material(
         (MaterialRole::Solid, None) => {
             optional_property(material, &["T_ref"], "K", "reference temperature")?
         }
+        (MaterialRole::Flow, _) => zero_quantity("K"),
     };
 
     let leaked: &'static str = Box::leak(material.name.clone().into_boxed_str());
@@ -4247,6 +4527,13 @@ fn build_material(
         &reference_temperature,
     )
     .map_err(|error| LowerError::new(&material.name, error.to_string()))
+}
+
+fn zero_quantity(target: &str) -> Quantity {
+    Quantity::new(
+        0.0,
+        parse_unit(target).expect("material target units are valid"),
+    )
 }
 
 fn required_property(

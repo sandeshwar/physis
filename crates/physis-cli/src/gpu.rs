@@ -278,6 +278,7 @@ pub fn execute_gpu(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::TwoD {
@@ -564,6 +565,7 @@ pub fn execute_gpu_3d(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {
@@ -1085,6 +1087,7 @@ fn finish_coupled_3d_gpu(
             },
             max_pressure_iterations: stats.max_pressure_iterations,
         }),
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {

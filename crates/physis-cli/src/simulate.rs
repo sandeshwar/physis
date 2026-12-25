@@ -59,8 +59,9 @@ use physis_reaction::{
 #[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
-    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid, MpmModel,
-    PopulationConfig, ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
+    AVOGADRO, ChannelConfig, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid,
+    MpmModel, PopulationConfig, ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig,
+    ThermalConfig,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -94,6 +95,8 @@ pub struct Outcome {
     pub flow: Option<FlowOutcome>,
     /// 3D flow figures, for a coupled thermal–flow run on a 3D grid.
     pub flow3d: Option<FlowOutcome3D>,
+    /// Channel figures, for an open-boundary momentum run.
+    pub channel: Option<ChannelOutcome>,
     /// MPM figures, for a soft-body run.
     pub mpm: Option<MpmOutcome>,
     /// Final-count statistics and ledger, for a stochastic population run.
@@ -439,6 +442,28 @@ pub struct FlowOutcome3D {
     pub angular_momentum_residual: f64,
 }
 
+/// Channel figures from an open-boundary momentum run.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelOutcome {
+    /// Largest face speed after any step, m/s.
+    pub max_velocity: f64,
+    /// Mean `u` across the near-outlet section, m/s.
+    pub centreline_mean: f64,
+    /// Relative L2 error of the near-outlet `u(y)` against the analytic
+    /// Poiseuille parabola with mean `inflow`.
+    pub poiseuille_error: f64,
+    /// Mean conjugate-gradient iterations per pressure projection.
+    pub mean_pressure_iterations: f64,
+    /// Largest conjugate-gradient iteration count in one projection.
+    pub max_pressure_iterations: usize,
+    /// Largest `|div v|` immediately after a projection, 1/s.
+    pub max_divergence: f64,
+    /// Volume flux through the inlet per unit depth, m²/s.
+    pub inlet_flux: f64,
+    /// Volume flux through the outlet per unit depth, m²/s.
+    pub outlet_flux: f64,
+}
+
 /// MPM figures from a soft-body run.
 #[derive(Debug, Clone, Copy)]
 pub struct MpmOutcome {
@@ -755,6 +780,7 @@ pub fn execute_with_sink_engine(
         Config::Thermal3D(config) => execute_thermal3d(config, step_cap, sink),
         Config::Flow(config) => execute_flow(config, step_cap, sink),
         Config::Flow3D(config) => execute_flow3d(config, step_cap, sink),
+        Config::Channel(config) => execute_channel(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap, sink),
         Config::ReactionSpatial3D(config) => {
             execute_reaction_spatial3d(config, step_cap, sink, spatial_engine)
@@ -949,6 +975,7 @@ fn execute_population(config: &PopulationConfig) -> Result<Outcome, String> {
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: None,
+        channel: None,
         population: Some(PopulationOutcome {
             species: config.species.clone(),
             domain: config.domain.clone(),
@@ -1169,6 +1196,116 @@ impl CoupledThermal for CpuThermal {
             .ledger
             .finish(None, Some((&self.temperature, capacity))))
     }
+}
+
+fn execute_channel(config: &ChannelConfig, step_cap: Option<u32>) -> Result<Outcome, String> {
+    let flow_config = FlowConfig::new(config.kinematic_viscosity)
+        .with_density(config.density)
+        .with_bounds(FlowBounds::inflow_outflow())
+        .with_inflow_velocity(config.inflow)
+        .with_pressure_tolerance(1.0e-12);
+    let mut flow = IncompressibleFlow::new(config.grid.clone(), flow_config)
+        .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    if config.velocity != [0.0, 0.0] {
+        let velocity = config.velocity;
+        flow.set_velocity_fn(|_, _| velocity);
+    }
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0usize;
+    let mut max_courant: f64 = 0.0;
+    let mut max_velocity: f64 = 0.0;
+    let mut max_divergence: f64 = 0.0;
+    let mut max_pressure_iterations = 0usize;
+    let mut total_pressure_iterations = 0usize;
+
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
+        }
+        let flow_step = flow
+            .step(&config.cfl, horizon - time, None, None)
+            .map_err(|error| format!("channel step failed: {error}"))?;
+        time = (time + flow_step.dt).min(horizon);
+        steps += 1;
+        max_courant = max_courant.max(flow_step.courant);
+        max_velocity = max_velocity.max(flow_step.max_speed);
+        max_divergence = max_divergence.max(flow_step.max_divergence);
+        max_pressure_iterations = max_pressure_iterations.max(flow_step.pressure_iterations);
+        total_pressure_iterations += flow_step.pressure_iterations;
+    }
+
+    let grid = &config.grid;
+    let outlet = grid.nx() - 1;
+    let height = grid.ny() as f64 * grid.dy();
+    let mut error = 0.0;
+    let mut norm = 0.0;
+    let mut centreline = 0.0;
+    for j in 0..grid.ny() {
+        let from_wall = (j as f64 + 0.5) * grid.dy();
+        let u = 0.5
+            * (flow.velocity().x_at(outlet as isize, j as isize)
+                + flow.velocity().x_at(outlet as isize + 1, j as isize));
+        let exact = 6.0 * config.inflow * from_wall * (height - from_wall) / (height * height);
+        error += (u - exact) * (u - exact);
+        norm += exact * exact;
+        centreline += u;
+    }
+    let poiseuille_error = (error / norm).sqrt();
+    let centreline_mean = centreline / grid.ny() as f64;
+
+    let mut inlet_flux = 0.0;
+    let mut outlet_flux = 0.0;
+    for j in 0..grid.ny() {
+        inlet_flux += flow.velocity().x_at(0, j as isize) * grid.face_area_x();
+        outlet_flux += flow.velocity().x_at(grid.nx() as isize, j as isize) * grid.face_area_x();
+    }
+
+    Ok(Outcome {
+        backend: "cpu".to_owned(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation: ConservationReport {
+            mass_initial: 0.0,
+            mass_final: 0.0,
+            mass_in: 0.0,
+            mass_out: 0.0,
+            mass_drift: 0.0,
+            energy_initial: 0.0,
+            energy_final: 0.0,
+            energy_in: 0.0,
+            energy_out: 0.0,
+            energy_drift: 0.0,
+        },
+        sphere_mean: 0.0,
+        water_mean: 0.0,
+        elapsed: Duration::ZERO,
+        reaction: None,
+        reaction_spatial3d: None,
+        flow: None,
+        flow3d: None,
+        population: None,
+        channel: Some(ChannelOutcome {
+            max_velocity,
+            centreline_mean,
+            poiseuille_error,
+            mean_pressure_iterations: if steps == 0 {
+                0.0
+            } else {
+                total_pressure_iterations as f64 / steps as f64
+            },
+            max_pressure_iterations,
+            max_divergence,
+            inlet_flux,
+            outlet_flux,
+        }),
+        mpm: None,
+        surrogate: None,
+        field: None,
+    })
 }
 
 fn execute_flow(
@@ -1527,6 +1664,7 @@ where
             max_pressure_iterations,
         }),
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::TwoD {
@@ -1774,6 +1912,7 @@ fn execute_flow3d_held(
             },
             max_pressure_iterations,
         }),
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {
@@ -1958,6 +2097,7 @@ fn execute_flow3d_free(
             },
             max_pressure_iterations,
         }),
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {
@@ -2415,6 +2555,7 @@ where
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: Some(SurrogateOutcome {
             target: plan.target.clone(),
@@ -2507,6 +2648,7 @@ fn execute_thermal_fvm(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::TwoD {
@@ -2942,6 +3084,7 @@ fn execute_thermal3d(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {
@@ -3453,6 +3596,7 @@ fn finish_mpm_outcome(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: Some(MpmOutcome {
             particles: config.particles.len(),
             centroid_initial,
@@ -3707,6 +3851,7 @@ where
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::TwoD {
@@ -3975,6 +4120,7 @@ fn execute_reaction_spatial3d(
         population: None,
         flow: None,
         flow3d: None,
+        channel: None,
         mpm: None,
         surrogate: None,
         field: Some(FinalField::ThreeD {
@@ -4433,6 +4579,7 @@ impl fmt::Display for Report<'_> {
             Config::Thermal3D(config) => self.fmt_thermal3d(f, config),
             Config::Flow(config) => self.fmt_flow(f, config),
             Config::Flow3D(config) => self.fmt_flow3d(f, config),
+            Config::Channel(config) => self.fmt_channel(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
             Config::ReactionSpatial3D(config) => self.fmt_reaction_spatial3d(f, config),
             Config::Mpm(config) => self.fmt_mpm(f, config),
@@ -4734,6 +4881,45 @@ impl Report<'_> {
         )?;
         writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
         writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+
+    fn fmt_channel(&self, f: &mut fmt::Formatter<'_>, config: &ChannelConfig) -> fmt::Result {
+        let outcome = self.outcome;
+        let channel = outcome
+            .channel
+            .expect("an open channel run has channel figures");
+        writeln!(
+            f,
+            "grid: {} x {} cells ({:?} m per cell)",
+            config.grid.nx(),
+            config.grid.ny(),
+            config.grid.dx()
+        )?;
+        writeln!(f, "backend: {}", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "inflow velocity: {:?} m/s", config.inflow)?;
+        writeln!(f, "max velocity: {:?} m/s", channel.max_velocity)?;
+        writeln!(f, "mean outlet velocity: {:?} m/s", channel.centreline_mean)?;
+        writeln!(
+            f,
+            "Poiseuille L2 error: {:?} (percent; near-outlet profile against the analytic parabola)",
+            100.0 * channel.poiseuille_error
+        )?;
+        writeln!(
+            f,
+            "pressure CG iterations per step: mean {:?}, max {}",
+            channel.mean_pressure_iterations, channel.max_pressure_iterations
+        )?;
+        writeln!(
+            f,
+            "max |div v| after projection: {:?} 1/s",
+            channel.max_divergence
+        )?;
+        writeln!(f, "inlet flux: {:?} m^2/s", channel.inlet_flux)?;
+        writeln!(f, "outlet flux: {:?} m^2/s", channel.outlet_flux)?;
         write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
     }
 
@@ -5871,6 +6057,54 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(config.grid.dx())
             ));
         }
+        Config::Channel(config) => {
+            let channel = outcome
+                .channel
+                .expect("an open channel run has channel figures");
+            out.push_str(&format!(
+                "  \"inflow_velocity\": {},\n",
+                json_number(config.inflow)
+            ));
+            out.push_str(&format!(
+                "  \"max_velocity\": {},\n",
+                json_number(channel.max_velocity)
+            ));
+            out.push_str(&format!(
+                "  \"mean_outlet_velocity\": {},\n",
+                json_number(channel.centreline_mean)
+            ));
+            out.push_str(&format!(
+                "  \"poiseuille_l2_error\": {},\n",
+                json_number(channel.poiseuille_error)
+            ));
+            out.push_str(&format!(
+                "  \"pressure_iterations_mean\": {},\n",
+                json_number(channel.mean_pressure_iterations)
+            ));
+            out.push_str(&format!(
+                "  \"pressure_iterations_max\": {},\n",
+                channel.max_pressure_iterations
+            ));
+            out.push_str(&format!(
+                "  \"max_divergence\": {},\n",
+                json_number(channel.max_divergence)
+            ));
+            out.push_str(&format!(
+                "  \"inlet_flux\": {},\n",
+                json_number(channel.inlet_flux)
+            ));
+            out.push_str(&format!(
+                "  \"outlet_flux\": {},\n",
+                json_number(channel.outlet_flux)
+            ));
+            out.push_str(&format!(
+                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}, \"dy\": {}}},\n",
+                config.grid.nx(),
+                config.grid.ny(),
+                json_number(config.grid.dx()),
+                json_number(config.grid.dy())
+            ));
+        }
         Config::Flow(config) => {
             let flow = outcome.flow.expect("a coupled run has flow figures");
             out.push_str(&format!(
@@ -6798,6 +7032,7 @@ mod surrogate_tests {
         assert!(reason.contains("above the trained limit"), "{reason}");
     }
 
+    #[test]
     fn analytic_birth_death_handles_equal_rates_and_pure_death() {
         let (mean, std) = super::analytic_birth_death(10.0, 2.0, 2.0, 3.0);
         assert!((mean - 10.0).abs() < 1.0e-12);
