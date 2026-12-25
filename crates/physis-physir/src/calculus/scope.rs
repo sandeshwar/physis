@@ -31,6 +31,14 @@ pub struct Symbol {
     pub statics: Statics,
 }
 
+/// A named member of a material or body that is not a typed literal, kept as
+/// the expression to translate and an optional constitutive frame.
+#[derive(Debug, Clone)]
+struct OwnerMember {
+    value: Expr,
+    frame: Option<Frame>,
+}
+
 /// One balance equation of a law, both sides translated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Equation {
@@ -48,7 +56,7 @@ pub struct Equation {
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     symbols: BTreeMap<String, Symbol>,
-    owners: BTreeMap<String, BTreeMap<String, Expr>>,
+    owners: BTreeMap<String, BTreeMap<String, OwnerMember>>,
     aliases: BTreeMap<String, String>,
     functions: BTreeMap<String, Function>,
     disabled_functions: BTreeSet<String>,
@@ -134,7 +142,13 @@ impl Scope {
                                 );
                             }
                             Member::Property(binding) => {
-                                members.insert(binding.name.clone(), binding.value.clone());
+                                members.insert(
+                                    binding.name.clone(),
+                                    OwnerMember {
+                                        value: binding.value.clone(),
+                                        frame: None,
+                                    },
+                                );
                             }
                         }
                     }
@@ -149,8 +163,15 @@ impl Scope {
                 Item::Material(material) => {
                     let mut members = BTreeMap::new();
                     for binding in &material.entries {
-                        members.insert(binding.name.clone(), binding.value.clone());
-                        if let Some(statics) = literal_statics(&binding.value) {
+                        let frame = binding.frame.map(Frame::from);
+                        members.insert(
+                            binding.name.clone(),
+                            OwnerMember {
+                                value: binding.value.clone(),
+                                frame,
+                            },
+                        );
+                        if let Some(statics) = literal_statics(&binding.value, frame) {
                             let qualified = format!("{}.{}", material.name, binding.name);
                             self.symbols.insert(
                                 qualified.clone(),
@@ -165,8 +186,15 @@ impl Scope {
                     for phase in &material.phases {
                         let mut phase_members = BTreeMap::new();
                         for binding in &phase.entries {
-                            phase_members.insert(binding.name.clone(), binding.value.clone());
-                            if let Some(statics) = literal_statics(&binding.value) {
+                            let frame = binding.frame.map(Frame::from);
+                            phase_members.insert(
+                                binding.name.clone(),
+                                OwnerMember {
+                                    value: binding.value.clone(),
+                                    frame,
+                                },
+                            );
+                            if let Some(statics) = literal_statics(&binding.value, frame) {
                                 let qualified =
                                     format!("{}.{}.{}", material.name, phase.name, binding.name);
                                 self.symbols.insert(
@@ -229,7 +257,13 @@ impl Scope {
                     self.declare_field(Some(&population.name), field, frame, diagnostics);
                 }
                 Member::Property(binding) => {
-                    members.insert(binding.name.clone(), binding.value.clone());
+                    members.insert(
+                        binding.name.clone(),
+                        OwnerMember {
+                            value: binding.value.clone(),
+                            frame: None,
+                        },
+                    );
                 }
             }
         }
@@ -557,7 +591,16 @@ impl Scope {
         }
         match self.owners.get(&owner) {
             Some(members) => match members.get(name) {
-                Some(value) => self.translate(value),
+                Some(member) => {
+                    let term = self.translate(&member.value)?;
+                    Ok(match member.frame {
+                        Some(frame) => Term::symbol(
+                            qualified,
+                            Statics::new(term.dimension(), term.form(), Some(frame)),
+                        ),
+                        None => term,
+                    })
+                }
                 None => Err(diagnostic(format!("`{owner}` has no member `{name}`"))),
             },
             None => Err(diagnostic(format!(
@@ -627,11 +670,12 @@ fn half() -> Rational {
 /// The type of a material constant written as a literal.
 ///
 /// Material parameters stay symbolic (so `∇·(m.k * ∇T)` keeps its shape) but
-/// carry the dimension their literal declares.
-fn literal_statics(expr: &Expr) -> Option<Statics> {
+/// carry the dimension their literal declares and any frame the binding
+/// declares.
+fn literal_statics(expr: &Expr, frame: Option<Frame>) -> Option<Statics> {
     match expr {
-        Expr::Number(_) => Some(Statics::new(Dimension::dimensionless(), Form::Point, None)),
-        Expr::Tuple(_) => Some(Statics::new(Dimension::dimensionless(), Form::Edge, None)),
+        Expr::Number(_) => Some(Statics::new(Dimension::dimensionless(), Form::Point, frame)),
+        Expr::Tuple(_) => Some(Statics::new(Dimension::dimensionless(), Form::Edge, frame)),
         Expr::Quantity { value, unit } => {
             let unit = parse_unit(&unit.text).ok()?;
             let form = match value.as_ref() {
@@ -639,7 +683,7 @@ fn literal_statics(expr: &Expr) -> Option<Statics> {
                 Expr::Number(_) => Form::Point,
                 _ => return None,
             };
-            Some(Statics::new(*unit.dimension(), form, None))
+            Some(Statics::new(*unit.dimension(), form, frame))
         }
         _ => None,
     }

@@ -101,8 +101,8 @@ impl Frames {
 ///
 /// Reports
 ///
-/// - `∂/∂t` applied to a Lagrangian (body-local) quantity;
-/// - `D/Dt` applied to a Eulerian field;
+/// - `∂/∂t` applied to a Lagrangian quantity;
+/// - `D/Dt` applied to a Eulerian quantity;
 /// - a frame conversion that is a no-op or has no source frame;
 /// - one term that combines Eulerian and Lagrangian quantities without an
 ///   explicit conversion.
@@ -167,7 +167,7 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
             let inner = walk_frames(expr.as_ref(), diagnostics);
             if inner.lagrangian {
                 diagnostics.push(diagnostic(format!(
-                    "∂/∂{var} of a Lagrangian (body-local) quantity: use the material derivative D/Dt"
+                    "∂/∂{var} of a Lagrangian quantity: use the material derivative D/Dt"
                 )));
                 return Frames {
                     reported: true,
@@ -180,7 +180,7 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
             let inner = walk_frames(expr.as_ref(), diagnostics);
             if inner.eulerian {
                 diagnostics.push(diagnostic(
-                    "D/Dt of a Eulerian field: a material derivative follows Lagrangian matter",
+                    "D/Dt of a Eulerian quantity: a material derivative follows Lagrangian matter",
                 ));
             }
             Frames {

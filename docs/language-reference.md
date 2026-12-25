@@ -366,19 +366,26 @@ The attribute value must be `eulerian` or `lagrangian`. It is the field's
 effective frame, so the derivative rules follow it; when it contradicts the
 declaration site it is diagnosed as a frame error.
 
+A material or phase binding may also declare an explicit frame after its value,
+as in `k: 45.0<W/(m*K)> [frame: lagrangian]`. That records which frame the
+constitutive quantity is evaluated in, so a law's time derivative of the
+binding is checked against it. An unannotated material binding stays frame
+agnostic.
+
 | Declaration | Inferred frame |
 | --- | --- |
 | a top-level `field` | Eulerian |
 | a `field` member of a `body` or `population` | Lagrangian |
-| a material binding or numeric literal | no frame (frame agnostic) |
+| a material binding without `[frame: …]` or a numeric literal | no frame (frame agnostic) |
+| a material or phase binding with `[frame: …]` | the declared frame |
 | `g`, `x`, builtin vectors | Eulerian |
 
 The spelling of a derivative and the effective frame are then checked:
 
 | Source | AST | Rule |
 | --- | --- | --- |
-| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian fields; rejected on a Lagrangian field |
-| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian fields; rejected on a Eulerian field |
+| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian quantities; rejected on a Lagrangian quantity |
+| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian quantities; rejected on a Eulerian quantity |
 
 `d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
@@ -398,9 +405,9 @@ motion, whose differential relation is the material derivative
 `D/Dt = ∂/∂t + (v·∇)`; because it is a conversion rather than a derivative, the
 dimension is not divided by time. A conversion of a quantity that already has
 the target frame is a no-op and is rejected, as is a conversion of a
-frame-agnostic value such as a numeric literal or a material binding. The
-converted value still obeys the ordinary derivative and mixing rules, so
-`∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
+frame-agnostic value such as a numeric literal or an unannotated material
+binding. The converted value still obeys the ordinary derivative and mixing
+rules, so `∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
 
 ```phys
 domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
@@ -426,9 +433,25 @@ frames.phys:8:5: error: Frames: frame error in an equation
 An explicit `[frame: lagrangian]` on a free field contradicts its Eulerian
 declaration site and is rejected, so there is still no way to declare a
 Lagrangian free field. The explicit conversions `eulerian(f)` and
-`lagrangian(f)` are the frame conversion operators; `D/Dt` remains the
-explicit material derivative, and a material's constitutive bindings carry no
-frame.
+`lagrangian(f)` are the frame conversion operators and `D/Dt` remains the
+explicit material derivative.
+
+A constitutive binding that states its frame participates in the same checks:
+
+```phys
+material Steel {
+    k: 45.0<W/(m*K)> [frame: lagrangian],
+    phase Liquid { rate: 2.0<1/s> [frame: eulerian] }
+}
+law Solid(m: Steel) over Tank { D/Dt(m.k) == 0<W/(m*K*s)> }
+law Fluid(m: Steel) over Tank { ∂(m.Liquid.rate)/∂t == 0<1/s^2> }
+```
+
+`D/Dt(m.k)` accepts the Lagrangian `k`, while `∂(m.k)/∂t` is a frame error;
+the reverse holds for the Eulerian `rate`. The frame also participates in
+mixing checks, so a framed binding combined with a quantity of the other frame
+is rejected unless a conversion or material derivative makes the relationship
+explicit.
 
 ## Expressions
 
@@ -568,7 +591,8 @@ material-decl    = "material" ident "{" material-entries "}" ;
 material-entries = { ( binding | phase-decl ) [ "," | ";" ] } ;
 phase-decl       = "phase" ident "{" bindings "}" ;
 bindings         = { binding [ "," | ";" ] } ;
-binding          = ident ":" expression ;
+binding          = ident ":" expression [ frame-attr ] ;
+frame-attr       = "[" "frame" ":" ( "eulerian" | "lagrangian" ) "]" ;
 ```
 
 A material is a list of named values plus optional phase blocks. Each value is
@@ -578,6 +602,14 @@ properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` in
 `Pa*s`, `cp` in `J/(kg*K)`, `k` in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`,
 `E` in `Pa`, and `nu` dimensionless. Other binding names are accepted as
 arbitrary expressions.
+
+A material or phase binding may carry an optional
+`[frame: eulerian|lagrangian]` attribute after its value. It records the frame
+in which the constitutive quantity is evaluated and is used by the derivative
+and mixing checks: `∂(m.k)/∂t` is rejected for a Lagrangian binding, while
+`D/Dt(m.k)` is accepted (the reverse holds for a Eulerian binding). A binding
+without the attribute stays frame agnostic. The attribute is not accepted on
+species or reaction bindings.
 
 A `phase` block declares a named phase of the material with its own bindings.
 The checker type-checks each phase's known bindings with the same dimensions as
@@ -1153,10 +1185,14 @@ cover.
   Multiple laws conserving the same quantity are checked independently.
 - **Constitutive frames.** Fields accept an explicit
   `[frame: eulerian|lagrangian]` attribute that must agree with the declaration
-  site (top-level Eulerian, body and population fields Lagrangian), and
-  `eulerian(f)` / `lagrangian(f)` convert a quantity to the other frame.
-  A material's constitutive bindings still carry no frame, so a constitutive
-  law cannot yet declare which frame its rate is evaluated in.
+  site (top-level Eulerian, body and population fields Lagrangian). Material
+  and phase bindings accept the same attribute after their value, recording
+  which frame the constitutive quantity is evaluated in, and `eulerian(f)` /
+  `lagrangian(f)` convert a quantity to the other frame. The checker uses a
+  binding's frame in the derivative and mixing checks: an Eulerian time
+  derivative of a Lagrangian binding is rejected in favour of `D/Dt`, and the
+  reverse holds for an Eulerian binding. A binding without the attribute stays
+  frame agnostic.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
   boundary whose declared domains/bodies match the coupled set (a surface
   naming an unrelated entity, omitting an entity the couple body references, or

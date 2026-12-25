@@ -514,6 +514,65 @@ law Bad over Sphere { D/Dt(eulerian(T_s)) == 0<K/s> }
 }
 
 #[test]
+fn constitutive_binding_frames_accept_their_derivative() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Steel {
+    rate: 2.0<1/s> [frame: lagrangian]
+    scaled: 2.0 * 1.0<W/(m*K)> [frame: lagrangian]
+    phase Liquid {
+        flux: 1.0<W/m²> [frame: eulerian]
+    }
+}
+law Solid(m: Steel) over Tank {
+    D/Dt(m.rate) == 0<1/s^2>
+    D/Dt(m.scaled) == 0<W/(m*K*s)>
+}
+law Fluid(m: Steel) over Tank { ∂(m.Liquid.flux)/∂t == 0<W/(m²*s)> }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_wrong_frame_derivative_of_a_constitutive_binding_is_reported() {
+    for (source, expected) in [
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { rate: 2.0<1/s> [frame: lagrangian] }
+law Bad(m: Steel) over Tank { ∂(m.rate)/∂t == 0<1/s^2> }
+"#,
+            "∂/∂t of a Lagrangian",
+        ),
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { rate: 2.0<1/s> [frame: eulerian] }
+law Bad(m: Steel) over Tank { D/Dt(m.rate) == 0<1/s^2> }
+"#,
+            "D/Dt of a Eulerian",
+        ),
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { phase Solid { rate: 2.0<1/s> [frame: lagrangian] } }
+law Bad(m: Steel) over Tank { ∂(m.Solid.rate)/∂t == 0<1/s^2> }
+"#,
+            "∂/∂t of a Lagrangian",
+        ),
+    ] {
+        let found = diagnostics(source);
+        assert!(
+            found.iter().any(|diagnostic| matches!(
+                &diagnostic.kind,
+                DiagnosticKind::FrameViolation { detail } if detail.contains(expected)
+            )),
+            "expected `{expected}` in {found:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_no_op_frame_conversion_is_reported() {
     let source = r#"
 domain Tank : Volume3D<m>
