@@ -906,6 +906,28 @@ fn documented_run_flags_match_cli() {
     let output = Command::new(EXE)
         .args([
             "run",
+            "examples/tissue_oxygen_2d.phys",
+            "--spatial-exact",
+            "--steps",
+            "1",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--spatial-exact must reject a 2D reaction module"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--spatial-exact only supports the 3D spatial reaction solver"),
+        "--spatial-exact should name the flag the user passed"
+    );
+
+    let output = Command::new(EXE)
+        .args([
+            "run",
             "examples/hot_sphere_3d.phys",
             "--amr",
             "--steps",
