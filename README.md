@@ -263,6 +263,8 @@ does not retain spans.
   the tiled conduction mode, the conservation story and the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
+- [Changelog](CHANGELOG.md): what each release contains and the commits behind
+  it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
 documentation, all six example programs, and the documented check/run output

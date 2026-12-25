@@ -144,7 +144,7 @@ agree to `1.5e-8` relative. That pair is not a fresh-build stage.
 - The reader's `minimal.phys` checks as `ok: 4 items` and formats cleanly.
 - `physis run examples/capillary_o2.phys` exits `2` with the documented
   `SoftVolume3D` error.
-- The C host prints `ok: no diagnostics (physis 0.1.0)`.
+- The C host prints `ok: no diagnostics (physis 0.2.0)`.
 - The Python host prints the same grid and drift numbers as the CLI.
 - `xtask bench --check` reports every CPU metric inside its band.
 

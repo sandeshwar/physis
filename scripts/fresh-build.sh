@@ -369,7 +369,7 @@ if command -v cc >/dev/null 2>&1; then
             "$CARGO_TARGET_DIR/debug/libphysis_ffi.a" $embed_libs -o "$CARGO_TARGET_DIR/physis-check"
         stage "examples/embed: run the C host" \
             ./target/physis-check examples/hot_sphere_2d.phys
-        require_line "C host" "ok: no diagnostics (physis 0.1.0)"
+        require_line "C host" "ok: no diagnostics (physis 0.2.0)"
     else
         skip "examples/embed" "cargo build did not produce libphysis_ffi.a"
     fi

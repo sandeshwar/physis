@@ -720,7 +720,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "physis-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "physis-core",
@@ -736,11 +736,11 @@ dependencies = [
 
 [[package]]
 name = "physis-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "physis-discir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-core",
  "physis-space",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "physis-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-core",
  "physis-discir",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "physis-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "naga",
  "physis-discir",
@@ -769,21 +769,21 @@ dependencies = [
 
 [[package]]
 name = "physis-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-discir",
 ]
 
 [[package]]
 name = "physis-mpm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-discir",
 ]
 
 [[package]]
 name = "physis-physir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-core",
  "physis-syntax",
@@ -791,32 +791,32 @@ dependencies = [
 
 [[package]]
 name = "physis-reaction"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-space",
 ]
 
 [[package]]
 name = "physis-scale"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-space",
 ]
 
 [[package]]
 name = "physis-space"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "physis-surrogate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "physis-discir",
 ]
 
 [[package]]
 name = "physis-syntax"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "pin-project-lite"
@@ -1525,7 +1525,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "physis-discir",
