@@ -897,8 +897,39 @@ come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and `ATP` as a
 zero-atom energy carrier) plus any `species` declaration with a `formula`
 binding. An unknown species produces a warning and skips atom balance for the
 whole side. A reaction's `activation_energy` binding is typed in `J/mol` (for
-example `activation_energy: 40.0<kJ/mol>`). Other bindings such as `rate` are
-ordinary, uninterpreted bindings; there is no typed rate-law declaration.
+example `activation_energy: 40.0<kJ/mol>`).
+
+A `rate` binding is a typed rate law. The accepted forms are:
+
+- `arrhenius(A: …, Ea: …, T: …)` — `A` is the rate constant, `Ea` is an
+  activation energy in `J/mol`, and `T` (optional) is a temperature in `K`.
+  `Ea` may be a quantity or the reaction's `activation_energy` binding; if
+  `Ea` is omitted, the `activation_energy` binding is used.
+- `mass_action(k: …)` — `k` has the rate-constant dimension for the reaction's
+  order.
+- `michaelis_menten(Vmax: …, Km: …, substrate: …)` — `Vmax` is a volumetric
+  rate in `mol/(m³*s)`, `Km` is a concentration in `mol/m³`, and `substrate`
+  names a species.
+- A plain expression whose dimension is the reaction's rate constant.
+
+The rate constant is `1/s` for a first-order reaction and `(m³/mol)^(n−1)/s`
+for order `n`, where `n` is the sum of the reactant stoichiometric
+coefficients. A value with any other dimension is rejected, and an unknown
+rate-law name is reported.
+
+```phys
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction Isomerise over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+}
+```
+
+A first-order reaction may also write the rate constant directly, as in
+`rate: 0.5<1/s>`.
 
 ### `couple`
 
@@ -1026,16 +1057,17 @@ cover.
 
 - **Full semantic checking of every declaration.** Domains check their known
   attributes (`box`, `adaptive`, `inflow`) for shape, dimension and range,
-  known material, species and reaction bindings are typed, and body and
-  population properties are checked: body `gravity`, `vel`, `omega`, lengths,
+  known material, species and reaction bindings are typed (including a typed
+  `rate` law), and body and population properties are checked: body `gravity`, `vel`, `omega`, lengths,
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
 - **Material and species semantics.** Materials are flat bindings, with no
   phase blocks or constitutive equations. Species gain atom and charge data
   only from a `formula` and `charge` binding. Reactions may declare a typed
-  `activation_energy` in `J/mol`, but there is no rate-law declaration and
-  `rate` remains an ordinary uninterpreted binding.
+  `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
+  `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other
+  reaction bindings remain uninterpreted.
 - **Conservation proofs beyond the check heuristic.** `conserves` checks that
   the flux named by the claim appears in a divergence whose sign balances the
   conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), and rejects a

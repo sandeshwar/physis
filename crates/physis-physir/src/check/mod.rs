@@ -225,6 +225,16 @@ pub enum DiagnosticKind {
         /// The dimension found on the value.
         found: Dimension,
     },
+    /// A reaction's `rate` names a rate law the checker does not know.
+    UnknownRateLaw {
+        /// The rate-law name as written.
+        name: String,
+    },
+    /// A reaction's `rate` law is malformed or has a missing argument.
+    RateLaw {
+        /// Why the rate law was rejected.
+        detail: String,
+    },
     /// A body shape call does not have one coordinate per space dimension.
     ShapeArity {
         /// The body whose shape is malformed.

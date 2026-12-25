@@ -1260,7 +1260,10 @@ fn spatial_and_3d_reaction_unsupported_combinations_exit_two() {
 #[test]
 fn an_unsupported_reaction_law_exits_two() {
     let source = fs::read_to_string(tissue_example()).expect("the example is readable");
-    let unsupported = source.replace("michaelis_menten", "arrhenius");
+    let unsupported = source.replace(
+        "michaelis_menten(Vmax: 5.0e-4<mol/(m³*s)>, Km: 0.1<mol/m³>, substrate: O2_tissue)",
+        "arrhenius(A: 1.0<(m³/mol)^6/s>, Ea: 40.0<kJ/mol>)",
+    );
     assert_ne!(source, unsupported, "the fixture changed the rate law");
     let fixture = TempPhys::new(&unsupported);
     let output = fixture.run();
