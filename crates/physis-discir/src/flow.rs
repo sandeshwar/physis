@@ -76,6 +76,13 @@ pub enum FlowBc {
     NoSlip,
     /// Periodic wrap to the opposite side.
     Periodic,
+    /// A uniform normal inlet. On the low `x` side the stored face velocity is
+    /// `+u_in`; on the high `x` side it is `-u_in`, so the flow enters the
+    /// domain. The tangential velocity is zero.
+    Inflow,
+    /// A zero-gradient outlet: the boundary face copies the adjacent interior
+    /// face, for both velocity components.
+    Outflow,
 }
 
 /// Boundary conditions for all four sides of the flow domain.
@@ -121,6 +128,19 @@ impl FlowBounds {
             top: FlowBc::NoSlip,
         }
     }
+
+    /// Uniform inflow on the low `x` side, zero-gradient outflow on the high
+    /// `x` side, and no-slip walls on the two `y` sides.
+    ///
+    /// The inflow speed is set by [`FlowConfig::inflow_velocity`].
+    pub fn inflow_outflow() -> Self {
+        Self {
+            left: FlowBc::Inflow,
+            right: FlowBc::Outflow,
+            bottom: FlowBc::NoSlip,
+            top: FlowBc::NoSlip,
+        }
+    }
 }
 
 impl Default for FlowBounds {
@@ -149,6 +169,10 @@ pub struct FlowConfig {
     /// Zero is a stationary no-slip lid; a nonzero value slides the top wall
     /// and drives a lid-driven cavity. Ignored when the top side is periodic.
     pub lid_velocity: f64,
+    /// Uniform normal inflow speed for any [`FlowBc::Inflow`] side, in m/s.
+    ///
+    /// Ignored unless at least one side is an inlet.
+    pub inflow_velocity: f64,
     /// Relative tolerance of the pressure Poisson solve.
     pub pressure_tolerance: f64,
     /// Cap on conjugate-gradient iterations.
@@ -167,6 +191,7 @@ impl FlowConfig {
             brinkman: None,
             bounds: FlowBounds::no_slip(),
             lid_velocity: 0.0,
+            inflow_velocity: 0.0,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
         }
@@ -205,6 +230,12 @@ impl FlowConfig {
     /// Sets the tangential `x` velocity of the top wall (a sliding lid).
     pub fn with_lid_velocity(mut self, lid_velocity: f64) -> Self {
         self.lid_velocity = lid_velocity;
+        self
+    }
+
+    /// Sets the uniform normal speed of any inflow side.
+    pub fn with_inflow_velocity(mut self, inflow_velocity: f64) -> Self {
+        self.inflow_velocity = inflow_velocity;
         self
     }
 
@@ -530,24 +561,24 @@ impl IncompressibleFlow {
                 self.velocity.y.set(i, j, [v]);
             }
         }
-        momentum::enforce_velocity_bounds(
-            &mut self.velocity.x,
-            &mut self.velocity.y,
-            &grid,
-            self.config.bounds,
-        );
+        let walls = self.walls();
+        momentum::enforce_velocity_bounds(&mut self.velocity.x, &mut self.velocity.y, &grid, walls);
     }
 
     /// Overwrites the face velocity with an existing field and enforces walls.
     pub fn set_velocity(&mut self, velocity: FaceVector2D) {
         self.velocity = velocity;
         let grid = self.grid.clone();
-        momentum::enforce_velocity_bounds(
-            &mut self.velocity.x,
-            &mut self.velocity.y,
-            &grid,
-            self.config.bounds,
-        );
+        let walls = self.walls();
+        momentum::enforce_velocity_bounds(&mut self.velocity.x, &mut self.velocity.y, &grid, walls);
+    }
+
+    fn walls(&self) -> momentum::WallMotion {
+        momentum::WallMotion {
+            bounds: self.config.bounds,
+            lid_velocity: self.config.lid_velocity,
+            inflow_velocity: self.config.inflow_velocity,
+        }
     }
 
     /// The scalar transport model for advecting temperature with the current
@@ -661,12 +692,9 @@ impl IncompressibleFlow {
 
         let mut u = self.velocity.x.clone();
         let mut v = self.velocity.y.clone();
-        momentum::enforce_velocity_bounds(&mut u, &mut v, &grid, bounds);
+        let walls = self.walls();
+        momentum::enforce_velocity_bounds(&mut u, &mut v, &grid, walls);
 
-        let walls = momentum::WallMotion {
-            bounds,
-            lid_velocity: self.config.lid_velocity,
-        };
         let (adv_cell_u, adv_cell_v) = momentum::advective_tendency(&u, &v, &grid, walls);
         let adv_u = momentum::face_interp_x(&adv_cell_u, &grid);
         let adv_v = momentum::face_interp_y(&adv_cell_v, &grid);
@@ -743,7 +771,7 @@ impl IncompressibleFlow {
             }
         }
         let moment_before_enforce = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
-        momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
+        momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, walls);
         enforcement_angular += rho
             * (body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot)
                 - moment_before_enforce);
@@ -868,7 +896,8 @@ impl IncompressibleFlow {
             }
         }
         let moment_before_enforce = body::weighted_moment(&u_new, &v_new, &grid, self.body_pivot);
-        momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
+        let walls = self.walls();
+        momentum::enforce_projected_bounds(&mut u_new, &mut v_new, &grid, walls);
         enforcement_angular += rho
             * (body::weighted_moment(&u_new, &v_new, &grid, self.body_pivot)
                 - moment_before_enforce);
@@ -1155,7 +1184,12 @@ pub fn project_velocity(
 
     let mut u_pred = predicted.x.clone();
     let mut v_pred = predicted.y.clone();
-    momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, bounds);
+    let walls = momentum::WallMotion {
+        bounds,
+        lid_velocity: 0.0,
+        inflow_velocity: 0.0,
+    };
+    momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, walls);
 
     let predicted_velocity = FaceVector2D {
         x: u_pred.clone(),
@@ -1200,7 +1234,7 @@ pub fn project_velocity(
             v_new.set(i, j, [v_pred.value(ii, jj) - dt * gradient.y.value(ii, jj)]);
         }
     }
-    momentum::enforce_velocity_bounds(&mut u_new, &mut v_new, &grid, bounds);
+    momentum::enforce_projected_bounds(&mut u_new, &mut v_new, &grid, walls);
 
     Ok(Projection {
         velocity: FaceVector2D { x: u_new, y: v_new },

@@ -23,7 +23,7 @@ use super::{FlowBc, FlowBounds};
 /// (mirror) cell ghost, a periodic side wraps.
 pub(crate) fn cell_bounds(bounds: FlowBounds) -> Bounds {
     let map = |side: FlowBc| match side {
-        FlowBc::NoSlip => Bc::Neumann,
+        FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => Bc::Neumann,
         FlowBc::Periodic => Bc::Periodic,
     };
     Bounds {
@@ -35,11 +35,13 @@ pub(crate) fn cell_bounds(bounds: FlowBounds) -> Bounds {
 }
 
 /// Wall motion passed alongside the boundary layout: the domain bounds plus the
-/// tangential `x` velocity of a moving top lid (zero for a stationary wall).
+/// tangential `x` velocity of a moving top lid (zero for a stationary wall)
+/// and the normal speed of any inflow side.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WallMotion {
     pub bounds: FlowBounds,
     pub lid_velocity: f64,
+    pub inflow_velocity: f64,
 }
 
 /// Velocity at `x` face `(i, j)`, resolving the staggered boundary conditions.
@@ -55,11 +57,13 @@ pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: 
         match bounds.bottom {
             FlowBc::Periodic => j + ny,
             FlowBc::NoSlip => return -u_at(u, grid, walls, i, 0),
+            FlowBc::Inflow | FlowBc::Outflow => return u_at(u, grid, walls, i, 0),
         }
     } else if j >= ny {
         match bounds.top {
             FlowBc::Periodic => j - ny,
             FlowBc::NoSlip => return 2.0 * walls.lid_velocity - u_at(u, grid, walls, i, ny - 1),
+            FlowBc::Inflow | FlowBc::Outflow => return u_at(u, grid, walls, i, ny - 1),
         }
     } else {
         j
@@ -68,11 +72,15 @@ pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: 
         match bounds.left {
             FlowBc::Periodic => ((i % nx) + nx) % nx,
             FlowBc::NoSlip => return 0.0,
+            FlowBc::Inflow => return walls.inflow_velocity,
+            FlowBc::Outflow => return u_at(u, grid, walls, 0, jj),
         }
     } else if i > nx {
         match bounds.right {
             FlowBc::Periodic => i % nx,
             FlowBc::NoSlip => return 0.0,
+            FlowBc::Inflow => return -walls.inflow_velocity,
+            FlowBc::Outflow => return u_at(u, grid, walls, nx, jj),
         }
     } else {
         i
@@ -87,12 +95,14 @@ pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j:
     let ii = if i < 0 {
         match bounds.left {
             FlowBc::Periodic => i + nx,
-            FlowBc::NoSlip => return -v_at(v, grid, bounds, 0, j),
+            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, bounds, 0, j),
+            FlowBc::Outflow => return v_at(v, grid, bounds, 0, j),
         }
     } else if i >= nx {
         match bounds.right {
             FlowBc::Periodic => i - nx,
-            FlowBc::NoSlip => return -v_at(v, grid, bounds, nx - 1, j),
+            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, bounds, nx - 1, j),
+            FlowBc::Outflow => return v_at(v, grid, bounds, nx - 1, j),
         }
     } else {
         i
@@ -100,12 +110,12 @@ pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j:
     let jj = if j < 0 {
         match bounds.bottom {
             FlowBc::Periodic => ((j % ny) + ny) % ny,
-            FlowBc::NoSlip => return 0.0,
+            FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => return 0.0,
         }
     } else if j > ny {
         match bounds.top {
             FlowBc::Periodic => j % ny,
-            FlowBc::NoSlip => return 0.0,
+            FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => return 0.0,
         }
     } else {
         j
@@ -113,23 +123,142 @@ pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j:
     v.value(ii, jj)
 }
 
-/// Vanishes the wall-normal velocity on no-slip sides and ties the duplicated
-/// periodic faces together.
+/// Vanishes the wall-normal velocity on no-slip sides, prescribes the normal
+/// inflow speed, extrapolates the outlet, and ties duplicated periodic faces
+/// together.
 pub(crate) fn enforce_velocity_bounds(
     u: &mut Scalar2D,
     v: &mut Scalar2D,
     grid: &Grid2D,
-    bounds: FlowBounds,
+    walls: WallMotion,
 ) {
+    let bounds = walls.bounds;
+    let (nx, ny) = (grid.nx(), grid.ny());
+    match bounds.left {
+        FlowBc::NoSlip => {
+            for j in 0..ny {
+                u.set(0, j, [0.0]);
+            }
+        }
+        FlowBc::Inflow => {
+            for j in 0..ny {
+                u.set(0, j, [walls.inflow_velocity]);
+            }
+        }
+        FlowBc::Outflow => {
+            for j in 0..ny {
+                let value = u.value(1, j as isize);
+                u.set(0, j, [value]);
+            }
+        }
+        FlowBc::Periodic => {}
+    }
+    match bounds.right {
+        FlowBc::NoSlip => {
+            for j in 0..ny {
+                u.set(nx, j, [0.0]);
+            }
+        }
+        FlowBc::Inflow => {
+            for j in 0..ny {
+                u.set(nx, j, [-walls.inflow_velocity]);
+            }
+        }
+        FlowBc::Outflow => {
+            for j in 0..ny {
+                let value = u.value(nx as isize - 1, j as isize);
+                u.set(nx, j, [value]);
+            }
+        }
+        FlowBc::Periodic => {}
+    }
+    if bounds.left == FlowBc::Periodic && bounds.right == FlowBc::Periodic {
+        for j in 0..ny {
+            let val = u.value(0, j as isize);
+            u.set(nx, j, [val]);
+        }
+    }
+    match bounds.bottom {
+        FlowBc::NoSlip => {
+            for i in 0..nx {
+                v.set(i, 0, [0.0]);
+            }
+        }
+        FlowBc::Inflow => {
+            for i in 0..nx {
+                v.set(i, 0, [walls.inflow_velocity]);
+            }
+        }
+        FlowBc::Outflow => {
+            for i in 0..nx {
+                let value = v.value(i as isize, 1);
+                v.set(i, 0, [value]);
+            }
+        }
+        FlowBc::Periodic => {}
+    }
+    match bounds.top {
+        FlowBc::NoSlip => {
+            for i in 0..nx {
+                v.set(i, ny, [0.0]);
+            }
+        }
+        FlowBc::Inflow => {
+            for i in 0..nx {
+                v.set(i, ny, [-walls.inflow_velocity]);
+            }
+        }
+        FlowBc::Outflow => {
+            for i in 0..nx {
+                let value = v.value(i as isize, ny as isize - 1);
+                v.set(i, ny, [value]);
+            }
+        }
+        FlowBc::Periodic => {}
+    }
+    if bounds.bottom == FlowBc::Periodic && bounds.top == FlowBc::Periodic {
+        for i in 0..nx {
+            let val = v.value(i as isize, 0);
+            v.set(i, ny, [val]);
+        }
+    }
+}
+
+/// Post-projection enforcement: pins walls, inlets and periodic duplicates but
+/// leaves an outflow face at the value the projection gave it.
+///
+/// Re-imposing a zero-gradient copy on the outlet after the projection would
+/// overwrite the pressure correction there and inject a divergence in the last
+/// fluid cell. The zero-gradient condition is applied before the momentum
+/// predictor instead; the projection then updates the outlet face through the
+/// pressure gradient (which is zero at a homogeneous-Neumann outlet, leaving the
+/// face at its predicted value and the divergence at round-off).
+pub(crate) fn enforce_projected_bounds(
+    u: &mut Scalar2D,
+    v: &mut Scalar2D,
+    grid: &Grid2D,
+    walls: WallMotion,
+) {
+    let bounds = walls.bounds;
     let (nx, ny) = (grid.nx(), grid.ny());
     if bounds.left == FlowBc::NoSlip {
         for j in 0..ny {
             u.set(0, j, [0.0]);
         }
     }
+    if bounds.left == FlowBc::Inflow {
+        for j in 0..ny {
+            u.set(0, j, [walls.inflow_velocity]);
+        }
+    }
     if bounds.right == FlowBc::NoSlip {
         for j in 0..ny {
             u.set(nx, j, [0.0]);
+        }
+    }
+    if bounds.right == FlowBc::Inflow {
+        for j in 0..ny {
+            u.set(nx, j, [-walls.inflow_velocity]);
         }
     }
     if bounds.left == FlowBc::Periodic && bounds.right == FlowBc::Periodic {
