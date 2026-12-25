@@ -64,8 +64,11 @@ domain-decl     = "domain", ident, ":", type-ref,
                   [ "embedded_in", ident ], [ attributes ] ;
 
 material-decl   = "material", ident, "{", material-entries, "}" ;
-material-entries = { ( binding | phase-decl ), binding-separator } ;
-phase-decl      = "phase", ident, "{", bindings, "}" ;
+material-entries = { ( binding | phase-decl | constitutive-decl ),
+                     binding-separator } ;
+phase-decl      = "phase", ident, "{", phase-entries, "}" ;
+phase-entries   = { ( binding | constitutive-decl ), binding-separator } ;
+constitutive-decl = "constitutive", ident, "=", expression ;
 
 species-decl    = "species", ident,
                   [ ( "in" | "over" ), ident ],

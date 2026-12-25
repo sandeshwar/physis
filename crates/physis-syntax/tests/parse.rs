@@ -82,6 +82,45 @@ material Water {
 }
 
 #[test]
+fn constitutive_equations_round_trip_through_the_formatter() {
+    let source = "\
+material Steel {
+    rho: 7850.0<kg/m³>,
+    k0: 45.0<W/(m*K)>,
+    T_ref: 293.15<K>,
+    constitutive k = k0 * (1.0 - 0.001<1/K> * (T - T_ref))
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        constitutive cp = 490.0<J/(kg*K)> * (1.0 + 0.001<1/K> * (T - T_ref))
+    }
+}
+";
+    let items = parse_module(source);
+    assert_eq!(items.len(), 1);
+    match &items[0] {
+        Item::Material(material) => {
+            assert_eq!(material.entries.len(), 3);
+            assert_eq!(material.constitutive.len(), 1);
+            assert_eq!(material.constitutive[0].target, "k");
+            assert_eq!(material.phases.len(), 1);
+            assert_eq!(material.phases[0].constitutive.len(), 1);
+            assert_eq!(material.phases[0].constitutive[0].target, "cp");
+        }
+        other => panic!("unexpected item: {other:?}"),
+    }
+
+    let formatted = format(&items);
+    assert!(formatted.contains("    constitutive k = "), "{formatted}");
+    assert!(
+        formatted.contains("        constitutive cp = "),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
 fn function_declarations_round_trip_through_the_formatter() {
     let source = "\
 function speed(d: Scalar<m>, t: Scalar<s>) = d / t

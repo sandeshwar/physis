@@ -5,10 +5,10 @@
 //! with several mistakes reports all of them in one pass.
 
 use crate::ast::{
-    Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member,
-    Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
-    StringPart, TypeRef, UnaryOp,
+    Argument, AssignOp, Attribute, BinOp, Binding, Body, Constitutive, Couple, Dimension, Domain,
+    DomainSet, Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law,
+    Material, Member, Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause,
+    Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -286,9 +286,12 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut entries = Vec::new();
         let mut phases = Vec::new();
+        let mut constitutive = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
             if self.check_word("phase") && matches!(self.peek_n(1), TokenKind::Ident(_)) {
                 phases.push(self.parse_phase()?);
+            } else if self.at_constitutive() {
+                constitutive.push(self.parse_constitutive()?);
             } else {
                 entries.push(self.parse_binding()?);
             }
@@ -300,6 +303,7 @@ impl<'a> Parser<'a> {
             name,
             entries,
             phases,
+            constitutive,
             span: Span::new(start, self.last_span.end),
         })
     }
@@ -309,11 +313,41 @@ impl<'a> Parser<'a> {
         self.expect_word("phase")?;
         let name = self.expect_ident("a phase name")?;
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let entries = self.parse_bindings()?;
+        let mut entries = Vec::new();
+        let mut constitutive = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.at_constitutive() {
+                constitutive.push(self.parse_constitutive()?);
+            } else {
+                entries.push(self.parse_binding()?);
+            }
+            self.eat(&TokenKind::Comma);
+            self.eat(&TokenKind::Semicolon);
+        }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(Phase {
             name,
             entries,
+            constitutive,
+            span: Span::new(start, self.last_span.end),
+        })
+    }
+
+    fn at_constitutive(&self) -> bool {
+        self.check_word("constitutive")
+            && matches!(self.peek_n(1), TokenKind::Ident(_))
+            && matches!(self.peek_n(2), TokenKind::Eq)
+    }
+
+    fn parse_constitutive(&mut self) -> Result<Constitutive, ParseError> {
+        let start = self.peek().span.start;
+        self.expect_word("constitutive")?;
+        let target = self.expect_ident("a binding name")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        Ok(Constitutive {
+            target,
+            value,
             span: Span::new(start, self.last_span.end),
         })
     }

@@ -104,17 +104,34 @@ impl PartialEq for Binding {
     }
 }
 
+/// `constitutive k = k0 * (T / T_ref)` inside a material or phase.
+#[derive(Debug, Clone)]
+pub struct Constitutive {
+    pub target: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+impl PartialEq for Constitutive {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.value == other.value
+    }
+}
+
 /// `phase Solid { rho: 900.0<kg/m³>, ... }` inside a material.
 #[derive(Debug, Clone)]
 pub struct Phase {
     pub name: String,
     pub entries: Vec<Binding>,
+    pub constitutive: Vec<Constitutive>,
     pub span: Span,
 }
 
 impl PartialEq for Phase {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.entries == other.entries
+        self.name == other.name
+            && self.entries == other.entries
+            && self.constitutive == other.constitutive
     }
 }
 
@@ -124,12 +141,16 @@ pub struct Material {
     pub name: String,
     pub entries: Vec<Binding>,
     pub phases: Vec<Phase>,
+    pub constitutive: Vec<Constitutive>,
     pub span: Span,
 }
 
 impl PartialEq for Material {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.entries == other.entries && self.phases == other.phases
+        self.name == other.name
+            && self.entries == other.entries
+            && self.phases == other.phases
+            && self.constitutive == other.constitutive
     }
 }
 
