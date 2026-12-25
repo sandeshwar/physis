@@ -17,7 +17,7 @@
 use crate::field::{FaceVector2D, Scalar2D};
 use crate::grid::{Bc, Bounds, Grid2D};
 
-use super::{FlowBc, FlowBounds};
+use super::{FlowBc, FlowBounds, InflowProfile};
 
 /// Cell-centred boundary conditions: a no-slip wall becomes a zero-gradient
 /// (mirror) cell ghost, a periodic side wraps.
@@ -42,6 +42,32 @@ pub(crate) struct WallMotion {
     pub bounds: FlowBounds,
     pub lid_velocity: f64,
     pub inflow_velocity: f64,
+    pub inflow_profile: InflowProfile,
+}
+
+/// Normal speed of an inflow side at tangential position `s` across an extent
+/// `extent`: a plug for [`InflowProfile::Uniform`], a Poiseuille parabola for
+/// [`InflowProfile::Parabolic`].
+fn inflow_speed(walls: WallMotion, s: f64, extent: f64) -> f64 {
+    match walls.inflow_profile {
+        InflowProfile::Uniform => walls.inflow_velocity,
+        InflowProfile::Parabolic => {
+            let normalized = s / extent;
+            6.0 * walls.inflow_velocity * normalized * (1.0 - normalized)
+        }
+    }
+}
+
+/// Prescribed normal `x` velocity at an inlet face in cell-centred row `j`.
+pub(crate) fn inflow_u(grid: &Grid2D, walls: WallMotion, j: isize) -> f64 {
+    let s = (j as f64 + 0.5) * grid.dy();
+    inflow_speed(walls, s, grid.dy() * grid.ny() as f64)
+}
+
+/// Prescribed normal `y` velocity at an inlet face in cell-centred column `i`.
+pub(crate) fn inflow_v(grid: &Grid2D, walls: WallMotion, i: isize) -> f64 {
+    let s = (i as f64 + 0.5) * grid.dx();
+    inflow_speed(walls, s, grid.dx() * grid.nx() as f64)
 }
 
 /// Velocity at `x` face `(i, j)`, resolving the staggered boundary conditions.
@@ -72,14 +98,14 @@ pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: 
         match bounds.left {
             FlowBc::Periodic => ((i % nx) + nx) % nx,
             FlowBc::NoSlip => return 0.0,
-            FlowBc::Inflow => return walls.inflow_velocity,
+            FlowBc::Inflow => return inflow_u(grid, walls, jj),
             FlowBc::Outflow => return u_at(u, grid, walls, 0, jj),
         }
     } else if i > nx {
         match bounds.right {
             FlowBc::Periodic => i % nx,
             FlowBc::NoSlip => return 0.0,
-            FlowBc::Inflow => return -walls.inflow_velocity,
+            FlowBc::Inflow => return -inflow_u(grid, walls, jj),
             FlowBc::Outflow => return u_at(u, grid, walls, nx, jj),
         }
     } else {
@@ -89,20 +115,21 @@ pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: 
 }
 
 /// Velocity at `y` face `(i, j)`, resolving the staggered boundary conditions.
-pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j: isize) -> f64 {
+pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: isize) -> f64 {
+    let bounds = walls.bounds;
     let nx = grid.nx() as isize;
     let ny = grid.ny() as isize;
     let ii = if i < 0 {
         match bounds.left {
             FlowBc::Periodic => i + nx,
-            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, bounds, 0, j),
-            FlowBc::Outflow => return v_at(v, grid, bounds, 0, j),
+            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, walls, 0, j),
+            FlowBc::Outflow => return v_at(v, grid, walls, 0, j),
         }
     } else if i >= nx {
         match bounds.right {
             FlowBc::Periodic => i - nx,
-            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, bounds, nx - 1, j),
-            FlowBc::Outflow => return v_at(v, grid, bounds, nx - 1, j),
+            FlowBc::NoSlip | FlowBc::Inflow => return -v_at(v, grid, walls, nx - 1, j),
+            FlowBc::Outflow => return v_at(v, grid, walls, nx - 1, j),
         }
     } else {
         i
@@ -110,12 +137,14 @@ pub(crate) fn v_at(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds, i: isize, j:
     let jj = if j < 0 {
         match bounds.bottom {
             FlowBc::Periodic => ((j % ny) + ny) % ny,
-            FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => return 0.0,
+            FlowBc::NoSlip | FlowBc::Outflow => return 0.0,
+            FlowBc::Inflow => return inflow_v(grid, walls, ii),
         }
     } else if j > ny {
         match bounds.top {
             FlowBc::Periodic => j % ny,
-            FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => return 0.0,
+            FlowBc::NoSlip | FlowBc::Outflow => return 0.0,
+            FlowBc::Inflow => return -inflow_v(grid, walls, ii),
         }
     } else {
         j
@@ -142,7 +171,7 @@ pub(crate) fn enforce_velocity_bounds(
         }
         FlowBc::Inflow => {
             for j in 0..ny {
-                u.set(0, j, [walls.inflow_velocity]);
+                u.set(0, j, [inflow_u(grid, walls, j as isize)]);
             }
         }
         FlowBc::Outflow => {
@@ -161,7 +190,7 @@ pub(crate) fn enforce_velocity_bounds(
         }
         FlowBc::Inflow => {
             for j in 0..ny {
-                u.set(nx, j, [-walls.inflow_velocity]);
+                u.set(nx, j, [-inflow_u(grid, walls, j as isize)]);
             }
         }
         FlowBc::Outflow => {
@@ -186,7 +215,7 @@ pub(crate) fn enforce_velocity_bounds(
         }
         FlowBc::Inflow => {
             for i in 0..nx {
-                v.set(i, 0, [walls.inflow_velocity]);
+                v.set(i, 0, [inflow_v(grid, walls, i as isize)]);
             }
         }
         FlowBc::Outflow => {
@@ -205,7 +234,7 @@ pub(crate) fn enforce_velocity_bounds(
         }
         FlowBc::Inflow => {
             for i in 0..nx {
-                v.set(i, ny, [-walls.inflow_velocity]);
+                v.set(i, ny, [-inflow_v(grid, walls, i as isize)]);
             }
         }
         FlowBc::Outflow => {
@@ -248,7 +277,7 @@ pub(crate) fn enforce_projected_bounds(
     }
     if bounds.left == FlowBc::Inflow {
         for j in 0..ny {
-            u.set(0, j, [walls.inflow_velocity]);
+            u.set(0, j, [inflow_u(grid, walls, j as isize)]);
         }
     }
     if bounds.right == FlowBc::NoSlip {
@@ -258,7 +287,7 @@ pub(crate) fn enforce_projected_bounds(
     }
     if bounds.right == FlowBc::Inflow {
         for j in 0..ny {
-            u.set(nx, j, [-walls.inflow_velocity]);
+            u.set(nx, j, [-inflow_u(grid, walls, j as isize)]);
         }
     }
     if bounds.left == FlowBc::Periodic && bounds.right == FlowBc::Periodic {
@@ -327,7 +356,8 @@ pub(crate) fn laplacian_u(u: &Scalar2D, grid: &Grid2D, walls: WallMotion) -> Sca
 }
 
 /// Discrete Laplacian of the `y` velocity on the faces it evolves.
-pub(crate) fn laplacian_v(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Scalar2D {
+pub(crate) fn laplacian_v(v: &Scalar2D, grid: &Grid2D, walls: WallMotion) -> Scalar2D {
+    let bounds = walls.bounds;
     let nx = grid.nx();
     let (dx, dy) = (grid.dx(), grid.dy());
     let (j0, j1) = v_face_range(grid, bounds);
@@ -335,11 +365,11 @@ pub(crate) fn laplacian_v(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Sc
     for j in j0..=j1 {
         for i in 0..nx {
             let (ii, jj) = (i as isize, j as isize);
-            let lap_x = (v_at(v, grid, bounds, ii + 1, jj) - 2.0 * v_at(v, grid, bounds, ii, jj)
-                + v_at(v, grid, bounds, ii - 1, jj))
+            let lap_x = (v_at(v, grid, walls, ii + 1, jj) - 2.0 * v_at(v, grid, walls, ii, jj)
+                + v_at(v, grid, walls, ii - 1, jj))
                 / (dx * dx);
-            let lap_y = (v_at(v, grid, bounds, ii, jj + 1) - 2.0 * v_at(v, grid, bounds, ii, jj)
-                + v_at(v, grid, bounds, ii, jj - 1))
+            let lap_y = (v_at(v, grid, walls, ii, jj + 1) - 2.0 * v_at(v, grid, walls, ii, jj)
+                + v_at(v, grid, walls, ii, jj - 1))
                 / (dy * dy);
             out.set(i, j, [lap_x + lap_y]);
         }
@@ -363,8 +393,7 @@ pub(crate) fn advective_tendency(
         for i in 0..nx {
             let (ii, jj) = (i as isize, j as isize);
             let centred_u = 0.5 * (u_at(u, grid, walls, ii, jj) + u_at(u, grid, walls, ii + 1, jj));
-            let centred_v =
-                0.5 * (v_at(v, grid, bounds, ii, jj) + v_at(v, grid, bounds, ii, jj + 1));
+            let centred_v = 0.5 * (v_at(v, grid, walls, ii, jj) + v_at(v, grid, walls, ii, jj + 1));
             uc.set_value(i, j, centred_u);
             vc.set_value(i, j, centred_v);
         }

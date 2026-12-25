@@ -76,13 +76,26 @@ pub enum FlowBc {
     NoSlip,
     /// Periodic wrap to the opposite side.
     Periodic,
-    /// A uniform normal inlet. On the low `x` side the stored face velocity is
+    /// A normal inlet. On the low `x` side the stored face velocity is
     /// `+u_in`; on the high `x` side it is `-u_in`, so the flow enters the
-    /// domain. The tangential velocity is zero.
+    /// domain. `u_in` is uniform or parabolic across the side as set by
+    /// [`FlowConfig::inflow_profile`]. The tangential velocity is zero.
     Inflow,
     /// A zero-gradient outlet: the boundary face copies the adjacent interior
     /// face, for both velocity components.
     Outflow,
+}
+
+/// Shape of the normal velocity across a [`FlowBc::Inflow`] side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflowProfile {
+    /// Plug flow: the normal speed is [`FlowConfig::inflow_velocity`] on every
+    /// face of the inlet.
+    Uniform,
+    /// Poiseuille flow across the tangential extent `H` of the side:
+    /// `u(s) = 6 U s (H - s) / H²`, zero at the walls and `3/2 U` on the
+    /// centreline, with mean [`FlowConfig::inflow_velocity`].
+    Parabolic,
 }
 
 /// Boundary conditions for all four sides of the flow domain.
@@ -129,10 +142,11 @@ impl FlowBounds {
         }
     }
 
-    /// Uniform inflow on the low `x` side, zero-gradient outflow on the high
-    /// `x` side, and no-slip walls on the two `y` sides.
+    /// Inflow on the low `x` side, zero-gradient outflow on the high `x` side,
+    /// and no-slip walls on the two `y` sides.
     ///
-    /// The inflow speed is set by [`FlowConfig::inflow_velocity`].
+    /// The inflow speed and profile are set by [`FlowConfig::inflow_velocity`]
+    /// and [`FlowConfig::inflow_profile`].
     pub fn inflow_outflow() -> Self {
         Self {
             left: FlowBc::Inflow,
@@ -169,10 +183,14 @@ pub struct FlowConfig {
     /// Zero is a stationary no-slip lid; a nonzero value slides the top wall
     /// and drives a lid-driven cavity. Ignored when the top side is periodic.
     pub lid_velocity: f64,
-    /// Uniform normal inflow speed for any [`FlowBc::Inflow`] side, in m/s.
+    /// Normal inflow speed for any [`FlowBc::Inflow`] side, in m/s.
     ///
+    /// For [`InflowProfile::Uniform`] this is the speed at every inlet face;
+    /// for [`InflowProfile::Parabolic`] it is the mean speed across the side.
     /// Ignored unless at least one side is an inlet.
     pub inflow_velocity: f64,
+    /// Shape of the normal inlet velocity across a [`FlowBc::Inflow`] side.
+    pub inflow_profile: InflowProfile,
     /// Relative tolerance of the pressure Poisson solve.
     pub pressure_tolerance: f64,
     /// Cap on conjugate-gradient iterations.
@@ -192,6 +210,7 @@ impl FlowConfig {
             bounds: FlowBounds::no_slip(),
             lid_velocity: 0.0,
             inflow_velocity: 0.0,
+            inflow_profile: InflowProfile::Uniform,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
         }
@@ -233,9 +252,24 @@ impl FlowConfig {
         self
     }
 
-    /// Sets the uniform normal speed of any inflow side.
+    /// Sets the normal speed (or, for the parabolic profile, the mean speed) of
+    /// any inflow side.
     pub fn with_inflow_velocity(mut self, inflow_velocity: f64) -> Self {
         self.inflow_velocity = inflow_velocity;
+        self
+    }
+
+    /// Sets the shape of the normal inlet velocity.
+    pub fn with_inflow_profile(mut self, inflow_profile: InflowProfile) -> Self {
+        self.inflow_profile = inflow_profile;
+        self
+    }
+
+    /// Sets a Poiseuille inlet profile in the channel height with mean speed
+    /// `mean_velocity`.
+    pub fn with_parabolic_inflow(mut self, mean_velocity: f64) -> Self {
+        self.inflow_velocity = mean_velocity;
+        self.inflow_profile = InflowProfile::Parabolic;
         self
     }
 
@@ -578,6 +612,7 @@ impl IncompressibleFlow {
             bounds: self.config.bounds,
             lid_velocity: self.config.lid_velocity,
             inflow_velocity: self.config.inflow_velocity,
+            inflow_profile: self.config.inflow_profile,
         }
     }
 
@@ -699,7 +734,7 @@ impl IncompressibleFlow {
         let adv_u = momentum::face_interp_x(&adv_cell_u, &grid);
         let adv_v = momentum::face_interp_y(&adv_cell_v, &grid);
         let lap_u = momentum::laplacian_u(&u, &grid, walls);
-        let lap_v = momentum::laplacian_v(&v, &grid, bounds);
+        let lap_v = momentum::laplacian_v(&v, &grid, walls);
 
         let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
 
@@ -1188,6 +1223,7 @@ pub fn project_velocity(
         bounds,
         lid_velocity: 0.0,
         inflow_velocity: 0.0,
+        inflow_profile: InflowProfile::Uniform,
     };
     momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, walls);
 

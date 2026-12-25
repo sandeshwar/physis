@@ -1,5 +1,5 @@
-//! Flow past a circular cylinder at Re = 100 in a plane channel with a uniform
-//! inlet and a zero-gradient outlet.
+//! Flow past a circular cylinder at Re = 100 in a plane channel with a
+//! parabolic (Poiseuille) inlet and a zero-gradient outlet.
 //!
 //! The geometry is the Schäfer & Turek (1996) channel: `2.2 × 0.41` with a
 //! `D = 0.1` cylinder centred at `(0.2, 0.2)`, no-slip channel walls at
@@ -25,16 +25,19 @@
 //! * Unconfined 2D cylinder at `Re = 100` (Williamson 1996; Norberg 2003):
 //!   `c_D ≈ 1.34` and `St ≈ 0.165`, quoted in the task as 0.16–0.17.
 //!
-//! The present run uses a **uniform** inlet rather than the benchmark's
-//! parabolic profile, and the `132 × 25` grid resolves the cylinder with only
-//! about 6 cells per diameter. Both reduce the effective approach momentum and
-//! add numerical diffusion in the wake, so the measured drag and Strouhal
-//! number sit below the confined parabolic-inlet reference while remaining
-//! well above the unconfined values. The test asserts wide, resolution-aware
-//! bands around the measured values rather than the literature numbers.
+//! The inlet is the benchmark's Poiseuille profile, `u(y) = 6 U (y/H)(1 -
+//! y/H)` with mean `U = 1`. The default `cylinder_at_re_100` run keeps a
+//! bounded wall clock at about 6 cells per diameter and measures Cd ≈ 3.08,
+//! St ≈ 0.27 (up from 2.36 and 0.247 with the previous uniform inlet). The
+//! `#[ignore]`d `cylinder_at_re_100_refined` test resolves the cylinder with
+//! about 12 cells per diameter (`264 × 49`) and measures Cd ≈ 3.28, St ≈ 0.287
+//! against the published 3.22 and 0.30. What remains is a few percent from the
+//! Brinkman penalty smearing the cylinder boundary over roughly one cell and
+//! from the discrete zero-gradient outlet.
 
 use physis_discir::flow::{Brinkman, FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{CflControl, Grid2D, Region};
+use std::time::Instant;
 
 const CHANNEL_LENGTH: f64 = 2.2;
 const CHANNEL_HEIGHT: f64 = 0.41;
@@ -66,6 +69,7 @@ struct CylinderReport {
     crossings: usize,
     max_divergence: f64,
     mean_pressure_iterations: f64,
+    wall_seconds: f64,
 }
 
 fn run(nx: usize, ny: usize, duration: f64) -> CylinderReport {
@@ -73,12 +77,13 @@ fn run(nx: usize, ny: usize, duration: f64) -> CylinderReport {
     let body = Region::disk(&grid, CENTRE, DIAMETER / 2.0);
     let config = FlowConfig::new(VISCOSITY)
         .with_bounds(FlowBounds::inflow_outflow())
-        .with_inflow_velocity(INFLOW)
+        .with_parabolic_inflow(INFLOW)
         .with_brinkman(Brinkman::new(PENALTY_TIME))
         .with_pressure_tolerance(PRESSURE_TOLERANCE);
     let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
-    flow.set_velocity_fn(|_, _| [INFLOW, 0.0]);
+    flow.set_velocity_fn(|_, y| [parabolic_inlet(y, INFLOW), 0.0]);
 
+    let started = Instant::now();
     let cfl = CflControl::new(MAX_COURANT);
     let scale = 0.5 * INFLOW * INFLOW * DIAMETER;
     let mut time = Vec::new();
@@ -105,6 +110,7 @@ fn run(nx: usize, ny: usize, duration: f64) -> CylinderReport {
         cd.push(viscous + pressure);
         cl.push(lift);
     }
+    let wall_seconds = started.elapsed().as_secs_f64();
 
     let half = cd.len() / 2;
     let mean = |series: &[f64]| series.iter().sum::<f64>() / series.len() as f64;
@@ -143,6 +149,7 @@ fn run(nx: usize, ny: usize, duration: f64) -> CylinderReport {
         crossings: crossings.len(),
         max_divergence: worst_divergence,
         mean_pressure_iterations: total_iterations as f64 / cd.len() as f64,
+        wall_seconds,
     }
 }
 
@@ -159,16 +166,56 @@ fn upward_crossings(time: &[f64], signal: &[f64], level: f64) -> Vec<f64> {
     crossings
 }
 
+/// Poiseuille velocity profile in the channel height with mean `mean`.
+fn parabolic_inlet(y: f64, mean: f64) -> f64 {
+    let normalized = y / CHANNEL_HEIGHT;
+    6.0 * mean * normalized * (1.0 - normalized)
+}
+
 #[test]
 fn cylinder_at_re_100() {
     let report = run(132, 25, 3.5);
+    print_cylinder_report(&report);
+    check_cylinder(&report);
+}
+
+/// The same benchmark at about 12 cells per diameter. It is ignored by default
+/// because it takes a few minutes even in release; run it with
+///
+/// ```text
+/// cargo test --release -p physis-discir --test cylinder_drag -- --ignored
+/// ```
+#[test]
+#[ignore = "12 cells/D benchmark; run in release with --ignored"]
+fn cylinder_at_re_100_refined() {
+    let report = run(264, 49, 3.5);
+    print_cylinder_report(&report);
+    check_cylinder(&report);
+    assert!(
+        report.cells_per_diameter > 11.5,
+        "expected about 12 cells per diameter, got {:.1}",
+        report.cells_per_diameter
+    );
+    let strouhal = report.strouhal.expect("the wake did not shed periodically");
+    assert!(
+        (3.0..=3.45).contains(&report.cd),
+        "refined Cd {:.4} fell outside the 3.0–3.45 DFG band around 3.22",
+        report.cd
+    );
+    assert!(
+        (0.26..=0.32).contains(&strouhal),
+        "refined St {strouhal:.4} fell outside the 0.26–0.32 DFG band around 0.30"
+    );
+}
+
+fn print_cylinder_report(report: &CylinderReport) {
     let strouhal = report.strouhal.expect("the wake did not shed periodically");
     println!(
         "cylinder Re=100, {:.1} cells/D:\n  \
          Cd = {:.4} (pressure {:.4}, viscous {:.4})\n  \
          Cl mean {:.4}, range [{:.4}, {:.4}]\n  \
          St = {:.4} from {} crossings\n  \
-         max |div v| = {:.2e}, mean CG = {:.1}",
+         max |div v| = {:.2e}, mean CG = {:.1}, wall {:.1} s",
         report.cells_per_diameter,
         report.cd,
         report.cd_pressure,
@@ -180,6 +227,7 @@ fn cylinder_at_re_100() {
         report.crossings,
         report.max_divergence,
         report.mean_pressure_iterations,
+        report.wall_seconds,
     );
     println!(
         "  literature: confined DFG 2D-2 (parabolic inlet) Cd = {:.2}, St = {:.2}; \
@@ -189,7 +237,10 @@ fn cylinder_at_re_100() {
         LITERATURE_UNCONFINED_CD,
         LITERATURE_UNCONFINED_ST,
     );
+}
 
+fn check_cylinder(report: &CylinderReport) {
+    let strouhal = report.strouhal.expect("the wake did not shed periodically");
     // Confined flow raises drag and shedding frequency well above the
     // unconfined values; the channel walls are doing real work.
     assert!(
@@ -201,8 +252,8 @@ fn cylinder_at_re_100() {
         strouhal > LITERATURE_UNCONFINED_ST * 1.15,
         "St {strouhal:.4} is not above the unconfined value {LITERATURE_UNCONFINED_ST}"
     );
-    // Resolution-limited band around the coarse-grid confined solution
-    // (published 3.22 with a parabolic inlet, 10–20 cells/D).
+    // Resolution-limited band around the coarse-grid parabolic-inlet solution
+    // (published 3.22, 10–20 cells/D).
     assert!(
         (2.0..=3.5).contains(&report.cd),
         "Cd {:.4} fell outside the resolution-limited band 2.0–3.5",
@@ -277,5 +328,53 @@ fn uniform_stream_passes_through_the_inlet_and_outlet() {
     assert!(
         worst_divergence < 1.0e-10,
         "the projection left divergence {worst_divergence:.2e}"
+    );
+}
+
+/// A parabolic inlet pins the Poiseuille profile at the inlet faces: zero at
+/// the walls, `3/2 U` on the centreline, and mean `U` across the channel.
+#[test]
+fn parabolic_inlet_prescribes_the_channel_profile() {
+    let grid = Grid2D::new(0.0, 0.0, CHANNEL_LENGTH, CHANNEL_HEIGHT, 64, 32).unwrap();
+    let config = FlowConfig::new(VISCOSITY)
+        .with_bounds(FlowBounds::inflow_outflow())
+        .with_parabolic_inflow(INFLOW);
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    flow.set_velocity_fn(|_, y| [parabolic_inlet(y, INFLOW), 0.0]);
+
+    let cfl = CflControl::default();
+    for _ in 0..5 {
+        flow.step(&cfl, 0.002, None, None).unwrap();
+    }
+
+    let mut mean = 0.0;
+    let mut worst_error = 0.0f64;
+    let mut centreline = 0.0f64;
+    for j in 0..grid.ny() {
+        let y = (j as f64 + 0.5) * grid.dy();
+        let expected = parabolic_inlet(y, INFLOW);
+        let actual = flow.velocity().x.value(0, j as isize);
+        worst_error = worst_error.max((actual - expected).abs());
+        mean += actual;
+        if j == grid.ny() / 2 {
+            centreline = actual;
+        }
+    }
+    mean /= grid.ny() as f64;
+    println!(
+        "parabolic inlet: mean {mean:.4}, centreline {centreline:.4}, \
+         worst profile error {worst_error:.2e}"
+    );
+    assert!(
+        worst_error < 1.0e-10,
+        "the inlet profile drifted by {worst_error:.2e}"
+    );
+    assert!(
+        (mean - INFLOW).abs() < 2.0e-2,
+        "the inlet mean {mean:.4} is not U = {INFLOW}"
+    );
+    assert!(
+        centreline > 1.45,
+        "the centreline speed {centreline:.4} is not near 3/2 U"
     );
 }
