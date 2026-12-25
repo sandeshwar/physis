@@ -301,10 +301,11 @@ unknown marker is ignored. An unknown type name falls back to the marker's form.
 A declaration with neither a known type name nor a known marker is rejected with
 a topological-form error.
 
-The blueprint's `Reaction<A -> B>` type construct still has no dedicated AST
-node. The parser would store `A -> B` as opaque dimension-literal text if it
-appeared in a type position. Reactions are declared with the separate
-`reaction` declaration described below.
+A `Reaction<A -> B>` field type is parsed into a dedicated AST node that stores
+the source and target species, rather than into opaque dimension text. The
+checker accepts it as a field type and diagnoses an unknown species. Reactions
+themselves are declared with the separate `reaction` declaration described
+below.
 
 ### Which operator/operand pairs are legal
 
@@ -585,7 +586,8 @@ dimensionless; other binding names are accepted as arbitrary expressions.
 field-decl      = "field" field-body ;
 field-body      = ident ":" field-type [ frame-attr ] [ "over" ident ]
                   [ "=" expression ] ;
-field-type      = ident [ "<" unit-text ">" ] [ "@" marker ] ;
+field-type      = ( "Reaction" "<" ident "->" ident ">" )
+                | ident [ "<" unit-text ">" ] [ "@" marker ] ;
 frame-attr      = "[" "frame" ":" ( "eulerian" | "lagrangian" ) "]" ;
 ```
 
@@ -597,7 +599,14 @@ identifier, not a domain-set expression. `@` takes exactly one marker.
 field T : Scalar<K> @Cell over Tank = 293.15<K>
 field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
 field sigma : SymTensor<Pa>
+field Fermentation : Reaction<Glucose -> Ethanol> over Tissue
 ```
+
+A `Reaction<A -> B>` field type names a source and target species instead of a
+unit or marker. The parser stores the two species, and the checker accepts the
+field when both are known (a builtin species or a `species` declaration with a
+`formula`), warning on an unknown species. A reaction field is not a numeric
+field and cannot be used in an expression.
 
 Forgetting the colon produces:
 
@@ -870,8 +879,9 @@ the standard atomic weights in `physis-physir`, and compares net charge. Species
 come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and `ATP` as a
 zero-atom energy carrier) plus any `species` declaration with a `formula`
 binding. An unknown species produces a warning and skips atom balance for the
-whole side. There is no activation energy syntax; such information would have to
-be an ordinary binding.
+whole side. A reaction's `activation_energy` binding is typed in `J/mol` (for
+example `activation_energy: 40.0<kJ/mol>`). Other bindings such as `rate` are
+ordinary, uninterpreted bindings; there is no typed rate-law declaration.
 
 ### `couple`
 
@@ -968,12 +978,11 @@ cover.
   known material and species bindings are typed. Pop declarations and body
   properties are indexed, but only their fields are checked; the remaining
   declaration properties are not a typed semantic model.
-- **`Reaction<A -> B>` type construct.** Reactions are declarations, not a field
-  type. The angle-bracket form would be stored as opaque text.
 - **Material and species semantics.** Materials are flat bindings, with no
   phase blocks or constitutive equations. Species gain atom and charge data
-  only from a `formula` and `charge` binding; there is no activation-energy
-  field or rate-law declaration in the language.
+  only from a `formula` and `charge` binding. Reactions may declare a typed
+  `activation_energy` in `J/mol`, but there is no rate-law declaration and
+  `rate` remains an ordinary uninterpreted binding.
 - **Conservation proofs beyond the check heuristic.** `conserves` checks that
   the flux named by the claim appears in a divergence whose sign balances the
   conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), and rejects a

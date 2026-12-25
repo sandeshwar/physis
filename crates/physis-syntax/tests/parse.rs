@@ -95,6 +95,33 @@ fn parse_initializer(expression: &str) -> Expr {
 }
 
 #[test]
+fn reaction_type_round_trips_through_the_formatter() {
+    let items = parse_module("field rx : Reaction<Glucose -> ATP>\n");
+    let Some(Item::Field(field)) = items.first() else {
+        panic!("expected a field, got {items:?}");
+    };
+    let reaction = field.ty.reaction.as_ref().expect("reaction type");
+    assert_eq!(reaction.source, "Glucose");
+    assert_eq!(reaction.target, "ATP");
+
+    let formatted = format(&items);
+    assert!(
+        formatted.contains("field rx : Reaction<Glucose -> ATP>"),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn a_reaction_type_requires_an_arrow() {
+    let errors = parse("field rx : Reaction<Glucose - ATP>\n")
+        .expect_err("expected a parse error for a missing arrow");
+    assert!(!errors.is_empty());
+}
+
+#[test]
 fn ascii_and_unicode_operators_produce_equal_asts() {
     assert_eq!(parse_initializer("grad(T)"), parse_initializer("∇T"));
     assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));

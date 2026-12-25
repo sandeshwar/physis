@@ -97,7 +97,9 @@ type-ref        = ident, [ dimension ] ;
 
 field-body      = ident, ":", field-type, [ frame-attribute ],
                   [ "over", ident ], [ "=", expression ] ;
-field-type      = ident, [ dimension ], [ "@", ident ] ;
+field-type      = ident, [ field-argument ], [ "@", ident ] ;
+field-argument  = reaction-type | dimension ;
+reaction-type   = "<", ident, "->", ident, ">" ;
 frame-attribute = "[", "frame", ":", ( "eulerian" | "lagrangian" ), "]" ;
 
 attributes      = "[", [ attribute, { ",", attribute }, [ "," ] ], "]" ;
@@ -130,6 +132,10 @@ tracked only to decide which `>` closes the literal; the contents are stored as
 a string and are not parsed by the syntax crate. A dimension literal can
 therefore contain an invalid unit such as `furlong` and still parse.
 
+A field type named exactly `Reaction` takes a `reaction-type` instead of a
+dimension: the source and target species are stored separately. Any other type
+name stores its angle-bracketed argument as a dimension literal.
+
 ### Statements
 
 ```text
@@ -161,7 +167,9 @@ solve-clause    = "refine", ident, "where", expression
 ```
 
 A stoichiometric coefficient is a bare number token. A reaction body has one
-required arrow and then ordinary `bindings` (`rate: ...`, for example).
+required arrow and then ordinary `bindings` (`rate: ...`, for example). An
+`activation_energy` binding is typed in `J/mol`; other bindings are
+uninterpreted.
 
 ### Domain sets
 

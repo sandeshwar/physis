@@ -14,6 +14,7 @@ use crate::check::geometry::{
 };
 use crate::check::world::{
     World, domain_names, error, expressions_identifiers, removed_names, statics_from_type_ref,
+    warning,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -433,54 +434,71 @@ pub(crate) fn check_field(
             ));
         }
     }
-    if let Some(unit) = &field.ty.unit
-        && parse_unit(&unit.text).is_err()
-    {
-        diagnostics.push(error(
-            declaration,
-            DiagnosticKind::UnitNotParseable {
-                unit: unit.text.clone(),
-            },
-            format!(
-                "field `{}` has an unparseable unit `{}`",
-                field.name, unit.text
-            ),
-        ));
-    }
-    match field_form(&field.ty) {
-        Ok(_) => {}
-        Err(FieldFormError::Contradiction {
-            name,
-            type_form,
-            marker,
-            marker_form,
-        }) => {
-            let detail = format!(
-                "field `{}` has a contradictory type `{name}` and marker `@{marker}`: `{name}` is a {} but `@{marker}` is a {}",
-                field.name,
-                form_description(type_form),
-                form_description(marker_form),
-            );
+    if let Some(reaction) = &field.ty.reaction {
+        for species in [&reaction.source, &reaction.target] {
+            if world.species(species).is_none() {
+                diagnostics.push(warning(
+                    declaration,
+                    DiagnosticKind::UnknownSpecies {
+                        name: species.clone(),
+                    },
+                    format!(
+                        "unknown species `{species}` in reaction type `Reaction<{} -> {}>`",
+                        reaction.source, reaction.target
+                    ),
+                ));
+            }
+        }
+    } else {
+        if let Some(unit) = &field.ty.unit
+            && parse_unit(&unit.text).is_err()
+        {
             diagnostics.push(error(
                 declaration,
-                DiagnosticKind::TopologicalForm {
-                    detail: detail.clone(),
+                DiagnosticKind::UnitNotParseable {
+                    unit: unit.text.clone(),
                 },
-                detail,
+                format!(
+                    "field `{}` has an unparseable unit `{}`",
+                    field.name, unit.text
+                ),
             ));
         }
-        Err(FieldFormError::Unknown { name, .. }) => {
-            let detail = format!(
-                "field `{}` has unknown topological type `{name}`",
-                field.name
-            );
-            diagnostics.push(error(
-                declaration,
-                DiagnosticKind::TopologicalForm {
-                    detail: detail.clone(),
-                },
-                detail,
-            ));
+        match field_form(&field.ty) {
+            Ok(_) => {}
+            Err(FieldFormError::Contradiction {
+                name,
+                type_form,
+                marker,
+                marker_form,
+            }) => {
+                let detail = format!(
+                    "field `{}` has a contradictory type `{name}` and marker `@{marker}`: `{name}` is a {} but `@{marker}` is a {}",
+                    field.name,
+                    form_description(type_form),
+                    form_description(marker_form),
+                );
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::TopologicalForm {
+                        detail: detail.clone(),
+                    },
+                    detail,
+                ));
+            }
+            Err(FieldFormError::Unknown { name, .. }) => {
+                let detail = format!(
+                    "field `{}` has unknown topological type `{name}`",
+                    field.name
+                );
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::TopologicalForm {
+                        detail: detail.clone(),
+                    },
+                    detail,
+                ));
+            }
         }
     }
     if let Some(over) = &field.over

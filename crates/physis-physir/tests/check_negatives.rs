@@ -581,6 +581,59 @@ reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
 }
 
 #[test]
+fn a_reaction_field_type_accepts_known_species() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+species Ethanol in Tissue { formula: "C2H6O", charge: 0 }
+field Fermentation : Reaction<Glucose -> Ethanol> over Tissue
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn an_unknown_species_in_a_reaction_field_type_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+field Mystery : Reaction<Glucose -> Unobtainium> over Tissue
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::UnknownSpecies { name } if name == "Unobtainium"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_reaction_activation_energy_is_typed_in_joules_per_mole() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+reaction Respire over Tissue conserves atoms {
+    Glucose + 6 O2 -> 6 CO2 + 6 H2O
+    activation_energy: 40.0<kJ/mol>
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn an_activation_energy_with_the_wrong_dimension_is_reported() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+reaction Respire over Tissue conserves atoms {
+    Glucose + 6 O2 -> 6 CO2 + 6 H2O
+    activation_energy: 40.0<J>
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::BindingDimension { binding, .. } if binding == "activation_energy"
+    )));
+}
+
+#[test]
 fn a_domain_attribute_with_the_wrong_dimension_is_reported() {
     let source = r#"
 domain Tank : Volume2D<m> [box: (0..2, 0..2), inflow: 1<m>]

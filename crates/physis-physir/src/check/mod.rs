@@ -372,6 +372,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Law(law) => diagnostics.extend(balance::check_law(&world, law)),
             Item::Reaction(reaction) => {
+                diagnostics.extend(bindings::check_reaction(reaction));
                 diagnostics.extend(stoichiometry::check_reaction(&world, reaction));
             }
             Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),

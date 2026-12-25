@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population, Reaction, Solve,
-    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population, Reaction,
+    ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -393,17 +393,35 @@ impl<'a> Parser<'a> {
 
     fn parse_field_type(&mut self) -> Result<FieldType, ParseError> {
         let name = self.expect_ident("a field type")?;
-        let unit = if self.check(&TokenKind::Lt) {
-            Some(self.parse_dimension_literal()?)
-        } else {
-            None
-        };
+        let mut unit = None;
+        let mut reaction = None;
+        if self.check(&TokenKind::Lt) {
+            if name == "Reaction" {
+                reaction = Some(self.parse_reaction_type()?);
+            } else {
+                unit = Some(self.parse_dimension_literal()?);
+            }
+        }
         let marker = if self.eat(&TokenKind::At) {
             Some(self.expect_ident("a topological marker")?)
         } else {
             None
         };
-        Ok(FieldType { name, unit, marker })
+        Ok(FieldType {
+            name,
+            unit,
+            marker,
+            reaction,
+        })
+    }
+
+    fn parse_reaction_type(&mut self) -> Result<ReactionType, ParseError> {
+        self.expect(&TokenKind::Lt, "`<` starting a reaction type")?;
+        let source = self.expect_ident("a source species")?;
+        self.expect(&TokenKind::Arrow, "`->`")?;
+        let target = self.expect_ident("a target species")?;
+        self.expect(&TokenKind::Gt, "`>`")?;
+        Ok(ReactionType { source, target })
     }
 
     fn parse_type_ref(&mut self) -> Result<TypeRef, ParseError> {

@@ -9,7 +9,7 @@
 //! uninterpreted so the language keeps its extensible declaration form.
 
 use physis_core::{Base, Dimension, Rational, parse_unit};
-use physis_syntax::ast::{BinOp, Binding, Domain, Expr, Material, Species, UnaryOp};
+use physis_syntax::ast::{BinOp, Binding, Domain, Expr, Material, Reaction, Species, UnaryOp};
 
 use crate::check::world::error;
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -75,6 +75,11 @@ const SPECIES_BINDINGS: &[TypedName] = &[
     },
 ];
 
+const REACTION_BINDINGS: &[TypedName] = &[TypedName {
+    name: "activation_energy",
+    unit: "J/mol",
+}];
+
 /// Semantic errors found while evaluating one value expression.
 enum ValueError {
     /// The unit text does not parse.
@@ -110,6 +115,12 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
 /// dimensions.
 pub(crate) fn check_species(species: &Species) -> Vec<CheckDiagnostic> {
     check_bindings(&species.name, &species.entries, SPECIES_BINDINGS)
+}
+
+/// Checks that the known bindings of a reaction declaration match their
+/// dimensions.
+pub(crate) fn check_reaction(reaction: &Reaction) -> Vec<CheckDiagnostic> {
+    check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS)
 }
 
 fn check_bindings(
