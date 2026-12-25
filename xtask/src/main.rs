@@ -1435,8 +1435,8 @@ fn mms_run(n: usize) -> MmsErrors {
 }
 
 /// Mean observed velocity order of the coupled Boussinesq manufactured
-/// solution across `MMS_SIZES`. Both upwind advection operators are first
-/// order, so the expected value is about 1.
+/// solution across `MMS_SIZES`. Both advection operators are TVD-limited
+/// second-order upwind now, so the expected value is about 2.
 fn mms_coupled_velocity_order() -> f64 {
     let mut previous: Option<MmsErrors> = None;
     let mut orders = Vec::new();
