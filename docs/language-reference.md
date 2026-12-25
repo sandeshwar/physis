@@ -869,9 +869,9 @@ The inelastic model is also selected by body properties:
 
 Declaring both a `yield_stress` and a `fracture_strength`/`fracture_energy`
 pair selects the combined plastic-damage model: the J2 return map runs on the
-effective elastic stress and scalar damage degrades it by `(1 − d)`, with one
-shared dissipation ledger. The coupling is one-way — the yield surface is not
-softened by damage.
+effective elastic stress with the yield surface softened by `(1 − d)`, and
+scalar damage degrades the returned stress by the same factor, with one shared
+dissipation ledger.
 
 ```phys
 body Bar : SoftBody<Steel> {

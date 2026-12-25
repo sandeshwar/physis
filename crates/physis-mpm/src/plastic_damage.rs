@@ -7,25 +7,27 @@
 //!
 //! ## Constitutive coupling
 //!
-//! The multiplicative plastic split `F = F_e F_p` and the J2 return map are
-//! unchanged from [`J2Plasticity`]: the effective stress `τ₀ = τ(F_e)` yields at
-//! `σ_y + H α`. Scalar damage then degrades that stress isotropically,
+//! The multiplicative plastic split `F = F_e F_p` is [`J2Plasticity`]'s, but
+//! the yield surface is softened by the accumulated damage (a Lemaitre-style
+//! `(1 − d)` coupling). The effective stress `τ₀ = τ(F_e)` yields at
+//! `(1 − d)(σ_y + H α)` and scalar damage degrades that stress
+//! isotropically,
 //!
 //! ```text
 //! τ(F, F_p, d) = (1 − d) τ₀(F_e),
 //! ψ(F, F_p, d) = (1 − d) ψ₀(F_e),
 //! ```
 //!
-//! with `d` driven by the elastic tensile strain `max(0, λ_max(F_e) − 1)` so
-//! plastic flow does not itself open a crack. The damage law is the crack-band
-//! softening law of [`FractureParams`], so a fully failed band still dissipates
-//! `G_c A`.
+//! so the consistency condition in effective stress is
+//! `q(τ₀) ≤ (1 − d)(σ_y + H α)`. Damage therefore feeds back into the return
+//! map: a damaged material yields earlier and carries less plastic stress. At
+//! `d = 0` the model reduces exactly to [`J2Plasticity`], and at `α = 0` it
+//! reduces exactly to the scalar damage law.
 //!
-//! This is deliberately the smallest honest coupling: damage degrades the
-//! stress, but the yield surface is evaluated on the undamaged effective stress.
-//! A Lemaitre-style coupling that softens the yield surface by `(1 − d)` and
-//! feeds the accumulated damage back into the return map is left for a later
-//! slice.
+//! The damage `d` is driven by the elastic tensile strain
+//! `max(0, λ_max(F_e) − 1)` so plastic flow does not itself open a crack. The
+//! damage law is the crack-band softening law of [`FractureParams`], so a
+//! fully failed band still dissipates `G_c A`.
 //!
 //! ## Shared energy ledger
 //!
@@ -39,9 +41,14 @@
 //! the elastic energy released by damage,
 //!
 //! ```text
-//! ΔD_p = (1 − d) (σ_y + H α) Δα,
+//! ΔD_p = (1 − d)² (σ_y + H α) Δα,
 //! ΔD_d = ψ₀(F_e) Δd.
 //! ```
+//!
+//! The extra `(1 − d)` in `ΔD_p` is the degradation of the effective plastic
+//! work `τ₀ : L_p` carried by the softened yield surface. At `d = 0` the
+//! plastic ledger is [`J2Plasticity`]'s and at `α = 0` the damage ledger is
+//! [`crate::damage::FractureParams`]'s.
 //!
 //! [`PlasticDamageReport::dissipated`] is `D_p + D_d`, the sum the CLI reports.
 
@@ -100,8 +107,18 @@ impl PlasticDamage {
         Some((1.0 - damage).max(0.0) * undamaged)
     }
 
-    /// Advances one material point: plastic return map, then damage driven by
-    /// the resulting elastic stretch, then the degraded stress.
+    /// Current softened yield stress `(1 − d)(σ_y + H α)` (Pa).
+    ///
+    /// This is the radius of the yield surface in effective-stress space, so
+    /// it drops linearly with damage; [`Self::stress`] additionally degrades
+    /// the returned stress by the same `(1 − d)`.
+    pub fn current_yield_stress(&self, state: &PlasticState, damage: &PlasticDamageState) -> f64 {
+        (1.0 - damage.damage).max(0.0) * self.plastic.current_yield_stress(state)
+    }
+
+    /// Advances one material point: plastic return map against the softened
+    /// yield surface, then damage driven by the resulting elastic stretch,
+    /// then the degraded stress.
     ///
     /// Both histories are committed to `state` and `damage`. Returns `None` if
     /// the deformation or elastic distortion is not invertible.
@@ -111,7 +128,10 @@ impl PlasticDamage {
         damage: &mut PlasticDamageState,
         deformation: &Mat3,
     ) -> Option<PlasticDamageUpdate> {
-        let plastic = self.plastic.return_map(state, deformation)?;
+        let yield_scale = (1.0 - damage.damage).max(0.0);
+        let plastic = self
+            .plastic
+            .return_map_scaled(state, deformation, yield_scale)?;
         let strain = equivalent_tensile_strain(&plastic.elastic_deformation);
         let peak = damage.peak_strain.max(strain);
         let previous = damage.damage;
