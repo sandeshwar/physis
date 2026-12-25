@@ -1,10 +1,10 @@
-// Coupled thermal step: first-order upwind advection from a staggered
-// (x-face, y-face) velocity field, capacity from the upwind cell, harmonically
-// averaged conductivity `k = capacity * diffusivity` and Heun (two-stage) time
-// integration. This is `physis-discir`'s coupled thermal model
-// (`flow.thermal_model`, `AdvectionScheme::Upwind`, `TimeScheme::Heun`) with
-// Neumann walls: every far cell read clamps into the interior, the ghost value
-// the CPU reference mirrors at a wall.
+// Coupled thermal step: minmod-limited second-order upwind advection from a
+// staggered (x-face, y-face) velocity field, capacity from the upwind cell,
+// harmonically averaged conductivity `k = capacity * diffusivity` and Heun
+// (two-stage) time integration. This is `physis-discir`'s coupled thermal model
+// (`flow.thermal_model`, `AdvectionScheme::LimitedSecondOrderUpwind`,
+// `TimeScheme::Heun`) with Neumann walls: every far cell read clamps into the
+// interior, the ghost value the CPU reference mirrors at a wall.
 //
 // Stage 1 computes the face fluxes of the base state into workgroup memory,
 // writes the wall faces of that flux to `flux_first` for the balance pass, and
@@ -124,6 +124,46 @@ fn harmonic(a: Ds, b: Ds, one: f32) -> Ds {
     return ds_div(numerator, sum, one);
 }
 
+fn ds_abs(a: Ds) -> Ds {
+    if (a.hi < 0.0 || (a.hi == 0.0 && a.lo < 0.0)) {
+        return ds_neg(a);
+    }
+    return a;
+}
+
+// `a < b` for non-negative operands, comparing the high parts first.
+fn ds_less(a: Ds, b: Ds) -> bool {
+    if (a.hi != b.hi) {
+        return a.hi < b.hi;
+    }
+    return a.lo < b.lo;
+}
+
+// Monotone (minmod) slope limiter, mirroring `limited_upwind_face` in
+// `physis-discir::flux`. Returns zero on a local extremum, otherwise the
+// smaller-magnitude one-sided difference.
+fn minmod(upwind_difference: Ds, downwind_difference: Ds) -> Ds {
+    let product = ds_mul(upwind_difference, downwind_difference);
+    let non_positive = product.hi < 0.0 || (product.hi == 0.0 && product.lo <= 0.0);
+    if (non_positive) {
+        return Ds(0.0, 0.0);
+    }
+    if (ds_less(ds_abs(upwind_difference), ds_abs(downwind_difference))) {
+        return upwind_difference;
+    }
+    return downwind_difference;
+}
+
+// TVD-limited second-order upwind face value: `upstream + 0.5 *
+// minmod(upstream - far, downstream - upstream)`.
+fn limited_upwind_face(upstream: Ds, far: Ds, downstream: Ds, one: f32) -> Ds {
+    let slope = minmod(
+        ds_sub(upstream, far, one),
+        ds_sub(downstream, upstream, one),
+    );
+    return ds_add(upstream, ds_mul_f32(slope, 0.5), one);
+}
+
 fn state_at(which: u32, x: i32, y: i32) -> Ds {
     let index = slot(clamp_x(x), clamp_y(y));
     let raw = select(base[index], predicted[index], which == 1u);
@@ -155,8 +195,16 @@ fn speed_y_at(i: i32, j: i32) -> Ds {
 fn face_x(which: u32, i: i32, j: i32) -> Ds {
     let one = params.one;
     let speed = speed_x_at(i, j);
-    let upstream = select(i, i - 1, speed.hi + speed.lo >= 0.0);
-    let phi = state_at(which, upstream, j);
+    let positive = speed.hi + speed.lo >= 0.0;
+    let upstream = select(i, i - 1, positive);
+    let far = select(i + 1, i - 2, positive);
+    let downstream = select(i - 1, i, positive);
+    let phi = limited_upwind_face(
+        state_at(which, upstream, j),
+        state_at(which, far, j),
+        state_at(which, downstream, j),
+        one,
+    );
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(upstream, j));
     let gradient = ds_mul(
         ds_sub(state_at(which, i, j), state_at(which, i - 1, j), one),
@@ -170,8 +218,16 @@ fn face_x(which: u32, i: i32, j: i32) -> Ds {
 fn face_y(which: u32, i: i32, j: i32) -> Ds {
     let one = params.one;
     let speed = speed_y_at(i, j);
-    let upstream = select(j, j - 1, speed.hi + speed.lo >= 0.0);
-    let phi = state_at(which, i, upstream);
+    let positive = speed.hi + speed.lo >= 0.0;
+    let upstream = select(j, j - 1, positive);
+    let far = select(j + 1, j - 2, positive);
+    let downstream = select(j - 1, j, positive);
+    let phi = limited_upwind_face(
+        state_at(which, i, upstream),
+        state_at(which, i, far),
+        state_at(which, i, downstream),
+        one,
+    );
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, upstream));
     let gradient = ds_mul(
         ds_sub(state_at(which, i, j), state_at(which, i, j - 1), one),

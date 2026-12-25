@@ -139,9 +139,9 @@ impl TransportModel {
 ///
 /// This is the GPU counterpart of `physis-discir`'s coupled thermal model:
 /// temperature is advected by a staggered (x-face, y-face) velocity with
-/// first-order upwind, capacity from the upwind cell, harmonically averaged
-/// conductivity `k = capacity * diffusivity`, Neumann walls on every side and
-/// Heun (two-stage) time integration.
+/// minmod-limited second-order upwind, capacity from the upwind cell,
+/// harmonically averaged conductivity `k = capacity * diffusivity`, Neumann
+/// walls on every side and Heun (two-stage) time integration.
 ///
 /// The capacity and diffusivity are haloed fields on the grid, as in
 /// [`TransportModel`]. A body is an optional cell mask: faces touching the
@@ -733,9 +733,9 @@ impl<'a> DsTransportSolver<'a> {
     /// This is the library half of the coupled thermal–flow step: the caller
     /// supplies the cell-centred temperature with [`Self::upload_state`] and
     /// advances it with [`Self::step`], which reproduces `physis-discir`'s
-    /// `flow.thermal_model` (`AdvectionScheme::Upwind`, `TimeScheme::Heun`,
-    /// harmonic conductivity and Neumann walls). Body faces carry the body's
-    /// own conductivity and no advective flux.
+    /// `flow.thermal_model` (`AdvectionScheme::LimitedSecondOrderUpwind`,
+    /// `TimeScheme::Heun`, harmonic conductivity and Neumann walls). Body faces
+    /// carry the body's own conductivity and no advective flux.
     pub fn new_coupled(
         device: &'a Device,
         grid: Grid,
