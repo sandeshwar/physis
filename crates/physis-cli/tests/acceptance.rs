@@ -1434,6 +1434,84 @@ fn gpu_reaction_dirichlet_wall_matches_the_cpu() {
     );
 }
 
+#[test]
+fn gpu_spatial_3d_diffusion_matches_the_cpu() {
+    if !has_adapter() {
+        eprintln!("skipping gpu_spatial_3d_diffusion_matches_the_cpu: no adapter");
+        return;
+    }
+    let cpu = run_tissue3d(&["--backend", "cpu", "--json"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the CPU reference run must succeed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    let gpu = Command::new(EXE)
+        .args([
+            "run",
+            tissue3d_example().to_str().expect("utf-8 path"),
+            "--backend",
+            "gpu",
+            "--json",
+        ])
+        .env("PHYSIS_GPU_SPATIAL3D_MIN_CELLS", "1")
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the device spatial 3D run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu).contains("the 3D spatial continuum diffusion step runs on the device"),
+        "the forced device run must name the diffusion path:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
+        stderr(&gpu)
+            .contains("the reactions, wall exchange and stochastic SSA step stay on the host"),
+        "the note must say what stays on the host:\n{}",
+        stderr(&gpu)
+    );
+
+    let cpu_body = stdout(&cpu);
+    let gpu_body = stdout(&gpu);
+    assert!(
+        gpu_body.contains("\"backend\": \"gpu (") && gpu_body.contains("(spatial 3d)"),
+        "the forced device run reports its GPU backend:\n{gpu_body}"
+    );
+    assert!(
+        gpu_body.contains("\"integer_ledger_exact\": true"),
+        "the device run keeps the integer ledger exact:\n{gpu_body}"
+    );
+    // The device updates every face from the pre-step counts while the host
+    // sweep visits slots in order, so the integer-residual limit cycles differ
+    // slightly; the steady tissue figures agree to a percent.
+    for (key, tolerance) in [
+        ("o2_before", 2.0e-2),
+        ("o2_after", 2.0e-2),
+        ("o2_inflow", 2.0e-2),
+        ("o2_consumed", 2.0e-2),
+        ("mean_tissue_o2", 2.0e-2),
+        ("o2_wall_flux", 2.0e-2),
+        ("diffusion_length", 5.0e-2),
+    ] {
+        let cpu_value = json_number(&cpu_body, key);
+        let gpu_value = json_number(&gpu_body, key);
+        let relative = (gpu_value - cpu_value).abs() / cpu_value.abs().max(1.0e-12);
+        assert!(
+            relative < tolerance,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, CPU {cpu_value})"
+        );
+    }
+    assert!(
+        json_number(&gpu_body, "min_tissue_o2") < json_number(&gpu_body, "mean_tissue_o2"),
+        "the device tissue profile must fall away from the vessel:\n{gpu_body}"
+    );
+}
+
 fn has_adapter() -> bool {
     physis_gpu::Device::new().is_ok()
 }

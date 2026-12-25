@@ -56,8 +56,10 @@ The short version of the current state:
   diffusion step, capillary wall exchange, Michaelis–Menten uptake and
   conservation accumulators on the device at 65,536 cells or more and keeps
   them on the host below with a note; the device field is read back only at
-  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU,
-  and the 3D spatial reaction solver has no GPU path. The reaction kinetics,
+  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU;
+  the 3D spatial reaction solver's continuum diffusion step runs on the device
+  at 65,536 cells or more, while its reactions, wall exchange and stochastic
+  SSA stay on the host. The reaction kinetics,
   spatial SSA and bridge in `physis-reaction` are implemented and tested;
   `physis run` uses the Michaelis–Menten network and integrates the declared
   finite-permeability wall (an undeclared permeability is the

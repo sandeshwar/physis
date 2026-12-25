@@ -64,7 +64,7 @@ use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_mpm::{Mpm, ResampleConfig, ResampledMpm, max_extent};
-use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
+use physis_reaction::spatial3d::{EdgeDiffuser, SpatialRunReport, SpatialSsa3, WallSide3};
 use physis_reaction::{
     Formula, MassAction, RateLaw, ReactionNetwork, ReactionSpec, Rng, Wall, element_imbalance,
     element_totals, gillespie_direct, relative_drift,
@@ -870,6 +870,32 @@ pub fn execute_with_sink_engine(
     sink: &mut dyn FrameSink,
     spatial_engine: SpatialEngine,
 ) -> Result<Outcome, String> {
+    execute_with_sink_engine_diffusion(
+        config,
+        step_cap,
+        sink,
+        spatial_engine,
+        None,
+        "cpu (spatial 3D)",
+    )
+}
+
+/// Advances the configuration by at most `step_cap` steps, delegating the 3D
+/// spatial continuum diffusion to `diffusion` when one is supplied and naming
+/// the backend in the report as `spatial_backend`.
+///
+/// # Errors
+///
+/// Returns a message when the solver rejects a step, the sink rejects a
+/// frame, or the diffusion backend fails.
+pub fn execute_with_sink_engine_diffusion(
+    config: &Config,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+    spatial_engine: SpatialEngine,
+    diffusion: Option<&mut dyn EdgeDiffuser>,
+    spatial_backend: &str,
+) -> Result<Outcome, String> {
     match config {
         Config::Thermal(config) => execute_thermal(config, step_cap, sink),
         Config::Thermal3D(config) => execute_thermal3d(config, step_cap, sink),
@@ -877,9 +903,14 @@ pub fn execute_with_sink_engine(
         Config::Flow3D(config) => execute_flow3d(config, step_cap, sink),
         Config::Channel(config) => execute_channel(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap, sink),
-        Config::ReactionSpatial3D(config) => {
-            execute_reaction_spatial3d(config, step_cap, sink, spatial_engine)
-        }
+        Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(
+            config,
+            step_cap,
+            sink,
+            spatial_engine,
+            diffusion,
+            spatial_backend,
+        ),
         Config::Mpm(config) => execute_mpm(config, step_cap),
         Config::Population(config) => execute_population(config),
     }
@@ -4552,6 +4583,8 @@ fn execute_reaction_spatial3d(
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
     engine: SpatialEngine,
+    mut diffusion: Option<&mut dyn EdgeDiffuser>,
+    spatial_backend: &str,
 ) -> Result<Outcome, String> {
     const SEED: u64 = 0x5A11;
     let grid = config.grid.clone();
@@ -4599,7 +4632,9 @@ fn execute_reaction_spatial3d(
         rate_scale + config.diffusivity * (std::f64::consts::PI / (2.0 * domain_length)).powi(2);
     let warmup_seconds = 2.0 / relaxation;
     let warmup = match engine {
-        SpatialEngine::Exact => solver.run(warmup_seconds, dt),
+        SpatialEngine::Exact => {
+            solver.run_with_diffuser(warmup_seconds, dt, diffusion.as_deref_mut())
+        }
         SpatialEngine::Tau => solver.run_tau(warmup_seconds, dt),
     }
     .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
@@ -4648,7 +4683,7 @@ fn execute_reaction_spatial3d(
         }
         let step = dt.min(horizon - time);
         let advanced = match engine {
-            SpatialEngine::Exact => solver.step(step),
+            SpatialEngine::Exact => solver.step_with_diffuser(step, diffusion.as_deref_mut()),
             SpatialEngine::Tau => solver.tau_step(step),
         };
         steps.push(advanced.map_err(|error| format!("spatial 3D step failed: {error}"))?);
@@ -4765,7 +4800,7 @@ fn execute_reaction_spatial3d(
     let stoichiometry_balanced = element_imbalance(&config.network, &config.formulas).is_empty();
 
     Ok(Outcome {
-        backend: "cpu (spatial 3D)".to_owned(),
+        backend: spatial_backend.to_owned(),
         steps: report.steps.len(),
         simulated_seconds: report.duration(),
         max_courant: config.cfl.max_courant,

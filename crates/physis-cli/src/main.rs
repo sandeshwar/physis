@@ -320,12 +320,20 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             (lower::Config::ReactionSpatial3D(_), BackendRequest::Cpu) => {
                 Resolution::Cpu { note: None }
             }
-            (lower::Config::ReactionSpatial3D(_), _) => {
-                eprintln!(
-                    "note: the 3D spatial reaction solve runs on the CPU backend; \
-                     the spatial SSA has no GPU path"
-                );
-                Resolution::Cpu { note: None }
+            (lower::Config::ReactionSpatial3D(spatial), _) => {
+                if gpu::spatial3d_uses_device(spatial, spatial_engine) {
+                    match backend::resolve(backend, physis_gpu::Device::new) {
+                        Ok(resolution) => resolution,
+                        Err(message) => {
+                            eprintln!("error: {message}");
+                            return 3;
+                        }
+                    }
+                } else {
+                    Resolution::Cpu {
+                        note: Some(gpu::spatial3d_note(spatial, spatial_engine)),
+                    }
+                }
             }
             (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
             (lower::Config::Thermal3D(thermal), _) => {
@@ -407,6 +415,19 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         (lower::Config::Reaction(reaction), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::reaction_note(reaction));
             gpu::execute_reaction(reaction, steps, device, sink)
+        }
+        (lower::Config::ReactionSpatial3D(spatial), Resolution::Gpu(device)) => {
+            eprintln!("note: {}", gpu::spatial3d_note(spatial, spatial_engine));
+            let mut diffusion = gpu::Spatial3DDiffuser::new(device);
+            let label = format!("gpu ({}) (spatial 3D)", device.info().backend).to_lowercase();
+            simulate::execute_with_sink_engine_diffusion(
+                &config,
+                steps,
+                sink,
+                spatial_engine,
+                Some(&mut diffusion),
+                &label,
+            )
         }
         (lower::Config::Thermal3D(thermal), Resolution::Gpu(device)) => {
             eprintln!("note: {}", gpu::thermal3d_note(thermal));

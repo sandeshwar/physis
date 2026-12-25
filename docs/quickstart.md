@@ -405,8 +405,11 @@ coarse hierarchy cuts the iteration count from 563 to 16 (ADR 0006).
 `examples/tissue_oxygen_3d.phys` is the 3D tissue reference example. A
 `Volume3D` reaction module lowers to the spatial 3D compartment SSA solver;
 `--spatial` (or `--spatial-exact`) selects the path explicitly and rejects a
-2D reaction module with exit code `2`. The spatial SSA has no GPU path, so
-`--backend gpu` prints a note and runs on the CPU. Its stable lines are:
+2D reaction module with exit code `2`. At 65,536 cells or more, `--backend gpu`
+puts the exact hybrid engine's continuum diffusion step on the device and
+keeps the reactions, wall exchange and stochastic SSA on the host, naming the
+split in a note; a smaller grid stays on the host with a note. Its stable lines
+are:
 
 <!-- quickstart-3d-tissue-run-output: docs_snippets.rs compares these lines -->
 

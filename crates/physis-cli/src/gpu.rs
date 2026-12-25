@@ -22,17 +22,19 @@ use physis_gpu::{
     DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc, MomentumBounds,
     MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile, MomentumPredictor,
     PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
-    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D,
-    TransportModel, TransportModel3D,
+    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, SpatialDiffusion3D,
+    StaggeredVelocity3D, TransportModel, TransportModel3D,
 };
+use physis_reaction::spatial3d::{EdgeDiffuser, EdgeDiffusion, SpatialError3};
 
 use crate::lower::{
-    FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, Thermal3DConfig, ThermalConfig,
+    FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, ReactionSpatial3DConfig,
+    Thermal3DConfig, ThermalConfig,
 };
 use crate::simulate::{
     CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
-    TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
-    plume_profile3d,
+    SpatialEngine, TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d,
+    phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -143,6 +145,139 @@ pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
             "the reaction run keeps diffusion on the host because {cells} cells is below the \
              {threshold} cell threshold where the device solve wins"
         )
+    }
+}
+
+/// Cells at or above which a 3D spatial reaction run puts the continuum
+/// diffusion step on the device.
+///
+/// Reuses the 65,536-cell crossover of the other device transport paths: the
+/// host still runs the continuum reactions, the wall exchange and the
+/// stochastic SSA per step, so a smaller grid pays the upload, dispatch and
+/// readback without enough cells to amortise them.
+/// `PHYSIS_GPU_SPATIAL3D_MIN_CELLS` overrides the threshold for a measurement
+/// or test.
+pub(crate) const DEVICE_SPATIAL3D_MIN_CELLS: usize = DEVICE_DIFFUSION_MIN_CELLS;
+
+/// Overrides the 3D spatial reaction threshold so a measurement or test can
+/// force either path on the same grid.
+fn device_spatial3d_min_cells() -> usize {
+    std::env::var("PHYSIS_GPU_SPATIAL3D_MIN_CELLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEVICE_SPATIAL3D_MIN_CELLS)
+}
+
+/// Whether a 3D spatial reaction run should put its continuum diffusion step
+/// on the device.
+///
+/// Only the exact hybrid engine has a continuum part; tau-leaping keeps every
+/// cell stochastic and stays on the host.
+pub(crate) fn spatial3d_uses_device(
+    config: &ReactionSpatial3DConfig,
+    engine: SpatialEngine,
+) -> bool {
+    engine == SpatialEngine::Exact && config.grid.cells() >= device_spatial3d_min_cells()
+}
+
+/// A `note:` line stating which 3D spatial reaction path a run will take and
+/// what stays on the host.
+pub(crate) fn spatial3d_note(config: &ReactionSpatial3DConfig, engine: SpatialEngine) -> String {
+    let cells = config.grid.cells();
+    let threshold = device_spatial3d_min_cells();
+    if engine == SpatialEngine::Tau {
+        "the 3D spatial reaction run uses tau-leaping, which has no GPU path; \
+         the spatial SSA stays on the CPU"
+            .to_owned()
+    } else if cells >= threshold {
+        format!(
+            "the 3D spatial continuum diffusion step runs on the device ({cells} cells, at or \
+             above the {threshold} cell threshold); the reactions, wall exchange and stochastic \
+             SSA step stay on the host"
+        )
+    } else {
+        format!(
+            "the 3D spatial reaction run keeps the diffusion step on the host because {cells} \
+             cells is below the {threshold} cell threshold where the device solve wins"
+        )
+    }
+}
+
+/// Device-backed continuum diffusion for the 3D spatial reaction solver.
+///
+/// The solver offers each step the packed slot graph, counts and carried edge
+/// residuals; this adapter uploads them, runs [`SpatialDiffusion3D`] and
+/// returns the updated state. Every other part of the spatial step (continuum
+/// reactions, the permeable wall exchange and the stochastic SSA) stays on the
+/// host.
+pub struct Spatial3DDiffuser<'a> {
+    device: &'a Device,
+    solver: Option<SpatialDiffusion3D<'a>>,
+    slots: usize,
+}
+
+impl<'a> Spatial3DDiffuser<'a> {
+    /// Creates a diffuser that builds its device buffers on the first step.
+    pub fn new(device: &'a Device) -> Self {
+        Self {
+            device,
+            solver: None,
+            slots: 0,
+        }
+    }
+}
+
+impl EdgeDiffuser for Spatial3DDiffuser<'_> {
+    fn diffuse(&mut self, view: &mut EdgeDiffusion<'_>) -> Result<(), SpatialError3> {
+        if self.solver.is_none() || self.slots != view.slots {
+            let flags: Vec<u32> = (0..view.slots)
+                .map(|slot| {
+                    let mut flag = 0_u32;
+                    if view.stochastic[slot] {
+                        flag |= 1;
+                    }
+                    if view.pinned[slot] {
+                        flag |= 2;
+                    }
+                    flag
+                })
+                .collect();
+            let solver = SpatialDiffusion3D::new(
+                self.device,
+                view.slots,
+                view.species,
+                view.spacing,
+                view.neighbours,
+                &flags,
+                view.diffusivities,
+            )
+            .map_err(|error| SpatialError3::DiffusionBackend(error.to_string()))?;
+            self.slots = view.slots;
+            self.solver = Some(solver);
+        }
+        let solver = self
+            .solver
+            .as_mut()
+            .expect("the diffusion solver is built above");
+        solver
+            .upload_state(view.counts, view.residuals)
+            .map_err(|error| SpatialError3::DiffusionBackend(error.to_string()))?;
+        solver
+            .step(view.dt)
+            .map_err(|error| SpatialError3::DiffusionBackend(error.to_string()))?;
+        let (counts, residuals) = solver
+            .read_state()
+            .map_err(|error| SpatialError3::DiffusionBackend(error.to_string()))?;
+        let species = view.species;
+        for slot in 0..view.slots {
+            let range = slot * species..(slot + 1) * species;
+            if counts[range.clone()] != view.counts[range.clone()] {
+                view.touched.push(slot);
+            }
+            view.counts[range.clone()].copy_from_slice(&counts[range]);
+        }
+        view.residuals.copy_from_slice(&residuals);
+        Ok(())
     }
 }
 
