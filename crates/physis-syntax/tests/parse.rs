@@ -1,4 +1,4 @@
-use physis_syntax::ast::{BinOp, Expr, Frame, Item};
+use physis_syntax::ast::{AssignOp, BinOp, Expr, Frame, Item, Stmt};
 use physis_syntax::{format, parse};
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
@@ -162,6 +162,48 @@ fn ascii_and_unicode_operators_produce_equal_asts() {
     assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));
     assert_eq!(parse_initializer("dot(a, b)"), parse_initializer("a · b"));
     assert_eq!(parse_initializer("d/dt(T)"), parse_initializer("∂T/∂t"));
+}
+
+#[test]
+fn member_assignment_statements_round_trip_through_the_formatter() {
+    let source = "\
+law Accumulate over Tank {
+    m.rho0 = 1000.0<kg/m³>
+    Sphere.ext_force += ∫_S traction dA
+    Sphere.ext_force -= ∫_S traction dA
+}
+couple Interface on S = ∂(Tank ∩ Sphere) {
+    Sphere.ext_torque += ∫_S ((x - Sphere.pos) × traction) dA
+}
+";
+    let items = parse_module(source);
+    let Item::Law(law) = &items[0] else {
+        panic!("expected a law");
+    };
+    let operators: Vec<AssignOp> = law
+        .body
+        .iter()
+        .map(|statement| match statement {
+            Stmt::Assign { op, .. } => *op,
+            other => panic!("expected an assignment, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(operators, vec![AssignOp::Set, AssignOp::Add, AssignOp::Sub]);
+    let Stmt::Assign { target, .. } = &law.body[1] else {
+        unreachable!();
+    };
+    assert!(
+        matches!(target, Expr::Member { name, .. } if name == "ext_force"),
+        "{target:?}"
+    );
+
+    let formatted = format(&items);
+    assert!(formatted.contains("Sphere.ext_force += "), "{formatted}");
+    assert!(formatted.contains("Sphere.ext_force -= "), "{formatted}");
+    assert!(formatted.contains("Sphere.ext_torque += "), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
 }
 
 #[test]

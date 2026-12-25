@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use physis_core::{Dimension, Quantity, Rational, Unit, parse_unit};
 use physis_syntax::ast::{
-    Argument, AssignOp, BinOp, Expr, Field, FieldType, Function, Item, Law, Member, Population,
-    Stmt, TypeRef, UnaryOp,
+    Argument, BinOp, Expr, Field, FieldType, Function, Item, Law, Member, Population, Stmt,
+    TypeRef, UnaryOp,
 };
 
 use crate::Diagnostic;
@@ -139,6 +139,9 @@ impl Scope {
                         }
                     }
                     self.owners.insert(body.name.clone(), members);
+                    if body.ty.name == "RigidBody" {
+                        self.declare_body_accumulators(&body.name);
+                    }
                 }
                 Item::Population(population) => {
                     self.declare_population(population, &mut diagnostics);
@@ -168,6 +171,34 @@ impl Scope {
             }
         }
         diagnostics
+    }
+
+    /// Declares the external-force accumulators a rigid body carries, so a
+    /// couple can update them with compound assignment (`Sphere.ext_force += …`).
+    fn declare_body_accumulators(&mut self, owner: &str) {
+        for (name, unit, form) in [
+            ("ext_force", "N", Form::Edge),
+            ("ext_torque", "N*m", Form::Point),
+        ] {
+            if self
+                .owners
+                .get(owner)
+                .is_some_and(|members| members.contains_key(name))
+            {
+                continue;
+            }
+            let qualified = format!("{owner}.{name}");
+            if self.symbols.contains_key(&qualified) {
+                continue;
+            }
+            self.symbols.insert(
+                qualified.clone(),
+                Symbol {
+                    name: qualified,
+                    statics: Statics::new(unit_dimension(unit), form, None),
+                },
+            );
+        }
     }
 
     fn declare_population(&mut self, population: &Population, diagnostics: &mut Vec<Diagnostic>) {
@@ -310,11 +341,20 @@ impl Scope {
                         (Ok(_), Err(error)) | (Err(error), _) => diagnostics.push(error),
                     }
                 }
-                Stmt::Assign { op, value, .. } => {
-                    if let AssignOp::Set = op
-                        && let Err(error) = scope.translate(value)
-                    {
-                        diagnostics.push(error);
+                Stmt::Assign { target, value, .. } => {
+                    match (scope.translate(target), scope.translate(value)) {
+                        (Ok(target_term), Ok(value_term)) => {
+                            if target_term.dimension() != value_term.dimension() {
+                                let target_name =
+                                    dotted_name(target).unwrap_or_else(|| target_term.to_string());
+                                diagnostics.push(diagnostic(format!(
+                                    "assignment to `{target_name}` has dimension `{}` but the value has `{}`",
+                                    target_term.dimension(),
+                                    value_term.dimension()
+                                )));
+                            }
+                        }
+                        (Err(error), _) | (_, Err(error)) => diagnostics.push(error),
                     }
                 }
             }

@@ -844,3 +844,112 @@ fn a_dimension_mismatch_carries_the_offending_statement_span() {
     assert_eq!(line_column(source, span.start), (3, 5));
     assert_eq!(&source[span.start..span.end], "1<m> == 1<s>");
 }
+
+#[test]
+fn member_assignments_check_the_member_dimension() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³> }
+body Sphere : RigidBody<Water> {
+    shape: Sphere3D(radius: 1<cm>), pos: (0, 0, 0)<m>, vel: (0, 0, 0)<m/s>,
+    omega: (0, 0, 0)<rad/s>
+}
+law Fill(m: Water) over Tank {
+    m.rho0 = 1000.0<kg/m³>
+    m.rho0 += 1.0<kg/m³>
+    m.rho0 -= 1.0<kg/m³>
+}
+couple Interface on S = ∂(Tank ∩ Sphere) {
+    Sphere.ext_force = (0, 0, 0)<N>
+    Sphere.ext_force += (1, 0, 0)<N>
+    Sphere.ext_force -= (1, 0, 0)<N>
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn an_unknown_material_member_target_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³> }
+law Bad(m: Water) over Tank {
+    m.pressure = 101325.0<Pa>
+}
+"#;
+    let found = diagnostics(source);
+    let issue = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::UndefinedReference { .. }))
+        .expect("the unknown member is reported");
+    assert!(
+        issue
+            .diagnostic
+            .message
+            .contains("has no member `pressure`"),
+        "{}",
+        issue.diagnostic.message
+    );
+}
+
+#[test]
+fn an_unknown_body_member_target_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Steel { rho: 7850.0<kg/m³> }
+body Sphere : RigidBody<Steel> {
+    shape: Sphere3D(radius: 1<cm>), pos: (0, 0, 0)<m>, vel: (0, 0, 0)<m/s>,
+    omega: (0, 0, 0)<rad/s>
+}
+couple Interface on S = ∂(Tank ∩ Sphere) {
+    Sphere.acceleration = (0, 0, 0)<m/s^2>
+}
+"#;
+    let found = diagnostics(source);
+    let issue = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::UndefinedReference { .. }))
+        .expect("the unknown member is reported");
+    assert!(
+        issue
+            .diagnostic
+            .message
+            .contains("has no member `acceleration`"),
+        "{}",
+        issue.diagnostic.message
+    );
+}
+
+#[test]
+fn member_assignments_check_the_target_dimension() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³> }
+law Bad(m: Water) over Tank {
+    m.rho0 = 1.0<m>
+    m.rho0 += 1.0<s>
+    m.rho0 -= 1.0<K>
+}
+"#;
+    let found = diagnostics(source);
+    let mismatches: Vec<_> = found
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::DimensionMismatch { .. }))
+        .collect();
+    assert_eq!(mismatches.len(), 3, "{found:#?}");
+    for issue in mismatches {
+        assert!(
+            issue
+                .diagnostic
+                .message
+                .contains("assignment to `m.rho0` has dimension"),
+            "{}",
+            issue.diagnostic.message
+        );
+        assert!(
+            issue.diagnostic.message.contains("but the value has"),
+            "{}",
+            issue.diagnostic.message
+        );
+    }
+}
