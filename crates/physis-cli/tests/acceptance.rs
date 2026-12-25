@@ -4100,7 +4100,7 @@ fn mpm_coupled_damage_block_settles_in_water() {
 }
 
 #[test]
-fn mpm_rejects_plasticity_and_damage_on_one_body() {
+fn mpm_plastic_damage_body_lowers_and_runs() {
     let fixture = TempPhys::new(
         r#"
 domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
@@ -4108,24 +4108,144 @@ material Tissue { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
 body Bar : SoftBody<Tissue> {
     shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
     pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>,
     yield_stress: 1000<Pa>,
+    hardening: 50<Pa>,
     fracture_strength: 200<Pa>,
-    fracture_energy: 1.6<J/m^2>
+    fracture_energy: 1.6<J/m^2>,
+    fracture_band: 0.05<m>,
+    grip_velocity: 0.05<m/s>
 }
-solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+solve Tension for 0.28<s> { timestep : local_cfl(max_courant: 0.1) }
 "#,
     );
     let output = fixture.run();
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "declaring both inelastic models must fail lowering:\nstderr:\n{}",
+        Some(0),
+        "a body declaring both plastic and damage properties must lower and run:\nstderr:\n{}",
         stderr(&output)
     );
+    let report = stdout(&output);
+    for key in [
+        "plastic-damage: J2 yield stress 1000.0 Pa, hardening 50.0 Pa, scalar tensile strength 200.0 Pa",
+        "mean plastic strain:",
+        "max plastic strain:",
+        "mean damage:",
+        "plastic dissipation:",
+        "damage dissipation:",
+        "dissipated energy:",
+    ] {
+        assert!(
+            report.contains(key),
+            "the combined plastic-damage report is missing `{key}`:\n{report}"
+        );
+    }
     assert!(
-        stderr(&output).contains("cannot declare both J2 plasticity"),
-        "{}",
+        value_after(&report, "max plastic strain:") > 0.0,
+        "the combined bar must yield:\n{report}"
+    );
+    assert!(
+        value_after(&report, "mean damage:") > 0.0,
+        "the combined bar must damage:\n{report}"
+    );
+    let dissipated = value_after(&report, "dissipated energy:");
+    let plastic = value_after(&report, "plastic dissipation:");
+    let damage = value_after(&report, "damage dissipation:");
+    assert!(
+        (dissipated - plastic - damage).abs() <= 1e-12 * dissipated.max(1.0),
+        "combined dissipation {dissipated:e} must be the sum of {plastic:e} + {damage:e}\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("plastic-damage: J2 yield with sigma_y"),
+        "the lowering notes name the combined model:\n{notes}"
+    );
+
+    let json = fixture.run_with(&["--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the combined JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(body.contains("\"plastic_damage\": {"), "{body}");
+    assert!(body.contains("\"plastic_dissipation\":"), "{body}");
+    assert!(body.contains("\"damage_dissipation\":"), "{body}");
+}
+
+/// The same block with both a J2 yield stress and scalar damage.
+const MPM_COUPLED_PLASTIC_DAMAGE_BLOCK: &str = r#"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1.2), adaptive: 5cm..5cm]
+
+material Water {
+    rho: 1000.0<kg/m³>,
+    mu: 0.5<Pa*s>
+}
+
+material Rubber {
+    rho: 2000.0<kg/m³>, E: 1.0e5<Pa>, nu: 0.3
+}
+
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (1.612e-3, 1.612e-3, 1.612e-3)<m>),
+    pos: (0.5, 0.5, 0.6)<m>,
+    gravity: (0, -9.81, 0)<m/s^2>,
+    yield_stress: 500<Pa>,
+    fracture_strength: 200<Pa>,
+    fracture_energy: 1.6<J/m^2>,
+    fluid: Water
+}
+
+solve Settle for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#;
+
+#[test]
+fn mpm_coupled_plastic_damage_block_settles_in_water() {
+    let fixture = TempPhys::new(MPM_COUPLED_PLASTIC_DAMAGE_BLOCK);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the coupled plastic-damage block run must succeed:\nstderr:\n{}",
         stderr(&output)
+    );
+    let report = stdout(&output);
+    let measured = value_after(&report, "terminal velocity:");
+    let corrected = value_after(&report, "Schiller-Naumann terminal velocity:");
+    let relative = (measured - corrected).abs() / corrected;
+    assert!(
+        relative < 0.02,
+        "terminal velocity {measured:e} m/s disagrees with Schiller-Naumann {corrected:e} m/s \
+         by {:.3}%\n{report}",
+        100.0 * relative
+    );
+    let residual = value_after(&report, "momentum residual:");
+    assert!(
+        residual < 1e-10,
+        "momentum residual {residual:e} must close the pair ledger\n{report}"
+    );
+    for key in [
+        "plastic-damage: J2 yield stress 500.0 Pa, hardening 0.0 Pa, scalar tensile strength 200.0 Pa",
+        "dissipated energy:",
+        "fluid coupling: Water",
+    ] {
+        assert!(
+            report.contains(key),
+            "the coupled plastic-damage report is missing `{key}`:\n{report}"
+        );
+    }
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("plastic-damage: J2 yield with sigma_y"),
+        "the lowering notes name the combined model:\n{notes}"
+    );
+    assert!(
+        notes.contains("coupled: body `Block`"),
+        "the lowering notes name the fluid coupling:\n{notes}"
     );
 }
 

@@ -233,6 +233,19 @@ pub enum MpmModel {
         /// Crack-band width `ℓ_c` (m), equal to the material-point spacing.
         band_width: f64,
     },
+    /// J2 plasticity degraded by scalar tensile damage.
+    PlasticDamage {
+        /// Initial yield stress `σ_y` (Pa).
+        yield_stress: f64,
+        /// Linear isotropic hardening modulus `H` (Pa).
+        hardening: f64,
+        /// Tensile strength `f_t` (Pa).
+        tensile_strength: f64,
+        /// Fracture energy `G_c` (J/m²).
+        fracture_energy: f64,
+        /// Crack-band width `ℓ_c` (m), equal to the material-point spacing.
+        band_width: f64,
+    },
 }
 
 /// A `SoftBody` lowered to `physis-mpm` material points.
@@ -1294,35 +1307,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             "`hardening` needs a `yield_stress` (J2 plasticity) declaration",
         ));
     }
-    if yield_expr.is_some() && (strength_expr.is_some() || energy_expr.is_some()) {
-        return Err(LowerError::new(
-            &body.name,
-            "a body cannot declare both J2 plasticity (`yield_stress`) and scalar damage \
-             (`fracture_strength`/`fracture_energy`): `physis-mpm` has no combined \
-             plastic-damage solver yet",
-        ));
-    }
-    let model = if let Some(expr) = yield_expr {
-        let yield_stress = quantity_in(expr, None, "Pa", &body.name, "`yield_stress`")?;
-        let hardening = match hardening_expr {
-            Some(expr) => quantity_in(expr, None, "Pa", &body.name, "`hardening`")?,
-            None => 0.0,
-        };
-        J2Plasticity::new(elasticity, yield_stress, hardening).map_err(|error| {
-            LowerError::new(
-                &body.name,
-                format!("cannot build the J2 plastic model: {error}"),
-            )
-        })?;
-        notes.push(format!(
-            "plasticity: J2 yield with sigma_y = {yield_stress:e} Pa and isotropic hardening \
-             H = {hardening:e} Pa"
-        ));
-        MpmModel::Plastic {
-            yield_stress,
-            hardening,
-        }
-    } else if strength_expr.is_some() || energy_expr.is_some() {
+    let fracture = if strength_expr.is_some() || energy_expr.is_some() {
         let strength_expr = strength_expr.ok_or_else(|| {
             LowerError::new(
                 &body.name,
@@ -1354,6 +1339,47 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
                 )
             },
         )?;
+        Some((tensile_strength, fracture_energy, band_width))
+    } else {
+        None
+    };
+    let model = if let Some(expr) = yield_expr {
+        let yield_stress = quantity_in(expr, None, "Pa", &body.name, "`yield_stress`")?;
+        let hardening = match hardening_expr {
+            Some(expr) => quantity_in(expr, None, "Pa", &body.name, "`hardening`")?,
+            None => 0.0,
+        };
+        J2Plasticity::new(elasticity, yield_stress, hardening).map_err(|error| {
+            LowerError::new(
+                &body.name,
+                format!("cannot build the J2 plastic model: {error}"),
+            )
+        })?;
+        if let Some((tensile_strength, fracture_energy, band_width)) = fracture {
+            notes.push(format!(
+                "plastic-damage: J2 yield with sigma_y = {yield_stress:e} Pa and isotropic \
+                 hardening H = {hardening:e} Pa, degraded by scalar tensile damage with \
+                 f_t = {tensile_strength:e} Pa, G_c = {fracture_energy:e} J/m² and a \
+                 crack-band width of {band_width:e} m"
+            ));
+            MpmModel::PlasticDamage {
+                yield_stress,
+                hardening,
+                tensile_strength,
+                fracture_energy,
+                band_width,
+            }
+        } else {
+            notes.push(format!(
+                "plasticity: J2 yield with sigma_y = {yield_stress:e} Pa and isotropic hardening \
+                 H = {hardening:e} Pa"
+            ));
+            MpmModel::Plastic {
+                yield_stress,
+                hardening,
+            }
+        }
+    } else if let Some((tensile_strength, fracture_energy, band_width)) = fracture {
         notes.push(format!(
             "damage: scalar tensile damage with f_t = {tensile_strength:e} Pa, \
              G_c = {fracture_energy:e} J/m² and a crack-band width of {band_width:e} m"
@@ -1567,7 +1593,10 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
              on the same 3D grid; effective sphere radius {:e} m, Schiller–Naumann drag",
             body.name, fluid.name, fluid.density, fluid.dynamic_viscosity, fluid.effective_radius
         ));
-    } else if matches!(model, MpmModel::Damage { .. }) {
+    } else if matches!(
+        model,
+        MpmModel::Damage { .. } | MpmModel::PlasticDamage { .. }
+    ) {
         notes.push(
             "not coupled: the MPM body is not coupled to a fluid solve; scalar damage is integrated"
                 .to_string(),

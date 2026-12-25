@@ -849,8 +849,11 @@ The inelastic model is also selected by body properties:
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
 
-J2 plasticity and scalar damage cannot both be declared on one body yet:
-`physis-mpm` has no combined plastic-damage solver.
+Declaring both a `yield_stress` and a `fracture_strength`/`fracture_energy`
+pair selects the combined plastic-damage model: the J2 return map runs on the
+effective elastic stress and scalar damage degrades it by `(1 − d)`, with one
+shared dissipation ledger. The coupling is one-way — the yield surface is not
+softened by damage.
 
 ```phys
 body Bar : SoftBody<Steel> {
@@ -1327,12 +1330,14 @@ cover.
   `Box2D` or `Box3D` shape, `pos` and a declared material density, and one
   `solve` block. The body is filled with material points and released under its
   declared `gravity` (or `vel`); optional `yield_stress`/`hardening` or
-  `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
+  `fracture_strength`/`fracture_energy` select J2 plasticity, scalar damage or
+  the combined plastic-damage model,
   and `grip_velocity` pulls the end layers apart. Declaring `fluid: <material>`
   on any `SoftBody` couples it two-way to a 3D incompressible flow on the same
-  grid, including bodies with J2 plasticity or scalar damage. The run reports
-  the particle count, centre-of-mass height and velocity, mass drift, and the
-  plasticity, damage or fluid-coupling figures with `backend: cpu (mpm)`.
+  grid, including bodies with J2 plasticity, scalar damage or both. The run
+  reports the particle count, centre-of-mass height and velocity, mass drift,
+  and the plasticity, damage, plastic-damage or fluid-coupling figures with
+  `backend: cpu (mpm)`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a 2D device momentum
   predictor, a double-single

@@ -52,6 +52,7 @@ pub mod grid;
 pub mod mat3;
 pub mod material;
 pub mod particle;
+pub mod plastic_damage;
 pub mod plasticity;
 pub mod resample;
 pub mod solver;
@@ -63,6 +64,9 @@ pub use grid::{NodeGrid, Wall, Walls};
 pub use mat3::Mat3;
 pub use material::{MaterialError, NeoHookean};
 pub use particle::{BodyError, Particle, block};
+pub use plastic_damage::{
+    PlasticDamage, PlasticDamageBody, PlasticDamageConfig, PlasticDamageReport, PlasticDamageState,
+};
 pub use plasticity::{J2Plasticity, PlasticBody, PlasticConfig, PlasticState};
 pub use resample::{
     ResampleConfig, ResampleError, ResampleReport, ResampledMpm, ResampledStep, max_extent,

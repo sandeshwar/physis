@@ -62,6 +62,7 @@ use physis_surrogate::train3d::{ALPHA_3D, K_BAND_3D, LATTICE_3D, MAX_SPEED_3D, s
 
 use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
+use physis_mpm::plastic_damage::{PlasticDamage, PlasticDamageBody};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_mpm::{Mpm, ResampleConfig, ResampledMpm, max_extent};
 use physis_reaction::spatial3d::{EdgeDiffuser, SpatialRunReport, SpatialSsa3, WallSide3};
@@ -658,6 +659,8 @@ pub struct MpmOutcome {
     pub plasticity: Option<PlasticityOutcome>,
     /// Scalar damage figures, when the body declares a fracture model.
     pub damage: Option<DamageOutcome>,
+    /// Combined J2 plastic-damage figures, when the body declares both.
+    pub plastic_damage: Option<PlasticDamageOutcome>,
     /// Fluid-coupling figures, when the body declares `fluid: <material>`.
     pub coupling: Option<CouplingOutcome>,
     /// Resampling figures, when the body declares `max_stretch`.
@@ -760,6 +763,45 @@ pub struct DamageOutcome {
     pub dissipated: f64,
     /// Elastic energy released from its peak (J).
     pub released: f64,
+    /// Stored elastic energy at the end of the run (J).
+    pub elastic_energy: f64,
+    /// Largest mean axial stress seen over the run (Pa).
+    pub peak_axial_stress: f64,
+    /// Final mean axial stress (Pa).
+    pub mean_axial_stress: f64,
+}
+
+/// Combined J2 plasticity and scalar damage summary for a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlasticDamageOutcome {
+    /// Declared yield stress `σ_y` (Pa).
+    pub yield_stress: f64,
+    /// Declared isotropic hardening modulus `H` (Pa).
+    pub hardening: f64,
+    /// Declared tensile strength `f_t` (Pa).
+    pub tensile_strength: f64,
+    /// Declared fracture energy `G_c` (J/m²).
+    pub fracture_energy: f64,
+    /// Crack-band width `ℓ_c` (m).
+    pub band_width: f64,
+    /// Final mean degraded von Mises stress (Pa).
+    pub mean_equivalent_stress: f64,
+    /// Largest mean degraded von Mises stress seen over the run (Pa).
+    pub peak_mean_equivalent_stress: f64,
+    /// Final mean equivalent plastic strain.
+    pub mean_plastic_strain: f64,
+    /// Largest equivalent plastic strain of any material point.
+    pub max_plastic_strain: f64,
+    /// Final mean damage over the body.
+    pub mean_damage: f64,
+    /// Fraction of material points at `d ≥ 1 − 1e-9`.
+    pub broken_fraction: f64,
+    /// Accumulated combined dissipation `D_p + D_d` (J).
+    pub dissipated: f64,
+    /// Accumulated degraded plastic work `D_p` (J).
+    pub plastic_dissipation: f64,
+    /// Accumulated energy released by damage `D_d` (J).
+    pub damage_dissipation: f64,
     /// Stored elastic energy at the end of the run (J).
     pub elastic_energy: f64,
     /// Largest mean axial stress seen over the run (Pa).
@@ -4004,6 +4046,23 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
             fracture_energy,
             band_width,
         ),
+        MpmModel::PlasticDamage {
+            yield_stress,
+            hardening,
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        } => execute_plastic_damage_mpm(
+            config,
+            steps,
+            initial_mass,
+            centroid_initial,
+            yield_stress,
+            hardening,
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        ),
     }
 }
 
@@ -4039,6 +4098,7 @@ fn execute_coupled_mpm(
                 initial_mass,
                 centroid_initial,
                 stats,
+                None,
                 None,
                 None,
             ))
@@ -4085,6 +4145,7 @@ fn execute_coupled_mpm(
                 centroid_initial,
                 stats,
                 Some(plasticity),
+                None,
                 None,
             ))
         }
@@ -4140,6 +4201,73 @@ fn execute_coupled_mpm(
                 stats,
                 None,
                 Some(damage),
+                None,
+            ))
+        }
+        MpmModel::PlasticDamage {
+            yield_stress,
+            hardening,
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        } => {
+            let plastic = J2Plasticity::new(config.material, yield_stress, hardening)
+                .map_err(|error| format!("MPM plastic-damage model failed: {error}"))?;
+            let params = FractureParams::new(
+                tensile_strength,
+                fracture_energy,
+                band_width,
+                config.material.youngs_modulus(),
+            )
+            .map_err(|error| format!("MPM plastic-damage model failed: {error}"))?;
+            let material = PlasticDamage::new(plastic, params);
+            let mut body_config = PlasticConfig::new(config.config.dt);
+            body_config.gravity = config.config.gravity;
+            body_config.scheme = config.config.scheme;
+            body_config.walls = config.config.walls;
+            if let Some(grips) = config.grips {
+                body_config.grips = Some(grips);
+                body_config.axis = config.load_axis.unwrap_or(0);
+            }
+            let mut coupling = Coupling::plastic_damage(
+                config.grid.clone(),
+                material,
+                config.particles.clone(),
+                body_config,
+                coupling_config,
+            )
+            .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let report = coupling.plastic_damage_body().report();
+            let combined = PlasticDamageOutcome {
+                yield_stress,
+                hardening,
+                tensile_strength,
+                fracture_energy,
+                band_width,
+                mean_equivalent_stress: report.mean_equivalent_stress,
+                peak_mean_equivalent_stress: stats.peak_equivalent_stress,
+                mean_plastic_strain: report.mean_plastic_strain,
+                max_plastic_strain: report.max_plastic_strain,
+                mean_damage: report.mean_damage,
+                broken_fraction: report.broken_fraction,
+                dissipated: report.dissipated,
+                plastic_dissipation: report.plastic_dissipation,
+                damage_dissipation: report.damage_dissipation,
+                elastic_energy: report.elastic_energy,
+                peak_axial_stress: stats.peak_axial_stress,
+                mean_axial_stress: report.mean_axial_stress,
+            };
+            Ok(finish_coupled_mpm_outcome(
+                config,
+                fluid,
+                steps,
+                initial_mass,
+                centroid_initial,
+                stats,
+                None,
+                None,
+                Some(combined),
             ))
         }
     }
@@ -4301,6 +4429,42 @@ impl CoupledRun for Coupling<FractureBody> {
     }
 }
 
+impl CoupledRun for Coupling<PlasticDamageBody> {
+    fn step_figures(&mut self) -> Result<CoupledStepFigures, String> {
+        let report = self
+            .step()
+            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
+        Ok(CoupledStepFigures {
+            ledger_relative: report.ledger_relative,
+            max_divergence: report.max_divergence,
+            pressure_iterations: report.pressure_iterations,
+            transfer_gap: None,
+            mean_axial_stress: report.body.mean_axial_stress,
+            mean_equivalent_stress: report.body.mean_equivalent_stress,
+        })
+    }
+
+    fn run_mass(&self) -> f64 {
+        Coupling::mass(self)
+    }
+
+    fn run_momentum(&self) -> [f64; 3] {
+        Coupling::momentum(self)
+    }
+
+    fn run_centroid(&self) -> [f64; 3] {
+        Coupling::centroid(self)
+    }
+
+    fn run_max_speed(&self) -> f64 {
+        max_particle_speed(self.particles())
+    }
+
+    fn run_total_energy(&self) -> f64 {
+        Coupling::total_energy(self)
+    }
+}
+
 fn run_coupled_loop<C: CoupledRun>(coupling: &mut C, steps: usize) -> Result<CoupledStats, String> {
     let window = (steps / 5).max(1);
     let sample_from = steps.saturating_sub(window);
@@ -4366,6 +4530,7 @@ fn finish_coupled_mpm_outcome(
     stats: CoupledStats,
     plasticity: Option<PlasticityOutcome>,
     damage: Option<DamageOutcome>,
+    plastic_damage: Option<PlasticDamageOutcome>,
 ) -> Outcome {
     let gravity = config.config.gravity;
     let gravity_magnitude =
@@ -4415,6 +4580,7 @@ fn finish_coupled_mpm_outcome(
         stats.transfer_gap,
         plasticity,
         damage,
+        plastic_damage,
         Some(CouplingOutcome {
             fluid_density: fluid.density,
             dynamic_viscosity: fluid.dynamic_viscosity,
@@ -4486,6 +4652,7 @@ fn execute_elastic_mpm(
         None,
         None,
         None,
+        None,
     ))
 }
 
@@ -4542,6 +4709,7 @@ fn execute_resampled_mpm(
         max_speed,
         total_energy,
         Some(transfer_gap),
+        None,
         None,
         None,
         None,
@@ -4625,6 +4793,7 @@ fn execute_plastic_mpm(
         None,
         None,
         None,
+        None,
     ))
 }
 
@@ -4698,6 +4867,95 @@ fn execute_damage_mpm(
         }),
         None,
         None,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_plastic_damage_mpm(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    yield_stress: f64,
+    hardening: f64,
+    tensile_strength: f64,
+    fracture_energy: f64,
+    band_width: f64,
+) -> Result<Outcome, String> {
+    let plastic = J2Plasticity::new(config.material, yield_stress, hardening)
+        .map_err(|error| format!("MPM plastic-damage model failed: {error}"))?;
+    let params = FractureParams::new(
+        tensile_strength,
+        fracture_energy,
+        band_width,
+        config.material.youngs_modulus(),
+    )
+    .map_err(|error| format!("MPM plastic-damage model failed: {error}"))?;
+    let material = PlasticDamage::new(plastic, params);
+    let mut body_config = PlasticConfig::new(config.config.dt);
+    body_config.gravity = config.config.gravity;
+    body_config.scheme = config.config.scheme;
+    body_config.walls = config.config.walls;
+    if let Some(grips) = config.grips {
+        body_config.grips = Some(grips);
+        body_config.axis = config.load_axis.unwrap_or(0);
+    }
+    let mut body = PlasticDamageBody::new(
+        config.grid.clone(),
+        material,
+        config.particles.clone(),
+        body_config,
+    );
+    let mut peak_axial_stress = 0.0_f64;
+    let mut peak_equivalent_stress = 0.0_f64;
+    for _ in 0..steps {
+        let report = body
+            .step()
+            .map_err(|error| format!("MPM plastic-damage step failed: {error}"))?;
+        peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
+        peak_equivalent_stress = peak_equivalent_stress.max(report.mean_equivalent_stress);
+    }
+    let report = body.report();
+    let [kinetic, elastic, gravitational, _] = body.energies();
+    let mass = body.mass();
+    let centroid_final = centroid_of(body.particles());
+    let (momentum, max_speed) = momentum_and_max_speed(body.particles());
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        kinetic + elastic + gravitational,
+        None,
+        None,
+        None,
+        Some(PlasticDamageOutcome {
+            yield_stress,
+            hardening,
+            tensile_strength,
+            fracture_energy,
+            band_width,
+            mean_equivalent_stress: report.mean_equivalent_stress,
+            peak_mean_equivalent_stress: peak_equivalent_stress,
+            mean_plastic_strain: report.mean_plastic_strain,
+            max_plastic_strain: report.max_plastic_strain,
+            mean_damage: report.mean_damage,
+            broken_fraction: report.broken_fraction,
+            dissipated: report.dissipated,
+            plastic_dissipation: report.plastic_dissipation,
+            damage_dissipation: report.damage_dissipation,
+            elastic_energy: report.elastic_energy,
+            peak_axial_stress,
+            mean_axial_stress: report.mean_axial_stress,
+        }),
+        None,
+        None,
     ))
 }
 
@@ -4729,6 +4987,7 @@ fn finish_mpm_outcome(
     transfer_gap: Option<f64>,
     plasticity: Option<PlasticityOutcome>,
     damage: Option<DamageOutcome>,
+    plastic_damage: Option<PlasticDamageOutcome>,
     coupling: Option<CouplingOutcome>,
     resample: Option<ResampleOutcome>,
 ) -> Outcome {
@@ -4768,6 +5027,7 @@ fn finish_mpm_outcome(
             transfer_gap,
             plasticity,
             damage,
+            plastic_damage,
             coupling,
             resample,
         }),
@@ -5930,6 +6190,45 @@ impl Report<'_> {
             )?;
             writeln!(f, "mean axial stress: {:?} Pa", damage.mean_axial_stress)?;
         }
+        if let Some(combined) = &mpm.plastic_damage {
+            writeln!(
+                f,
+                "plastic-damage: J2 yield stress {:?} Pa, hardening {:?} Pa, scalar tensile strength {:?} Pa, fracture energy {:?} J/m^2, band width {:?} m",
+                combined.yield_stress,
+                combined.hardening,
+                combined.tensile_strength,
+                combined.fracture_energy,
+                combined.band_width
+            )?;
+            writeln!(
+                f,
+                "peak mean von Mises stress: {:?} Pa",
+                combined.peak_mean_equivalent_stress
+            )?;
+            writeln!(
+                f,
+                "peak mean axial stress: {:?} Pa",
+                combined.peak_axial_stress
+            )?;
+            writeln!(
+                f,
+                "mean von Mises stress: {:?} Pa",
+                combined.mean_equivalent_stress
+            )?;
+            writeln!(f, "mean plastic strain: {:?}", combined.mean_plastic_strain)?;
+            writeln!(f, "max plastic strain: {:?}", combined.max_plastic_strain)?;
+            writeln!(f, "mean damage: {:?}", combined.mean_damage)?;
+            writeln!(f, "broken fraction: {:?}", combined.broken_fraction)?;
+            writeln!(
+                f,
+                "plastic dissipation: {:?} J",
+                combined.plastic_dissipation
+            )?;
+            writeln!(f, "damage dissipation: {:?} J", combined.damage_dissipation)?;
+            writeln!(f, "dissipated energy: {:?} J", combined.dissipated)?;
+            writeln!(f, "stored elastic energy: {:?} J", combined.elastic_energy)?;
+            writeln!(f, "mean axial stress: {:?} Pa", combined.mean_axial_stress)?;
+        }
         if let Some(coupling) = &mpm.coupling {
             let fluid_name = config
                 .fluid
@@ -5970,7 +6269,7 @@ impl Report<'_> {
                 "pressure solve: up to {} CG iterations",
                 coupling.pressure_iterations
             )?;
-        } else if mpm.damage.is_some() {
+        } else if mpm.damage.is_some() || mpm.plastic_damage.is_some() {
             writeln!(f, "not coupled: fluid flow; scalar damage integrated")?;
         } else {
             writeln!(
@@ -8136,6 +8435,35 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                     json_number(damage.elastic_energy),
                     json_number(damage.peak_axial_stress),
                     json_number(damage.mean_axial_stress)
+                ));
+            }
+            if let Some(combined) = &mpm.plastic_damage {
+                out.push_str(&format!(
+                    "  \"plastic_damage\": {{\"yield_stress\": {}, \"hardening\": {}, \
+                     \"tensile_strength\": {}, \"fracture_energy\": {}, \"band_width\": {}, \
+                     \"mean_equivalent_stress\": {}, \"peak_mean_equivalent_stress\": {}, \
+                     \"mean_plastic_strain\": {}, \"max_plastic_strain\": {}, \
+                     \"mean_damage\": {}, \"broken_fraction\": {}, \"dissipated\": {}, \
+                     \"plastic_dissipation\": {}, \"damage_dissipation\": {}, \
+                     \"elastic_energy\": {}, \"peak_axial_stress\": {}, \
+                     \"mean_axial_stress\": {}}},\n",
+                    json_number(combined.yield_stress),
+                    json_number(combined.hardening),
+                    json_number(combined.tensile_strength),
+                    json_number(combined.fracture_energy),
+                    json_number(combined.band_width),
+                    json_number(combined.mean_equivalent_stress),
+                    json_number(combined.peak_mean_equivalent_stress),
+                    json_number(combined.mean_plastic_strain),
+                    json_number(combined.max_plastic_strain),
+                    json_number(combined.mean_damage),
+                    json_number(combined.broken_fraction),
+                    json_number(combined.dissipated),
+                    json_number(combined.plastic_dissipation),
+                    json_number(combined.damage_dissipation),
+                    json_number(combined.elastic_energy),
+                    json_number(combined.peak_axial_stress),
+                    json_number(combined.mean_axial_stress)
                 ));
             }
             if let Some(coupling) = &mpm.coupling {
