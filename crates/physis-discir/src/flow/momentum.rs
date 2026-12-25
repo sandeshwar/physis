@@ -7,8 +7,8 @@
 //! is the standard second-order finite-volume closure for a Dirichlet value on
 //! the boundary face.
 //!
-//! The nonlinear term reuses the crate's tested second-order upwind
-//! reconstruction: the face velocity is averaged to cell centres, the flux-form
+//! The nonlinear term reuses the crate's tested upwind reconstruction: the
+//! face velocity is averaged to cell centres, the flux-form
 //! [`Scalar2D::advect_upwind`] operator produces the cell-centred advective
 //! tendency `-div(u φ)`, and that tendency is interpolated back to the faces.
 
@@ -217,7 +217,7 @@ pub(crate) fn laplacian_v(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Sc
 }
 
 /// Cell-centred `-div(u ⊗ u)` for the two velocity components, using the
-/// existing second-order upwind reconstruction.
+/// existing upwind reconstruction.
 pub(crate) fn advective_tendency(
     u: &Scalar2D,
     v: &Scalar2D,
@@ -251,14 +251,52 @@ pub(crate) fn advective_tendency(
     (advect_u, advect_v)
 }
 
+/// Cell value with the boundary wrap (periodic) or clamp (wall) resolved
+/// without relying on a previously filled ghost layer.
+fn cell_sample(field: &Scalar2D, grid: &Grid2D, i: isize, j: isize) -> f64 {
+    let nx = grid.nx() as isize;
+    let ny = grid.ny() as isize;
+    let i = if i < 0 {
+        if field.bounds().left == Bc::Periodic {
+            nx - 1
+        } else {
+            0
+        }
+    } else if i >= nx {
+        if field.bounds().right == Bc::Periodic {
+            0
+        } else {
+            nx - 1
+        }
+    } else {
+        i
+    };
+    let j = if j < 0 {
+        if field.bounds().bottom == Bc::Periodic {
+            ny - 1
+        } else {
+            0
+        }
+    } else if j >= ny {
+        if field.bounds().top == Bc::Periodic {
+            0
+        } else {
+            ny - 1
+        }
+    } else {
+        j
+    };
+    field.value(i, j)
+}
+
 /// Interpolates a cell-centred tendency to the `x` faces it drives.
 pub(crate) fn face_interp_x(cell: &Scalar2D, grid: &Grid2D) -> Scalar2D {
     let (nx, ny) = (grid.nx(), grid.ny());
     let mut out = Scalar2D::x_face(grid.clone());
     for j in 0..ny {
         for i in 0..=nx {
-            let west = cell.value((i as isize - 1).max(0), j as isize);
-            let east = cell.value((i as isize).min(nx as isize - 1), j as isize);
+            let west = cell_sample(cell, grid, i as isize - 1, j as isize);
+            let east = cell_sample(cell, grid, i as isize, j as isize);
             out.set(i, j, [0.5 * (west + east)]);
         }
     }
@@ -271,8 +309,8 @@ pub(crate) fn face_interp_y(cell: &Scalar2D, grid: &Grid2D) -> Scalar2D {
     let mut out = Scalar2D::y_face(grid.clone());
     for j in 0..=ny {
         for i in 0..nx {
-            let south = cell.value(i as isize, (j as isize - 1).max(0));
-            let north = cell.value(i as isize, (j as isize).min(ny as isize - 1));
+            let south = cell_sample(cell, grid, i as isize, j as isize - 1);
+            let north = cell_sample(cell, grid, i as isize, j as isize);
             out.set(i, j, [0.5 * (south + north)]);
         }
     }
@@ -281,16 +319,14 @@ pub(crate) fn face_interp_y(cell: &Scalar2D, grid: &Grid2D) -> Scalar2D {
 
 /// Bilinear-ish average of a cell field at an `x` face.
 pub(crate) fn cell_mean_x(field: &Scalar2D, grid: &Grid2D, i: isize, j: isize) -> f64 {
-    let nx = grid.nx() as isize;
-    let west = field.value((i - 1).clamp(0, nx - 1), j);
-    let east = field.value(i.clamp(0, nx - 1), j);
+    let west = cell_sample(field, grid, i - 1, j);
+    let east = cell_sample(field, grid, i, j);
     0.5 * (west + east)
 }
 
 /// Average of a cell field at a `y` face.
 pub(crate) fn cell_mean_y(field: &Scalar2D, grid: &Grid2D, i: isize, j: isize) -> f64 {
-    let ny = grid.ny() as isize;
-    let south = field.value(i, (j - 1).clamp(0, ny - 1));
-    let north = field.value(i, j.clamp(0, ny - 1));
+    let south = cell_sample(field, grid, i, j - 1);
+    let north = cell_sample(field, grid, i, j);
     0.5 * (south + north)
 }
