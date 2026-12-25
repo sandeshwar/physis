@@ -23,6 +23,13 @@
 //!   no-slip mirror ghost in the transverse directions. [`FlowConfig3D::lid_velocity`]
 //!   moves the `z = z_max` lid tangentially by mirroring its ghost across the
 //!   moving wall; zero keeps the stationary no-slip wall.
+//! - **Boundaries** are configured per face: no-slip walls, periodic wrap, a
+//!   uniform normal inlet ([`FlowBc3D::Inflow`], speed
+//!   [`FlowConfig3D::inflow_velocity`]) and a zero-gradient outlet
+//!   ([`FlowBc3D::Outflow`]). The outlet copies the adjacent interior face
+//!   before the momentum predictor and is updated by the pressure projection;
+//!   its flux is balanced against the inlets so the Neumann projection is
+//!   compatible.
 //! - **Pressure** is a matrix-free multigrid-preconditioned conjugate-gradient
 //!   Poisson solve over the fluid cells only; its iterations
 //!   are reported on [`FlowStep3D`]. Each step warm-starts from the previous
@@ -78,6 +85,13 @@ pub enum FlowBc3D {
     NoSlip,
     /// Periodic wrap to the opposite side.
     Periodic,
+    /// A uniform normal inlet. On the low side the stored face velocity is
+    /// `+u_in`; on the high side it is `-u_in`, so the flow enters the
+    /// domain. The tangential velocity is zero.
+    Inflow,
+    /// A zero-gradient outlet: the boundary face copies the adjacent interior
+    /// face, for both velocity components.
+    Outflow,
 }
 
 /// Boundary conditions for all six sides of the flow domain.
@@ -128,6 +142,21 @@ impl FlowBounds3D {
         Self {
             left: FlowBc3D::Periodic,
             right: FlowBc3D::Periodic,
+            bottom: FlowBc3D::NoSlip,
+            top: FlowBc3D::NoSlip,
+            back: FlowBc3D::Periodic,
+            front: FlowBc3D::Periodic,
+        }
+    }
+
+    /// Uniform inflow on the low `x` side, zero-gradient outflow on the high
+    /// `x` side, no-slip channel walls (`y`), and a periodic span (`z`).
+    ///
+    /// The inflow speed is set by [`FlowConfig3D::inflow_velocity`].
+    pub fn inflow_outflow() -> Self {
+        Self {
+            left: FlowBc3D::Inflow,
+            right: FlowBc3D::Outflow,
             bottom: FlowBc3D::NoSlip,
             top: FlowBc3D::NoSlip,
             back: FlowBc3D::Periodic,
@@ -273,6 +302,10 @@ pub struct FlowConfig3D {
     /// is ignored. Zero is a stationary no-slip wall, and the velocity is
     /// ignored when the `z = z_max` side is periodic.
     pub lid_velocity: [f64; 3],
+    /// Uniform normal inflow speed for any [`FlowBc3D::Inflow`] side, in m/s.
+    ///
+    /// Ignored unless at least one side is an inlet.
+    pub inflow_velocity: f64,
     /// Momentum advection reconstruction.
     pub advection: AdvectionScheme,
     /// Relative tolerance of the pressure Poisson solve.
@@ -293,6 +326,7 @@ impl FlowConfig3D {
             brinkman: None,
             bounds: FlowBounds3D::no_slip(),
             lid_velocity: [0.0; 3],
+            inflow_velocity: 0.0,
             advection: AdvectionScheme::SecondOrderUpwind,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
@@ -332,6 +366,12 @@ impl FlowConfig3D {
     /// Sets the tangential velocity of the `z = z_max` lid, in m/s.
     pub fn with_lid_velocity(mut self, lid_velocity: [f64; 3]) -> Self {
         self.lid_velocity = lid_velocity;
+        self
+    }
+
+    /// Sets the uniform normal speed of any inflow side.
+    pub fn with_inflow_velocity(mut self, inflow_velocity: f64) -> Self {
+        self.inflow_velocity = inflow_velocity;
         self
     }
 
@@ -794,12 +834,13 @@ impl IncompressibleFlow3D {
                 }
             }
         }
+        let walls = self.walls();
         momentum3d::enforce_velocity_bounds(
             &mut self.velocity.x,
             &mut self.velocity.y,
             &mut self.velocity.z,
             &grid,
-            self.config.bounds,
+            walls,
         );
     }
 
@@ -807,13 +848,22 @@ impl IncompressibleFlow3D {
     pub fn set_velocity(&mut self, velocity: FaceVector3D) {
         self.velocity = velocity;
         let grid = self.grid.clone();
+        let walls = self.walls();
         momentum3d::enforce_velocity_bounds(
             &mut self.velocity.x,
             &mut self.velocity.y,
             &mut self.velocity.z,
             &grid,
-            self.config.bounds,
+            walls,
         );
+    }
+
+    fn walls(&self) -> momentum3d::WallMotion3D {
+        momentum3d::WallMotion3D {
+            bounds: self.config.bounds,
+            lid_velocity: self.config.lid_velocity,
+            inflow_velocity: self.config.inflow_velocity,
+        }
     }
 
     /// The scalar transport model for advecting temperature with the current
@@ -913,11 +963,8 @@ impl IncompressibleFlow3D {
         let mut u = self.velocity.x.clone();
         let mut v = self.velocity.y.clone();
         let mut w = self.velocity.z.clone();
-        momentum3d::enforce_velocity_bounds(&mut u, &mut v, &mut w, &grid, bounds);
-        let walls = momentum3d::WallMotion3D {
-            bounds,
-            lid_velocity: self.config.lid_velocity,
-        };
+        let walls = self.walls();
+        momentum3d::enforce_velocity_bounds(&mut u, &mut v, &mut w, &grid, walls);
 
         let (adv_cell_u, adv_cell_v, adv_cell_w) =
             momentum3d::advective_tendency(&u, &v, &w, &grid, walls, self.config.advection);
@@ -1059,7 +1106,7 @@ impl IncompressibleFlow3D {
                 }
             }
         }
-        momentum3d::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &mut w_pred, &grid, bounds);
+        momentum3d::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &mut w_pred, &grid, walls);
 
         let predicted = FaceVector3D {
             x: u_pred.clone(),
@@ -1194,7 +1241,7 @@ impl IncompressibleFlow3D {
         }
         let moment_before_enforce =
             balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
-        momentum3d::enforce_velocity_bounds(&mut u_new, &mut v_new, &mut w_new, &grid, bounds);
+        momentum3d::enforce_projected_bounds(&mut u_new, &mut v_new, &mut w_new, &grid, walls);
         let moment_after_enforce =
             balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
         let enforcement_angular = [
@@ -2173,18 +2220,19 @@ mod momentum3d {
 
     /// Wall motion passed alongside the boundary layout: the domain bounds plus
     /// the tangential velocity of the `z = z_max` lid (zero for a stationary
-    /// lid).
+    /// lid) and the normal speed of any inflow side.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) struct WallMotion3D {
         pub bounds: FlowBounds3D,
         pub lid_velocity: [f64; 3],
+        pub inflow_velocity: f64,
     }
 
     /// Cell-centred boundary conditions: a no-slip wall becomes a zero-gradient
     /// (mirror) cell ghost, a periodic side wraps.
     pub(super) fn cell_bounds(bounds: FlowBounds3D) -> Bounds3D {
         let map = |side: FlowBc3D| match side {
-            FlowBc3D::NoSlip => Bc::Neumann,
+            FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => Bc::Neumann,
             FlowBc3D::Periodic => Bc::Periodic,
         };
         Bounds3D {
@@ -2215,11 +2263,15 @@ mod momentum3d {
             match bounds.bottom {
                 FlowBc3D::Periodic => j + ny,
                 FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, 0, k),
+                FlowBc3D::Inflow | FlowBc3D::Outflow => return u_at(u, grid, walls, i, 0, k),
             }
         } else if j >= ny {
             match bounds.top {
                 FlowBc3D::Periodic => j - ny,
                 FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, ny - 1, k),
+                FlowBc3D::Inflow | FlowBc3D::Outflow => {
+                    return u_at(u, grid, walls, i, ny - 1, k);
+                }
             }
         } else {
             j
@@ -2228,12 +2280,16 @@ mod momentum3d {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
                 FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, j, 0),
+                FlowBc3D::Inflow | FlowBc3D::Outflow => return u_at(u, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
                 FlowBc3D::Periodic => k - nz,
                 FlowBc3D::NoSlip => {
                     return 2.0 * walls.lid_velocity[0] - u_at(u, grid, walls, i, j, nz - 1);
+                }
+                FlowBc3D::Inflow | FlowBc3D::Outflow => {
+                    return u_at(u, grid, walls, i, j, nz - 1);
                 }
             }
         } else {
@@ -2243,11 +2299,15 @@ mod momentum3d {
             match bounds.left {
                 FlowBc3D::Periodic => ((i % nx) + nx) % nx,
                 FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::Inflow => return walls.inflow_velocity,
+                FlowBc3D::Outflow => return u_at(u, grid, walls, 0, jj, kk),
             }
         } else if i > nx {
             match bounds.right {
                 FlowBc3D::Periodic => i % nx,
                 FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::Inflow => return -walls.inflow_velocity,
+                FlowBc3D::Outflow => return u_at(u, grid, walls, nx, jj, kk),
             }
         } else {
             i
@@ -2271,12 +2331,16 @@ mod momentum3d {
         let ii = if i < 0 {
             match bounds.left {
                 FlowBc3D::Periodic => i + nx,
-                FlowBc3D::NoSlip => return -v_at(v, grid, walls, 0, j, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -v_at(v, grid, walls, 0, j, k),
+                FlowBc3D::Outflow => return v_at(v, grid, walls, 0, j, k),
             }
         } else if i >= nx {
             match bounds.right {
                 FlowBc3D::Periodic => i - nx,
-                FlowBc3D::NoSlip => return -v_at(v, grid, walls, nx - 1, j, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => {
+                    return -v_at(v, grid, walls, nx - 1, j, k);
+                }
+                FlowBc3D::Outflow => return v_at(v, grid, walls, nx - 1, j, k),
             }
         } else {
             i
@@ -2285,12 +2349,16 @@ mod momentum3d {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
                 FlowBc3D::NoSlip => return -v_at(v, grid, walls, i, j, 0),
+                FlowBc3D::Inflow | FlowBc3D::Outflow => return v_at(v, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
                 FlowBc3D::Periodic => k - nz,
                 FlowBc3D::NoSlip => {
                     return 2.0 * walls.lid_velocity[1] - v_at(v, grid, walls, i, j, nz - 1);
+                }
+                FlowBc3D::Inflow | FlowBc3D::Outflow => {
+                    return v_at(v, grid, walls, i, j, nz - 1);
                 }
             }
         } else {
@@ -2299,12 +2367,12 @@ mod momentum3d {
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => ((j % ny) + ny) % ny,
-                FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
             }
         } else if j > ny {
             match bounds.top {
                 FlowBc3D::Periodic => j % ny,
-                FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
             }
         } else {
             j
@@ -2328,12 +2396,16 @@ mod momentum3d {
         let ii = if i < 0 {
             match bounds.left {
                 FlowBc3D::Periodic => i + nx,
-                FlowBc3D::NoSlip => return -w_at(w, grid, walls, 0, j, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -w_at(w, grid, walls, 0, j, k),
+                FlowBc3D::Outflow => return w_at(w, grid, walls, 0, j, k),
             }
         } else if i >= nx {
             match bounds.right {
                 FlowBc3D::Periodic => i - nx,
-                FlowBc3D::NoSlip => return -w_at(w, grid, walls, nx - 1, j, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => {
+                    return -w_at(w, grid, walls, nx - 1, j, k);
+                }
+                FlowBc3D::Outflow => return w_at(w, grid, walls, nx - 1, j, k),
             }
         } else {
             i
@@ -2341,12 +2413,16 @@ mod momentum3d {
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => j + ny,
-                FlowBc3D::NoSlip => return -w_at(w, grid, walls, i, 0, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -w_at(w, grid, walls, i, 0, k),
+                FlowBc3D::Outflow => return w_at(w, grid, walls, i, 0, k),
             }
         } else if j >= ny {
             match bounds.top {
                 FlowBc3D::Periodic => j - ny,
-                FlowBc3D::NoSlip => return -w_at(w, grid, walls, i, ny - 1, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => {
+                    return -w_at(w, grid, walls, i, ny - 1, k);
+                }
+                FlowBc3D::Outflow => return w_at(w, grid, walls, i, ny - 1, k),
             }
         } else {
             j
@@ -2354,12 +2430,12 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => ((k % nz) + nz) % nz,
-                FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
             }
         } else if k > nz {
             match bounds.front {
                 FlowBc3D::Periodic => k % nz,
-                FlowBc3D::NoSlip => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
             }
         } else {
             k
@@ -2367,9 +2443,122 @@ mod momentum3d {
         w.value(ii, jj, kk)
     }
 
-    /// Vanishes the wall-normal velocity on no-slip sides and ties the
-    /// duplicated periodic faces together.
+    /// Vanishes the wall-normal velocity on no-slip sides, prescribes the
+    /// normal inflow speed, extrapolates the outlet, and ties duplicated
+    /// periodic faces together.
     pub(super) fn enforce_velocity_bounds(
+        u: &mut Scalar3D,
+        v: &mut Scalar3D,
+        w: &mut Scalar3D,
+        grid: &Grid3D,
+        walls: WallMotion3D,
+    ) {
+        let bounds = walls.bounds;
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        for k in 0..nz {
+            for j in 0..ny {
+                match bounds.left {
+                    FlowBc3D::NoSlip => u.set(0, j, k, [0.0]),
+                    FlowBc3D::Inflow => u.set(0, j, k, [walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = u.value(1, j as isize, k as isize);
+                        u.set(0, j, k, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+                match bounds.right {
+                    FlowBc3D::NoSlip => u.set(nx, j, k, [0.0]),
+                    FlowBc3D::Inflow => u.set(nx, j, k, [-walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = u.value(nx as isize - 1, j as isize, k as isize);
+                        u.set(nx, j, k, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+            }
+        }
+        if bounds.left == FlowBc3D::Periodic && bounds.right == FlowBc3D::Periodic {
+            for k in 0..nz {
+                for j in 0..ny {
+                    let val = u.value(0, j as isize, k as isize);
+                    u.set(nx, j, k, [val]);
+                }
+            }
+        }
+        for k in 0..nz {
+            for i in 0..nx {
+                match bounds.bottom {
+                    FlowBc3D::NoSlip => v.set(i, 0, k, [0.0]),
+                    FlowBc3D::Inflow => v.set(i, 0, k, [walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = v.value(i as isize, 1, k as isize);
+                        v.set(i, 0, k, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+                match bounds.top {
+                    FlowBc3D::NoSlip => v.set(i, ny, k, [0.0]),
+                    FlowBc3D::Inflow => v.set(i, ny, k, [-walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = v.value(i as isize, ny as isize - 1, k as isize);
+                        v.set(i, ny, k, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+            }
+        }
+        if bounds.bottom == FlowBc3D::Periodic && bounds.top == FlowBc3D::Periodic {
+            for k in 0..nz {
+                for i in 0..nx {
+                    let val = v.value(i as isize, 0, k as isize);
+                    v.set(i, ny, k, [val]);
+                }
+            }
+        }
+        for j in 0..ny {
+            for i in 0..nx {
+                match bounds.back {
+                    FlowBc3D::NoSlip => w.set(i, j, 0, [0.0]),
+                    FlowBc3D::Inflow => w.set(i, j, 0, [walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = w.value(i as isize, j as isize, 1);
+                        w.set(i, j, 0, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+                match bounds.front {
+                    FlowBc3D::NoSlip => w.set(i, j, nz, [0.0]),
+                    FlowBc3D::Inflow => w.set(i, j, nz, [-walls.inflow_velocity]),
+                    FlowBc3D::Outflow => {
+                        let value = w.value(i as isize, j as isize, nz as isize - 1);
+                        w.set(i, j, nz, [value]);
+                    }
+                    FlowBc3D::Periodic => {}
+                }
+            }
+        }
+        if bounds.back == FlowBc3D::Periodic && bounds.front == FlowBc3D::Periodic {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let val = w.value(i as isize, j as isize, 0);
+                    w.set(i, j, nz, [val]);
+                }
+            }
+        }
+        balance_outflow_flux(u, v, w, grid, bounds);
+    }
+
+    /// Shifts the outflow faces by a uniform normal increment so the total
+    /// boundary flux vanishes.
+    ///
+    /// The pressure projection solves a pure Neumann Poisson system, whose
+    /// right-hand side is only compatible when the net boundary flux is zero.
+    /// A zero-gradient outlet that copies an interior profile with the wrong
+    /// flux leaves a uniform divergence equal to the flux deficit spread over
+    /// the domain; absorbing the deficit in the outlet face restores global
+    /// mass conservation before the projection without enforcing a local
+    /// divergence at the boundary.
+    fn balance_outflow_flux(
         u: &mut Scalar3D,
         v: &mut Scalar3D,
         w: &mut Scalar3D,
@@ -2377,13 +2566,157 @@ mod momentum3d {
         bounds: FlowBounds3D,
     ) {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let area_x = grid.face_area_x();
+        let area_y = grid.face_area_y();
+        let area_z = grid.face_area_z();
+        let mut outward = 0.0;
+        let mut outflow_area = 0.0;
+        if bounds.left != FlowBc3D::Periodic {
+            for k in 0..nz {
+                for j in 0..ny {
+                    outward -= u.value(0, j as isize, k as isize) * area_x;
+                }
+            }
+            if bounds.left == FlowBc3D::Outflow {
+                outflow_area += area_x * (ny * nz) as f64;
+            }
+        }
+        if bounds.right != FlowBc3D::Periodic {
+            for k in 0..nz {
+                for j in 0..ny {
+                    outward += u.value(nx as isize, j as isize, k as isize) * area_x;
+                }
+            }
+            if bounds.right == FlowBc3D::Outflow {
+                outflow_area += area_x * (ny * nz) as f64;
+            }
+        }
+        if bounds.bottom != FlowBc3D::Periodic {
+            for k in 0..nz {
+                for i in 0..nx {
+                    outward -= v.value(i as isize, 0, k as isize) * area_y;
+                }
+            }
+            if bounds.bottom == FlowBc3D::Outflow {
+                outflow_area += area_y * (nx * nz) as f64;
+            }
+        }
+        if bounds.top != FlowBc3D::Periodic {
+            for k in 0..nz {
+                for i in 0..nx {
+                    outward += v.value(i as isize, ny as isize, k as isize) * area_y;
+                }
+            }
+            if bounds.top == FlowBc3D::Outflow {
+                outflow_area += area_y * (nx * nz) as f64;
+            }
+        }
+        if bounds.back != FlowBc3D::Periodic {
+            for j in 0..ny {
+                for i in 0..nx {
+                    outward -= w.value(i as isize, j as isize, 0) * area_z;
+                }
+            }
+            if bounds.back == FlowBc3D::Outflow {
+                outflow_area += area_z * (nx * ny) as f64;
+            }
+        }
+        if bounds.front != FlowBc3D::Periodic {
+            for j in 0..ny {
+                for i in 0..nx {
+                    outward += w.value(i as isize, j as isize, nz as isize) * area_z;
+                }
+            }
+            if bounds.front == FlowBc3D::Outflow {
+                outflow_area += area_z * (nx * ny) as f64;
+            }
+        }
+        if outflow_area <= 0.0 {
+            return;
+        }
+        let delta = -outward / outflow_area;
+        if bounds.left == FlowBc3D::Outflow {
+            for k in 0..nz {
+                for j in 0..ny {
+                    let value = u.value(0, j as isize, k as isize) - delta;
+                    u.set(0, j, k, [value]);
+                }
+            }
+        }
+        if bounds.right == FlowBc3D::Outflow {
+            for k in 0..nz {
+                for j in 0..ny {
+                    let value = u.value(nx as isize, j as isize, k as isize) + delta;
+                    u.set(nx, j, k, [value]);
+                }
+            }
+        }
+        if bounds.bottom == FlowBc3D::Outflow {
+            for k in 0..nz {
+                for i in 0..nx {
+                    let value = v.value(i as isize, 0, k as isize) - delta;
+                    v.set(i, 0, k, [value]);
+                }
+            }
+        }
+        if bounds.top == FlowBc3D::Outflow {
+            for k in 0..nz {
+                for i in 0..nx {
+                    let value = v.value(i as isize, ny as isize, k as isize) + delta;
+                    v.set(i, ny, k, [value]);
+                }
+            }
+        }
+        if bounds.back == FlowBc3D::Outflow {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let value = w.value(i as isize, j as isize, 0) - delta;
+                    w.set(i, j, 0, [value]);
+                }
+            }
+        }
+        if bounds.front == FlowBc3D::Outflow {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let value = w.value(i as isize, j as isize, nz as isize) + delta;
+                    w.set(i, j, nz, [value]);
+                }
+            }
+        }
+    }
+
+    /// Post-projection enforcement: pins walls, inlets and periodic duplicates
+    /// but leaves an outflow face at the value the projection gave it.
+    ///
+    /// Re-imposing a zero-gradient copy on the outlet after the projection
+    /// would overwrite the pressure correction there and inject a divergence in
+    /// the last fluid cell. The zero-gradient condition is applied before the
+    /// momentum predictor instead; the projection then updates the outlet face
+    /// through the pressure gradient (which is zero at a homogeneous-Neumann
+    /// outlet, leaving the face at its predicted value and the divergence at
+    /// round-off).
+    pub(super) fn enforce_projected_bounds(
+        u: &mut Scalar3D,
+        v: &mut Scalar3D,
+        w: &mut Scalar3D,
+        grid: &Grid3D,
+        walls: WallMotion3D,
+    ) {
+        let bounds = walls.bounds;
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
         for k in 0..nz {
             for j in 0..ny {
                 if bounds.left == FlowBc3D::NoSlip {
                     u.set(0, j, k, [0.0]);
                 }
+                if bounds.left == FlowBc3D::Inflow {
+                    u.set(0, j, k, [walls.inflow_velocity]);
+                }
                 if bounds.right == FlowBc3D::NoSlip {
                     u.set(nx, j, k, [0.0]);
+                }
+                if bounds.right == FlowBc3D::Inflow {
+                    u.set(nx, j, k, [-walls.inflow_velocity]);
                 }
             }
         }
@@ -2400,8 +2733,14 @@ mod momentum3d {
                 if bounds.bottom == FlowBc3D::NoSlip {
                     v.set(i, 0, k, [0.0]);
                 }
+                if bounds.bottom == FlowBc3D::Inflow {
+                    v.set(i, 0, k, [walls.inflow_velocity]);
+                }
                 if bounds.top == FlowBc3D::NoSlip {
                     v.set(i, ny, k, [0.0]);
+                }
+                if bounds.top == FlowBc3D::Inflow {
+                    v.set(i, ny, k, [-walls.inflow_velocity]);
                 }
             }
         }
@@ -2418,8 +2757,14 @@ mod momentum3d {
                 if bounds.back == FlowBc3D::NoSlip {
                     w.set(i, j, 0, [0.0]);
                 }
+                if bounds.back == FlowBc3D::Inflow {
+                    w.set(i, j, 0, [walls.inflow_velocity]);
+                }
                 if bounds.front == FlowBc3D::NoSlip {
                     w.set(i, j, nz, [0.0]);
+                }
+                if bounds.front == FlowBc3D::Inflow {
+                    w.set(i, j, nz, [-walls.inflow_velocity]);
                 }
             }
         }
