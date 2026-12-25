@@ -41,7 +41,7 @@ fallback).
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
-| `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D transport, 2D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow and the 2D `--tiles` brick layout; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and advection–diffusion at ≥ 32,768 cells) |
+| `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D transport, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow and the 2D `--tiles` brick layout; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom and the `--zoom-runtime` unsteady runtime |
@@ -199,8 +199,8 @@ operator split as 2D, a multigrid-preconditioned CG projection, and a
 traction/torque: a body that declares `gravity`, `vel` or `omega` translates
 and rotates through the grid, while a body that declares none of them is held.
 Above 32,768 cells the coupled
-path puts the projection and the staggered advection–diffusion thermal step on
-the device (see ADR 0006).
+path puts the momentum prediction, Brinkman penalization, projection and the
+staggered advection–diffusion thermal step on the device (see ADR 0006).
 The `Sphere3D` becomes a `Region3D` mask.
 
 The grid is built by `choose_grid3d` with the same coarsest-adaptive-first
@@ -797,9 +797,12 @@ read back. The coupled thermal kernel implements the same minmod-limited
 second-order upwind reconstruction as the host thermal model, so device and
 host steps agree on the coupled fixture (see the advection-scheme section).
 
-`execute_coupled_3d` handles `Config::Flow3D`: host prediction and Brinkman
-penalization, a device `PressureProjection3D` at **32,768 cells or more**
-(32³), and a coupled advection–diffusion Heun thermal step through
+`execute_coupled_3d` handles `Config::Flow3D`: `MomentumPredictor3D` runs the
+prediction — advection, viscosity, Boussinesq buoyancy and Brinkman
+penalization — on the device from **32,768 cells or more** (32³), matching
+`IncompressibleFlow3D::predict_velocity` field by field, a device
+`PressureProjection3D` projects the predicted faces, and a coupled
+advection–diffusion Heun thermal step runs through
 `DsTransportSolver3D::new_coupled_with_velocity` bound to the projection's
 device-resident staggered velocity. The device projection wraps the same masked
 seven-point operator in a geometric V-cycle: four damped-Jacobi sweeps per
@@ -807,7 +810,10 @@ level before and after the coarse correction, restriction of `b - A x`, a
 coarsest Jacobi-PCG solve, and prolongation. On the 24³ body-in-fluid fixture
 it takes 16 V-cycles against 192 Jacobi-only iterations (pressure agreement
 1.32e-12, velocity 1.18e-10, divergence 1.28e-21 1/s) and at 64³ cuts cold
-solves from 512 iterations to 16 (ADR 0006). Between the projection and
+solves from 512 iterations to 16 (ADR 0006). On a 20³ body-in-fluid fixture the
+device momentum predictor matches `IncompressibleFlow3D::predict_velocity` to
+5.9e-14 relative, with the drag and torque diagnostics at 1.2e-13 and 5.5e-14.
+Between the projection and
 transport the projected 3D velocity stays device-resident
 (`projection3d_resident`), so the thermal step reads the corrected faces with
 no host velocity round trip. Below 32,768 cells the 3D coupled run stays on the
@@ -1093,9 +1099,10 @@ about the discrete fluxes and the census arithmetic, not about sum order.
 
 Host: parse, check, lower; below the 2D coupled threshold, run the momentum
 prediction and Brinkman penalization and the pressure projection; in the 3D
-coupled path, run the momentum prediction and Brinkman penalization; in the 2D
-reaction path, run the operator split and conservation ledger below 65,536
-cells; the 3D spatial reaction path runs entirely on the host;
+coupled path below 32,768 cells, run the momentum prediction and Brinkman
+penalization; in the 2D reaction path, run the operator split and conservation
+ledger below 65,536 cells; the 3D spatial reaction path runs entirely on the
+host;
 compute the CFL mask and `stable_dt` in `f64`; upload state, velocity and
 material values; run the step loop; read the field back at census intervals
 (`run / 8` steps, at least one) and at the end; accumulate energy, drift and
@@ -1114,8 +1121,9 @@ runs the double-single momentum prediction (advection, viscosity, buoyancy and
 Brinkman penalization) and the V-cycle-preconditioned double-single 2D pressure
 projection, and the 2D reaction path runs its diffusion, finite-permeability or
 Dirichlet wall exchange, uptake and conservation accumulators in one
-double-single kernel. The 3D coupled path reaches the
-device at 32,768 cells: a geometric V-cycle projects the pressure, the
+double-single kernel. The 3D coupled path reaches the device at 32,768 cells:
+the device momentum predictor runs advection, viscosity, buoyancy and Brinkman
+penalization, a geometric V-cycle projects the pressure, the
 projected velocity stays device-resident, and the 3D coupled transport kernel
 advances the temperature against it with the same TVD-limited staggered
 advection and diffusion as the host.
@@ -1156,7 +1164,6 @@ runs the coupled solve.
 | MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow for elastic, plastic and damaging bodies; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity or scalar damage from body properties, and couples any of those bodies to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | J2 plasticity and scalar damage cannot both be declared on one body: `physis-mpm` has no combined plastic-damage solver | `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `acceptance.rs::mpm_coupled_plastic_block_settles_in_water`; `acceptance.rs::mpm_coupled_damage_block_settles_in_water`; `acceptance.rs::mpm_rejects_plasticity_and_damage_on_one_body`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` tests |
 | Learned surrogate outside the 2D diffusion, 2D periodic-advection and 3D periodic-diffusion regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes, plus the 3D periodic 16³ operator/regime/runtime; the CLI runs a `surrogate` clause in 2D when inside a regime and in 3D conduction on the trained 16³ unit cube (uniform diffusivity 1e-3 m²/s, uniform capacity, smooth field in `[0.5, 1.5]`, trained step under `max_courant: 0.3`), reporting the regime, FVM agreement and per-step drift | The CLI 3D coupled, MPM and reaction solves report a note and fall back to the FVM reference, as do 3D solves off the trained unit cube or with non-uniform or other diffusivity or capacity, a field outside the band, or another step; 2D solves fall back off the 32×32 unit grid or outside the trained band. The 3D conduction path applies no velocity, so its surrogate slice is the zero-velocity regime | `simulate::plan_surrogate_thermal`/`plan_surrogate_thermal3d`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_inside_regime_runs_with_the_periodic_operator`, `surrogate_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
 | Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census | The 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` and `gpu_reaction_dirichlet_wall_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
-| 3D momentum prediction on GPU | `physis-gpu` has a 2D device momentum predictor (`momentum.rs`, used by `gpu::DeviceFlow` at ≥ 65,536 cells), `DsTransportSolver3D`, `PressureProjection3D` with the geometric V-cycle, and device-resident projected velocity; the CLI's 3D thermal step advects with the projected staggered faces through `new_coupled_with_velocity`; a 3D momentum law lowers to `Config::Flow3D` | 3D momentum prediction and Brinkman penalization stay on the host; the device projection and coupled thermal advection–diffusion run at ≥ 32,768 cells | `gpu::execute_coupled_3d`; `acceptance.rs::a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal`; a `--grid 32 --backend gpu` run prints the device-projection and coupled-thermal note, while below the threshold the host note |
 | Unsteady upscaling and zoom outside the 2D/3D conduction paths | `physis-scale` 2D/3D upscaling, bounds, steady zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the steady comparison and `--zoom-runtime` runs the unsteady runtime on the 2D and 3D conduction paths through `physis-scale` | Coupled thermal–flow, reaction and MPM lowerings reject both flags with exit code `2`; both run on the CPU and ignore a GPU or surrogate request with a note | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`, `upscale_3d_reports_bounds_zoom_and_l2_errors`, `zoom_runtime_2d_reports_rounds_steps_retired_and_l2`, `zoom_runtime_3d_reports_rounds_steps_retired_and_l2`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
 
 The same evidence says `physis-io` export is a crate-level feature: the crate
@@ -1184,8 +1191,9 @@ steps one uniform grid.
 | 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
 | 3D GPU speed at 96³ | 0.093 s GPU against 0.300 s CPU (3.2×, release) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
 | 3D coupled result at 32³ | 32 steps, 599.5167872879864 K sphere, 293.15005434316697 K water, max CFL 0.002104305043878675, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
-| 3D coupled GPU result at 32³ | device projection and coupled advection–diffusion against the projected staggered velocity, max CFL 0.002104305044024009, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872879917 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
-| 3D coupled projection threshold | 32,768 cells (32³) | `DEVICE_PROJECTION3D_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` |
+| 3D coupled GPU result at 32³ | device momentum prediction and Brinkman penalization, device projection and coupled advection–diffusion against the projected staggered velocity, max CFL 0.002104305044024009, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872879917 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
+| 3D momentum predictor (GPU) | 20³ body-in-fluid: max relative velocity difference 5.9e-14, drag 1.2e-13, torque 5.5e-14 | `physis-gpu` `tests/momentum3d.rs`; `cargo test -p physis-gpu --test momentum3d -- --nocapture` |
+| 3D coupled device threshold | 32,768 cells (32³) for momentum prediction, projection and coupled thermal advection–diffusion | `DEVICE_PROJECTION3D_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` |
 | 3D pressure multigrid (CPU) | 64³: cold 16 iterations, warm mean 11, vs 563 documented for the old IC(0) solve; 24³ periodic: cold 9, warm 6 | `physis-discir` `flow3d_pressure` test; ADR 0006 |
 | 3D projection V-cycle (GPU) | 24³: 16 V-cycles vs 192 Jacobi-only, pressure difference 1.32e-12, velocity 1.18e-10; 64³: 16 vs 512 cold iterations (32× fewer), warm 11.2 vs 460.8 (41× fewer) | `physis-gpu` `projection3d_coarse` test; ADR 0006 |
 | Lid-driven cavity, Re = 100 | 32×32 grid, 1924 steps, maximum u-profile error 0.00410 against Ghia et al.; mean pressure CG 45.7 | `physis-discir` `flow_cavity` test; `cargo test -p physis-discir --test flow_cavity -- --nocapture` |

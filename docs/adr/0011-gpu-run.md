@@ -181,9 +181,9 @@ the step count grows, while still bracketing the drift over time.
 ## What this path still cannot do
 
 - The GPU delegates the 2D thermal step and, from 65,536 cells, the coupled
-  pressure projection. Momentum prediction and Brinkman penalization stay on
-  the host; body motion and interface traction are separate features, not part
-  of the thermal step.
+  momentum prediction, Brinkman penalization and pressure projection (and from
+  32,768 cells in 3D); body motion and interface traction are separate features,
+  not part of the thermal step.
 - For the conduction-only path, the velocity is the uniform initial face
   velocity; the kernels read it from the uniform block rather than a velocity
   field. The coupled path passes its staggered velocity field instead.

@@ -2237,6 +2237,12 @@ fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
         stderr(&gpu)
     );
     assert!(
+        stderr(&gpu)
+            .contains("the 3D momentum prediction and Brinkman penalization run on the device"),
+        "the 3D GPU run must name the device momentum prediction:\n{}",
+        stderr(&gpu)
+    );
+    assert!(
         stderr(&gpu).contains("the 3D thermal advection-diffusion step runs on the device"),
         "the 3D GPU run must name the device thermal step:\n{}",
         stderr(&gpu)

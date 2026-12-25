@@ -46,6 +46,11 @@
 //! Brinkman drag and torque diagnostics), so the coupled 2D step runs end to
 //! end on the device.
 //!
+//! [`MomentumPredictor3D`] is its 3D twin over a [`Grid3D`]: advection,
+//! viscosity, buoyancy and Brinkman penalization on the three staggered face
+//! families, matching `IncompressibleFlow3D::predict_velocity` and its drag
+//! and torque diagnostics.
+//!
 //! [`PressureProjection3D`] is its 3D twin: the masked seven-point Poisson
 //! solve over a [`Grid3D`] fluid mask and the staggered velocity update on the
 //! three face families, matching `physis_discir::flow3d`'s CPU projection.
@@ -61,6 +66,7 @@ mod ds_stencil;
 pub mod float_float;
 mod grid3d;
 mod momentum;
+mod momentum3d;
 mod projection;
 mod projection3d;
 mod reaction;
@@ -79,6 +85,10 @@ pub use grid3d::Grid3D;
 pub use momentum::{
     MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig,
     MomentumInflowProfile, MomentumOutcome, MomentumPredictor,
+};
+pub use momentum3d::{
+    MomentumAdvection3D, MomentumBounds3D, MomentumBrinkman3D, MomentumBuoyancy3D,
+    MomentumConfig3D, MomentumOutcome3D, MomentumPredictor3D,
 };
 pub use projection::{
     ConvergenceSample, PressureProjection, PressureSolution, ProjectionBc, ProjectionBounds,
