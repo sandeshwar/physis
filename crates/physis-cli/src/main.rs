@@ -64,6 +64,14 @@ enum Command {
         /// Run a 3D reaction module on the 3D spatial compartment solver
         #[arg(long)]
         spatial: bool,
+        /// Run the 3D spatial reaction solver in its exact hybrid continuum
+        /// limit (threshold 1 molecule; the default)
+        #[arg(long, conflicts_with = "spatial_tau")]
+        spatial_exact: bool,
+        /// Run the 3D spatial reaction solver with every cell stochastic and
+        /// tau-leaping
+        #[arg(long, conflicts_with = "spatial_exact")]
+        spatial_tau: bool,
         /// Write the final scalar field as a VTK XML image (.vti)
         #[arg(long, value_name = "PATH")]
         vti: Option<PathBuf>,
@@ -98,6 +106,8 @@ fn main() -> ExitCode {
             amr_max_level,
             mpm,
             spatial,
+            spatial_exact,
+            spatial_tau,
             vti,
             png,
             png_size,
@@ -121,7 +131,12 @@ fn main() -> ExitCode {
                     tiles: tiles.clone(),
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
                     mpm: *mpm,
-                    spatial: *spatial,
+                    spatial: *spatial || *spatial_exact || *spatial_tau,
+                    spatial_engine: if *spatial_tau {
+                        simulate::SpatialEngine::Tau
+                    } else {
+                        simulate::SpatialEngine::Exact
+                    },
                     export: export::ExportOptions {
                         vti: vti.clone(),
                         png: png.clone(),
@@ -145,6 +160,7 @@ struct RunOptions {
     amr_max_level: Option<u8>,
     mpm: bool,
     spatial: bool,
+    spatial_engine: simulate::SpatialEngine,
     export: export::ExportOptions,
 }
 
@@ -158,6 +174,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         amr_max_level,
         mpm,
         spatial,
+        spatial_engine,
         export,
     } = options;
     let started = Instant::now();
@@ -216,8 +233,12 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     }
 
     if spatial && !matches!(config, lower::Config::ReactionSpatial3D(_)) {
+        let selector = match spatial_engine {
+            simulate::SpatialEngine::Exact => "--spatial",
+            simulate::SpatialEngine::Tau => "--spatial-tau",
+        };
         eprintln!(
-            "error: --spatial only supports the 3D spatial reaction solver; this module lowers to {}",
+            "error: {selector} only supports the 3D spatial reaction solver; this module lowers to {}",
             config_kind(&config)
         );
         return 2;
@@ -371,8 +392,10 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             eprintln!("note: {}", gpu::coupled3d_note(flow));
             gpu::execute_coupled_3d(flow, steps, device, sink)
         }
-        _ if export_enabled => simulate::execute_with_sink(&config, steps, sink),
-        _ => simulate::execute(&config, steps),
+        _ if export_enabled => {
+            simulate::execute_with_sink_engine(&config, steps, sink, spatial_engine)
+        }
+        _ => simulate::execute_with_engine(&config, steps, spatial_engine),
     };
     let mut outcome = match outcome {
         Ok(outcome) => outcome,
