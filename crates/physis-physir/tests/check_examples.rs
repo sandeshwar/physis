@@ -34,6 +34,19 @@ law Turn over Tank { 1<rad> == 1<sr> }
 }
 
 #[test]
+fn a_couple_bounding_the_coupled_domains_checks_clean() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field u : Scalar<K> @Cell over A
+field w : Scalar<K> @Cell over B
+couple Good on S = ∂(A ∩ B) { u|_S == w|_S }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
 fn every_example_program_checks_clean() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<_> = std::fs::read_dir(&directory)

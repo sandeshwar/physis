@@ -142,6 +142,22 @@ pub enum DiagnosticKind {
         /// The surface name as written.
         surface: String,
     },
+    /// A `couple`'s surface names an entity the couple body never references.
+    CoupleSurfaceUnrelatedEntity {
+        /// The domain or body named by the surface.
+        entity: String,
+    },
+    /// A `couple` body references an entity its surface does not name.
+    CoupleSurfaceMissingEntity {
+        /// The domain or body referenced by the couple body.
+        entity: String,
+    },
+    /// A boundary intersection names the same entity on both sides, as in
+    /// `∂(A ∩ A)`.
+    CoupleSurfaceSelfIntersection {
+        /// The repeated entity.
+        entity: String,
+    },
     /// Two sides of a flux-continuity couple carry opposite signs.
     CoupleFluxSignMismatch {
         /// Whether the left-hand side is negated.

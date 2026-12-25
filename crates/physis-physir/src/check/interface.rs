@@ -5,11 +5,13 @@ use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{
     Argument, BinOp, Couple, DomainSet, Expr, Solve, SolveClause, Stmt, TypeRef, UnaryOp,
 };
+use std::collections::BTreeSet;
 
 use crate::calculus::{Form, Scope, Statics, Term};
 use crate::check::balance::{check_domain_set, classify_translation};
 use crate::check::world::{
-    World, dotted_name, error, expressions_identifiers, restricted_variables, statics_from_type_ref,
+    World, domain_names, dotted_name, error, expressions_identifiers, restricted_variables,
+    statics_from_type_ref,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -19,6 +21,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
     let mut diagnostics = Vec::new();
     check_domain_set(world, &couple.name, &couple.on, &mut diagnostics);
     check_interface_surface(couple, &mut diagnostics);
+    check_interface_entities(world, couple, &mut diagnostics);
     let mut scope = world.scope.clone();
     for (name, statics) in &world.law_locals {
         scope.define(name.clone(), *statics);
@@ -92,6 +95,119 @@ fn check_interface_surface(couple: &Couple, diagnostics: &mut Vec<CheckDiagnosti
             couple.surface
         ),
     ));
+}
+
+/// Checks that the surface really bounds the coupled set: the entities named in
+/// `on` must be referenced by the couple body, and every domain or body the
+/// body references must appear in `on`. Also rejects a boundary intersection
+/// such as `∂(A ∩ A)` that names the same entity twice.
+fn check_interface_entities(
+    world: &World,
+    couple: &Couple,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let DomainSet::Boundary(inner) = &couple.on else {
+        return;
+    };
+    let mut repeated = BTreeSet::new();
+    collect_self_intersections(inner, &mut repeated);
+    for entity in repeated {
+        diagnostics.push(error(
+            &couple.name,
+            DiagnosticKind::CoupleSurfaceSelfIntersection {
+                entity: entity.clone(),
+            },
+            format!(
+                "the interface surface `{}` intersects `{entity}` with itself; name two distinct declared domains or bodies",
+                couple.surface
+            ),
+        ));
+    }
+
+    let surface = domain_names(&couple.on);
+    let coupled = coupled_entities(world, couple);
+    for entity in &surface {
+        if !coupled.contains(entity) {
+            diagnostics.push(error(
+                &couple.name,
+                DiagnosticKind::CoupleSurfaceUnrelatedEntity {
+                    entity: entity.clone(),
+                },
+                format!(
+                    "the interface surface `{}` names `{entity}`, but the couple body never references it; the surface must bound the coupled domains or bodies",
+                    couple.surface
+                ),
+            ));
+        }
+    }
+    for entity in &coupled {
+        if !surface.contains(entity) {
+            diagnostics.push(error(
+                &couple.name,
+                DiagnosticKind::CoupleSurfaceMissingEntity {
+                    entity: entity.clone(),
+                },
+                format!(
+                    "the couple body references `{entity}`, but the interface surface `{}` does not name it; declare the boundary of the coupled set as `∂(… ∩ {entity})`",
+                    couple.surface
+                ),
+            ));
+        }
+    }
+}
+
+/// Every entity named more than once across the two sides of an intersection
+/// inside the boundary set.
+fn collect_self_intersections(set: &DomainSet, repeated: &mut BTreeSet<String>) {
+    match set {
+        DomainSet::Name(_) => {}
+        DomainSet::Inter(lhs, rhs) => {
+            let left = domain_names(lhs);
+            let right = domain_names(rhs);
+            for name in left.intersection(&right) {
+                repeated.insert(name.clone());
+            }
+            collect_self_intersections(lhs, repeated);
+            collect_self_intersections(rhs, repeated);
+        }
+        DomainSet::Union(lhs, rhs) | DomainSet::Diff(lhs, rhs) => {
+            collect_self_intersections(lhs, repeated);
+            collect_self_intersections(rhs, repeated);
+        }
+        DomainSet::Boundary(inner) => collect_self_intersections(inner, repeated),
+    }
+}
+
+/// The declared domains and bodies the couple body actually references, either
+/// directly or through a field restricted to them.
+fn coupled_entities(world: &World, couple: &Couple) -> BTreeSet<String> {
+    let mut expressions = Vec::new();
+    for stmt in &couple.body {
+        match stmt {
+            Stmt::Let { value, .. } => expressions.push(value),
+            Stmt::Equation { lhs, rhs, .. } => {
+                expressions.push(lhs);
+                expressions.push(rhs);
+            }
+            Stmt::Assign { target, value, .. } => {
+                expressions.push(target);
+                expressions.push(value);
+            }
+        }
+    }
+    let mut entities = BTreeSet::new();
+    for name in expressions_identifiers(expressions) {
+        if world.is_spatial_entity(&name) {
+            entities.insert(name.clone());
+        }
+        if let Some(domain) = world
+            .field_site(&name)
+            .and_then(|site| site.domain.as_ref())
+        {
+            entities.insert(domain.clone());
+        }
+    }
+    entities
 }
 
 /// Checks a `let` annotation in a couple, giving traction bindings their
