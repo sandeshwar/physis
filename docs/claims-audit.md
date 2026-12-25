@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 200 | 4 | 17 | 25 | 246 |
+| 204 | 4 | 17 | 25 | 250 |
 
 ## README.md
 
@@ -80,6 +80,10 @@ claims pinned by the docs-snippet tests.
 | R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872879977` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R44 | 3D coupled run at `--grid 32`: steps | `32` | same run; same test | verified |
 | R45 | 3D coupled run at `--grid 32`: max CFL | `0.0021034808099576916` | same run; same test | verified |
+| R46 | `physis check` soft_bar_yield_3d reports ok items | `4` | `physis check examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R47 | MPM soft-bar particles | `90` | `physis run examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::mpm_soft_bar_run_matches_docs` | verified |
+| R48 | MPM soft-bar peak mean von Mises stress (Pa) | `1000.9836892719228` | same run and test | verified |
+| R49 | MPM soft-bar relative mass drift | `4.625929269271482e-16` | same run and test | verified |
 
 ## docs/benchmarks.md
 

@@ -231,22 +231,31 @@ domain is outside the lowering subset.
 
 A `SoftBody<Material>` body selects `lower_mpm`. It accepts one `Volume2D` or
 `Volume3D` domain, one `SoftBody<Material>` with a `Box2D(size: (w, h))` or
-`Box3D(size: (x, y, z))` shape, a `pos`, optional `spacing`, `gravity` and
-`vel`, and one `solve` block. The material supplies `rho` (or `rho0`) in
-kg/m³, with optional `E` (or `youngs`, defaulting to the crate default) and
-`nu` (or `poisson`, defaulting to the crate default). `Box2D` is extruded out
-of plane to a slab whose depth is the smaller in-plane extent. The body is
-filled with material points at `min_extent / 8` unless `spacing` is given, and
-the background grid is the domain box with the slab depth on the out-of-plane
-axis. The time step is `MpmConfig::stable_dt` from the wave-speed limit at the
-declared `max_courant`.
+`Box3D(size: (x, y, z))` shape, a `pos`, optional `spacing`, `gravity`, `vel`,
+`yield_stress`/`hardening`, `fracture_strength`/`fracture_energy`, and
+`grip_velocity`/`load_axis`, and one `solve` block. The material supplies `rho`
+(or `rho0`) in kg/m³, with optional `E` (or `youngs`, defaulting to the crate
+default) and `nu` (or `poisson`, defaulting to the crate default). `Box2D` is
+extruded out of plane to a slab whose depth is the smaller in-plane extent. The
+body is filled with material points at `min_extent / 8` unless `spacing` is
+given, and the background grid is the domain box with the slab depth on the
+out-of-plane axis. The time step is `MpmConfig::stable_dt` from the wave-speed
+limit at the declared `max_courant`.
+
+`yield_stress` (alias `sigma_y`) selects J2 plasticity with isotropic
+`hardening` (default 0). A `fracture_strength`/`fracture_energy` pair selects
+scalar tensile damage (with optional `fracture_band`, defaulting to `spacing`);
+declaring both plasticity and damage is rejected. `grip_velocity` moves the two
+end layers apart (on `load_axis`, defaulting to the longest extent) and needs
+one of those inelastic models.
 
 The path emits notes naming the material, the `Box2D` extrusion, the particle
-count and mass, the stability timestep, that the body is not coupled to a fluid
-solve, and that damage is off because no damage declaration is integrated.
-Ignored laws and couples are counted in a note. `--mpm` is an explicit opt-in
-but a `SoftBody` selects the path automatically; `--mpm` on a module without a
-`SoftBody` exits `2` naming the body it found.
+count and mass, the inelastic model when declared, the stability timestep, that
+the body is not coupled to a fluid solve, and that damage is off unless a
+damage declaration is integrated. Ignored laws and couples are counted in a
+note. `--mpm` is an explicit opt-in but a `SoftBody` selects the path
+automatically; `--mpm` on a module without a `SoftBody` exits `2` naming the
+body it found.
 
 ### Notes
 
@@ -507,11 +516,34 @@ mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
-The path has no fluid coupling and no damage integration; `physis-mpm`'s
-two-way `Flow3D` coupling and `FractureBody` damage are library APIs. There is
-no GPU path: `--backend gpu` prints
+The path has no fluid coupling; `physis-mpm`'s two-way `Flow3D` coupling remains
+a library API. Body properties select J2 plasticity or scalar tensile damage,
+and the report carries the resulting plasticity or damage figures. There is no
+GPU path: `--backend gpu` prints
 `note: there is no GPU path for MPM; the soft-body solve runs on the CPU backend`
 and reports `backend: cpu (mpm)`.
+
+The yielding example `examples/soft_bar_yield_3d.phys` declares
+`yield_stress` and `hardening` plus `grip_velocity`; `lower_mpm` lowers it to
+90 material points on a 9×9×16 grid. Its stable report lines are:
+
+<!-- architecture-mpm-bar-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 9 x 9 x 16 cells (0.02 m per cell)
+backend: cpu (mpm)
+body: Bar (material Steel)
+particles: 90
+steps: 871
+simulated seconds: 0.1501415180040865
+gravity: (0.0, 0.0, 0.0) m/s^2
+mass drift: 3.3306690738754696e-16 (relative 4.625929269271482e-16)
+plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa
+peak mean von Mises stress: 1000.9836892719228 Pa
+mean plastic strain: 0.01967378397597389
+plastic dissipation: 0.014172125934581416 J
+not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
 
 ## Stage 4b: `physis-gpu` — thermal and reaction diffusion on Metal
 
@@ -850,7 +882,7 @@ runs the coupled solve.
 | --- | --- | --- | --- |
 | General interface traction and held-body motion | `vel`/`omega` are parsed; a gravity-declared 2D body moves through `RigidBody2D` (translation and interface torque) and a gravity-declared 3D body through `Flow3DBody` (translation and rotation) | A body without `gravity` is held at its initial position and its initial `vel`/`omega` seed the flow instead of moving the body; the couple lowers temperature continuity via piecewise material properties, with interface traction coming from the Brinkman penalty rather than a declared traction | The body note states whether motion is integrated; `acceptance.rs::a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
 | Tiled and adaptive execution on the GPU | `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` run the brick schedules on the CPU; the CLI wires both 2D and 3D conduction lowerings to `--tiles` and `--amr` | A `--backend gpu` request with either flag prints a note and steps on the CPU; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `acceptance.rs::tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition`, `amr_3d_conduction_run_reports_splits_merges_and_conservation`; a `--tiles 4 4 --backend gpu` run prints the CPU note |
-| MPM fluid coupling and damage in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the material_3d tests validate the z-bar and J2 material; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
+| MPM fluid coupling and damage in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM solve and selects J2 plasticity or scalar damage from body properties | The CLI path has no fluid solve and cannot combine plasticity with damage yet; the two-way `Flow3D` coupling remains a library API | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the material_3d tests validate the z-bar and J2 material; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
 | Learned surrogate outside the 2D pure-diffusion regime | `physis-surrogate` 2D learned step (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs the 2D learned step when in regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `physis-surrogate` `three_d` tests; `acceptance.rs` surrogate fallback tests |
 | Spatial 3D tau-leaping from the CLI | `SpatialSsa3::tau_step`/`run_tau` (large-population leap) and the hybrid `step`; the 3D tissue CLI uses `with_threshold(..., 1)` and the hybrid `step` | Tau-leaping is a crate-level API, not a CLI flag | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
 | Reaction GPU host steps | `physis-gpu` runs the 2D zero-velocity diffusion step at ≥ 65,536 cells; the capillary wall exchange, implicit Michaelis–Menten uptake and conservation ledger stay on the host | The device kernel implements no Dirichlet face, so a fixed-concentration wall (`p → ∞`) stays entirely on the host; the device diffusion route pays one host readback per step for the uptake and ledger; the 3D spatial reaction solver has no GPU path at all | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`; a `--grid 256 --backend gpu` run prints the device note; a 3D tissue `--backend gpu` run prints the CPU note |
@@ -943,6 +975,8 @@ $ ./target/debug/physis check examples/soft_block_2d.phys
 ok: 4 items
 $ ./target/debug/physis check examples/tissue_oxygen_3d.phys
 ok: 9 items
+$ ./target/debug/physis check examples/soft_bar_yield_3d.phys
+ok: 4 items
 ```
 
 The 3D conduction run:

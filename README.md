@@ -34,14 +34,15 @@ checks without being lowered.
 
 ## Status
 
-- `physis check` accepts all seven reference examples:
+- `physis check` accepts all eight reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
   `examples/hot_sphere_3d.phys` (`ok: 12 items`),
   `examples/conduction_2d.phys` (`ok: 10 items`),
-  `examples/soft_block_2d.phys` (`ok: 4 items`) and
-  `examples/tissue_oxygen_3d.phys` (`ok: 9 items`). It checks names, units,
+  `examples/soft_block_2d.phys` (`ok: 4 items`),
+  `examples/tissue_oxygen_3d.phys` (`ok: 9 items`) and
+  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -155,8 +156,16 @@ water mean temperature: 293.15009736380557 K
   with velocity -0.0490595760974307 m/s, and a relative mass drift of
   1.1314374773249987e-15. A `SoftBody<Material>` box declaration selects this
   path automatically. It is not coupled to a fluid solve, and damage stays off
-  because no damage declaration is integrated on this path; `--backend gpu`
-  prints a note and stays on the CPU.
+  because this module declares no damage model; `--backend gpu` prints a note
+  and stays on the CPU.
+- `physis run examples/soft_bar_yield_3d.phys` selects J2 plasticity from
+  `yield_stress: 1000<Pa>` and `hardening: 50<Pa>` and pulls the bar's end
+  layers apart with `grip_velocity: 0.02<m/s>`: 90 material points on a
+  9×9×16 grid, 871 steps over 0.15 simulated seconds, peak mean von Mises
+  stress 1000.9836892719228 Pa, mean plastic strain 0.01967378397597389 and
+  plastic dissipation 0.014172125934581416 J. A `fracture_strength` /
+  `fracture_energy` pair selects scalar tensile damage instead; `spacing` and
+  `load_axis` tune the lattice and the loading axis.
 - `capillary_o2.phys` checks but is outside the current run subset: it declares
   a 3D `SoftVolume3D` tissue domain, which `physis run` does not lower. Its
   `surrogate` solve clause is accepted; when a solve falls outside the learned
@@ -254,9 +263,11 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   continuum/stochastic switching; `--spatial` names it explicitly;
 - a 3D material-point (MPM) path for one `SoftBody<Material>` with a `Box2D`
   or `Box3D` shape, material density `rho`/`rho0`, optional `E` and `nu`,
-  optional `gravity`, `vel` and `spacing`; the body is filled with particles
-  on a background lattice and released under its declared gravity, with no
-  fluid coupling and no damage integration.
+  optional `gravity`, `vel` and `spacing`, and body-property J2 plasticity
+  (`yield_stress`, `hardening`), scalar tensile damage (`fracture_strength`,
+  `fracture_energy`) or tension grips (`grip_velocity`); the body is filled
+  with particles on a background lattice, with no fluid coupling and no
+  GPU path.
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
 under its declared `gravity`. `refine`/`sleep`/`target` are advisory notes;
@@ -292,7 +303,7 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the seven reference programs and the C
+- [Examples](examples/README.md): the eight reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
@@ -303,7 +314,7 @@ does not retain spans.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all seven example programs, and the documented check/run output
+documentation, all eight example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
