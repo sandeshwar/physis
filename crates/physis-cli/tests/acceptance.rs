@@ -629,6 +629,71 @@ fn a_body_without_gravity_or_velocity_does_not_drift() {
     assert!((centre[1] - 0.06).abs() < 1.0e-12, "{centre:?}\n{report}");
 }
 
+/// A body that declares a constant `traction` in the couple is pushed in the
+/// traction direction; the integrated surface force is reported.
+#[test]
+fn a_body_with_a_declared_traction_accelerates_and_reports_the_force() {
+    let source = settling_source(7850.0, "(0, 0)", "", 0.12, 0.06, 0.05).replace(
+        "let traction : Vector<Pa> = sigma · n_out",
+        "let traction : Vector<Pa> = (100, 0)<Pa>",
+    );
+    let fixture = TempPhys::new(&source);
+    let output = fixture.run_with(&["--steps", "1"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the traction run must succeed:\nstderr:\n{}\nstdout:\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let report = stdout(&output);
+    let centre = tuple_after(&report, "body centre:");
+    let velocity = tuple_after(&report, "body velocity:");
+    let force = tuple_after(&report, "body net force:");
+    let traction = tuple_after(&report, "declared interface traction:");
+    let traction_force = tuple_after(&report, "declared interface traction force:");
+    let travelled = value_after(&report, "body distance travelled:");
+    let residual = value_after(&report, "momentum residual:");
+
+    let expected_force = 100.0 * std::f64::consts::TAU * BALL_RADIUS;
+    assert!(
+        velocity[0] > 0.0,
+        "the declared +x traction must accelerate the body, got {velocity:?} m/s\n{report}"
+    );
+    assert!(
+        centre[0] > 0.03 && travelled > 0.0,
+        "the body must move along +x from 0.03 m, centre {centre:?} m, travelled {travelled:e} m\n{report}"
+    );
+    assert!(
+        (traction[0] - 100.0).abs() < 1.0e-12 && traction[1].abs() < 1.0e-12,
+        "the report must repeat the declared traction (100, 0) Pa, got {traction:?}\n{report}"
+    );
+    assert!(
+        (traction_force[0] - expected_force).abs() < 1.0e-12 * expected_force
+            && traction_force[1].abs() < 1.0e-12,
+        "the integrated traction force must be traction × 2πR = {expected_force:e} N, got \
+         {traction_force:?}\n{report}"
+    );
+    assert!(
+        (force[0] - expected_force).abs() < 1.0e-9 * expected_force && force[1].abs() < 1.0e-9,
+        "at the first step the net force must equal the declared {expected_force:e} N, got \
+         {force:?}\n{report}"
+    );
+    assert!(
+        residual < 1.0e-10,
+        "the declared traction must enter the body+fluid momentum budget, residual {residual:e}\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("declared uniform interface traction"),
+        "the couple note must state the declared traction:\n{notes}"
+    );
+    assert!(
+        !notes.contains("held at its initial position"),
+        "a declared traction must release the body:\n{notes}"
+    );
+}
+
 /// A body that declares a velocity and no gravity must translate through the
 /// grid instead of being held, re-rasterising its region as it goes.
 #[test]

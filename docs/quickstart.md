@@ -221,9 +221,9 @@ water mean temperature: 293.1517366517635 K
 - `sphere mean temperature` and `water mean temperature` are the volume means of
   the two phases at the end of the horizon.
 - Every `note:` line names something the run accepted but did not integrate
-  (rigid-body motion, interface traction, refinement, sleep/wake, the
-  accelerator target, the unused pressure field, and the structural mass
-  argument), or states a solver choice. The momentum, buoyancy, no-slip and
+  (rigid-body motion, a stress-derived interface traction, refinement,
+  sleep/wake, the accelerator target, the unused pressure field, and the
+  structural mass argument), or states a solver choice. The momentum, buoyancy, no-slip and
   operator-split notes are there to state what *is* integrated, because those
   were notes-only in earlier revisions; the projection note states whether the
   coupled run used the device path (momentum prediction and projection move

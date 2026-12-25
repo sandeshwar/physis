@@ -47,9 +47,8 @@ use crate::{Diagnostic, Severity};
 
 /// A diagnostic raised deep inside expression translation.
 ///
-/// Statements and declarations fill in the span of the enclosing construct
-/// when these reach the caller; the individual expression nodes do not carry
-/// spans yet, so the message still names the offending construct.
+/// The scope anchors these at the offending expression node; callers fill the
+/// enclosing statement or declaration when no expression span is set.
 pub(crate) fn diagnostic(message: impl Into<String>) -> Diagnostic {
     Diagnostic {
         span: Span::new(0, 0),
