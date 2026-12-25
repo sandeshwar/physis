@@ -39,6 +39,8 @@ use physis_discir::{
     CflControl, CflControl3D, FaceVector2D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
 };
+use physis_mpm::damage::{FractureParams, Grips};
+use physis_mpm::plasticity::J2Plasticity;
 use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, Walls, block};
 use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
@@ -172,6 +174,29 @@ const MPM_DEFAULT_YOUNGS: f64 = 1.0e6;
 /// Default Poisson ratio when a `SoftBody` material omits `nu`.
 const MPM_DEFAULT_POISSON: f64 = 0.3;
 
+/// Constitutive model selected for an MPM soft body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MpmModel {
+    /// Undamaged neo-Hookean elasticity.
+    Elastic,
+    /// J2 (von Mises) plasticity with linear isotropic hardening.
+    Plastic {
+        /// Initial yield stress `σ_y` (Pa).
+        yield_stress: f64,
+        /// Linear isotropic hardening modulus `H` (Pa).
+        hardening: f64,
+    },
+    /// Scalar tensile damage with crack-band fracture energy.
+    Damage {
+        /// Tensile strength `f_t` (Pa).
+        tensile_strength: f64,
+        /// Fracture energy `G_c` (J/m²).
+        fracture_energy: f64,
+        /// Crack-band width `ℓ_c` (m), equal to the material-point spacing.
+        band_width: f64,
+    },
+}
+
 /// A `SoftBody` lowered to `physis-mpm` material points.
 #[derive(Debug)]
 pub struct MpmCase {
@@ -179,10 +204,16 @@ pub struct MpmCase {
     pub grid: Grid3D,
     /// Neo-Hookean material mapped from the declared material.
     pub material: NeoHookean,
+    /// Constitutive model selected by the body properties.
+    pub model: MpmModel,
     /// Material points filling the declared shape.
     pub particles: Vec<Particle>,
     /// Gravity, initial velocity, scheme and walls for the run.
     pub config: MpmRunConfig,
+    /// Prescribed end-layer velocities for a loaded plastic or damaging body.
+    pub grips: Option<Grips>,
+    /// Loading and axial-reporting axis, when `grips` is set.
+    pub load_axis: Option<usize>,
     /// Simulated horizon in seconds.
     pub duration: f64,
     /// Name of the body declaration.
@@ -741,6 +772,155 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         elasticity.density() * (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2])
     ));
 
+    let yield_expr = body_property(body, "yield_stress").or_else(|| body_property(body, "sigma_y"));
+    let hardening_expr = body_property(body, "hardening");
+    let strength_expr = body_property(body, "fracture_strength")
+        .or_else(|| body_property(body, "tensile_strength"))
+        .or_else(|| body_property(body, "f_t"));
+    let energy_expr = body_property(body, "fracture_energy").or_else(|| body_property(body, "G_c"));
+    if hardening_expr.is_some() && yield_expr.is_none() {
+        return Err(LowerError::new(
+            &body.name,
+            "`hardening` needs a `yield_stress` (J2 plasticity) declaration",
+        ));
+    }
+    if yield_expr.is_some() && (strength_expr.is_some() || energy_expr.is_some()) {
+        return Err(LowerError::new(
+            &body.name,
+            "a body cannot declare both J2 plasticity (`yield_stress`) and scalar damage \
+             (`fracture_strength`/`fracture_energy`) yet",
+        ));
+    }
+    let model = if let Some(expr) = yield_expr {
+        let yield_stress = quantity_in(expr, None, "Pa", &body.name, "`yield_stress`")?;
+        let hardening = match hardening_expr {
+            Some(expr) => quantity_in(expr, None, "Pa", &body.name, "`hardening`")?,
+            None => 0.0,
+        };
+        J2Plasticity::new(elasticity, yield_stress, hardening).map_err(|error| {
+            LowerError::new(
+                &body.name,
+                format!("cannot build the J2 plastic model: {error}"),
+            )
+        })?;
+        notes.push(format!(
+            "plasticity: J2 yield with sigma_y = {yield_stress:e} Pa and isotropic hardening \
+             H = {hardening:e} Pa"
+        ));
+        MpmModel::Plastic {
+            yield_stress,
+            hardening,
+        }
+    } else if strength_expr.is_some() || energy_expr.is_some() {
+        let strength_expr = strength_expr.ok_or_else(|| {
+            LowerError::new(
+                &body.name,
+                "`fracture_strength` and `fracture_energy` must be declared together",
+            )
+        })?;
+        let energy_expr = energy_expr.ok_or_else(|| {
+            LowerError::new(
+                &body.name,
+                "`fracture_strength` and `fracture_energy` must be declared together",
+            )
+        })?;
+        let tensile_strength =
+            quantity_in(strength_expr, None, "Pa", &body.name, "`fracture_strength`")?;
+        let fracture_energy =
+            quantity_in(energy_expr, None, "J/m^2", &body.name, "`fracture_energy`")?;
+        let band_expr = body_property(body, "fracture_band")
+            .or_else(|| body_property(body, "crack_band"))
+            .or_else(|| body_property(body, "band_width"));
+        let band_width = match band_expr {
+            Some(expr) => quantity_in(expr, None, "m", &body.name, "`fracture_band`")?,
+            None => spacing,
+        };
+        FractureParams::new(tensile_strength, fracture_energy, band_width, youngs).map_err(
+            |error| {
+                LowerError::new(
+                    &body.name,
+                    format!("cannot build the scalar damage model: {error}"),
+                )
+            },
+        )?;
+        notes.push(format!(
+            "damage: scalar tensile damage with f_t = {tensile_strength:e} Pa, \
+             G_c = {fracture_energy:e} J/m² and a crack-band width of {band_width:e} m"
+        ));
+        MpmModel::Damage {
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        }
+    } else {
+        MpmModel::Elastic
+    };
+
+    let grip_expr =
+        body_property(body, "grip_velocity").or_else(|| body_property(body, "pull_velocity"));
+    let axis_expr = body_property(body, "load_axis");
+    let (grips, load_axis) = match (grip_expr, axis_expr) {
+        (Some(expr), axis_expr) => {
+            if model == MpmModel::Elastic {
+                return Err(LowerError::new(
+                    &body.name,
+                    "`grip_velocity` needs a plasticity (`yield_stress`) or damage \
+                     (`fracture_strength`) declaration",
+                ));
+            }
+            let velocity = quantity_in(expr, None, "m/s", &body.name, "`grip_velocity`")?;
+            if !(velocity.is_finite() && velocity != 0.0) {
+                return Err(LowerError::new(
+                    &body.name,
+                    "`grip_velocity` must be a finite non-zero speed",
+                ));
+            }
+            let axis = match axis_expr {
+                Some(expr) => load_axis_in(expr, &body.name)?,
+                None => (0..3)
+                    .max_by(|left, right| {
+                        half_extents[*left]
+                            .total_cmp(&half_extents[*right])
+                            .then(right.cmp(left))
+                    })
+                    .unwrap_or(0),
+            };
+            let along_axis = [high[0] - low[0], high[1] - low[1], high[2] - low[2]][axis];
+            if along_axis <= 2.0 * spacing {
+                return Err(LowerError::new(
+                    &body.name,
+                    format!(
+                        "the body is too thin along the loading axis for grips: its extent is \
+                         {along_axis:e} m, needs more than {:.2e} m",
+                        2.0 * spacing
+                    ),
+                ));
+            }
+            notes.push(format!(
+                "loading: end layers at `{}` move apart at {velocity:e} m/s (left -, right +); \
+                 the gauge between the grips spans {:.6} m",
+                ["x", "y", "z"][axis],
+                high[axis] - low[axis] - 2.0 * spacing
+            ));
+            (
+                Some(Grips {
+                    low_x: low[axis] + spacing,
+                    high_x: high[axis] - spacing,
+                    left_velocity: -velocity,
+                    right_velocity: velocity,
+                }),
+                Some(axis),
+            )
+        }
+        (None, Some(_)) => {
+            return Err(LowerError::new(
+                &body.name,
+                "`load_axis` needs a `grip_velocity` declaration",
+            ));
+        }
+        (None, None) => (None, None),
+    };
+
     let gravity = match body_property(body, "gravity") {
         Some(expr) if shape_name == "Box2D" => {
             let value = vector_in(expr, None, "m/s^2", &body.name, "`gravity`")?;
@@ -836,11 +1016,18 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         "timestep: {dt:e} s from the MPM wave-speed limit at max_courant {}",
         cfl.max_courant
     ));
-    notes.push(
-        "not coupled: the MPM body is not coupled to a fluid solve, and damage is off \
-         (no damage declaration is integrated on this path)"
-            .to_string(),
-    );
+    if matches!(model, MpmModel::Damage { .. }) {
+        notes.push(
+            "not coupled: the MPM body is not coupled to a fluid solve; scalar damage is integrated"
+                .to_string(),
+        );
+    } else {
+        notes.push(
+            "not coupled: the MPM body is not coupled to a fluid solve, and damage is off \
+             (no damage declaration is integrated on this path)"
+                .to_string(),
+        );
+    }
     if ignored_laws > 0 || ignored_couples > 0 {
         notes.push(format!(
             "laws ({ignored_laws}) and couples ({ignored_couples}) are not integrated on the MPM path"
@@ -855,8 +1042,11 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
     Ok(Config::Mpm(Box::new(MpmCase {
         grid,
         material: elasticity,
+        model,
         particles,
         config,
+        grips,
+        load_axis,
         duration,
         body_name: body.name.clone(),
         material_name: material_name.to_string(),
@@ -897,6 +1087,24 @@ fn body_property<'a>(body: &'a Body, name: &str) -> Option<&'a Expr> {
         Member::Property(found) if found.name == name => Some(&found.value),
         _ => None,
     })
+}
+
+fn load_axis_in(expr: &Expr, declaration: &str) -> Result<usize, LowerError> {
+    match expr {
+        Expr::Ident(name) => match name.as_str() {
+            "x" => Ok(0),
+            "y" => Ok(1),
+            "z" => Ok(2),
+            other => Err(LowerError::new(
+                declaration,
+                format!("`load_axis` must be `x`, `y` or `z`, not `{other}`"),
+            )),
+        },
+        _ => Err(LowerError::new(
+            declaration,
+            "`load_axis` must be `x`, `y` or `z`",
+        )),
+    }
 }
 
 fn named_arg<'a>(args: &'a [Argument], name: &str) -> Option<&'a Expr> {

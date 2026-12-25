@@ -1,0 +1,19 @@
+// J2 plastic bar pulled in uniaxial tension along z.
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+
+material Steel {
+    rho: 1000.0<kg/m³>, E: 1.0e5<Pa>, nu: 0.3
+}
+
+body Bar : SoftBody<Steel> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>,
+    yield_stress: 1000<Pa>,
+    hardening: 50<Pa>,
+    grip_velocity: 0.02<m/s>
+}
+
+solve Tension for 0.15<s> {
+    timestep : local_cfl(max_courant: 0.1)
+}

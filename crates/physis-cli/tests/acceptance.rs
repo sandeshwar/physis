@@ -3117,6 +3117,183 @@ fn soft_block_mass_is_conserved_to_machine_precision() {
     );
 }
 
+fn example_soft_bar_yield() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/soft_bar_yield_3d.phys")
+}
+
+/// A 3D bar pulled along `z` with a scalar damage declaration. The section is
+/// `0.06 × 0.06 m`, so the fracture budget is `G_c × A = 5.76e-3 J`.
+const MPM_DAMAGE_BAR: &str = r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+
+material Tissue {
+    rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3
+}
+
+body Bar : SoftBody<Tissue> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>,
+    fracture_strength: 200<Pa>,
+    fracture_energy: 1.6<J/m^2>,
+    fracture_band: 0.05<m>,
+    grip_velocity: 0.05<m/s>
+}
+
+solve Tension for 0.28<s> {
+    timestep : local_cfl(max_courant: 0.1)
+}
+"#;
+
+#[test]
+fn soft_bar_yields_near_its_declared_yield_stress() {
+    let file = example_soft_bar_yield();
+    let output = physis(&["run", file.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the yielding soft-bar run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa"),
+        "the report names the declared yield stress and hardening:\n{report}"
+    );
+    let peak = value_after(&report, "peak mean von Mises stress:");
+    let declared = 1000.0;
+    let relative = (peak - declared).abs() / declared;
+    assert!(
+        relative < 0.02,
+        "peak mean von Mises stress {peak} Pa is {:.2}% from sigma_y = {declared} Pa\n{report}",
+        100.0 * relative
+    );
+    assert!(
+        value_after(&report, "max plastic strain:") > 0.005,
+        "the bar must accumulate plastic strain:\n{report}"
+    );
+    assert!(
+        value_after(&report, "plastic dissipation:") > 0.0,
+        "the bar must dissipate plastic work:\n{report}"
+    );
+    assert!(
+        stderr(&output).contains("plasticity: J2 yield with sigma_y"),
+        "the lowering notes name the plastic model:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn soft_bar_with_damage_dissipates_near_the_fracture_budget() {
+    let fixture = TempPhys::new(MPM_DAMAGE_BAR);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the damaging soft-bar run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let budget = 1.6 * 0.06 * 0.06;
+    let dissipated = value_after(&report, "dissipated energy:");
+    let relative = (dissipated - budget).abs() / budget;
+    assert!(
+        relative < 0.1,
+        "dissipated energy {dissipated:e} J differs from G_c*A = {budget:e} J by {:.2}%\n{report}",
+        100.0 * relative
+    );
+    let mean_damage = value_after(&report, "mean damage:");
+    assert!(
+        (0.25..=1.0).contains(&mean_damage),
+        "mean damage {mean_damage} must be reported in [0.25, 1]\n{report}"
+    );
+    let peak = value_after(&report, "peak mean axial stress:");
+    assert!(
+        (peak - 200.0).abs() / 200.0 < 0.05,
+        "peak mean axial stress {peak} Pa must reach f_t = 200 Pa\n{report}"
+    );
+    assert!(
+        report.contains(
+            "damage: scalar tensile strength 200.0 Pa, fracture energy 1.6 J/m^2, band width 0.05 m"
+        ),
+        "the report names the damage model:\n{report}"
+    );
+    assert!(
+        report.contains("not coupled: fluid flow; scalar damage integrated"),
+        "the report states that damage is integrated:\n{report}"
+    );
+    assert!(
+        !report.contains("damage is off"),
+        "the damaging run must not say damage is off:\n{report}"
+    );
+
+    let json = fixture.run_with(&["--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the damaging JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(body.contains("\"damage\": {"), "{body}");
+    assert!(body.contains("\"mean_damage\":"), "{body}");
+    assert!(body.contains("\"dissipated\":"), "{body}");
+}
+
+#[test]
+fn mpm_plasticity_and_damage_declarations_validate_their_companions() {
+    let missing_energy = TempPhys::new(
+        r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Tissue { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
+body Bar : SoftBody<Tissue> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    fracture_strength: 200<Pa>
+}
+solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+"#,
+    );
+    let output = missing_energy.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "fracture strength without an energy must fail lowering:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output)
+            .contains("`fracture_strength` and `fracture_energy` must be declared together"),
+        "{}",
+        stderr(&output)
+    );
+
+    let loading_only = TempPhys::new(
+        r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Tissue { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
+body Bar : SoftBody<Tissue> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    grip_velocity: 0.05<m/s>
+}
+solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+"#,
+    );
+    let output = loading_only.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "grips without a plastic or damaging model must fail lowering:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("`grip_velocity` needs a plasticity"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[test]
 fn a_soft_body_missing_its_material_or_shape_is_a_checker_error() {
     let missing_material = TempPhys::new(
