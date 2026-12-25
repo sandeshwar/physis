@@ -39,13 +39,15 @@ use physis_surrogate::spectral::SpectralBasis;
 use physis_surrogate::train::{ALPHA, K_BAND, LATTICE, TrainConfig, standard_setup};
 
 use physis_mpm::Mpm;
+use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
+use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
 use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
 
 #[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
-    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, ReactionConfig,
+    AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmModel, ReactionConfig,
     ReactionSpatial3DConfig, Thermal3DConfig, ThermalConfig,
 };
 
@@ -409,7 +411,57 @@ pub struct MpmOutcome {
     /// Relative change in particle mass over the run.
     pub mass_drift_relative: f64,
     /// Largest particle-to-node transfer mass gap over the run, kg.
-    pub transfer_gap: f64,
+    pub transfer_gap: Option<f64>,
+    /// J2 plasticity figures, when the body declares `yield_stress`.
+    pub plasticity: Option<PlasticityOutcome>,
+    /// Scalar damage figures, when the body declares a fracture model.
+    pub damage: Option<DamageOutcome>,
+}
+
+/// J2 plasticity summary for a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlasticityOutcome {
+    /// Declared yield stress `σ_y` (Pa).
+    pub yield_stress: f64,
+    /// Declared isotropic hardening modulus `H` (Pa).
+    pub hardening: f64,
+    /// Largest mean von Mises stress seen over the run (Pa).
+    pub peak_mean_equivalent_stress: f64,
+    /// Largest mean axial stress seen over the run (Pa).
+    pub peak_axial_stress: f64,
+    /// Final mean von Mises stress (Pa).
+    pub mean_equivalent_stress: f64,
+    /// Final mean equivalent plastic strain.
+    pub mean_plastic_strain: f64,
+    /// Largest equivalent plastic strain of any material point.
+    pub max_plastic_strain: f64,
+    /// Accumulated plastic dissipation (J).
+    pub dissipated: f64,
+}
+
+/// Scalar damage summary for a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamageOutcome {
+    /// Declared tensile strength `f_t` (Pa).
+    pub tensile_strength: f64,
+    /// Declared fracture energy `G_c` (J/m²).
+    pub fracture_energy: f64,
+    /// Crack-band width `ℓ_c` (m).
+    pub band_width: f64,
+    /// Mean damage over the body.
+    pub mean_damage: f64,
+    /// Fraction of material points at `d ≥ 1 − 1e-9`.
+    pub broken_fraction: f64,
+    /// Accumulated dissipated energy (J).
+    pub dissipated: f64,
+    /// Elastic energy released from its peak (J).
+    pub released: f64,
+    /// Stored elastic energy at the end of the run (J).
+    pub elastic_energy: f64,
+    /// Largest mean axial stress seen over the run (Pa).
+    pub peak_axial_stress: f64,
+    /// Final mean axial stress (Pa).
+    pub mean_axial_stress: f64,
 }
 
 /// Element totals before and after the accounting horizon.
@@ -2520,6 +2572,41 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         .map(|particle| particle.mass)
         .sum::<f64>();
     let centroid_initial = centroid_of(&config.particles);
+    match config.model {
+        MpmModel::Elastic => execute_elastic_mpm(config, steps, initial_mass, centroid_initial),
+        MpmModel::Plastic {
+            yield_stress,
+            hardening,
+        } => execute_plastic_mpm(
+            config,
+            steps,
+            initial_mass,
+            centroid_initial,
+            yield_stress,
+            hardening,
+        ),
+        MpmModel::Damage {
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        } => execute_damage_mpm(
+            config,
+            steps,
+            initial_mass,
+            centroid_initial,
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        ),
+    }
+}
+
+fn execute_elastic_mpm(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+) -> Result<Outcome, String> {
     let mut mpm = Mpm::new(
         config.grid.clone(),
         config.material,
@@ -2534,8 +2621,6 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         transfer_gap = transfer_gap.max((report.particle_mass - report.transferred_mass).abs());
     }
     let mass = mpm.mass();
-    let mass_drift = (mass - initial_mass).abs();
-    let mass_drift_relative = mass_drift / initial_mass;
     let centroid_final = centroid_of(mpm.particles());
     let momentum = mpm.momentum();
     let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
@@ -2550,16 +2635,199 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         })
         .fold(0.0_f64, f64::max);
     let total_energy = mpm.energies()[3];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        total_energy,
+        Some(transfer_gap),
+        None,
+        None,
+    ))
+}
+
+fn execute_plastic_mpm(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    yield_stress: f64,
+    hardening: f64,
+) -> Result<Outcome, String> {
+    let material = J2Plasticity::new(config.material, yield_stress, hardening)
+        .map_err(|error| format!("MPM plastic model failed: {error}"))?;
+    let mut plastic_config = PlasticConfig::new(config.config.dt);
+    plastic_config.gravity = config.config.gravity;
+    plastic_config.scheme = config.config.scheme;
+    plastic_config.walls = config.config.walls;
+    if let Some(grips) = config.grips {
+        plastic_config.grips = Some(grips);
+        plastic_config.axis = config.load_axis.unwrap_or(0);
+    }
+    let mut body = PlasticBody::new(
+        config.grid.clone(),
+        material,
+        config.particles.clone(),
+        plastic_config,
+    );
+    let mut peak_mean_equivalent_stress = 0.0_f64;
+    let mut peak_axial_stress = 0.0_f64;
+    for _ in 0..steps {
+        let report = body
+            .step()
+            .map_err(|error| format!("MPM plastic step failed: {error}"))?;
+        peak_mean_equivalent_stress =
+            peak_mean_equivalent_stress.max(report.mean_equivalent_stress);
+        peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
+    }
+    let report = body.report();
+    let [kinetic, elastic, gravitational, _] = body.energies();
+    let mass = body.mass();
+    let centroid_final = centroid_of(body.particles());
+    let (momentum, max_speed) = momentum_and_max_speed(body.particles());
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        kinetic + elastic + gravitational,
+        None,
+        Some(PlasticityOutcome {
+            yield_stress,
+            hardening,
+            peak_mean_equivalent_stress,
+            peak_axial_stress,
+            mean_equivalent_stress: report.mean_equivalent_stress,
+            mean_plastic_strain: report.mean_plastic_strain,
+            max_plastic_strain: report.max_plastic_strain,
+            dissipated: report.dissipated,
+        }),
+        None,
+    ))
+}
+
+fn execute_damage_mpm(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    tensile_strength: f64,
+    fracture_energy: f64,
+    band_width: f64,
+) -> Result<Outcome, String> {
+    let params = FractureParams::new(
+        tensile_strength,
+        fracture_energy,
+        band_width,
+        config.material.youngs_modulus(),
+    )
+    .map_err(|error| format!("MPM damage model failed: {error}"))?;
+    let mut fracture_config = FractureConfig::new(config.config.dt);
+    fracture_config.gravity = config.config.gravity;
+    fracture_config.scheme = config.config.scheme;
+    fracture_config.walls = config.config.walls;
+    if let Some(grips) = config.grips {
+        fracture_config.grips = Some(grips);
+        fracture_config.axis = config.load_axis.unwrap_or(0);
+    }
+    let mut body = FractureBody::new(
+        config.grid.clone(),
+        config.material,
+        config.particles.clone(),
+        params,
+        fracture_config,
+    );
+    let mut peak_axial_stress = 0.0_f64;
+    for _ in 0..steps {
+        let report = body
+            .step()
+            .map_err(|error| format!("MPM damage step failed: {error}"))?;
+        peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
+    }
+    let report = body.report();
+    let [kinetic, elastic, gravitational, _] = body.energies();
+    let mass = body.mass();
+    let centroid_final = centroid_of(body.particles());
+    let (momentum, max_speed) = momentum_and_max_speed(body.particles());
+    let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
+    Ok(finish_mpm_outcome(
+        config,
+        steps,
+        initial_mass,
+        centroid_initial,
+        mass,
+        centroid_final,
+        velocity,
+        max_speed,
+        kinetic + elastic + gravitational,
+        None,
+        None,
+        Some(DamageOutcome {
+            tensile_strength,
+            fracture_energy,
+            band_width,
+            mean_damage: report.mean_damage,
+            broken_fraction: report.broken_fraction,
+            dissipated: report.dissipated,
+            released: report.released,
+            elastic_energy: report.elastic_energy,
+            peak_axial_stress,
+            mean_axial_stress: report.mean_axial_stress,
+        }),
+    ))
+}
+
+fn momentum_and_max_speed(particles: &[physis_mpm::Particle]) -> ([f64; 3], f64) {
+    let mut momentum = [0.0; 3];
+    let mut max_speed = 0.0_f64;
+    for particle in particles {
+        let mut squared = 0.0;
+        for (component, speed) in momentum.iter_mut().zip(particle.velocity) {
+            *component += particle.mass * speed;
+            squared += speed * speed;
+        }
+        max_speed = max_speed.max(squared.sqrt());
+    }
+    (momentum, max_speed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_mpm_outcome(
+    config: &MpmCase,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    mass: f64,
+    centroid_final: [f64; 3],
+    velocity: [f64; 3],
+    max_speed: f64,
+    total_energy: f64,
+    transfer_gap: Option<f64>,
+    plasticity: Option<PlasticityOutcome>,
+    damage: Option<DamageOutcome>,
+) -> Outcome {
+    let mass_drift = (mass - initial_mass).abs();
+    let mass_drift_relative = mass_drift / initial_mass;
     let conservation = ConservationReport {
         mass_initial: initial_mass,
         mass_final: mass,
         mass_drift,
         ..ConservationReport::default()
     };
-    Ok(Outcome {
+    Outcome {
         backend: "cpu (mpm)".to_owned(),
         steps,
-        simulated_seconds: steps as f64 * dt,
+        simulated_seconds: steps as f64 * config.config.dt,
         max_courant: 0.0,
         conservation,
         sphere_mean: f64::NAN,
@@ -2580,10 +2848,12 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
             mass_drift,
             mass_drift_relative,
             transfer_gap,
+            plasticity,
+            damage,
         }),
         surrogate: None,
         field: None,
-    })
+    }
 }
 
 fn centroid_of(particles: &[physis_mpm::Particle]) -> [f64; 3] {
@@ -3596,15 +3866,63 @@ impl Report<'_> {
             "mass drift: {:?} (relative {:?})",
             mpm.mass_drift, mpm.mass_drift_relative
         )?;
-        writeln!(
-            f,
-            "mass transfer gap: {:?} (largest |particle mass - node mass| over the run, kg)",
-            mpm.transfer_gap
-        )?;
-        writeln!(
-            f,
-            "not coupled: fluid flow; damage is off unless a damage declaration is integrated"
-        )?;
+        if let Some(gap) = mpm.transfer_gap {
+            writeln!(
+                f,
+                "mass transfer gap: {gap:?} (largest |particle mass - node mass| over the run, kg)"
+            )?;
+        }
+        if let Some(plastic) = &mpm.plasticity {
+            writeln!(
+                f,
+                "plasticity: J2 yield stress {:?} Pa, hardening {:?} Pa",
+                plastic.yield_stress, plastic.hardening
+            )?;
+            writeln!(
+                f,
+                "peak mean von Mises stress: {:?} Pa",
+                plastic.peak_mean_equivalent_stress
+            )?;
+            writeln!(
+                f,
+                "peak mean axial stress: {:?} Pa",
+                plastic.peak_axial_stress
+            )?;
+            writeln!(
+                f,
+                "mean von Mises stress: {:?} Pa",
+                plastic.mean_equivalent_stress
+            )?;
+            writeln!(f, "mean plastic strain: {:?}", plastic.mean_plastic_strain)?;
+            writeln!(f, "max plastic strain: {:?}", plastic.max_plastic_strain)?;
+            writeln!(f, "plastic dissipation: {:?} J", plastic.dissipated)?;
+        }
+        if let Some(damage) = &mpm.damage {
+            writeln!(
+                f,
+                "damage: scalar tensile strength {:?} Pa, fracture energy {:?} J/m^2, band width {:?} m",
+                damage.tensile_strength, damage.fracture_energy, damage.band_width
+            )?;
+            writeln!(f, "mean damage: {:?}", damage.mean_damage)?;
+            writeln!(f, "broken fraction: {:?}", damage.broken_fraction)?;
+            writeln!(f, "dissipated energy: {:?} J", damage.dissipated)?;
+            writeln!(f, "released energy: {:?} J", damage.released)?;
+            writeln!(f, "stored elastic energy: {:?} J", damage.elastic_energy)?;
+            writeln!(
+                f,
+                "peak mean axial stress: {:?} Pa",
+                damage.peak_axial_stress
+            )?;
+            writeln!(f, "mean axial stress: {:?} Pa", damage.mean_axial_stress)?;
+        }
+        if mpm.damage.is_some() {
+            writeln!(f, "not coupled: fluid flow; scalar damage integrated")?;
+        } else {
+            writeln!(
+                f,
+                "not coupled: fluid flow; damage is off unless a damage declaration is integrated"
+            )?;
+        }
         write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
     }
     fn fmt_thermal3d(&self, f: &mut fmt::Formatter<'_>, config: &Thermal3DConfig) -> fmt::Result {
@@ -5250,10 +5568,45 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"mass_drift_relative\": {},\n",
                 json_number(mpm.mass_drift_relative)
             ));
-            out.push_str(&format!(
-                "  \"mass_transfer_gap\": {},\n",
-                json_number(mpm.transfer_gap)
-            ));
+            let gap = mpm
+                .transfer_gap
+                .map(json_number)
+                .unwrap_or_else(|| "null".to_string());
+            out.push_str(&format!("  \"mass_transfer_gap\": {gap},\n"));
+            if let Some(plastic) = &mpm.plasticity {
+                out.push_str(&format!(
+                    "  \"plasticity\": {{\"yield_stress\": {}, \"hardening\": {}, \
+                     \"peak_mean_equivalent_stress\": {}, \"peak_axial_stress\": {}, \
+                     \"mean_equivalent_stress\": {}, \"mean_plastic_strain\": {}, \
+                     \"max_plastic_strain\": {}, \"dissipated\": {}}},\n",
+                    json_number(plastic.yield_stress),
+                    json_number(plastic.hardening),
+                    json_number(plastic.peak_mean_equivalent_stress),
+                    json_number(plastic.peak_axial_stress),
+                    json_number(plastic.mean_equivalent_stress),
+                    json_number(plastic.mean_plastic_strain),
+                    json_number(plastic.max_plastic_strain),
+                    json_number(plastic.dissipated)
+                ));
+            }
+            if let Some(damage) = &mpm.damage {
+                out.push_str(&format!(
+                    "  \"damage\": {{\"tensile_strength\": {}, \"fracture_energy\": {}, \
+                     \"band_width\": {}, \"mean_damage\": {}, \"broken_fraction\": {}, \
+                     \"dissipated\": {}, \"released\": {}, \"elastic_energy\": {}, \
+                     \"peak_axial_stress\": {}, \"mean_axial_stress\": {}}},\n",
+                    json_number(damage.tensile_strength),
+                    json_number(damage.fracture_energy),
+                    json_number(damage.band_width),
+                    json_number(damage.mean_damage),
+                    json_number(damage.broken_fraction),
+                    json_number(damage.dissipated),
+                    json_number(damage.released),
+                    json_number(damage.elastic_energy),
+                    json_number(damage.peak_axial_stress),
+                    json_number(damage.mean_axial_stress)
+                ));
+            }
             out.push_str(&format!(
                 "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
                 config.grid.nx(),
