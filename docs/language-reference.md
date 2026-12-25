@@ -982,15 +982,19 @@ couple C S = ∂(A ∩ B) { a == b }
 diag/couple.phys:1:10: error: expected `on`
 ```
 
-The checker resolves the surface identifiers in the set, resolves every
-restricted boundary variable such as `T|_S`, and rejects an equation whose two
-sides carry different dimensions. It requires the `on` set to be a `∂`
-boundary, compares the form and sign of both sides of a flux-continuity
-equation (a `flux(…)` call or a `… · n_out` normal component), and type-checks a
-`traction` binding as a force per area (`Vector<Pa>`). It does not prove that
-the boundary is the geometric interface of the named domains or bodies, type
-`flux(…)` calls, read the orientation of an additive flux difference, or check
-a traction balance beyond that binding.
+The checker resolves the surface identifiers in the set, checks that the surface
+really bounds the coupled set (the entities named in `on` must be referenced by
+the couple body, every domain or body the body references must appear in `on`,
+and an intersection must name two distinct entities rather than `∂(A ∩ A)`),
+resolves every restricted boundary variable such as `T|_S`, and rejects an
+equation whose two sides carry different dimensions. It requires the `on` set
+to be a `∂` boundary, compares the form and sign of both sides of a
+flux-continuity equation (a `flux(…)` call or a `… · n_out` normal component),
+and type-checks a `traction` binding as a force per area (`Vector<Pa>`). Because
+it reasons over declarations, it does not prove that the named boundaries touch
+or overlap geometrically, type `flux(…)` calls, read the orientation of an
+additive flux difference, or check a traction balance beyond that binding; the
+grammar has a single `traction` binding and no per-side traction equation.
 
 ### `solve`
 
@@ -1104,12 +1108,16 @@ cover.
   A material's constitutive bindings still carry no frame, so a constitutive
   law cannot yet declare which frame its rate is evaluated in.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
-  boundary, require flux-continuity equations to match in sign and (when
-  typeable) form, and require a `traction` binding to be a `Vector<Pa>` force
-  per area. The checker cannot decide whether the boundary is geometrically the
-  interface between the coupled domains/bodies, what a `flux(…)` call carries
-  (it remains opaque), the orientation of an additive flux difference, or a
-  traction balance beyond the binding's own type.
+  boundary whose declared domains/bodies match the coupled set (a surface
+  naming an unrelated entity, omitting an entity the couple body references, or
+  intersecting one entity with itself as `∂(A ∩ A)` is rejected), require
+  flux-continuity equations to match in sign and (when typeable) form, and
+  require a `traction` binding to be a `Vector<Pa>` force per area. The checker
+  cannot decide whether the declared domains/bodies actually touch or overlap
+  geometrically, what a `flux(…)` call carries (it remains opaque), the
+  orientation of an additive flux difference, or a traction balance beyond the
+  binding's own type; the grammar has a single `traction` binding and no
+  per-side traction equation.
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments

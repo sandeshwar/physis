@@ -456,6 +456,48 @@ couple Bad on S = A ∩ B { u|_S == w|_S }
 }
 
 #[test]
+fn a_couple_surface_naming_an_unrelated_domain_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+domain C : Volume3D<m>
+field u : Scalar<K> @Cell over A
+field w : Scalar<K> @Cell over B
+couple Bad on S = ∂(A ∩ C) { u|_S == w|_S }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceUnrelatedEntity { entity } if entity == "C"
+        )) && found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceMissingEntity { entity } if entity == "B"
+        )),
+        "expected the unrelated surface entity and the omitted coupled domain, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_surface_intersecting_one_entity_with_itself_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+field u : Scalar<K> @Cell over A
+couple Bad on S = ∂(A ∩ A) { u|_S == u|_S }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleSurfaceSelfIntersection { entity } if entity == "A"
+        )) && found
+            .iter()
+            .any(|diagnostic| diagnostic.diagnostic.message.contains("two distinct")),
+        "expected a self-intersection diagnostic, got {found:#?}"
+    );
+}
+
+#[test]
 fn a_traction_with_the_wrong_dimension_is_reported() {
     let source = r#"
 domain A : Volume3D<m>
