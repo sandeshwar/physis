@@ -21,10 +21,11 @@
 //! rotates through the grid, while a body that declares none of them is held.
 //! Without a momentum law the run stays conduction only.
 //!
-//! Everything the numerical core does not integrate — declared interface
-//! tractions, rigid-body motion when the body is held, and the
-//! `refine`/`sleep`/`target` hints — is reported as an advisory note instead of
-//! being silently replaced by a default.
+//! Everything the numerical core does not integrate — a stress-derived
+//! declared interface traction, rigid-body motion when the body is held, and
+//! the `refine`/`sleep`/`target` hints — is reported as an advisory note
+//! instead of being silently replaced by a default. A constant couple
+//! `traction` binding is integrated as a uniform surface force on the 2D body.
 //! Declarations outside the supported subset fail with
 //! `error: <declaration>: <what is not supported yet>`.
 //!
@@ -391,6 +392,13 @@ pub struct FlowThermalConfig {
     pub body_angular_velocity: f64,
     /// Gravity acting on the body in m/s²; zero when the body declares none.
     pub body_gravity: [f64; 2],
+    /// Declared uniform interface traction on the body in Pa, when the couple
+    /// binds `traction` to a constant `Vector<Pa>` quantity.
+    ///
+    /// The 2D body is a unit-depth disk, so the traction integrates to
+    /// `traction * perimeter` N on the body; a uniform traction has zero moment
+    /// about the centre.
+    pub body_traction: Option<[f64; 2]>,
     /// Initial temperature field.
     pub temperature: Scalar2D,
     /// Piecewise volumetric heat capacity at the initial body position.
@@ -422,10 +430,14 @@ pub struct FlowThermalConfig {
 }
 
 impl FlowThermalConfig {
-    /// Whether the body is released rather than held: gravity or a declared
-    /// initial velocity/angular velocity integrates its motion.
+    /// Whether the body is released rather than held: gravity, a declared
+    /// interface traction or a declared initial velocity/angular velocity
+    /// integrates its motion.
     pub fn body_released(&self) -> bool {
         self.body_gravity != [0.0, 0.0]
+            || self
+                .body_traction
+                .is_some_and(|traction| traction != [0.0, 0.0])
             || self.body_velocity != [0.0, 0.0]
             || self.body_angular_velocity != 0.0
     }
@@ -1836,6 +1848,15 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     }
     let body_shape = body_geometry(body)?;
     let coupled = resolves_momentum(&laws);
+    let couple = couples.first().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a `couple` declaration is required for the body interface",
+        )
+    })?;
+    let traction = declared_traction(couple)?;
+    let traction_force = integrated_traction_force(&traction, body_shape.radius);
+    let released = body_shape.released() || traction_force.is_some_and(|force| force != [0.0, 0.0]);
 
     let mut notes = if !coupled {
         vec![format!(
@@ -1843,7 +1864,16 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
              integrated; the body stays at its initial position",
             body.name
         )]
-    } else if !body_shape.released() {
+    } else if let Some(force) = traction_force.filter(|force| *force != [0.0, 0.0]) {
+        vec![format!(
+            "body `{}`: the declared interface traction {:?} Pa releases translation and rotation \
+             through the grid; integrated over the {:.4} m surface it is a force of {:?} N",
+            body.name,
+            traction.declared().unwrap_or([0.0, 0.0]),
+            std::f64::consts::TAU * body_shape.radius,
+            force
+        )]
+    } else if !released {
         vec![format!(
             "body `{}`: no gravity, velocity or angular velocity is declared, so the body is \
              held at its initial position and the interface traction does not move it",
@@ -1870,7 +1900,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
             body.name, body_shape.gravity
         ));
     }
-    if coupled && body_shape.released() {
+    if coupled && released {
         notes.push(format!(
             "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
              comes to rest on the floor instead of leaving the domain",
@@ -1994,25 +2024,33 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         )
     })?;
 
-    let couple = couples.first().ok_or_else(|| {
-        LowerError::new(
-            &body.name,
-            "a `couple` declaration is required for the body interface",
-        )
-    })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     if coupled {
-        let motion = if body_shape.released() {
+        let motion = if released {
             "driving the body's translation and rotation"
         } else {
             "though the body is held because neither gravity nor a velocity is declared"
         };
-        notes.push(format!(
-            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-             the interface traction is integrated from the Brinkman penalization force and torque, \
-             {motion}",
-            couple.name
-        ));
+        match &traction {
+            CoupleTraction::Constant(declared) => {
+                let force = integrated_traction_force(&traction, body_shape.radius)
+                    .unwrap_or([0.0, 0.0]);
+                notes.push(format!(
+                    "couple `{}`: temperature continuity is realised by the piecewise material \
+                     properties; the declared uniform interface traction ({:?}, {:?}) Pa is \
+                     integrated over the body surface as a force of ({:?}, {:?}) N, and the \
+                     Brinkman penalization force and torque remain the fluid's no-slip reaction, \
+                     {motion}",
+                    couple.name, declared[0], declared[1], force[0], force[1]
+                ));
+            }
+            _ => notes.push(format!(
+                "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+                 the interface traction is integrated from the Brinkman penalization force and torque, \
+                 {motion}",
+                couple.name
+            )),
+        }
     } else {
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
@@ -2189,6 +2227,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
             body_velocity: body_shape.velocity,
             body_angular_velocity: body_shape.angular_velocity,
             body_gravity: body_shape.gravity,
+            body_traction: traction.declared(),
             temperature,
             capacity,
             diffusivity,
@@ -4470,6 +4509,59 @@ fn check_domain_set(law: &Law, domain: &str, body: &str) -> Result<(), LowerErro
             "the `over` set is not supported yet (only a domain, the body, or `domain \\ body`)",
         ))
     }
+}
+
+/// What a couple's `traction` binding declares.
+enum CoupleTraction {
+    /// No `traction` binding; the Brinkman penalization is the default.
+    None,
+    /// A constant `Vector<Pa>` quantity that can be integrated over the body.
+    Constant([f64; 2]),
+    /// A `traction` binding that is not a constant vector (for example a
+    /// stress-derived `sigma · n_out`); the Brinkman default is kept.
+    Symbolic,
+}
+
+impl CoupleTraction {
+    fn declared(&self) -> Option<[f64; 2]> {
+        match self {
+            CoupleTraction::Constant(traction) => Some(*traction),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the `traction` binding of a couple. The checker has already required
+/// it to be a `Vector<Pa>` force per area; here a constant quantity is lowered
+/// into a uniform surface traction and an expression-valued binding stays on
+/// the Brinkman default.
+fn declared_traction(couple: &Couple) -> Result<CoupleTraction, LowerError> {
+    let Some(value) = couple.body.iter().find_map(|statement| match statement {
+        Stmt::Let { name, value, .. } if name.eq_ignore_ascii_case("traction") => Some(value),
+        _ => None,
+    }) else {
+        return Ok(CoupleTraction::None);
+    };
+    let constant = match value {
+        Expr::Quantity { value, .. } => {
+            matches!(value.as_ref(), Expr::Tuple(items) if items.len() == 2)
+        }
+        Expr::Tuple(items) => items.len() == 2,
+        _ => false,
+    };
+    if !constant {
+        return Ok(CoupleTraction::Symbolic);
+    }
+    let traction = vector_in(value, None, "Pa", &couple.name, "the declared `traction`")?;
+    Ok(CoupleTraction::Constant(traction))
+}
+
+/// Total force on a unit-depth circular body of `radius` from a uniform
+/// surface traction: `traction × perimeter`, in N.
+fn integrated_traction_force(traction: &CoupleTraction, radius: f64) -> Option<[f64; 2]> {
+    let [tx, ty] = traction.declared()?;
+    let perimeter = std::f64::consts::TAU * radius;
+    Some([tx * perimeter, ty * perimeter])
 }
 
 fn check_couple(

@@ -9,6 +9,10 @@
 //! m dv/dt = -∫_body ρ (v_s - v)/η dV + (ρ_s - ρ_f) π a b g,
 //! ```
 //!
+//! plus any declared external force [`RigidBody2D::external_force`]. A uniform
+//! interface traction `t` on the body's surface enters as that force,
+//! `F = t ∮ ds`, and has zero moment about the centre, so it adds no torque.
+//!
 //! where the volume integral is the discrete momentum sink the penalization
 //! already books as [`FlowImpulse::drag`](super::FlowImpulse). Every face that
 //! touches the body contributes its own control volume, so the sum is a
@@ -124,6 +128,10 @@ pub struct RigidBody2D {
     pub fluid_density: f64,
     /// Gravitational acceleration in m/s²; zero leaves only the fluid traction.
     pub gravity: [f64; 2],
+    /// Declared external force in N (per metre of depth), such as a uniform
+    /// interface traction integrated over the body surface; zero when none is
+    /// declared.
+    pub external_force: [f64; 2],
     /// Net force on the body in N (per metre of depth).
     pub force: [f64; 2],
     /// Net torque about the centre in N·m.
@@ -221,6 +229,7 @@ impl RigidBody2D {
             density,
             fluid_density,
             gravity,
+            external_force: [0.0; 2],
             force: [0.0; 2],
             torque: 0.0,
             travelled: 0.0,
@@ -309,10 +318,14 @@ impl RigidBody2D {
         self.gravity != [0.0, 0.0]
     }
 
-    /// Whether the body is released rather than held: a declared gravity or
-    /// initial velocity/angular velocity integrates its motion.
+    /// Whether the body is released rather than held: a declared gravity, an
+    /// external force or an initial velocity/angular velocity integrates its
+    /// motion.
     pub fn released(&self) -> bool {
-        self.gravity_active() || self.velocity != [0.0, 0.0] || self.angular_velocity != 0.0
+        self.gravity_active()
+            || self.external_force != [0.0, 0.0]
+            || self.velocity != [0.0, 0.0]
+            || self.angular_velocity != 0.0
     }
 
     /// Advances the body by `dt`, given the fluid impulse the penalization
@@ -350,8 +363,8 @@ impl RigidBody2D {
         let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
         let net_weight = (self.density - self.fluid_density) * self.area();
         let force = [
-            -fluid_impulse[0] / dt + net_weight * self.gravity[0],
-            -fluid_impulse[1] / dt + net_weight * self.gravity[1],
+            -fluid_impulse[0] / dt + net_weight * self.gravity[0] + self.external_force[0],
+            -fluid_impulse[1] / dt + net_weight * self.gravity[1] + self.external_force[1],
         ];
         let torque = -fluid_moment / dt;
         let acceleration = [force[0] / effective_mass, force[1] / effective_mass];
@@ -655,5 +668,26 @@ mod tests {
         assert!((step.torque - expected_torque).abs() < 1e-12);
         assert!((step.angular_velocity - expected_omega).abs() < 1e-18);
         assert!(step.angle.abs() > 0.0);
+    }
+
+    #[test]
+    fn a_declared_external_force_accelerates_the_body_and_is_reported() {
+        let mut ball =
+            RigidBody2D::new([0.5, 0.5], [0.0, 0.0], 0.0, 0.05, 998.0, 998.0, [0.0, 0.0]).unwrap();
+        assert!(!ball.released(), "a body with no force is held");
+        ball.external_force = [0.3, -0.4];
+        assert!(
+            ball.released(),
+            "a declared external force releases the body"
+        );
+        let dt = 1.0e-3;
+        let step = ball.advance(dt, [0.0, 0.0], 0.0, 0.0, 0.0, None).unwrap();
+        assert_eq!(step.force, [0.3, -0.4]);
+        assert_eq!(ball.force, [0.3, -0.4]);
+        let expected = [0.3 / ball.mass() * dt, -0.4 / ball.mass() * dt];
+        assert!((step.velocity[0] - expected[0]).abs() < 1e-15);
+        assert!((step.velocity[1] - expected[1]).abs() < 1e-15);
+        assert!(step.centre[0] > 0.5 && step.centre[1] < 0.5);
+        assert_eq!(step.torque, 0.0);
     }
 }
