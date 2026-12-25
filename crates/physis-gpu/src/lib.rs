@@ -33,6 +33,13 @@
 //! to round-off; the convergence is checked on the device against the same
 //! `1e-11` relative residual and the host is only synced at chunk boundaries.
 //!
+//! [`MomentumPredictor`] owns the first half of the same coupled step:
+//! TVD-limited second-order-upwind advection, explicit viscosity, Boussinesq
+//! buoyancy and Brinkman penalization on the staggered MAC velocity. It matches
+//! `IncompressibleFlow::predict_velocity` field by field (and returns the
+//! Brinkman drag and torque diagnostics), so the coupled 2D step runs end to
+//! end on the device.
+//!
 //! [`PressureProjection3D`] is its 3D twin: the masked seven-point Poisson
 //! solve over a [`Grid3D`] fluid mask and the staggered velocity update on the
 //! three face families, matching `physis_discir::flow3d`'s CPU projection.
@@ -47,6 +54,7 @@ mod device;
 mod ds_stencil;
 pub mod float_float;
 mod grid3d;
+mod momentum;
 mod projection;
 mod projection3d;
 mod stencil;
@@ -60,6 +68,10 @@ pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
 pub use ds_stencil::DsStencilSolver;
 pub use float_float::{Ds, PrimitiveCheck, probe_primitives};
 pub use grid3d::Grid3D;
+pub use momentum::{
+    MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig,
+    MomentumInflowProfile, MomentumOutcome, MomentumPredictor,
+};
 pub use projection::{
     ConvergenceSample, PressureProjection, PressureSolution, ProjectionBc, ProjectionBounds,
     ProjectionConfig, ProjectionOutcome,
