@@ -34,7 +34,7 @@ be tried locally, which is how the guard itself is exercised.
 | `pressure_3d_warm_iterations` | Mean warm-started multigrid-preconditioned CG iterations of the 3D pressure projection over a sphere-carved predictor at 32³ (after a cold first step) | `crates/physis-discir/tests/flow3d_pressure.rs` (`body_in_fluid_pressure_solve_at_64_cubed`, run at 32³) |
 | `cavity_2d_ghia_error` | Max `|Δu|` against Ghia et al. (1982) Table I for the 2D lid-driven cavity at Re = 100 and 16² | `crates/physis-discir/tests/flow3d_cavity.rs` (`run_2d(16)` and `ghia_error`) |
 | `conjugate_3d_temperature_error` | Max temperature error at `r = 0.25` m, relative to the 306.85 K hot–cold span, for the steady 3D steel-sphere-in-water problem at `n = 48` | `crates/physis-discir/tests/conjugate3d.rs` (`solve_steady(48)`) |
-| `mms_coupled_velocity_order` | Mean observed order of the coupled Boussinesq manufactured solution's velocity L2 error on 32/64/128² grids | `crates/physis-discir/tests/mms_coupled.rs` (`coupled_manufactured_solution_order_is_first_order`) |
+| `mms_coupled_velocity_order` | Mean observed order of the coupled Boussinesq manufactured solution's velocity L2 error on 32/64/128² grids | `crates/physis-discir/tests/mms_coupled.rs` (`coupled_manufactured_solution_order_is_second_order`) |
 | `tau_leap_accuracy` | Relative error of the tau-leaped mean O2 against the threshold-1 continuum reference on the 5×2×2 tissue slab | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
 | `tau_leap_speedup` | Exact-SSA wall clock divided by tau-leap wall clock on the same tissue slab (skipped in debug builds) | `crates/physis-reaction/tests/spatial3d_tau.rs` (same test) |
 
@@ -61,20 +61,21 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `tissue_oxygen_drift` | 2.768e-16 | ≤ max(10× baseline, 1e-12) |
 | `mpm_wave_speed_error` | −1.373e-3 | ±0.01 absolute |
 | `ssa_diffusion_length` | 3.0029 cells | ±10% of baseline |
-| `gpu_f32_throughput` | 7.476e9 cells/s | ±30% of baseline |
+| `gpu_f32_throughput` | 7.304e9 cells/s | ±30% of baseline |
 | `pressure_3d_warm_iterations` | 7.0 | ±3.0 iterations absolute |
-| `cavity_2d_ghia_error` | 0.0560 | ±0.01 absolute |
+| `cavity_2d_ghia_error` | 0.0355 | ±0.01 absolute |
 | `conjugate_3d_temperature_error` | 3.701e-3 | ±20% of baseline |
-| `mms_coupled_velocity_order` | 0.9456 | ±0.2 absolute |
+| `mms_coupled_velocity_order` | 1.9074 | ±0.2 absolute |
 | `tau_leap_accuracy` | 3.787e-3 | ±0.01 absolute |
-| `tau_leap_speedup` | 6.20× | ±50% of baseline |
+| `tau_leap_speedup` | 6.28× | ±50% of baseline |
 
 Bands in detail:
 
 - **Orders** move by at most `0.2` in measured order of accuracy. A second-order
   scheme that degrades to first order is a breach. The coupled MMS velocity
-  order is first order by construction (both advection operators are upwind),
-  so its band catches a loss of consistency in either direction.
+  order is second order now that both advection operators use the TVD-limited
+  reconstruction, so its band asserts second order on the smooth manufactured
+  solution and catches a fall back to first order in either direction.
 - **Drifts** may grow to `10×` the baseline, with an absolute floor of `1e-12`.
   A round-off-level baseline would otherwise give a zero-width band and flag
   pure noise; the floor still catches the real regressions the acceptance tests
