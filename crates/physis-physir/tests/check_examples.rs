@@ -68,3 +68,29 @@ law Broken over Tank { 1<m> == 1<s> }
         diagnostics[0].message
     );
 }
+
+#[test]
+fn exterior_identities_check_clean_against_zero() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+field v : Vector<m/s> @Edge over Tank
+law DivCurl over Tank { ∇ · (∇ × v) == 0 }
+law CurlGrad over Tank { ∇ × (∇T) == 0 }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn exterior_identities_also_match_a_dimensioned_zero() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+field v : Vector<m/s> @Edge over Tank
+law DivCurl over Tank { ∇ · (∇ × v) == 0<1/(m*s)> }
+law CurlGrad over Tank { ∇ × (∇T) == 0<K/(m*m)> }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}

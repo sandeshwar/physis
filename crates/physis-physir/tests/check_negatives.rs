@@ -248,3 +248,42 @@ reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
         })
     );
 }
+
+#[test]
+fn a_non_identity_equated_to_zero_is_still_a_dimension_error() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { ∇ · v == 0 }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
+}
+
+#[test]
+fn a_wrong_inner_dimension_in_an_identity_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m> @Edge over Tank
+law Bad over Tank { ∇ · (∇ × v) == 0<1/(m*s)> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
+}
+
+#[test]
+fn an_identity_equated_to_a_mismatched_dimensioned_zero_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field v : Vector<m/s> @Edge over Tank
+law Bad over Tank { ∇ · (∇ × v) == 0<1/s> }
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::DimensionMismatch { .. }
+    )));
+}

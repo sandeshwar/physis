@@ -3,7 +3,9 @@
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
-use crate::calculus::{Equation, Term, check_equation, check_forms, check_frames, divergence_form};
+use crate::calculus::{
+    Equation, Term, check_equation, check_forms, check_frames, divergence_form, simplify,
+};
 use crate::check::conservation::check_conservation;
 use crate::check::geometry::{
     BoxError, DimensionConflict, body_property, body_shape, box_attribute, coordinate_unit,
@@ -503,7 +505,7 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
             },
             Stmt::Equation { lhs, rhs } => match (scope.translate(lhs), scope.translate(rhs)) {
                 (Ok(lhs), Ok(rhs)) => {
-                    if lhs.dimension() != rhs.dimension() {
+                    if lhs.dimension() != rhs.dimension() && !identity_zero_matches(&lhs, &rhs) {
                         diagnostics.push(error(
                             &law.name,
                             DiagnosticKind::DimensionMismatch {
@@ -527,6 +529,19 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
     }
     check_conservation(law, &equations, &mut diagnostics);
     diagnostics
+}
+
+/// Whether a dimension mismatch is compatible because one side is an identity
+/// zero equated to an untyped `0`.
+///
+/// Simplification recognises `∇ · (∇ × F)` and `∇ × (∇ f)` as typed zeros that
+/// carry the dimension of the derivative. The untyped literal `0` is the
+/// dimensionless zero and is valid for any dimension, so equating an identity
+/// zero to it is balanced. Two explicitly dimensioned sides still have to
+/// agree, so a wrong inner dimension remains a diagnostic.
+fn identity_zero_matches(lhs: &Term, rhs: &Term) -> bool {
+    let untyped_zero = |term: &Term| term.is_zero() && term.dimension().is_dimensionless();
+    (untyped_zero(lhs) || untyped_zero(rhs)) && simplify(lhs).is_zero() && simplify(rhs).is_zero()
 }
 
 /// Checks a law's `over` and a couple's `on` domain sets.
