@@ -620,6 +620,32 @@ velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
 smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
 domain and one `solve` block.
 
+The inelastic model is also selected by body properties:
+
+- `yield_stress` (alias `sigma_y`) in Pa selects J2 von Mises plasticity;
+  optional `hardening` in Pa sets the linear isotropic hardening modulus
+  (default `0`).
+- `fracture_strength` (aliases `tensile_strength`, `f_t`) in Pa and
+  `fracture_energy` (alias `G_c`) in J/m² select scalar tensile damage and must
+  be declared together; optional `fracture_band` (aliases `crack_band`,
+  `band_width`) in m sets the crack-band width (default `spacing`).
+- `grip_velocity` (alias `pull_velocity`) in m/s moves the two end layers
+  apart at the declared speed and requires a plasticity or damage model;
+  optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
+
+J2 plasticity and scalar damage cannot both be declared on one body yet.
+
+```phys
+body Bar : SoftBody<Steel> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>,
+    yield_stress: 1000<Pa>,
+    hardening: 50<Pa>,
+    grip_velocity: 0.02<m/s>
+}
+```
+
 Omitting the material argument fails `physis check` with exit code `1`:
 
 ```text
@@ -940,10 +966,12 @@ cover.
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a
   `Box2D` or `Box3D` shape, `pos` and a declared material density, and one
   `solve` block. The body is filled with material points and released under its
-  declared `gravity` (or `vel`); the run reports the particle count,
-  centre-of-mass height and velocity, and mass drift with `backend: cpu (mpm)`.
-  That path is not coupled to a fluid solve, and damage stays off because no
-  damage declaration is integrated.
+  declared `gravity` (or `vel`); optional `yield_stress`/`hardening` or
+  `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
+  and `grip_velocity` pulls the end layers apart. The run reports the particle
+  count, centre-of-mass height and velocity, mass drift, and the plasticity or
+  damage figures with `backend: cpu (mpm)`. That path is not coupled to a fluid
+  solve.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a double-single
   Jacobi-preconditioned pressure projection, and a geometric V-cycle for the

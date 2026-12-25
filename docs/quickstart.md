@@ -48,6 +48,8 @@ $ ./target/debug/physis check examples/soft_block_2d.phys
 ok: 4 items
 $ ./target/debug/physis check examples/tissue_oxygen_3d.phys
 ok: 9 items
+$ ./target/debug/physis check examples/soft_bar_yield_3d.phys
+ok: 4 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -502,9 +504,43 @@ mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
-The MPM path is not coupled to a fluid solve, and damage stays off because no
-damage declaration is integrated. `--backend gpu` prints a note that there is
-no GPU path for MPM and keeps the solve on the CPU.
+The MPM path is not coupled to a fluid solve, and damage stays off because this
+module declares no damage model. `--backend gpu` prints a note that there is no
+GPU path for MPM and keeps the solve on the CPU.
+
+### Run the yielding soft-body example
+
+```sh
+./target/debug/physis run examples/soft_bar_yield_3d.phys
+```
+
+`examples/soft_bar_yield_3d.phys` lowers a `SoftBody<Steel>` bar with
+`yield_stress: 1000<Pa>` and `hardening: 50<Pa>` to J2 plasticity and pulls its
+end layers apart with `grip_velocity: 0.02<m/s>`. Its stable lines are:
+
+<!-- quickstart-mpm-bar-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 9 x 9 x 16 cells (0.02 m per cell)
+backend: cpu (mpm)
+body: Bar (material Steel)
+particles: 90
+steps: 871
+simulated seconds: 0.1501415180040865
+gravity: (0.0, 0.0, 0.0) m/s^2
+mass drift: 3.3306690738754696e-16 (relative 4.625929269271482e-16)
+plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa
+peak mean von Mises stress: 1000.9836892719228 Pa
+mean plastic strain: 0.01967378397597389
+plastic dissipation: 0.014172125934581416 J
+not coupled: fluid flow; damage is off unless a damage declaration is integrated
+```
+
+The same body properties select the other inelastic model:
+`fracture_strength` with `fracture_energy` enables scalar tensile damage, while
+`yield_stress` with `hardening` enables J2 plasticity; a body cannot declare
+both yet. `spacing` sets the material-point lattice, and the run stays on the
+CPU with no fluid coupling.
 
 ## 5. Write a minimal module that checks clean
 
@@ -541,7 +577,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the seven reference programs and the C
+- [Examples](../examples/README.md) for the eight reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the seven lowered paths,
   the 3D parity map and what is not wired yet.

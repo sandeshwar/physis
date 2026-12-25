@@ -86,6 +86,7 @@ run_cached check3d "./target/debug/physis check examples/hot_sphere_3d.phys"
 run_cached checkconduction "./target/debug/physis check examples/conduction_2d.phys"
 run_cached checksoft "./target/debug/physis check examples/soft_block_2d.phys"
 run_cached checktissue3d "./target/debug/physis check examples/tissue_oxygen_3d.phys"
+run_cached checkbar "./target/debug/physis check examples/soft_bar_yield_3d.phys"
 
 run_cached cli2d "./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu"
 run_cached cli3d "./target/debug/physis run examples/hot_sphere_3d.phys --backend cpu"
@@ -95,6 +96,7 @@ run_cached cli3dcoupled "./target/debug/physis run examples/hot_sphere_3d.phys -
 run_cached tile2d "./target/debug/physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu"
 run_cached amr2d "./target/debug/physis run examples/conduction_2d.phys --amr --backend cpu"
 run_cached mpmcli "./target/debug/physis run examples/soft_block_2d.phys"
+run_cached softbar "./target/debug/physis run examples/soft_bar_yield_3d.phys"
 
 run_cached mpm "cargo test --quiet -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture"
 run_cached mpmmat "cargo test --quiet -p physis-mpm --test material_3d -- --nocapture"
@@ -133,6 +135,10 @@ check_sed R25 mpmcli 'particles: ([0-9]+)' 0 abs
 check_sed R26 mpmcli 'centre of mass height: ([-0-9.eE+]+) m' 1e-9 rel
 check_sed R27 mpmcli 'centre of mass velocity: \([^,]+, ([-0-9.eE+]+),' 1e-9 rel
 check_sed R28 mpmcli 'mass drift: [^ ]+ \(relative ([-0-9.eE+]+)\)' 1e-9 rel
+check_sed R46 checkbar 'ok: ([0-9]+) items' 0 abs
+check_sed R47 softbar 'particles: ([0-9]+)' 0 abs
+check_sed R48 softbar 'peak mean von Mises stress: ([-0-9.eE+]+) Pa' 1e-9 rel
+check_sed R49 softbar 'mass drift: [^ ]+ \(relative ([-0-9.eE+]+)\)' 1e-9 rel
 
 check_sed R21 tile2d 'bricks: ([0-9]+) \(' 0 abs
 check_sed R22 tile2d 'skipped brick-steps: ([0-9]+)' 0 abs
