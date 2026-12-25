@@ -7,13 +7,14 @@
 //! `k = capacity * diffusivity`, piecewise cell properties, Neumann walls and
 //! the CPU solver's direction-consistent upwind reconstruction.
 //!
-//! Both advective schemes (`Upwind`, `SecondOrderUpwind`) and both time
-//! integrators (`Euler`, `Heun`) are implemented, defaulting to the CPU
-//! solver's defaults. The state can use Neumann walls, Dirichlet walls (`cell
-//! ghost = 2 * wall - interior`, matching `physis-discir`) or periodic wrap on
-//! each side independently. The full wall flux — advective and, for Dirichlet,
-//! diffusive — is summed by a parallel balance pass so the host ledger sees the
-//! same `in`/`out` amounts the CPU ledger reports.
+//! Both advective schemes (`Upwind`, `SecondOrderUpwind`,
+//! `LimitedSecondOrderUpwind`) and both time integrators (`Euler`, `Heun`) are
+//! implemented, defaulting to the CPU solver's defaults. The state can use
+//! Neumann walls, Dirichlet walls (`cell ghost = 2 * wall - interior`, matching
+//! `physis-discir`) or periodic wrap on each side independently. The full wall
+//! flux — advective and, for Dirichlet, diffusive — is summed by a parallel
+//! balance pass so the host ledger sees the same `in`/`out` amounts the CPU
+//! ledger reports.
 //!
 //! # Layout and dispatches
 //!
@@ -78,6 +79,11 @@ pub enum AdvectionScheme3D {
     /// Second-order upwind, `1.5 phi_upstream - 0.5 phi_far_upstream`.
     #[default]
     SecondOrderUpwind,
+    /// TVD-limited second-order upwind with a minmod slope limiter,
+    /// `phi_upstream + 0.5 minmod(upstream - far, downstream - upstream)`.
+    /// Monotone: the face value stays inside the bracket of the upstream and
+    /// downstream cells.
+    LimitedSecondOrderUpwind,
 }
 
 impl AdvectionScheme3D {
@@ -85,6 +91,7 @@ impl AdvectionScheme3D {
         match self {
             Self::Upwind => 0,
             Self::SecondOrderUpwind => 1,
+            Self::LimitedSecondOrderUpwind => 2,
         }
     }
 }
@@ -359,8 +366,8 @@ pub struct CoupledModel3D {
 }
 
 impl CoupledModel3D {
-    /// Builds a coupled model with the CPU solver's defaults: second-order
-    /// upwind and Heun.
+    /// Builds a coupled model with the CPU coupled path's defaults: TVD-limited
+    /// second-order upwind (minmod) and Heun.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
@@ -388,7 +395,7 @@ impl CoupledModel3D {
             velocity_z,
             capacity,
             diffusivity,
-            scheme: AdvectionScheme3D::default(),
+            scheme: AdvectionScheme3D::LimitedSecondOrderUpwind,
             time: TimeScheme3D::default(),
             bounds: TransportBounds3D::neumann(),
             max_courant,
@@ -852,8 +859,9 @@ impl<'a> DsTransportSolver3D<'a> {
     /// caller supplies the cell-centred temperature with [`Self::upload_state`]
     /// and advances it with [`Self::step`], which reproduces
     /// `physis-discir`'s `AdvectionDiffusion3D` step with a staggered
-    /// `FaceVector3D` (direction-consistent second-order upwind, harmonic
-    /// conductivity, configurable boundaries and Heun by default). [`Self::update_velocity`]
+    /// `FaceVector3D` (direction-consistent TVD-limited second-order upwind,
+    /// harmonic conductivity, configurable boundaries and Heun by default).
+    /// [`Self::update_velocity`]
     /// re-uploads the projected velocity before the next step.
     pub fn new_coupled(
         device: &'a Device,

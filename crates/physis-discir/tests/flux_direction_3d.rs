@@ -259,3 +259,76 @@ fn limited_second_order_upwind_is_direction_symmetric() {
         "limited second-order upwind is not direction-symmetric: mirror {mirror:e}, transpose {transpose:e}"
     );
 }
+
+/// Conservation and monotonicity of the TVD-limited 3D reconstruction.
+///
+/// The profile has a sharp jump from `1` to `0` and a second step, advected
+/// diagonally through the periodic cube. The unlimited second-order stencil
+/// extrapolates across the jump and leaves fluid overshooting on both sides
+/// of it; the limited stencil must instead stay inside the initial range of
+/// the profile: no value above the peak and none below the floor. The
+/// transport is also flux conservative, so the domain integral is preserved.
+#[test]
+fn limited_second_order_upwind_stays_within_the_initial_range_in_3d() {
+    let grid = Grid3D::cube(1.0, N).unwrap();
+    let h = grid.dx();
+    let mut initial = Scalar3D::from_fn(grid.clone(), Location3D::Cell, |x, y, _| {
+        if x < 0.25 {
+            1.0
+        } else if x < 0.5 {
+            0.0
+        } else {
+            0.25 + 0.25 * y
+        }
+    });
+    initial.set_bounds(Bounds3D::periodic());
+    let before = initial.volume_integral();
+
+    let mut ranges = Vec::new();
+    for scheme in [
+        AdvectionScheme::LimitedSecondOrderUpwind,
+        AdvectionScheme::SecondOrderUpwind,
+    ] {
+        let mut state = initial.clone();
+        let model = AdvectionDiffusion3D::uniform(&grid, [0.5, 0.25, 0.125], 0.0)
+            .with_scheme(scheme)
+            .with_bounds(Bounds3D::periodic());
+        for _ in 0..12 {
+            state = state.advance(&model, 0.5 * h).unwrap().state;
+        }
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for k in 0..N as isize {
+            for j in 0..N as isize {
+                for i in 0..N as isize {
+                    let value = state.value(i, j, k);
+                    low = low.min(value);
+                    high = high.max(value);
+                }
+            }
+        }
+        println!(
+            "{scheme:?} 3D step profile: range [{low:.6}, {high:.6}] (initial [0, 1]), integral drift {:e}",
+            state.volume_integral() - before
+        );
+        ranges.push((low, high, state.volume_integral() - before));
+    }
+    let (limited_low, limited_high, limited_drift) = ranges[0];
+    let (unlimited_low, unlimited_high, _) = ranges[1];
+    assert!(
+        limited_low >= -1e-13,
+        "the limited reconstruction undershot the floor, low = {limited_low:e}"
+    );
+    assert!(
+        limited_high <= 1.0 + 1e-13,
+        "the limited reconstruction overshot the peak, high = {limited_high:e}"
+    );
+    assert!(
+        limited_drift.abs() <= 1e-12,
+        "the limited update is not conservative: drift {limited_drift:e}"
+    );
+    assert!(
+        unlimited_low < -1e-3 || unlimited_high > 1.0 + 1e-3,
+        "the unlimited reconstruction should overshoot the initial range, got [{unlimited_low:e}, {unlimited_high:e}]"
+    );
+}

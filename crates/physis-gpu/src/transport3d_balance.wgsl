@@ -221,6 +221,46 @@ fn non_negative(speed: Ds) -> bool {
     return speed.hi + speed.lo >= 0.0;
 }
 
+fn ds_abs(a: Ds) -> Ds {
+    if (a.hi < 0.0 || (a.hi == 0.0 && a.lo < 0.0)) {
+        return ds_neg(a);
+    }
+    return a;
+}
+
+// `a < b` for non-negative operands, comparing the high parts first.
+fn ds_less(a: Ds, b: Ds) -> bool {
+    if (a.hi != b.hi) {
+        return a.hi < b.hi;
+    }
+    return a.lo < b.lo;
+}
+
+// Monotone (minmod) slope limiter, mirroring `limited_upwind_face` in
+// `physis-discir::flux`. Returns zero on a local extremum, otherwise the
+// smaller-magnitude one-sided difference.
+fn minmod(upwind_difference: Ds, downwind_difference: Ds) -> Ds {
+    let product = ds_mul(upwind_difference, downwind_difference);
+    let non_positive = product.hi < 0.0 || (product.hi == 0.0 && product.lo <= 0.0);
+    if (non_positive) {
+        return Ds(0.0, 0.0);
+    }
+    if (ds_less(ds_abs(upwind_difference), ds_abs(downwind_difference))) {
+        return upwind_difference;
+    }
+    return downwind_difference;
+}
+
+// TVD-limited second-order upwind face value: `upstream + 0.5 *
+// minmod(upstream - far, downstream - upstream)`.
+fn limited_upwind_face(upstream: Ds, far: Ds, downstream: Ds, one: f32) -> Ds {
+    let slope = minmod(
+        ds_sub(upstream, far, one),
+        ds_sub(downstream, upstream, one),
+    );
+    return ds_add(upstream, ds_mul_f32(slope, 0.5), one);
+}
+
 fn ds_div(a: Ds, b: Ds, one: f32) -> Ds {
     let q0 = a.hi / b.hi;
     let residual = ds_sub(a, ds_mul_f32(b, q0), one);
@@ -246,6 +286,15 @@ fn face_x(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
     if (params.shape.z == 1u) {
         let far_i = select(i + 1, i - 2, upstream);
         phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(which, far_i, j, k, one), 0.5), one);
+    } else if (params.shape.z == 2u) {
+        let far_i = select(i + 1, i - 2, upstream);
+        let down_i = select(i - 1, i, upstream);
+        phi = limited_upwind_face(
+            state_at(which, near_i, j, k, one),
+            state_at(which, far_i, j, k, one),
+            state_at(which, down_i, j, k, one),
+            one,
+        );
     }
     let upstream_i = select(i, i - 1, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(upstream_i, j, k));
@@ -263,6 +312,15 @@ fn face_y(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
     if (params.shape.z == 1u) {
         let far_j = select(j + 1, j - 2, upstream);
         phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(which, i, far_j, k, one), 0.5), one);
+    } else if (params.shape.z == 2u) {
+        let far_j = select(j + 1, j - 2, upstream);
+        let down_j = select(j - 1, j, upstream);
+        phi = limited_upwind_face(
+            state_at(which, i, near_j, k, one),
+            state_at(which, i, far_j, k, one),
+            state_at(which, i, down_j, k, one),
+            one,
+        );
     }
     let upstream_j = select(j, j - 1, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, upstream_j, k));
@@ -280,6 +338,15 @@ fn face_z(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
     if (params.shape.z == 1u) {
         let far_k = select(k + 1, k - 2, upstream);
         phi = ds_sub(ds_mul_f32(phi, 1.5), ds_mul_f32(state_at(which, i, j, far_k, one), 0.5), one);
+    } else if (params.shape.z == 2u) {
+        let far_k = select(k + 1, k - 2, upstream);
+        let down_k = select(k - 1, k, upstream);
+        phi = limited_upwind_face(
+            state_at(which, i, j, near_k, one),
+            state_at(which, i, j, far_k, one),
+            state_at(which, i, j, down_k, one),
+            one,
+        );
     }
     let upstream_k = select(k, k - 1, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, j, upstream_k));

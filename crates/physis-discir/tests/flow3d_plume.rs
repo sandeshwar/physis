@@ -80,6 +80,8 @@ fn hot_sphere_drives_a_rising_plume_and_conserves_energy() {
     let mut max_divergence: f64 = 0.0;
     let mut total_iterations = 0usize;
     let mut momentum = physis_discir::flow3d::MomentumBalance3D::begin(flow.momentum());
+    let mut min_temperature = f64::INFINITY;
+    let mut max_temperature = f64::NEG_INFINITY;
     while flow.time() < duration - 1e-12 {
         let remaining = duration - flow.time();
         let fstep = flow
@@ -94,6 +96,11 @@ fn hot_sphere_drives_a_rising_plume_and_conserves_energy() {
         let tstep = temperature.advance(&model, fstep.dt).unwrap();
         ledger.account_flux(&tstep.fluxes, fstep.dt);
         temperature = tstep.state;
+        for (i, j, k) in grid.iter_cells() {
+            let value = temperature.value(i as isize, j as isize, k as isize);
+            min_temperature = min_temperature.min(value);
+            max_temperature = max_temperature.max(value);
+        }
         momentum.account(&fstep.impulse, fstep.inflow, fstep.outflow);
         last_slip = fstep.slip_speed;
         max_courant = max_courant.max(fstep.courant);
@@ -133,6 +140,9 @@ fn hot_sphere_drives_a_rising_plume_and_conserves_energy() {
     println!(
         "plume velocity above sphere over {count} cells: mean {mean_upward:.4e} m/s, peak {max_up:.4e} m/s, slip {last_slip:.2e} m/s"
     );
+    println!(
+        "plume temperature range over the run: [{min_temperature:.3}, {max_temperature:.3}] K (initial [{COLD:.2}, {HOT:.2}] K)"
+    );
     println!("projection: max |div v| over the run {max_divergence:.3e} 1/s");
     println!("{momentum}");
     println!(
@@ -152,6 +162,14 @@ fn hot_sphere_drives_a_rising_plume_and_conserves_energy() {
     assert!(
         mean_upward > 1.0e-3,
         "the plume did not rise (mean v = {mean_upward:e})"
+    );
+    assert!(
+        min_temperature >= COLD - 1e-9,
+        "the plume undershot the ambient temperature: {min_temperature:e} K < {COLD}"
+    );
+    assert!(
+        max_temperature <= HOT + 1e-9,
+        "the plume overshot the hot body: {max_temperature:e} K > {HOT}"
     );
     assert!(max_up > mean_upward);
     assert!(
