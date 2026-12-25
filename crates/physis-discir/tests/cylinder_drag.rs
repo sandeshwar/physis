@@ -1,12 +1,12 @@
-//! Flow past a circular cylinder at Re = 100 in a plane channel with a uniform
-//! inlet and a zero-gradient outlet.
+//! Flow past a circular cylinder at Re = 100 and Re = 200 in a plane channel
+//! with a uniform inlet and a zero-gradient outlet.
 //!
 //! The geometry is the Schäfer & Turek (1996) channel: `2.2 × 0.41` with a
 //! `D = 0.1` cylinder centred at `(0.2, 0.2)`, no-slip channel walls at
-//! `y = 0` and `y = 0.41`, `ν = 0.001` and `U = 1`, so `Re = U D / ν = 100`
-//! and the blockage ratio is `D/H ≈ 0.244`. The cylinder is a Brinkman
-//! penalized region; the drag and lift forces are the reactions to the
-//! momentum the fluid loses to the body,
+//! `y = 0` and `y = 0.41`, and `U = 1`, so `ν = U D / Re` is `0.001` at
+//! `Re = 100` and `0.0005` at `Re = 200` and the blockage ratio is
+//! `D/H ≈ 0.244`. The cylinder is a Brinkman penalized region; the drag and
+//! lift forces are the reactions to the momentum the fluid loses to the body,
 //!
 //! ```text
 //! F = -(drag_impulse + body_pressure_impulse) / dt,
@@ -23,14 +23,15 @@
 //!   `U = 1`, `Re = 100`. Published results: `c_D,max` 3.22–3.24 and `St`
 //!   0.295–0.305.
 //! * Unconfined 2D cylinder at `Re = 100` (Williamson 1996; Norberg 2003):
-//!   `c_D ≈ 1.34` and `St ≈ 0.165`, quoted in the task as 0.16–0.17.
+//!   `c_D ≈ 1.34` and `St ≈ 0.165`; at `Re = 200`, `c_D ≈ 1.30` and
+//!   `St ≈ 0.20`.
 //!
-//! The present run uses a **uniform** inlet rather than the benchmark's
+//! The present runs use a **uniform** inlet rather than the benchmark's
 //! parabolic profile, and the `132 × 25` grid resolves the cylinder with only
 //! about 6 cells per diameter. Both reduce the effective approach momentum and
 //! add numerical diffusion in the wake, so the measured drag and Strouhal
 //! number sit below the confined parabolic-inlet reference while remaining
-//! well above the unconfined values. The test asserts wide, resolution-aware
+//! well above the unconfined values. The tests assert wide, resolution-aware
 //! bands around the measured values rather than the literature numbers.
 
 use physis_discir::flow::{Brinkman, FlowBounds, FlowConfig, IncompressibleFlow};
@@ -42,6 +43,7 @@ const DIAMETER: f64 = 0.1;
 const CENTRE: [f64; 2] = [0.2, 0.2];
 const INFLOW: f64 = 1.0;
 const VISCOSITY: f64 = 1.0e-3;
+const VISCOSITY_RE200: f64 = 5.0e-4;
 const PENALTY_TIME: f64 = 1.0e-4;
 const MAX_COURANT: f64 = 0.9;
 const PRESSURE_TOLERANCE: f64 = 1.0e-8;
@@ -53,6 +55,10 @@ const LITERATURE_CONFINED_ST: f64 = 0.30;
 /// Unconfined `Re = 100` cylinder (Williamson 1996; Norberg 2003).
 const LITERATURE_UNCONFINED_CD: f64 = 1.34;
 const LITERATURE_UNCONFINED_ST: f64 = 0.165;
+/// Unconfined `Re = 200` cylinder (Williamson 1996; Norberg 2003): the
+/// vortex street is stronger and the Strouhal number approaches 0.20.
+const LITERATURE_UNCONFINED_CD_RE200: f64 = 1.30;
+const LITERATURE_UNCONFINED_ST_RE200: f64 = 0.20;
 
 struct CylinderReport {
     cells_per_diameter: f64,
@@ -68,10 +74,10 @@ struct CylinderReport {
     mean_pressure_iterations: f64,
 }
 
-fn run(nx: usize, ny: usize, duration: f64) -> CylinderReport {
+fn run(nx: usize, ny: usize, viscosity: f64, duration: f64) -> CylinderReport {
     let grid = Grid2D::new(0.0, 0.0, CHANNEL_LENGTH, CHANNEL_HEIGHT, nx, ny).unwrap();
     let body = Region::disk(&grid, CENTRE, DIAMETER / 2.0);
-    let config = FlowConfig::new(VISCOSITY)
+    let config = FlowConfig::new(viscosity)
         .with_bounds(FlowBounds::inflow_outflow())
         .with_inflow_velocity(INFLOW)
         .with_brinkman(Brinkman::new(PENALTY_TIME))
@@ -161,7 +167,7 @@ fn upward_crossings(time: &[f64], signal: &[f64], level: f64) -> Vec<f64> {
 
 #[test]
 fn cylinder_at_re_100() {
-    let report = run(132, 25, 3.5);
+    let report = run(132, 25, VISCOSITY, 3.5);
     let strouhal = report.strouhal.expect("the wake did not shed periodically");
     println!(
         "cylinder Re=100, {:.1} cells/D:\n  \
@@ -219,6 +225,72 @@ fn cylinder_at_re_100() {
     );
     assert!(
         report.crossings >= 5,
+        "only {} lift crossings over the sampled window",
+        report.crossings
+    );
+    assert!(
+        report.max_divergence < 0.05,
+        "max |div v| {:.2e} exceeds 0.05",
+        report.max_divergence
+    );
+}
+
+#[test]
+fn cylinder_at_re_200() {
+    let report = run(132, 25, VISCOSITY_RE200, 8.0);
+    let strouhal = report.strouhal.expect("the wake did not shed periodically");
+    println!(
+        "cylinder Re=200, {:.1} cells/D:\n  \
+         Cd = {:.4} (pressure {:.4}, viscous {:.4})\n  \
+         Cl mean {:.4}, range [{:.4}, {:.4}]\n  \
+         St = {:.4} from {} crossings\n  \
+         max |div v| = {:.2e}, mean CG = {:.1}",
+        report.cells_per_diameter,
+        report.cd,
+        report.cd_pressure,
+        report.cd_viscous,
+        report.cl_mean,
+        report.cl_min,
+        report.cl_max,
+        strouhal,
+        report.crossings,
+        report.max_divergence,
+        report.mean_pressure_iterations,
+    );
+    println!(
+        "  literature: unconfined Re=200 (Williamson 1996; Norberg 2003) Cd = {:.2}, St = {:.3}; \
+         confined flow raises both",
+        LITERATURE_UNCONFINED_CD_RE200, LITERATURE_UNCONFINED_ST_RE200,
+    );
+
+    // The confined uniform-inlet flow sheds well above the unconfined value.
+    assert!(
+        report.cd > LITERATURE_UNCONFINED_CD_RE200 * 1.2,
+        "Cd {:.4} is not above the unconfined value {LITERATURE_UNCONFINED_CD_RE200}",
+        report.cd
+    );
+    assert!(
+        strouhal > LITERATURE_UNCONFINED_ST_RE200 * 1.1,
+        "St {strouhal:.4} is not above the unconfined value {LITERATURE_UNCONFINED_ST_RE200}"
+    );
+    // Resolution-limited band around the coarse-grid confined solution at
+    // 6 cells/D; numerical diffusion damps the wake relative to a fine grid.
+    assert!(
+        (1.5..=3.0).contains(&report.cd),
+        "Cd {:.4} fell outside the resolution-limited band 1.5–3.0",
+        report.cd
+    );
+    assert!(
+        (0.20..=0.32).contains(&strouhal),
+        "St {strouhal:.4} fell outside the resolution-limited band 0.20–0.32"
+    );
+    assert!(
+        report.cl_max - report.cl_min > 0.5,
+        "lift swing {:.4} is too small for the stronger Re=200 vortex street",
+        report.cl_max - report.cl_min
+    );
+    assert!(
+        report.crossings >= 8,
         "only {} lift crossings over the sampled window",
         report.crossings
     );
