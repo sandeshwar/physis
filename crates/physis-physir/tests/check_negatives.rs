@@ -248,3 +248,79 @@ reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
         })
     );
 }
+
+#[test]
+fn a_domain_attribute_with_the_wrong_dimension_is_reported() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..2, 0..2), inflow: 1<m>]
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::DimensionMismatch { .. }
+        ) && diagnostic.declaration == "Tank"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn an_out_of_order_adaptive_range_is_reported() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 5cm..1mm]
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::DomainAttribute { attribute, .. } if attribute == "adaptive"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_material_binding_with_the_wrong_unit_is_reported() {
+    let source = r#"
+domain Tank : Volume2D<m> [box: (0..2, 0..2)]
+material Water { rho: 1000.0<m/s> }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::BindingDimension { binding, .. } if binding == "rho"
+        ) && diagnostic.declaration == "Water"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_species_binding_with_the_wrong_unit_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+species O2 in Tank { formula: O2, D: 2.0e-9<K> }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::BindingDimension { binding, .. } if binding == "D"
+        ) && diagnostic.declaration == "O2"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn known_attributes_and_bindings_with_matching_units_check_clean() {
+    let source = r#"
+domain Channel : Volume2D<m> [box: (0..2, 0..1), adaptive: 1cm..5cm, inflow: 0.1<m/s>]
+material Water {
+    rho: 1000.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>,
+    E: 200.0<GPa>, nu: 0.3
+}
+species O2 in Channel { formula: O2, D: 2.0e-9<m²/s>, charge: 0, atoms: 2 }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}

@@ -14,8 +14,8 @@ use physis_discir::flow3d::{
 };
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
-    FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
-    KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region,
+    Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     CoupledModel, CoupledModel3D, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
