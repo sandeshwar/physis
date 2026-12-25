@@ -23,6 +23,7 @@ mod geometry;
 mod interface;
 mod population;
 mod stoichiometry;
+mod units;
 mod world;
 
 use physis_core::Dimension;
@@ -330,6 +331,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
     let world = World::from_items(items);
     let mut diagnostics = Vec::new();
     for item in items {
+        diagnostics.extend(units::check_item_units(item));
         match item {
             Item::Domain(domain) => {
                 diagnostics.extend(balance::check_domain(&world, domain));

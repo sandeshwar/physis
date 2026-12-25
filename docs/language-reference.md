@@ -255,9 +255,10 @@ field q : Flux<W/(m*K)> @Face over Tank = 1<W/(m*K)>
 field speed : Scalar<mm/s> @Cell over Tank = 2.5<mm/s>
 ```
 
-The checker resolves every unit it needs in order to type an expression. It
-calls `physis_core::parse_unit` and reports an `UnitNotParseable` diagnostic if
-the text is malformed; the core function returns
+The checker validates every unit literal it sees — in expressions, field types,
+domain type arguments, attributes, bindings and solve settings — and reports an
+`UnitNotParseable` diagnostic naming the declaration and the place where the
+unit appeared. It calls `physis_core::parse_unit`; the core function returns
 `Result<Unit, UnitError>`. `UnitError` distinguishes `Empty`,
 `UnexpectedCharacter`, `UnexpectedEnd`, `UnknownUnit`, `UnbalancedParenthesis`,
 `ZeroDivisor`, `NonFiniteScale`, `NestingTooDeep`, and `Overflow`, and carries
@@ -495,9 +496,10 @@ diag/domain.phys:1:13: error: expected `:`
 ```
 
 The parser does not validate the type name, the coordinate unit, the box, or the
-adaptive range. `physis check` resolves an `embedded_in` name and checks the
-known attributes: `box` needs one increasing length range per axis in the
-domain's coordinate unit, `adaptive` needs a positive, increasing length
+adaptive range. `physis check` resolves an `embedded_in` name, validates the
+coordinate unit and the units of attribute values, checks the box geometry, and
+checks the known attributes: `box` needs one increasing length range per axis
+in the domain's coordinate unit, `adaptive` needs a positive, increasing length
 range, and `inflow` needs a positive velocity. Any other attribute is accepted
 but uninterpreted. `physis run` is stricter about the one domain it supports:
 it requires `Volume2D` with a parseable coordinate unit, a two-axis `box`, and
@@ -968,10 +970,6 @@ cover.
   known material and species bindings are typed. Pop declarations and body
   properties are indexed, but only their fields are checked; the remaining
   declaration properties are not a typed semantic model.
-- **Unit coverage everywhere.** A unit is validated when an expression or field
-  type is type-checked. Units in untyped positions, such as a domain type
-  argument, escape `physis check`; `physis run` validates the coordinate unit of
-  the one domain it supports.
 - **`Reaction<A -> B>` type construct.** Reactions are declarations, not a field
   type. The angle-bracket form would be stored as opaque text.
 - **Material and species semantics.** Materials are flat bindings, with no

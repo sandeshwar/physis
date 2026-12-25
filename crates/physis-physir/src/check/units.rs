@@ -1,0 +1,242 @@
+//! Unit validation for declarations the dimensional checker does not
+//! translate.
+//!
+//! Laws and couples translate their expressions through a calculus scope,
+//! which already parses the units of the quantities it types. Every other
+//! position — domain type arguments, attributes, bindings, field initialisers,
+//! reaction entries, solve settings — reaches the checker as raw AST. This
+//! module walks each declaration and reports any unit literal that
+//! [`physis_core::parse_unit`] rejects, so a malformed unit cannot slip past
+//! `physis check` just because its position is never translated.
+
+use physis_core::parse_unit;
+use physis_syntax::ast::{
+    Argument, Binding, Body, Couple, Domain, Expr, Field, Item, Law, Material, Member, Population,
+    Reaction, Solve, SolveClause, Species, Stmt,
+};
+
+use crate::check::world::error;
+use crate::check::{CheckDiagnostic, DiagnosticKind};
+
+/// Validates every unit literal in `item`, in source order.
+pub(crate) fn check_item_units(item: &Item) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    match item {
+        Item::Domain(domain) => check_domain(domain, &mut diagnostics),
+        Item::Material(material) => check_material(material, &mut diagnostics),
+        Item::Species(species) => check_species(species, &mut diagnostics),
+        Item::Field(field) => check_field(&field.name, field, &mut diagnostics),
+        Item::Body(body) => check_body(body, &mut diagnostics),
+        Item::Population(population) => check_population(population, &mut diagnostics),
+        Item::Law(law) => check_law(law, &mut diagnostics),
+        Item::Reaction(reaction) => check_reaction(reaction, &mut diagnostics),
+        Item::Couple(couple) => check_couple(couple, &mut diagnostics),
+        Item::Solve(solve) => check_solve(solve, &mut diagnostics),
+    }
+    diagnostics
+}
+
+fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {
+    if let Some(unit) = &domain.ty.arg {
+        check_unit(
+            &domain.name,
+            &format!("the coordinate unit of `{}`", domain.ty.name),
+            unit,
+            diagnostics,
+        );
+    }
+    for attribute in &domain.attributes {
+        if attribute.name == "box" {
+            continue;
+        }
+        check_expr(
+            &domain.name,
+            &format!("attribute `{}`", attribute.name),
+            &attribute.value,
+            diagnostics,
+        );
+    }
+}
+
+fn check_material(material: &Material, diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_bindings(&material.name, &material.entries, diagnostics);
+}
+
+fn check_species(species: &Species, diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_bindings(&species.name, &species.entries, diagnostics);
+}
+
+fn check_reaction(reaction: &Reaction, diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_bindings(&reaction.name, &reaction.entries, diagnostics);
+}
+
+fn check_bindings(declaration: &str, bindings: &[Binding], diagnostics: &mut Vec<CheckDiagnostic>) {
+    for binding in bindings {
+        check_binding(declaration, "entry", binding, diagnostics);
+    }
+}
+
+fn check_binding(
+    declaration: &str,
+    kind: &str,
+    binding: &Binding,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    check_expr(
+        declaration,
+        &format!("{kind} `{}`", binding.name),
+        &binding.value,
+        diagnostics,
+    );
+}
+
+fn check_field(declaration: &str, field: &Field, diagnostics: &mut Vec<CheckDiagnostic>) {
+    if let Some(init) = &field.init {
+        check_expr(
+            declaration,
+            &format!("initial value of field `{}`", field.name),
+            init,
+            diagnostics,
+        );
+    }
+}
+
+fn check_body(body: &Body, diagnostics: &mut Vec<CheckDiagnostic>) {
+    for member in &body.entries {
+        match member {
+            Member::Field(field) => check_field(&body.name, field, diagnostics),
+            Member::Property(binding) => {
+                check_binding(&body.name, "property", binding, diagnostics);
+            }
+        }
+    }
+}
+
+fn check_population(population: &Population, diagnostics: &mut Vec<CheckDiagnostic>) {
+    for member in &population.entries {
+        match member {
+            Member::Field(field) => check_field(&population.name, field, diagnostics),
+            Member::Property(binding) => {
+                check_binding(&population.name, "property", binding, diagnostics);
+            }
+        }
+    }
+}
+
+fn check_law(law: &Law, diagnostics: &mut Vec<CheckDiagnostic>) {
+    for stmt in &law.body {
+        if let Stmt::Assign { target, value, .. } = stmt {
+            check_expr(&law.name, "assignment target", target, diagnostics);
+            check_expr(&law.name, "assignment value", value, diagnostics);
+        }
+    }
+}
+
+fn check_couple(couple: &Couple, diagnostics: &mut Vec<CheckDiagnostic>) {
+    for stmt in &couple.body {
+        check_stmt(&couple.name, stmt, diagnostics);
+    }
+}
+
+fn check_solve(solve: &Solve, diagnostics: &mut Vec<CheckDiagnostic>) {
+    check_expr(&solve.name, "horizon", &solve.horizon, diagnostics);
+    for clause in &solve.clauses {
+        match clause {
+            SolveClause::Refine { condition, .. } => {
+                check_expr(&solve.name, "refine condition", condition, diagnostics);
+            }
+            SolveClause::Setting { name, value } => {
+                check_expr(
+                    &solve.name,
+                    &format!("setting `{name}`"),
+                    value,
+                    diagnostics,
+                );
+            }
+            SolveClause::Surrogate { via, .. } => {
+                check_expr(&solve.name, "surrogate", via, diagnostics);
+            }
+        }
+    }
+}
+
+fn check_stmt(declaration: &str, stmt: &Stmt, diagnostics: &mut Vec<CheckDiagnostic>) {
+    match stmt {
+        Stmt::Let { name, ty, value } => {
+            if let Some(unit) = ty.as_ref().and_then(|ty| ty.arg.as_deref()) {
+                check_unit(
+                    declaration,
+                    &format!("annotation of `let {name}`"),
+                    unit,
+                    diagnostics,
+                );
+            }
+            check_expr(
+                declaration,
+                &format!("value of `let {name}`"),
+                value,
+                diagnostics,
+            );
+        }
+        Stmt::Equation { lhs, rhs } => {
+            check_expr(declaration, "equation left side", lhs, diagnostics);
+            check_expr(declaration, "equation right side", rhs, diagnostics);
+        }
+        Stmt::Assign { target, value, .. } => {
+            check_expr(declaration, "assignment target", target, diagnostics);
+            check_expr(declaration, "assignment value", value, diagnostics);
+        }
+    }
+}
+
+fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
+    match expr {
+        Expr::Quantity { value, unit } => {
+            check_unit(declaration, place, &unit.text, diagnostics);
+            check_expr(declaration, place, value, diagnostics);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                check_expr(declaration, place, item, diagnostics);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Grad(expr)
+        | Expr::Divergence(expr)
+        | Expr::Curl(expr)
+        | Expr::MaterialDerivative(expr)
+        | Expr::Abs(expr)
+        | Expr::Where(expr)
+        | Expr::Restrict { base: expr, .. }
+        | Expr::Partial { expr, .. } => check_expr(declaration, place, expr, diagnostics),
+        Expr::Binary { lhs, rhs, .. } => {
+            check_expr(declaration, place, lhs, diagnostics);
+            check_expr(declaration, place, rhs, diagnostics);
+        }
+        Expr::Call { callee, args } => {
+            check_expr(declaration, place, callee, diagnostics);
+            for arg in args {
+                match arg {
+                    Argument::Positional(expr) | Argument::Named { value: expr, .. } => {
+                        check_expr(declaration, place, expr, diagnostics);
+                    }
+                }
+            }
+        }
+        Expr::Member { base, .. } => check_expr(declaration, place, base, diagnostics),
+        Expr::Integral { integrand, .. } => check_expr(declaration, place, integrand, diagnostics),
+        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+    }
+}
+
+fn check_unit(declaration: &str, place: &str, unit: &str, diagnostics: &mut Vec<CheckDiagnostic>) {
+    if parse_unit(unit).is_err() {
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::UnitNotParseable {
+                unit: unit.to_string(),
+            },
+            format!("{place} has an unparseable unit `{unit}`"),
+        ));
+    }
+}
