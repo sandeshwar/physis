@@ -137,8 +137,9 @@ water mean temperature: 293.1517366517635 K
   (metal)`, energy drift `3.814697265625e-6` (relative
   `3.8952375049298194e-16`), sphere `598.3089873403524 K` and water
   `293.15009736380557 K`, agreeing with the CPU sphere mean to `4.8e-15`
-  relative. At 96³ the GPU run takes 0.093 s against 0.300 s for the CPU
-  (release, 3.2×). An explicit `--grid` on the 3D module runs the coupled 3D flow
+  relative. At 96³ the GPU run takes 0.089 s against 0.301 s for the CPU
+  (release, 3.4×); at 48³ (110,592 cells) the 3D step is still dispatch-bound
+  and 1.8× slower on the device (0.038 s against 0.021 s). An explicit `--grid` on the 3D module runs the coupled 3D flow
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
   steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device momentum prediction,
@@ -279,7 +280,7 @@ axis from 0.0298 m to 0.0250 m with exact mass and zero energy change, and
 a threshold sweep over 1/100/1000 spreads the steady-state O2 mean by only
 0.06%. The GPU speedups were refreshed after the V-cycle and TVD limiter: 5.3×
 at 256² and 45× at 512² against the CPU (5.4×/47× against the mixed path), and
-3.2× at 96³.
+3.4× at 96³.
 
 2026-12-25: `examples/soft_block_fluid_3d.phys` adds an MPM–fluid coupling
 example: a `fluid: Water` body property couples a settling `SoftBody<Rubber>`

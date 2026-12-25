@@ -397,6 +397,17 @@ cargo run --release -p xtask -- bench --check
 `gpu_f32_throughput` = 8.07e9 cells/s, inside the ±30% band of the saved
 7.42e9 baseline (the untouched `f32` stencil), so no baseline was re-saved.
 
+At the CLI level the 3D conduction step reaches the device from 65,536 cells.
+On the hot-sphere example (`--steps 2`, best of three), 96³ (884,736 cells)
+takes **0.089 s on the GPU against 0.301 s on the CPU (3.4×)**; at 48³
+(110,592 cells) the dispatch and sync cost still dominates and the GPU run is
+1.8× slower (0.038 s against 0.021 s). Run with:
+
+```text
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --grid 96 --steps 2 --backend cpu
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --grid 96 --steps 2 --backend gpu
+```
+
 ### What the CLI needs
 
 The GPU crate exposes everything the 3D thermal lane needs but does not wire
