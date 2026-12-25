@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `864` | `cargo test --workspace` reports 864 passed (830 library/integration + 34 doctests; one ignored cylinder refinement); `cargo test --workspace -- --list` lists the same total | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `872` | `cargo test --workspace` runs 872 tests (838 library/integration + 34 doctests; one ignored cylinder refinement), all non-ignored tests pass; `cargo test --workspace -- --list` lists the same total | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -151,7 +151,7 @@ claims pinned by the docs-snippet tests.
 | G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
 | G28 | Coupled thermal-step throughput 35× / 53× at 512² / 1280² (was 41× / 68× before the TVD limiter) | `35` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
 | G29 | Device pressure projection threshold: device at ≥ 65,536 cells (256×256), host below | `65536` | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; a 256² run prints `note: the coupled pressure projection runs on the device (65536 cells, at or above the 65536 cell threshold)` and the 80² run prints the host note; `acceptance.rs::gpu_device_projection_matches_the_cpu_at_256` | verified |
-| G30 | Device projection end-to-end speed-up vs mixed path (release, `--steps 2`): 5.4× at 256², 47× at 512²; CPU vs GPU 5.3× / 45× | `5.4` | timing-dependent measurement against the device-thermal/host-projection path and the CPU backend | excluded |
+| G30 | Device projection end-to-end speed-up vs mixed path (release, `--steps 2`): 5.4× at 256², 47× at 512²; CPU vs GPU 5.3× / 45× | `5.4` | timing-dependent measurement against the device-thermal/host-prediction-and-projection path and the CPU backend | excluded |
 | G31 | Device projection at 80² is dispatch-bound and 2.3× slower than the host projection | `2.3` | timing-dependent measurement | excluded |
 | G32 | 3D CPU pressure multigrid cuts the 64³ cold iteration count to 16 (from 563) | `16` | `cargo test -p physis-discir --test flow3d_pressure -- --nocapture` prints `cold 16` | verified |
 | G33 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |
@@ -317,7 +317,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `864` | `cargo test --workspace` reports 864 passed, 0 failed | verified |
+| A01 | Workspace tests | `872` | `cargo test --workspace` runs 872 tests (838 library/integration + 34 doctests; one ignored cylinder refinement), all non-ignored tests pass | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |

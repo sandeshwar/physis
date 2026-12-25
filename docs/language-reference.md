@@ -32,6 +32,11 @@ The short version of the current state:
   brick refinement. Coupled and reaction runs reject either flag with exit code
   `2` and an error naming the lowering; `--tiles` also requires two brick
   counts in 2D (three in 3D) that divide the grid evenly.
+- `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D
+  conduction comparison through `physis-scale`: it checks the upscaled effective
+  tensors against their arithmetic/harmonic bounds, compares the coarse solve
+  with the dense fine reference, and zooms coarse cells above the gradient
+  threshold. Other lowerings reject it with exit code `2`.
 - `--spatial` selects the 3D spatial reaction solver explicitly and rejects a
   non-3D-reaction lowering with exit code `2`; it is automatic for a
   `Volume3D` reaction module. `--spatial-exact` names the default exact hybrid
@@ -41,16 +46,17 @@ The short version of the current state:
 - The Metal step in `physis-gpu` runs the thermal step with
   `--backend gpu`: the 2D coupled and conduction-only paths, the 3D conduction
   path and, at 32,768 cells or more, the 3D coupled path. A coupled 2D run also
-  puts the pressure projection on the device at 65,536 cells or more and keeps
-  it on the host below, stating which in a note. A 2D reaction run puts its
+  puts the momentum prediction, Brinkman penalization and pressure projection
+  on the device at 65,536 cells or more and keeps them on the host below,
+  stating the projection choice in a note. A 2D reaction run puts its
   diffusion step on the device at 65,536 cells or more and keeps it on the host
   below with a note; the capillary wall exchange, Michaelis–Menten uptake and
-  conservation ledger stay on the host with one readback per step. Momentum
-  prediction and Brinkman penalization stay on the CPU, and the 3D spatial
-  reaction solver has no GPU path. The reaction kinetics, spatial SSA and
-  bridge in `physis-reaction` are implemented and tested; `physis run` uses the
-  Michaelis–Menten network and integrates the declared finite-permeability wall
-  (an undeclared permeability is the fixed-concentration `p → ∞` limit).
+  conservation ledger stay on the host with one readback per step. In 3D,
+  momentum prediction and Brinkman penalization stay on the CPU, and the 3D
+  spatial reaction solver has no GPU path. The reaction kinetics, spatial SSA
+  and bridge in `physis-reaction` are implemented and tested; `physis run` uses
+  the Michaelis–Menten network and integrates the declared finite-permeability
+  wall (an undeclared permeability is the fixed-concentration `p → ∞` limit).
 - The remaining gaps are listed under [Not yet implemented](#not-yet-implemented).
 
 ## Module structure
@@ -972,11 +978,14 @@ cover.
   coupled solver's 64,000-cell budget (including the 80³ example) stays
   conduction-only, while an explicit `--grid` runs the coupled solve. A body
   that declares `gravity` translates and rotates through the grid; a body
-  without gravity is held. The coupled path puts the projection and thermal
+  without gravity is held. The 3D coupled path puts the projection and thermal
   diffusion on the device at 32,768 cells or more and keeps them on the host
-  below with a note. The 2D and 3D flow lowerings always use no-slip bounds:
-  the library's inflow/outflow boundaries (with the 2D homogeneous Dirichlet
-  pressure outlet) and MPM resampling are not reachable from `physis run` yet.
+  below with a note; the 2D coupled path puts the momentum prediction,
+  Brinkman penalization and pressure projection on the device at 65,536 cells
+  or more and keeps them on the host below. The 2D and 3D flow lowerings always
+  use no-slip bounds: the library's inflow/outflow boundaries (with the 2D
+  homogeneous Dirichlet pressure outlet) and MPM resampling are not reachable
+  from `physis run` yet.
   A single `reaction` declaration
   selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
@@ -993,12 +1002,16 @@ cover.
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
-  and skipped work. `refine`, `sleep` and the accelerator `target` are
+  and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
+  conduction comparison through `physis-scale` and rejects other lowerings
+  with status `2`. `refine`, `sleep` and the accelerator `target` are
   advisory notes, and
   mass is reported as constant because no path transports mass through the
   closed domain. A `surrogate` solve clause is accepted: the CLI runs the
-  learned 2D step when the problem is inside the operator's regime, and falls
-  back to the FVM reference with a note otherwise. Populations, multiple
+  learned 2D step when the problem is inside the 32×32 pure-diffusion or
+  periodic uniform-advection regime (unit lattice, uniform diffusivity and
+  capacity, trained step), and falls back to the FVM reference with a note
+  otherwise. Populations, multiple
   domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
   rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a
@@ -1012,17 +1025,19 @@ cover.
   velocity, mass drift, and the plasticity, damage or fluid-coupling figures
   with `backend: cpu (mpm)`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
-  double-single transport and coupled-transport steps, a double-single
+  double-single transport and coupled-transport steps, a 2D device momentum
+  predictor, a double-single
   V-cycle-preconditioned pressure projection, and a geometric V-cycle for the
   3D projection (32× fewer iterations at 64³) with device-resident 3D velocity.
   `physis run --backend gpu` dispatches a 2D module's thermal step to it, by
-  itself or inside the coupled flow solve. A coupled run projects pressure on
-  the device when the grid has at least 65,536 cells (256×256) and keeps the
-  host projection below, stating the choice in a `note:` line: at 80×80 the
+  itself or inside the coupled flow solve. A coupled run predicts momentum and
+  projects pressure on the device when the grid has at least 65,536 cells
+  (256×256) and keeps them on the host below, stating the projection choice in
+  a `note:` line: at 80×80 the
   device solve is dispatch-bound and 2.3× slower, while measured end to end in
   release (`--steps 2`, best of three) the GPU run is 5.3× faster than the CPU
   at 256² and 45× faster at 512², and the device projection is 5.4× (47×)
-  faster than the mixed path there. Momentum prediction and Brinkman
+  faster than the mixed path there. In 3D, momentum prediction and Brinkman
   penalization stay on the CPU. A 2D reaction run puts its zero-velocity
   diffusion step on the device at 65,536 cells or more and keeps it on the host
   below with a note; the capillary wall exchange, implicit Michaelis–Menten

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 460" width="720" height="460" role="img" aria-labelledby="title desc">
   <title id="title">Physis pipeline from source to report</title>
-  <desc id="desc">A .phys file goes through physis-syntax, physis-physir and physis-cli lowering, then to one of seven configurations: coupled 2D or 3D flow and thermal, conduction-only 2D or 3D thermal, 2D finite-volume or 3D spatial reaction, or MPM. Side systems provide tiled and adaptive bricks, spatial chemistry, the learned surrogate and material points; only the scale and IO crates stay off the run path.</desc>
+  <desc id="desc">A .phys file goes through physis-syntax, physis-physir and physis-cli lowering, then to one of seven configurations: coupled 2D or 3D flow and thermal, conduction-only 2D or 3D thermal, 2D finite-volume or 3D spatial reaction, or MPM. Side systems provide tiled and adaptive bricks, spatial chemistry, the learned surrogate, --upscale renormalisation and material points; only the IO crate stays off the run path.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
@@ -73,10 +73,10 @@
   <text class="s" x="18" y="292">Morton bricks (2D/3D) · buckets</text>
   <text class="s" x="18" y="305">tiled / --amr, split/merge + reflux</text>
 
-  <rect class="side" x="186" y="260" width="166" height="58" rx="5"/>
+  <rect class="box" x="186" y="260" width="166" height="58" rx="5"/>
   <text class="t" x="196" y="277">physis-scale</text>
   <text class="s" x="196" y="292">upscaled tensors · bounds (2D/3D)</text>
-  <text class="s" x="196" y="305">zoom · unsteady runtime (2D/3D)</text>
+  <text class="s" x="196" y="305">zoom (--upscale) · 3D/unsteady crate-level</text>
 
   <rect class="side" x="364" y="260" width="150" height="58" rx="5"/>
   <text class="t" x="374" y="277">physis-io</text>
