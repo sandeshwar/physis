@@ -876,6 +876,7 @@ impl<'a> Parser<'a> {
             TokenKind::Minus => (BinOp::Sub, P_ADD, false),
             TokenKind::Star => (BinOp::Mul, P_MUL, false),
             TokenKind::Slash => (BinOp::Div, P_MUL, false),
+            TokenKind::Percent => (BinOp::Mod, P_MUL, false),
             TokenKind::MiddleDot => (BinOp::Dot, P_MUL, false),
             TokenKind::Times => (BinOp::Cross, P_MUL, false),
             TokenKind::Caret => (BinOp::Pow, P_POW, true),
@@ -1029,6 +1030,15 @@ impl<'a> Parser<'a> {
                 expr = Expr::Member {
                     base: Box::new(expr),
                     name,
+                };
+                continue;
+            }
+            if self.eat(&TokenKind::LBracket) {
+                let index = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                expr = Expr::Index {
+                    base: Box::new(expr),
+                    index: Box::new(index),
                 };
                 continue;
             }

@@ -469,6 +469,10 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
         Expr::Restrict { base, .. } | Expr::Partial { expr: base, .. } => {
             collect_identifiers(base, names);
         }
+        Expr::Index { base, index } => {
+            collect_identifiers(base, names);
+            collect_identifiers(index, names);
+        }
         Expr::Integral {
             integrand, measure, ..
         } => {
@@ -529,6 +533,10 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
             }
         }
         Expr::Member { base, .. } => collect_restricted(base, found),
+        Expr::Index { base, index } => {
+            collect_restricted(base, found);
+            collect_restricted(index, found);
+        }
         Expr::Integral {
             integrand, measure, ..
         } => {

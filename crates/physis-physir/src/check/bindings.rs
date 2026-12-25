@@ -323,7 +323,7 @@ fn expression_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
         } => expression_dimension(expr),
         Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
         Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
-        Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } => Ok(None),
+        Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } => Ok(None),
         _ => Ok(None),
     }
 }
@@ -368,6 +368,21 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
         BinOp::Range => Err(ValueError::Shape(
             "must be a scalar value, not a range".to_string(),
         )),
+        BinOp::Mod => {
+            let left = expression_dimension(lhs)?;
+            let right = expression_dimension(rhs)?;
+            match (left, right) {
+                (Some(left), Some(right))
+                    if left.is_dimensionless() && right.is_dimensionless() =>
+                {
+                    Ok(Some(Dimension::dimensionless()))
+                }
+                (Some(left), Some(right)) => Err(ValueError::Dimensional(format!(
+                    "modulo requires dimensionless operands, found `{left}` and `{right}`"
+                ))),
+                _ => Ok(None),
+            }
+        }
         _ => Ok(None),
     }
 }

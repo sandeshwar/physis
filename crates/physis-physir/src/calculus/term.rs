@@ -248,6 +248,8 @@ pub enum TermKind {
     Product(Vec<Term>),
     /// A quotient `a / b`.
     Quotient(Box<Term>, Box<Term>),
+    /// A remainder `a % b`.
+    Modulo(Box<Term>, Box<Term>),
     /// A rational power `a^n`.
     Power(Box<Term>, Rational),
     /// The scalar product `a · b`.
@@ -291,6 +293,13 @@ pub enum TermKind {
     Transpose(Box<Term>),
     /// The magnitude `|x|` of a vector.
     Magnitude(Box<Term>),
+    /// One component `x[i]` of a vector.
+    Index {
+        /// The indexed vector.
+        base: Box<Term>,
+        /// The dimensionless integer index.
+        index: Box<Term>,
+    },
     /// Application of a named scalar function such as `exp` or `max`.
     Apply {
         /// The function name.
@@ -317,9 +326,13 @@ impl TermKind {
             | TermKind::Transpose(inner)
             | TermKind::Magnitude(inner) => vec![inner.as_ref()],
             TermKind::Sum(terms) | TermKind::Product(terms) => terms.iter().collect(),
-            TermKind::Quotient(lhs, rhs) | TermKind::Dot(lhs, rhs) | TermKind::Cross(lhs, rhs) => {
+            TermKind::Quotient(lhs, rhs)
+            | TermKind::Modulo(lhs, rhs)
+            | TermKind::Dot(lhs, rhs)
+            | TermKind::Cross(lhs, rhs) => {
                 vec![lhs.as_ref(), rhs.as_ref()]
             }
+            TermKind::Index { base, index } => vec![base.as_ref(), index.as_ref()],
             TermKind::Power(base, _) => vec![base.as_ref()],
             TermKind::Partial { expr, .. } | TermKind::Restrict { expr, .. } => vec![expr.as_ref()],
             TermKind::Integral { integrand, .. } => vec![integrand.as_ref()],
@@ -490,6 +503,17 @@ impl Term {
         })
     }
 
+    /// `self % other`, the remainder of two dimensionless scalars.
+    pub fn modulo(self, other: Term) -> Result<Term, Diagnostic> {
+        let statics = modulo_shape(self.statics.shape(), other.statics.shape())?;
+        let frame = combine_frames(self.frame(), other.frame());
+        let statics = Statics::new(statics.dimension, statics.form, frame);
+        Ok(Term {
+            kind: TermKind::Modulo(Box::new(self), Box::new(other)),
+            statics,
+        })
+    }
+
     /// `self ^ exponent`.
     pub fn pow(self, exponent: Rational) -> Result<Term, Diagnostic> {
         let statics = power_shape(self.statics.shape(), exponent)?;
@@ -634,6 +658,21 @@ impl Term {
         }
     }
 
+    /// `self[index]`, one component of a vector, which is a scalar of the same
+    /// dimension.
+    pub fn index(self, index: Term) -> Result<Term, Diagnostic> {
+        let statics = index_shape(self.statics.shape(), index.statics.shape())?;
+        let frame = combine_frames(self.frame(), index.frame());
+        let statics = Statics::new(statics.dimension, statics.form, frame);
+        Ok(Term {
+            kind: TermKind::Index {
+                base: Box::new(self),
+                index: Box::new(index),
+            },
+            statics,
+        })
+    }
+
     /// Applies a named scalar function. Only the functions with known
     /// dimensional rules are accepted; anything else is a diagnostic.
     pub fn apply(function: &str, args: Vec<Term>) -> Result<Term, Diagnostic> {
@@ -670,6 +709,7 @@ impl fmt::Display for Term {
             TermKind::Sum(terms) => write_joined(f, terms, " + "),
             TermKind::Product(terms) => write_joined(f, terms, " * "),
             TermKind::Quotient(lhs, rhs) => write!(f, "({lhs} / {rhs})"),
+            TermKind::Modulo(lhs, rhs) => write!(f, "({lhs} % {rhs})"),
             TermKind::Power(base, exponent) => write!(f, "({base}^{exponent})"),
             TermKind::Dot(lhs, rhs) => write!(f, "({lhs} · {rhs})"),
             TermKind::Cross(lhs, rhs) => write!(f, "({lhs} × {rhs})"),
@@ -696,6 +736,7 @@ impl fmt::Display for Term {
             } => write!(f, "∫ ({integrand}) {}", measure.as_deref().unwrap_or("dA")),
             TermKind::Transpose(inner) => write!(f, "({inner})^T"),
             TermKind::Magnitude(inner) => write!(f, "|{inner}|"),
+            TermKind::Index { base, index } => write!(f, "({base})[{index}]"),
             TermKind::Apply { function, args } => {
                 write!(f, "{function}(")?;
                 for (index, arg) in args.iter().enumerate() {
@@ -864,6 +905,60 @@ pub(crate) fn quotient_shape(lhs: Shape, rhs: Shape) -> Result<Shape, Diagnostic
     Ok(Shape {
         dimension: dimension_quotient(lhs.dimension, rhs.dimension)?,
         form: lhs.form,
+    })
+}
+
+/// `%` needs two dimensionless scalar operands.
+pub(crate) fn modulo_shape(lhs: Shape, rhs: Shape) -> Result<Shape, Diagnostic> {
+    if lhs.form != Form::Point || rhs.form != Form::Point {
+        return Err(diagnostic(format!(
+            "modulo needs scalar operands, found a {} and a {}",
+            lhs.form, rhs.form
+        )));
+    }
+    if !lhs.dimension.is_dimensionless() || !rhs.dimension.is_dimensionless() {
+        return Err(diagnostic(format!(
+            "modulo needs dimensionless operands, found `{}` and `{}`",
+            lhs.dimension, rhs.dimension
+        )));
+    }
+    Ok(Shape {
+        dimension: Dimension::dimensionless(),
+        form: Form::Point,
+    })
+}
+
+/// `x[i]`: a vector (`Edge`) indexed by a dimensionless scalar, giving a
+/// scalar of the vector's dimension.
+pub(crate) fn index_shape(base: Shape, index: Shape) -> Result<Shape, Diagnostic> {
+    match base.form {
+        Form::Edge => {}
+        Form::Point => {
+            return Err(diagnostic(
+                "cannot index a scalar: only a vector can be indexed",
+            ));
+        }
+        other => {
+            return Err(diagnostic(format!(
+                "cannot index a {other}: only a vector can be indexed"
+            )));
+        }
+    }
+    if index.form != Form::Point {
+        return Err(diagnostic(format!(
+            "an index must be a scalar, found a {}",
+            index.form
+        )));
+    }
+    if !index.dimension.is_dimensionless() {
+        return Err(diagnostic(format!(
+            "an index must be dimensionless, found `{}`",
+            index.dimension
+        )));
+    }
+    Ok(Shape {
+        dimension: base.dimension,
+        form: Form::Point,
     })
 }
 

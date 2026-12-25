@@ -1,4 +1,4 @@
-use physis_syntax::ast::{Expr, Frame, Item};
+use physis_syntax::ast::{BinOp, Expr, Frame, Item};
 use physis_syntax::{format, parse};
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
@@ -127,6 +127,57 @@ fn ascii_and_unicode_operators_produce_equal_asts() {
     assert_eq!(parse_initializer("cross(a, b)"), parse_initializer("a × b"));
     assert_eq!(parse_initializer("dot(a, b)"), parse_initializer("a · b"));
     assert_eq!(parse_initializer("d/dt(T)"), parse_initializer("∂T/∂t"));
+}
+
+#[test]
+fn indexing_parses_and_round_trips_through_the_formatter() {
+    assert_eq!(
+        parse_initializer("v[i]"),
+        Expr::Index {
+            base: Box::new(Expr::Ident("v".to_string())),
+            index: Box::new(Expr::Ident("i".to_string())),
+        }
+    );
+    assert_eq!(
+        parse_initializer("v[0][1]"),
+        Expr::Index {
+            base: Box::new(Expr::Index {
+                base: Box::new(Expr::Ident("v".to_string())),
+                index: Box::new(Expr::Number("0".to_string())),
+            }),
+            index: Box::new(Expr::Number("1".to_string())),
+        }
+    );
+
+    let source = "law L over Tank { v[0] + v[i + 1] == 0<m/s> }\n";
+    let items = parse_module(source);
+    let formatted = format(&items);
+    assert!(formatted.contains("v[0] + v[i + 1]"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn modulo_parses_with_multiplicative_precedence_and_round_trips() {
+    assert_eq!(
+        parse_initializer("a % b + 1"),
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::Binary {
+                op: BinOp::Mod,
+                lhs: Box::new(Expr::Ident("a".to_string())),
+                rhs: Box::new(Expr::Ident("b".to_string())),
+            }),
+            rhs: Box::new(Expr::Number("1".to_string())),
+        }
+    );
+    let items = parse_module("field F : Scalar<K> @Cell over D = 5 % 2\n");
+    let formatted = format(&items);
+    assert!(formatted.contains("5 % 2"), "{formatted}");
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
 }
 
 #[test]

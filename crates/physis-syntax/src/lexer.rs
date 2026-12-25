@@ -32,6 +32,7 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
     Caret,
     Backslash,
     At,
@@ -286,6 +287,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
                 }
             }
             '/' => (TokenKind::Slash, 1),
+            '%' => (TokenKind::Percent, 1),
             _ => (TokenKind::Error, ch.len_utf8()),
         };
 

@@ -492,6 +492,12 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             out.push('.');
             out.push_str(name);
         }
+        Expr::Index { base, index } => {
+            write_expr(out, base, P_POSTFIX);
+            out.push('[');
+            write_expr(out, index, 0);
+            out.push(']');
+        }
         Expr::Restrict { base, surface } => {
             write_expr(out, base, P_POSTFIX);
             out.push_str("|_");
@@ -580,7 +586,9 @@ fn expr_prec(expr: &Expr) -> u8 {
         | Expr::MaterialDerivative(_)
         | Expr::Integral { .. }
         | Expr::Abs(_) => P_UNARY,
-        Expr::Call { .. } | Expr::Member { .. } | Expr::Restrict { .. } => P_POSTFIX,
+        Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } | Expr::Restrict { .. } => {
+            P_POSTFIX
+        }
         Expr::Ident(_)
         | Expr::Number(_)
         | Expr::Bool(_)
@@ -598,7 +606,7 @@ fn bin_prec(op: BinOp) -> u8 {
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => P_CMP,
         BinOp::Range => P_RANGE,
         BinOp::Add | BinOp::Sub => P_ADD,
-        BinOp::Mul | BinOp::Div | BinOp::Dot | BinOp::Cross => P_MUL,
+        BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Dot | BinOp::Cross => P_MUL,
         BinOp::Pow => P_POW,
     }
 }
@@ -624,6 +632,7 @@ fn bin_symbol(op: BinOp) -> &'static str {
         BinOp::Sub => " - ",
         BinOp::Mul => " * ",
         BinOp::Div => " / ",
+        BinOp::Mod => " % ",
         BinOp::Dot => " · ",
         BinOp::Cross => " × ",
         BinOp::Pow => "^",

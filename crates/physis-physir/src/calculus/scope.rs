@@ -254,6 +254,7 @@ impl Scope {
             Expr::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs),
             Expr::Call { callee, args } => self.translate_call(callee, args),
             Expr::Member { base, name } => self.translate_member(base, name),
+            Expr::Index { base, index } => self.translate_index(base, index),
             Expr::Restrict { base, surface } => Ok(self.translate(base)?.restrict(surface.clone())),
             Expr::Grad(inner) => self.translate(inner)?.grad(),
             Expr::GradOp => Ok(Term::grad_op()),
@@ -361,6 +362,7 @@ impl Scope {
             BinOp::Sub => self.translate(lhs)?.sub(self.translate(rhs)?),
             BinOp::Mul => self.translate(lhs)?.mul(self.translate(rhs)?),
             BinOp::Div => self.translate(lhs)?.div(self.translate(rhs)?),
+            BinOp::Mod => self.translate(lhs)?.modulo(self.translate(rhs)?),
             BinOp::Dot => self.translate(lhs)?.dot(self.translate(rhs)?),
             BinOp::Cross => self.translate(lhs)?.cross(self.translate(rhs)?),
             BinOp::Pow => {
@@ -433,6 +435,18 @@ impl Scope {
             ))),
         }
     }
+
+    fn translate_index(&self, base: &Expr, index: &Expr) -> Result<Term, Diagnostic> {
+        let base_term = self.translate(base)?;
+        let index_term = self.translate(index)?;
+        let indexed = base_term.index(index_term)?;
+        if !is_integer_literal(index) {
+            return Err(diagnostic(
+                "an index must be a dimensionless integer literal",
+            ));
+        }
+        Ok(indexed)
+    }
 }
 
 fn expect_args(name: &str, mut args: Vec<Term>, expected: usize) -> Result<Term, Diagnostic> {
@@ -492,6 +506,22 @@ fn literal_statics(expr: &Expr) -> Option<Statics> {
 fn parse_number(text: &str) -> Result<f64, Diagnostic> {
     text.parse::<f64>()
         .map_err(|_| diagnostic(format!("`{text}` is not a numeric literal")))
+}
+
+/// Whether `expr` is a literal integer (optionally negated or prefixed with
+/// `+`). The language has no integer type, so this is the only statically
+/// known integer index.
+fn is_integer_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(text) => text
+            .parse::<f64>()
+            .is_ok_and(|value| value.is_finite() && value.fract() == 0.0),
+        Expr::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            expr,
+        } => is_integer_literal(expr),
+        _ => false,
+    }
 }
 
 fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
@@ -625,6 +655,7 @@ fn binop_name(op: BinOp) -> &'static str {
         BinOp::Sub => "-",
         BinOp::Mul => "*",
         BinOp::Div => "/",
+        BinOp::Mod => "%",
         BinOp::Dot => "·",
         BinOp::Cross => "×",
         BinOp::Pow => "^",

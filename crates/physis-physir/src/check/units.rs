@@ -226,6 +226,10 @@ fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec
             }
         }
         Expr::Member { base, .. } => check_expr(declaration, place, base, diagnostics),
+        Expr::Index { base, index } => {
+            check_expr(declaration, place, base, diagnostics);
+            check_expr(declaration, place, index, diagnostics);
+        }
         Expr::Integral { integrand, .. } => check_expr(declaration, place, integrand, diagnostics),
         Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
     }

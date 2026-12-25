@@ -422,15 +422,21 @@ binary operators are left-associative except `^`, which is right-associative.
 | 3 | `==`, `≡`, `!=`, `<`, `<=`, `>`, `>=` | comparison operators |
 | 4 | `..` | `BinOp::Range` |
 | 5 | `+`, `-` | `BinOp::Add`, `BinOp::Sub` |
-| 6 | `*`, `/`, `·`, `×` | multiply, divide, dot, cross |
+| 6 | `*`, `/`, `%`, `·`, `×` | multiply, divide, modulo, dot, cross |
 | 7 (prefix) | `-`, `+`, `!` | negation, unary plus, logical not |
 | 8 (tightest) | `^` | power |
 
 Postfix operations bind tighter than all of these: member access `a.b`,
-function-call syntax `f(...)`, and restriction `v|_S`. A call must be adjacent
-to its callee (`f (x)` is not a call). A restriction is written `|_S` or `|_ S`.
-A quantity suffix must be adjacent: `5<cm>` is a quantity, while `5 <cm>` is a
-comparison.
+function-call syntax `f(...)`, indexing `v[i]`, and restriction `v|_S`. A call
+must be adjacent to its callee (`f (x)` is not a call). A restriction is
+written `|_S` or `|_ S`. A quantity suffix must be adjacent: `5<cm>` is a
+quantity, while `5 <cm>` is a comparison.
+
+`v[i]` indexes a vector (`Vector`/`Edge`) by a dimensionless integer literal;
+the result is a scalar (`Scalar`/`Point`) of the element's dimension. Indexing a
+scalar, a dimensioned index such as `v[1<m>]`, and a non-integer index such as
+`v[0.5]` are rejected. `%` is modulo, at the same precedence as `*` and `/`; it
+requires two dimensionless scalars and produces a dimensionless scalar.
 
 ### Calculus and vector operators
 
@@ -457,8 +463,8 @@ takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
-There are no user-defined functions, no indexing with `[]`, no `if`/`for`/`while`
-expressions, no string interpolation, and no modulo operator.
+There are no user-defined functions, no `if`/`for`/`while` expressions, and no
+string interpolation.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -1027,10 +1033,10 @@ cover.
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No indexing (`v[i]`), no user-defined functions, no
-  string interpolation or raw strings, no modulo, no member assignment beyond
-  `=`/`+=`/`-=` statements, and no implicit multiplication except the special
-  `(v · ∇)v` advection case.
+- **Expression language.** There are no user-defined functions, no string
+  interpolation or raw strings, no member assignment beyond `=`/`+=`/`-=`
+  statements, and no implicit multiplication except the special `(v · ∇)v`
+  advection case.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
