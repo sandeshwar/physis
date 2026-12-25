@@ -730,6 +730,7 @@ dependencies = [
  "physis-mpm",
  "physis-physir",
  "physis-reaction",
+ "physis-scale",
  "physis-surrogate",
  "physis-syntax",
 ]

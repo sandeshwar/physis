@@ -14,6 +14,7 @@ mod export;
 mod gpu;
 mod lower;
 mod simulate;
+mod upscale;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +28,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Type-check a Physis module
     Check { file: PathBuf },
@@ -58,6 +60,14 @@ enum Command {
         /// Finest level `--amr` may split a brick to
         #[arg(long, requires = "amr")]
         amr_max_level: Option<u8>,
+        /// Run the 2D conduction path as a steady upscaled solve, with `K`
+        /// fine cells per coarse effective cell
+        #[arg(long, value_name = "K", conflicts_with_all = ["amr", "tiles"])]
+        upscale: Option<usize>,
+        /// Zoom coarse cells whose steady gradient magnitude exceeds this
+        /// threshold (default: 1.0 in unit-square coordinates)
+        #[arg(long, value_name = "GRADIENT", requires = "upscale")]
+        zoom_threshold: Option<f64>,
         /// Run the MPM path (automatic when a `SoftBody` is declared)
         #[arg(long)]
         mpm: bool,
@@ -104,6 +114,8 @@ fn main() -> ExitCode {
             tiles,
             amr,
             amr_max_level,
+            upscale,
+            zoom_threshold,
             mpm,
             spatial,
             spatial_exact,
@@ -130,6 +142,8 @@ fn main() -> ExitCode {
                     grid: *grid,
                     tiles: tiles.clone(),
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
+                    upscale: *upscale,
+                    zoom_threshold: *zoom_threshold,
                     mpm: *mpm,
                     spatial: *spatial || *spatial_exact || *spatial_tau,
                     spatial_engine: if *spatial_tau {
@@ -158,6 +172,8 @@ struct RunOptions {
     grid: Option<usize>,
     tiles: Option<Vec<usize>>,
     amr_max_level: Option<u8>,
+    upscale: Option<usize>,
+    zoom_threshold: Option<f64>,
     mpm: bool,
     spatial: bool,
     spatial_engine: simulate::SpatialEngine,
@@ -172,6 +188,8 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         grid,
         tiles,
         amr_max_level,
+        upscale,
+        zoom_threshold,
         mpm,
         spatial,
         spatial_engine,
@@ -251,6 +269,13 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     if export.requested() && (tiles.is_some() || amr_max_level.is_some()) {
         eprintln!("error: export flags are not supported with --tiles or --amr");
         return 2;
+    }
+    if let Some(ratio) = upscale {
+        if export.requested() {
+            eprintln!("error: export flags are not supported with --upscale");
+            return 2;
+        }
+        return run_upscale(&config, ratio, zoom_threshold, json, backend);
     }
     let mut exporter = if export.requested() {
         match export::Exporter::new(export) {
@@ -670,6 +695,63 @@ fn run_amr(
             2
         }
     }
+}
+
+/// Runs the steady upscaled conduction comparison for a lowered 2D thermal
+/// configuration: effective tensors, bounds check, optional zoom and the
+/// dense fine reference error.
+///
+/// Only the 2D conduction thermal path carries a conductivity field to
+/// upscale; every other lowering is rejected with exit code 2.
+fn run_upscale(
+    config: &lower::Config,
+    ratio: usize,
+    zoom_threshold: Option<f64>,
+    json: bool,
+    backend: BackendRequest,
+) -> u8 {
+    if backend == BackendRequest::Gpu {
+        eprintln!("note: --upscale runs on the CPU steady reference; the GPU backend is not used");
+    }
+    let thermal = match config {
+        lower::Config::Thermal(thermal) => thermal,
+        other => {
+            eprintln!(
+                "error: --upscale only supports the 2D conduction thermal path; \
+                 this module lowers to {}",
+                config_kind(other)
+            );
+            return 2;
+        }
+    };
+    if thermal.surrogate.is_some() {
+        eprintln!(
+            "note: --upscale runs the steady FVM reference; the declared surrogate is not used"
+        );
+    }
+    let options = upscale::UpscaleOptions {
+        ratio,
+        zoom_threshold,
+    };
+    let outcome = match upscale::execute(thermal, options) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    if json {
+        print!("{}", upscale::upscale_to_json(&outcome, thermal));
+    } else {
+        println!(
+            "{}",
+            upscale::UpscaleReport {
+                outcome: &outcome,
+                config: thermal,
+            }
+        );
+    }
+    0
 }
 
 fn config_kind(config: &lower::Config) -> &'static str {
