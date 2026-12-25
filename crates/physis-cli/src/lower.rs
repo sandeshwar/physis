@@ -4542,11 +4542,11 @@ fn declared_traction(couple: &Couple) -> Result<CoupleTraction, LowerError> {
     }) else {
         return Ok(CoupleTraction::None);
     };
-    let constant = match value {
-        Expr::Quantity { value, .. } => {
-            matches!(value.as_ref(), Expr::Tuple(items) if items.len() == 2)
+    let constant = match &value.kind {
+        ExprKind::Quantity { value, .. } => {
+            matches!(&value.kind, ExprKind::Tuple(items) if items.len() == 2)
         }
-        Expr::Tuple(items) => items.len() == 2,
+        ExprKind::Tuple(items) => items.len() == 2,
         _ => false,
     };
     if !constant {
