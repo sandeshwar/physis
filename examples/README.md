@@ -427,9 +427,10 @@ and at ≥ 32,768 cells the coupled 3D projection and advection–diffusion),
 tiled and adaptive execution for the 2D and 3D conduction paths (`--tiles` and
 `--amr` reject coupled and reaction modules), the CPU-only spatial 3D reaction
 solver, and the limits of the MPM path (one
-`SoftBody<Material>` box, optional fluid coupling via `fluid: <material>` on an
-elastic body, J2 plasticity or scalar damage selected by body properties but
-not both, and grips on one axis) — are listed in
+`SoftBody<Material>` box, optional fluid coupling via `fluid: <material>`
+on an elastic, plastic or damaging body, J2 plasticity or scalar damage
+selected by body properties but not both, and grips on one axis) — are listed
+in
 [Runtime limits](../docs/language-reference.md#not-yet-implemented).
 
 ## Embedding example

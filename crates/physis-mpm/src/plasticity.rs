@@ -671,7 +671,7 @@ impl PlasticBody {
         Ok(last)
     }
 
-    fn prime(&mut self) -> Result<(), PlasticityError> {
+    pub(crate) fn prime(&mut self) -> Result<(), PlasticityError> {
         if self.primed {
             return Ok(());
         }

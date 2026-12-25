@@ -72,11 +72,14 @@ use physis_discir::Grid3D;
 
 pub use flow3d::{Flow3D, Flow3DConfig, Flow3DError, Flow3DStep};
 
+use crate::damage::{DamageReport, FractureBody, FractureConfig, FractureError, FractureParams};
 use crate::grid::Walls;
 use crate::mat3::norm;
 use crate::material::NeoHookean;
 use crate::particle::Particle;
+use crate::plasticity::{J2Plasticity, PlasticBody, PlasticConfig, PlasticReport, PlasticityError};
 use crate::solver::{Mpm, MpmConfig, StepError, StepReport};
+use crate::sum::Kahan;
 use crate::transfer::TransferScheme;
 
 /// The drag closure used to exchange momentum with the fluid.
@@ -149,6 +152,10 @@ pub enum CouplingError {
     InvalidDrag,
     /// The MPM update failed.
     Mpm(StepError),
+    /// The plastic update failed.
+    Plastic(PlasticityError),
+    /// The damage update failed.
+    Damage(FractureError),
     /// The flow update failed.
     Flow(Flow3DError),
 }
@@ -167,6 +174,8 @@ impl fmt::Display for CouplingError {
                 write!(f, "the drag coefficient 6π μ a must be positive and finite")
             }
             CouplingError::Mpm(error) => write!(f, "MPM update failed: {error}"),
+            CouplingError::Plastic(error) => write!(f, "MPM plastic update failed: {error}"),
+            CouplingError::Damage(error) => write!(f, "MPM damage update failed: {error}"),
             CouplingError::Flow(error) => write!(f, "flow update failed: {error}"),
         }
     }
@@ -180,6 +189,18 @@ impl From<StepError> for CouplingError {
     }
 }
 
+impl From<PlasticityError> for CouplingError {
+    fn from(error: PlasticityError) -> Self {
+        CouplingError::Plastic(error)
+    }
+}
+
+impl From<FractureError> for CouplingError {
+    fn from(error: FractureError) -> Self {
+        CouplingError::Damage(error)
+    }
+}
+
 impl From<Flow3DError> for CouplingError {
     fn from(error: Flow3DError) -> Self {
         CouplingError::Flow(error)
@@ -188,7 +209,7 @@ impl From<Flow3DError> for CouplingError {
 
 /// One step's interface audit.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CouplingStep {
+pub struct CouplingStep<R> {
     /// Step index, counting from one.
     pub step: usize,
     /// Time at the end of the step (s).
@@ -216,29 +237,168 @@ pub struct CouplingStep {
     /// Largest boundary-layer strain rate `|v - u| / a` used by the drag
     /// closure.
     pub max_strain_rate: f64,
-    /// The MPM step report (mass and momentum transfer audit).
-    pub mpm: StepReport,
+    /// The body step report (the elastic [`StepReport`], [`PlasticReport`] or
+    /// [`DamageReport`], according to the body).
+    pub body: R,
 }
 
 /// Summary of [`Coupling::run`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CouplingRun {
+pub struct CouplingRun<R> {
     /// Steps taken.
     pub steps: usize,
     /// Simulated time (s).
     pub time: f64,
     /// Last step's audit.
-    pub last: CouplingStep,
+    pub last: CouplingStep<R>,
     /// Worst per-step relative ledger residual over the run.
     pub worst_ledger_relative: f64,
     /// Largest post-projection divergence over the run.
     pub worst_divergence: f64,
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for Mpm {}
+impl sealed::Sealed for PlasticBody {}
+impl sealed::Sealed for FractureBody {}
+
+/// The body-side surface the exchange needs, shared by the elastic, plastic
+/// and damaging MPM solvers.
+///
+/// This trait is sealed: it is implemented by [`Mpm`], [`PlasticBody`] and
+/// [`FractureBody`] only.
+pub trait CoupledBody: sealed::Sealed + Clone + fmt::Debug + PartialEq {
+    /// The per-step report type of the body.
+    type Report: Clone + Copy + fmt::Debug + PartialEq;
+
+    /// The body's material points.
+    fn body_particles(&self) -> &[Particle];
+    /// Mutable access to the body's material points.
+    fn body_particles_mut(&mut self) -> &mut [Particle];
+    /// Aligns the particle velocities with the staggered grid.
+    fn prime(&mut self) -> Result<(), CouplingError>;
+    /// Advances the body by one step.
+    fn step(&mut self) -> Result<Self::Report, CouplingError>;
+    /// The body's kinetic, elastic and gravitational energy (J).
+    fn total_energy(&self) -> f64;
+}
+
+impl CoupledBody for Mpm {
+    type Report = StepReport;
+
+    fn body_particles(&self) -> &[Particle] {
+        self.particles()
+    }
+
+    fn body_particles_mut(&mut self) -> &mut [Particle] {
+        self.particles_mut()
+    }
+
+    fn prime(&mut self) -> Result<(), CouplingError> {
+        Mpm::prime(self).map_err(CouplingError::Mpm)
+    }
+
+    fn step(&mut self) -> Result<Self::Report, CouplingError> {
+        Mpm::step(self).map_err(CouplingError::Mpm)
+    }
+
+    fn total_energy(&self) -> f64 {
+        self.energies()[3]
+    }
+}
+
+impl CoupledBody for PlasticBody {
+    type Report = PlasticReport;
+
+    fn body_particles(&self) -> &[Particle] {
+        self.particles()
+    }
+
+    fn body_particles_mut(&mut self) -> &mut [Particle] {
+        self.particles_mut()
+    }
+
+    fn prime(&mut self) -> Result<(), CouplingError> {
+        PlasticBody::prime(self).map_err(CouplingError::Plastic)
+    }
+
+    fn step(&mut self) -> Result<Self::Report, CouplingError> {
+        PlasticBody::step(self).map_err(CouplingError::Plastic)
+    }
+
+    fn total_energy(&self) -> f64 {
+        let [kinetic, elastic, gravitational, _] = self.energies();
+        kinetic + elastic + gravitational
+    }
+}
+
+impl CoupledBody for FractureBody {
+    type Report = DamageReport;
+
+    fn body_particles(&self) -> &[Particle] {
+        self.particles()
+    }
+
+    fn body_particles_mut(&mut self) -> &mut [Particle] {
+        self.particles_mut()
+    }
+
+    fn prime(&mut self) -> Result<(), CouplingError> {
+        FractureBody::prime(self).map_err(CouplingError::Damage)
+    }
+
+    fn step(&mut self) -> Result<Self::Report, CouplingError> {
+        FractureBody::step(self).map_err(CouplingError::Damage)
+    }
+
+    fn total_energy(&self) -> f64 {
+        let [kinetic, elastic, gravitational, _] = self.energies();
+        kinetic + elastic + gravitational
+    }
+}
+
+/// Validates the coupling settings and derives the buoyancy-reduced gravity,
+/// the Stokes coefficient and the common relaxation time.
+fn coupling_setup(
+    particles: &[Particle],
+    config: &CouplingConfig,
+) -> Result<([f64; 3], f64, f64), CouplingError> {
+    if !config.dt.is_finite() || config.dt <= 0.0 {
+        return Err(CouplingError::InvalidStep);
+    }
+    if !config.effective_radius.is_finite() || config.effective_radius <= 0.0 {
+        return Err(CouplingError::InvalidRadius);
+    }
+    let mass: f64 = particles.iter().map(|particle| particle.mass).sum();
+    let volume: f64 = particles.iter().map(|particle| particle.rest_volume).sum();
+    let density = mass / volume;
+    if !density.is_finite() || density <= 0.0 {
+        return Err(CouplingError::InvalidBodyDensity);
+    }
+    let mut effective_gravity = [0.0; 3];
+    for (axis, gravity) in effective_gravity.iter_mut().enumerate() {
+        *gravity = config.gravity[axis] * (1.0 - config.fluid.density / density);
+    }
+    let drag_coefficient =
+        6.0 * std::f64::consts::PI * config.fluid.dynamic_viscosity * config.effective_radius;
+    if !drag_coefficient.is_finite() || drag_coefficient <= 0.0 {
+        return Err(CouplingError::InvalidDrag);
+    }
+    let relaxation_time = mass / drag_coefficient;
+    Ok((effective_gravity, drag_coefficient, relaxation_time))
+}
+
 /// An MPM body exchanging momentum with a periodic incompressible flow.
+///
+/// The default body is the elastic [`Mpm`] solver. [`Coupling::plastic`] and
+/// [`Coupling::damage`] pair the J2 plastic and scalar damage solvers with the
+/// same flow exchange.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Coupling {
-    mpm: Mpm,
+pub struct Coupling<B = Mpm> {
+    body: B,
     flow: Flow3D,
     config: CouplingConfig,
     effective_gravity: [f64; 3],
@@ -252,7 +412,7 @@ pub struct Coupling {
     worst_divergence: f64,
 }
 
-impl Coupling {
+impl Coupling<Mpm> {
     /// Assembles a body on `geometry` and a flow on the same lattice.
     ///
     /// The MPM solve is built with zero gravity: the coupling supplies reduced
@@ -270,35 +430,164 @@ impl Coupling {
         particles: Vec<Particle>,
         config: CouplingConfig,
     ) -> Result<Self, CouplingError> {
-        if !config.dt.is_finite() || config.dt <= 0.0 {
-            return Err(CouplingError::InvalidStep);
-        }
-        if !config.effective_radius.is_finite() || config.effective_radius <= 0.0 {
-            return Err(CouplingError::InvalidRadius);
-        }
-        let mass: f64 = particles.iter().map(|particle| particle.mass).sum();
-        let volume: f64 = particles.iter().map(|particle| particle.rest_volume).sum();
-        let density = mass / volume;
-        if !density.is_finite() || density <= 0.0 {
-            return Err(CouplingError::InvalidBodyDensity);
-        }
-        let mut effective_gravity = [0.0; 3];
-        for (axis, gravity) in effective_gravity.iter_mut().enumerate() {
-            *gravity = config.gravity[axis] * (1.0 - config.fluid.density / density);
-        }
+        let (effective_gravity, drag_coefficient, relaxation_time) =
+            coupling_setup(&particles, &config)?;
         let mut mpm_config = MpmConfig::new(config.dt);
         mpm_config.scheme = TransferScheme::Apic;
         mpm_config.walls = Walls::open();
         let mpm = Mpm::new(geometry.clone(), material, particles, mpm_config);
         let flow = Flow3D::new(geometry, config.fluid)?;
-        let drag_coefficient =
-            6.0 * std::f64::consts::PI * config.fluid.dynamic_viscosity * config.effective_radius;
-        if !drag_coefficient.is_finite() || drag_coefficient <= 0.0 {
-            return Err(CouplingError::InvalidDrag);
-        }
-        let relaxation_time = mass / drag_coefficient;
-        Ok(Self {
+        Ok(Self::assemble(
             mpm,
+            flow,
+            config,
+            effective_gravity,
+            drag_coefficient,
+            relaxation_time,
+        ))
+    }
+
+    /// The body.
+    pub fn mpm(&self) -> &Mpm {
+        &self.body
+    }
+
+    /// Mutable body access, for initial conditions.
+    pub fn mpm_mut(&mut self) -> &mut Mpm {
+        &mut self.body
+    }
+
+    /// Runs `steps` steps and returns the run summary.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first step failure.
+    pub fn run(&mut self, steps: usize) -> Result<CouplingRun<StepReport>, CouplingError> {
+        let preview = self.body.run(0)?;
+        let mut last = CouplingStep {
+            step: self.steps,
+            time: self.time,
+            body_momentum: self.momentum(),
+            body_coupling_gain: [0.0; 3],
+            fluid_momentum: self.flow.momentum(),
+            fluid_gain: [0.0; 3],
+            boundary_flux: [0.0; 3],
+            ledger_residual: [0.0; 3],
+            ledger_relative: 0.0,
+            max_divergence: self.flow.max_divergence(),
+            pressure_iterations: 0,
+            max_particle_speed: 0.0,
+            max_strain_rate: 0.0,
+            body: preview,
+        };
+        for _ in 0..steps {
+            last = self.step()?;
+        }
+        Ok(CouplingRun {
+            steps: self.steps,
+            time: self.time,
+            last,
+            worst_ledger_relative: self.worst_ledger_relative,
+            worst_divergence: self.worst_divergence,
+        })
+    }
+}
+
+impl Coupling<PlasticBody> {
+    /// Assembles a J2 plastic body on `geometry` and a flow on the same lattice.
+    ///
+    /// The plastic solver is built with zero gravity, APIC transfer and open
+    /// walls: the coupling supplies the reduced gravity itself so buoyancy
+    /// enters exactly once, as for the elastic body.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid step or radius, a body with non-positive density, and
+    /// a fluid configuration the flow solver refuses.
+    pub fn plastic(
+        geometry: Grid3D,
+        material: J2Plasticity,
+        particles: Vec<Particle>,
+        mut plastic: PlasticConfig,
+        config: CouplingConfig,
+    ) -> Result<Self, CouplingError> {
+        let (effective_gravity, drag_coefficient, relaxation_time) =
+            coupling_setup(&particles, &config)?;
+        plastic.gravity = [0.0; 3];
+        plastic.scheme = TransferScheme::Apic;
+        plastic.walls = Walls::open();
+        let body = PlasticBody::new(geometry.clone(), material, particles, plastic);
+        let flow = Flow3D::new(geometry, config.fluid)?;
+        Ok(Self::assemble(
+            body,
+            flow,
+            config,
+            effective_gravity,
+            drag_coefficient,
+            relaxation_time,
+        ))
+    }
+
+    /// The plastic body.
+    pub fn plastic_body(&self) -> &PlasticBody {
+        &self.body
+    }
+}
+
+impl Coupling<FractureBody> {
+    /// Assembles a scalar-damage body on `geometry` and a flow on the same
+    /// lattice.
+    ///
+    /// The damaging solver is built with zero gravity, APIC transfer and open
+    /// walls: the coupling supplies the reduced gravity itself so buoyancy
+    /// enters exactly once, as for the elastic body.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid step or radius, a body with non-positive density, and
+    /// a fluid configuration the flow solver refuses.
+    pub fn damage(
+        geometry: Grid3D,
+        material: NeoHookean,
+        particles: Vec<Particle>,
+        params: FractureParams,
+        mut fracture: FractureConfig,
+        config: CouplingConfig,
+    ) -> Result<Self, CouplingError> {
+        let (effective_gravity, drag_coefficient, relaxation_time) =
+            coupling_setup(&particles, &config)?;
+        fracture.gravity = [0.0; 3];
+        fracture.scheme = TransferScheme::Apic;
+        fracture.walls = Walls::open();
+        let body = FractureBody::new(geometry.clone(), material, particles, params, fracture);
+        let flow = Flow3D::new(geometry, config.fluid)?;
+        Ok(Self::assemble(
+            body,
+            flow,
+            config,
+            effective_gravity,
+            drag_coefficient,
+            relaxation_time,
+        ))
+    }
+
+    /// The damaging body.
+    pub fn damage_body(&self) -> &FractureBody {
+        &self.body
+    }
+}
+
+impl<B: CoupledBody> Coupling<B> {
+    fn assemble(
+        body: B,
+        flow: Flow3D,
+        config: CouplingConfig,
+        effective_gravity: [f64; 3],
+        drag_coefficient: f64,
+        relaxation_time: f64,
+    ) -> Self {
+        Self {
+            body,
             flow,
             config,
             effective_gravity,
@@ -308,17 +597,22 @@ impl Coupling {
             steps: 0,
             worst_ledger_relative: 0.0,
             worst_divergence: 0.0,
-        })
+        }
     }
 
     /// The body.
-    pub fn mpm(&self) -> &Mpm {
-        &self.mpm
+    pub fn body(&self) -> &B {
+        &self.body
     }
 
     /// Mutable body access, for initial conditions.
-    pub fn mpm_mut(&mut self) -> &mut Mpm {
-        &mut self.mpm
+    pub fn body_mut(&mut self) -> &mut B {
+        &mut self.body
+    }
+
+    /// The body's material points.
+    pub fn particles(&self) -> &[Particle] {
+        self.body.body_particles()
     }
 
     /// The fluid.
@@ -343,19 +637,33 @@ impl Coupling {
 
     /// Body mass (kg).
     pub fn mass(&self) -> f64 {
-        self.mpm.mass()
+        Kahan::sum_of(
+            self.body
+                .body_particles()
+                .iter()
+                .map(|particle| particle.mass),
+        )
     }
 
     /// Body momentum (kg·m/s).
     pub fn momentum(&self) -> [f64; 3] {
-        self.mpm.momentum()
+        let mut momentum = [0.0; 3];
+        for (axis, value) in momentum.iter_mut().enumerate() {
+            *value = Kahan::sum_of(
+                self.body
+                    .body_particles()
+                    .iter()
+                    .map(|particle| particle.mass * particle.velocity[axis]),
+            );
+        }
+        momentum
     }
 
     /// Centre of mass (m).
     pub fn centroid(&self) -> [f64; 3] {
         let mut centre = [0.0; 3];
         let mut mass = 0.0;
-        for particle in self.mpm.particles() {
+        for particle in self.body.body_particles() {
             mass += particle.mass;
             for (component, position) in centre.iter_mut().zip(particle.position) {
                 *component += particle.mass * position;
@@ -394,13 +702,22 @@ impl Coupling {
         self.worst_ledger_relative
     }
 
+    /// Kinetic, stored elastic and gravitational energy of the body (J).
+    ///
+    /// The body runs with zero gravity, so the reduced gravity the coupling
+    /// applies does not appear here; this is the energy the elastic, plastic
+    /// or damaging solver reports.
+    pub fn total_energy(&self) -> f64 {
+        self.body.total_energy()
+    }
+
     /// Advances the pair by one step.
     ///
     /// # Errors
     ///
-    /// Propagates an MPM or flow failure.
-    pub fn step(&mut self) -> Result<CouplingStep, CouplingError> {
-        self.mpm.prime()?;
+    /// Propagates a body or flow failure.
+    pub fn step(&mut self) -> Result<CouplingStep<B::Report>, CouplingError> {
+        self.body.prime()?;
         let dt = self.config.dt;
         let gravity = self.effective_gravity;
         let tau = self.relaxation_time;
@@ -411,8 +728,8 @@ impl Coupling {
 
         let mut body_gain = [0.0; 3];
         let mut max_strain_rate: f64 = 0.0;
-        let mut reactions = Vec::with_capacity(self.mpm.particles().len());
-        for particle in self.mpm.particles_mut() {
+        let mut reactions = Vec::with_capacity(self.body.body_particles().len());
+        for particle in self.body.body_particles_mut() {
             let fluid = self.flow.velocity_at(particle.position);
             let relative = [
                 particle.velocity[0] - fluid[0],
@@ -450,7 +767,7 @@ impl Coupling {
         }
         debug_assert!((total_mass - self.mass()).abs() <= f64::EPSILON * total_mass.max(1.0));
 
-        let mpm_report = self.mpm.step()?;
+        let body_report = self.body.step()?;
 
         let fluid_before = self.flow.momentum();
         for (position, impulse) in &reactions {
@@ -483,15 +800,15 @@ impl Coupling {
         self.worst_ledger_relative = self.worst_ledger_relative.max(ledger_relative);
         self.worst_divergence = self.worst_divergence.max(flow_step.max_divergence);
         let max_particle_speed = self
-            .mpm
-            .particles()
+            .body
+            .body_particles()
             .iter()
             .map(|particle| norm(particle.velocity))
             .fold(0.0_f64, f64::max);
         Ok(CouplingStep {
             step: self.steps,
             time: self.time,
-            body_momentum: self.mpm.momentum(),
+            body_momentum: self.momentum(),
             body_coupling_gain: body_gain,
             fluid_momentum: fluid_after,
             fluid_gain,
@@ -502,42 +819,7 @@ impl Coupling {
             pressure_iterations: flow_step.pressure_iterations,
             max_particle_speed,
             max_strain_rate,
-            mpm: mpm_report,
-        })
-    }
-
-    /// Runs `steps` steps and returns the run summary.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the first step failure.
-    pub fn run(&mut self, steps: usize) -> Result<CouplingRun, CouplingError> {
-        let preview = self.mpm.run(0)?;
-        let mut last = CouplingStep {
-            step: self.steps,
-            time: self.time,
-            body_momentum: self.mpm.momentum(),
-            body_coupling_gain: [0.0; 3],
-            fluid_momentum: self.flow.momentum(),
-            fluid_gain: [0.0; 3],
-            boundary_flux: [0.0; 3],
-            ledger_residual: [0.0; 3],
-            ledger_relative: 0.0,
-            max_divergence: self.flow.max_divergence(),
-            pressure_iterations: 0,
-            max_particle_speed: 0.0,
-            max_strain_rate: 0.0,
-            mpm: preview,
-        };
-        for _ in 0..steps {
-            last = self.step()?;
-        }
-        Ok(CouplingRun {
-            steps: self.steps,
-            time: self.time,
-            last,
-            worst_ledger_relative: self.worst_ledger_relative,
-            worst_divergence: self.worst_divergence,
+            body: body_report,
         })
     }
 }
@@ -545,8 +827,10 @@ impl Coupling {
 #[cfg(test)]
 mod tests {
     use super::{Coupling, CouplingConfig, DragModel};
+    use crate::damage::{FractureConfig, FractureParams};
     use crate::material::NeoHookean;
     use crate::particle::block;
+    use crate::plasticity::{J2Plasticity, PlasticConfig};
     use physis_discir::Grid3D;
 
     fn small_pair(density: f64) -> Coupling {
@@ -570,5 +854,56 @@ mod tests {
         let mut coupling = small_pair(2000.0);
         let step = coupling.step().unwrap();
         assert!(step.ledger_relative < 1.0e-10, "{step:?}");
+    }
+
+    #[test]
+    fn plastic_body_one_step_closes_the_momentum_ledger() {
+        let density = 2000.0;
+        let geometry = Grid3D::cube(1.0, 8).unwrap();
+        let elastic = NeoHookean::from_youngs(1.0e6, 0.3, density).unwrap();
+        let particles = block([0.48, 0.48, 0.48], [0.52, 0.52, 0.52], 0.01, density).unwrap();
+        let material = J2Plasticity::new(elastic, 1000.0, 0.0).unwrap();
+        let config = CouplingConfig::new(1.0e-3, 1000.0, 0.5, 1.0e-3)
+            .with_gravity([0.0, 0.0, -9.81])
+            .with_drag(DragModel::Stokes);
+        let mut coupling = Coupling::plastic(
+            geometry,
+            material,
+            particles,
+            PlasticConfig::new(1.0e-3),
+            config,
+        )
+        .unwrap();
+        let step = coupling.step().unwrap();
+        assert!(step.ledger_relative < 1.0e-10, "{step:?}");
+        assert_eq!(step.body.step, 1);
+        assert_eq!(coupling.plastic_body().report().step, 1);
+        assert!((coupling.effective_gravity()[2] + 4.905).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn damage_body_one_step_closes_the_momentum_ledger() {
+        let density = 2000.0;
+        let geometry = Grid3D::cube(1.0, 8).unwrap();
+        let material = NeoHookean::from_youngs(1.0e6, 0.3, density).unwrap();
+        let particles = block([0.48, 0.48, 0.48], [0.52, 0.52, 0.52], 0.01, density).unwrap();
+        let params = FractureParams::new(200.0, 1.6, 0.01, 1.0e6).unwrap();
+        let config = CouplingConfig::new(1.0e-3, 1000.0, 0.5, 1.0e-3)
+            .with_gravity([0.0, 0.0, -9.81])
+            .with_drag(DragModel::Stokes);
+        let mut coupling = Coupling::damage(
+            geometry,
+            material,
+            particles,
+            params,
+            FractureConfig::new(1.0e-3),
+            config,
+        )
+        .unwrap();
+        let step = coupling.step().unwrap();
+        assert!(step.ledger_relative < 1.0e-10, "{step:?}");
+        assert_eq!(step.body.step, 1);
+        assert_eq!(coupling.damage_body().report().step, 1);
+        assert!((coupling.effective_gravity()[2] + 4.905).abs() < 1.0e-12);
     }
 }

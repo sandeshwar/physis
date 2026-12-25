@@ -679,8 +679,8 @@ velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
 smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
 domain and one `solve` block.
 
-A `fluid` body property couples an elastic `SoftBody` two-way to a 3D
-incompressible flow:
+A `fluid` body property couples a `SoftBody` two-way to a 3D incompressible
+flow, whether the body is elastic, J2 plastic or damaging:
 
 ```phys
 material Water {
@@ -703,7 +703,9 @@ radius `a = (3V/4π)^(1/3)` used by the Stokes / Schiller–Naumann drag closure
 The solve needs a `Volume3D` domain: the body's particles exchange momentum
 with the flow on the same 3D grid, and the report names the fluid, the
 effective radius, the terminal velocity and the Reynolds number. Fluid coupling
-is not supported for a body with J2 plasticity or scalar damage.
+combines with either inelastic model: the exchange drives the plastic or
+damaging body's own solver, and the report carries both the coupling and
+inelastic figures.
 
 The inelastic model is also selected by body properties:
 
@@ -718,7 +720,8 @@ The inelastic model is also selected by body properties:
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
 
-J2 plasticity and scalar damage cannot both be declared on one body yet.
+J2 plasticity and scalar damage cannot both be declared on one body yet:
+`physis-mpm` has no combined plastic-damage solver.
 
 ```phys
 body Bar : SoftBody<Steel> {
@@ -1071,10 +1074,10 @@ cover.
   declared `gravity` (or `vel`); optional `yield_stress`/`hardening` or
   `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
   and `grip_velocity` pulls the end layers apart. Declaring `fluid: <material>`
-  on an elastic `SoftBody` couples it two-way to a 3D incompressible flow on
-  the same grid. The run reports the particle count, centre-of-mass height and
-  velocity, mass drift, and the plasticity, damage or fluid-coupling figures
-  with `backend: cpu (mpm)`.
+  on any `SoftBody` couples it two-way to a 3D incompressible flow on the same
+  grid, including bodies with J2 plasticity or scalar damage. The run reports
+  the particle count, centre-of-mass height and velocity, mass drift, and the
+  plasticity, damage or fluid-coupling figures with `backend: cpu (mpm)`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a 2D device momentum
   predictor, a double-single

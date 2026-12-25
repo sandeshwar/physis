@@ -546,7 +546,7 @@ impl FractureBody {
         Ok(last)
     }
 
-    fn prime(&mut self) -> Result<(), FractureError> {
+    pub(crate) fn prime(&mut self) -> Result<(), FractureError> {
         if self.primed {
             return Ok(());
         }
