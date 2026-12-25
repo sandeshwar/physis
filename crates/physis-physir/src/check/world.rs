@@ -58,6 +58,9 @@ pub(crate) struct World {
     pub(crate) populations: BTreeSet<String>,
     /// Declared laws.
     pub(crate) laws: BTreeSet<String>,
+    /// The law declarations themselves, for cross-checking couples against
+    /// their conservation claims.
+    pub(crate) law_decls: Vec<Law>,
     /// Declared reactions.
     pub(crate) reactions: BTreeSet<String>,
     /// Declared species names, including those without a formula.
@@ -83,6 +86,7 @@ impl World {
             bodies: BTreeSet::new(),
             populations: BTreeSet::new(),
             laws: BTreeSet::new(),
+            law_decls: Vec::new(),
             reactions: BTreeSet::new(),
             declared_species: BTreeSet::new(),
             species: builtin_species(),
@@ -115,6 +119,7 @@ impl World {
                 }
                 Item::Law(law) => {
                     world.laws.insert(law.name.clone());
+                    world.law_decls.push(law.clone());
                 }
                 Item::Reaction(reaction) => {
                     world.reactions.insert(reaction.name.clone());

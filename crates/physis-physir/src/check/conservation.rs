@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::Law;
 
-use crate::calculus::{Equation, Term, TermKind};
+use crate::calculus::{Equation, Scope, Term, TermKind};
 use crate::check::balance::divergences;
 use crate::check::world::{error, warning};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -57,8 +57,68 @@ struct Boundary {
     symbols: BTreeSet<String>,
 }
 
+/// One conserved flux a law declares, with the symbols its divergence uses.
+#[derive(Debug, Clone)]
+pub(crate) struct ConservedFlux {
+    /// The conserved quantity, such as `energy` or `momentum`.
+    pub(crate) quantity: String,
+    /// The canonical flux dimension of the quantity.
+    pub(crate) dimension: Dimension,
+    /// Symbols referenced by the matching divergence flux, when the flux is
+    /// written along with the divergence.
+    pub(crate) symbols: BTreeSet<String>,
+}
+
+/// Every constructed flux a law's `conserves` clauses declare: the canonical
+/// flux dimension of each conserved quantity and the symbols of any matching
+/// divergence in the law. Empty when the law has no `conserves` clause or its
+/// body does not translate.
+pub(crate) fn conserved_fluxes(scope: &Scope, law: &Law) -> Vec<ConservedFlux> {
+    if law.conserves.is_empty() {
+        return Vec::new();
+    }
+    let equations = match scope.for_law(law).translate_law(law) {
+        Ok(equations) => equations,
+        Err(_) => return Vec::new(),
+    };
+    let mut fluxes = Vec::new();
+    for quantity in &law.conserves {
+        let Some((_, flux)) = canonical_dimensions(quantity) else {
+            continue;
+        };
+        let mut symbols = BTreeSet::new();
+        for equation in &equations {
+            collect_divergence_flux_symbols(&equation.lhs, flux, &mut symbols);
+            collect_divergence_flux_symbols(&equation.rhs, flux, &mut symbols);
+        }
+        fluxes.push(ConservedFlux {
+            quantity: quantity.clone(),
+            dimension: flux,
+            symbols,
+        });
+    }
+    fluxes
+}
+
+/// Collects the symbols of every divergence whose flux carries `flux`.
+fn collect_divergence_flux_symbols(term: &Term, flux: Dimension, out: &mut BTreeSet<String>) {
+    match term.kind() {
+        TermKind::Divergence(inner) => {
+            if flux_dimension(term) == flux {
+                out.extend(term_symbols(inner));
+            }
+            collect_divergence_flux_symbols(inner, flux, out);
+        }
+        _ => {
+            for child in term.kind().children() {
+                collect_divergence_flux_symbols(child, flux, out);
+            }
+        }
+    }
+}
+
 /// Scope builtins that are not constitutive flux symbols.
-const BUILTIN_SYMBOLS: [&str; 4] = ["I", "g", "n_out", "x"];
+pub(crate) const BUILTIN_SYMBOLS: [&str; 4] = ["I", "g", "n_out", "x"];
 
 /// Checks every `conserves` clause of a law against its translated equations.
 pub(crate) fn check_conservation(
@@ -307,7 +367,7 @@ fn collect_boundaries(term: &Term, out: &mut Vec<Boundary>) {
 }
 
 /// Every symbol referenced by `term`.
-fn term_symbols(term: &Term) -> BTreeSet<String> {
+pub(crate) fn term_symbols(term: &Term) -> BTreeSet<String> {
     let mut symbols = BTreeSet::new();
     collect_symbols(term, &mut symbols);
     symbols

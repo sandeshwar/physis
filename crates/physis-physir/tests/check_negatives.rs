@@ -789,6 +789,116 @@ couple Bad on S = ∂(A ∩ B) {
 }
 
 #[test]
+fn a_couple_flux_with_the_wrong_conserved_quantity_dimension_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+field v : Vector<m/s> @Edge over A
+field v_s : Vector<m/s> @Edge over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.rho0 * v · n_out)|_S == (-Steel.rho * v_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxMismatch { quantity, .. } if quantity == "energy"
+        ) && diagnostic.diagnostic.message.contains("boundary flux")),
+        "expected a conserved-flux dimension mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_with_the_wrong_constitutive_symbol_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (-Water.k * ∇T_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxSymbolMismatch { quantity, law, .. }
+                if quantity == "energy" && law == "Solid"
+        ) && diagnostic.diagnostic.message.contains("Water.k")),
+        "expected a conserved-flux symbol mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_using_a_different_named_flux_symbol_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field e : Scalar<J/m³> @Cell over A = 1<J/m³>
+field e_s : Scalar<J/m³> @Cell over B = 1<J/m³>
+field J : Flux<W/m²> @Face over A = 1<W/m²>
+field q : Flux<W/m²> @Face over A = 1<W/m²>
+field q_s : Flux<W/m²> @Face over B = 1<W/m²>
+law Left over A conserves energy { ∂e/∂t == ∇ · J }
+law Right over B conserves energy { ∂e_s/∂t == ∇ · q_s }
+couple Bad on S = ∂(A ∩ B) {
+    (q · n_out)|_S == (q_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxSymbolMismatch { quantity, expected, found, .. }
+                if quantity == "energy" && expected == "J" && found == "q"
+        )),
+        "expected a named flux symbol mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_matching_the_conserved_law_checks_clean() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Good on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇T_s · n_out)|_S
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
 fn an_unknown_material_is_an_undefined_reference() {
     let source = r#"
 domain Tank : Volume3D<m>

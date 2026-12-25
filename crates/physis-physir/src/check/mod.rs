@@ -190,6 +190,30 @@ pub enum DiagnosticKind {
         /// Right-hand form.
         right: Form,
     },
+    /// A flux-continuity couple's boundary flux dimension does not match the
+    /// conserved flux the adjacency law declares with `conserves`.
+    CoupleFluxMismatch {
+        /// The conserved quantity.
+        quantity: String,
+        /// The law that declares the conserved flux.
+        law: String,
+        /// The conserved flux dimension the law declares.
+        expected: Dimension,
+        /// The boundary flux dimension found in the couple.
+        found: Dimension,
+    },
+    /// A flux-continuity couple's boundary flux uses symbols that do not match
+    /// the divergence flux of the conservation law on that side.
+    CoupleFluxSymbolMismatch {
+        /// The conserved quantity.
+        quantity: String,
+        /// The law that declares the conserved flux.
+        law: String,
+        /// The symbols the law's divergence uses for the flux.
+        expected: String,
+        /// The symbols found in the couple's boundary flux.
+        found: String,
+    },
     /// A traction binding does not carry force per area.
     CoupleTractionMismatch {
         /// The dimension a traction must have (`Pa`).
