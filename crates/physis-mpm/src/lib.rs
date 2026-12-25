@@ -53,6 +53,7 @@ pub mod mat3;
 pub mod material;
 pub mod particle;
 pub mod plasticity;
+pub mod resample;
 pub mod solver;
 pub mod sum;
 pub mod transfer;
@@ -63,6 +64,10 @@ pub use mat3::Mat3;
 pub use material::{MaterialError, NeoHookean};
 pub use particle::{BodyError, Particle, block};
 pub use plasticity::{J2Plasticity, PlasticBody, PlasticConfig, PlasticState};
+pub use resample::{
+    ResampleConfig, ResampleError, ResampleReport, ResampledMpm, ResampledStep, max_extent,
+    max_stretch, resample,
+};
 pub use solver::{Mpm, MpmConfig, StepError, StepReport};
 pub use sum::{ExactSum, Kahan};
 pub use transfer::{STENCIL, ScatterAudit, Stencil, TransferScheme, gather, scatter, stencil};
