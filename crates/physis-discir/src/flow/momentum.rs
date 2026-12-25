@@ -19,11 +19,34 @@ use crate::grid::{Bc, Bounds, Grid2D};
 
 use super::{FlowBc, FlowBounds};
 
-/// Cell-centred boundary conditions: a no-slip wall becomes a zero-gradient
-/// (mirror) cell ghost, a periodic side wraps.
+/// Cell-centred boundary conditions for advected scalars: a no-slip wall, an
+/// inlet or an outlet becomes a zero-gradient cell ghost, a periodic side wraps.
 pub(crate) fn cell_bounds(bounds: FlowBounds) -> Bounds {
     let map = |side: FlowBc| match side {
         FlowBc::NoSlip | FlowBc::Inflow | FlowBc::Outflow => Bc::Neumann,
+        FlowBc::Periodic => Bc::Periodic,
+    };
+    Bounds {
+        left: map(bounds.left),
+        right: map(bounds.right),
+        bottom: map(bounds.bottom),
+        top: map(bounds.top),
+    }
+}
+
+/// Cell-centred boundary conditions for the pressure potential.
+///
+/// No-slip walls and prescribed-velocity inlets are homogeneous Neumann
+/// boundaries, where the pressure correction leaves the velocity alone. An
+/// outlet is a homogeneous Dirichlet (pressure outlet): the pressure gradient
+/// on that face is then free to adjust the outlet flux so the projection can
+/// conserve mass. Without it the Poisson problem is singular on an open
+/// domain and the projected velocity retains a uniform divergence equal to the
+/// net flux imbalance.
+pub(crate) fn pressure_bounds(bounds: FlowBounds) -> Bounds {
+    let map = |side: FlowBc| match side {
+        FlowBc::NoSlip | FlowBc::Inflow => Bc::Neumann,
+        FlowBc::Outflow => Bc::Dirichlet(0.0),
         FlowBc::Periodic => Bc::Periodic,
     };
     Bounds {
