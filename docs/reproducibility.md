@@ -58,24 +58,26 @@ sub-second stage timings; `date` is the fallback) besides the Rust toolchain.
 
 ## Measured run
 
-This run was made on 2026-12-23 from commit `b639db4` (`physis-reprodoc`), the
-merge that serialises the FFI host rebuilds.
+This run was made on 2026-12-25 from commit `64bc4f2` (`Merge refnum: 2D
+reference numbers after TVD advection`), the first tree after the TVD
+second-order advection merge in which the 2D reference numbers, the documented
+report blocks and the benchmark baselines agree with the binary.
 
 | Item | Value |
 | --- | --- |
 | Host | Apple M4 Max, Darwin 27.3.0 arm64 (macOS) |
 | Toolchain | `rustc 1.95.0 (59807616e 2026-04-14)`, `cargo 1.95.0 (f2d3ce0bd 2026-03-21)` |
-| Copied tree | 232 files, 2836 KiB |
-| Wall clock | **531.39 s** (8 min 51 s) |
-| Peak disk | **1240 MiB** (copy plus cold target directory) |
-| Final disk | 1240 MiB |
-| Stages | 27 |
+| Copied tree | 348 files, 5392 KiB |
+| Wall clock | **1222.55 s** (20 min 23 s) |
+| Peak disk | **1951 MiB** (copy plus cold target directory) |
+| Final disk | 1951 MiB |
+| Stages | 28 |
 | Warnings | none |
 | Skipped optional stages | none on this machine |
-| Tests | 538 passed (514 library/integration + 24 doctests), 0 failed, 0 ignored |
+| Tests | 805 passed (771 library/integration + 34 doctests), 0 failed, 0 ignored |
 
 The test stage dominates the wall clock; the copies, checks, and host examples
-are seconds each. The cold compile itself is 10.64 s on this machine, so the
+are seconds each. The cold compile itself is 12.11 s on this machine, so the
 run is a real from-scratch build rather than an incremental one.
 
 The test command is the documented `cargo test --workspace --locked` at
@@ -90,39 +92,42 @@ are described below.
 
 | Stage | Seconds |
 | --- | ---: |
-| copy worktree (no `.git`, no `target`) | 0.11 |
-| `cargo build --workspace --locked` | 10.64 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 8.29 |
-| `cargo fmt --all --check` | 0.30 |
-| `cargo test --workspace --locked` (default parallelism) | 370.76 |
-| README: `cargo run -p physis-cli -- check` (hot sphere) | 0.55 |
+| copy worktree (no `.git`, no `target`) | 0.24 |
+| `cargo build --workspace --locked` | 12.11 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 8.84 |
+| `cargo fmt --all --check` | 0.52 |
+| `cargo test --workspace --locked` (default parallelism) | 1027.38 |
+| README: `cargo run -p physis-cli -- check` (hot sphere) | 0.71 |
 | quickstart: `cargo build -p physis-cli` | 0.07 |
-| quickstart: `physis check hot_sphere_2d.phys` | 0.25 |
+| quickstart: `physis check hot_sphere_2d.phys` | 0.29 |
 | quickstart: `physis check tissue_oxygen_2d.phys` | 0.01 |
 | quickstart: `physis check capillary_o2.phys` | 0.01 |
 | README: `physis fmt hot_sphere_2d.phys` | 0.01 |
 | quickstart: check the formatted module | 0.01 |
-| quickstart: hot-sphere CPU run | 8.24 |
-| examples: reaction CPU run (`cargo run`) | 4.10 |
-| quickstart: reaction `--backend gpu` small-grid host note | 3.96 |
+| quickstart: hot-sphere CPU run | 9.14 |
+| examples: reaction CPU run (`cargo run`) | 5.37 |
+| quickstart: reaction `--backend gpu` small-grid host note | 5.04 |
 | quickstart: hot-sphere `--steps 1` | 0.05 |
-| quickstart: hot-sphere `--grid 48` | 1.67 |
+| quickstart: hot-sphere `--grid 48` | 1.79 |
 | quickstart: hot-sphere `--json --steps 1` | 0.05 |
 | quickstart: check `minimal.phys` | 0.01 |
 | quickstart: `fmt minimal.phys` | 0.01 |
 | examples: `capillary_o2.phys` is not lowered (exit 2) | 0.01 |
-| quickstart: hot-sphere `--backend gpu` (adapter present) | 0.08 |
+| quickstart: hot-sphere `--backend gpu` (adapter present) | 0.17 |
+| quickstart: 3D hot-sphere `--backend gpu` (adapter present) | 0.66 |
 | examples/embed: `cargo build -p physis-ffi` | 0.05 |
-| examples/embed: `cc check.c` | 0.09 |
-| examples/embed: run the C host | 0.08 |
-| bindings: `python3 -m physis` hot sphere | 17.63 |
-| `cargo run -p xtask -- bench --check` | 103.69 |
+| examples/embed: `cc check.c` | 0.10 |
+| examples/embed: run the C host | 0.32 |
+| bindings: `python3 -m physis` hot sphere | 18.30 |
+| `cargo run -p xtask -- bench --check` | 130.79 |
 
-The previous measured run, on `7961e19`, took 713.83 s with the same stage
-list; the difference is almost entirely the test stage (552.22 s serial versus
-370.76 s parallel). The GPU command is short because the script passes
-`--steps 1`; the adapter check and the coupled-run fallback note are what it
-verifies. The full thermal CPU run is the 8.24 s documented one.
+The previous measured run, on `b639db4`, took 531.39 s with 27 stages; the
+difference is almost entirely the test stage (370.76 s then versus 1027.38 s
+now) as the suite grew to cover the 3D coupled, MPM, cavity and
+natural-convection paths. The GPU commands are short because the script passes
+`--steps 1`; the 2D stage checks the adapter and the coupled-run fallback note,
+and the 3D stage checks that the thermal step runs on the device. The full
+thermal CPU run is the 9.14 s documented one.
 
 The reaction GPU route is measured separately at 256² in release, since the
 stage table only exercises the 31×31 host path. With `--grid 256` the device
@@ -148,9 +153,10 @@ agree to `1.5e-8` relative. That pair is not a fresh-build stage.
 - The Python host prints the same grid and drift numbers as the CLI.
 - `xtask bench --check` reports every CPU metric inside its band.
 
-In this debug build `xtask` deliberately skips `gpu_f32_throughput` with
-"timing needs an optimised build"; the other six metrics are checked. CI runs
-the same check from a release build, where the GPU metric is measured too.
+In this debug build `xtask` deliberately skips `gpu_f32_throughput` and
+`tau_leap_speedup` because they need an optimised build; the other ten metrics
+are checked. CI runs the same check from a release build, where the throughput
+metrics are measured too.
 
 ## Requirements
 
@@ -228,11 +234,13 @@ Without an adapter:
   `warning:` lines; an incremental build would not have changed that here.
 - **Test counts reconciled.** The README once said `cargo test --workspace`
   passes 407 tests. The first clean run measured **530** on `7961e19` (506
-  library/integration plus 24 doctests); the tree has since gained eight
-  `physis-gpu` transport tests. The current figure is **538** (514
-  library/integration plus 24 doctests, 0 failed, 0 ignored), which this run
-  reproduces from the clean copy and which the README now pins. The 530 figure
-  is historical, not the current count.
+  library/integration plus 24 doctests). The 3D wave has since added the
+  coupled 3D, MPM, Rayleigh–Bénard, high-Re cavity, natural-convection and TVD
+  flux tests: the current figure is **805** (771 library/integration plus 34
+  doctests, 0 failed, 0 ignored), which this run reproduces from the clean
+  copy. The 530 and 538 figures are historical, not the current count; README,
+  `docs/architecture.md` and `docs/claims-audit.md` still pin the pre-TVD
+  count of 767 and need refreshing to 805.
 - **A target-path assumption.** The quickstart shows `./target/debug/physis`.
   That is correct for the default target directory but not when
   `CARGO_TARGET_DIR` is relocated, as this script does; the script therefore
