@@ -60,6 +60,9 @@ use crate::flux::AdvectionScheme;
 use crate::grid3d::{Grid3D, Region3D};
 use crate::material::Material;
 
+/// Cell index `(i, j, k)` on a 3D grid.
+type CellIndex = (isize, isize, isize);
+
 #[path = "flow3d_body.rs"]
 mod body;
 
@@ -2153,7 +2156,7 @@ mod brinkman3d {
 
 /// Momentum operators on the staggered 3D (MAC) grid.
 mod momentum3d {
-    use super::{FlowBc3D, FlowBounds3D};
+    use super::{CellIndex, FlowBc3D, FlowBounds3D};
     use crate::field3d::{FaceVector3D, Scalar3D};
     use crate::flux::AdvectionScheme;
     use crate::grid::Bc;
@@ -2628,8 +2631,8 @@ mod momentum3d {
                 for i in 0..=nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = u_at(u, grid, walls, ii, jj, kk);
-                    let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::X);
-                    fx.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
+                    let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::X);
+                    fx.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
                 }
             }
         }
@@ -2638,8 +2641,8 @@ mod momentum3d {
                 for i in 0..nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = v_at(v, grid, walls, ii, jj, kk);
-                    let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::Y);
-                    fy.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
+                    let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::Y);
+                    fy.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
                 }
             }
         }
@@ -2648,8 +2651,8 @@ mod momentum3d {
                 for i in 0..nx {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = w_at(w, grid, walls, ii, jj, kk);
-                    let (near, far) = upwind_cells(ii, jj, kk, speed, Axis3::Z);
-                    fz.set(i, j, k, [-speed * face_value(phi, near, far, scheme)]);
+                    let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::Z);
+                    fz.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
                 }
             }
         }
@@ -2681,7 +2684,7 @@ mod momentum3d {
         }
     }
 
-    /// The adjacent and far-upstream cells for face `(i, j, k)`.
+    /// The adjacent, far-upstream and downstream cells for face `(i, j, k)`.
     ///
     /// Face `(i, j, k)` sits on the low side of cell `(i, j, k)` (the grid's
     /// `divergence` differences `F(i+1) - F(i)`), so for a positive speed the
@@ -2693,23 +2696,29 @@ mod momentum3d {
         k: isize,
         speed: f64,
         axis: Axis3,
-    ) -> ((isize, isize, isize), (isize, isize, isize)) {
+    ) -> (CellIndex, CellIndex, CellIndex) {
         let (di, dj, dk) = axis.offset();
         if speed >= 0.0 {
             (
                 (i - di, j - dj, k - dk),
                 (i - 2 * di, j - 2 * dj, k - 2 * dk),
+                (i, j, k),
             )
         } else {
-            ((i, j, k), (i + di, j + dj, k + dk))
+            (
+                (i, j, k),
+                (i + di, j + dj, k + dk),
+                (i - di, j - dj, k - dk),
+            )
         }
     }
 
-    /// Upwind face value from the adjacent and far-upstream cells.
+    /// Upwind face value from the adjacent, far-upstream and downstream cells.
     fn face_value(
         phi: &Scalar3D,
         near: (isize, isize, isize),
         far: (isize, isize, isize),
+        down: (isize, isize, isize),
         scheme: AdvectionScheme,
     ) -> f64 {
         let first = phi.value(near.0, near.1, near.2);
@@ -2718,6 +2727,11 @@ mod momentum3d {
             AdvectionScheme::SecondOrderUpwind => {
                 1.5 * first - 0.5 * phi.value(far.0, far.1, far.2)
             }
+            AdvectionScheme::LimitedSecondOrderUpwind => crate::flux::limited_upwind_face(
+                first,
+                phi.value(far.0, far.1, far.2),
+                phi.value(down.0, down.1, down.2),
+            ),
         }
     }
 

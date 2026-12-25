@@ -531,6 +531,18 @@ fn face_value(
             };
             1.5 * first - 0.5 * sample.value(far.0, far.1, far.2)
         }
+        AdvectionScheme::LimitedSecondOrderUpwind => {
+            let (far, down) = if speed >= 0.0 {
+                ((i - 2 * di, j - 2 * dj, k - 2 * dk), (i, j, k))
+            } else {
+                ((i + di, j + dj, k + dk), (i - di, j - dj, k - dk))
+            };
+            crate::flux::limited_upwind_face(
+                first,
+                sample.value(far.0, far.1, far.2),
+                sample.value(down.0, down.1, down.2),
+            )
+        }
     }
 }
 

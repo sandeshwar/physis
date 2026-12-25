@@ -34,6 +34,18 @@ pub enum AdvectionScheme {
     /// Second-order upwind, `1.5 phi_upstream - 0.5 phi_far_upstream`.
     #[default]
     SecondOrderUpwind,
+    /// Second-order upwind with a monotone (minmod) slope limiter.
+    ///
+    /// The face value is `phi_upstream + 0.5 * minmod(phi_upstream - phi_far,
+    /// phi_down - phi_upstream)`. On a smooth monotone ramp the two
+    /// differences agree and the value is the same second-order upwind
+    /// reconstruction as [`AdvectionScheme::SecondOrderUpwind`]. Across a jump
+    /// the two differences disagree in sign, the slope vanishes and the value
+    /// falls back to first-order upwind, so the reconstructed value never
+    /// leaves the range of the two cells the face separates. The scheme is
+    /// therefore total-variation diminishing (TVD) and cannot create a new
+    /// extremum.
+    LimitedSecondOrderUpwind,
 }
 
 /// Time integration used by [`Scalar2D::advance`].
@@ -486,6 +498,35 @@ enum Axis {
     Y,
 }
 
+/// Monotone (minmod) slope limiter.
+///
+/// Returns `0` when the two slopes disagree in sign — the cell sits on a local
+/// extremum — and otherwise the smaller magnitude, so the limited slope is
+/// never steeper than either one-sided difference.
+#[inline]
+pub(crate) fn minmod(upwind_difference: f64, downwind_difference: f64) -> f64 {
+    if upwind_difference * downwind_difference <= 0.0 {
+        0.0
+    } else if upwind_difference.abs() < downwind_difference.abs() {
+        upwind_difference
+    } else {
+        downwind_difference
+    }
+}
+
+/// TVD-limited second-order upwind face value.
+///
+/// `upstream` and `far` are the two cells behind the face and `downstream` is
+/// the cell ahead of it. The unlimited reconstruction is
+/// `upstream + 0.5 * (upstream - far)`; limiting the slope to
+/// `minmod(upstream - far, downstream - upstream)` keeps the face value inside
+/// the bracket `[min(upstream, downstream), max(upstream, downstream)]`, so the
+/// flux cannot manufacture a new extremum at the face.
+#[inline]
+pub(crate) fn limited_upwind_face(upstream: f64, far: f64, downstream: f64) -> f64 {
+    upstream + 0.5 * minmod(upstream - far, downstream - upstream)
+}
+
 fn face_value(
     sample: &Scalar2D,
     axis: Axis,
@@ -518,6 +559,18 @@ fn face_value(
                 (i + di, j + dj)
             };
             1.5 * first - 0.5 * sample.value(far.0, far.1)
+        }
+        AdvectionScheme::LimitedSecondOrderUpwind => {
+            let (far, down) = if speed >= 0.0 {
+                ((i - 2 * di, j - 2 * dj), (i, j))
+            } else {
+                ((i + di, j + dj), (i - di, j - dj))
+            };
+            limited_upwind_face(
+                first,
+                sample.value(far.0, far.1),
+                sample.value(down.0, down.1),
+            )
         }
     }
 }
@@ -613,5 +666,53 @@ mod tests {
             time: Default::default(),
         };
         assert!(field.advance(&model, 0.01).is_err());
+    }
+
+    #[test]
+    fn limiter_is_inactive_on_a_ramp_and_clamps_across_a_jump() {
+        use super::limited_upwind_face;
+        // Equal one-sided differences: the limiter passes the second-order
+        // slope through unchanged (`up + 0.5 * (up - far)`).
+        assert!((limited_upwind_face(1.0, 0.0, 2.0) - 1.5).abs() < 1e-15);
+        // A jump: the two differences disagree, so the slope vanishes and the
+        // face value is the upstream value.
+        assert_eq!(limited_upwind_face(1.0, 1.0, 0.0), 1.0);
+        // A local extremum on the upstream cell: the slope is clipped to zero
+        // instead of extrapolating past the peak.
+        assert_eq!(limited_upwind_face(2.0, 1.0, 1.5), 2.0);
+    }
+
+    #[test]
+    fn limited_scheme_matches_second_order_on_a_smooth_ramp() {
+        use super::{AdvectionScheme, face_fluxes};
+        let grid = Grid2D::square(1.0, 8).unwrap();
+        let mut field = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| 2.0 * x - 3.0 * y);
+        field.set_bounds(crate::grid::Bounds::periodic());
+        let unlimited = AdvectionDiffusion::uniform(&grid, [0.3, -0.2], 0.0)
+            .with_scheme(AdvectionScheme::SecondOrderUpwind)
+            .with_bounds(crate::grid::Bounds::periodic());
+        let mut limited = unlimited.clone();
+        limited.scheme = AdvectionScheme::LimitedSecondOrderUpwind;
+
+        let a = face_fluxes(&field, &unlimited);
+        let b = face_fluxes(&field, &limited);
+        let mut worst = 0.0f64;
+        // Skip faces whose upwind stencil reads the periodic wrap, where the
+        // ramp jumps rather than continuing linearly.
+        for j in 0..grid.ny() {
+            for i in 2..grid.nx() {
+                worst = worst.max((a.x_at(i, j) - b.x_at(i, j)).abs());
+            }
+        }
+        // The `y` velocity is negative, so its stencil reads `j` and `j + 1`.
+        for j in 1..grid.ny() - 1 {
+            for i in 0..grid.nx() {
+                worst = worst.max((a.y_at(i, j) - b.y_at(i, j)).abs());
+            }
+        }
+        assert!(
+            worst <= 1e-12,
+            "the limiter must be inactive on a linear profile: max flux difference {worst:e}"
+        );
     }
 }

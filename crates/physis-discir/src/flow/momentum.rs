@@ -7,10 +7,12 @@
 //! is the standard second-order finite-volume closure for a Dirichlet value on
 //! the boundary face.
 //!
-//! The nonlinear term reuses the crate's tested upwind reconstruction: the
-//! face velocity is averaged to cell centres, the flux-form
-//! [`Scalar2D::advect_upwind`] operator produces the cell-centred advective
-//! tendency `-div(u φ)`, and that tendency is interpolated back to the faces.
+//! The nonlinear term averages the face velocity to cell centres, applies the
+//! flux-form TVD-limited second-order upwind operator (`-div(u φ)`, the same
+//! limiter as the scalar transport), and interpolates that cell-centred
+//! tendency back to the faces. The limiter reduces to the unlimited second-order
+//! stencil on smooth monotone profiles and falls back to first order across a
+//! jump, so the momentum operator cannot feed a new extremum into the flow.
 
 use crate::field::{FaceVector2D, Scalar2D};
 use crate::grid::{Bc, Bounds, Grid2D};
@@ -217,7 +219,7 @@ pub(crate) fn laplacian_v(v: &Scalar2D, grid: &Grid2D, bounds: FlowBounds) -> Sc
 }
 
 /// Cell-centred `-div(u ⊗ u)` for the two velocity components, using the
-/// existing upwind reconstruction.
+/// TVD-limited second-order upwind reconstruction.
 pub(crate) fn advective_tendency(
     u: &Scalar2D,
     v: &Scalar2D,
@@ -246,9 +248,88 @@ pub(crate) fn advective_tendency(
         y: v.clone(),
     };
     speed.set_bounds(centre);
-    let advect_u = uc.advect_upwind(&speed);
-    let advect_v = vc.advect_upwind(&speed);
+    let advect_u = advect_limited(&uc, &speed);
+    let advect_v = advect_limited(&vc, &speed);
     (advect_u, advect_v)
+}
+
+/// Conservative cell-centred `-div(u phi)` with the TVD-limited second-order
+/// upwind face value.
+///
+/// This is the same flux-divergence operator as
+/// [`crate::field::Scalar2D::advect_upwind`], but the face value comes from
+/// [`crate::flux::limited_upwind_face`]: a second-order reconstruction on
+/// smooth monotone profiles that drops to the upstream cell across a jump. The
+/// momentum face velocity is only ever a blend of adjacent values, so an
+/// unlimited extrapolation here would feed a new extremum back into the
+/// buoyancy-driven flow.
+fn advect_limited(field: &Scalar2D, velocity: &FaceVector2D) -> Scalar2D {
+    let grid = field.grid().clone();
+    let mut sample = field.clone();
+    sample.apply_boundary();
+    let mut speed = velocity.clone();
+    speed.apply_boundary();
+    let mut flux = FaceVector2D {
+        x: Scalar2D::x_face(grid.clone()),
+        y: Scalar2D::y_face(grid.clone()),
+    };
+    for j in 0..grid.ny() {
+        for i in 0..=grid.nx() {
+            let rate = speed.x.value(i as isize, j as isize);
+            let (near, far, down) = if rate >= 0.0 {
+                (
+                    (i as isize - 1, j as isize),
+                    (i as isize - 2, j as isize),
+                    (i as isize, j as isize),
+                )
+            } else {
+                (
+                    (i as isize, j as isize),
+                    (i as isize + 1, j as isize),
+                    (i as isize - 1, j as isize),
+                )
+            };
+            let face = crate::flux::limited_upwind_face(
+                sample.value(near.0, near.1),
+                sample.value(far.0, far.1),
+                sample.value(down.0, down.1),
+            );
+            flux.x.set(i, j, [rate * face]);
+        }
+    }
+    for j in 0..=grid.ny() {
+        for i in 0..grid.nx() {
+            let rate = speed.y.value(i as isize, j as isize);
+            let (near, far, down) = if rate >= 0.0 {
+                (
+                    (i as isize, j as isize - 1),
+                    (i as isize, j as isize - 2),
+                    (i as isize, j as isize),
+                )
+            } else {
+                (
+                    (i as isize, j as isize),
+                    (i as isize, j as isize + 1),
+                    (i as isize, j as isize - 1),
+                )
+            };
+            let face = crate::flux::limited_upwind_face(
+                sample.value(near.0, near.1),
+                sample.value(far.0, far.1),
+                sample.value(down.0, down.1),
+            );
+            flux.y.set(i, j, [rate * face]);
+        }
+    }
+    let mut out = flux.divergence();
+    for j in 0..grid.ny() {
+        for i in 0..grid.nx() {
+            let value = -out.value(i as isize, j as isize);
+            out.set_value(i, j, value);
+        }
+    }
+    out.set_bounds(field.bounds());
+    out
 }
 
 /// Cell value with the boundary wrap (periodic) or clamp (wall) resolved
