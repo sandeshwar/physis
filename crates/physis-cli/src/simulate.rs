@@ -468,9 +468,32 @@ pub struct ReactionOutcome {
     pub stoichiometry_balanced: bool,
 }
 
+/// Which solver engine a 3D spatial reaction run uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpatialEngine {
+    /// Hybrid continuum bridge in the exact solver (threshold 1 molecule).
+    #[default]
+    Exact,
+    /// Every cell stochastic, advanced with stability-bounded tau-leaps.
+    Tau,
+}
+
+impl SpatialEngine {
+    /// The label shown in reports and JSON.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            SpatialEngine::Exact => "exact",
+            SpatialEngine::Tau => "tau-leaping",
+        }
+    }
+}
+
 /// Integer oxygen accounting and profile from a 3D spatial reaction run.
 #[derive(Debug, Clone)]
 pub struct ReactionSpatial3DOutcome {
+    /// Engine that advanced the spatial state.
+    pub engine: SpatialEngine,
     /// Steps advanced before accounting to reach steady state.
     pub warmup_steps: usize,
     /// Substrate molecules in the tissue before the accounting window.
@@ -515,8 +538,23 @@ pub struct ReactionSpatial3DOutcome {
 ///
 /// Returns a message when the solver rejects a step (a malformed `dt`, a grid
 /// mismatch, or a non-positive coefficient).
+#[allow(dead_code)]
 pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String> {
-    execute_with_sink(config, step_cap, &mut NoFrames)
+    execute_with_engine(config, step_cap, SpatialEngine::Exact)
+}
+
+/// Advances the configuration by at most `step_cap` steps with the chosen 3D
+/// spatial reaction engine.
+///
+/// # Errors
+///
+/// Returns a message when the solver rejects a step.
+pub fn execute_with_engine(
+    config: &Config,
+    step_cap: Option<u32>,
+    spatial_engine: SpatialEngine,
+) -> Result<Outcome, String> {
+    execute_with_sink_engine(config, step_cap, &mut NoFrames, spatial_engine)
 }
 
 /// Advances the configuration by at most `step_cap` steps, reporting
@@ -526,10 +564,27 @@ pub fn execute(config: &Config, step_cap: Option<u32>) -> Result<Outcome, String
 ///
 /// Returns a message when the solver rejects a step (a malformed `dt`, a grid
 /// mismatch, or a non-positive coefficient) or the sink rejects a frame.
+#[allow(dead_code)]
 pub fn execute_with_sink(
     config: &Config,
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
+) -> Result<Outcome, String> {
+    execute_with_sink_engine(config, step_cap, sink, SpatialEngine::Exact)
+}
+
+/// Advances the configuration by at most `step_cap` steps with the chosen 3D
+/// spatial reaction engine, reporting intermediate fields to `sink`.
+///
+/// # Errors
+///
+/// Returns a message when the solver rejects a step (a malformed `dt`, a grid
+/// mismatch, or a non-positive coefficient) or the sink rejects a frame.
+pub fn execute_with_sink_engine(
+    config: &Config,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+    spatial_engine: SpatialEngine,
 ) -> Result<Outcome, String> {
     match config {
         Config::Thermal(config) => execute_thermal(config, step_cap, sink),
@@ -537,7 +592,9 @@ pub fn execute_with_sink(
         Config::Flow(config) => execute_flow(config, step_cap, sink),
         Config::Flow3D(config) => execute_flow3d(config, step_cap, sink),
         Config::Reaction(config) => execute_reaction(config, step_cap, sink),
-        Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(config, step_cap, sink),
+        Config::ReactionSpatial3D(config) => {
+            execute_reaction_spatial3d(config, step_cap, sink, spatial_engine)
+        }
         Config::Mpm(config) => execute_mpm(config, step_cap),
     }
 }
@@ -2772,21 +2829,29 @@ where
 
 /// Runs a 3D reaction module on the 3D spatial compartment solver.
 ///
-/// The run uses the solver's continuum hybrid limit (threshold one molecule), so
-/// a steady reaction–diffusion profile is reached without sampling billions of
-/// individual hopping events, while every transfer and reaction is still
-/// materialised as an exact integer molecule move.
+/// In [`SpatialEngine::Exact`] the run uses the solver's continuum hybrid limit
+/// (threshold one molecule), so a steady reaction–diffusion profile is reached
+/// without sampling billions of individual hopping events, while every transfer
+/// and reaction is still materialised as an exact integer molecule move. In
+/// [`SpatialEngine::Tau`] every cell stays stochastic and the state advances
+/// with stability-bounded tau-leaps; the integer ledger is the same.
 fn execute_reaction_spatial3d(
     config: &ReactionSpatial3DConfig,
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
+    engine: SpatialEngine,
 ) -> Result<Outcome, String> {
     const SEED: u64 = 0x5A11;
     let grid = config.grid.clone();
     let volume = grid.cell_volume();
     let species = config.network.species_count();
-    let mut solver = SpatialSsa3::with_threshold(config.network.clone(), grid.clone(), SEED, 1)
-        .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
+    let mut solver = match engine {
+        SpatialEngine::Exact => {
+            SpatialSsa3::with_threshold(config.network.clone(), grid.clone(), SEED, 1)
+        }
+        SpatialEngine::Tau => SpatialSsa3::new(config.network.clone(), grid.clone(), SEED),
+    }
+    .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
     let cells: Vec<_> = (0..grid.cells()).map(|index| grid.cell_of(index)).collect();
     let initial: Vec<u64> = config
         .initial_concentrations
@@ -2821,9 +2886,11 @@ fn execute_reaction_spatial3d(
     let relaxation =
         rate_scale + config.diffusivity * (std::f64::consts::PI / (2.0 * domain_length)).powi(2);
     let warmup_seconds = 2.0 / relaxation;
-    let warmup = solver
-        .run(warmup_seconds, dt)
-        .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
+    let warmup = match engine {
+        SpatialEngine::Exact => solver.run(warmup_seconds, dt),
+        SpatialEngine::Tau => solver.run_tau(warmup_seconds, dt),
+    }
+    .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
     let warmup_steps = warmup.steps.len();
     solver.reset_statistics();
 
@@ -2868,11 +2935,11 @@ fn execute_reaction_spatial3d(
             break;
         }
         let step = dt.min(horizon - time);
-        steps.push(
-            solver
-                .step(step)
-                .map_err(|error| format!("spatial 3D step failed: {error}"))?,
-        );
+        let advanced = match engine {
+            SpatialEngine::Exact => solver.step(step),
+            SpatialEngine::Tau => solver.tau_step(step),
+        };
+        steps.push(advanced.map_err(|error| format!("spatial 3D step failed: {error}"))?);
         time += step;
         let step_count = steps.len();
         if sink.due(step_count) {
@@ -2996,6 +3063,7 @@ fn execute_reaction_spatial3d(
         elapsed: Duration::ZERO,
         reaction: None,
         reaction_spatial3d: Some(ReactionSpatial3DOutcome {
+            engine,
             warmup_steps,
             before,
             after,
@@ -3892,10 +3960,17 @@ impl Report<'_> {
             grid.spacing()
         )?;
         writeln!(f, "backend: {}", outcome.backend)?;
-        writeln!(
-            f,
-            "spatial solver: spatial3d continuum bridge (threshold 1 molecule)"
-        )?;
+        writeln!(f, "spatial engine: {}", spatial.engine.label())?;
+        match spatial.engine {
+            SpatialEngine::Exact => writeln!(
+                f,
+                "spatial solver: spatial3d continuum bridge (threshold 1 molecule)"
+            )?,
+            SpatialEngine::Tau => writeln!(
+                f,
+                "spatial solver: spatial3d tau-leaping (all cells stochastic)"
+            )?,
+        }
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
@@ -5052,6 +5127,10 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 .reaction_spatial3d
                 .as_ref()
                 .expect("a spatial 3D reaction run has oxygen figures");
+            out.push_str(&format!(
+                "  \"spatial_engine\": {},\n",
+                json_string(spatial.engine.label())
+            ));
             out.push_str(&format!("  \"o2_before\": {},\n", spatial.before));
             out.push_str(&format!("  \"o2_after\": {},\n", spatial.after));
             out.push_str(&format!("  \"o2_inflow\": {},\n", spatial.inflow));

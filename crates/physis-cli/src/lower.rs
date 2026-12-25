@@ -2510,8 +2510,8 @@ fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config,
         couple.name, permeability, wall_value
     )];
     notes.push(format!(
-        "spatial solver: 3D compartment SSA on {}x{}x{} cubic cells of {} m, run in its \
-         continuum hybrid limit (threshold 1 molecule) so the integer ledger closes exactly",
+        "spatial solver: 3D compartment SSA on {}x{}x{} cubic cells of {} m; every transfer \
+         and reaction closes the integer ledger exactly",
         counts[0], counts[1], counts[2], cell
     ));
     for reaction_item in reactions {
