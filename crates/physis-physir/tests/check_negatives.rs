@@ -1184,12 +1184,14 @@ body Sphere : RigidBody<Water> {
     shape: Sphere3D(radius: 1<cm>), pos: (0, 0, 0)<m>, vel: (0, 0, 0)<m/s>,
     omega: (0, 0, 0)<rad/s>
 }
+field T : Scalar<K> @Cell over Tank = 300.0<K>
 law Fill(m: Water) over Tank {
     m.rho0 = 1000.0<kg/m³>
     m.rho0 += 1.0<kg/m³>
     m.rho0 -= 1.0<kg/m³>
 }
 couple Interface on S = ∂(Tank ∩ Sphere) {
+    T|_S == 300.0<K>
     Sphere.ext_force = (0, 0, 0)<N>
     Sphere.ext_force += (1, 0, 0)<N>
     Sphere.ext_force -= (1, 0, 0)<N>
