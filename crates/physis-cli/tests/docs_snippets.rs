@@ -4,6 +4,7 @@
 //! directory so the test behaves the same under `cargo test --workspace` and
 //! `cargo test -p physis-cli`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1439,4 +1440,524 @@ fn without_elapsed(text: &str) -> String {
         .filter(|line| !line.starts_with("elapsed:"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Runs the examples with `--json`, parses the output and checks the keys
+/// against the tables in `docs/reference/json.md`.
+#[test]
+fn json_reports_match_the_documented_shape() {
+    let root = workspace_root();
+    let docs = fs::read_to_string(root.join("docs/reference/json.md"))
+        .expect("read docs/reference/json.md");
+
+    let cases: [(&str, &[&str], &[&str]); 8] = [
+        (
+            "thermal",
+            &[
+                "run",
+                "examples/conduction_2d.phys",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "thermal"],
+        ),
+        (
+            "flow",
+            &[
+                "run",
+                "examples/hot_sphere_2d.phys",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "flow"],
+        ),
+        (
+            "thermal 3D",
+            &[
+                "run",
+                "examples/hot_sphere_3d.phys",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "thermal3d"],
+        ),
+        (
+            "flow 3D",
+            &[
+                "run",
+                "examples/hot_sphere_3d.phys",
+                "--grid",
+                "32",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "flow3d"],
+        ),
+        (
+            "reaction",
+            &[
+                "run",
+                "examples/tissue_oxygen_2d.phys",
+                "--grid",
+                "16",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "reaction"],
+        ),
+        (
+            "reaction 3D",
+            &[
+                "run",
+                "examples/tissue_oxygen_3d.phys",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "reaction3d"],
+        ),
+        (
+            "MPM",
+            &[
+                "run",
+                "examples/soft_block_2d.phys",
+                "--steps",
+                "1",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "mpm"],
+        ),
+        (
+            "population",
+            &[
+                "run",
+                "examples/population_growth.phys",
+                "--backend",
+                "cpu",
+                "--json",
+            ],
+            &["common", "population"],
+        ),
+    ];
+
+    for (label, arguments, sections) in cases {
+        check_json_report(&root, label, arguments, sections, &docs);
+    }
+
+    let channel = temp_phys(
+        &root,
+        "channel",
+        r#"domain Channel : Volume2D<m> [box: (0..2, 0..1), adaptive: 1cm..5cm, inflow: 0.1<m/s>]
+
+material Water {
+    rho0: 1000.0<kg/m³>, mu: 10.0<Pa*s>
+}
+
+field v : Vector<m/s> @Edge over Channel = (0.1, 0)<m/s>
+field p : Scalar<Pa> @Cell over Channel = 0<Pa>
+
+law ChannelMomentum(m: Water) over Channel conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+solve ChannelFlow for 30.0<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#,
+    );
+    check_json_report(
+        &root,
+        "channel",
+        &[
+            "run",
+            channel.to_str().expect("utf-8 temp path"),
+            "--steps",
+            "1",
+            "--backend",
+            "cpu",
+            "--json",
+        ],
+        &["common", "channel"],
+        &docs,
+    );
+
+    let surrogate = temp_phys(
+        &root,
+        "surrogate",
+        r#"domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Circle2D(radius: 0.125<m>), pos: (0.5, 0.5)<m>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateConduction for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.8)
+}
+"#,
+    );
+    check_json_report(
+        &root,
+        "surrogate",
+        &[
+            "run",
+            surrogate.to_str().expect("utf-8 temp path"),
+            "--grid",
+            "32",
+            "--steps",
+            "2",
+            "--backend",
+            "cpu",
+            "--json",
+        ],
+        &["common", "thermal", "surrogate"],
+        &docs,
+    );
+}
+
+fn temp_phys(root: &Path, name: &str, source: &str) -> PathBuf {
+    let dir = root.join("target/tmp");
+    fs::create_dir_all(&dir).expect("create target/tmp");
+    let path = dir.join(format!("json-report-{name}-{}.phys", std::process::id()));
+    fs::write(&path, source).expect("write the temporary module");
+    path
+}
+
+fn check_json_report(root: &Path, label: &str, arguments: &[&str], sections: &[&str], docs: &str) {
+    let output = Command::new(EXE)
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{label}: --json run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = parse_json(&stdout).unwrap_or_else(|error| {
+        panic!("{label}: stdout is not valid JSON ({error}):\n{stdout}");
+    });
+    let JsonValue::Object(map) = &value else {
+        panic!("{label}: the JSON report is not an object:\n{stdout}");
+    };
+    let actual: BTreeSet<&str> = map.keys().map(String::as_str).collect();
+
+    let mut required = BTreeSet::new();
+    let mut documented = BTreeSet::new();
+    for section in sections {
+        let (section_required, section_documented) = documented_json_keys(docs, section);
+        required.extend(section_required);
+        documented.extend(section_documented);
+    }
+    for key in &required {
+        assert!(
+            actual.contains(key.as_str()),
+            "{label}: documented field `{key}` is missing from the JSON report:\n{stdout}"
+        );
+    }
+    for key in &actual {
+        assert!(
+            documented.contains(*key),
+            "{label}: JSON field `{key}` is not documented in docs/reference/json.md:\n{stdout}"
+        );
+    }
+}
+
+/// Returns `(required, documented)` for one `json-report-keys` table.
+fn documented_json_keys(docs: &str, section: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let start_marker = format!("<!-- json-report-keys: {section} -->");
+    let end_marker = "<!-- /json-report-keys -->";
+    let start = docs
+        .find(&start_marker)
+        .unwrap_or_else(|| panic!("docs/reference/json.md: missing `{start_marker}`"))
+        + start_marker.len();
+    let end = docs[start..]
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("docs/reference/json.md: unclosed `{section}` table"))
+        + start;
+
+    let mut required = BTreeSet::new();
+    let mut documented = BTreeSet::new();
+    for line in docs[start..end].lines() {
+        let line = line.trim();
+        if !line.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if cells.len() != 4 || cells[0] == "Field" || cells[0].starts_with("---") {
+            continue;
+        }
+        let key = cells[0].trim_matches('`');
+        assert!(
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'),
+            "docs/reference/json.md: bad field cell `{}`",
+            cells[0]
+        );
+        if cells[2] == "always" {
+            required.insert(key.to_owned());
+        }
+        documented.insert(key.to_owned());
+    }
+    assert!(
+        !documented.is_empty(),
+        "docs/reference/json.md: `{section}` documents no fields"
+    );
+    (required, documented)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(std::collections::BTreeMap<String, JsonValue>),
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.value()?;
+    parser.skip_whitespace();
+    if parser.pos != parser.bytes.len() {
+        return Err(format!("trailing input at byte {}", parser.pos));
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), String> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!("expected `{}` at byte {}", byte as char, self.pos))
+        }
+    }
+
+    fn literal(&mut self, expected: &str) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(expected.as_bytes()) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            Err(format!("expected `{expected}` at byte {}", self.pos))
+        }
+    }
+
+    fn value(&mut self) -> Result<JsonValue, String> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => Ok(JsonValue::String(self.string()?)),
+            Some(b't') => {
+                self.literal("true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.literal("false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            Some(b'n') => {
+                self.literal("null")?;
+                Ok(JsonValue::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(other) => Err(format!(
+                "unexpected `{}` at byte {}",
+                other as char, self.pos
+            )),
+            None => Err("unexpected end of input".to_owned()),
+        }
+    }
+
+    fn object(&mut self) -> Result<JsonValue, String> {
+        self.expect(b'{')?;
+        let mut map = std::collections::BTreeMap::new();
+        self.skip_whitespace();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_whitespace();
+            let key = self.string()?;
+            self.skip_whitespace();
+            self.expect(b':')?;
+            let value = self.value()?;
+            map.insert(key, value);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected `,` or `}}` at byte {}", self.pos)),
+            }
+        }
+        Ok(JsonValue::Object(map))
+    }
+
+    fn array(&mut self) -> Result<JsonValue, String> {
+        self.expect(b'[')?;
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(values));
+        }
+        loop {
+            values.push(self.value()?);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected `,` or `]` at byte {}", self.pos)),
+            }
+        }
+        Ok(JsonValue::Array(values))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = Vec::new();
+        loop {
+            let Some(byte) = self.peek() else {
+                return Err("unterminated string".to_owned());
+            };
+            self.pos += 1;
+            match byte {
+                b'"' => {
+                    return String::from_utf8(out).map_err(|error| error.to_string());
+                }
+                b'\\' => {
+                    let Some(escape) = self.peek() else {
+                        return Err("unterminated escape".to_owned());
+                    };
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("short \\u escape".to_owned());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|error| error.to_string())?;
+                            let code =
+                                u32::from_str_radix(hex, 16).map_err(|error| error.to_string())?;
+                            self.pos += 4;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("bad \\u{code:04x} escape"))?;
+                            let mut buffer = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                        }
+                        other => return Err(format!("bad escape `\\{}`", other as char)),
+                    }
+                }
+                byte if byte < 0x20 => {
+                    return Err(format!("control byte in string at byte {}", self.pos - 1));
+                }
+                byte => out.push(byte),
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text =
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|error| error.to_string())?;
+        let value: f64 = text
+            .parse()
+            .map_err(|_| format!("invalid number `{text}` at byte {start}"))?;
+        Ok(JsonValue::Number(value))
+    }
 }

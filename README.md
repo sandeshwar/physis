@@ -436,6 +436,8 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
+- [JSON report reference](docs/reference/json.md): every field of
+  `physis run --json` by solver kind, with units.
 - [Examples](examples/README.md): the nine reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
