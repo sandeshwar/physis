@@ -1,10 +1,11 @@
 //! Agreement tests for the coupled (staggered-velocity) thermal step.
 //!
 //! The GPU step is compared directly with `physis-discir`'s coupled thermal
-//! model: `IncompressibleFlow::thermal_model` (first-order upwind, Heun,
-//! harmonic conductivity, Neumann walls) on the same piecewise-capacity,
-//! piecewise-diffusivity grid with an immersed body. The tests skip cleanly
-//! when no GPU adapter is available.
+//! model: `IncompressibleFlow::thermal_model` (minmod-limited second-order
+//! upwind, Heun, harmonic conductivity, Neumann walls) on the same
+//! piecewise-capacity, piecewise-diffusivity grid with an immersed body, plus a
+//! smooth no-body field. The tests skip cleanly when no GPU adapter is
+//! available.
 
 use physis_discir::flow::{FlowConfig, IncompressibleFlow};
 use physis_discir::{
@@ -144,13 +145,93 @@ fn fixture(nx: u32) -> Fixture {
     }
 }
 
+/// A smooth, body-free field: uniform capacity/diffusivity, a divergence-free
+/// Taylor-Green velocity and a smooth temperature profile.
+fn smooth_fixture(nx: u32) -> Fixture {
+    let grid = Grid2D::square(1.0, nx as usize).expect("cpu grid");
+    let gpu_grid = Grid::new(nx, nx).expect("gpu grid");
+    let nxu = nx as usize;
+    let dx = grid.dx();
+    let dy = grid.dy();
+
+    let capacity = Scalar2D::constant(grid.clone(), Location::Cell, FLUID_CAPACITY);
+    let diffusivity = Scalar2D::constant(grid.clone(), Location::Cell, FLUID_DIFFUSIVITY);
+
+    let mut ux = Scalar2D::x_face(grid.clone());
+    let mut vy = Scalar2D::y_face(grid.clone());
+    let mut vx_flat = vec![0.0; (nxu + 1) * nxu];
+    let mut vy_flat = vec![0.0; nxu * (nxu + 1)];
+    for j in 0..nxu {
+        for i in 0..=nxu {
+            let x = i as f64 * dx;
+            let y = (j as f64 + 0.5) * dy;
+            let value = SPEED * (std::f64::consts::PI * x).sin() * (std::f64::consts::PI * y).cos();
+            ux.set(i, j, [value]);
+            vx_flat[j * (nxu + 1) + i] = value;
+        }
+    }
+    for j in 0..=nxu {
+        for i in 0..nxu {
+            let x = (i as f64 + 0.5) * dx;
+            let y = j as f64 * dy;
+            let value =
+                -SPEED * (std::f64::consts::PI * x).cos() * (std::f64::consts::PI * y).sin();
+            vy.set(i, j, [value]);
+            vy_flat[j * nxu + i] = value;
+        }
+    }
+    let velocity = FaceVector2D { x: ux, y: vy };
+
+    let mut temperature = Scalar2D::cell(grid.clone());
+    let mut temperature_gpu = vec![0.0; gpu_grid.len()];
+    for y in 0..nxu {
+        for x in 0..nxu {
+            let cx = (x as f64 + 0.5) * dx;
+            let cy = (y as f64 + 0.5) * dy;
+            let value = AMBIENT
+                + 40.0 * (std::f64::consts::PI * cx).sin() * (std::f64::consts::PI * cy).sin()
+                + 5.0 * (2.0 * std::f64::consts::PI * cx).cos();
+            temperature.set_value(x, y, value);
+            temperature_gpu[gpu_grid.index(x as u32, y as u32)] = value;
+        }
+    }
+
+    let mut capacity_gpu = vec![0.0; gpu_grid.len()];
+    let mut diffusivity_gpu = vec![0.0; gpu_grid.len()];
+    for y in 0..nxu {
+        for x in 0..nxu {
+            let index = gpu_grid.index(x as u32, y as u32);
+            capacity_gpu[index] = capacity.value(x as isize, y as isize);
+            diffusivity_gpu[index] = diffusivity.value(x as isize, y as isize);
+        }
+    }
+
+    Fixture {
+        grid,
+        gpu_grid,
+        capacity,
+        diffusivity,
+        velocity,
+        temperature,
+        vx_flat,
+        vy_flat,
+        capacity_gpu,
+        diffusivity_gpu,
+        temperature_gpu,
+        body_mask: vec![false; nxu * nxu],
+    }
+}
+
 /// Builds the CPU coupled model through `IncompressibleFlow::thermal_model`.
 fn cpu_model(fixture: &Fixture) -> AdvectionDiffusion {
     let mut flow =
         IncompressibleFlow::new(fixture.grid.clone(), FlowConfig::new(1.0e-6)).expect("flow");
     flow.set_velocity(fixture.velocity.clone());
     let model = flow.thermal_model(&fixture.capacity, &fixture.diffusivity);
-    assert_eq!(model.scheme, physis_discir::AdvectionScheme::Upwind);
+    assert_eq!(
+        model.scheme,
+        physis_discir::AdvectionScheme::LimitedSecondOrderUpwind
+    );
     assert_eq!(model.time, physis_discir::TimeScheme::Heun);
     model
 }
@@ -198,6 +279,38 @@ fn weighted_energy(field: &[f64], fixture: &Fixture) -> f64 {
         }
     }
     sum + compensation
+}
+
+#[test]
+fn coupled_step_matches_the_cpu_thermal_model_on_a_smooth_field() {
+    let Some((device, _guard)) =
+        device_or_skip("coupled_step_matches_the_cpu_thermal_model_on_a_smooth_field")
+    else {
+        return;
+    };
+    let fixture = smooth_fixture(32);
+    let model = cpu_model(&fixture);
+    let mut solver = gpu_solver(&fixture, &device);
+    solver
+        .upload_state(&fixture.temperature_gpu)
+        .expect("upload");
+
+    let thermal_stable = CflControl::new(0.5)
+        .stable_dt(&model)
+        .expect("thermal stability limit");
+    let dt = thermal_stable * (1.0 - 1.0e-6);
+    let mut reference = fixture.temperature.clone();
+    for _ in 0..50 {
+        solver.step(dt).expect("step");
+        reference = reference.advance(&model, dt).expect("cpu step").state;
+    }
+    let out = solver.read_f64().expect("read");
+    let error = max_relative(&out, &reference, &fixture);
+    println!("smooth 50-step coupled GPU vs CPU max relative difference: {error:.3e}");
+    assert!(
+        error < 1.0e-9,
+        "smooth coupled step differed by {error:.3e}"
+    );
 }
 
 #[test]
