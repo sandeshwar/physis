@@ -139,6 +139,16 @@ pub enum DiagnosticKind {
         /// The name as written.
         name: String,
     },
+    /// A `timestep` setting names a method other than `local_cfl`.
+    UnknownTimestepMethod {
+        /// The method name as written.
+        name: String,
+    },
+    /// A recognised solve setting does not have the shape the checker expects.
+    InvalidSolveSetting {
+        /// The setting name as written.
+        setting: String,
+    },
     /// A domain type or body shape name is not a known geometry.
     UnknownGeometryType {
         /// The name as written.
