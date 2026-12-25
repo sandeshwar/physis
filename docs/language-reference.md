@@ -30,11 +30,13 @@ The short version of the current state:
 - `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
   brick refinement. With `--backend gpu`, a 2D `--tiles BX BY` run steps the
-  brick layout on the device through `DsTiledTransportSolver` (device-side
-  halo gather, two-level cell buckets, every brick advancing together);
-  3D `--tiles` and `--amr` stay on the CPU and print a note when the GPU is
-  requested. Coupled and reaction runs reject either flag with exit code
-  `2` and an error naming the lowering; `--tiles` also requires two brick
+  brick layout on the device through `DsTiledTransportSolver` and a 3D
+  `--tiles BX BY BZ` run through `DsTiledTransportSolver3D` (device-side halo
+  gather, every brick advancing together); a 3D `--amr` run steps its refined
+  bricks through `DsAmrTransport3D` while the octree and split/merge decisions
+  stay on the host, and a 2D `--amr` run stays on the CPU and prints a note when
+  the GPU is requested. Coupled and reaction runs reject either flag with exit
+  code `2` and an error naming the lowering; `--tiles` also requires two brick
   counts in 2D (three in 3D) that divide the grid evenly.
 - `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D or 3D
   conduction comparison through `physis-scale`: it checks the upscaled effective
@@ -58,7 +60,9 @@ The short version of the current state:
   diffusion step, capillary wall exchange, Michaelis–Menten uptake and
   conservation accumulators on the device at 65,536 cells or more and keeps
   them on the host below with a note; the device field is read back only at
-  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU;
+  census. In 3D, the coupled path puts its momentum prediction, Brinkman
+  penalization, pressure projection and thermal advection–diffusion on the
+  device at 32,768 cells or more and keeps them on the host below with a note;
   the 3D spatial reaction solver's continuum diffusion step runs on the device
   at 65,536 cells or more, while its reactions, wall exchange and stochastic
   SSA stay on the host. The reaction kinetics,
@@ -1168,8 +1172,9 @@ or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. Any other
 `timestep` method name is rejected with `local_cfl` named as the supported
 method. Unknown advisory setting names and target arguments remain accepted at
 check time. `physis run` accepts a horizon and `timestep:
-local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target` as
-advisory notes.
+local_cfl(max_courant: …)`, reports `refine`, `sleep` and `target` as
+advisory notes, and dispatches a `surrogate` clause to the learned path or the
+FVM fallback.
 
 ### `function`
 
@@ -1271,7 +1276,9 @@ cover.
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
-  run` supports only a horizon and `local_cfl(max_courant: …)`.
+  run` takes a horizon and `local_cfl(max_courant: …)`, accepts the advisory
+  `refine`, `sleep` and `gpu_auto` `target` clauses (with notes), and accepts a
+  `surrogate` clause; unknown settings are rejected during lowering.
 - **Expression language.** Raw strings (`r"..."`, `r#"..."#`) and a narrow
   number-before-parentheses implicit multiplication are supported; there is no
   general implicit multiplication beyond that and the `(v · ∇)v` advection
@@ -1327,9 +1334,12 @@ cover.
   and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
-  With `--backend gpu`, a 2D `--tiles BX BY` run steps that brick decomposition
-  on the device through `DsTiledTransportSolver`; 3D `--tiles` and `--amr` stay
-  on the CPU and print a note when the GPU is requested.
+  With `--backend gpu`, a 2D `--tiles BX BY` and a 3D `--tiles BX BY BZ` run
+  step that brick decomposition on the device through `DsTiledTransportSolver`
+  and `DsTiledTransportSolver3D`, and a 3D `--amr` run steps its refined bricks
+  through `DsAmrTransport3D` with the octree and split/merge decisions on the
+  host; a 2D `--amr` run stays on the CPU and prints a note when the GPU is
+  requested.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
   and 3D conduction comparison through `physis-scale` and `--zoom-runtime` runs
@@ -1342,8 +1352,9 @@ cover.
   periodic uniform-advection regime (unit lattice, uniform diffusivity and
   capacity, trained step), and the learned 3D step for a conduction solve on
   the 16×16×16 periodic unit cube with diffusivity `1e-3` m²/s, uniform
-  capacity, a smooth field in `[0.5, 1.5]` and the trained step; it falls back
-  to the FVM reference with a note otherwise. Populations, multiple
+  capacity, a smooth field in `[0.5, 1.5]` and the trained step, and the same
+  3D step for the held-body, zero-velocity, non-buoyant slice of the 3D coupled
+  thermal–flow path; it falls back to the FVM reference with a note otherwise. Populations, multiple
   domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
   rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a
@@ -1381,8 +1392,9 @@ cover.
   relative with a `3.9e-16` relative energy drift; the 3D coupled path
   uses the device momentum prediction, Brinkman penalization, projection and
   thermal diffusion at 32,768 cells or more and stays on the host below with a
-  note. The spatial 3D reaction solver has no
-  GPU path. See
+  note. The spatial 3D reaction solver's exact hybrid continuum diffusion step
+  runs on the device at 65,536 cells or more, while its reactions, wall exchange
+  and stochastic SSA (and tau-leaping) stay on the host. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA (2D and 3D) with

@@ -18,9 +18,10 @@ can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
 the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
 2D or 3D `--tiles` run steps its bricks on the device through
-`DsTiledTransportSolver` / `DsTiledTransportSolver3D`; a 3D `--amr` run steps
-its refined bricks on the device through `DsAmrTransport3D` while the split
-and merge decisions stay on the host; 2D `--amr` execution stays on the CPU. The
+`DsTiledTransportSolver` / `DsTiledTransportSolver3D`, and a 3D `--amr` run
+steps its refined bricks on the device through `DsAmrTransport3D` while the
+split and merge decisions stay on the host; 2D `--amr` execution stays on the
+CPU. The
 thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
@@ -35,9 +36,10 @@ reaction–diffusion run puts its diffusion step, capillary wall exchange,
 Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more and keeps them on the host below with a note; the field is read
 back only at census.
-The 3D tissue module instead runs on the spatial 3D compartment solver (SSA),
-which is CPU-only. Only the 3D `SoftVolume3D` example
-(`capillary_o2.phys`) checks without being lowered.
+The 3D tissue module instead runs on the spatial 3D compartment solver (SSA);
+its continuum diffusion step reaches the device at 65,536 cells or more, while
+the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
+`SoftVolume3D` example (`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
@@ -168,7 +170,8 @@ water mean temperature: 293.15009736380557 K
   cell buckets and every brick advancing together; brick-level sleeping stays
   on the CPU tiled path). `--tiles BX BY BZ --backend gpu` steps the 3D
   conduction brick layout on the device through `DsTiledTransportSolver3D`,
-  while `--amr` stays on the CPU with a note when the GPU is requested. `--tiles`
+  while a 2D `--amr` run stays on the CPU with a note when the GPU is
+  requested. `--tiles`
   rejects coupled and reaction runs with exit code `2` and a message naming the
   lowering it refused.
 - `physis run examples/conduction_2d.phys --amr` runs the same 128×128 grid on
@@ -230,7 +233,7 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **1011 tests** (977 library/integration plus 34
+- `cargo test --workspace` passes **1065 tests** (1032 library/integration plus 34
   doctests; one ignored cylinder refinement), with every non-ignored test
   passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
@@ -371,8 +374,8 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   (`fracture_strength`, `fracture_energy`) or tension grips (`grip_velocity`);
   the body is filled with particles on a background lattice, with no GPU path.
 
-Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
-under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
+Rigid bodies without a declared `gravity`, `vel` or `omega` stay fixed; an MPM
+soft body moves under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
 2D and 3D thermal models advect with a TVD-limited second-order upwind
 reconstruction: the minmod limiter falls back to first-order upwind across the
 immersed-body temperature jump and is second order on smooth monotone fields,
@@ -392,7 +395,10 @@ back only at census. The 3D coupled path puts its momentum prediction,
 Brinkman penalization,
 projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps them on the host below with a note; the 3D
-spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
+spatial reaction solver's reactions, wall exchange and stochastic SSA (and
+tau-leaping) stay on the CPU with a note, while its continuum diffusion step
+runs on the device at 65,536 cells or more; `Config::Mpm` stays on the CPU with
+a note.
 `--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
 brick decomposition; a 2D or 3D `--tiles` run with `--backend gpu` uses
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D` so the brick layout steps
@@ -412,8 +418,8 @@ default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
 solve). The precise list, with the commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
-diagnostics also name a declaration rather than a source span because the AST
-does not retain spans.
+diagnostics carry the span of the offending statement or declaration and name
+the declaration in the message.
 
 ## Documentation
 

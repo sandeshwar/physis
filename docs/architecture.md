@@ -1188,9 +1188,11 @@ advection and diffusion as the host.
 Both 2D thermal paths reach the device, conduction-only and coupled; the 3D
 conduction path reaches it at 65,536 cells, the 3D coupled path at 32,768, and
 the 2D reaction path at 65,536. Below a path's threshold, a `--backend gpu`
-request prints a note and keeps the host solve. `Config::Mpm`,
-`Config::ReactionSpatial3D` and an out-of-regime `surrogate` run stay on the CPU
-with a note. A 2D coupled run
+request prints a note and keeps the host solve. `Config::Mpm` and an
+out-of-regime `surrogate` run stay on the CPU with a note; a 3D spatial
+reaction run keeps its reactions, wall exchange and stochastic SSA (and
+tau-leaping) on the host, with only the continuum diffusion step on the device
+at 65,536 cells or more. A 2D coupled run
 predicts momentum and projects pressure on the device at 65,536 cells or more
 and keeps both on the host below, stating the projection choice in a note: at
 80×80 the device solve is
@@ -1233,7 +1235,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | 1011 passed, 0 failed (977 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
+| Workspace tests | 1065 passed, 0 failed (1032 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1304,7 +1306,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace 2>&1 | rg '^test result:' | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
-passed 1011 failed 0
+passed 1065 failed 0
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
