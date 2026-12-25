@@ -74,6 +74,12 @@ const EXAMPLES: &[Example] = &[
         drifts: &[DriftKind::Mass, DriftKind::Energy],
     },
     Example {
+        name: "population_growth.phys",
+        expect: Expect::Runs,
+        means: &[],
+        drifts: &[],
+    },
+    Example {
         name: "soft_bar_yield_3d.phys",
         expect: Expect::Runs,
         means: &[

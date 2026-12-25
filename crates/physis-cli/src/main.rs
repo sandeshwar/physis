@@ -376,6 +376,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 Resolution::Cpu { note: None }
             }
             (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Population(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
                 match backend::resolve(backend, physis_gpu::Device::new) {
                     Ok(resolution) => resolution,
@@ -505,6 +506,9 @@ fn validate_export(config: &lower::Config, options: &export::ExportOptions) -> R
         | lower::Config::ReactionSpatial3D(_) => true,
         lower::Config::Mpm(_) => {
             return Err("MPM particle runs have no lattice field to export".to_owned());
+        }
+        lower::Config::Population(_) => {
+            return Err("population runs have no lattice field to export".to_owned());
         }
     };
     if is_3d && options.png.is_some() {
@@ -763,6 +767,7 @@ fn config_kind(config: &lower::Config) -> &'static str {
         lower::Config::Reaction(_) => "a reaction–diffusion run",
         lower::Config::ReactionSpatial3D(_) => "a 3D spatial reaction run",
         lower::Config::Mpm(_) => "an MPM soft-body run",
+        lower::Config::Population(_) => "a stochastic population run",
     }
 }
 
