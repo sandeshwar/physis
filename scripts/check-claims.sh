@@ -105,6 +105,7 @@ run_cached mpmmat "cargo test --quiet -p physis-mpm --test material_3d -- --noca
 run_cached scale "cargo test --quiet -p physis-scale --test coarse --test zoom --test upscale -- --nocapture"
 run_cached scale3d "cargo test --quiet -p physis-scale --test upscale3d --test zoom3d -- --nocapture"
 run_cached space "cargo test --quiet -p physis-space --test conservation --test hierarchy -- --nocapture"
+run_cached spacewake "cargo test --quiet -p physis-space --test sleep_wake -- --nocapture"
 run_cached space3d "cargo test --quiet -p physis-space --test refine3d -- --nocapture"
 run_cached surrogate "cargo test --quiet -p physis-surrogate --test acceptance -- --nocapture"
 run_cached surr3d "cargo test --quiet -p physis-surrogate --test three_d -- --nocapture"
@@ -233,6 +234,7 @@ check_sed P09 scale 'scale ratio H/l = 16:.*coarse l2 = ([-0-9.eE+]+)' 0.02 rel
 check_sed P10 scale 'fixed medium, grid ratio 4: coarse l2 = ([-0-9.eE+]+)' 0.02 rel
 check_sed P11 scale 'zoom: 64 cells, 44 rounds, ([0-9]+) steps' 0.01 rel
 check_sed P12 scale 'fine l2 [^;]*; ([0-9]+) steps' 0.01 rel
+check_sed P13 scale '752 steps; continuity ([-0-9.eE+]+)' 0.05 rel
 check_sed P14 scale 'cell \(1, 1\): retired true, steps ([0-9]+)' 0 abs
 check_sed P15 scale 'cell \(2, 1\): retired false, steps ([0-9]+)' 0 abs
 check_sed P16 scale 'mean face mismatch ([-0-9.eE+]+)' 0.02 rel
@@ -266,6 +268,8 @@ check_sed D11 gpuds 'double-single after 500 steps: ([-0-9.eE+]+)' 0.05 rel
 
 # ADR 0007 sparse space measurements
 check_sed S02 space 'mixed-bucket relative mass drift: ([-0-9.eE+]+)' 0.02 rel
+check_sed S05 spacewake 'sleep/wake run: ([0-9]+) intervals' 0 abs
+check_sed S06 spacewake 'relative drift ([-0-9.eE+]+)' 0.05 rel
 check_sed S07 space 'memory accounting: ([0-9]+) tiles' 0 abs
 
 # ADR 0010 renormalisation measurements

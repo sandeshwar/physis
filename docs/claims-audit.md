@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 258 | 4 | 17 | 28 | 307 |
+| 262 | 0 | 17 | 28 | 307 |
 
 ## README.md
 
@@ -165,8 +165,8 @@ claims pinned by the docs-snippet tests.
 | S02 | Mixed-bucket relative mass drift, 64×64, 40 intervals | `5.3e-15` | `cargo test -p physis-space --test conservation -- --nocapture` prints `mixed-bucket relative mass drift: 5.276e-15` | verified |
 | S03 | Drift below 1e-12 for all-fine, all-coarse and three intermediate thresholds | `1e-12` | `conservation_is_independent_of_bucketing` asserts it | verified |
 | S04 | Random 3-level vs all-level-0 layouts bitwise identical | `0.0` | `mixed_hierarchy_matches_a_level_zero_only_run` asserts exact equality | verified |
-| S05 | Sleep/wake 64×8 run: 188 intervals, 172 skipped, 108 sleeps, 108 wakes | `188` | `cargo test -p physis-space --test sleep_wake -- --nocapture` prints `sleep/wake run: 188 intervals, 225 skipped, 95 sleeps, 95 wakes`; documented skipped/sleeps/wakes are stale (`172`/`108`/`108`) | stale |
-| S06 | Sleep/wake final mass 16.000000000000007 against 16, relative drift 4.4e-16 | `4.4e-16` | same test prints final mass `15.999999999999998` and relative drift `1.110e-16`; documented mass and drift are stale | stale |
+| S05 | Sleep/wake 64×8 run: 188 intervals, 225 skipped, 95 sleeps, 95 wakes | `188` | `cargo test -p physis-space --test sleep_wake -- --nocapture` prints `sleep/wake run: 188 intervals, 225 skipped, 95 sleeps, 95 wakes`; pinned in `scripts/check-claims.sh` | verified |
+| S06 | Sleep/wake final mass 15.999999999999998 against 16, relative drift 1.110e-16 | `1.110e-16` | same test prints final mass `15.999999999999998` and relative drift `1.110e-16`; pinned in `scripts/check-claims.sh` | verified |
 | S07 | Memory accounting 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat | `10` | `cargo test -p physis-space --test hierarchy -- --nocapture` prints `memory accounting: 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat` | verified |
 | S08 | 3D octree refine run: 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× | `18` | `cargo test -p physis-space --test refine3d -- --nocapture` prints the split/merge and error lines | verified |
 
@@ -229,7 +229,7 @@ claims pinned by the docs-snippet tests.
 | P10 | Coarse mesh ratio 4→16 error 6.79e-3 → 4.86e-2 | `6.79e-3` | `grid_ratio_trade_off_is_measured_not_hidden` prints both | verified |
 | P11 | Zoom 64 cells, ratio 8, 44 rounds, 2816 patch solves, continuity 3.84e-14 | `2816` | `physis-scale` `zoom` test prints 44 rounds, 2816 steps, 3.836e-14 | verified |
 | P12 | Zoom ratio 16, 752 steps, 3.58% difference, L2 1.223e-1 → 1.157e-1 | `752` | `zoom_changes_the_answer_by_more_than_one_percent` prints all three | verified |
-| P13 | Zoom ratio 16 continuity 6.7e-14 | `6.7e-14` | `cargo test -p physis-scale --test zoom -- --nocapture` prints ratio-16 continuity `3.638e-14`; documented `6.7e-14` is stale | stale |
+| P13 | Zoom ratio 16 continuity 3.638e-14 | `3.638e-14` | `cargo test -p physis-scale --test zoom -- --nocapture` prints ratio-16 continuity `3.638e-14`; pinned in `scripts/check-claims.sh` | verified |
 | P14 | Uniform block retires in 1 step with zero sub-grid gradient | `1` | `smooth_cells_retire_to_their_effective_coefficient` prints step 1, subgrid 0.00e0 | verified |
 | P15 | Channel block stays zoomed after 36 steps | `36` | `cargo test -p physis-scale --test zoom -- --nocapture` prints `cell (2, 1): retired false, steps 36` | verified |
 | P16 | Flux mismatch mean 0.31, worst 0.62 at ratio 8 | `0.31` | `zoom_exchange_is_flux_continuous_and_counted` prints 3.131e-1 / 6.200e-1 | verified |
@@ -281,7 +281,7 @@ claims pinned by the docs-snippet tests.
 | M08 | PIC energy drift over the same 200 steps | `64.0` | same test prints 64.021% | verified |
 | M09 | Free-fall deformation stays within 1e-9 of identity | `1e-9` | `free_fall` test asserts this | verified |
 | M10 | Dilatational speed 12.67 m/s, 26.7% away | `12.67` | `wave_speed` test prints 12.6686 and 26.7% | verified |
-| M11 | Particle count (2 vs 4 per cell) gives identical drift | `2` | measured over the same 200-step APIC run: `0.885%` at 2 particles/cell vs `0.884%` at 4 (not bit-identical); documented "identical" is stale | stale |
+| M11 | Particle count (2 vs 4 per cell) leaves drift essentially unchanged: 0.885% vs 0.884% | `0.885` | manually measured over the same 200-step APIC run at spacing `dx/2` vs `dx/4`: `0.8846%` at 2 particles/cell vs `0.8838%` at 4 (a 0.001 pp difference; no test varies particle count) | verified |
 | M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | `cargo test -p physis-mpm --test mass -- --nocapture` prints `cubic B-spline stencil work: 2.370x the quadratic stencil (64 vs 27 nodes)` | verified |
 | M13 | 3D z-bar J2 yield stress | `1000.001` | `cargo test -p physis-mpm --test material_3d -- --nocapture` prints `first yield at τ_zz 1000.001 Pa` | verified |
 | M14 | 3D z-bar damage dissipated energy vs fracture budget | `6.0535e-3` | same test prints `dissipated 6.0535e-3 J vs G_c*A 5.7600e-3 J` | verified |
@@ -464,8 +464,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 153 claims and
-exits 0 on the current tree (`check-claims: all 153 checked claims match
+measured value falls outside the documented tolerance. It checks 162 claims and
+exits 0 on the current tree (`check-claims: all 162 checked claims match
 docs/claims-audit.md`). The 26 guards from the 3D wave cover the seventh
 example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity

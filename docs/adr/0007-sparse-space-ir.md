@@ -102,9 +102,9 @@ the solver is cell-local and the flux buffer is layout-independent.
   Waking before the update is what keeps mass exact: the woken brick consumes
   the flux its neighbour already applied.
 - On a `64x8` domain with a 4x4 unit-mass block advected into a quiescent
-  half, 188 intervals record 172 skipped brick-substeps, 108 sleeps and 108
-  wakes, and the total mass is `16.000000000000007` against an initial `16`
-  (relative drift `4.4e-16`).
+  half, 188 intervals record 225 skipped brick-substeps, 95 sleeps and 95
+  wakes, and the total mass is `15.999999999999998` against an initial `16`
+  (relative drift `1.110e-16`).
 
 ## Consequences
 

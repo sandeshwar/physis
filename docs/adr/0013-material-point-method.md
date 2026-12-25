@@ -158,7 +158,8 @@ Details behind the numbers:
   0.329 % (a 0.52 pp gain). **Transfer damping dominates the band**: it is the
   grid-resolution term, and the picture is unambiguous when the affine term is
   removed — PIC, same 200 steps, loses **64.0 %**. (Particle *count* at fixed
-  dx does not matter: 2 and 4 particles per cell gave identical drift.)
+  dx barely matters: 2 and 4 particles per cell gave **0.885 %** and
+  **0.884 %**, a 0.001 pp difference.)
 
 ### 6. Viscoelasticity and J2 plasticity
 
