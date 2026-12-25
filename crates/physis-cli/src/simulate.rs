@@ -477,6 +477,8 @@ pub struct Amr3dOutcome {
     pub diffusivity: f64,
     /// Grid-averaged volumetric heat capacity.
     pub capacity: f64,
+    /// Backend line the report prints, e.g. `cpu (amr)` or `gpu (metal) (amr)`.
+    pub backend: String,
 }
 
 /// A completed 3D `--tiles` run.
@@ -3601,6 +3603,64 @@ pub fn execute_amr3d(
     max_level: u8,
     step_cap: Option<u32>,
 ) -> Result<Amr3dOutcome, String> {
+    let setup = amr3d_setup(config, max_level, step_cap)?;
+    let temperature = &config.temperature;
+    let initial = |x: f64, y: f64, z: f64| {
+        let i = x.floor() as isize;
+        let j = y.floor() as isize;
+        let k = z.floor() as isize;
+        temperature.value(i, j, k)
+    };
+    let mut domain = AmrDomain3D::adaptive(setup.amr_config, initial)
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+    let report = domain.run(setup.intervals);
+
+    Ok(Amr3dOutcome {
+        report,
+        simulated_seconds: setup.intervals as f64 * setup.coarse_dt,
+        elapsed: Duration::ZERO,
+        bricks_xyz: [
+            setup.bricks[0] as usize,
+            setup.bricks[1] as usize,
+            setup.bricks[2] as usize,
+        ],
+        max_level,
+        coarse_dt: setup.coarse_dt,
+        diffusivity: setup.diffusivity,
+        capacity: setup.capacity,
+        backend: "cpu (amr)".to_owned(),
+    })
+}
+
+/// Shared setup for a 3D adaptive conduction run: brick decomposition, coarse
+/// interval and the grid-averaged scalar model. The CPU and device adaptive
+/// drivers both start from these numbers.
+pub(crate) struct Amr3dSetup {
+    pub amr_config: AmrConfig3D,
+    pub intervals: u32,
+    pub coarse_dt: f64,
+    pub diffusivity: f64,
+    pub capacity: f64,
+    pub bricks: [u32; 3],
+}
+
+/// Reduces a 3D conduction lowering to the adaptive brick model.
+///
+/// Like the 2D adaptive driver, the piecewise conductivity and capacity are
+/// reduced to their grid averages and the initial field is sampled onto the
+/// base brick grid; the coarse interval uses the same CFL limit as the dense
+/// thermal path and each level-`l` brick subcycles by `2^l`.
+///
+/// # Errors
+///
+/// Returns a message when the grid does not decompose into cubic bricks of the
+/// base brick side, when the maximum level is outside the patch's range, or
+/// when the CFL control rejects the step.
+pub(crate) fn amr3d_setup(
+    config: &Thermal3DConfig,
+    max_level: u8,
+    step_cap: Option<u32>,
+) -> Result<Amr3dSetup, String> {
     let grid = &config.grid;
     let nx = grid.nx();
     let ny = grid.ny();
@@ -3671,14 +3731,6 @@ pub fn execute_amr3d(
     let mean_capacity = capacity_sum / cells;
     let diffusivity = mean_diffusivity / (dx * dy * dz);
 
-    let temperature = &config.temperature;
-    let initial = |x: f64, y: f64, z: f64| {
-        let i = x.floor() as isize;
-        let j = y.floor() as isize;
-        let k = z.floor() as isize;
-        temperature.value(i, j, k)
-    };
-
     let amr_config = AmrConfig3D {
         bricks,
         max_level,
@@ -3689,19 +3741,13 @@ pub fn execute_amr3d(
         indicator: Indicator3D::Gradient,
         ..AmrConfig3D::default()
     };
-    let mut domain = AmrDomain3D::adaptive(amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
-    let report = domain.run(intervals);
-
-    Ok(Amr3dOutcome {
-        report,
-        simulated_seconds: intervals as f64 * coarse_dt,
-        elapsed: Duration::ZERO,
-        bricks_xyz: [bricks[0] as usize, bricks[1] as usize, bricks[2] as usize],
-        max_level,
+    Ok(Amr3dSetup {
+        amr_config,
+        intervals,
         coarse_dt,
         diffusivity,
         capacity: mean_capacity,
+        bricks,
     })
 }
 
@@ -6548,7 +6594,7 @@ impl fmt::Display for Amr3dReport<'_> {
             self.config.grid.nz(),
             self.config.grid.dx()
         )?;
-        writeln!(f, "backend: cpu (amr)")?;
+        writeln!(f, "backend: {}", self.outcome.backend)?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
         writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
@@ -6596,7 +6642,10 @@ impl fmt::Display for Amr3dReport<'_> {
 pub fn amr3d_to_json(outcome: &Amr3dOutcome, config: &Thermal3DConfig) -> String {
     let report = &outcome.report;
     let mut out = String::from("{\n");
-    out.push_str("  \"backend\": \"cpu (amr)\",\n");
+    out.push_str(&format!(
+        "  \"backend\": {},\n",
+        json_string(&outcome.backend)
+    ));
     out.push_str(&format!("  \"steps\": {},\n", report.intervals));
     out.push_str(&format!(
         "  \"simulated_seconds\": {},\n",

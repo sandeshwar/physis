@@ -17,9 +17,16 @@ conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
 can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
 the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
+<<<<<<< HEAD
 2D or 3D `--tiles` run steps its bricks on the device through
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D`; `--amr` execution stays
 on the CPU. The
+=======
+2D `--tiles BX BY` run steps its bricks on the device through
+`DsTiledTransportSolver`, and a 3D `--amr` run steps its refined bricks on the
+device through `DsAmrTransport3D` while the split and merge decisions stay on
+the host; 3D tiled and 2D `--amr` execution stay on the CPU. The
+>>>>>>> physis-amr3dgpu
 thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
@@ -174,7 +181,10 @@ water mean temperature: 293.15009736380557 K
   splits, 1024 fine cells, zero register residual and a relative energy drift
   of `1.553410460575873e-15`. `--amr-max-level N` raises the split limit.
   Adaptive bricks are a resolvability demonstration, not a speedup; `--amr`
-  rejects the coupled and reaction lowerings with exit code `2`.
+  rejects the coupled and reaction lowerings with exit code `2`. With
+  `--backend gpu`, the 3D `--amr` path steps its bricks on the device
+  (`backend: gpu (metal) (amr)`) while the split and merge decisions stay on
+  the host, matching the CPU adaptive run.
 - `physis run examples/conduction_2d.phys --upscale 8` runs the steady 2D
   conduction comparison through `physis-scale`, and `--upscale` runs the same
   comparison with K×K×K cubes on a cubic 3D conduction module: the effective
@@ -389,10 +399,18 @@ projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps them on the host below with a note; the 3D
 spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
 `--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
+<<<<<<< HEAD
 brick decomposition; a 2D or 3D `--tiles` run with `--backend gpu` uses
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D` so the brick layout steps
 on the device, while `--amr` stays on the CPU with a note when the GPU is
 requested.
+=======
+brick decomposition; a 2D `--tiles BX BY` run with `--backend gpu` uses
+`DsTiledTransportSolver` so the brick layout steps on the device, and a 3D
+`--amr` run with `--backend gpu` uses `DsAmrTransport3D` so the refined bricks
+step on the device, while 3D `--tiles` and 2D `--amr` stay on the CPU with a
+note when the GPU is requested.
+>>>>>>> physis-amr3dgpu
 Coupled and reaction runs are rejected with status `2`
 and a message naming the lowering. Inflow/outflow boundary conditions and MPM
 resampling remain library-level: the CLI lowers no-slip flow domains and does

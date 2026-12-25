@@ -3591,6 +3591,98 @@ fn amr_3d_max_level_controls_how_far_bricks_split() {
     }
 }
 
+/// The 3D adaptive conduction path steps its bricks on the device when the GPU
+/// backend is requested; the split/merge layout and conservation numbers agree
+/// with the CPU adaptive run.
+#[test]
+fn amr_3d_gpu_conduction_matches_the_cpu_and_reports_the_device() {
+    if !has_adapter() {
+        eprintln!(
+            "skipping amr_3d_gpu_conduction_matches_the_cpu_and_reports_the_device: no adapter"
+        );
+        return;
+    }
+    let cpu = run_example_3d(&["--amr", "--steps", "1", "--backend", "cpu"]);
+    assert_eq!(
+        cpu.status.code(),
+        Some(0),
+        "the CPU adaptive 3D run must succeed:\nstderr:\n{}",
+        stderr(&cpu)
+    );
+    let gpu = run_example_3d(&["--amr", "--steps", "1", "--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the GPU adaptive 3D run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let cpu_report = stdout(&cpu);
+    let gpu_report = stdout(&gpu);
+    let notes = stderr(&gpu);
+    assert!(
+        notes.contains("the 3D adaptive bricks step on the device"),
+        "the adaptive GPU run must name the device stepping:\n{notes}"
+    );
+    assert!(
+        gpu_report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (") && line.ends_with("(amr)")),
+        "the adaptive GPU run must report the device backend:\n{gpu_report}"
+    );
+    for key in [
+        "amr bricks:",
+        "amr splits:",
+        "amr merges:",
+        "amr cells per level:",
+    ] {
+        let cpu_line = cpu_report
+            .lines()
+            .find(|line| line.starts_with(key))
+            .unwrap_or_else(|| panic!("CPU report has no `{key}`:\n{cpu_report}"));
+        let gpu_line = gpu_report
+            .lines()
+            .find(|line| line.starts_with(key))
+            .unwrap_or_else(|| panic!("GPU report has no `{key}`:\n{gpu_report}"));
+        assert_eq!(cpu_line, gpu_line, "`{key}` must match between CPU and GPU");
+    }
+    for key in ["temperature integral drift:", "energy drift:"] {
+        let cpu_relative = relative_after(&cpu_report, key);
+        let gpu_relative = relative_after(&gpu_report, key);
+        assert!(
+            gpu_relative < 1e-12,
+            "the adaptive GPU run must stay conservative on `{key}`:\n{gpu_report}"
+        );
+        assert!(
+            (gpu_relative - cpu_relative).abs() < 1e-12,
+            "`{key}` disagrees by {:e} (GPU {gpu_relative:e}, CPU {cpu_relative:e})",
+            (gpu_relative - cpu_relative).abs()
+        );
+    }
+
+    let json = run_example_3d(&["--amr", "--steps", "1", "--backend", "gpu", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the adaptive GPU JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    for expected in [
+        "\"backend\": \"gpu (",
+        "(amr)",
+        "\"bricks\": 1056",
+        "\"splits\": 8",
+        "\"merges\": 0",
+        "\"cells_per_level\": [507904, 32768]",
+        "\"register_residual\": 0.0",
+    ] {
+        assert!(
+            body.contains(expected),
+            "the adaptive GPU JSON report is missing {expected}:\n{body}"
+        );
+    }
+}
+
 #[test]
 fn tiled_and_amr_3d_reject_wrong_arity_and_coupled_3d() {
     let fixture = TempPhys::new(THERMAL_3D_SOURCE);
