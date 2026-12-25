@@ -26,6 +26,12 @@
 //! boundaries, Euler or Heun), again in double-single with a batched
 //! submission and a `f64` census audit.
 //!
+//! [`ReactionSolver`] is the reaction path: the 2D tissue reaction step
+//! (explicit-Euler diffusion with Neumann walls, the capillary wall exchange,
+//! the implicit Michaelis–Menten uptake and product species) fused into one
+//! double-single pointwise dispatch, with the consumption and wall-channel
+//! totals accumulated on the device so a step needs no host readback.
+//!
 //! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
 //! conjugate-gradient solve of the cell-centred pressure Poisson equation over
 //! the 2D flow's fluid mask, plus the staggered velocity update
@@ -49,6 +55,7 @@ pub mod float_float;
 mod grid3d;
 mod projection;
 mod projection3d;
+mod reaction;
 mod stencil;
 mod support;
 mod transport;
@@ -68,6 +75,7 @@ pub use projection3d::{
     PressureProjection3D, PressureSolution3D, ProjectionBounds3D, ProjectionConfig3D,
     ProjectionOutcome3D,
 };
+pub use reaction::{ReactionModel, ReactionSolver};
 pub use stencil::{
     Boundary, Grid, STENCIL_ALPHA, StencilSolver, cpu_reference, cpu_reference_f64,
     cpu_reference_with, max_relative_error, max_relative_error_f64, smooth_field,

@@ -12,14 +12,14 @@ use physis_discir::flow3d::{
 };
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
-    FaceVector2D, FaceVector3D, FluxBalance, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
-    KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region,
+    Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     CoupledModel, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
     Grid3D as GpuGrid3D, PressureProjection, PressureProjection3D, ProjectionBounds,
-    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, TimeScheme3D, TransportModel,
-    TransportModel3D,
+    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver,
+    TimeScheme3D, TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
@@ -129,9 +129,9 @@ pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
             .to_owned()
     } else if cells >= threshold {
         format!(
-            "the reaction diffusion step runs on the device ({cells} cells, at or above the \
-             {threshold} cell threshold); the capillary wall exchange and Michaelis–Menten \
-             uptake stay on the host after each readback"
+            "the reaction diffusion step, capillary wall exchange and Michaelis–Menten uptake \
+             run on the device ({cells} cells, at or above the {threshold} cell threshold); \
+             the host reads the field back only at census"
         )
     } else {
         format!(
@@ -1497,19 +1497,22 @@ fn execute_coupled_3d_free(
     ))
 }
 
-/// Runs the reaction–diffusion configuration with the diffusion step on the
-/// device by at most `step_cap` steps.
+/// Runs the reaction–diffusion configuration with the whole operator split on
+/// the device by at most `step_cap` steps.
 ///
-/// The diffusion step is the flux-form double-single transport kernel with
-/// zero velocity and unit capacity, configured as a single explicit Euler step
-/// to match the CPU reference. After each readback the host applies the
-/// capillary wall exchange and the implicit Michaelis–Menten uptake, then
-/// uploads the state for the next step, so the accounting path is the same as
-/// the CPU solver's.
+/// Each step is one double-single pointwise dispatch ([`ReactionSolver`]):
+/// explicit-Euler diffusion with clamped Neumann walls, the capillary wall
+/// exchange on the `x = 0` column using the pre-diffusion value, and the
+/// implicit Michaelis–Menten uptake in the reaction region, with product
+/// species advanced by the same extent. Consumption and the wall-channel
+/// inflow/outflow accumulate on the device, so the host only reads the state
+/// back at a census frame, at a warm-up convergence checkpoint, and at the end
+/// of the run.
 ///
 /// # Errors
 ///
-/// Returns a message when the adapter rejects the grid or a readback fails.
+/// Returns a message when the adapter rejects the grid, a step fails, or a
+/// readback fails.
 pub fn execute_reaction(
     config: &ReactionConfig,
     step_cap: Option<u32>,
@@ -1522,48 +1525,260 @@ pub fn execute_reaction(
     let grid = GpuGrid::new(nx as u32, ny as u32)
         .map_err(|error| format!("GPU grid rejected: {error}"))?;
 
-    // Pure diffusion: capacity 1, uniform diffusivity, zero velocity. The CPU
-    // reference takes one explicit Euler step; an unreachable substep threshold
-    // puts every cell in the coarse bucket so the uniform kernel does the same.
-    let capacity = vec![1.0; grid.len()];
-    let mut diffusivity = vec![0.0; grid.len()];
-    for (i, j) in config.grid.iter_cells() {
-        diffusivity[grid.index(i as u32, j as u32)] = config.diffusivity;
+    // The time step is the CPU reference's CFL limit for the same zero-velocity
+    // explicit Euler diffusion model.
+    let models: Vec<Option<AdvectionDiffusion>> = config
+        .species_fields
+        .iter()
+        .map(|field| {
+            if field.diffusivity > 0.0 {
+                Some(
+                    AdvectionDiffusion::uniform(&config.grid, [0.0, 0.0], field.diffusivity)
+                        .with_time(TimeScheme::Euler),
+                )
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut dt = f64::INFINITY;
+    let mut cfl_rate: f64 = 0.0;
+    for model in models.iter().flatten() {
+        if let Some(limit) = config.cfl.stable_dt(model) {
+            dt = dt.min(limit);
+        }
+        cfl_rate = cfl_rate.max(config.cfl.local_cfl(model, 1.0).max_abs());
     }
-    let mut model = TransportModel::new(
-        config.grid.dx(),
-        config.grid.dy(),
-        [0.0, 0.0],
-        capacity,
-        diffusivity,
-        config.cfl.max_courant,
-    );
-    model.substep_threshold = f64::INFINITY;
-    let mut solver = DsTransportSolver::new(device, grid, model)
+    if !dt.is_finite() {
+        return Err("the reaction grid has no stable time step".to_string());
+    }
+
+    // Every non-substrate species the primary reaction touches is immobile and
+    // advances by the same reaction extent.
+    let reaction = &config.network.reactions()[config.reaction_index];
+    let product_species: Vec<(usize, f64)> = reaction
+        .net()
+        .iter()
+        .filter(|(species, _)| *species != config.substrate)
+        .map(|(species, delta)| (*species, *delta as f64))
+        .collect();
+    let product_deltas: Vec<f64> = product_species.iter().map(|(_, delta)| *delta).collect();
+
+    let mut region = vec![0.0; grid.len()];
+    for (i, j) in config.region.cells() {
+        region[grid.index(i as u32, j as u32)] = 1.0;
+    }
+    let model = ReactionModel {
+        dx: config.grid.dx(),
+        dy: config.grid.dy(),
+        diffusivity: config.diffusivity,
+        wall_value: config.wall_value,
+        permeability: config.permeability,
+        km: config.km,
+        vmax: config.vmax,
+        stoichiometry: -config.substrate_delta as f64,
+        region,
+    };
+    let mut solver = ReactionSolver::new(device, grid, model, product_deltas)
         .map_err(|error| format!("GPU reaction solver setup failed: {error}"))?;
 
-    let mut haloed = vec![0.0; grid.len()];
-    let diffuse = |state: &Scalar2D, _model: &AdvectionDiffusion, dt: f64| {
-        for y in 0..ny {
-            for x in 0..nx {
-                haloed[grid.index(x as u32, y as u32)] = state.value(x as isize, y as isize);
+    let haloed_field = |species: usize| {
+        let mut field = vec![0.0; grid.len()];
+        for (i, j) in config.grid.iter_cells() {
+            field[grid.index(i as u32, j as u32)] = config.species_fields[species]
+                .initial
+                .value(i as isize, j as isize);
+        }
+        field
+    };
+    let substrate_initial = haloed_field(config.substrate);
+    let product_initial: Vec<Vec<f64>> = product_species
+        .iter()
+        .map(|(species, _)| haloed_field(*species))
+        .collect();
+    solver
+        .upload_state(&substrate_initial, &product_initial)
+        .map_err(lane)?;
+
+    // Reach the reaction–diffusion steady state before accounting, exactly as
+    // the CPU reference does. The kernel tracks the largest region-cell change
+    // on the device, so the warm-up only reads that scalar at checkpoints.
+    let warmup_tolerance = 1e-10 * config.wall_value;
+    let warmup_limit = 400_000;
+    const WARMUP_CHECKPOINT: usize = 64;
+    let checkpoint = if config.region.is_empty() {
+        1
+    } else {
+        WARMUP_CHECKPOINT
+    };
+    let mut warmup_steps = 0usize;
+    loop {
+        let chunk = checkpoint.min(warmup_limit - warmup_steps).max(1);
+        for _ in 0..chunk {
+            solver.step(dt).map_err(lane)?;
+        }
+        warmup_steps += chunk;
+        let change = solver.read_max_change().map_err(lane)?;
+        solver.reset_max_change();
+        if change <= warmup_tolerance || warmup_steps >= warmup_limit {
+            break;
+        }
+    }
+
+    let mut state: Vec<Scalar2D> = config
+        .species_fields
+        .iter()
+        .map(|field| field.initial.clone())
+        .collect();
+    let apply_readback = |state: &mut [Scalar2D], substrate: &[f64], products: &[Vec<f64>]| {
+        for (i, j) in config.grid.iter_cells() {
+            let index = grid.index(i as u32, j as u32);
+            state[config.substrate].set_value(i, j, substrate[index]);
+        }
+        for ((species, _), field) in product_species.iter().zip(products.iter()) {
+            for (i, j) in config.grid.iter_cells() {
+                let index = grid.index(i as u32, j as u32);
+                state[*species].set_value(i, j, field[index]);
             }
         }
-        solver.upload_state(&haloed).map_err(lane)?;
-        solver.step(dt).map_err(lane)?;
-        let read = solver.read_f64().map_err(lane)?;
-        let mut next = state.clone();
-        for y in 0..ny {
-            for x in 0..nx {
-                next.set_value(x, y, read[grid.index(x as u32, y as u32)]);
-            }
+    };
+    let (substrate, products) = solver.read_state().map_err(lane)?;
+    apply_readback(&mut state, &substrate, &products);
+    let initial_totals = crate::simulate::species_totals(&state);
+    let o2_initial = initial_totals[config.substrate];
+    solver.reset_accumulators();
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0usize;
+    let mut max_courant: f64 = 0.0;
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps as u32 >= cap) {
+            break;
         }
-        let (inflow, outflow) = solver.boundary_totals();
-        Ok((next, FluxBalance { inflow, outflow }))
+        let step = dt.min(horizon - time);
+        solver.step(step).map_err(lane)?;
+        max_courant = max_courant.max(cfl_rate * step);
+        time = (time + step).min(horizon);
+        steps += 1;
+        if sink.due(steps) {
+            let (substrate, _) = solver.read_state().map_err(lane)?;
+            let mut field = config.species_fields[config.substrate].initial.clone();
+            for (i, j) in config.grid.iter_cells() {
+                field.set_value(i, j, substrate[grid.index(i as u32, j as u32)]);
+            }
+            sink.record(
+                steps,
+                time,
+                &FinalField::TwoD {
+                    name: config.network.species()[config.substrate].clone(),
+                    field,
+                },
+            )?;
+        }
+    }
+
+    let (substrate, products) = solver.read_state().map_err(lane)?;
+    let (wall_in, wall_out) = solver.read_wall_totals().map_err(lane)?;
+    let consumed = solver.read_consumed().map_err(lane)?;
+    apply_readback(&mut state, &substrate, &products);
+
+    let final_totals = crate::simulate::species_totals(&state);
+    let o2_final = final_totals[config.substrate];
+    let supplied_total = wall_in - wall_out;
+    let balance = (o2_initial + supplied_total - consumed) - o2_final;
+    let balance_relative = if supplied_total.abs() > 0.0 {
+        balance.abs() / supplied_total.abs()
+    } else {
+        0.0
     };
 
-    let backend = format!("gpu ({})", device.info().backend).to_lowercase();
-    crate::simulate::run_reaction(config, step_cap, &backend, sink, diffuse)
+    let (min_tissue, mean_tissue) =
+        crate::simulate::tissue_statistics(&state[config.substrate], &config.region);
+    let penetration_depth =
+        crate::simulate::penetration_depth(&state[config.substrate], config.wall_value);
+    let wall_area = config.grid.face_area_x() * config.grid.ny() as f64;
+    let wall_flux = if time > 0.0 {
+        supplied_total / (wall_area * time)
+    } else {
+        0.0
+    };
+
+    let species_names = config.network.species().to_vec();
+    let supply_element = crate::simulate::supplied_element_content(
+        &config.formulas[config.substrate],
+        supplied_total,
+    );
+    let mut before = physis_reaction::element_totals(&config.formulas, &initial_totals);
+    for (element, amount) in &supply_element {
+        *before.entry(element.clone()).or_insert(0.0) += amount;
+    }
+    let after = physis_reaction::element_totals(&config.formulas, &final_totals);
+    let drifts = physis_reaction::relative_drift(&before, &after);
+    let elements: Vec<crate::simulate::ElementReport> = drifts
+        .iter()
+        .map(|(element, drift)| crate::simulate::ElementReport {
+            element: element.clone(),
+            before: before.get(element).copied().unwrap_or(0.0),
+            after: after.get(element).copied().unwrap_or(0.0),
+            supplied: supply_element.get(element).copied().unwrap_or(0.0),
+            relative_drift: *drift,
+        })
+        .collect();
+    let element_drift = elements
+        .iter()
+        .map(|report| report.relative_drift)
+        .fold(0.0_f64, f64::max);
+    let stoichiometry_balanced =
+        physis_reaction::element_imbalance(&config.network, &config.formulas).is_empty();
+
+    let conservation = ConservationReport {
+        mass_initial: o2_initial,
+        mass_final: o2_final,
+        mass_in: supplied_total,
+        mass_drift: balance,
+        ..ConservationReport::default()
+    };
+
+    Ok(Outcome {
+        backend: format!("gpu ({})", device.info().backend).to_lowercase(),
+        steps,
+        simulated_seconds: time,
+        max_courant,
+        conservation,
+        sphere_mean: f64::NAN,
+        water_mean: f64::NAN,
+        elapsed: Duration::ZERO,
+        reaction: Some(crate::simulate::ReactionOutcome {
+            o2_initial,
+            o2_final,
+            supplied: supplied_total,
+            consumed,
+            wall_flux,
+            balance,
+            balance_relative,
+            min_tissue,
+            mean_tissue,
+            penetration_depth,
+            analytic_depth: config.analytic_depth,
+            warmup_steps,
+            species_names,
+            species_totals: final_totals,
+            elements,
+            element_drift,
+            stoichiometry_balanced,
+        }),
+        reaction_spatial3d: None,
+        flow: None,
+        flow3d: None,
+        mpm: None,
+        surrogate: None,
+        field: Some(FinalField::TwoD {
+            name: config.network.species()[config.substrate].clone(),
+            field: state[config.substrate].clone(),
+        }),
+    })
 }
 
 /// Runs the coupled thermal–flow configuration on the GPU by at most

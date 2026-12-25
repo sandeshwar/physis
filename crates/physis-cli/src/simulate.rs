@@ -3660,11 +3660,11 @@ fn ledger_closes(
 }
 
 /// Sums the per-cell concentration fields into total moles per species.
-fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
+pub(crate) fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
     state.iter().map(Scalar2D::volume_integral).collect()
 }
 
-fn supplied_element_content(
+pub(crate) fn supplied_element_content(
     formula: &Formula,
     supplied: f64,
 ) -> std::collections::BTreeMap<String, f64> {
@@ -3871,7 +3871,7 @@ fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
     change
 }
 
-fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
+pub(crate) fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
     let mut min = f64::INFINITY;
     let mut total = KahanSum::new();
     let mut count = 0;
@@ -3889,7 +3889,7 @@ fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
     (min, mean)
 }
 
-fn penetration_depth(state: &Scalar2D, wall_value: f64) -> f64 {
+pub(crate) fn penetration_depth(state: &Scalar2D, wall_value: f64) -> f64 {
     let grid = state.grid();
     let target = wall_value / std::f64::consts::E;
     let mut previous = column_mean(state, 0);
