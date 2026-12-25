@@ -29,15 +29,15 @@ The short version of the current state:
   `SoftVolume3D` domain is outside the subset.
 - `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
-  brick refinement. With `--backend gpu`, a 2D `--tiles BX BY` run steps the
-  brick layout on the device through `DsTiledTransportSolver` and a 3D
-  `--tiles BX BY BZ` run through `DsTiledTransportSolver3D` (device-side halo
-  gather, every brick advancing together); a 3D `--amr` run steps its refined
-  bricks through `DsAmrTransport3D` while the octree and split/merge decisions
-  stay on the host, and a 2D `--amr` run stays on the CPU and prints a note when
-  the GPU is requested. Coupled and reaction runs reject either flag with exit
-  code `2` and an error naming the lowering; `--tiles` also requires two brick
-  counts in 2D (three in 3D) that divide the grid evenly.
+  brick refinement. With `--backend gpu`, a 2D or 3D `--tiles` run steps the
+  brick layout on the device through `DsTiledTransportSolver` /
+  `DsTiledTransportSolver3D` (device-side halo gather, two-level cell buckets,
+  every brick advancing together), and a 2D or 3D `--amr` run steps its refined
+  bricks on the device through `DsAmrTransport2D` / `DsAmrTransport3D` while
+  the split and merge decisions stay on the host. Coupled and reaction runs
+  reject either flag with exit code `2` and an error naming the lowering;
+  `--tiles` also requires two brick counts in 2D (three in 3D) that divide the
+  grid evenly.
 - `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D or 3D
   conduction comparison through `physis-scale`: it checks the upscaled effective
   tensors against their arithmetic/harmonic bounds, compares the coarse solve
@@ -1334,12 +1334,10 @@ cover.
   and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
-  With `--backend gpu`, a 2D `--tiles BX BY` and a 3D `--tiles BX BY BZ` run
-  step that brick decomposition on the device through `DsTiledTransportSolver`
-  and `DsTiledTransportSolver3D`, and a 3D `--amr` run steps its refined bricks
-  through `DsAmrTransport3D` with the octree and split/merge decisions on the
-  host; a 2D `--amr` run stays on the CPU and prints a note when the GPU is
-  requested.
+  With `--backend gpu`, a 2D or 3D `--tiles` run steps that brick decomposition
+  on the device through `DsTiledTransportSolver` / `DsTiledTransportSolver3D`,
+  and a 2D or 3D `--amr` run steps its refined bricks on the device through
+  `DsAmrTransport2D` / `DsAmrTransport3D`.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
   and 3D conduction comparison through `physis-scale` and `--zoom-runtime` runs

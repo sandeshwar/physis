@@ -610,10 +610,10 @@ amr register traffic: 0.0 (peak pending 0.0)
 
 Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
 and covers the 2D and 3D conduction lowerings; the coupled and reaction
-lowerings reject it with exit code `2`. On the 3D conduction lowering, adding
-`--backend gpu` steps each refinement level's brick grid on the device
+lowerings reject it with exit code `2`. Adding `--backend gpu` steps each
+refinement level's brick grid on the device for both 2D and 3D conduction
 (`backend: gpu (metal) (amr)`) while the split and merge decisions stay on the
-host; the 2D adaptive schedule remains CPU-only and prints a note.
+host.
 
 ### Run the language-feature conduction example
 
@@ -701,9 +701,9 @@ tiling: the 2D brick decomposition steps on the device with a device-side halo g
 `--tiles BX BY [BZ]` is wired for the 2D and 3D conduction lowerings. Coupled
 and reaction modules exit `2` and print one `error:` line naming the lowering
 that was refused; `--tiles` also requires two brick counts in 2D (three in 3D)
-and a decomposition that divides the grid evenly. A 2D `--amr` run with
-`--backend gpu` prints a note and stays on the CPU; a 3D `--amr` run executes
-its adaptive bricks on the device and reports `backend: gpu (metal) (amr)`. The
+and a decomposition that divides the grid evenly. A 2D or 3D `--amr` run with
+`--backend gpu` executes its adaptive bricks on the device and reports
+`backend: gpu (metal) (amr)`. The
 exact rejection lines are pinned in the
 [architecture page](architecture.md#the-tiled-conduction-run).
 

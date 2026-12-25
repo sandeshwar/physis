@@ -159,7 +159,7 @@ impl Brick {
         &self.values
     }
 
-    fn values_mut(&mut self) -> &mut [f64] {
+    pub fn values_mut(&mut self) -> &mut [f64] {
         &mut self.values
     }
 
@@ -294,6 +294,11 @@ impl Patch {
         self.bricks.get(&key)
     }
 
+    /// Mutable access to one brick, used when a device step lands here.
+    pub fn brick_mut(&mut self, key: Key) -> Option<&mut Brick> {
+        self.bricks.get_mut(&key)
+    }
+
     /// Finest level any brick currently uses.
     pub fn used_max_level(&self) -> u8 {
         self.bricks.keys().map(|key| key.level()).max().unwrap_or(0)
@@ -301,6 +306,38 @@ impl Patch {
 
     pub fn stats(&self) -> RefineStats {
         self.stats
+    }
+
+    /// Pending coarse–fine register mass as `(level, global cell, mass)`.
+    pub fn register_entries(&self) -> Vec<(u8, [i64; 2], f64)> {
+        self.registers
+            .iter()
+            .map(|(id, mass)| (id.level, [id.gx, id.gy], *mass))
+            .collect()
+    }
+
+    /// Replaces the pending coarse–fine register from `(level, global cell, mass)`.
+    pub fn replace_registers(&mut self, entries: &[(u8, [i64; 2], f64)]) {
+        self.registers.clear();
+        for &(level, [gx, gy], mass) in entries {
+            if mass != 0.0 {
+                *self
+                    .registers
+                    .entry(CellId { level, gx, gy })
+                    .or_insert(0.0) += mass;
+            }
+        }
+    }
+
+    /// Adds `abs_mass` to the cumulative register traffic ledger.
+    pub fn add_register_traffic(&mut self, abs_mass: f64) {
+        self.stats.register_traffic += abs_mass;
+    }
+
+    /// Updates the peak pending register mass after an externally stepped interval.
+    pub fn observe_pending(&mut self) {
+        let pending = self.pending_mass();
+        self.stats.peak_pending = self.stats.peak_pending.max(pending);
     }
 
     pub fn retained(&self, key: Key) -> Option<&[f64]> {

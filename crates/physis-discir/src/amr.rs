@@ -258,6 +258,29 @@ impl AmrDomain {
 
     /// Runs `intervals` coarse intervals and measures the outcome.
     pub fn run(&mut self, intervals: u32) -> AmrRunReport {
+        self.run_with(intervals, |patch, dt, velocity| {
+            patch.advance(&Flow::new(velocity), dt);
+            Ok(())
+        })
+        .expect("the CPU brick advance cannot fail")
+    }
+
+    /// Runs `intervals` coarse intervals, delegating the brick stepping of
+    /// each interval to `advance` while keeping every split and merge on the
+    /// host.
+    ///
+    /// `advance` receives the patch, the coarse interval length and the
+    /// advection velocity (in base cells per unit time). It is called once per
+    /// interval after `adapt`, and must leave the updated brick values
+    /// and the pending coarse–fine register in the patch.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever error `advance` reports.
+    pub fn run_with<F>(&mut self, intervals: u32, mut advance: F) -> Result<AmrRunReport, String>
+    where
+        F: FnMut(&mut Patch, f64, [f64; 2]) -> Result<(), String>,
+    {
         let clock = Instant::now();
         let mass_start = self.mass();
         let energy_start = self.energy();
@@ -266,7 +289,8 @@ impl AmrDomain {
             if self.refining {
                 self.adapt();
             }
-            self.advance();
+            advance(&mut self.patch, self.config.dt, self.config.velocity)?;
+            self.patch.observe_pending();
         }
         let in_flight = self.patch.pending_net();
         let closed = self.patch.flush_registers();
@@ -274,7 +298,7 @@ impl AmrDomain {
         let after = self.patch.stats();
         let mass_end = self.mass();
         let energy_end = self.energy();
-        AmrRunReport {
+        Ok(AmrRunReport {
             intervals,
             dt: self.config.dt,
             bricks: self.patch.bricks_len(),
@@ -293,7 +317,7 @@ impl AmrDomain {
             energy_end,
             cells_per_level: self.cells_per_level(),
             elapsed: clock.elapsed(),
-        }
+        })
     }
 
     /// Mean absolute difference against `reference` on the base cell grid.
