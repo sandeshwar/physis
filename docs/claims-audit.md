@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 262 | 0 | 17 | 28 | 307 |
+| 266 | 0 | 17 | 28 | 311 |
 
 ## README.md
 
@@ -90,6 +90,10 @@ claims pinned by the docs-snippet tests.
 | R53 | MPM fluid-coupled soft-block terminal velocity (m/s) | `0.0043237826568003936` | same run and test | verified |
 | R54 | MPM fluid-coupled soft-block Schiller–Naumann error (%) | `0.08438762003685638` | same run and test | verified |
 | R55 | MPM fluid-coupled soft-block relative mass drift | `1.6176895428196529e-15` | same run and test | verified |
+| R56 | `physis check` thermal_phases_2d reports ok items | `12` | `physis check examples/thermal_phases_2d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R57 | language-feature conduction steps | `3` | `physis run examples/thermal_phases_2d.phys --backend cpu`; `docs_snippets.rs::phases_conduction_run_matches_docs` | verified |
+| R58 | language-feature conduction final sphere mean (K) | `598.1600054702662` | same run and test | verified |
+| R59 | language-feature conduction final water mean (K) | `293.15539664715544` | same run and test | verified |
 
 ## docs/benchmarks.md
 

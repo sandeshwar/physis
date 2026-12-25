@@ -170,6 +170,7 @@ fn example_programs_check_clean() {
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
         "examples/soft_block_fluid_3d.phys",
+        "examples/thermal_phases_2d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)
@@ -231,6 +232,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
         "examples/soft_block_fluid_3d.phys",
+        "examples/thermal_phases_2d.phys",
     ] {
         let output = Command::new(EXE)
             .args(["check", relative])
@@ -1300,6 +1302,42 @@ fn mpm_soft_block_fluid_run_matches_docs() {
         (
             "docs/architecture.md",
             "<!-- architecture-mpm-fluid-run-output",
+        ),
+    ] {
+        let expected = text_block_after(&root.join(path), marker);
+        assert_lines_present(&actual, &expected, path);
+    }
+}
+
+/// The language-feature conduction run's stable lines, pinned in the README,
+/// the quickstart, the examples README and the architecture page.
+#[test]
+fn phases_conduction_run_matches_docs() {
+    let root = workspace_root();
+    let output = Command::new(EXE)
+        .args(["run", "examples/thermal_phases_2d.phys", "--backend", "cpu"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "language-feature conduction run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end(),
+        String::from_utf8_lossy(&output.stdout).trim_end()
+    );
+
+    for (path, marker) in [
+        ("README.md", "<!-- readme-phases-run-output"),
+        ("docs/quickstart.md", "<!-- quickstart-phases-run-output"),
+        ("examples/README.md", "<!-- examples-phases-run-output"),
+        (
+            "docs/architecture.md",
+            "<!-- architecture-phases-run-output",
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
