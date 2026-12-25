@@ -256,7 +256,7 @@ water mean temperature: 293.15539664715544 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **1091 tests** (1057 library/integration plus
+- `cargo test --workspace` passes **1103 tests** (1069 library/integration plus
   34 doctests; one ignored cylinder refinement), with every non-ignored test
   passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
@@ -296,7 +296,7 @@ and `vel`/`omega` release a 2D body; and a population lowers to a Gillespie
 birth–death run (`examples/population_growth.phys`). `physis-mpm` combines J2
 plasticity with scalar damage, couples elastic, plastic, damaging and
 plastic-damage bodies to a 3D flow, and exposes resampling. The claims audit
-is refreshed to 262 verified rows, and the workspace test count is 1091.
+is refreshed to 262 verified rows, and the workspace test count is 1103.
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
