@@ -3589,6 +3589,198 @@ fn coupled_soft_block_settles_at_schiller_naumann_terminal_velocity() {
     );
 }
 
+/// The settling block with a J2 plasticity declaration: the body is coupled to
+/// the fluid and yields through the same exchange.
+const MPM_COUPLED_PLASTIC_BLOCK: &str = r#"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1.2), adaptive: 5cm..5cm]
+
+material Water {
+    rho: 1000.0<kg/m³>,
+    mu: 0.5<Pa*s>
+}
+
+material Rubber {
+    rho: 2000.0<kg/m³>, E: 1.0e5<Pa>, nu: 0.3
+}
+
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (1.612e-3, 1.612e-3, 1.612e-3)<m>),
+    pos: (0.5, 0.5, 0.6)<m>,
+    gravity: (0, -9.81, 0)<m/s^2>,
+    yield_stress: 500<Pa>,
+    fluid: Water
+}
+
+solve Settle for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#;
+
+/// The same block with a scalar damage declaration instead of plasticity.
+const MPM_COUPLED_DAMAGE_BLOCK: &str = r#"
+domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1.2), adaptive: 5cm..5cm]
+
+material Water {
+    rho: 1000.0<kg/m³>,
+    mu: 0.5<Pa*s>
+}
+
+material Rubber {
+    rho: 2000.0<kg/m³>, E: 1.0e5<Pa>, nu: 0.3
+}
+
+body Block : SoftBody<Rubber> {
+    shape: Box3D(size: (1.612e-3, 1.612e-3, 1.612e-3)<m>),
+    pos: (0.5, 0.5, 0.6)<m>,
+    gravity: (0, -9.81, 0)<m/s^2>,
+    fracture_strength: 200<Pa>,
+    fracture_energy: 1.6<J/m^2>,
+    fluid: Water
+}
+
+solve Settle for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#;
+
+#[test]
+fn mpm_coupled_plastic_block_settles_in_water() {
+    let fixture = TempPhys::new(MPM_COUPLED_PLASTIC_BLOCK);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the coupled plastic block run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let measured = value_after(&report, "terminal velocity:");
+    let corrected = value_after(&report, "Schiller-Naumann terminal velocity:");
+    let relative = (measured - corrected).abs() / corrected;
+    assert!(
+        relative < 0.02,
+        "terminal velocity {measured:e} m/s disagrees with Schiller-Naumann {corrected:e} m/s \
+         by {:.3}%\n{report}",
+        100.0 * relative
+    );
+    let residual = value_after(&report, "momentum residual:");
+    assert!(
+        residual < 1e-10,
+        "momentum residual {residual:e} must close the pair ledger\n{report}"
+    );
+    let drift = relative_after(&report, "mass drift:");
+    assert!(
+        drift < 1e-12,
+        "relative mass drift {drift:e} must stay at machine precision\n{report}"
+    );
+    for key in [
+        "plasticity: J2 yield stress 500.0 Pa, hardening 0.0 Pa",
+        "peak mean von Mises stress:",
+        "max plastic strain:",
+        "fluid coupling: Water",
+    ] {
+        assert!(
+            report.contains(key),
+            "the coupled plastic report is missing `{key}`:\n{report}"
+        );
+    }
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("plasticity: J2 yield with sigma_y"),
+        "the lowering notes name the plastic model:\n{notes}"
+    );
+    assert!(
+        notes.contains("coupled: body `Block`"),
+        "the lowering notes name the fluid coupling:\n{notes}"
+    );
+}
+
+#[test]
+fn mpm_coupled_damage_block_settles_in_water() {
+    let fixture = TempPhys::new(MPM_COUPLED_DAMAGE_BLOCK);
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the coupled damaging block run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let measured = value_after(&report, "terminal velocity:");
+    let corrected = value_after(&report, "Schiller-Naumann terminal velocity:");
+    let relative = (measured - corrected).abs() / corrected;
+    assert!(
+        relative < 0.02,
+        "terminal velocity {measured:e} m/s disagrees with Schiller-Naumann {corrected:e} m/s \
+         by {:.3}%\n{report}",
+        100.0 * relative
+    );
+    let residual = value_after(&report, "momentum residual:");
+    assert!(
+        residual < 1e-10,
+        "momentum residual {residual:e} must close the pair ledger\n{report}"
+    );
+    let drift = relative_after(&report, "mass drift:");
+    assert!(
+        drift < 1e-12,
+        "relative mass drift {drift:e} must stay at machine precision\n{report}"
+    );
+    for key in [
+        "damage: scalar tensile strength 200.0 Pa, fracture energy 1.6 J/m^2",
+        "mean damage:",
+        "dissipated energy:",
+        "fluid coupling: Water",
+    ] {
+        assert!(
+            report.contains(key),
+            "the coupled damage report is missing `{key}`:\n{report}"
+        );
+    }
+    assert!(
+        !report.contains("not coupled"),
+        "a coupled damaging run must not report itself as uncoupled:\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("damage: scalar tensile damage with f_t = 2e2 Pa"),
+        "the lowering notes name the damage model:\n{notes}"
+    );
+    assert!(
+        notes.contains("coupled: body `Block`"),
+        "the lowering notes name the fluid coupling:\n{notes}"
+    );
+}
+
+#[test]
+fn mpm_rejects_plasticity_and_damage_on_one_body() {
+    let fixture = TempPhys::new(
+        r#"
+domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Tissue { rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }
+body Bar : SoftBody<Tissue> {
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
+    pos: (0.03, 0.03, 0.1)<m>,
+    yield_stress: 1000<Pa>,
+    fracture_strength: 200<Pa>,
+    fracture_energy: 1.6<J/m^2>
+}
+solve Tension for 0.01<s> { timestep : local_cfl(max_courant: 0.1) }
+"#,
+    );
+    let output = fixture.run();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "declaring both inelastic models must fail lowering:\nstderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("cannot declare both J2 plasticity"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// A 3D bar pulled along `z` with a scalar damage declaration. The section is
 /// `0.06 × 0.06 m`, so the fracture budget is `G_c × A = 5.76e-3 J`.
 const MPM_DAMAGE_BAR: &str = r#"

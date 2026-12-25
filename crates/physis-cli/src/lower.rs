@@ -1274,7 +1274,8 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         return Err(LowerError::new(
             &body.name,
             "a body cannot declare both J2 plasticity (`yield_stress`) and scalar damage \
-             (`fracture_strength`/`fracture_energy`) yet",
+             (`fracture_strength`/`fracture_energy`): `physis-mpm` has no combined \
+             plastic-damage solver yet",
         ));
     }
     let model = if let Some(expr) = yield_expr {
@@ -1344,16 +1345,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
 
     let body_volume = (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2]);
     let fluid = match body_property(body, "fluid") {
-        Some(expr) => {
-            if model != MpmModel::Elastic {
-                return Err(LowerError::new(
-                    &body.name,
-                    "fluid coupling is only supported for an elastic `SoftBody` (it cannot be \
-                     combined with J2 plasticity or scalar damage yet)",
-                ));
-            }
-            Some(lower_mpm_fluid(expr, &materials, &body.name, body_volume)?)
-        }
+        Some(expr) => Some(lower_mpm_fluid(expr, &materials, &body.name, body_volume)?),
         None => None,
     };
 

@@ -3542,14 +3542,286 @@ fn execute_coupled_mpm(
     )
     .with_gravity(config.config.gravity)
     .with_drag(DragModel::SchillerNaumann);
-    let mut coupling = Coupling::new(
-        config.grid.clone(),
-        config.material,
-        config.particles.clone(),
-        coupling_config,
-    )
-    .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+    match config.model {
+        MpmModel::Elastic => {
+            let mut coupling = Coupling::new(
+                config.grid.clone(),
+                config.material,
+                config.particles.clone(),
+                coupling_config,
+            )
+            .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+            let stats = run_coupled_loop(&mut coupling, steps)?;
+            Ok(finish_coupled_mpm_outcome(
+                config,
+                fluid,
+                steps,
+                initial_mass,
+                centroid_initial,
+                stats,
+                None,
+                None,
+            ))
+        }
+        MpmModel::Plastic {
+            yield_stress,
+            hardening,
+        } => {
+            let material = J2Plasticity::new(config.material, yield_stress, hardening)
+                .map_err(|error| format!("MPM plastic model failed: {error}"))?;
+            let mut plastic_config = PlasticConfig::new(config.config.dt);
+            plastic_config.gravity = config.config.gravity;
+            plastic_config.scheme = config.config.scheme;
+            plastic_config.walls = config.config.walls;
+            if let Some(grips) = config.grips {
+                plastic_config.grips = Some(grips);
+                plastic_config.axis = config.load_axis.unwrap_or(0);
+            }
+            let mut coupling = Coupling::plastic(
+                config.grid.clone(),
+                material,
+                config.particles.clone(),
+                plastic_config,
+                coupling_config,
+            )
+            .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let report = coupling.plastic_body().report();
+            let plasticity = PlasticityOutcome {
+                yield_stress,
+                hardening,
+                peak_mean_equivalent_stress: stats.peak_equivalent_stress,
+                peak_axial_stress: stats.peak_axial_stress,
+                mean_equivalent_stress: report.mean_equivalent_stress,
+                mean_plastic_strain: report.mean_plastic_strain,
+                max_plastic_strain: report.max_plastic_strain,
+                dissipated: report.dissipated,
+            };
+            Ok(finish_coupled_mpm_outcome(
+                config,
+                fluid,
+                steps,
+                initial_mass,
+                centroid_initial,
+                stats,
+                Some(plasticity),
+                None,
+            ))
+        }
+        MpmModel::Damage {
+            tensile_strength,
+            fracture_energy,
+            band_width,
+        } => {
+            let params = FractureParams::new(
+                tensile_strength,
+                fracture_energy,
+                band_width,
+                config.material.youngs_modulus(),
+            )
+            .map_err(|error| format!("MPM damage model failed: {error}"))?;
+            let mut fracture_config = FractureConfig::new(config.config.dt);
+            fracture_config.gravity = config.config.gravity;
+            fracture_config.scheme = config.config.scheme;
+            fracture_config.walls = config.config.walls;
+            if let Some(grips) = config.grips {
+                fracture_config.grips = Some(grips);
+                fracture_config.axis = config.load_axis.unwrap_or(0);
+            }
+            let mut coupling = Coupling::damage(
+                config.grid.clone(),
+                config.material,
+                config.particles.clone(),
+                params,
+                fracture_config,
+                coupling_config,
+            )
+            .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
+            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let report = coupling.damage_body().report();
+            let damage = DamageOutcome {
+                tensile_strength,
+                fracture_energy,
+                band_width,
+                mean_damage: report.mean_damage,
+                broken_fraction: report.broken_fraction,
+                dissipated: report.dissipated,
+                released: report.released,
+                elastic_energy: report.elastic_energy,
+                peak_axial_stress: stats.peak_axial_stress,
+                mean_axial_stress: report.mean_axial_stress,
+            };
+            Ok(finish_coupled_mpm_outcome(
+                config,
+                fluid,
+                steps,
+                initial_mass,
+                centroid_initial,
+                stats,
+                None,
+                Some(damage),
+            ))
+        }
+    }
+}
 
+fn max_particle_speed(particles: &[physis_mpm::Particle]) -> f64 {
+    particles
+        .iter()
+        .map(|particle| {
+            (particle.velocity[0] * particle.velocity[0]
+                + particle.velocity[1] * particle.velocity[1]
+                + particle.velocity[2] * particle.velocity[2])
+                .sqrt()
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+/// Per-step figures the coupled runner needs, whatever the body type.
+struct CoupledStepFigures {
+    ledger_relative: f64,
+    max_divergence: f64,
+    pressure_iterations: usize,
+    transfer_gap: Option<f64>,
+    mean_axial_stress: f64,
+    mean_equivalent_stress: f64,
+}
+
+/// Accumulated figures of a coupled run over any body type.
+struct CoupledStats {
+    mass: f64,
+    momentum: [f64; 3],
+    window_velocity: [f64; 3],
+    centroid_final: [f64; 3],
+    max_speed: f64,
+    total_energy: f64,
+    transfer_gap: Option<f64>,
+    worst_ledger: f64,
+    worst_divergence: f64,
+    pressure_iterations: usize,
+    peak_axial_stress: f64,
+    peak_equivalent_stress: f64,
+}
+
+/// The operations the coupled runner needs from a body and its flow.
+trait CoupledRun {
+    fn step_figures(&mut self) -> Result<CoupledStepFigures, String>;
+    fn run_mass(&self) -> f64;
+    fn run_momentum(&self) -> [f64; 3];
+    fn run_centroid(&self) -> [f64; 3];
+    fn run_max_speed(&self) -> f64;
+    fn run_total_energy(&self) -> f64;
+}
+
+impl CoupledRun for Coupling<Mpm> {
+    fn step_figures(&mut self) -> Result<CoupledStepFigures, String> {
+        let report = self
+            .step()
+            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
+        Ok(CoupledStepFigures {
+            ledger_relative: report.ledger_relative,
+            max_divergence: report.max_divergence,
+            pressure_iterations: report.pressure_iterations,
+            transfer_gap: Some((report.body.particle_mass - report.body.transferred_mass).abs()),
+            mean_axial_stress: 0.0,
+            mean_equivalent_stress: 0.0,
+        })
+    }
+
+    fn run_mass(&self) -> f64 {
+        Coupling::mass(self)
+    }
+
+    fn run_momentum(&self) -> [f64; 3] {
+        Coupling::momentum(self)
+    }
+
+    fn run_centroid(&self) -> [f64; 3] {
+        Coupling::centroid(self)
+    }
+
+    fn run_max_speed(&self) -> f64 {
+        max_particle_speed(self.particles())
+    }
+
+    fn run_total_energy(&self) -> f64 {
+        Coupling::total_energy(self)
+    }
+}
+
+impl CoupledRun for Coupling<PlasticBody> {
+    fn step_figures(&mut self) -> Result<CoupledStepFigures, String> {
+        let report = self
+            .step()
+            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
+        Ok(CoupledStepFigures {
+            ledger_relative: report.ledger_relative,
+            max_divergence: report.max_divergence,
+            pressure_iterations: report.pressure_iterations,
+            transfer_gap: None,
+            mean_axial_stress: report.body.mean_axial_stress,
+            mean_equivalent_stress: report.body.mean_equivalent_stress,
+        })
+    }
+
+    fn run_mass(&self) -> f64 {
+        Coupling::mass(self)
+    }
+
+    fn run_momentum(&self) -> [f64; 3] {
+        Coupling::momentum(self)
+    }
+
+    fn run_centroid(&self) -> [f64; 3] {
+        Coupling::centroid(self)
+    }
+
+    fn run_max_speed(&self) -> f64 {
+        max_particle_speed(self.particles())
+    }
+
+    fn run_total_energy(&self) -> f64 {
+        Coupling::total_energy(self)
+    }
+}
+
+impl CoupledRun for Coupling<FractureBody> {
+    fn step_figures(&mut self) -> Result<CoupledStepFigures, String> {
+        let report = self
+            .step()
+            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
+        Ok(CoupledStepFigures {
+            ledger_relative: report.ledger_relative,
+            max_divergence: report.max_divergence,
+            pressure_iterations: report.pressure_iterations,
+            transfer_gap: None,
+            mean_axial_stress: report.body.mean_axial_stress,
+            mean_equivalent_stress: 0.0,
+        })
+    }
+
+    fn run_mass(&self) -> f64 {
+        Coupling::mass(self)
+    }
+
+    fn run_momentum(&self) -> [f64; 3] {
+        Coupling::momentum(self)
+    }
+
+    fn run_centroid(&self) -> [f64; 3] {
+        Coupling::centroid(self)
+    }
+
+    fn run_max_speed(&self) -> f64 {
+        max_particle_speed(self.particles())
+    }
+
+    fn run_total_energy(&self) -> f64 {
+        Coupling::total_energy(self)
+    }
+}
+
+fn run_coupled_loop<C: CoupledRun>(coupling: &mut C, steps: usize) -> Result<CoupledStats, String> {
     let window = (steps / 5).max(1);
     let sample_from = steps.saturating_sub(window);
     let mut samples = [0.0; 3];
@@ -3557,19 +3829,22 @@ fn execute_coupled_mpm(
     let mut worst_ledger = 0.0_f64;
     let mut worst_divergence = 0.0_f64;
     let mut pressure_iterations = 0usize;
-    let mut transfer_gap = 0.0_f64;
+    let mut transfer_gap: Option<f64> = None;
+    let mut peak_axial_stress = 0.0_f64;
+    let mut peak_equivalent_stress = 0.0_f64;
     for step in 1..=steps {
-        let report = coupling
-            .step()
-            .map_err(|error| format!("MPM fluid coupling step failed: {error}"))?;
-        worst_ledger = worst_ledger.max(report.ledger_relative);
-        worst_divergence = worst_divergence.max(report.max_divergence);
-        pressure_iterations = pressure_iterations.max(report.pressure_iterations);
-        transfer_gap =
-            transfer_gap.max((report.mpm.particle_mass - report.mpm.transferred_mass).abs());
+        let figures = coupling.step_figures()?;
+        worst_ledger = worst_ledger.max(figures.ledger_relative);
+        worst_divergence = worst_divergence.max(figures.max_divergence);
+        pressure_iterations = pressure_iterations.max(figures.pressure_iterations);
+        if let Some(gap) = figures.transfer_gap {
+            transfer_gap = Some(transfer_gap.map_or(gap, |current: f64| current.max(gap)));
+        }
+        peak_axial_stress = peak_axial_stress.max(figures.mean_axial_stress);
+        peak_equivalent_stress = peak_equivalent_stress.max(figures.mean_equivalent_stress);
         if step > sample_from {
-            let momentum = coupling.momentum();
-            let mass = coupling.mass();
+            let momentum = coupling.run_momentum();
+            let mass = coupling.run_mass();
             for (component, sample) in samples.iter_mut().enumerate() {
                 *sample += momentum[component] / mass;
             }
@@ -3577,21 +3852,48 @@ fn execute_coupled_mpm(
         }
     }
 
-    let mass = coupling.mass();
-    let momentum = coupling.momentum();
+    let mass = coupling.run_mass();
+    let momentum = coupling.run_momentum();
     let velocity = [momentum[0] / mass, momentum[1] / mass, momentum[2] / mass];
-    let mean_velocity = if sample_count > 0 {
+    let window_velocity = if sample_count > 0 {
         samples.map(|value| value / sample_count as f64)
     } else {
         velocity
     };
+    Ok(CoupledStats {
+        mass,
+        momentum,
+        window_velocity,
+        centroid_final: coupling.run_centroid(),
+        max_speed: coupling.run_max_speed(),
+        total_energy: coupling.run_total_energy(),
+        transfer_gap,
+        worst_ledger,
+        worst_divergence,
+        pressure_iterations,
+        peak_axial_stress,
+        peak_equivalent_stress,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_coupled_mpm_outcome(
+    config: &MpmCase,
+    fluid: &MpmFluid,
+    steps: usize,
+    initial_mass: f64,
+    centroid_initial: [f64; 3],
+    stats: CoupledStats,
+    plasticity: Option<PlasticityOutcome>,
+    damage: Option<DamageOutcome>,
+) -> Outcome {
     let gravity = config.config.gravity;
     let gravity_magnitude =
         (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
     let terminal_velocity = if gravity_magnitude > 0.0 {
-        (mean_velocity[0] * gravity[0]
-            + mean_velocity[1] * gravity[1]
-            + mean_velocity[2] * gravity[2])
+        (stats.window_velocity[0] * gravity[0]
+            + stats.window_velocity[1] * gravity[1]
+            + stats.window_velocity[2] * gravity[2])
             / gravity_magnitude
     } else {
         0.0
@@ -3615,33 +3917,24 @@ fn execute_coupled_mpm(
     } else {
         0.0
     };
-
-    let centroid_final = coupling.centroid();
-    let max_speed = coupling
-        .mpm()
-        .particles()
-        .iter()
-        .map(|particle| {
-            (particle.velocity[0] * particle.velocity[0]
-                + particle.velocity[1] * particle.velocity[1]
-                + particle.velocity[2] * particle.velocity[2])
-                .sqrt()
-        })
-        .fold(0.0_f64, f64::max);
-    let total_energy = coupling.mpm().energies()[3];
-    Ok(finish_mpm_outcome(
+    let velocity = [
+        stats.momentum[0] / stats.mass,
+        stats.momentum[1] / stats.mass,
+        stats.momentum[2] / stats.mass,
+    ];
+    finish_mpm_outcome(
         config,
         steps,
         initial_mass,
         centroid_initial,
-        mass,
-        centroid_final,
+        stats.mass,
+        stats.centroid_final,
         velocity,
-        max_speed,
-        total_energy,
-        Some(transfer_gap),
-        None,
-        None,
+        stats.max_speed,
+        stats.total_energy,
+        stats.transfer_gap,
+        plasticity,
+        damage,
         Some(CouplingOutcome {
             fluid_density: fluid.density,
             dynamic_viscosity: fluid.dynamic_viscosity,
@@ -3653,12 +3946,12 @@ fn execute_coupled_mpm(
             schiller_naumann,
             corrected_velocity,
             velocity_error,
-            momentum_residual: worst_ledger,
-            worst_divergence,
-            pressure_iterations,
+            momentum_residual: stats.worst_ledger,
+            worst_divergence: stats.worst_divergence,
+            pressure_iterations: stats.pressure_iterations,
         }),
         None,
-    ))
+    )
 }
 
 fn execute_elastic_mpm(
