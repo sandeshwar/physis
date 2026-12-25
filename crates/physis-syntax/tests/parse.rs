@@ -103,6 +103,52 @@ fn ascii_and_unicode_operators_produce_equal_asts() {
 }
 
 #[test]
+fn ascii_integral_spellings_produce_the_unicode_ast() {
+    for (ascii, unicode) in [
+        ("integral p", "∫ p"),
+        ("integral p dA", "∫ p dA"),
+        ("integral_S p", "∫_S p"),
+        ("integral_S (p * v) dA", "∫_S (p * v) dA"),
+        ("integral _S p dV", "∫ _S p dV"),
+    ] {
+        assert_eq!(
+            parse_initializer(ascii),
+            parse_initializer(unicode),
+            "`{ascii}` must match `{unicode}`"
+        );
+    }
+}
+
+#[test]
+fn integral_call_syntax_stays_an_ordinary_call() {
+    assert!(matches!(
+        parse_initializer("integral(T)"),
+        Expr::Call { .. }
+    ));
+}
+
+#[test]
+fn ascii_integral_round_trips_through_the_formatter() {
+    let source = "field F : Scalar<K> @Cell over D = integral_S (p * v) dA\n";
+    let items = parse_module(source);
+    let formatted = format(&items);
+    let reparsed = parse_module(&formatted);
+    assert_eq!(
+        reparsed, items,
+        "formatted output must parse to the same AST"
+    );
+    assert_eq!(
+        format(&reparsed),
+        formatted,
+        "formatting must be idempotent"
+    );
+    assert!(
+        formatted.contains('∫'),
+        "canonical output is Unicode: {formatted}"
+    );
+}
+
+#[test]
 fn lexer_records_byte_spans_for_every_token() {
     let source = "field T : Scalar<K> @Cell over Tank = 293.15<K>\n";
     let (tokens, errors) = physis_syntax::lexer::lex(source);

@@ -821,6 +821,13 @@ impl<'a> Parser<'a> {
             TokenKind::Nabla => self.parse_nabla(),
             TokenKind::Partial => self.parse_partial(),
             TokenKind::Integral => self.parse_integral(),
+            TokenKind::Ident(word)
+                if is_ascii_integral(&word)
+                    && !self.next_is_adjacent_lparen()
+                    && self.starts_primary_at(1) =>
+            {
+                self.parse_ascii_integral(&word)
+            }
             TokenKind::Bar => {
                 self.bump();
                 let expr = self.parse_expr()?;
@@ -879,17 +886,34 @@ impl<'a> Parser<'a> {
 
     fn parse_integral(&mut self) -> Result<Expr, ParseError> {
         self.bump();
-        let surface = match self.peek_kind().clone() {
+        let surface = self.parse_integral_surface()?;
+        self.finish_integral(surface)
+    }
+
+    fn parse_ascii_integral(&mut self, word: &str) -> Result<Expr, ParseError> {
+        self.bump();
+        let surface = match word.strip_prefix("integral_") {
+            Some(name) => Some(name.to_string()),
+            None => self.parse_integral_surface()?,
+        };
+        self.finish_integral(surface)
+    }
+
+    fn parse_integral_surface(&mut self) -> Result<Option<String>, ParseError> {
+        match self.peek_kind().clone() {
             TokenKind::Ident(name) if name.starts_with('_') && name.len() > 1 => {
                 self.bump();
-                Some(name[1..].to_string())
+                Ok(Some(name[1..].to_string()))
             }
             TokenKind::Ident(name) if name == "_" => {
                 self.bump();
-                Some(self.expect_ident("a surface name")?)
+                Ok(Some(self.expect_ident("a surface name")?))
             }
-            _ => None,
-        };
+            _ => Ok(None),
+        }
+    }
+
+    fn finish_integral(&mut self, surface: Option<String>) -> Result<Expr, ParseError> {
         let integrand = self.parse_expr()?;
         let measure = match self.peek_kind().clone() {
             TokenKind::Ident(name) if is_measure(&name) => {
@@ -1120,8 +1144,12 @@ impl<'a> Parser<'a> {
     }
 
     fn starts_primary(&self) -> bool {
+        self.starts_primary_at(0)
+    }
+
+    fn starts_primary_at(&self, offset: usize) -> bool {
         matches!(
-            self.peek_kind(),
+            self.peek_n(offset),
             TokenKind::Ident(_)
                 | TokenKind::Number(_)
                 | TokenKind::Str(_)
@@ -1131,6 +1159,16 @@ impl<'a> Parser<'a> {
                 | TokenKind::Integral
                 | TokenKind::Bar
         )
+    }
+
+    fn next_is_adjacent_lparen(&self) -> bool {
+        let Some(current) = self.tokens.get(self.pos) else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        matches!(next.kind, TokenKind::LParen) && next.span.start == current.span.end
     }
 }
 
@@ -1153,6 +1191,13 @@ fn is_item_start(word: &str) -> bool {
             | "couple"
             | "solve"
     )
+}
+
+fn is_ascii_integral(word: &str) -> bool {
+    word == "integral"
+        || word
+            .strip_prefix("integral_")
+            .is_some_and(|surface| !surface.is_empty())
 }
 
 fn is_measure(name: &str) -> bool {

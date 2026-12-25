@@ -297,7 +297,7 @@ term. The checker rejects an operand whose form does not fit the operator:
 | `a + b`, `a - b` | the same dimension and form | that form |
 | `a == b` | the same dimension on both sides; each side is form-checked | a balance equation |
 | `v\|_S` | any form; the surface name is not resolved as a domain | the same form |
-| `∫_S f dA` | any integrand; `dA`, `dV`, `dS`, `dl` add a measure dimension | `Point` |
+| `∫_S f dA`, `integral_S f dA` | any integrand; `dA`, `dV`, `dS`, `dl` add a measure dimension | `Point` |
 
 Multiplication is form-sensitive too: a `Point` scales any other form, two
 `Edge` terms multiply to `Edge`, `SymTensor` contracts with `Edge` to `Edge`,
@@ -395,14 +395,17 @@ Unicode operators and their ASCII call spellings produce the same AST:
 | `a × b` | `cross(a, b)` | `Expr::Binary { op: Cross }` |
 | `∂T/∂t`, `∂/∂t T` | `d/dt(T)` | `Expr::Partial` |
 | `DT/Dt` | `D/Dt(T)` | `Expr::MaterialDerivative` |
+| `∫_S f dA` | `integral_S f dA` | `Expr::Integral` |
 
 A bare `∇` is an AST node of its own (`Expr::GradOp`). It is what makes the
 advection term `(v · ∇)v` parse: a parenthesised group whose value is a dot
 product with `GradOp`, followed by a primary expression, is treated as a
 multiplication. `∫_S f dA` is `Expr::Integral`; the surface is optional and the
-`dA` measure is an identifier starting with `d`. There is no ASCII `integral`
-form: `integral(f)` parses as an ordinary call. `|x|` is absolute value, and a
-prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
+`dA` measure is an identifier starting with `d`. The ASCII `integral` prefix
+takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
+`integral _S f dA` all produce `Expr::Integral`. Because call syntax requires
+an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
+absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
 There are no user-defined functions, no indexing with `[]`, no `if`/`for`/`while`
 expressions, no string interpolation, and no modulo operator.
@@ -941,9 +944,6 @@ cover.
   parsed. Target references and guard parameters are checked; setting names and
   values are not. `physis run` supports only a horizon and
   `local_cfl(max_courant: …)`.
-- **ASCII spellings.** `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and
-  `D/Dt` exist. The blueprint's `integral` spelling is not implemented: there is
-  no ASCII form for `∫`, and `integral(x)` is an ordinary call expression.
 - **Expression language.** No indexing (`v[i]`), no user-defined functions, no
   string interpolation or raw strings, no modulo, no member assignment beyond
   `=`/`+=`/`-=` statements, and no implicit multiplication except the special

@@ -216,6 +216,60 @@ impl Drop for TempPhys {
 }
 
 #[test]
+fn ascii_integral_law_checks_like_unicode_and_survives_fmt() {
+    let unicode = "\
+domain D : Volume2D<m>
+field p : Scalar<Pa> @Cell over D = 1<Pa>
+law L over D { ∫_S p dA == 0<Pa*m²> }
+";
+    let ascii = "\
+domain D : Volume2D<m>
+field p : Scalar<Pa> @Cell over D = 1<Pa>
+law L over D { integral_S p dA == 0<Pa*m²> }
+";
+    let unicode_fixture = TempPhys::new(unicode);
+    let ascii_fixture = TempPhys::new(ascii);
+
+    let unicode_output = physis(&["check", unicode_fixture.path.to_str().expect("utf-8 path")]);
+    let ascii_output = physis(&["check", ascii_fixture.path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        unicode_output.status.code(),
+        Some(0),
+        "the Unicode law must check:\nstderr:\n{}",
+        stderr(&unicode_output)
+    );
+    assert_eq!(
+        ascii_output.status.code(),
+        Some(0),
+        "the ASCII law must check:\nstderr:\n{}",
+        stderr(&ascii_output)
+    );
+    assert_eq!(stdout(&ascii_output), stdout(&unicode_output));
+    assert_eq!(stdout(&ascii_output).trim(), "ok: 3 items");
+
+    let formatted = physis(&["fmt", ascii_fixture.path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        formatted.status.code(),
+        Some(0),
+        "physis fmt must accept the ASCII integral:\nstderr:\n{}",
+        stderr(&formatted)
+    );
+    assert!(stdout(&formatted).contains('∫'));
+    let formatted_fixture = TempPhys::new(&stdout(&formatted));
+    let reparsed = physis(&[
+        "check",
+        formatted_fixture.path.to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(
+        reparsed.status.code(),
+        Some(0),
+        "formatted output must re-check:\nstderr:\n{}",
+        stderr(&reparsed)
+    );
+    assert_eq!(stdout(&reparsed).trim(), "ok: 3 items");
+}
+
+#[test]
 fn hot_sphere_example_runs_and_conserves_energy() {
     let output = run_example(&[]);
     assert_eq!(
