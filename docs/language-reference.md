@@ -29,13 +29,15 @@ The short version of the current state:
   `SoftVolume3D` domain is outside the subset.
 - `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
-  brick refinement. With `--backend gpu`, a 2D `--tiles BX BY` run steps the
-  brick layout on the device through `DsTiledTransportSolver` (device-side
-  halo gather, two-level cell buckets, every brick advancing together);
-  3D `--tiles` and `--amr` stay on the CPU and print a note when the GPU is
-  requested. Coupled and reaction runs reject either flag with exit code
-  `2` and an error naming the lowering; `--tiles` also requires two brick
-  counts in 2D (three in 3D) that divide the grid evenly.
+  brick refinement. With `--backend gpu`, a 2D or 3D `--tiles` run steps the
+  brick layout on the device through `DsTiledTransportSolver` /
+  `DsTiledTransportSolver3D` (device-side halo gather, two-level cell buckets,
+  every brick advancing together), and a 3D `--amr` run steps its refined
+  bricks on the device through `DsAmrTransport3D` while the split and merge
+  decisions stay on the host; a 2D `--amr` run stays on the CPU and prints a
+  note when the GPU is requested. Coupled and reaction runs reject either flag
+  with exit code `2` and an error naming the lowering; `--tiles` also requires
+  two brick counts in 2D (three in 3D) that divide the grid evenly.
 - `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D or 3D
   conduction comparison through `physis-scale`: it checks the upscaled effective
   tensors against their arithmetic/harmonic bounds, compares the coarse solve
@@ -1308,10 +1310,12 @@ cover.
   and thermal diffusion on the device at 32,768 cells or more and keeps them on
   the host below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells
-  or more and keeps them on the host below. The 2D and 3D flow lowerings always
-  use no-slip bounds: the library's inflow/outflow boundaries (with the 2D
-  homogeneous Dirichlet pressure outlet) and MPM resampling are not reachable
-  from `physis run` yet.
+  or more and keeps them on the host below. The 2D and 3D flow lowerings use
+  no-slip bounds; a body-less 2D momentum module whose domain declares an
+  `inflow` attribute takes the open-channel path (left-side inflow, right-side
+  zero-gradient outflow, homogeneous Dirichlet pressure outlet in 2D), and an
+  elastic `SoftBody` that declares `max_stretch` resamples its material points
+  when the particle axis exceeds the threshold.
   A single `reaction` declaration
   selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
@@ -1327,9 +1331,11 @@ cover.
   and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
-  With `--backend gpu`, a 2D `--tiles BX BY` run steps that brick decomposition
-  on the device through `DsTiledTransportSolver`; 3D `--tiles` and `--amr` stay
-  on the CPU and print a note when the GPU is requested.
+  With `--backend gpu`, a 2D or 3D `--tiles` run steps that brick decomposition
+  on the device through `DsTiledTransportSolver` / `DsTiledTransportSolver3D`,
+  and a 3D `--amr` run steps its refined bricks on the device through
+  `DsAmrTransport3D`; a 2D `--amr` run stays on the CPU and prints a note when
+  the GPU is requested.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
   and 3D conduction comparison through `physis-scale` and `--zoom-runtime` runs

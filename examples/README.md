@@ -1,6 +1,6 @@
 # Physis examples
 
-Nine complete `.phys` programs, plus a C embedding example. Eight programs run
+Ten complete `.phys` programs, plus a C embedding example. Nine programs run
 end to end through `physis run`; the 3D `SoftVolume3D` program and the
 embedding example only check.
 
@@ -15,6 +15,7 @@ embedding example only check.
 | `soft_bar_yield_3d.phys` | — (MPM plastic bar) | MPM path (CPU) | a `SoftBody<Steel>` bar pulled through its grips with J2 plasticity, lowering to 90 material points on a 9×9×16 grid |
 | `soft_block_fluid_3d.phys` | — (MPM fluid-coupled block) | MPM path (CPU) | a `SoftBody<Rubber>` block settling in water via `fluid: Water`, exchanging momentum with a 3D incompressible flow on a 20×20×24 grid |
 | `tissue_oxygen_3d.phys` | Example B, 3D | 3D spatial reaction path (CPU) | a `Volume3D` tissue slab, a `Volume3D` vessel, a Michaelis–Menten reaction, and a permeable capillary wall on the spatial 3D solver |
+| `population_growth.phys` | — (stochastic population) | population path (CPU) | a `population` of `Bacterium` over a `Volume3D`, lowered to a Gillespie birth–death run with an exact molecule ledger |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
 
 ## Check every program
@@ -40,6 +41,8 @@ $ cargo run --quiet -p physis-cli -- check examples/soft_bar_yield_3d.phys
 ok: 4 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_block_fluid_3d.phys
 ok: 5 items
+$ cargo run --quiet -p physis-cli -- check examples/population_growth.phys
+ok: 4 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,
@@ -433,9 +436,9 @@ tiled and adaptive execution for the 2D and 3D conduction paths (`--tiles` and
 `--amr` reject coupled and reaction modules), the CPU-only spatial 3D reaction
 solver, and the limits of the MPM path (one
 `SoftBody<Material>` box, optional fluid coupling via `fluid: <material>`
-on an elastic, plastic or damaging body, J2 plasticity or scalar damage
-selected by body properties but not both, and grips on one axis) — are listed
-in
+on an elastic, plastic, damaging or plastic-damage body, J2 plasticity,
+scalar damage or the combined plastic-damage model selected by body
+properties, and grips on one axis) — are listed in
 [Runtime limits](../docs/language-reference.md#not-yet-implemented).
 
 ## Embedding example

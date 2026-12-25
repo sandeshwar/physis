@@ -737,9 +737,9 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the nine reference programs and the C
+- [Examples](../examples/README.md) for the ten reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the seven lowered paths,
+- [Architecture](architecture.md) for the crate map, the nine lowered paths,
   the 3D parity map and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal

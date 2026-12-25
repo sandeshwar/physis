@@ -9,24 +9,20 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers eight reference examples
-onto the finite-volume, spatial-reaction and material-point solvers. The
+semantically checks a module, and `physis run` lowers nine reference examples
+onto the finite-volume, spatial-reaction, material-point and stochastic
+population solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
 can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
 the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
-<<<<<<< HEAD
 2D or 3D `--tiles` run steps its bricks on the device through
-`DsTiledTransportSolver` / `DsTiledTransportSolver3D`; `--amr` execution stays
-on the CPU. The
-=======
-2D `--tiles BX BY` run steps its bricks on the device through
-`DsTiledTransportSolver`, and a 3D `--amr` run steps its refined bricks on the
-device through `DsAmrTransport3D` while the split and merge decisions stay on
-the host; 3D tiled and 2D `--amr` execution stay on the CPU. The
->>>>>>> physis-amr3dgpu
+`DsTiledTransportSolver` / `DsTiledTransportSolver3D`, and a 3D `--amr` run
+steps its refined bricks on the device through `DsAmrTransport3D` while the
+split and merge decisions stay on the host; a 2D `--amr` run stays on the CPU
+with a note. The
 thermal step runs on
 Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
@@ -42,12 +38,14 @@ Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more and keeps them on the host below with a note; the field is read
 back only at census.
 The 3D tissue module instead runs on the spatial 3D compartment solver (SSA),
-which is CPU-only. Only the 3D `SoftVolume3D` example
+whose reactions, wall exchange and stochastic SSA stay on the host; at 65,536
+cells or more its continuum diffusion step runs on the device, and tau-leaping
+stays on the CPU. Only the 3D `SoftVolume3D` example
 (`capillary_o2.phys`) checks without being lowered.
 
 ## Status
 
-- `physis check` accepts all nine reference examples:
+- `physis check` accepts all ten reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
@@ -55,8 +53,9 @@ which is CPU-only. Only the 3D `SoftVolume3D` example
   `examples/conduction_2d.phys` (`ok: 10 items`),
   `examples/soft_block_2d.phys` (`ok: 4 items`),
   `examples/tissue_oxygen_3d.phys` (`ok: 9 items`),
-  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`) and
-  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`). It checks names, units,
+  `examples/soft_bar_yield_3d.phys` (`ok: 4 items`),
+  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`) and
+  `examples/population_growth.phys` (`ok: 4 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -235,28 +234,47 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **1011 tests** (977 library/integration plus 34
-  doctests; one ignored cylinder refinement), with every non-ignored test
+- `cargo test --workspace` passes **1091 tests** (1057 library/integration plus
+  34 doctests; one ignored cylinder refinement), with every non-ignored test
   passing. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records the clean-checkout
   run that measures this count.
 - `physis-mpm` implements the 3D material point method with neo-Hookean
-  elasticity, quadratic B-spline transfer and scalar damage with fracture
-  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)). A
+  elasticity, quadratic B-spline transfer, J2 plasticity, scalar damage with
+  fracture energy accounting and the combined plastic-damage model
+  ([ADR 0013](docs/adr/0013-material-point-method.md)). A
   `SoftBody<Material>` body declaration lowers to MPM particles and runs from
   `physis run`; declaring `fluid: <material>` on the body couples it two-way to
-  a 3D incompressible flow. `physis-surrogate` implements one
-  conservation-bounded learned coarse step
-  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a 2D
-  `surrogate` solve clause inside its pure-diffusion or periodic-advection
-  regime.
+  a 3D incompressible flow. `physis-surrogate` implements a
+  conservation-bounded learned coarse step in 2D and 3D
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a `surrogate`
+  solve clause inside its diffusion or periodic-advection regimes.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2026-12-25 (language and runtime wave): `physis-syntax` and `physis-physir`
+gained material `phase` blocks, `constitutive` equations with per-binding
+frames, explicit `[frame: …]` attributes and `eulerian()`/`lagrangian()`
+conversions, vector indexing and `%`, pure user-defined expression functions,
+string literals with interpolation and raw strings, narrow implicit
+multiplication, member and compound assignment, typed `Reaction<A -> B>` rate
+laws with `activation_energy`, and population declarations. The checker now
+verifies couple geometry and boundary fluxes, rejects conservation claims
+balanced only by a source and non-zero boundary terms, checks solve horizons,
+guards and `gpu_auto`, and reports per-expression source spans. `physis run`
+puts 3D momentum prediction, 3D `--tiles` and 3D `--amr` brick stepping, 3D
+spatial continuum diffusion and the 3D periodic surrogate on the device;
+`--zoom-runtime` and 3D `--upscale` reach the CLI; a declared couple `traction`
+and `vel`/`omega` release a 2D body; and a population lowers to a Gillespie
+birth–death run (`examples/population_growth.phys`). `physis-mpm` combines J2
+plasticity with scalar damage, couples elastic, plastic, damaging and
+plastic-damage bodies to a 3D flow, and exposes resampling. The claims audit
+is refreshed to 262 verified rows, and the workspace test count is 1091.
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
@@ -342,7 +360,7 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## What this is not yet
 
-`physis run` is not a general physics engine. It has seven lowered paths:
+`physis run` is not a general physics engine. It has nine lowered paths:
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -373,8 +391,13 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   optional `gravity`, `vel`, `spacing` and `fluid` (two-way coupling to an
   incompressible 3D flow with Schiller–Naumann drag), and body-property J2
   plasticity (`yield_stress`, `hardening`), scalar tensile damage
-  (`fracture_strength`, `fracture_energy`) or tension grips (`grip_velocity`);
-  the body is filled with particles on a background lattice, with no GPU path.
+  (`fracture_strength`, `fracture_energy`), their combined plastic-damage
+  model, or tension grips (`grip_velocity`);
+  the body is filled with particles on a background lattice, with no GPU path;
+- an open-channel incompressible momentum path for a module with `inflow`
+  or outflow bounds that declares a momentum law;
+- a well-mixed stochastic population path for one `population` over a domain,
+  lowered to a Gillespie birth–death chain (`examples/population_growth.phys`).
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
 under its declared `gravity`. The CLI's 2D and 3D momentum operators and the
@@ -397,24 +420,20 @@ back only at census. The 3D coupled path puts its momentum prediction,
 Brinkman penalization,
 projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps them on the host below with a note; the 3D
-spatial reaction solver and `Config::Mpm` stay on the CPU with a note.
+spatial reaction solver keeps its reactions, wall exchange and stochastic SSA
+on the host (its continuum diffusion step moves to the device at 65,536 cells
+or more), and `Config::Mpm` stays on the CPU with a note.
 `--tiles BX BY [BZ]` and `--amr` run the 2D and 3D conduction paths on the
-<<<<<<< HEAD
 brick decomposition; a 2D or 3D `--tiles` run with `--backend gpu` uses
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D` so the brick layout steps
-on the device, while `--amr` stays on the CPU with a note when the GPU is
-requested.
-=======
-brick decomposition; a 2D `--tiles BX BY` run with `--backend gpu` uses
-`DsTiledTransportSolver` so the brick layout steps on the device, and a 3D
-`--amr` run with `--backend gpu` uses `DsAmrTransport3D` so the refined bricks
-step on the device, while 3D `--tiles` and 2D `--amr` stay on the CPU with a
-note when the GPU is requested.
->>>>>>> physis-amr3dgpu
+on the device, and a 3D `--amr` run with `--backend gpu` uses
+`DsAmrTransport3D` so the refined bricks step on the device, while 2D `--amr`
+stays on the CPU with a note when the GPU is requested.
 Coupled and reaction runs are rejected with status `2`
-and a message naming the lowering. Inflow/outflow boundary conditions and MPM
-resampling remain library-level: the CLI lowers no-slip flow domains and does
-not expose resampling. `--upscale K` (with `--zoom-threshold`) runs the steady
+and a message naming the lowering. Open-channel inflow/outflow is a lowered
+path for a body-less 2D momentum module whose domain declares `inflow`, and
+MPM resampling is selected by an elastic body's `max_stretch` property.
+`--upscale K` (with `--zoom-threshold`) runs the steady
 2D and 3D conduction comparison through `physis-scale`, and `--zoom-runtime`
 runs the unsteady zoom runtime on the same paths; unsteady upscaling outside
 them stays library-level. The 3D momentum operator uses the TVD-limited
@@ -423,9 +442,9 @@ second-order upwind scheme.
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
 solve). The precise list, with the commands used to verify it, is in
-[Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
-diagnostics also name a declaration rather than a source span because the AST
-does not retain spans.
+[Runtime limits](docs/language-reference.md#not-yet-implemented) and the
+[not-wired table](docs/architecture.md#what-is-not-wired-yet). Semantic
+diagnostics carry the offending expression's source span.
 
 ## Documentation
 
@@ -436,9 +455,9 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the nine reference programs and the C
+- [Examples](examples/README.md): the ten reference programs and the C
   embedding example.
-- [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
+- [Architecture](docs/architecture.md): the crate map, the nine lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
@@ -447,7 +466,7 @@ does not retain spans.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all nine example programs, and the documented check/run output
+documentation, all ten example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
