@@ -8,7 +8,8 @@
 //! stay uninterpreted so declarations remain extensible.
 
 use physis_core::{Dimension, Rational, parse_unit};
-use physis_syntax::ast::{BinOp, Body, Expr, Member, UnaryOp};
+use physis_syntax::Span;
+use physis_syntax::ast::{BinOp, Body, Expr, ExprKind, Member, UnaryOp};
 
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -210,16 +211,20 @@ fn check_angular_rate(
 }
 
 fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
-    match value {
-        Expr::Ident(name) if world.materials.contains(name) => {}
-        Expr::Ident(name) => diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::UndefinedReference { name: name.clone() },
-            format!(
-                "body `{}` names unknown material `{name}` in `fluid`",
-                body.name
-            ),
-        )),
+    match &value.kind {
+        ExprKind::Ident(name) if world.materials.contains(name) => {}
+        ExprKind::Ident(name) => {
+            let mut diagnostic = error(
+                &body.name,
+                DiagnosticKind::UndefinedReference { name: name.clone() },
+                format!(
+                    "body `{}` names unknown material `{name}` in `fluid`",
+                    body.name
+                ),
+            );
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
         _ => diagnostics.push(property_error(
             body,
             "fluid",
@@ -229,9 +234,13 @@ fn check_fluid(world: &World, body: &Body, value: &Expr, diagnostics: &mut Vec<C
 }
 
 fn check_load_axis(body: &Body, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
-    match value {
-        Expr::Ident(name) if matches!(name.as_str(), "x" | "y" | "z") => {}
-        _ => diagnostics.push(property_error(body, "load_axis", "must be `x`, `y` or `z`")),
+    match &value.kind {
+        ExprKind::Ident(name) if matches!(name.as_str(), "x" | "y" | "z") => {}
+        _ => {
+            let mut diagnostic = property_error(body, "load_axis", "must be `x`, `y` or `z`");
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
     }
 }
 
@@ -242,35 +251,46 @@ enum TypedValue {
     Unknown,
 }
 
-enum ValueError {
+struct ValueError {
+    kind: ValueErrorKind,
+    span: Option<Span>,
+}
+
+impl ValueError {
+    fn new(kind: ValueErrorKind) -> Self {
+        Self { kind, span: None }
+    }
+}
+
+enum ValueErrorKind {
     Dimensional(String),
     Shape(String),
 }
 
 fn classify(expr: &Expr) -> Result<TypedValue, ValueError> {
-    match expr {
-        Expr::Quantity { value, unit } => {
+    match &expr.kind {
+        ExprKind::Quantity { value, unit } => {
             let Ok(phase) = parse_unit(&unit.text) else {
                 // An unparseable unit is reported by the unit pass.
                 return Ok(TypedValue::Unknown);
             };
             let dimension = *phase.dimension();
-            match value.as_ref() {
-                Expr::Tuple(items) => {
+            match &value.kind {
+                ExprKind::Tuple(items) => {
                     if items.iter().all(is_plain_number) {
                         Ok(TypedValue::Vector(vec![dimension; items.len()]))
                     } else {
                         Ok(TypedValue::Unknown)
                     }
                 }
-                Expr::Number(_) => Ok(TypedValue::Scalar(dimension)),
-                other => scalar_dimension(other).map(|found| match found {
+                ExprKind::Number(_) => Ok(TypedValue::Scalar(dimension)),
+                _ => scalar_dimension(value).map(|found| match found {
                     Some(dimension) => TypedValue::Scalar(dimension),
                     None => TypedValue::Unknown,
                 }),
             }
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             let mut dimensions = Vec::with_capacity(items.len());
             for item in items {
                 match classify(item)? {
@@ -290,28 +310,36 @@ fn classify(expr: &Expr) -> Result<TypedValue, ValueError> {
 }
 
 fn scalar_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
-    match expr {
-        Expr::Number(_) => Ok(Some(Dimension::dimensionless())),
-        Expr::Quantity { value, unit } => {
-            if matches!(value.as_ref(), Expr::Tuple(_)) {
-                return Err(ValueError::Shape(
+    let result = match &expr.kind {
+        ExprKind::Number(_) => Ok(Some(Dimension::dimensionless())),
+        ExprKind::Quantity { value, unit } => {
+            if matches!(&value.kind, ExprKind::Tuple(_)) {
+                return Err(ValueError::new(ValueErrorKind::Shape(
                     "must be a scalar quantity, not a vector".to_string(),
-                ));
+                )));
             }
             let Ok(unit) = parse_unit(&unit.text) else {
                 return Ok(None);
             };
             Ok(Some(*unit.dimension()))
         }
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Neg | UnaryOp::Pos,
             expr,
         } => scalar_dimension(expr),
-        Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
-        Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
-        Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } => Ok(None),
+        ExprKind::Unary { .. } => Err(ValueError::new(ValueErrorKind::Shape(
+            "must be a numeric scalar".to_string(),
+        ))),
+        ExprKind::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
+        ExprKind::Ident(_) | ExprKind::Call { .. } | ExprKind::Member { .. } => Ok(None),
         _ => Ok(None),
-    }
+    };
+    result.map_err(|mut error| {
+        if error.span.is_none() {
+            error.span = Some(expr.span);
+        }
+        error
+    })
 }
 
 fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimension>, ValueError> {
@@ -320,8 +348,8 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             let left = scalar_dimension(lhs)?;
             let right = scalar_dimension(rhs)?;
             match (left, right) {
-                (Some(left), Some(right)) if left != right => Err(ValueError::Dimensional(
-                    format!("cannot combine `{left}` and `{right}`"),
+                (Some(left), Some(right)) if left != right => Err(ValueError::new(
+                    ValueErrorKind::Dimensional(format!("cannot combine `{left}` and `{right}`")),
                 )),
                 (Some(dimension), _) | (None, Some(dimension)) => Ok(Some(dimension)),
                 (None, None) => Ok(None),
@@ -350,28 +378,28 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             };
             Ok(left.pow(exponent))
         }
-        BinOp::Range => Err(ValueError::Shape(
+        BinOp::Range => Err(ValueError::new(ValueErrorKind::Shape(
             "must be a scalar value, not a range".to_string(),
-        )),
+        ))),
         _ => Ok(None),
     }
 }
 
 fn rational_exponent(expr: &Expr) -> Option<Rational> {
-    match expr {
-        Expr::Number(text) => text
+    match &expr.kind {
+        ExprKind::Number(text) => text
             .parse::<i64>()
             .ok()
             .and_then(|value| Rational::new(value, 1)),
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::Div,
             lhs,
             rhs,
         } => {
-            let Expr::Number(numerator) = lhs.as_ref() else {
+            let ExprKind::Number(numerator) = &lhs.kind else {
                 return None;
             };
-            let Expr::Number(denominator) = rhs.as_ref() else {
+            let ExprKind::Number(denominator) = &rhs.kind else {
                 return None;
             };
             Rational::new(numerator.parse().ok()?, denominator.parse().ok()?)
@@ -381,9 +409,9 @@ fn rational_exponent(expr: &Expr) -> Option<Rational> {
 }
 
 fn is_plain_number(expr: &Expr) -> bool {
-    match expr {
-        Expr::Number(_) => true,
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(_) => true,
+        ExprKind::Unary {
             op: UnaryOp::Neg | UnaryOp::Pos,
             expr,
         } => is_plain_number(expr),
@@ -397,16 +425,16 @@ fn report_value_error(
     problem: ValueError,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    match problem {
-        ValueError::Dimensional(detail) => diagnostics.push(property_error(
-            body,
-            name,
-            format!("is dimensionally invalid: {detail}"),
-        )),
-        ValueError::Shape(detail) => {
-            diagnostics.push(property_error(body, name, detail));
+    let mut diagnostic = match problem.kind {
+        ValueErrorKind::Dimensional(detail) => {
+            property_error(body, name, format!("is dimensionally invalid: {detail}"))
         }
+        ValueErrorKind::Shape(detail) => property_error(body, name, detail),
+    };
+    if let Some(span) = problem.span {
+        diagnostic.fill_span(span);
     }
+    diagnostics.push(diagnostic);
 }
 
 fn property_error(body: &Body, property: &str, detail: impl Into<String>) -> CheckDiagnostic {

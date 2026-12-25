@@ -6,8 +6,8 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Item, Law, Material, Member, Population, Reaction, Solve, SolveClause,
-    Species, Stmt, StoichTerm, TypeRef, UnaryOp,
+    Expr, ExprKind, Field, FieldType, Item, Law, Material, Member, Population, Reaction, Solve,
+    SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -425,12 +425,12 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
     if wrap {
         out.push('(');
     }
-    match expr {
-        Expr::Ident(name) => out.push_str(name),
-        Expr::Number(text) => out.push_str(text),
-        Expr::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-        Expr::String(value) => write_string(out, value),
-        Expr::Tuple(items) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => out.push_str(name),
+        ExprKind::Number(text) => out.push_str(text),
+        ExprKind::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        ExprKind::String(value) => write_string(out, value),
+        ExprKind::Tuple(items) => {
             out.push('(');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
@@ -440,11 +440,11 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             }
             out.push(')');
         }
-        Expr::Quantity { value, unit } => {
+        ExprKind::Quantity { value, unit } => {
             write_expr(out, value, P_POSTFIX);
             write_dimension(out, unit);
         }
-        Expr::Unary { op, expr } => {
+        ExprKind::Unary { op, expr } => {
             out.push_str(match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Pos => "+",
@@ -452,7 +452,7 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             });
             write_expr(out, expr, P_UNARY);
         }
-        Expr::Binary { op, lhs, rhs } => {
+        ExprKind::Binary { op, lhs, rhs } => {
             let binding = bin_prec(*op);
             let (left_min, right_min) = if is_right_assoc(*op) {
                 (binding + 1, binding)
@@ -469,7 +469,7 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             out.push_str(bin_symbol(*op));
             write_expr(out, rhs, right_min);
         }
-        Expr::Call { callee, args } => {
+        ExprKind::Call { callee, args } => {
             write_expr(out, callee, P_POSTFIX);
             out.push('(');
             for (index, arg) in args.iter().enumerate() {
@@ -487,41 +487,41 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
             }
             out.push(')');
         }
-        Expr::Member { base, name } => {
+        ExprKind::Member { base, name } => {
             write_expr(out, base, P_POSTFIX);
             out.push('.');
             out.push_str(name);
         }
-        Expr::Restrict { base, surface } => {
+        ExprKind::Restrict { base, surface } => {
             write_expr(out, base, P_POSTFIX);
             out.push_str("|_");
             out.push_str(surface);
         }
-        Expr::Grad(inner) => {
+        ExprKind::Grad(inner) => {
             out.push('∇');
             write_expr(out, inner, P_UNARY);
         }
-        Expr::GradOp => out.push('∇'),
-        Expr::Divergence(inner) => {
+        ExprKind::GradOp => out.push('∇'),
+        ExprKind::Divergence(inner) => {
             out.push_str("∇ · ");
             write_expr(out, inner, P_UNARY);
         }
-        Expr::Curl(inner) => {
+        ExprKind::Curl(inner) => {
             out.push_str("∇ × ");
             write_expr(out, inner, P_UNARY);
         }
-        Expr::Partial { var, expr } => {
+        ExprKind::Partial { var, expr } => {
             out.push('∂');
             write_expr(out, expr, P_UNARY);
             out.push_str("/∂");
             out.push_str(var);
         }
-        Expr::MaterialDerivative(inner) => {
+        ExprKind::MaterialDerivative(inner) => {
             out.push_str("D/Dt(");
             write_expr(out, inner, 0);
             out.push(')');
         }
-        Expr::Integral {
+        ExprKind::Integral {
             surface,
             integrand,
             measure,
@@ -538,12 +538,12 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
                 out.push_str(measure);
             }
         }
-        Expr::Abs(inner) => {
+        ExprKind::Abs(inner) => {
             out.push('|');
             write_expr(out, inner, P_OR + 1);
             out.push('|');
         }
-        Expr::Where(inner) => {
+        ExprKind::Where(inner) => {
             out.push_str("where ");
             write_expr(out, inner, P_OR);
         }
@@ -569,25 +569,25 @@ fn write_string(out: &mut String, value: &str) {
 }
 
 fn expr_prec(expr: &Expr) -> u8 {
-    match expr {
-        Expr::Where(_) => 0,
-        Expr::Binary { op, .. } => bin_prec(*op),
-        Expr::Unary { .. }
-        | Expr::Grad(_)
-        | Expr::Divergence(_)
-        | Expr::Curl(_)
-        | Expr::Partial { .. }
-        | Expr::MaterialDerivative(_)
-        | Expr::Integral { .. }
-        | Expr::Abs(_) => P_UNARY,
-        Expr::Call { .. } | Expr::Member { .. } | Expr::Restrict { .. } => P_POSTFIX,
-        Expr::Ident(_)
-        | Expr::Number(_)
-        | Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::Tuple(_)
-        | Expr::Quantity { .. }
-        | Expr::GradOp => 10,
+    match &expr.kind {
+        ExprKind::Where(_) => 0,
+        ExprKind::Binary { op, .. } => bin_prec(*op),
+        ExprKind::Unary { .. }
+        | ExprKind::Grad(_)
+        | ExprKind::Divergence(_)
+        | ExprKind::Curl(_)
+        | ExprKind::Partial { .. }
+        | ExprKind::MaterialDerivative(_)
+        | ExprKind::Integral { .. }
+        | ExprKind::Abs(_) => P_UNARY,
+        ExprKind::Call { .. } | ExprKind::Member { .. } | ExprKind::Restrict { .. } => P_POSTFIX,
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::Tuple(_)
+        | ExprKind::Quantity { .. }
+        | ExprKind::GradOp => 10,
     }
 }
 
@@ -609,12 +609,12 @@ fn is_right_assoc(op: BinOp) -> bool {
 
 fn is_advection_group(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::Binary {
+        &expr.kind,
+        ExprKind::Binary {
             op: BinOp::Dot,
             rhs,
             ..
-        } if matches!(rhs.as_ref(), Expr::GradOp)
+        } if matches!(&rhs.kind, ExprKind::GradOp)
     )
 }
 

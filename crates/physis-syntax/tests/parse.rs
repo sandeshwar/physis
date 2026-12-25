@@ -1,4 +1,4 @@
-use physis_syntax::ast::{Expr, Frame, Item};
+use physis_syntax::ast::{Expr, ExprKind, Frame, Item};
 use physis_syntax::{format, parse};
 
 const HOT_SPHERE: &str = include_str!("../../../examples/hot_sphere_2d.phys");
@@ -148,10 +148,8 @@ fn ascii_integral_spellings_produce_the_unicode_ast() {
 
 #[test]
 fn integral_call_syntax_stays_an_ordinary_call() {
-    assert!(matches!(
-        parse_initializer("integral(T)"),
-        Expr::Call { .. }
-    ));
+    let expr = parse_initializer("integral(T)");
+    assert!(matches!(&expr.kind, ExprKind::Call { .. }));
 }
 
 #[test]

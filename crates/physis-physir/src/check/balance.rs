@@ -1,6 +1,7 @@
 //! Dimensional balance, frame and topological-form checks for declarations.
 
 use physis_core::{Base, Dimension, parse_unit};
+use physis_syntax::Span;
 use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
 use crate::calculus::{
@@ -17,6 +18,12 @@ use crate::check::world::{
     warning,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
+
+/// Anchors a diagnostic at the expression that provoked it.
+fn anchored(mut diagnostic: CheckDiagnostic, span: Span) -> CheckDiagnostic {
+    diagnostic.fill_span(span);
+    diagnostic
+}
 
 /// Checks a domain declaration.
 pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnostic> {
@@ -78,18 +85,21 @@ fn check_domain_geometry(
         Ok(found) => {
             if !coordinate.dimension().is_dimensionless() && found.dimension != *coordinate.dimension()
             {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::DimensionMismatch {
-                        left: *coordinate.dimension(),
-                        right: found.dimension,
-                    },
-                    format!(
-                        "the box of `{declaration}` spans `{}` but a `{}` domain coordinates in `{}`",
-                        found.dimension,
-                        domain.ty.name,
-                        coordinate.dimension()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left: *coordinate.dimension(),
+                            right: found.dimension,
+                        },
+                        format!(
+                            "the box of `{declaration}` spans `{}` but a `{}` domain coordinates in `{}`",
+                            found.dimension,
+                            domain.ty.name,
+                            coordinate.dimension()
+                        ),
                     ),
+                    value.span,
                 ));
             }
             if found
@@ -110,43 +120,55 @@ fn check_domain_geometry(
                 ));
             }
         }
-        Err(BoxError::Arity { expected, found }) => diagnostics.push(error(
-            declaration,
-            DiagnosticKind::DomainBoxArity {
-                domain: declaration.to_string(),
-                expected,
-                found,
-            },
-            format!(
-                "domain `{declaration}` is {} (`{}`) but its box has {found} component(s); a {} box needs {expected}",
-                space.label(),
-                domain.ty.name,
-                space.label()
+        Err(BoxError::Arity { expected, found }) => diagnostics.push(anchored(
+            error(
+                declaration,
+                DiagnosticKind::DomainBoxArity {
+                    domain: declaration.to_string(),
+                    expected,
+                    found,
+                },
+                format!(
+                    "domain `{declaration}` is {} (`{}`) but its box has {found} component(s); a {} box needs {expected}",
+                    space.label(),
+                    domain.ty.name,
+                    space.label()
+                ),
             ),
+            value.span,
         )),
         Err(BoxError::DimensionMismatch(conflict)) => {
             let DimensionConflict { left, right } = *conflict;
-            diagnostics.push(error(
-                declaration,
-                DiagnosticKind::DimensionMismatch { left, right },
-                format!("the box of `{declaration}` mixes `{left}` and `{right}` components"),
+            diagnostics.push(anchored(
+                error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch { left, right },
+                    format!("the box of `{declaration}` mixes `{left}` and `{right}` components"),
+                ),
+                value.span,
             ));
         }
-        Err(BoxError::NotRange) => diagnostics.push(error(
-            declaration,
-            DiagnosticKind::TopologicalForm {
-                detail: format!(
+        Err(BoxError::NotRange) => diagnostics.push(anchored(
+            error(
+                declaration,
+                DiagnosticKind::TopologicalForm {
+                    detail: format!(
+                        "the box of `{declaration}` must be a tuple of `lo..hi` ranges"
+                    ),
+                },
+                format!(
                     "the box of `{declaration}` must be a tuple of `lo..hi` ranges"
                 ),
-            },
-            format!(
-                "the box of `{declaration}` must be a tuple of `lo..hi` ranges"
             ),
+            value.span,
         )),
-        Err(BoxError::UnknownUnit(unit)) => diagnostics.push(error(
-            declaration,
-            DiagnosticKind::UnitNotParseable { unit: unit.clone() },
-            format!("the box of `{declaration}` has an unparseable unit `{unit}`"),
+        Err(BoxError::UnknownUnit(unit)) => diagnostics.push(anchored(
+            error(
+                declaration,
+                DiagnosticKind::UnitNotParseable { unit: unit.clone() },
+                format!("the box of `{declaration}` has an unparseable unit `{unit}`"),
+            ),
+            value.span,
         )),
     }
 }
@@ -187,50 +209,59 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
         let extents = length_components(size_expr)
             .or_else(|| length_value(size_expr).map(|value| vec![value; space.components()]));
         let Some(extents) = extents else {
-            diagnostics.push(error(
-                &body.name,
-                DiagnosticKind::DimensionMismatch {
-                    left: Dimension::base(Base::Length),
-                    right: Dimension::dimensionless(),
-                },
-                format!(
-                    "`{shape}(size: …)` in body `{}` must be a length or length vector",
-                    body.name
+            diagnostics.push(anchored(
+                error(
+                    &body.name,
+                    DiagnosticKind::DimensionMismatch {
+                        left: Dimension::base(Base::Length),
+                        right: Dimension::dimensionless(),
+                    },
+                    format!(
+                        "`{shape}(size: …)` in body `{}` must be a length or length vector",
+                        body.name
+                    ),
                 ),
+                size_expr.span,
             ));
             return diagnostics;
         };
         if extents.len() != space.components() {
-            diagnostics.push(error(
-                &body.name,
-                DiagnosticKind::ShapeArity {
-                    body: body.name.clone(),
-                    shape: shape.to_string(),
-                    expected: space.components(),
-                    found: extents.len(),
-                },
-                format!(
-                    "`size` of body `{}` has {} component(s) but `{shape}` needs {}",
-                    body.name,
-                    extents.len(),
-                    space.components()
+            diagnostics.push(anchored(
+                error(
+                    &body.name,
+                    DiagnosticKind::ShapeArity {
+                        body: body.name.clone(),
+                        shape: shape.to_string(),
+                        expected: space.components(),
+                        found: extents.len(),
+                    },
+                    format!(
+                        "`size` of body `{}` has {} component(s) but `{shape}` needs {}",
+                        body.name,
+                        extents.len(),
+                        space.components()
+                    ),
                 ),
+                size_expr.span,
             ));
             return diagnostics;
         }
         if extents.iter().any(|extent| *extent <= 0.0) {
-            diagnostics.push(error(
-                &body.name,
-                DiagnosticKind::Dimensional {
-                    detail: format!(
+            diagnostics.push(anchored(
+                error(
+                    &body.name,
+                    DiagnosticKind::Dimensional {
+                        detail: format!(
+                            "`size` of body `{}` must be positive on every axis",
+                            body.name
+                        ),
+                    },
+                    format!(
                         "`size` of body `{}` must be positive on every axis",
                         body.name
                     ),
-                },
-                format!(
-                    "`size` of body `{}` must be positive on every axis",
-                    body.name
                 ),
+                size_expr.span,
             ));
             return diagnostics;
         }
@@ -254,16 +285,19 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
             return diagnostics;
         };
         let Some(radius) = length_value(radius_expr) else {
-            diagnostics.push(error(
-                &body.name,
-                DiagnosticKind::DimensionMismatch {
-                    left: Dimension::base(Base::Length),
-                    right: Dimension::dimensionless(),
-                },
-                format!(
-                    "`{shape}(radius: …)` in body `{}` must be a length",
-                    body.name
+            diagnostics.push(anchored(
+                error(
+                    &body.name,
+                    DiagnosticKind::DimensionMismatch {
+                        left: Dimension::base(Base::Length),
+                        right: Dimension::dimensionless(),
+                    },
+                    format!(
+                        "`{shape}(radius: …)` in body `{}` must be a length",
+                        body.name
+                    ),
                 ),
+                radius_expr.span,
             ));
             return diagnostics;
         };
@@ -273,30 +307,36 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
         return diagnostics;
     };
     let Some(center) = length_components(pos) else {
-        diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::Dimensional {
-                detail: format!("`pos` of body `{}` is not a length vector", body.name),
-            },
-            format!("`pos` of body `{}` is not a length vector", body.name),
+        diagnostics.push(anchored(
+            error(
+                &body.name,
+                DiagnosticKind::Dimensional {
+                    detail: format!("`pos` of body `{}` is not a length vector", body.name),
+                },
+                format!("`pos` of body `{}` is not a length vector", body.name),
+            ),
+            pos.span,
         ));
         return diagnostics;
     };
     if center.len() != space.components() {
-        diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::ShapeArity {
-                body: body.name.clone(),
-                shape: shape.to_string(),
-                expected: space.components(),
-                found: center.len(),
-            },
-            format!(
-                "`pos` of body `{}` has {} component(s) but `{shape}` needs {}",
-                body.name,
-                center.len(),
-                space.components()
+        diagnostics.push(anchored(
+            error(
+                &body.name,
+                DiagnosticKind::ShapeArity {
+                    body: body.name.clone(),
+                    shape: shape.to_string(),
+                    expected: space.components(),
+                    found: center.len(),
+                },
+                format!(
+                    "`pos` of body `{}` has {} component(s) but `{shape}` needs {}",
+                    body.name,
+                    center.len(),
+                    space.components()
+                ),
             ),
+            pos.span,
         ));
         return diagnostics;
     }
@@ -334,17 +374,20 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
                     .join(", ")
             ),
         };
-        diagnostics.push(error(
-            &body.name,
-            DiagnosticKind::BodyOutsideDomain {
-                body: body.name.clone(),
-                domain: domain.clone(),
-            },
-            format!(
-                "body `{}` does not fit inside the box of domain `{domain}`: `{shape}` ({extent}) at ({center}) m escapes the {} box ({spans})",
-                body.name,
-                bounds.space.label()
+        diagnostics.push(anchored(
+            error(
+                &body.name,
+                DiagnosticKind::BodyOutsideDomain {
+                    body: body.name.clone(),
+                    domain: domain.clone(),
+                },
+                format!(
+                    "body `{}` does not fit inside the box of domain `{domain}`: `{shape}` ({extent}) at ({center}) m escapes the {} box ({spans})",
+                    body.name,
+                    bounds.space.label()
+                ),
             ),
+            pos.span,
         ));
     }
     diagnostics
@@ -798,8 +841,9 @@ fn push_form_errors(
 
 /// Classifies a diagnostic produced by expression translation.
 pub(crate) fn classify_translation(declaration: &str, found: crate::Diagnostic) -> CheckDiagnostic {
+    let span = found.span;
     let message = found.message.clone();
-    if message.contains("unknown identifier")
+    let mut diagnostic = if message.contains("unknown identifier")
         || message.contains("is not a declared material or body")
         || message.contains("has no member")
         || message.contains("cannot be resolved")
@@ -838,7 +882,9 @@ pub(crate) fn classify_translation(declaration: &str, found: crate::Diagnostic) 
             },
             message,
         )
-    }
+    };
+    diagnostic.fill_span(span);
+    diagnostic
 }
 
 fn backticked(message: &str) -> Option<String> {

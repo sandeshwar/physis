@@ -114,8 +114,9 @@ run reports as many independent syntax mistakes as it can find.
 
 Semantic diagnostics use the same `path:line:column: error: Declaration: message`
 or `path:line:column: warning: Declaration: message` form. The span points at the
-offending statement when one can be identified, and otherwise at the declaration
-header. They report:
+offending expression when the checker narrows one down (for example the term
+whose operands disagree), then at the enclosing statement or binding, and
+otherwise at the declaration header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
 - unparseable units and dimensionally unbalanced equations, `let` annotations

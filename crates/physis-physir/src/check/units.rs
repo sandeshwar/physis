@@ -10,9 +10,10 @@
 //! `physis check` just because its position is never translated.
 
 use physis_core::parse_unit;
+use physis_syntax::Span;
 use physis_syntax::ast::{
-    Argument, Binding, Body, Couple, Domain, Expr, Field, Item, Law, Material, Member, Population,
-    Reaction, Solve, SolveClause, Species, Stmt,
+    Argument, Binding, Body, Couple, Domain, Expr, ExprKind, Field, Item, Law, Material, Member,
+    Population, Reaction, Solve, SolveClause, Species, Stmt,
 };
 
 use crate::check::world::error;
@@ -42,6 +43,7 @@ fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {
             &domain.name,
             &format!("the coordinate unit of `{}`", domain.ty.name),
             unit,
+            None,
             diagnostics,
         );
     }
@@ -170,6 +172,7 @@ fn check_stmt(declaration: &str, stmt: &Stmt, diagnostics: &mut Vec<CheckDiagnos
                     declaration,
                     &format!("annotation of `let {name}`"),
                     unit,
+                    None,
                     diagnostics,
                 );
             }
@@ -192,30 +195,30 @@ fn check_stmt(declaration: &str, stmt: &Stmt, diagnostics: &mut Vec<CheckDiagnos
 }
 
 fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
-    match expr {
-        Expr::Quantity { value, unit } => {
-            check_unit(declaration, place, &unit.text, diagnostics);
+    match &expr.kind {
+        ExprKind::Quantity { value, unit } => {
+            check_unit(declaration, place, &unit.text, Some(expr.span), diagnostics);
             check_expr(declaration, place, value, diagnostics);
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             for item in items {
                 check_expr(declaration, place, item, diagnostics);
             }
         }
-        Expr::Unary { expr, .. }
-        | Expr::Grad(expr)
-        | Expr::Divergence(expr)
-        | Expr::Curl(expr)
-        | Expr::MaterialDerivative(expr)
-        | Expr::Abs(expr)
-        | Expr::Where(expr)
-        | Expr::Restrict { base: expr, .. }
-        | Expr::Partial { expr, .. } => check_expr(declaration, place, expr, diagnostics),
-        Expr::Binary { lhs, rhs, .. } => {
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Grad(expr)
+        | ExprKind::Divergence(expr)
+        | ExprKind::Curl(expr)
+        | ExprKind::MaterialDerivative(expr)
+        | ExprKind::Abs(expr)
+        | ExprKind::Where(expr)
+        | ExprKind::Restrict { base: expr, .. }
+        | ExprKind::Partial { expr, .. } => check_expr(declaration, place, expr, diagnostics),
+        ExprKind::Binary { lhs, rhs, .. } => {
             check_expr(declaration, place, lhs, diagnostics);
             check_expr(declaration, place, rhs, diagnostics);
         }
-        Expr::Call { callee, args } => {
+        ExprKind::Call { callee, args } => {
             check_expr(declaration, place, callee, diagnostics);
             for arg in args {
                 match arg {
@@ -225,20 +228,36 @@ fn check_expr(declaration: &str, place: &str, expr: &Expr, diagnostics: &mut Vec
                 }
             }
         }
-        Expr::Member { base, .. } => check_expr(declaration, place, base, diagnostics),
-        Expr::Integral { integrand, .. } => check_expr(declaration, place, integrand, diagnostics),
-        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+        ExprKind::Member { base, .. } => check_expr(declaration, place, base, diagnostics),
+        ExprKind::Integral { integrand, .. } => {
+            check_expr(declaration, place, integrand, diagnostics)
+        }
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::GradOp => {}
     }
 }
 
-fn check_unit(declaration: &str, place: &str, unit: &str, diagnostics: &mut Vec<CheckDiagnostic>) {
+fn check_unit(
+    declaration: &str,
+    place: &str,
+    unit: &str,
+    span: Option<Span>,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     if parse_unit(unit).is_err() {
-        diagnostics.push(error(
+        let mut diagnostic = error(
             declaration,
             DiagnosticKind::UnitNotParseable {
                 unit: unit.to_string(),
             },
             format!("{place} has an unparseable unit `{unit}`"),
-        ));
+        );
+        if let Some(span) = span {
+            diagnostic.fill_span(span);
+        }
+        diagnostics.push(diagnostic);
     }
 }
