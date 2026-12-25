@@ -112,11 +112,11 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01520894252047898
+max CFL: 0.015207727533686323
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964007489493 K
-water mean temperature: 293.151736681535 K
+sphere mean temperature: 598.9964179535083 K
+water mean temperature: 293.1517366517634 K
 ```
 
 The coupled path has since moved to the device: `physis run

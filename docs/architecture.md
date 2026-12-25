@@ -355,7 +355,7 @@ body centre, velocity, torque, angular velocity and distance; a body without
 `gravity` is held, a body that declares `gravity` translates and rotates. The
 lid-driven cavity at Re = 100 is the 3D flow benchmark
 (`crates/physis-discir/tests/flow_cavity.rs`): on a 32×32 grid it reaches
-steady state in 1711 steps with a maximum u-profile error of 0.0225 against
+steady state in 1924 steps with a maximum u-profile error of 0.00410 against
 Ghia, Ghia & Shin (1982). The CLI exposes the 3D tiled and adaptive conduction
 drivers through `--tiles BX BY BZ` and `--amr`; `physis-space::refine3d`'s
 octree geometry stays a library API.
@@ -440,8 +440,10 @@ amr register traffic: 0.0 (peak pending 0.0)
 ```
 
 Like `--tiles`, `--amr` rejects the coupled and reaction lowerings with exit
-code `2`. The 3D adaptive driver (`discir::amr3d`) is wired to the same flag
-for the 3D conduction lowering.
+code `2`. The 3D adaptive driver (`discir::amr3d`, `physis-space::refine3d`)
+is wired to `--amr` on the 3D conduction lowering; on
+`examples/hot_sphere_3d.phys --amr --steps 1` it reports
+`backend: cpu (amr)` with 1056 bricks and 8 splits.
 
 ### The 3D spatial reaction run
 
@@ -868,24 +870,24 @@ steps one uniform grid.
 | --- | --- | --- |
 | Workspace tests | 767 passed, 0 failed | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
-| Coupled hot-sphere result | 598.9964007489493 K sphere, 293.151736681535 K water, 51 steps, max CFL 0.01520894252047898, zero drift | `physis run --backend cpu` |
-| Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964007489531 K sphere, 293.1517366815351 K water, peak 0.0008047103805236407 m/s, energy residual 9.5367431640625e-7 J (relative 1.9444983974742068e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
+| Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
+| Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256) | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
 | Device vs host projection | 2.3× slower at 80², 4.5× faster at 256², 25.8× faster at 512² end to end (release) | measured against the mixed path (device thermal step, host projection); timing-dependent |
-| Plume | peak 0.0008047103805385288 m/s at 0.75 R off the axis; column mean 0.00015520229269625665 m/s over 48 cells; edge return flow -0.00011271585893369998 m/s | same run |
-| Pressure solve | 160.2156862745098 CG iterations per step on average, max 174; `max div v` 5.1799757788250494e-15 1/s after projection | same run |
+| Plume | peak 0.0007926734404617871 m/s at 0.75 R off the axis; column mean 0.00015408439202784852 m/s over 48 cells; edge return flow -0.00011263889885697206 m/s | same run |
+| Pressure solve | 160.09803921568627 CG iterations per step on average, max 174; `max div v` 6.29502858531545e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
 | 3D GPU speed at 96³ | 0.091 s GPU against 0.340 s CPU (release) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
-| 3D coupled result at 32³ | 32 steps, 599.5167872704037 K sphere, 293.15005434316896 K water, max CFL 0.002103260271109038, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
-| 3D coupled GPU result at 32³ | device projection and thermal diffusion, max CFL 0.0021032602711058813, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872704023 K, water 293.1500543431691 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
+| 3D coupled result at 32³ | 32 steps, 599.5167872879977 K sphere, 293.15005434316697 K water, max CFL 0.0021034808099576916, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
+| 3D coupled GPU result at 32³ | device projection and thermal diffusion, max CFL 0.00210348081001272, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872879922 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
 | 3D coupled projection threshold | 32,768 cells (32³) | `DEVICE_PROJECTION3D_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` |
 | 3D pressure multigrid (CPU) | 64³: cold 16 iterations, warm mean 11, vs 563 documented for the old IC(0) solve; 24³ periodic: cold 9, warm 6 | `physis-discir` `flow3d_pressure` test; ADR 0006 |
 | 3D projection V-cycle (GPU) | 24³: 16 V-cycles vs 192 Jacobi-only, pressure difference 1.32e-12, velocity 1.18e-10; 64³: 16 vs 512 cold iterations (32× fewer), warm 11.2 vs 460.8 (41× fewer) | `physis-gpu` `projection3d_coarse` test; ADR 0006 |
-| Lid-driven cavity, Re = 100 | 32×32 grid, 1711 steps, maximum u-profile error 0.02248 against Ghia et al.; mean pressure CG 45.1 | `physis-discir` `flow_cavity` test; `cargo test -p physis-discir --test flow_cavity -- --nocapture` |
+| Lid-driven cavity, Re = 100 | 32×32 grid, 1924 steps, maximum u-profile error 0.00410 against Ghia et al.; mean pressure CG 45.7 | `physis-discir` `flow_cavity` test; `cargo test -p physis-discir --test flow_cavity -- --nocapture` |
 | 3D tissue result | 16×8×8 grid, 202 steps, 555 warm-up steps, before 33,068,903,301, inflow 22,326,835,493, consumed 20,665,379,430, after 34,730,359,364 molecules, integer balance exact, diffusion length 1.2221565628142982e-4 m vs 1.2598815766974242e-4 m analytic (2.99%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
 | 3D spatial tau-leaping | tissue slab: tau mean 231.22, exact SSA mean 230.25, continuum 232.10 (tau error 0.38%, SSA 0.80%) | `physis-reaction` `spatial3d_tau` test |
 | Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 1.553410460575873e-15 | `physis run examples/conduction_2d.phys --amr` |
@@ -1006,14 +1008,14 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.002103260271109038
+max CFL: 0.0021034808099576916
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 599.5167872704037 K
-water mean temperature: 293.15005434316896 K
+sphere mean temperature: 599.5167872879977 K
+water mean temperature: 293.15005434316697 K
 ```
 
 With `--backend gpu` the projection and thermal diffusion run on the device and
@@ -1082,19 +1084,19 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01520894252047898
+max CFL: 0.015207727533686323
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.001975237404356006 m/s
-mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
-pressure CG iterations per step: mean 160.2156862745098, max 174
-max |div v| after projection: 5.1799757788250494e-15 1/s
+max velocity: 0.0019750133915201347 m/s
+mean upward velocity above sphere: 0.00015408439202784852 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734404617871 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889885697206 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 160.09803921568627, max 174
+max |div v| after projection: 6.29502858531545e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: -0.0 N*m
+body torque about centre: 1.989459581703921e-18 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m
@@ -1102,8 +1104,8 @@ momentum residual: 0.0 (worst, body + fluid, relative, per step)
 angular momentum residual: 0.0 (worst, body + fluid, relative, per step)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964007489493 K
-water mean temperature: 293.151736681535 K
+sphere mean temperature: 598.9964179535083 K
+water mean temperature: 293.1517366517634 K
 ```
 
 The same module with `--backend gpu` runs the coupled path's thermal step on
@@ -1120,16 +1122,16 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015208942520422849
-max velocity: 0.0019752374043484223 m/s
-mean upward velocity above sphere: 0.0001552022926927446 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0008047103805236407 m/s (0.75 R off the axis)
-return flow at the column edge: -0.0001127158589327543 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
-max |div v| after projection: 6.509480386901294e-15 1/s
+max CFL: 0.015207727549739527
+max velocity: 0.00197501339374429 m/s
+mean upward velocity above sphere: 0.0001540843919793067 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734403478766 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889907443567 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max |div v| after projection: 6.831895854977118e-15 1/s
 mass drift: 0.0 (relative 0.0)
-energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
-sphere mean temperature: 598.9964007489531 K
-water mean temperature: 293.1517366815351 K
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964179535209 K
+water mean temperature: 293.1517366517635 K
 ```
 
 The reaction run:

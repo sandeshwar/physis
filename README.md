@@ -49,13 +49,13 @@ checks without being lowered.
   local-CFL steps. Momentum is integrated with Boussinesq buoyancy, Brinkman
   no-slip on the body and a pressure projection, and the energy equation is
   advected by the projected velocity. The run reports zero relative energy and
-  mass drift and ends at 598.9964007489493 K in the sphere and
-  293.151736681535 K in the water, with the plume reaching
-  0.0008047103805385288 m/s above the body. `--backend gpu` runs the same
+  mass drift and ends at 598.9964179535083 K in the sphere and
+  293.1517366517634 K in the water, with the plume reaching
+  0.0007926734404617871 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
-  (metal)`, energy drift `9.5367431640625e-7 J` (relative
-  `1.9444983974742068e-16`), sphere `598.9964007489531 K`, water
-  `293.1517366815351 K`, and a plume peak of `0.0008047103805236407 m/s`. The
+  (metal)`, energy drift `1.9073486328125e-6 J` (relative
+  `3.8889967949484136e-16`), sphere `598.9964179535209 K`, water
+  `293.1517366517635 K`, and a plume peak of `0.0007926734403478766 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
@@ -72,12 +72,12 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015208942520422849
-peak upward velocity above sphere: 0.0008047103805236407 m/s (0.75 R off the axis)
+max CFL: 0.015207727549739527
+peak upward velocity above sphere: 0.0007926734403478766 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
-energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
-sphere mean temperature: 598.9964007489531 K
-water mean temperature: 293.1517366815351 K
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964179535209 K
+water mean temperature: 293.1517366517635 K
 ```
 
 - `physis run examples/tissue_oxygen_2d.phys --backend cpu` runs the
@@ -114,7 +114,7 @@ water mean temperature: 293.1517366815351 K
   relative. At 96³ the GPU run takes 0.091 s against 0.340 s for the CPU
   (release). An explicit `--grid` on the 3D module runs the coupled 3D flow
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
-  steps to 599.5167872704037 K sphere and 293.15005434316896 K water with
+  steps to 599.5167872879977 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device pressure projection
   and thermal diffusion at that size, agreeing with the CPU, while below
   32,768 cells both stay on the host with a note. A gravity-declared 3D body
