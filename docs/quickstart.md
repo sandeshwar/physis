@@ -660,8 +660,9 @@ not coupled: fluid flow; damage is off unless a damage declaration is integrated
 The same body properties select the other inelastic model:
 `fracture_strength` with `fracture_energy` enables scalar tensile damage,
 `yield_stress` with `hardening` enables J2 plasticity, and declaring both
-selects the combined plastic-damage model, where scalar damage degrades the J2
-stress and the report splits plastic and damage dissipation. `spacing` sets the
+selects the combined plastic-damage model, where scalar damage softens the J2
+yield surface and degrades the stress, and the report splits plastic and
+damage dissipation. `spacing` sets the
 material-point lattice, and the run stays on the CPU with no fluid coupling.
 
 ### Run the coupled soft-body example

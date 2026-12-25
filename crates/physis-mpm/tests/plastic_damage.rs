@@ -7,9 +7,10 @@
 //!   [`J2Plasticity::return_map`] exactly;
 //! - with plasticity switched off (a very large yield stress) it reproduces
 //!   the [`FractureParams`] damage law and its elastic energy release;
-//! - when both act, the degraded stress never exceeds the yield surface, the
-//!   damage never heals, and the work supplied is accounted for by the stored
-//!   energy plus the sum of the plastic and damage dissipation.
+//! - with both acting, the degraded stress never exceeds the softened yield
+//!   surface, the yield surface shrinks as damage grows, the damage never
+//!   heals, and the work supplied is accounted for by the stored energy plus
+//!   the sum of the plastic and damage dissipation.
 
 use physis_discir::Grid3D;
 use physis_mpm::damage::{FractureParams, Grips, equivalent_tensile_strain};
@@ -226,6 +227,64 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
         "the shared ledger created {max_creation:.3e} J/m³ of energy"
     );
     assert!(dissipated > 0.0, "the combined model must dissipate energy");
+}
+
+#[test]
+fn yield_stress_drops_with_damage() {
+    let youngs = 1.0e4;
+    let elastic = NeoHookean::from_youngs(youngs, POISSON, DENSITY).unwrap();
+    let plastic = J2Plasticity::new(elastic, YIELD_STRESS, HARDENING).unwrap();
+    // A tensile strength far beyond any stress keeps damage fixed.
+    let combined = PlasticDamage::new(plastic, fracture(1.0e12, youngs));
+
+    let virgin = PlasticDamageState::virgin();
+    let damaged = PlasticDamageState {
+        damage: 0.5,
+        peak_strain: 0.0,
+    };
+    let fresh_state = PlasticState::virgin();
+    assert!((combined.current_yield_stress(&fresh_state, &virgin) - YIELD_STRESS).abs() < 1e-12);
+    assert!(
+        (combined.current_yield_stress(&fresh_state, &damaged) - 0.5 * YIELD_STRESS).abs() < 1e-12
+    );
+
+    // A stretch whose trial von Mises stress lies between the softened and
+    // undamaged surfaces: the damaged material must yield and the virgin one
+    // must stay elastic.
+    let deformation = stretch(1.06);
+    let trial = plastic.stress(&fresh_state, &deformation).unwrap();
+    let trial_equivalent = equivalent(&trial);
+    assert!(
+        trial_equivalent > 0.5 * YIELD_STRESS && trial_equivalent < YIELD_STRESS,
+        "trial stress {trial_equivalent} must lie between the two yield surfaces"
+    );
+
+    let mut elastic_state = PlasticState::virgin();
+    let mut elastic_damage = PlasticDamageState::virgin();
+    let elastic_update = combined
+        .update(&mut elastic_state, &mut elastic_damage, &deformation)
+        .unwrap();
+    assert!(!elastic_update.yielded);
+    assert_eq!(elastic_update.delta_alpha, 0.0);
+
+    let mut plastic_state = PlasticState::virgin();
+    let mut damaged_damage = damaged;
+    let plastic_update = combined
+        .update(&mut plastic_state, &mut damaged_damage, &deformation)
+        .unwrap();
+    assert!(plastic_update.yielded);
+    assert!(plastic_update.delta_alpha > 0.0);
+    assert_eq!(plastic_update.damage, 0.5);
+    assert!(
+        equivalent(&plastic_update.stress) < equivalent(&elastic_update.stress),
+        "damage must lower the yield stress"
+    );
+    let softened = 0.5 * combined.current_yield_stress(&plastic_state, &damaged_damage);
+    assert!(
+        (equivalent(&plastic_update.stress) - softened).abs() <= 1e-5 * softened,
+        "degraded stress {} did not land on the softened yield surface {softened}",
+        equivalent(&plastic_update.stress)
+    );
 }
 
 #[test]
