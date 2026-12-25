@@ -950,8 +950,8 @@ cover.
   diffusion on the device at 32,768 cells or more and keeps them on the host
   below with a note. The 2D and 3D flow lowerings always use no-slip bounds:
   the library's inflow/outflow boundaries (with the 2D homogeneous Dirichlet
-  pressure outlet), the 3D momentum advection-scheme choice and MPM resampling
-  are not reachable from `physis run` yet. A single `reaction` declaration
+  pressure outlet) and MPM resampling are not reachable from `physis run` yet.
+  A single `reaction` declaration
   selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
   compartment SSA solver with the same `∂(Vessel ∩ Tissue)` permeable-wall

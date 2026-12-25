@@ -347,10 +347,9 @@ keeps them on the host below with a note; the 3D spatial reaction solver and
 `Config::Mpm` stay on the CPU with a note. `--tiles BX BY [BZ]` and `--amr` run
 the 2D and 3D conduction paths on the brick decomposition; coupled and reaction
 runs are rejected with status `2` and a message naming the lowering.
-Inflow/outflow boundary conditions, the 3D momentum limiter choice and MPM
-resampling remain library-level: the CLI lowers no-slip flow domains, leaves
-3D momentum advection at the unlimited second-order default, and does not
-expose resampling.
+Inflow/outflow boundary conditions and MPM resampling remain library-level: the
+CLI lowers no-slip flow domains and does not expose resampling. The 3D momentum
+operator uses the TVD-limited second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
