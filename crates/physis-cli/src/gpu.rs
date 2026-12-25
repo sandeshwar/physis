@@ -14,8 +14,8 @@ use physis_discir::flow3d::{
 };
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
-    FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D,
-    KahanSum, Region, Region3D, Scalar2D, Scalar3D, TimeScheme,
+    FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region,
+    Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
     CoupledModel, CoupledModel3D, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
@@ -1107,10 +1107,10 @@ pub fn execute_coupled_3d(
     device: &Device,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    if config.body_gravity == [0.0, 0.0, 0.0] {
-        execute_coupled_3d_held(config, step_cap, device, sink)
-    } else {
+    if config.body_released() {
         execute_coupled_3d_free(config, step_cap, device, sink)
+    } else {
+        execute_coupled_3d_held(config, step_cap, device, sink)
     }
 }
 

@@ -1407,14 +1407,11 @@ where
     let mut momentum_residual: f64 = 0.0;
     let mut angular_momentum_residual: f64 = 0.0;
 
-    // A body is free only when it declares gravity: without a body weight the
-    // reference coupled solve keeps the immersed body held, which is what the
-    // hot-sphere example relies on. A declared planet gravity releases it.
-    // Rotation about the centre is always integrated, since it needs no weight.
-    let free_body = config.body_gravity != [0.0, 0.0];
+    // A declared gravity, velocity or angular velocity releases the body;
+    // only a body that declares none of them stays held at its initial
+    // position.
+    let free_body = config.body_released();
     if !free_body {
-        // A held body has no translational degree of freedom; its declared
-        // velocity is not a state the solve integrates.
         body.velocity = [0.0, 0.0];
     }
 
@@ -1470,8 +1467,8 @@ where
         } else {
             0.0
         };
-        // Rotation is integrated even when translation is held; only the
-        // translational reaction is dropped for a held body.
+        // Translation and rotation are integrated together for a released
+        // body; a held body's fluid reaction is dropped.
         let body_step = body
             .advance(
                 flow_step.dt,
@@ -1760,9 +1757,10 @@ pub(crate) fn conservation_3d(
 /// Runs the coupled 3D thermal–flow configuration on the CPU by at most
 /// `step_cap` steps.
 ///
-/// A body that declares gravity is released through [`Flow3DBody`], which
-/// integrates its translation and rotation and re-rasterises the body mask; a
-/// body without gravity is held at its initial position.
+/// A body that declares `gravity`, `vel` or `omega` is released through
+/// [`Flow3DBody`], which integrates its translation and rotation and
+/// re-rasterises the body mask; a body that declares none of them is held at
+/// its initial position.
 fn execute_flow3d(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
@@ -1776,14 +1774,15 @@ fn execute_flow3d(
             config.grid.nz()
         ));
     }
-    if config.body_gravity == [0.0, 0.0, 0.0] {
-        execute_flow3d_held(config, step_cap, sink)
-    } else {
+    if config.body_released() {
         execute_flow3d_free(config, step_cap, sink)
+    } else {
+        execute_flow3d_held(config, step_cap, sink)
     }
 }
 
-/// Runs a held 3D coupled thermal–flow run (the body declares no gravity).
+/// Runs a held 3D coupled thermal–flow run (the body declares no gravity,
+/// velocity or angular velocity).
 fn execute_flow3d_held(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
@@ -1922,7 +1921,7 @@ fn execute_flow3d_held(
     })
 }
 
-/// Runs a 3D coupled thermal–flow run with a gravity-released body.
+/// Runs a 3D coupled thermal–flow run with a released body.
 fn execute_flow3d_free(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
@@ -5069,7 +5068,7 @@ impl Report<'_> {
             flow.body_position[1],
             flow.body_position[2],
             if flow.body_held {
-                " (held; declare `gravity` to release translation and rotation)"
+                " (held; declare `gravity`, `vel` or `omega` to release translation and rotation)"
             } else {
                 ""
             }

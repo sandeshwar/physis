@@ -147,8 +147,9 @@ The 3D path is conduction only on the default 80×80×80 grid: momentum,
 buoyancy and advection are notes, and the body stays at its initial position.
 An explicit `--grid` runs the coupled 3D solve; at `--grid 32` (32,768 cells)
 the run takes 32 steps and reaches 599.5167872879864 K in the sphere and
-293.15005434316697 K in the water with zero drift, and a gravity-declared body
-translates and rotates through the grid. With `--backend gpu` the 3D thermal
+293.15005434316697 K in the water with zero drift, and a body that declares
+`gravity`, `vel` or `omega` translates and rotates through the grid. With
+`--backend gpu` the 3D thermal
 step runs on the Metal device (`backend: gpu (metal)`), agrees with the CPU
 sphere mean to `4.8e-15` relative, and keeps the relative energy drift at
 `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for the CPU (release). A 3D

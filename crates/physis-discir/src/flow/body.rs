@@ -309,6 +309,12 @@ impl RigidBody2D {
         self.gravity != [0.0, 0.0]
     }
 
+    /// Whether the body is released rather than held: a declared gravity or
+    /// initial velocity/angular velocity integrates its motion.
+    pub fn released(&self) -> bool {
+        self.gravity_active() || self.velocity != [0.0, 0.0] || self.angular_velocity != 0.0
+    }
+
     /// Advances the body by `dt`, given the fluid impulse the penalization
     /// removed over the step and its first moment about the centre.
     ///

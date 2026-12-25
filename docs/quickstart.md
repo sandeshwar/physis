@@ -104,8 +104,8 @@ they look like this on this machine:
 <!-- quickstart-run-output: docs_snippets.rs compares these deterministic lines -->
 
 ```text
-note: body `Sphere`: no gravity is declared, so translation is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity`, while rotation about the centre is integrated from the interface torque (initial omega = 0 rad/s)
-note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, driving the body's translation and rotation
+note: body `Sphere`: no gravity, velocity or angular velocity is declared, so the body is held at its initial position and the interface traction does not move it
+note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, though the body is held because neither gravity nor a velocity is declared
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
@@ -351,8 +351,8 @@ the module takes the conduction-only path. An explicit `--grid` selects the
 coupled 3D solve; at `--grid 32` (32,768 cells, the device threshold) the run
 takes 32 steps and reaches 599.5167872879864 K in the sphere and
 293.15005434316697 K in the water with zero drift. The body is held because it
-declares no `gravity`; a body that declares `gravity` translates and rotates
-through the grid. Its stable lines are:
+declares no `gravity`, `vel` or `omega`; a body that declares any of them
+translates and rotates through the grid. Its stable lines are:
 
 <!-- quickstart-3d-coupled-run-output: docs_snippets.rs compares these lines -->
 
@@ -363,7 +363,7 @@ steps: 32
 simulated seconds: 5.0
 max CFL: 0.002104305043878675
 pressure CG iterations per step: mean 9.84375, max 11
-body centre: (1.0, 1.0, 1.8) m (held; declare `gravity` to release translation and rotation)
+body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)

@@ -16,7 +16,7 @@ field T : Scalar<K> @Cell over Tank = 293.15<K>
 
 body Sphere : RigidBody<Steel> {
     shape: Circle2D(radius: 5<cm>), pos: (1.0, 1.0)<m>,
-    vel: (0, -0.5)<m/s>, omega: 0<rad/s>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
     field T_s : Scalar<K> @Cell over self = 600.0<K>
 }
 
