@@ -55,7 +55,7 @@ const COUPLED_WGSL: &str = include_str!("transport_coupled.wgsl");
 const WORKGROUP: u32 = 8;
 
 /// Bytes of the kernel parameter block: `dims`, `geom` and `speed` `vec4`s.
-const PARAMS_BYTES: u64 = 48;
+pub(crate) const PARAMS_BYTES: u64 = 48;
 
 /// Bytes of the coupled kernel parameter block: `dims` and `geom` `vec4`s,
 /// then the double-single `(inv_dx, inv_dy, dt)` pairs and a runtime `one`.
@@ -125,7 +125,7 @@ impl TransportModel {
 
     /// Local CFL rate of cell `(x, y)` for a unit step, matching
     /// `CflControl::local_cfl` in `physis-discir`.
-    fn rate(&self, x: usize, y: usize, stride: usize) -> f64 {
+    pub(crate) fn rate(&self, x: usize, y: usize, stride: usize) -> f64 {
         let index = (y + 1) * stride + (x + 1);
         let diffusivity = self.diffusivity[index];
         let advective =
@@ -1608,14 +1608,14 @@ impl<'a> DsTransportSolver<'a> {
     }
 }
 
-fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+pub(crate) fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
     })
 }
 
-fn make_layout(
+pub(crate) fn make_layout(
     device: &wgpu::Device,
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -1626,7 +1626,7 @@ fn make_layout(
     })
 }
 
-fn make_pipeline(
+pub(crate) fn make_pipeline(
     device: &wgpu::Device,
     label: &str,
     module: &wgpu::ShaderModule,
@@ -1758,7 +1758,7 @@ fn velocity_pair_buffer(device: &Device, label: &str, faces: usize) -> wgpu::Buf
 }
 
 /// Splits `f64` values into interleaved double-single `(hi, lo)` `f32`s.
-fn interleave(values: &[f64]) -> Vec<u8> {
+pub(crate) fn interleave(values: &[f64]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 8);
     for &value in values {
         let pair = Ds::from_f64(value);
@@ -1768,14 +1768,14 @@ fn interleave(values: &[f64]) -> Vec<u8> {
     bytes
 }
 
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
     }
 }
 
-fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
+pub(crate) fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
     device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -1784,7 +1784,7 @@ fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
-fn pair_buffer(device: &Device, label: &str, grid: Grid) -> wgpu::Buffer {
+pub(crate) fn pair_buffer(device: &Device, label: &str, grid: Grid) -> wgpu::Buffer {
     device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: (grid.len() as u64) * 8,
@@ -1795,7 +1795,7 @@ fn pair_buffer(device: &Device, label: &str, grid: Grid) -> wgpu::Buffer {
     })
 }
 
-fn params_bytes(dims: [u32; 4], geometry: [f32; 4], speed: [f32; 4]) -> [u8; 48] {
+pub(crate) fn params_bytes(dims: [u32; 4], geometry: [f32; 4], speed: [f32; 4]) -> [u8; 48] {
     let mut data = [0_u8; 48];
     for (slot, value) in dims.iter().enumerate() {
         data[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
@@ -1809,7 +1809,7 @@ fn params_bytes(dims: [u32; 4], geometry: [f32; 4], speed: [f32; 4]) -> [u8; 48]
     data
 }
 
-fn params_buffer(
+pub(crate) fn params_buffer(
     device: &Device,
     label: &str,
     dims: [u32; 4],
@@ -1828,7 +1828,7 @@ fn params_buffer(
     buffer
 }
 
-fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -1841,7 +1841,7 @@ fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
