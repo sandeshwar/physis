@@ -101,7 +101,7 @@ claims pinned by the docs-snippet tests.
 | B04 | `tissue_oxygen_drift` baseline | `2.764e-16` | `xtask bench`; current `2.76395857387148e-16` | verified |
 | B05 | `mpm_wave_speed_error` baseline | `-1.373e-3` | `xtask bench` and `physis-mpm` `wave_speed` test | verified |
 | B06 | `ssa_diffusion_length` baseline | `3.0029` | `xtask bench` (3.002936) and `physis-reaction` `spatial` test (3.003) | verified |
-| B07 | `gpu_f32_throughput` baseline | `7.421e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
+| B07 | `gpu_f32_throughput` baseline | `7.791e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
 | B08 | Order band ±0.2 absolute | `0.2` | `xtask/src/main.rs` `ORDER_BAND`; `xtask bench --check` | verified |
 | B09 | Drift band 10× baseline with floor 1e-12 | `1e-12` | `xtask/src/main.rs` `DRIFT_FACTOR`, `DRIFT_FLOOR` | verified |
 | B10 | GPU throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND` | verified |
@@ -117,6 +117,8 @@ claims pinned by the docs-snippet tests.
 | B20 | `mms_coupled_velocity_order` baseline | `1.9074` | `cargo run -p xtask -- bench`; `physis-discir` `mms_coupled` test | verified |
 | B21 | `tau_leap_accuracy` baseline | `3.787e-3` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
 | B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B23 | `coupled3d_gpu_throughput` baseline 32³ | `3.442e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B24 | 3D coupled throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND`; `xtask bench --check` | verified |
 
 ## ADR 0006: GPU compute model
 
