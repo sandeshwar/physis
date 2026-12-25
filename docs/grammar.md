@@ -161,7 +161,11 @@ equation-or-assignment
 
 The left side of an equation or assignment is a `range-expression`, which is
 the expression grammar below with top-level comparisons removed. A comparison
-on the left therefore needs parentheses. The right side is a full `expression`.
+on the left therefore needs parentheses. An assignment (`=`, `+=` or `-=`) may
+target an identifier or a member path such as `m.rho0` or `Sphere.T_s`; the
+checker requires the member to exist on the base's declared material or body
+and the right side to carry the same dimension. The right side is a full
+`expression`.
 A failed statement is discarded up to the next `}` or `;` during error
 recovery, but that is a diagnostic behaviour, not part of the accepted grammar.
 

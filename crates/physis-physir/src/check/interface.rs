@@ -9,7 +9,7 @@ use physis_syntax::ast::{
 use std::collections::BTreeSet;
 
 use crate::calculus::{Form, Scope, Statics, Term};
-use crate::check::balance::{check_domain_set, classify_translation};
+use crate::check::balance::{check_assignment, check_domain_set, classify_translation};
 use crate::check::world::{
     World, domain_names, dotted_name, error, expressions_identifiers, restricted_variables,
     statics_from_type_ref,
@@ -72,7 +72,9 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     &mut diagnostics,
                 );
             }
-            Stmt::Assign { .. } => {}
+            Stmt::Assign { target, value, .. } => {
+                diagnostics.extend(check_assignment(&couple.name, &scope, target, value));
+            }
         }
         for diagnostic in &mut diagnostics[before..] {
             diagnostic.fill_span(stmt.span());

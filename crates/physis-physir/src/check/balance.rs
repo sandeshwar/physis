@@ -6,7 +6,7 @@ use physis_syntax::ast::{
 };
 
 use crate::calculus::{
-    Equation, FieldFormError, Form, Frame, Statics, Term, check_equation, check_forms,
+    Equation, FieldFormError, Form, Frame, Scope, Statics, Term, check_equation, check_forms,
     check_frames, divergence_form, field_form, simplify,
 };
 use crate::check::conservation::check_conservation;
@@ -15,8 +15,8 @@ use crate::check::geometry::{
     domain_space, length_components, length_value, named_argument, parse_box, shape_space,
 };
 use crate::check::world::{
-    World, domain_names, error, expressions_identifiers, removed_names, statics_from_type_ref,
-    warning,
+    World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
+    statics_from_type_ref, warning,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -624,7 +624,9 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                     diagnostics.push(classify_translation(&law.name, found));
                 }
             },
-            Stmt::Assign { .. } => {}
+            Stmt::Assign { target, value, .. } => {
+                diagnostics.extend(check_assignment(&law.name, &scope, target, value));
+            }
         }
         for diagnostic in &mut diagnostics[before..] {
             diagnostic.fill_span(stmt.span());
@@ -897,6 +899,48 @@ fn check_annotation(
             ),
         ));
     }
+}
+
+/// Checks an assignment statement: the target must resolve to a declared field
+/// or a member of a declared material or body, and both sides must share one
+/// dimension.
+pub(crate) fn check_assignment(
+    declaration: &str,
+    scope: &Scope,
+    target: &Expr,
+    value: &Expr,
+) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let target_term = match scope.translate(target) {
+        Ok(term) => term,
+        Err(found) => {
+            diagnostics.push(classify_translation(declaration, found));
+            return diagnostics;
+        }
+    };
+    let value_term = match scope.translate(value) {
+        Ok(term) => term,
+        Err(found) => {
+            diagnostics.push(classify_translation(declaration, found));
+            return diagnostics;
+        }
+    };
+    if target_term.dimension() != value_term.dimension() {
+        let target_name = dotted_name(target).unwrap_or_else(|| target_term.to_string());
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::DimensionMismatch {
+                left: target_term.dimension(),
+                right: value_term.dimension(),
+            },
+            format!(
+                "assignment to `{target_name}` has dimension `{}` but the value has `{}`",
+                target_term.dimension(),
+                value_term.dimension()
+            ),
+        ));
+    }
+    diagnostics
 }
 
 fn push_frame_errors(

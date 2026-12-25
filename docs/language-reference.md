@@ -118,8 +118,8 @@ offending statement when one can be identified, and otherwise at the declaration
 header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
-- unparseable units and dimensionally unbalanced equations, `let` annotations
-  and field declarations;
+- unparseable units and dimensionally unbalanced equations, assignments,
+  `let` annotations and field declarations;
 - illegal differential-operator operands and inconsistent topological forms;
 - Eulerian/Lagrangian frame mistakes;
 - `conserves` claims with no matching divergence or conserved-density time
@@ -891,8 +891,12 @@ statement is parsed below comparison precedence, so a top-level comparison on
 the left must be parenthesised. The right side is a full expression.
 
 `=` is ordinary assignment, `+=` and `-=` are accumulating assignments, and
-`==` or `≡` is an equation. Assignments are not dimension-checked; equations
-are. `domain-set` is defined under [`couple`](#couple).
+`==` or `≡` is an equation. An assignment target may be a field, a `let`
+local, or a member of a declared material or body, such as `m.rho0` or
+`Sphere.ext_force`. The checker requires the member to exist and both sides of
+an assignment to carry the same dimension; an unknown member or a mismatched
+dimension is reported at the statement. `domain-set` is defined under
+[`couple`](#couple).
 
 ```phys
 law FluidThermal(m: Water) over Tank conserves energy {
@@ -1021,14 +1025,17 @@ really bounds the coupled set (the entities named in `on` must be referenced by
 the couple body, every domain or body the body references must appear in `on`,
 and an intersection must name two distinct entities rather than `∂(A ∩ A)`),
 resolves every restricted boundary variable such as `T|_S`, and rejects an
-equation whose two sides carry different dimensions. It requires the `on` set
-to be a `∂` boundary, compares the form and sign of both sides of a
-flux-continuity equation (a `flux(…)` call or a `… · n_out` normal component),
-and type-checks a `traction` binding as a force per area (`Vector<Pa>`). Because
-it reasons over declarations, it does not prove that the named boundaries touch
-or overlap geometrically, type `flux(…)` calls, read the orientation of an
-additive flux difference, or check a traction balance beyond that binding; the
-grammar has a single `traction` binding and no per-side traction equation.
+equation whose two sides carry different dimensions. It also checks assignments
+for an unknown member or a dimension mismatch. Every rigid body carries the
+`ext_force` (`Vector<N>`) and `ext_torque` (`N*m`) accumulators, which a couple
+can update with `+=`. It requires the `on` set to be a `∂` boundary, compares
+the form and sign of both sides of a flux-continuity equation (a `flux(…)` call
+or a `… · n_out` normal component), and type-checks a `traction` binding as a
+force per area (`Vector<Pa>`). Because it reasons over declarations, it does not
+prove that the named boundaries touch or overlap geometrically, type `flux(…)`
+calls, read the orientation of an additive flux difference, or check a traction
+balance beyond that binding; the grammar has a single `traction` binding and no
+per-side traction equation.
 
 ### `solve`
 
@@ -1167,10 +1174,9 @@ cover.
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No raw strings, no member assignment beyond
-  `=`/`+=`/`-=` statements, and no implicit multiplication except the special
-  `(v · ∇)v` advection case. User-defined functions are pure expressions only:
-  recursion and statement blocks are not supported.
+- **Expression language.** No raw strings and no implicit multiplication except
+  the special `(v · ∇)v` advection case. User-defined functions are pure
+  expressions only: recursion and statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
