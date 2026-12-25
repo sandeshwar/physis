@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use physis_core::{Dimension, Quantity, Rational, Unit, parse_unit};
 use physis_syntax::ast::{
-    Argument, BinOp, Expr, ExprKind, Field, FieldType, Function, Item, Law, Member,
-    Population, Stmt, TypeRef, UnaryOp,
+    Argument, BinOp, Expr, ExprKind, Field, FieldType, Function, Item, Law, Member, Population,
+    Stmt, TypeRef, UnaryOp,
 };
 
 use crate::Diagnostic;

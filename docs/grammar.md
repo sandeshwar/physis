@@ -33,11 +33,16 @@ number      = digit, { digit },
               [ ".", digit, { digit } ],
               [ ( "e" | "E" ), [ "+" | "-" ], digit, { digit } ] ;
 
-string      = '"', { string-part }, '"' ;
-string-part = literal-char
-            | "\", ( "n" | "t" | "r" | '"' | "\" | "{" | "}" )
-            | "{", expression, "}" ;
-literal-char = ? any character except '"', "\", and "{" ? ;
+string        = quoted-string | raw-string ;
+quoted-string = '"', { string-part }, '"' ;
+raw-string    = "r", hashes, '"', raw-content, '"', hashes ;
+hashes        = { "#" } ;
+raw-content   = ? any character sequence that does not contain a quote
+                  followed by the matching number of hash characters ? ;
+string-part   = literal-char
+              | "\", ( "n" | "t" | "r" | '"' | "\" | "{" | "}" )
+              | "{", expression, "}" ;
+literal-char  = ? any character except '"', "\", and "{" ? ;
 
 comment     = "//", { ? any character except newline ? }
             | "/*", { ? any character ? }, "*/" ;
@@ -52,8 +57,13 @@ Notes on the lexer:
   following character both become part of the string value. `\{` and `\}` are
   literal braces; an unescaped `{` starts an interpolation expression that runs
   to its matching `}`.
-- `/* ... */` comments do not nest. An unterminated block comment or string is a
-  lexical error.
+- A raw string starts with `r` and a quote, with any number of `#` characters
+  between them: `r"plain"`, `r#"a "quoted" value"#`, or
+  `r##"contains "#"##`. The matching closing quote has the same number of `#`
+  characters. Backslashes, quotes, braces, and newlines inside a raw string are
+  kept verbatim, and a raw string never contains interpolation slots.
+- `/* ... */` comments do not nest. An unterminated block comment, quoted
+  string, or raw string is a lexical error.
 - Single characters outside the token set are lexical errors. `%` is the modulo
   operator.
 
@@ -230,6 +240,13 @@ power           = postfix, [ "^", unary ] ;
 comparison-op   = "==" | "≡" | "!=" | "<" | "<=" | ">" | ">=" ;
 ```
 
+One additional multiplicative form is accepted: a bare numeric literal
+followed by a parenthesised expression, with or without whitespace, is parsed
+as multiplication at `*` precedence. Thus `2(x + 1)` and `2 (x + 1)` are both
+`2 * (x + 1)`. The left operand must be the number literal itself, so `2x` and
+`2<m>` remain quantity suffixes, and `(a)(b)` and `2<m>(x)` are not implicit
+products.
+
 `where` binds its whole operand, so it swallows the rest of the enclosing
 expression:
 
@@ -278,6 +295,7 @@ postfix-op      = ".", ident
 
 primary         = number, [ quantity-suffix ]
                 | string
+                | raw-string
                 | "true"
                 | "false"
                 | ascii-derivative
@@ -323,17 +341,23 @@ follow a parenthesised tuple, as in `(0, 0)<m/s>`; a bare unit may not.
 
 ### Strings
 
-A double-quoted string without an unescaped `{` is an `Expr::String`. A string
+A quoted string without an unescaped `{` is an `Expr::String`. A quoted string
 with one or more `{expression}` slots is an `Expr::InterpolatedString` whose
 parts are `StringPart::Literal` and `StringPart::Expr` entries. The slot
 expressions use the full expression grammar, so nested strings and braces are
 allowed. Escapes are `\n`, `\t`, `\r`, `\"`, `\\`, `\{`, and `\}`. Only an
 unescaped `{` starts a slot, so a bare `}` is literal text; the formatter emits
 `\{` and `\}` for literal braces so a plain string cannot be mistaken for an
-interpolated one. Strings are accepted as values for labels and name-like
-bindings (for example a species `formula`), but a string is not a quantity.
+interpolated one.
 
-### Groups, tuples, and advection
+A raw string (`r"..."` or `r#"..."#`) is also an `Expr::String`. Its contents
+are kept verbatim: backslashes are not escapes and `{...}` is literal text, not
+an interpolation slot. The formatter emits ordinary escaped quoted strings, so
+raw and quoted strings with the same value have the same canonical form.
+Strings are accepted as values for labels and name-like bindings (for example a
+species `formula`), but a string is not a quantity.
+
+### Groups, tuples, and implicit multiplication
 
 ```text
 group-or-tuple  = "(", ")"
@@ -343,9 +367,11 @@ group-or-tuple  = "(", ")"
 
 `()` is the empty tuple, `(x)` is a group, and `(x, y, ...)` is a tuple. A
 group whose value is a bare `∇` or a dot product whose right operand is a bare
-`∇`, followed by a primary, is turned into a multiplication. That single
-special case is what allows the advection spelling `(v · ∇)v`; there is no
-general implicit multiplication.
+`∇`, followed by a primary, is turned into a multiplication. That special case
+is what allows the advection spelling `(v · ∇)v`. Separately, a bare numeric
+literal followed by a group is implicit multiplication at `*` precedence, as in
+`2(x + 1)` or `2 (x + 1)`. There is no other implicit multiplication: in
+particular, `2x` and `2<m>` are quantity suffixes, not products.
 
 Two ASCII derivative spellings are word primaries:
 

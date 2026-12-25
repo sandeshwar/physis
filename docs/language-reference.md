@@ -454,6 +454,12 @@ must be adjacent to its callee (`f (x)` is not a call). A restriction is
 written `|_S` or `|_ S`. A quantity suffix must be adjacent: `5<cm>` is a
 quantity, while `5 <cm>` is a comparison.
 
+At the same precedence as `*`, a bare numeric literal followed by a
+parenthesised expression is implicit multiplication: `2(x + 1)` and `2 (x + 1)`
+both mean `2 * (x + 1)`. The left operand must be the number literal itself, so
+`2m`, `2<m>`, and `2x` remain quantity suffixes, while `(a)(b)` and `2<m>(x)`
+are not implicit products. The formatter writes the explicit `*`.
+
 `v[i]` indexes a vector (`Vector`/`Edge`) by a dimensionless integer literal;
 the result is a scalar (`Scalar`/`Point`) of the element's dimension. Indexing a
 scalar, a dimensioned index such as `v[1<m>]`, and a non-integer index such as
@@ -462,14 +468,23 @@ requires two dimensionless scalars and produces a dimensionless scalar.
 
 ### String literals
 
-Strings are written in double quotes and support the escapes `\n`, `\t`, `\r`,
-`\"`, `\\`, `\{`, and `\}`; any other backslash sequence is preserved
-literally. A string with `{expr}` slots is interpolated, so `"T = {T}"` parses
-to `Expr::InterpolatedString` with literal and expression parts; the slot
-expressions use the full expression grammar and may contain nested strings.
-Literal braces are written `\{` and `\}`. Strings are accepted where a name or
-label is expected, such as a `title` binding or a species `formula`, while a
-string used where a quantity is expected is rejected by the checker.
+Quoted strings are written in double quotes and support the escapes `\n`,
+`\t`, `\r`, `\"`, `\\`, `\{`, and `\}`; any other backslash sequence is
+preserved literally. A quoted string with `{expr}` slots is interpolated, so
+`"T = {T}"` parses to `Expr::InterpolatedString` with literal and expression
+parts; the slot expressions use the full expression grammar and may contain
+nested strings. Literal braces are written `\{` and `\}`.
+
+Raw strings are written `r"..."` or `r#"..."#`, with any matching number of `#`
+delimiters. Their contents are verbatim: backslashes are not escapes and
+`{...}` is literal text, never an interpolation slot. For example,
+`r"C:\data\{T}"` has the value `C:\data\{T}`, and
+`r#"a "quoted" value"#` contains the inner quotes. A raw string is an ordinary
+`Expr::String` for the checker and is accepted wherever a quoted string is; the
+formatter canonicalizes it to an escaped quoted string. Strings are accepted
+where a name or label is expected, such as a `title` binding or a species
+`formula`, while a string used where a quantity is expected is rejected by the
+checker.
 
 ```phys
 material Water {
@@ -496,7 +511,9 @@ Unicode operators and their ASCII call spellings produce the same AST:
 A bare `∇` is an AST node of its own (`Expr::GradOp`). It is what makes the
 advection term `(v · ∇)v` parse: a parenthesised group whose value is a dot
 product with `GradOp`, followed by a primary expression, is treated as a
-multiplication. `∫_S f dA` is `Expr::Integral`; the surface is optional and the
+multiplication. Apart from that advection case, the only implicit product is a
+bare numeric literal followed by a parenthesised expression, as described
+above. `∫_S f dA` is `Expr::Integral`; the surface is optional and the
 `dA` measure is an identifier starting with `d`. The ASCII `integral` prefix
 takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 `integral _S f dA` all produce `Expr::Integral`. Because call syntax requires
@@ -504,7 +521,8 @@ an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
 There is no `if`/`for`/`while` expression. Calls to top-level `function`
-declarations are ordinary expression calls, and string literals interpolate `{expr}`.
+declarations are ordinary expression calls, and quoted string literals
+interpolate `{expr}` while raw string literals do not.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -1181,9 +1199,11 @@ cover.
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
   run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No raw strings and no implicit multiplication except
-  the special `(v · ∇)v` advection case. User-defined functions are pure
-  expressions only: recursion and statement blocks are not supported.
+- **Expression language.** Raw strings (`r"..."`, `r#"..."#`) and a narrow
+  number-before-parentheses implicit multiplication are supported; there is no
+  general implicit multiplication beyond that and the `(v · ∇)v` advection
+  case. User-defined functions are pure expressions only: recursion and
+  statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a

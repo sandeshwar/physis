@@ -132,6 +132,71 @@ fn string_literals_and_escapes_parse_and_round_trip() {
 }
 
 #[test]
+fn raw_string_literals_parse_and_round_trip() {
+    assert_eq!(
+        parse_initializer(r#"r"line\n{T}""#),
+        expr(ExprKind::String(r"line\n{T}".to_string()))
+    );
+    assert_eq!(
+        parse_initializer(r###"r#"a "quote" and \n and {T}"#"###),
+        expr(ExprKind::String(r#"a "quote" and \n and {T}"#.to_string()))
+    );
+    assert_eq!(
+        parse_initializer(r####"r##"contains "# and "quote""##"####),
+        expr(ExprKind::String(r##"contains "# and "quote""##.to_string()))
+    );
+
+    let items = parse_module("material M { title: r#\"C:\\data\\{T}\"# }\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains(r#"title: "C:\\data\\\{T\}""#),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn an_unterminated_raw_string_is_a_parse_error() {
+    let errors = parse("material M { title: r#\"unterminated\" }\n")
+        .expect_err("an unclosed raw string must fail to parse");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("unterminated raw string")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_number_before_a_group_is_implicit_multiplication() {
+    let items = parse_module("fn scaled(x) = 2(x + 1) / 4\n");
+    let formatted = format(&items);
+    assert!(
+        formatted.contains("function scaled(x) = 2 * (x + 1) / 4"),
+        "{formatted}"
+    );
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+
+    let spaced = parse_module("fn spaced(x) = 2 (x)\n");
+    assert!(
+        format(&spaced).contains("function spaced(x) = 2 * x"),
+        "{}",
+        format(&spaced)
+    );
+
+    let quantity = parse_module("fn mass() = 2<m>\n");
+    assert!(
+        format(&quantity).contains("function mass() = 2<m>"),
+        "{}",
+        format(&quantity)
+    );
+}
+
+#[test]
 fn a_function_requires_an_expression_body() {
     let errors = parse("function f(x: Scalar<m>) =\n").expect_err("expected a parse error");
     assert!(!errors.is_empty());

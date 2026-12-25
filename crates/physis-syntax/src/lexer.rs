@@ -12,6 +12,7 @@ pub enum TokenKind {
     Ident(String),
     Number(String),
     Str(String),
+    RawStr(String),
     LParen,
     RParen,
     LBrace,
@@ -102,6 +103,34 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
                     i = source.len();
                 }
             }
+            continue;
+        }
+
+        if let Some((content_start, hashes)) = raw_string_prefix(source, i) {
+            let start = i;
+            let (value, end, terminated) = match raw_string_end(source, content_start, hashes) {
+                Some(end) => (
+                    source
+                        .get(content_start..end - 1 - hashes)
+                        .unwrap_or_default()
+                        .to_string(),
+                    end,
+                    true,
+                ),
+                None => (
+                    source.get(content_start..).unwrap_or_default().to_string(),
+                    source.len(),
+                    false,
+                ),
+            };
+            if !terminated {
+                errors.push(error(start, end, "unterminated raw string".to_string()));
+            }
+            tokens.push(Token {
+                kind: TokenKind::RawStr(value),
+                span: Span::new(start, end),
+            });
+            i = end;
             continue;
         }
 
@@ -332,6 +361,39 @@ fn starts_with(source: &str, at: usize, needle: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(needle))
 }
 
+fn raw_string_prefix(source: &str, at: usize) -> Option<(usize, usize)> {
+    if source.as_bytes().get(at) != Some(&b'r') {
+        return None;
+    }
+    let mut quote = at + 1;
+    let mut hashes = 0;
+    while source.as_bytes().get(quote) == Some(&b'#') {
+        hashes += 1;
+        quote += 1;
+    }
+    (source.as_bytes().get(quote) == Some(&b'"')).then_some((quote + 1, hashes))
+}
+
+fn raw_string_end(source: &str, content_start: usize, hashes: usize) -> Option<usize> {
+    let mut index = content_start;
+    while index < source.len() {
+        if source.as_bytes().get(index) == Some(&b'"') {
+            let mut after = index + 1;
+            let mut matched = 0;
+            while matched < hashes && source.as_bytes().get(after) == Some(&b'#') {
+                matched += 1;
+                after += 1;
+            }
+            if matched == hashes {
+                return Some(after);
+            }
+        }
+        let ch = source[index..].chars().next()?;
+        index += ch.len_utf8();
+    }
+    None
+}
+
 /// Finds the `}` that closes an interpolation whose expression starts at
 /// `start`, skipping nested braces and string literals.
 pub(crate) fn interpolation_end(source: &str, start: usize) -> Option<usize> {
@@ -361,6 +423,16 @@ pub(crate) fn interpolation_end(source: &str, start: usize) -> Option<usize> {
                 }
                 _ => index += ch.len_utf8(),
             }
+            continue;
+        }
+        if ch == 'r'
+            && !source[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_alphanumeric() || previous == '_')
+            && let Some((content_start, hashes)) = raw_string_prefix(source, index)
+        {
+            index = raw_string_end(source, content_start, hashes)?;
             continue;
         }
         match ch {

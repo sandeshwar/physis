@@ -7,8 +7,8 @@
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
     Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law, Material, Member,
-    Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt, StoichTerm,
-    StringPart, TypeRef, UnaryOp,
+    Param, Phase, Population, Reaction, ReactionType, Solve, SolveClause, Species, Stmt,
+    StoichTerm, StringPart, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -916,7 +916,26 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
-        while let Some((op, bp, right_assoc)) = self.peek_infix() {
+        loop {
+            if P_MUL >= min_bp
+                && matches!(&lhs.kind, ExprKind::Number(_))
+                && self.check(&TokenKind::LParen)
+            {
+                let rhs = self.parse_expr_bp(P_MUL + 1)?;
+                let span = Span::new(lhs.span.start, rhs.span.end);
+                lhs = Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Mul,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span,
+                );
+                continue;
+            }
+            let Some((op, bp, right_assoc)) = self.peek_infix() else {
+                break;
+            };
             if bp < min_bp {
                 break;
             }
@@ -1171,7 +1190,10 @@ impl<'a> Parser<'a> {
                 );
                 continue;
             }
-            if self.check(&TokenKind::LParen) && self.is_adjacent() {
+            if self.check(&TokenKind::LParen)
+                && self.is_adjacent()
+                && !matches!(&expr.kind, ExprKind::Number(_))
+            {
                 let args = self.parse_call_args()?;
                 let span = Span::new(start, self.last_span.end);
                 expr = reshape_call(expr, args, span);
@@ -1267,6 +1289,10 @@ impl<'a> Parser<'a> {
                     }
                     _ => Ok(Expr::new(ExprKind::String(text), token.span)),
                 }
+            }
+            TokenKind::RawStr(text) => {
+                let token = self.bump();
+                Ok(Expr::new(ExprKind::String(text), token.span))
             }
             TokenKind::Ident(name) => {
                 let token = self.bump();
@@ -1511,6 +1537,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(_)
                 | TokenKind::Number(_)
                 | TokenKind::Str(_)
+                | TokenKind::RawStr(_)
                 | TokenKind::LParen
                 | TokenKind::Nabla
                 | TokenKind::Partial
