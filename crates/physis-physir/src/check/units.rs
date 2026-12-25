@@ -46,7 +46,7 @@ fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {
         );
     }
     for attribute in &domain.attributes {
-        if attribute.name == "box" {
+        if matches!(attribute.name.as_str(), "box" | "adaptive" | "inflow") {
             continue;
         }
         check_expr(
