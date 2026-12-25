@@ -223,13 +223,16 @@ data and `dt`.
 
 | Grid | CPU wall | GPU wall (best) | GPU-only | GPU throughput | Thermal-step speed-up |
 | --- | --- | --- | --- | --- | --- |
-| 512² (262k cells) | 0.618 s, **1.70e7 cells/s** | 0.0149 s | 2.21 ms | **7.02e8 cells/s** wall, 4.75e9 GPU-only | **41x** |
-| 1280² (1.64M cells) | 1.87 s, **1.76e7 cells/s** | 0.0275 s | 7.98 ms | **1.19e9 cells/s** wall, 4.11e9 GPU-only | **68x** |
+| 512² (262k cells) | 1.039 s, **1.01e7 cells/s** | 0.0295 s | 5.49 ms | **3.55e8 cells/s** wall, 1.91e9 GPU-only | **35x** |
+| 1280² (1.64M cells) | 2.553 s, **1.28e7 cells/s** | 0.0482 s | 13.1 ms | **6.80e8 cells/s** wall, 2.51e9 GPU-only | **53x** |
 
-The coupled step costs roughly 4e9 cells/s on the GPU (two passes over the
-faces per Heun stage), about 1.5x the uniform transport solver's two-level
-step, and the CPU reference stays flat at ~1.7e7 cells/s, so the thermal-step
-speed-up grows with the grid. These figures are the thermal step alone,
+The coupled step costs roughly 2e9 cells/s on the GPU (two passes over the
+faces per Heun stage, now with the TVD minmod limiter), below the uniform
+transport solver's GPU-only rate (~3.6e9 cells/s at 512²) because the limiter
+adds arithmetic, and the CPU reference stays flat at ~1.0-1.3e7 cells/s, so the
+thermal-step speed-up grows with the grid. Both sides are slower than the
+pre-TVD figures (41x at 512² and 68x at 1280²): the limiter costs more per cell
+on the GPU, so the ratio went down. These figures are the thermal step alone,
 measured at library level; they are not an end-to-end CLI speed-up.
 
 Commands:
@@ -250,7 +253,7 @@ projected velocity before `step`, reading the field back at census intervals.
 The momentum prediction and Brinkman penalization still run on the host and
 dominate the wall clock below the projection threshold. The pressure projection
 now runs on the device from 65,536 cells (see the next section); at 80×80 it
-stays on the host and the run is about as fast as the CPU one. The 41–68×
+stays on the host and the run is about as fast as the CPU one. The 35–53×
 figures above are the coupled thermal step alone, not an end-to-end CLI
 speed-up.
 
@@ -265,14 +268,18 @@ The rule is `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`
 every coupled run prints the choice and the cell count in a `note:` line.
 
 The threshold is a measured crossover. The device solve is a
-Jacobi-preconditioned CG in double-single, while the host solve uses an
+V-cycle-preconditioned CG in double-single, while the host solve uses an
 IC(0)-preconditioned CG warm-started from the previous potential. The device
-needs more iterations and pays a fixed dispatch and host-sync cost per step. At
-80×80 (6,400 cells) the grid is dispatch-bound and the device projection is
-**2.3× slower** than the host solve, so the CLI keeps the host path there and
-says why. Measured end to end in release against the mixed path (device thermal
-step, host projection), the device projection makes the coupled run **4.5×
-faster at 256²** and **25.8× faster at 512²**.
+pays a fixed dispatch and host-sync cost per step. At 80×80 (6,400 cells) the
+grid is dispatch-bound and the device projection is **2.3× slower** than the
+host solve, so the CLI keeps the host path there and says why. Measured end to
+end in release (`--steps 2`, best of three), the GPU backend is **5.3× faster
+than the CPU at 256²** (0.17 s against 0.90 s) and **45× faster at 512²**
+(0.28 s against 12.8 s). Against the mixed path (device thermal step, host
+projection) the device projection is **5.4× faster at 256²** (0.93 s) and
+**47× faster at 512²** (13.3 s). The earlier 4.5×/25.8× predated the 2D
+coarse-grid V-cycle; the TVD limiter costs both sides (see the thermal-step
+table above), but the device projection wins more than that at both grids.
 
 The 80×80 coupled report keeps its numbers (sphere 598.9964179535209 K, water
 293.1517366517635 K, energy residual 1.9073486328125e-6 J, relative
@@ -291,9 +298,13 @@ note: the coupled pressure projection runs on the device (65536 cells, at or abo
 Commands:
 
 ```text
+cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend cpu --grid 256 --steps 2
 cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend gpu --grid 256 --steps 2
+cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend cpu --grid 512 --steps 2
 cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend gpu --grid 512 --steps 2
+PHYSIS_GPU_PROJECTION_MIN_CELLS=999999999 cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --backend gpu --grid 512 --steps 2
 cargo test -p physis-cli --test acceptance gpu_device_projection_matches_the_cpu_at_256
+scripts/gpu-speedup.sh
 ```
 
 ## 3D transport path
@@ -465,15 +476,17 @@ queries around the two cell-parallel stages. The CPU column is
 
 | Grid | Cells | CPU wall | CPU throughput | GPU wall (best) | GPU throughput | GPU-only | Speed-up |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 32³ | 32,768 | 0.0846 s | 7.75e6 cells/s | 0.01289 s | **5.09e7 cells/s** | 2.78e8 cells/s | **6.6x** |
-| 64³ | 262,144 | 0.6427 s | 8.16e6 cells/s | 0.04445 s | **1.18e8 cells/s** | 5.67e8 cells/s | **14.5x** |
+| 32³ | 32,768 | 0.0895 s | 7.32e6 cells/s | 0.01684 s | **3.89e7 cells/s** | 1.66e8 cells/s | **5.3x** |
+| 64³ | 262,144 | 0.6905 s | 7.59e6 cells/s | 0.04964 s | **1.06e8 cells/s** | 2.69e8 cells/s | **13.9x** |
 
 Agreement against the CPU after the timed 20 steps was 1.41e-13 (32³) and
-4.77e-13 (64³); the audited relative drift was 8.6e-17 and 1.9e-16. The
-host-device gap is larger than the uniform 3D path's because each step
-re-uploads the three face arrays from the host (at 64³ that is about 6.4 MB per
-step); a CLI path that keeps the projected velocity on the device would remove
-that upload.
+4.77e-13 (64³); the audited relative drift was 8.6e-17 and 1.9e-16. These are
+slower than the pre-TVD 6.6x/14.5x on both sides because the coupled 3D
+advection now runs the limited second-order flux: the GPU speed-up fell to
+5.3x/13.9x. The host-device gap is larger than the uniform 3D path's because
+each step re-uploads the three face arrays from the host (at 64³ that is about
+6.4 MB per step); a CLI path that keeps the projected velocity on the device
+would remove that upload.
 
 Commands:
 
@@ -925,14 +938,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p xtask -- bench --check
 ```
 
-### What the CPU path would need
+### CPU path
 
-`physis-discir`'s `flow3d` still solves with its IC(0)-preconditioned PCG and
-does not have a coarse hierarchy. Mirroring this correction on the CPU path
-needs the same cell-centred 2× coarsening (mask and seven-point diagonal),
-restriction/prolongation of the f64 residual, and a coarsest solve; the CPU
-solve is already at 211/563 iterations at 32³/64³, so the payoff is smaller
-there. No `physis-discir` change is included in this worktree.
+`physis-discir`'s `flow3d` now also solves with a multigrid-preconditioned CG
+(a symmetric V-cycle: two Gauss-Seidel sweeps per level, trilinear restriction
+and prolongation, and a coarse solve two coarsenings down). It reaches 16 cold
+iterations at 64³ instead of the previous 563 Jacobi-PCG iterations. The 3D
+sections above that quote the CPU's old iteration counts predate that change;
+the refreshed numbers are in the `flow3d_pressure` test.
 
 ## What this Metal path cannot do
 
