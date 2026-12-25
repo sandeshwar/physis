@@ -42,9 +42,9 @@ claims pinned by the docs-snippet tests.
 | R05 | Coupled hot-sphere grid | `80` | CLI run and `crates/physis-cli/tests/acceptance.rs::the_2d_examples_keep_their_reference_numbers` | verified |
 | R06 | Coupled hot-sphere simulated seconds and steps | `51` | same test and `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | R07 | Coupled hot-sphere relative mass and energy drift | `0.0` | `docs_snippets.rs::architecture_outputs_match_cli` prints `0.0` for both | verified |
-| R08 | Coupled hot-sphere final sphere mean | `598.9964007489493` | `physis run examples/hot_sphere_2d.phys --backend cpu`; asserted in `the_2d_examples_keep_their_reference_numbers` | verified |
-| R09 | Coupled hot-sphere final water mean | `293.151736681535` | same run and test | verified |
-| R10 | Plume peak upward velocity | `0.0008047103805385288` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
+| R08 | Coupled hot-sphere final sphere mean | `598.9964179535083` | `physis run examples/hot_sphere_2d.phys --backend cpu`; asserted in `the_2d_examples_keep_their_reference_numbers` | verified |
+| R09 | Coupled hot-sphere final water mean | `293.1517366517634` | same run and test | verified |
+| R10 | Plume peak upward velocity | `0.0007926734404617871` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
 | R11 | Tissue grid, steps, horizon and warm-up | `31` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `the_2d_examples_keep_their_reference_numbers` | verified |
 | R12 | Oxygen supplied through the capillary wall (mol) | `1.4942020171648122e-9` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
 | R13 | Oxygen consumed by respiration (mol) | `1.4942019373283121e-9` | same run and test | verified |
@@ -228,9 +228,9 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007489531` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964007489531 K / water 293.1517366815351 K, energy drift 9.5367431640625e-7 J (relative 1.9444983974742068e-16), plume peak 0.0008047103805236407 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964007213881` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964007213881 K / water 293.15173668158286 K, energy drift 1.9073486328125e-6 J (relative 3.8889967949484136e-16), plume peak 0.000805437908162508 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
 | H02 | GPU vs CPU relative difference, sphere and water (80², both host projection) | `6.3e-15` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 6.26e-15 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6; both runs use the host projection at 80² | verified |
-| H03 | GPU energy drift relative 1.94e-16 | `1.94e-16` | `cargo test -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture` prints `GPU energy drift relative: 1.944e-16` | verified |
+| H03 | GPU energy drift relative (coupled 80×80 run) | `3.8889967949484136e-16` | `cargo test -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture` prints `GPU energy drift relative: 3.889e-16` | verified |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
 | H05 | Grid scaling table: 320/12, 640/48, 1280/192 steps and 102k/410k/1.64M cells | `320` | requires the old conduction-only copy, not a repo fixture | unguarded |
 | H06 | GPU speed-ups 2.3×, ~14×, ~27× | `2.3` | timing dependent, old fixture | excluded |
@@ -303,9 +303,9 @@ claims pinned by the docs-snippet tests.
 | --- | --- | --- | --- | --- |
 | A01 | Workspace tests passed | `767` | `cargo test --workspace` reports 767 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
-| A03 | Coupled result: 598.9964007489493 / 293.151736681535 K, 51 steps, max CFL 0.01520894252047898, zero drift | `598.9964007489493` | same test prints the full block | verified |
-| A04 | Plume peak 0.0008047103805385288 at 0.75 R; column mean 0.00015520229269625665 over 48 cells; edge -0.00011271585893369998 | `0.0008047103805385288` | same test and `acceptance` prints | verified |
-| A05 | Pressure CG mean 160.2156862745098, max 174; max div 5.1799757788250494e-15 | `160.2156862745098` | `architecture_outputs_match_cli` | verified |
+| A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
+| A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
+| A05 | Pressure CG mean 160.09803921568627, max 174; max div 6.29502858531545e-15 | `160.09803921568627` | `architecture_outputs_match_cli` | verified |
 | A06 | Conduction-only grid 160×160 with 0.0125 m cells | `160` | requires the momentum-free copy, not a repo fixture | unguarded |
 | A07 | Conduction-only GPU residual 9.5367431640625e-7 J, relative 1.9442298694112165e-16 after 2 steps | `9.5367431640625e-7` | no repo fixture runs that copy | unguarded |
 | A08 | 3D grid 80×80×80 with 0.025 m cells | `80` | `architecture_outputs_match_cli` (3D block) | verified |
@@ -330,8 +330,8 @@ claims pinned by the docs-snippet tests.
 | A27 | 3D coupled GPU result at `--grid 32`: energy drift 3.814697265625e-6 (relative 3.895032077081651e-16) | `3.895032077081651e-16` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu`; `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A28 | 3D CPU pressure multigrid: 64³ cold 16 iterations, warm mean 11.0 | `16` | `physis-discir` `flow3d_pressure` prints `3D pressure n=64^3: cold 16, warm mean 11.0` | verified |
 | A29 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |
-| A30 | Lid-driven cavity Re = 100: max u-profile error 0.02248 on 32×32 | `0.02248` | `cargo test -p physis-discir --test flow_cavity -- --nocapture` | verified |
-| A31 | Lid-driven cavity Re = 100: 1711 steps to steady state on 32×32 | `1711` | same run | verified |
+| A30 | Lid-driven cavity Re = 100: max u-profile error 0.00410 on 32×32 | `0.00410` | `cargo test -p physis-discir --test flow_cavity -- --nocapture` | verified |
+| A31 | Lid-driven cavity Re = 100: 1924 steps to steady state on 32×32 | `1924` | same run | verified |
 | A32 | 3D tissue O2 wall flux | `1.1678493513484398e-7` | `physis run examples/tissue_oxygen_3d.phys --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A33 | Adaptive conduction bricks | `268` | `physis run examples/conduction_2d.phys --amr --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
@@ -394,7 +394,7 @@ example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity
 benchmark, 3D refinement, tau-leaping, upscaling, the 3D surrogate regime and
 the z-bar MPM validation. To demonstrate the guard, R08 was temporarily changed
-from `598.9964007489493` to `600.0`; the script exited 1 with `STALE R08:
-documented 600.0, tree produces 598.9964007489493`, and exit 0 was restored
+from `598.9964179535083` to `600.0`; the script exited 1 with `STALE R08:
+documented 600.0, tree produces 598.9964179535083`, and exit 0 was restored
 after reverting the value. Unguarded and excluded claims are not in the
 checked subset.

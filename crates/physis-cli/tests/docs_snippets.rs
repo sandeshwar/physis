@@ -890,13 +890,13 @@ fn documented_run_flags_match_cli() {
         .expect("the physis binary runs");
     assert_eq!(
         output.status.code(),
-        Some(2),
-        "--amr must reject a 3D thermal module"
+        Some(0),
+        "the 3D conduction example should run with --amr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("--amr only supports the 2D conduction thermal path"),
-        "--amr should name the supported path"
+        String::from_utf8_lossy(&output.stdout).contains("backend: cpu (amr)"),
+        "--amr should report the adaptive backend"
     );
 }
 

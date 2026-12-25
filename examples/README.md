@@ -57,16 +57,16 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01520894252047898
+max CFL: 0.015207727533686323
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.001975237404356006 m/s
-mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max velocity: 0.0019750133915201347 m/s
+mean upward velocity above sphere: 0.00015408439202784852 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734404617871 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889885697206 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964007489493 K
-water mean temperature: 293.151736681535 K
+sphere mean temperature: 598.9964179535083 K
+water mean temperature: 293.1517366517634 K
 ```
 
 The same coupled run with `--backend gpu` puts the thermal step on the Metal
@@ -83,10 +83,10 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015208942520422849
-energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
-sphere mean temperature: 598.9964007489531 K
-water mean temperature: 293.1517366815351 K
+max CFL: 0.015236839658619437
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964007213881 K
+water mean temperature: 293.15173668158286 K
 ```
 
 The 80×80 example stays on the host projection, where the device solve is
@@ -225,7 +225,7 @@ tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x
 `--tiles BX BY` runs the 2D conduction path on `BX x BY` bricks and takes the
 same number of steps as the dense path with the same energy drift. The tiling
 note is deliberate: tiling is measured about 1.5× slower at 4,000 cells, and
-the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
+the win is adaptivity and skipped work. Coupled and reaction modules reject
 `--tiles` with exit code `2` and an `error:` line naming the lowering; see the
 exact messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
@@ -257,8 +257,8 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Like tiling, the adaptive driver covers only the 2D conduction lowering and
-rejects coupled, 3D and reaction modules with exit code `2`.
+Like tiling, the adaptive driver covers the 2D and 3D conduction lowerings and
+rejects coupled and reaction modules with exit code `2`.
 
 The reaction report has no `backend:` line on the host path. A `--backend gpu`
 request below 65,536 cells adds a note saying diffusion stays on the host; at
@@ -317,8 +317,8 @@ The limits behind this split — body motion released only by a declared body
 `--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
 thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
 the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
-and diffusion), tiled and adaptive execution for the 2D conduction path only
-(`--tiles` and `--amr` reject coupled, 3D and reaction modules), the CPU-only
+and diffusion), tiled and adaptive execution for the 2D and 3D conduction paths
+(`--tiles` and `--amr` reject coupled and reaction modules), the CPU-only
 spatial 3D reaction solver, and the limits of the MPM path (one
 `SoftBody<Material>` box, no fluid coupling, no damage integration) — are
 listed in [Runtime limits](../docs/language-reference.md#runtime-limits).

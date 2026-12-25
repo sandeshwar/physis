@@ -114,19 +114,19 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01520894252047898
+max CFL: 0.015207727533686323
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.001975237404356006 m/s
-mean upward velocity above sphere: 0.00015520229269625665 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0008047103805385288 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011271585893369998 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
-pressure CG iterations per step: mean 160.2156862745098, max 174
-max |div v| after projection: 5.1799757788250494e-15 1/s
+max velocity: 0.0019750133915201347 m/s
+mean upward velocity above sphere: 0.00015408439202784852 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734404617871 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889885697206 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 160.09803921568627, max 174
+max |div v| after projection: 6.29502858531545e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: -0.0 N*m
+body torque about centre: 1.989459581703921e-18 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m
@@ -134,8 +134,8 @@ momentum residual: 0.0 (worst, body + fluid, relative, per step)
 angular momentum residual: 0.0 (worst, body + fluid, relative, per step)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964007489493 K
-water mean temperature: 293.151736681535 K
+sphere mean temperature: 598.9964179535083 K
+water mean temperature: 293.1517366517634 K
 elapsed: 8.860675417 s
 ```
 
@@ -155,10 +155,10 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015208942520422849
-energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
-sphere mean temperature: 598.9964007489531 K
-water mean temperature: 293.1517366815351 K
+max CFL: 0.015236839658619437
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964007213881 K
+water mean temperature: 293.15173668158286 K
 ```
 
 ### How to read the report
@@ -199,8 +199,8 @@ water mean temperature: 293.1517366815351 K
   the closed tank, and the report says so in its final note.
 - `energy drift` is the finite-volume ledger's conservation residual and the
   relative residual against the initial energy. Both are `0.0` for the CPU run
-  below; the GPU run's double-single census leaves `9.5367431640625e-7 J`
-  (`1.9444983974742068e-16` relative). The ledger uses compensated summation
+  below; the GPU run's double-single census leaves `1.9073486328125e-6 J`
+  (`3.8889967949484136e-16` relative). The ledger uses compensated summation
   so a nonzero drift reflects the discrete fluxes rather than accumulation
   noise.
 - `sphere mean temperature` and `water mean temperature` are the volume means of
@@ -433,7 +433,7 @@ amr register traffic: 0.0 (peak pending 0.0)
 ```
 
 Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
-and covers only the 2D conduction lowering; the coupled, 3D and reaction
+and covers the 2D and 3D conduction lowerings; the coupled and reaction
 lowerings reject it with exit code `2`.
 
 ### Run the tiled conduction example

@@ -274,9 +274,9 @@ says why. Measured end to end in release against the mixed path (device thermal
 step, host projection), the device projection makes the coupled run **4.5×
 faster at 256²** and **25.8× faster at 512²**.
 
-The 80×80 coupled report keeps its numbers (sphere 598.9964007489531 K, water
-293.1517366815351 K, energy residual 9.5367431640625e-7 J, relative
-1.9444983974742068e-16) and gains the note:
+The 80×80 coupled report keeps its numbers (sphere 598.9964007213881 K, water
+293.15173668158286 K, energy residual 1.9073486328125e-6 J, relative
+3.8889967949484136e-16) and gains the note:
 
 ```text
 note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins

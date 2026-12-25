@@ -13,9 +13,9 @@ semantically checks a module, and `physis run` lowers six reference examples
 onto the finite-volume, spatial-reaction and material-point solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
-conduction-only thermal path, in 2D or in 3D. The 2D conduction path can step
+conduction-only thermal path, in 2D or in 3D. The conduction path can step
 on a brick decomposition with `--tiles BX BY`, or with adaptive brick
-refinement (`--amr`, `--amr-max-level`); the coupled, 3D and reaction lowerings
+refinement (`--amr`, `--amr-max-level`); the coupled and reaction lowerings
 reject both flags. The thermal step runs on Metal with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
 coupled path. A 2D coupled run also puts the pressure projection on the device
@@ -48,13 +48,13 @@ checks without being lowered.
   local-CFL steps. Momentum is integrated with Boussinesq buoyancy, Brinkman
   no-slip on the body and a pressure projection, and the energy equation is
   advected by the projected velocity. The run reports zero relative energy and
-  mass drift and ends at 598.9964007489493 K in the sphere and
-  293.151736681535 K in the water, with the plume reaching
-  0.0008047103805385288 m/s above the body. `--backend gpu` runs the same
+  mass drift and ends at 598.9964179535083 K in the sphere and
+  293.1517366517634 K in the water, with the plume reaching
+  0.0007926734404617871 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
-  (metal)`, energy drift `9.5367431640625e-7 J` (relative
-  `1.9444983974742068e-16`), sphere `598.9964007489531 K`, water
-  `293.1517366815351 K`, and a plume peak of `0.0008047103805236407 m/s`. The
+  (metal)`, energy drift `1.9073486328125e-6 J` (relative
+  `3.8889967949484136e-16`), sphere `598.9964007213881 K`, water
+  `293.15173668158286 K`, and a plume peak of `0.000805437908162508 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
@@ -71,12 +71,12 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015208942520422849
-peak upward velocity above sphere: 0.0008047103805236407 m/s (0.75 R off the axis)
+max CFL: 0.015236839658619437
+peak upward velocity above sphere: 0.000805437908162508 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
-energy drift: 9.5367431640625e-7 (relative 1.9444983974742068e-16)
-sphere mean temperature: 598.9964007489531 K
-water mean temperature: 293.1517366815351 K
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964007213881 K
+water mean temperature: 293.15173668158286 K
 ```
 
 - `physis run examples/tissue_oxygen_2d.phys --backend cpu` runs the
@@ -203,13 +203,13 @@ seventh example `examples/tissue_oxygen_3d.phys` runs on it (and checks with
 `--spatial`). The library gained a 3D tiled solver, 3D adaptive refinement
 (octree split/merge with reflux), 3D upscaling and zoom, a 3D periodic
 surrogate regime, and 3D MPM material validation against the z-bar and J2
-checks; `physis run --amr` and `--amr-max-level` expose 2D adaptive brick
-refinement, and a `surrogate` solve clause now runs the learned step when the
+checks; `physis run --amr` and `--amr-max-level` expose adaptive brick
+refinement in 2D and 3D, and a `surrogate` solve clause now runs the learned step when the
 problem is inside its regime and falls back to the FVM reference otherwise.
 The 3D conduction example on a default 80×80×80 grid is still conduction-only,
 because the default grid is above the coupled solver's 64,000-cell budget; an
-explicit `--grid` runs the coupled 3D solve. The 2D tiled and adaptive
-drivers still cover only the 2D conduction lowering.
+explicit `--grid` runs the coupled 3D solve. The tiled and adaptive
+drivers cover the 2D and 3D conduction lowerings.
 
 ## 30-second check
 
@@ -272,7 +272,7 @@ and Brinkman penalization stay on the host. The 3D coupled path puts its
 projection and thermal diffusion on the device at 32,768 cells or more and
 keeps them on the host below with a note; the 3D spatial reaction solver and
 `Config::Mpm` stay on the CPU with a note. `--tiles BX BY` and `--amr` run the
-2D conduction path on the brick decomposition; coupled, 3D and reaction runs
+2D and 3D conduction paths on the brick decomposition; coupled and reaction runs
 are rejected with status `2` and a message naming the lowering.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
