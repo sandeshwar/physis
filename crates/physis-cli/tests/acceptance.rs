@@ -3304,6 +3304,110 @@ fn tiled_3d_json_carries_the_same_tiling_fields() {
     }
 }
 
+/// The 3D tiled conduction path steps its bricks on the device when the GPU
+/// backend is requested, and its final field agrees with the dense CPU
+/// reference.
+#[test]
+fn tiled_3d_gpu_conduction_matches_the_dense_cpu_and_reports_the_device() {
+    if !has_adapter() {
+        eprintln!(
+            "skipping tiled_3d_gpu_conduction_matches_the_dense_cpu_and_reports_the_device: \
+             no adapter"
+        );
+        return;
+    }
+    let fixture = TempPhys::new(THERMAL_3D_SOURCE);
+    let dense = fixture.run_with(&["--backend", "cpu", "--grid", "16"]);
+    assert_eq!(
+        dense.status.code(),
+        Some(0),
+        "the dense 3D conduction run must succeed:\nstderr:\n{}",
+        stderr(&dense)
+    );
+    let dense_report = stdout(&dense);
+
+    let gpu = fixture.run_with(&["--grid", "16", "--tiles", "2", "2", "2", "--backend", "gpu"]);
+    assert_eq!(
+        gpu.status.code(),
+        Some(0),
+        "the 3D tiled GPU conduction run must succeed:\nstderr:\n{}",
+        stderr(&gpu)
+    );
+    let gpu_report = stdout(&gpu);
+    let notes = stderr(&gpu);
+    assert!(
+        notes.contains("the 3D tiled conduction schedule steps on the device"),
+        "the 3D tiled GPU run must name the device schedule:\n{notes}"
+    );
+    assert!(
+        gpu_report
+            .lines()
+            .any(|line| line.starts_with("backend: gpu (") && line.ends_with("(tiled)")),
+        "the 3D tiled GPU run must report the device backend:\n{gpu_report}"
+    );
+    assert!(
+        gpu_report.contains("bricks: 8 (2 x 2 x 2 of 8 x 8 x 8 cells)"),
+        "the 3D tiled GPU report names the brick decomposition:\n{gpu_report}"
+    );
+    assert!(
+        gpu_report.contains("dispatches per step: 5"),
+        "the 3D tiled GPU report names the dispatch count:\n{gpu_report}"
+    );
+    assert_eq!(
+        number_after(&gpu_report, "steps:"),
+        number_after(&dense_report, "steps:"),
+        "the 3D tiled GPU run matches the dense step count:\n{gpu_report}"
+    );
+    for key in ["sphere mean temperature:", "water mean temperature:"] {
+        let dense_value = value_after(&dense_report, key);
+        let gpu_value = value_after(&gpu_report, key);
+        let relative = (gpu_value - dense_value).abs() / dense_value.abs().max(1.0e-6);
+        assert!(
+            relative < 1e-6,
+            "`{key}` disagrees by {relative:e} (GPU {gpu_value}, dense CPU {dense_value})"
+        );
+    }
+    let dense_drift = relative_after(&dense_report, "energy drift:");
+    let gpu_drift = relative_after(&gpu_report, "energy drift:");
+    assert!(
+        gpu_drift < 1e-12 && (gpu_drift - dense_drift).abs() < 1e-12,
+        "3D tiled GPU relative energy drift {gpu_drift:e} must match dense {dense_drift:e}\n\
+         dense:\n{dense_report}\ntiled GPU:\n{gpu_report}"
+    );
+
+    let json = fixture.run_with(&[
+        "--grid",
+        "16",
+        "--tiles",
+        "2",
+        "2",
+        "2",
+        "--backend",
+        "gpu",
+        "--json",
+    ]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the 3D tiled GPU JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    for expected in [
+        "\"backend\": \"gpu (",
+        "\"bricks\": 8",
+        "\"bricks_xyz\": [2, 2, 2]",
+        "\"brick_extents\": [8, 8, 8]",
+        "\"dispatches_per_step\": 5",
+        "\"energy_drift_relative\":",
+    ] {
+        assert!(
+            body.contains(expected),
+            "the 3D tiled GPU JSON report is missing {expected}:\n{body}"
+        );
+    }
+}
+
 #[test]
 fn amr_3d_conduction_run_reports_splits_merges_and_conservation() {
     let fixture = TempPhys::new(THERMAL_3D_SOURCE);

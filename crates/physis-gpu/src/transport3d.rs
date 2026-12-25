@@ -57,16 +57,16 @@ const COUPLED_STAGE_WGSL: &str = include_str!("transport3d_coupled_stage.wgsl");
 const COUPLED_BALANCE_WGSL: &str = include_str!("transport3d_coupled_balance.wgsl");
 
 /// Bytes of the stage parameter block.
-const STAGE_PARAMS_BYTES: u64 = 192;
+pub(crate) const STAGE_PARAMS_BYTES: u64 = 192;
 
 /// Bytes of one balance parameter block.
 const BALANCE_PARAMS_BYTES: u64 = 224;
 
 /// Bytes of one step's boundary totals: `(in, out)` as double-single pairs.
-const TOTALS_BYTES: u64 = 16;
+pub(crate) const TOTALS_BYTES: u64 = 16;
 
 /// Largest number of steps recorded into one command buffer.
-const MAX_BATCH: u32 = 32;
+pub(crate) const MAX_BATCH: u32 = 32;
 
 /// Timestamp query sets are pooled (Metal caps live counter sample buffers).
 const QUERY_POOL: usize = 8;
@@ -87,7 +87,7 @@ pub enum AdvectionScheme3D {
 }
 
 impl AdvectionScheme3D {
-    fn code(self) -> u32 {
+    pub(crate) fn code(self) -> u32 {
         match self {
             Self::Upwind => 0,
             Self::SecondOrderUpwind => 1,
@@ -216,7 +216,7 @@ pub enum TimeScheme3D {
 }
 
 impl TimeScheme3D {
-    fn code(self) -> u32 {
+    pub(crate) fn code(self) -> u32 {
         match self {
             Self::Euler => 0,
             Self::Heun => 1,
@@ -307,7 +307,7 @@ impl TransportModel3D {
 
     /// Local CFL rate of cell `(x, y, z)` for a unit step, matching
     /// `CflControl3D::local_cfl` in `physis-discir`.
-    fn rate(&self, index: usize) -> f64 {
+    pub(crate) fn rate(&self, index: usize) -> f64 {
         let diffusivity = self.diffusivity[index];
         let advective = 2.0 * self.velocity[0].abs() / self.dx
             + 2.0 * self.velocity[1].abs() / self.dy
@@ -1790,14 +1790,14 @@ impl<'a> DsTransportSolver3D<'a> {
 }
 
 /// Spacing, velocity and scheme of a solver, bundled for parameter encoding.
-struct ModelBits {
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    velocity: [f64; 3],
-    scheme: AdvectionScheme3D,
-    time: TimeScheme3D,
-    bounds: TransportBounds3D,
+pub(crate) struct ModelBits {
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dz: f64,
+    pub(crate) velocity: [f64; 3],
+    pub(crate) scheme: AdvectionScheme3D,
+    pub(crate) time: TimeScheme3D,
+    pub(crate) bounds: TransportBounds3D,
 }
 
 /// Largest local CFL rate over a staggered velocity field, matching
@@ -2020,7 +2020,7 @@ impl ConservationAudit3D {
 
 /// Validates that `grid` fits the adapter's buffer and dispatch limits for a
 /// solver holding `planes` double-single fields.
-fn check_grid3d(device: &Device, grid: Grid3D, planes: u64) -> Result<(), GpuError> {
+pub(crate) fn check_grid3d(device: &Device, grid: Grid3D, planes: u64) -> Result<(), GpuError> {
     let limits = device.limits();
     let buffer_bytes = (grid.len() as u64) * 8;
     if buffer_bytes > limits.max_storage_buffer_binding_size {
@@ -2059,14 +2059,14 @@ fn check_grid3d(device: &Device, grid: Grid3D, planes: u64) -> Result<(), GpuErr
     Ok(())
 }
 
-fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+pub(crate) fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
     })
 }
 
-fn make_layout(
+pub(crate) fn make_layout(
     device: &wgpu::Device,
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
@@ -2077,7 +2077,7 @@ fn make_layout(
     })
 }
 
-fn make_pipeline(
+pub(crate) fn make_pipeline(
     device: &wgpu::Device,
     label: &str,
     module: &wgpu::ShaderModule,
@@ -2099,14 +2099,14 @@ fn make_pipeline(
     })
 }
 
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
     }
 }
 
-fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
+pub(crate) fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
     device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
@@ -2115,7 +2115,7 @@ fn staging_buffer(device: &Device, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
-fn pair_buffer(device: &Device, label: &str, grid: Grid3D) -> wgpu::Buffer {
+pub(crate) fn pair_buffer(device: &Device, label: &str, grid: Grid3D) -> wgpu::Buffer {
     device.wgpu_device().create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: (grid.len() as u64) * 8,
@@ -2126,7 +2126,7 @@ fn pair_buffer(device: &Device, label: &str, grid: Grid3D) -> wgpu::Buffer {
     })
 }
 
-fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -2139,7 +2139,7 @@ fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -2153,7 +2153,7 @@ fn uniform_entry_dynamic(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry
 }
 
 /// Splits `f64` values into interleaved double-single `(hi, lo)` `f32`s.
-fn interleave(values: &[f64]) -> Vec<u8> {
+pub(crate) fn interleave(values: &[f64]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 8);
     for &value in values {
         let pair = Ds::from_f64(value);
@@ -2163,18 +2163,18 @@ fn interleave(values: &[f64]) -> Vec<u8> {
     bytes
 }
 
-fn put_ds(data: &mut [u8], offset: usize, value: f64) {
+pub(crate) fn put_ds(data: &mut [u8], offset: usize, value: f64) {
     let pair = Ds::from_f64(value);
     data[offset..offset + 4].copy_from_slice(&pair.hi.to_le_bytes());
     data[offset + 4..offset + 8].copy_from_slice(&pair.lo.to_le_bytes());
 }
 
-fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+pub(crate) fn put_u32(data: &mut [u8], offset: usize, value: u32) {
     data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Encodes the stage kernel's uniform block.
-fn stage_params_bytes(
+pub(crate) fn stage_params_bytes(
     grid: Grid3D,
     model: &ModelBits,
     dt: f64,

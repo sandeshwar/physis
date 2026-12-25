@@ -393,6 +393,69 @@ fn relative_thermal_drift(drift: f64, initial: f64) -> f64 {
     drift.abs() / initial.abs().max(f64::MIN_POSITIVE)
 }
 
+/// A completed 3D `--tiles` run on the device.
+#[derive(Debug)]
+pub struct Tiled3dGpuOutcome {
+    /// Device backend that produced the run, e.g. `gpu (metal)`.
+    pub backend: String,
+    /// Grid extents in cells.
+    pub grid: [usize; 3],
+    /// Bricks along `x`, `y` and `z`.
+    pub bricks_xyz: [usize; 3],
+    /// Real cells inside one brick, along `x`, `y` and `z`.
+    pub brick_extents: [usize; 3],
+    /// Local steps taken.
+    pub steps: u32,
+    /// Simulated seconds covered.
+    pub simulated_seconds: f64,
+    /// Step length actually applied.
+    pub dt: f64,
+    /// Largest local Courant number at that step.
+    pub max_courant: f64,
+    /// Unweighted volume integral of temperature at the start.
+    pub scalar_start: f64,
+    /// Unweighted volume integral of temperature at the end.
+    pub scalar_end: f64,
+    /// Capacity-weighted energy at the start.
+    pub energy_start: f64,
+    /// Capacity-weighted energy at the end.
+    pub energy_end: f64,
+    /// Boundary inflow accumulated by the solver.
+    pub energy_in: f64,
+    /// Boundary outflow accumulated by the solver.
+    pub energy_out: f64,
+    /// Compute dispatches issued per local step.
+    pub dispatches_per_step: u32,
+    /// Mean temperature over the body.
+    pub sphere_mean: f64,
+    /// Mean temperature over the fluid.
+    pub water_mean: f64,
+    /// Wall-clock duration of parse, check, lowering and stepping.
+    pub elapsed: Duration,
+}
+
+impl Tiled3dGpuOutcome {
+    /// Absolute change in the unweighted temperature integral.
+    pub fn scalar_drift(&self) -> f64 {
+        self.scalar_end - self.scalar_start
+    }
+
+    /// [`Self::scalar_drift`] relative to the initial total.
+    pub fn scalar_drift_relative(&self) -> f64 {
+        relative_thermal_drift(self.scalar_drift(), self.scalar_start)
+    }
+
+    /// Refined absolute energy drift, folding in the boundary ledger.
+    pub fn energy_drift(&self) -> f64 {
+        (self.energy_end - self.energy_start) - (self.energy_in - self.energy_out)
+    }
+
+    /// [`Self::energy_drift`] relative to the initial total.
+    pub fn energy_drift_relative(&self) -> f64 {
+        relative_thermal_drift(self.energy_drift(), self.energy_start)
+    }
+}
+
 /// A completed 3D `--amr` run.
 #[derive(Debug)]
 pub struct Amr3dOutcome {
@@ -6580,6 +6643,149 @@ pub fn tiled_gpu_to_json(outcome: &TiledGpuOutcome, config: &ThermalConfig) -> S
         json_number(outcome.elapsed.as_secs_f64())
     ));
     out.push_str(&format!("    \"note\": {}\n", json_string(TILING_GPU_NOTE)));
+    out.push_str("  }\n}\n");
+    out
+}
+
+/// Honest statement about what the 3D GPU tiled driver runs on the device.
+pub const TILING_3D_GPU_NOTE: &str = "the 3D brick decomposition steps on the device \
+     with a device-side halo gather; every brick advances together, so brick-level \
+     sleeping and skipped brick-steps stay on the CPU tiled path";
+
+/// A 3D GPU `--tiles` run report as the text the CLI prints.
+pub struct Tiled3dGpuReport<'a> {
+    pub outcome: &'a Tiled3dGpuOutcome,
+    pub config: &'a Thermal3DConfig,
+}
+
+impl fmt::Display for Tiled3dGpuReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let outcome = self.outcome;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.nz(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: {} (tiled)", outcome.backend)?;
+        writeln!(f, "steps: {}", outcome.steps)?;
+        writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
+        writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
+        writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
+        writeln!(
+            f,
+            "temperature integral drift: {:?} (relative {:?})",
+            outcome.scalar_drift(),
+            outcome.scalar_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            outcome.energy_drift(),
+            outcome.energy_drift_relative()
+        )?;
+        writeln!(f, "note: {THERMAL_INTEGRAL_NOTE}")?;
+        writeln!(
+            f,
+            "bricks: {} ({} x {} x {} of {} x {} x {} cells)",
+            outcome.bricks_xyz[0] * outcome.bricks_xyz[1] * outcome.bricks_xyz[2],
+            outcome.bricks_xyz[0],
+            outcome.bricks_xyz[1],
+            outcome.bricks_xyz[2],
+            outcome.brick_extents[0],
+            outcome.brick_extents[1],
+            outcome.brick_extents[2]
+        )?;
+        writeln!(f, "dispatches per step: {}", outcome.dispatches_per_step)?;
+        writeln!(f, "sphere mean temperature: {:?} K", outcome.sphere_mean)?;
+        writeln!(f, "water mean temperature: {:?} K", outcome.water_mean)?;
+        writeln!(f, "tiling: {TILING_3D_GPU_NOTE}")?;
+        write!(f, "elapsed: {:?} s", outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// The 3D GPU `--tiles` report as one JSON object.
+pub fn tiled3d_gpu_to_json(outcome: &Tiled3dGpuOutcome, config: &Thermal3DConfig) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"backend\": {},\n",
+        json_string(&format!("{} (tiled)", outcome.backend))
+    ));
+    out.push_str(&format!("  \"steps\": {},\n", outcome.steps));
+    out.push_str(&format!(
+        "  \"simulated_seconds\": {},\n",
+        json_number(outcome.simulated_seconds)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("  \"mass_drift\": 0.0,\n");
+    out.push_str("  \"mass_drift_relative\": 0.0,\n");
+    out.push_str(&format!(
+        "  \"temperature_integral_drift\": {},\n",
+        json_number(outcome.scalar_drift())
+    ));
+    out.push_str(&format!(
+        "  \"temperature_integral_drift_relative\": {},\n",
+        json_number(outcome.scalar_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"thermal_integral_note\": {},\n",
+        json_string(THERMAL_INTEGRAL_NOTE)
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift\": {},\n",
+        json_number(outcome.energy_drift())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift_relative\": {},\n",
+        json_number(outcome.energy_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"sphere_mean_temperature\": {},\n",
+        json_number(outcome.sphere_mean)
+    ));
+    out.push_str(&format!(
+        "  \"water_mean_temperature\": {},\n",
+        json_number(outcome.water_mean)
+    ));
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
+        outcome.grid[0],
+        outcome.grid[1],
+        outcome.grid[2],
+        json_number(config.grid.dx())
+    ));
+    out.push_str("  \"tiling\": {\n");
+    out.push_str(&format!(
+        "    \"bricks\": {},\n",
+        outcome.bricks_xyz[0] * outcome.bricks_xyz[1] * outcome.bricks_xyz[2]
+    ));
+    out.push_str(&format!(
+        "    \"bricks_xyz\": [{}, {}, {}],\n",
+        outcome.bricks_xyz[0], outcome.bricks_xyz[1], outcome.bricks_xyz[2]
+    ));
+    out.push_str(&format!(
+        "    \"brick_extents\": [{}, {}, {}],\n",
+        outcome.brick_extents[0], outcome.brick_extents[1], outcome.brick_extents[2]
+    ));
+    out.push_str(&format!("    \"steps\": {},\n", outcome.steps));
+    out.push_str(&format!("    \"dt\": {},\n", json_number(outcome.dt)));
+    out.push_str(&format!(
+        "    \"dispatches_per_step\": {},\n",
+        outcome.dispatches_per_step
+    ));
+    out.push_str(&format!(
+        "    \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str(&format!(
+        "    \"note\": {}\n",
+        json_string(TILING_3D_GPU_NOTE)
+    ));
     out.push_str("  }\n}\n");
     out
 }

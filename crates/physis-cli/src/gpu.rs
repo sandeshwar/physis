@@ -18,12 +18,12 @@ use physis_discir::{
     Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
-    CoupledModel, CoupledModel3D, Device, DsTiledTransportSolver, DsTransportSolver,
-    DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc, MomentumBounds,
-    MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile, MomentumPredictor,
-    PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
-    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D,
-    TransportModel, TransportModel3D,
+    CoupledModel, CoupledModel3D, Device, DsTiledTransportSolver, DsTiledTransportSolver3D,
+    DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumBc,
+    MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig, MomentumInflowProfile,
+    MomentumPredictor, PressureProjection, PressureProjection3D, ProjectionBounds,
+    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver,
+    StaggeredVelocity3D, TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
@@ -31,8 +31,8 @@ use crate::lower::{
 };
 use crate::simulate::{
     CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
-    TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
-    plume_profile3d,
+    Tiled3dGpuOutcome, TiledGpuOutcome, clamp_coupled_dt3d, conservation_3d, mean_temperature3d,
+    phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -392,6 +392,117 @@ pub fn execute_tiled(
     })
 }
 
+/// Advances the 3D conduction thermal configuration on the GPU by at most
+/// `step_cap` steps through the tiled brick decomposition.
+///
+/// [`DsTiledTransportSolver3D`] packs the `BX x BY x BZ` brick decomposition
+/// into one field with a device-side halo gather and runs the same 3D
+/// transport kernel as the dense device path. Every brick advances together at
+/// the same local step, so brick-level sleeping and skipped brick-steps stay
+/// on the CPU tiled path. The host uploads the state and reads the field back
+/// once at the end, computing the temperature integral, capacity-weighted
+/// energy and region means in `f64`.
+///
+/// # Errors
+///
+/// Returns a message when the adapter rejects the decomposition or a solver
+/// step or readback fails.
+pub fn execute_tiled3d(
+    config: &Thermal3DConfig,
+    bricks: [usize; 3],
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<Tiled3dGpuOutcome, String> {
+    let lane = |error: physis_gpu::GpuError| format!("GPU tiled 3D solver failed: {error}");
+    let nx = config.grid.nx();
+    let ny = config.grid.ny();
+    let nz = config.grid.nz();
+    let grid = GpuGrid3D::new(nx as u32, ny as u32, nz as u32)
+        .map_err(|error| format!("GPU 3D grid rejected: {error}"))?;
+    let volume = config.grid.volume();
+
+    let mut capacity = vec![0.0; grid.len()];
+    let mut diffusivity = vec![0.0; grid.len()];
+    let mut temperature = vec![0.0; grid.len()];
+    for (i, j, k) in config.grid.iter_cells() {
+        let index = grid.index(i as u32, j as u32, k as u32);
+        capacity[index] = config.capacity.at(i as isize, j as isize, k as isize);
+        diffusivity[index] = config.diffusivity.value(i as isize, j as isize, k as isize);
+        temperature[index] = config.temperature.value(i as isize, j as isize, k as isize);
+    }
+
+    let model = TransportModel3D::new(
+        config.grid.dx(),
+        config.grid.dy(),
+        config.grid.dz(),
+        [0.0, 0.0, 0.0],
+        capacity.clone(),
+        diffusivity,
+        config.cfl.max_courant,
+    );
+    let brick_counts = [bricks[0] as u32, bricks[1] as u32, bricks[2] as u32];
+    let mut solver = DsTiledTransportSolver3D::new(device, grid, brick_counts, model)
+        .map_err(|error| format!("GPU tiled 3D solver setup failed: {error}"))?;
+    solver.upload_state(&temperature).map_err(lane)?;
+
+    let scalar_start = scalar_integral3d(&temperature, grid, volume);
+    let energy_start = energy3d(&temperature, &capacity, grid, volume);
+
+    let horizon = config.duration;
+    let tolerance = 1e-12 * horizon.max(1.0);
+    let mut time = 0.0;
+    let mut steps = 0u32;
+    let mut dt = 0.0_f64;
+    let mut max_courant = 0.0_f64;
+    while time < horizon - tolerance {
+        if step_cap.is_some_and(|cap| steps >= cap) {
+            break;
+        }
+        let remaining = horizon - time;
+        let advance = solver.step(remaining).map_err(lane)?;
+        dt = advance.dt;
+        max_courant = max_courant.max(advance.max_courant);
+        time = (time + advance.dt).min(horizon);
+        steps += 1;
+    }
+    let latest = solver.read_f64().map_err(lane)?;
+
+    let scalar_end = scalar_integral3d(&latest, grid, volume);
+    let energy_end = energy3d(&latest, &capacity, grid, volume);
+    let (energy_in, energy_out) = solver.boundary_totals();
+    let sphere_mean = gpu_region_mean3d(&latest, grid, &config.sphere);
+    let water_mean = gpu_region_mean3d(&latest, grid, &config.sphere.complement());
+
+    Ok(Tiled3dGpuOutcome {
+        backend: format!("gpu ({})", device.info().backend).to_lowercase(),
+        grid: [nx, ny, nz],
+        bricks_xyz: [
+            solver.bricks()[0] as usize,
+            solver.bricks()[1] as usize,
+            solver.bricks()[2] as usize,
+        ],
+        brick_extents: [
+            solver.brick_extents()[0] as usize,
+            solver.brick_extents()[1] as usize,
+            solver.brick_extents()[2] as usize,
+        ],
+        steps,
+        simulated_seconds: time,
+        dt,
+        max_courant,
+        scalar_start,
+        scalar_end,
+        energy_start,
+        energy_end,
+        energy_in,
+        energy_out,
+        dispatches_per_step: solver.dispatches_per_step(),
+        sphere_mean,
+        water_mean,
+        elapsed: Duration::ZERO,
+    })
+}
+
 /// Rebuilds a host 2D scalar field from a device readback.
 fn scalar2d_from_gpu(
     template: &Scalar2D,
@@ -699,6 +810,20 @@ fn energy3d(field: &[f64], capacity: &[f64], grid: GpuGrid3D, volume: f64) -> f6
             for x in 0..grid.nx() {
                 let index = grid.index(x, y, z);
                 sum.add(capacity[index] * field[index] * volume);
+            }
+        }
+    }
+    sum.value()
+}
+
+/// `sum(temperature * volume)` over the interior, Kahan-compensated, in 3D.
+fn scalar_integral3d(field: &[f64], grid: GpuGrid3D, volume: f64) -> f64 {
+    let mut sum = KahanSum::new();
+    for z in 0..grid.nz() {
+        for y in 0..grid.ny() {
+            for x in 0..grid.nx() {
+                let index = grid.index(x, y, z);
+                sum.add(field[index] * volume);
             }
         }
     }
