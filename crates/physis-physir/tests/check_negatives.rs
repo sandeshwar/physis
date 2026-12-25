@@ -198,6 +198,96 @@ law Balanced over Tank conserves energy { ∂e/∂t == 0<W/m³> }
 }
 
 #[test]
+fn conserves_with_a_boundary_surface_integral_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+    ∫_S q dA == 0<W>
+}
+"#;
+    let found = diagnostics(source);
+    let boundary = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationBoundary { quantity, .. } if quantity == "energy"
+            )
+        })
+        .expect("a boundary term is reported");
+    assert!(
+        boundary.diagnostic.message.contains("boundary"),
+        "{}",
+        boundary.diagnostic.message
+    );
+}
+
+#[test]
+fn a_boundary_flux_of_a_different_symbol_is_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · J
+    ∫_S q dA == 0<W>
+}
+"#;
+    let found = diagnostics(source);
+    let mismatch = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ConservationFluxSymbol { quantity, .. } if quantity == "energy"
+            )
+        })
+        .expect("a mismatched boundary flux name is reported");
+    assert!(
+        mismatch.diagnostic.message.contains("boundary flux"),
+        "{}",
+        mismatch.diagnostic.message
+    );
+}
+
+#[test]
+fn divergences_with_different_flux_symbols_are_reported() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Fake(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · J - ∇ · q
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::ConservationFluxSymbol { quantity, .. } if quantity == "energy"
+    )));
+}
+
+#[test]
+fn two_laws_conserving_the_same_quantity_check_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field e : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field q : Flux<W/m²> @Face over Tank = 1<W/m²>
+law First over Tank conserves energy { ∂e/∂t == ∇ · J }
+law Second over Tank conserves energy { ∂e/∂t == ∇ · q }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
 fn partial_time_of_a_body_field_is_a_frame_error() {
     let source = r#"
 domain Sphere : Volume3D<m>
