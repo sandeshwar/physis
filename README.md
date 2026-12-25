@@ -12,9 +12,10 @@ The repository now runs a vertical slice end to end: `physis check` parses and
 semantically checks a module, and `physis run` lowers five reference examples
 onto the finite-volume and material-point solvers. The hot-sphere module has a momentum law, so it
 runs the coupled incompressible-flow and thermal path; a module without one
-takes the conduction-only thermal path, in 2D or in 3D. The 2D conduction path
-can also step on a brick decomposition with `--tiles BX BY`; coupled, 3D and
-reaction runs reject that flag. The thermal step runs on Metal with `--backend
+takes the conduction-only thermal path, in 2D or in 3D. Either conduction path
+can step on a brick decomposition with `--tiles` (two brick counts in 2D,
+three in 3D) and run adaptively with `--amr`; coupled and reaction runs reject
+both flags. The thermal step runs on Metal with `--backend
 gpu` in both 2D paths and on the 3D conduction path. A 2D coupled run also
 puts the pressure projection on the device when the grid has at least 65,536
 cells (256×256). Below that threshold the projection stays on the host and the
@@ -118,9 +119,10 @@ water mean temperature: 293.15009736380557 K
   path on a 4×4 brick decomposition: a 128×128 grid in 3 steps, 16 bricks of
   32×32 cells, 30 skipped brick-steps, and zero energy drift. The report states
   the honest speed story: tiling is measured about 1.5× slower at 4,000 cells
-  and the win is adaptivity and skipped work, not raw speed. `--tiles` rejects
-  coupled, 3D and reaction runs with exit code `2` and a message naming the
-  lowering it refused.
+  and the win is adaptivity and skipped work, not raw speed. The 3D conduction
+  path runs the same decomposition with `--tiles BX BY BZ` and `--amr`;
+  coupled and reaction runs are rejected with exit code `2` and a message
+  naming the lowering it refused.
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
   block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
@@ -184,8 +186,9 @@ MPM path for a gravity-released soft block. A 3D `--grid` above the coupled solv
 stays conduction-only with a note. A gravity-declared body translates and
 rotates through the grid; a body without gravity is held. Above 32,768 cells
 the coupled path puts the projection and thermal diffusion on the Metal device.
-The tiled path is reachable from the CLI for 2D conduction only:
-`physis run --tiles BX BY` steps the brick decomposition, and the new
+The tiled and adaptive paths are reachable from the CLI for 2D and 3D
+conduction: `physis run --tiles BX BY` (or `BX BY BZ` in 3D) steps the brick
+decomposition, `--amr` steps the adaptive bricks, and the new
 `examples/conduction_2d.phys` runs at `--tiles 4 4` with 16 bricks and 30
 skipped brick-steps.
 
@@ -238,9 +241,10 @@ wall exchange, Michaelis–Menten uptake and conservation ledger on the host (on
 readback per step). Momentum prediction and Brinkman penalization stay on the
 host. The 3D coupled path puts its projection and thermal diffusion on the
 device at 32,768 cells or more and keeps them on the host below with a note;
-`Config::Mpm` stays on the CPU with a note. `--tiles BX BY` runs
-the 2D conduction path on the brick decomposition; coupled, 3D and reaction
-runs are rejected with status `2` and a message naming the lowering.
+`Config::Mpm` stays on the CPU with a note. `--tiles BX BY` (and `BX BY BZ` in
+3D) runs the conduction path on the brick decomposition, and `--amr` runs it
+adaptively; coupled and reaction runs are rejected with status `2` and a
+message naming the lowering.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a note
 and the run stays conduction-only (an explicit `--grid` runs the coupled solve). The precise list, with the

@@ -12,11 +12,13 @@ use std::fmt;
 use std::time::Duration;
 
 use physis_discir::amr::{AmrConfig, AmrDomain, AmrRunReport, Indicator};
+use physis_discir::amr3d::{AmrConfig3D, AmrDomain3D, AmrRunReport3D, Indicator as Indicator3D};
 use physis_discir::flow::{FlowBounds, FlowConfig, FlowStep, IncompressibleFlow, RigidBody2D};
 use physis_discir::flow3d::{
     Flow3DBody, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, RigidBody3D,
 };
 use physis_discir::tiled::{TiledDomain, TiledRunReport};
+use physis_discir::tiled3d::{TiledDomain3D, TiledRunReport3D};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
@@ -235,6 +237,38 @@ pub const AMR_NOTE: &str = "adaptive bricks carry one scalar with uniform veloci
 pub struct TiledOutcome {
     /// Everything [`TiledDomain::run`] measured.
     pub report: TiledRunReport,
+    /// Simulated seconds covered by the coarse intervals.
+    pub simulated_seconds: f64,
+    /// Wall-clock duration of parse, check, lowering and stepping.
+    pub elapsed: Duration,
+}
+
+/// A completed 3D `--amr` run.
+#[derive(Debug)]
+pub struct Amr3dOutcome {
+    /// Everything [`AmrDomain3D::run`] measured.
+    pub report: AmrRunReport3D,
+    /// Simulated seconds covered by the coarse intervals.
+    pub simulated_seconds: f64,
+    /// Wall-clock duration of parse, check, lowering and stepping.
+    pub elapsed: Duration,
+    /// Base brick decomposition, in level-0 bricks.
+    pub bricks_xyz: [usize; 3],
+    /// Finest level the driver was allowed to split to.
+    pub max_level: u8,
+    /// Coarse interval length passed to the adaptive driver.
+    pub coarse_dt: f64,
+    /// Grid-averaged diffusivity, converted to base-cell units.
+    pub diffusivity: f64,
+    /// Grid-averaged volumetric heat capacity.
+    pub capacity: f64,
+}
+
+/// A completed 3D `--tiles` run.
+#[derive(Debug)]
+pub struct Tiled3dOutcome {
+    /// Everything [`TiledDomain3D::run`] measured.
+    pub report: TiledRunReport3D,
     /// Simulated seconds covered by the coarse intervals.
     pub simulated_seconds: f64,
     /// Wall-clock duration of parse, check, lowering and stepping.
@@ -2146,6 +2180,183 @@ pub fn execute_tiled(
     })
 }
 
+/// Runs the 3D conduction thermal configuration with adaptive brick
+/// refinement by at most `step_cap` coarse intervals.
+///
+/// Like the 2D adaptive driver, the piecewise conductivity and capacity are
+/// reduced to their grid averages and the initial field is sampled onto the
+/// base brick grid; the coarse interval uses the same CFL limit as the dense
+/// thermal path and each level-`l` brick subcycles by `2^l`.
+///
+/// # Errors
+///
+/// Returns a message when the grid does not decompose into cubic bricks of the
+/// base brick side, when the maximum level is outside the patch's range, or
+/// when the CFL control rejects the step.
+pub fn execute_amr3d(
+    config: &Thermal3DConfig,
+    max_level: u8,
+    step_cap: Option<u32>,
+) -> Result<Amr3dOutcome, String> {
+    let grid = &config.grid;
+    let nx = grid.nx();
+    let ny = grid.ny();
+    let nz = grid.nz();
+    if !nx.is_multiple_of(AMR_BRICK_SIDE)
+        || !ny.is_multiple_of(AMR_BRICK_SIDE)
+        || !nz.is_multiple_of(AMR_BRICK_SIDE)
+    {
+        return Err(format!(
+            "--amr needs grid dimensions that are multiples of {AMR_BRICK_SIDE} cells; \
+             got {nx} x {ny} x {nz}"
+        ));
+    }
+    let bricks = [
+        u32::try_from(nx / AMR_BRICK_SIDE).map_err(|_| "--amr grid is too wide".to_owned())?,
+        u32::try_from(ny / AMR_BRICK_SIDE).map_err(|_| "--amr grid is too deep".to_owned())?,
+        u32::try_from(nz / AMR_BRICK_SIDE).map_err(|_| "--amr grid is too tall".to_owned())?,
+    ];
+    if bricks[0] == 0 || bricks[1] == 0 || bricks[2] == 0 {
+        return Err(format!(
+            "--amr needs at least one {AMR_BRICK_SIDE} cube; got {nx} x {ny} x {nz}"
+        ));
+    }
+    let dx = grid.dx();
+    let dy = grid.dy();
+    let dz = grid.dz();
+    let scale = dx.max(dy).max(dz);
+    if (dx - dy).abs() > 1e-12 * scale || (dy - dz).abs() > 1e-12 * scale {
+        return Err("--amr needs cubic cells".to_owned());
+    }
+
+    let mut velocity = FaceVector3D::zero(grid);
+    velocity.set_bounds(Bounds3D::neumann());
+    let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_time(TimeScheme::Euler)
+        .with_bounds(Bounds3D::neumann());
+
+    let horizon = config.duration;
+    let stable_coarse = config
+        .cfl
+        .clamp_dt(horizon, &model)
+        .map_err(|error| format!("adaptive step rejected: {error}"))?;
+    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
+    let intervals = match step_cap {
+        Some(cap) => cap.min(needed),
+        None => needed,
+    };
+    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
+        stable_coarse
+    } else {
+        horizon / intervals.max(1) as f64
+    };
+
+    let mut diffusivity_sum = 0.0;
+    let mut capacity_sum = 0.0;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                diffusivity_sum += config.diffusivity.value(i as isize, j as isize, k as isize);
+                capacity_sum += config.capacity.at(i as isize, j as isize, k as isize);
+            }
+        }
+    }
+    let cells = (nx * ny * nz) as f64;
+    let mean_diffusivity = diffusivity_sum / cells;
+    let mean_capacity = capacity_sum / cells;
+    let diffusivity = mean_diffusivity / (dx * dy * dz);
+
+    let temperature = &config.temperature;
+    let initial = |x: f64, y: f64, z: f64| {
+        let i = x.floor() as isize;
+        let j = y.floor() as isize;
+        let k = z.floor() as isize;
+        temperature.value(i, j, k)
+    };
+
+    let amr_config = AmrConfig3D {
+        bricks,
+        max_level,
+        velocity: [0.0; 3],
+        diffusivity,
+        dt: coarse_dt,
+        capacity: mean_capacity,
+        indicator: Indicator3D::Gradient,
+        ..AmrConfig3D::default()
+    };
+    let mut domain = AmrDomain3D::adaptive(amr_config, initial)
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+    let report = domain.run(intervals);
+
+    Ok(Amr3dOutcome {
+        report,
+        simulated_seconds: intervals as f64 * coarse_dt,
+        elapsed: Duration::ZERO,
+        bricks_xyz: [bricks[0] as usize, bricks[1] as usize, bricks[2] as usize],
+        max_level,
+        coarse_dt,
+        diffusivity,
+        capacity: mean_capacity,
+    })
+}
+
+/// Runs the 3D conduction thermal configuration on the tiled brick
+/// decomposition by at most `step_cap` coarse intervals.
+///
+/// The tiled path only carries the nearest-neighbour upwind reconstruction, so
+/// the model is rebuilt with [`AdvectionScheme::Upwind`] and
+/// [`TimeScheme::Euler`] and the same diffusivity, capacity and Neumann bounds
+/// the dense thermal path uses. The schedule runs two fine substeps per
+/// interval, so `dt` is the fine substep length and one interval covers the
+/// dense path's coarse step.
+///
+/// # Errors
+///
+/// Returns a message when the CFL control rejects the step or the tiled
+/// domain rejects the decomposition or model.
+pub fn execute_tiled3d(
+    config: &Thermal3DConfig,
+    bricks: [usize; 3],
+    step_cap: Option<u32>,
+) -> Result<Tiled3dOutcome, String> {
+    let mut velocity = FaceVector3D::zero(&config.grid);
+    velocity.set_bounds(Bounds3D::neumann());
+    let model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
+        .with_capacity(config.capacity.field().clone())
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_time(TimeScheme::Euler)
+        .with_bounds(Bounds3D::neumann());
+
+    let horizon = config.duration;
+    let stable_coarse = config
+        .cfl
+        .clamp_dt(horizon, &model)
+        .map_err(|error| format!("tiled step rejected: {error}"))?;
+    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
+    let intervals = match step_cap {
+        Some(cap) => cap.min(needed),
+        None => needed,
+    };
+    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
+        stable_coarse
+    } else {
+        horizon / intervals.max(1) as f64
+    };
+
+    let mut domain = TiledDomain3D::from_field(&config.temperature, bricks, model)
+        .map_err(|error| format!("tiled solver rejected the run: {error}"))?;
+    domain.schedule_mut().config_mut().dt = coarse_dt / TILED_SUBSTEPS as f64;
+    let report = domain.run(intervals);
+
+    Ok(Tiled3dOutcome {
+        report,
+        simulated_seconds: intervals as f64 * coarse_dt,
+        elapsed: Duration::ZERO,
+    })
+}
+
 /// Runs the conduction-only 3D thermal configuration on the CPU by at most
 /// `step_cap` steps.
 fn execute_thermal3d(
@@ -3892,6 +4103,153 @@ pub fn amr_to_json(outcome: &AmrOutcome, config: &ThermalConfig) -> String {
     out
 }
 
+/// A 3D `--amr` run report as the text the CLI prints.
+pub struct Amr3dReport<'a> {
+    pub outcome: &'a Amr3dOutcome,
+    pub config: &'a Thermal3DConfig,
+}
+
+impl fmt::Display for Amr3dReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let report = &self.outcome.report;
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.nz(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: cpu (amr)")?;
+        writeln!(f, "steps: {}", report.intervals)?;
+        writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
+        writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
+        writeln!(
+            f,
+            "temperature integral drift: {:?} (relative {:?})",
+            report.mass_drift(),
+            report.mass_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            report.energy_drift(),
+            report.energy_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "amr bricks: {} ({} x {} x {} base bricks, up to level {})",
+            report.bricks,
+            self.outcome.bricks_xyz[0],
+            self.outcome.bricks_xyz[1],
+            self.outcome.bricks_xyz[2],
+            self.outcome.max_level
+        )?;
+        writeln!(f, "amr splits: {}", report.splits)?;
+        writeln!(f, "amr merges: {}", report.merges)?;
+        writeln!(f, "amr cells per level: {:?}", report.cells_per_level)?;
+        writeln!(
+            f,
+            "amr register residual: {:?} (relative {:?})",
+            report.register_residual.abs(),
+            report.register_residual_relative().abs()
+        )?;
+        writeln!(
+            f,
+            "amr register traffic: {:?} (peak pending {:?})",
+            report.register_traffic, report.peak_pending
+        )?;
+        writeln!(f, "note: {AMR_NOTE}")?;
+        write!(f, "elapsed: {:?} s", self.outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// The same 3D `--amr` report as one JSON object.
+pub fn amr3d_to_json(outcome: &Amr3dOutcome, config: &Thermal3DConfig) -> String {
+    let report = &outcome.report;
+    let mut out = String::from("{\n");
+    out.push_str("  \"backend\": \"cpu (amr)\",\n");
+    out.push_str(&format!("  \"steps\": {},\n", report.intervals));
+    out.push_str(&format!(
+        "  \"simulated_seconds\": {},\n",
+        json_number(outcome.simulated_seconds)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("  \"mass_drift\": 0.0,\n");
+    out.push_str("  \"mass_drift_relative\": 0.0,\n");
+    out.push_str(&format!(
+        "  \"temperature_integral_drift\": {},\n",
+        json_number(report.mass_drift())
+    ));
+    out.push_str(&format!(
+        "  \"temperature_integral_drift_relative\": {},\n",
+        json_number(report.mass_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift\": {},\n",
+        json_number(report.energy_drift())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift_relative\": {},\n",
+        json_number(report.energy_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
+        config.grid.nx(),
+        config.grid.ny(),
+        config.grid.nz(),
+        json_number(config.grid.dx())
+    ));
+    out.push_str("  \"amr\": {\n");
+    out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
+    out.push_str(&format!(
+        "    \"base_bricks_xyz\": [{}, {}, {}],\n",
+        outcome.bricks_xyz[0], outcome.bricks_xyz[1], outcome.bricks_xyz[2]
+    ));
+    out.push_str(&format!("    \"max_level\": {},\n", outcome.max_level));
+    out.push_str(&format!("    \"intervals\": {},\n", report.intervals));
+    out.push_str(&format!(
+        "    \"dt\": {},\n",
+        json_number(outcome.coarse_dt)
+    ));
+    out.push_str(&format!("    \"splits\": {},\n", report.splits));
+    out.push_str(&format!("    \"merges\": {},\n", report.merges));
+    out.push_str(&format!(
+        "    \"cells_per_level\": {:?},\n",
+        report.cells_per_level
+    ));
+    out.push_str(&format!(
+        "    \"register_residual\": {},\n",
+        json_number(report.register_residual.abs())
+    ));
+    out.push_str(&format!(
+        "    \"register_residual_relative\": {},\n",
+        json_number(report.register_residual_relative().abs())
+    ));
+    out.push_str(&format!(
+        "    \"register_traffic\": {},\n",
+        json_number(report.register_traffic)
+    ));
+    out.push_str(&format!(
+        "    \"peak_pending\": {},\n",
+        json_number(report.peak_pending)
+    ));
+    out.push_str(&format!(
+        "    \"diffusivity\": {},\n",
+        json_number(outcome.diffusivity)
+    ));
+    out.push_str(&format!(
+        "    \"capacity\": {},\n",
+        json_number(outcome.capacity)
+    ));
+    out.push_str(&format!("    \"note\": {}\n", json_string(AMR_NOTE)));
+    out.push_str("  }\n}\n");
+    out
+}
+
 /// A `--tiles` run report as the text the CLI prints.
 pub struct TiledReport<'a> {
     pub outcome: &'a TiledOutcome,
@@ -4017,6 +4375,181 @@ pub fn tiled_to_json(outcome: &TiledOutcome, config: &ThermalConfig) -> String {
     out.push_str(&format!(
         "    \"bricks_xy\": [{}, {}],\n",
         report.bricks_xy[0], report.bricks_xy[1]
+    ));
+    out.push_str(&format!("    \"brick_side\": {},\n", report.brick_side));
+    out.push_str(&format!("    \"level\": {},\n", report.level));
+    out.push_str(&format!("    \"intervals\": {},\n", report.intervals));
+    out.push_str(&format!("    \"dt\": {},\n", json_number(report.dt)));
+    out.push_str(&format!(
+        "    \"fine_brick_steps\": {},\n",
+        report.steps.fine_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"coarse_brick_steps\": {},\n",
+        report.steps.coarse_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"skipped_brick_steps\": {},\n",
+        report.steps.skipped_brick_steps
+    ));
+    out.push_str(&format!(
+        "    \"level_distribution\": {{\"fine\": {}, \"coarse\": {}, \"asleep\": {}}},\n",
+        json_number(levels[0]),
+        json_number(levels[1]),
+        json_number(levels[2])
+    ));
+    out.push_str(&format!(
+        "    \"max_fine_bricks\": {},\n",
+        report.max_fine_bricks
+    ));
+    out.push_str(&format!(
+        "    \"max_coarse_bricks\": {},\n",
+        report.max_coarse_bricks
+    ));
+    out.push_str(&format!(
+        "    \"max_asleep_bricks\": {},\n",
+        report.max_asleep_bricks
+    ));
+    out.push_str(&format!("    \"sleeps\": {},\n", report.sleeps));
+    out.push_str(&format!("    \"wakes\": {},\n", report.wakes));
+    out.push_str(&format!(
+        "    \"elapsed_seconds\": {},\n",
+        json_number(report.elapsed.as_secs_f64())
+    ));
+    out.push_str(&format!("    \"note\": {}\n", json_string(TILING_NOTE)));
+    out.push_str("  }\n}\n");
+    out
+}
+
+/// A 3D `--tiles` run report as the text the CLI prints.
+pub struct Tiled3dReport<'a> {
+    pub outcome: &'a Tiled3dOutcome,
+    pub config: &'a Thermal3DConfig,
+}
+
+impl fmt::Display for Tiled3dReport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let report = &self.outcome.report;
+        let levels = report.level_distribution();
+        writeln!(
+            f,
+            "grid: {} x {} x {} cells ({:?} m per cell)",
+            self.config.grid.nx(),
+            self.config.grid.ny(),
+            self.config.grid.nz(),
+            self.config.grid.dx()
+        )?;
+        writeln!(f, "backend: cpu (tiled)")?;
+        writeln!(f, "steps: {}", report.intervals)?;
+        writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
+        writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
+        writeln!(
+            f,
+            "temperature integral drift: {:?} (relative {:?})",
+            report.scalar_drift(),
+            report.scalar_drift_relative()
+        )?;
+        writeln!(
+            f,
+            "energy drift: {:?} (relative {:?})",
+            report.energy_drift(),
+            report.energy_drift_relative()
+        )?;
+        writeln!(f, "note: {THERMAL_INTEGRAL_NOTE}")?;
+        writeln!(
+            f,
+            "bricks: {} ({} x {} x {} of {} x {} x {} cells, level {})",
+            report.bricks,
+            report.bricks_xyz[0],
+            report.bricks_xyz[1],
+            report.bricks_xyz[2],
+            report.brick_side,
+            report.brick_side,
+            report.brick_side,
+            report.level
+        )?;
+        writeln!(
+            f,
+            "level distribution: fine {:.1}% / coarse {:.1}% / asleep {:.1}%",
+            levels[0] * 100.0,
+            levels[1] * 100.0,
+            levels[2] * 100.0
+        )?;
+        writeln!(
+            f,
+            "brick-steps: fine {}, coarse {}, skipped {} (coarse is intervals, not substeps)",
+            report.steps.fine_brick_steps,
+            report.steps.coarse_brick_steps,
+            report.steps.skipped_brick_steps
+        )?;
+        writeln!(
+            f,
+            "skipped brick-steps: {}",
+            report.steps.skipped_brick_steps
+        )?;
+        writeln!(
+            f,
+            "peak fine/coarse/asleep bricks: {}/{}/{}, sleeps {}, wakes {}",
+            report.max_fine_bricks,
+            report.max_coarse_bricks,
+            report.max_asleep_bricks,
+            report.sleeps,
+            report.wakes
+        )?;
+        writeln!(f, "tiling: {TILING_NOTE}")?;
+        write!(f, "elapsed: {:?} s", self.outcome.elapsed.as_secs_f64())
+    }
+}
+
+/// The same 3D tiled report as one JSON object.
+pub fn tiled3d_to_json(outcome: &Tiled3dOutcome, config: &Thermal3DConfig) -> String {
+    let report = &outcome.report;
+    let levels = report.level_distribution();
+    let mut out = String::from("{\n");
+    out.push_str("  \"backend\": \"cpu (tiled)\",\n");
+    out.push_str(&format!("  \"steps\": {},\n", report.intervals));
+    out.push_str(&format!(
+        "  \"simulated_seconds\": {},\n",
+        json_number(outcome.simulated_seconds)
+    ));
+    out.push_str(&format!(
+        "  \"elapsed_seconds\": {},\n",
+        json_number(outcome.elapsed.as_secs_f64())
+    ));
+    out.push_str("  \"mass_drift\": 0.0,\n");
+    out.push_str("  \"mass_drift_relative\": 0.0,\n");
+    out.push_str(&format!(
+        "  \"temperature_integral_drift\": {},\n",
+        json_number(report.scalar_drift())
+    ));
+    out.push_str(&format!(
+        "  \"temperature_integral_drift_relative\": {},\n",
+        json_number(report.scalar_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"thermal_integral_note\": {},\n",
+        json_string(THERMAL_INTEGRAL_NOTE)
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift\": {},\n",
+        json_number(report.energy_drift())
+    ));
+    out.push_str(&format!(
+        "  \"energy_drift_relative\": {},\n",
+        json_number(report.energy_drift_relative())
+    ));
+    out.push_str(&format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
+        config.grid.nx(),
+        config.grid.ny(),
+        config.grid.nz(),
+        json_number(config.grid.dx())
+    ));
+    out.push_str("  \"tiling\": {\n");
+    out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
+    out.push_str(&format!(
+        "    \"bricks_xyz\": [{}, {}, {}],\n",
+        report.bricks_xyz[0], report.bricks_xyz[1], report.bricks_xyz[2]
     ));
     out.push_str(&format!("    \"brick_side\": {},\n", report.brick_side));
     out.push_str(&format!("    \"level\": {},\n", report.level));

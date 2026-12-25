@@ -180,12 +180,12 @@ skipped brick-steps: 30
 tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x slower at 4k cells
 ```
 
-`--tiles BX BY` runs the 2D conduction path on `BX x BY` bricks and takes the
-same number of steps as the dense path with the same energy drift. The tiling
-note is deliberate: tiling is measured about 1.5× slower at 4,000 cells, and
-the win is adaptivity and skipped work. Coupled, 3D and reaction modules reject
-`--tiles` with exit code `2` and an `error:` line naming the lowering; see the
-exact messages in the
+`--tiles BX BY` (or `BX BY BZ` in 3D) runs the conduction path on cubic bricks
+and takes the same number of steps as the dense path with the same energy
+drift. The tiling note is deliberate: tiling is measured about 1.5× slower at
+4,000 cells, and the win is adaptivity and skipped work. Coupled and reaction
+modules reject `--tiles` with exit code `2` and an `error:` line naming the
+lowering; see the exact messages in the
 [architecture page](../docs/architecture.md#the-tiled-conduction-run).
 
 The reaction report has no `backend:` line on the host path. A `--backend gpu`
@@ -244,8 +244,8 @@ The limits behind this split — body motion released only by a declared body
 `gravity`, 3D conduction without momentum on the default grid, the GPU running
 the 2D and 3D conduction thermal steps (and, at ≥ 65,536 cells, the coupled 2D
 pressure projection and the reaction diffusion step; 3D coupled flow stays on
-the CPU), tiled execution for the 2D conduction path only (`--tiles` rejects
-coupled, 3D and reaction modules), and the limits of the MPM path (one
+the CPU), tiled and adaptive execution for the 2D and 3D conduction paths
+(`--tiles`/`--amr` reject coupled and reaction modules), and the limits of the MPM path (one
 `SoftBody<Material>` box, no fluid coupling, no damage integration) — are
 listed in [Runtime limits](../docs/language-reference.md#runtime-limits).
 

@@ -833,13 +833,26 @@ fn tiled_rejections_match_docs() {
         "the architecture page pins three --tiles rejections:\n{expected}"
     );
 
-    for (relative, expected_line) in [
-        ("examples/hot_sphere_2d.phys", lines[0]),
-        ("examples/hot_sphere_3d.phys", lines[1]),
-        ("examples/tissue_oxygen_2d.phys", lines[2]),
+    for (relative, arguments, expected_line) in [
+        (
+            "examples/hot_sphere_2d.phys",
+            vec!["--tiles", "2", "2", "--steps", "1"],
+            lines[0],
+        ),
+        (
+            "examples/hot_sphere_3d.phys",
+            vec!["--grid", "32", "--tiles", "2", "2", "2", "--steps", "1"],
+            lines[1],
+        ),
+        (
+            "examples/tissue_oxygen_2d.phys",
+            vec!["--tiles", "2", "2", "--steps", "1"],
+            lines[2],
+        ),
     ] {
         let output = Command::new(EXE)
-            .args(["run", relative, "--tiles", "2", "2", "--steps", "1"])
+            .args(["run", relative])
+            .args(&arguments)
             .current_dir(&root)
             .output()
             .expect("the physis binary runs");

@@ -26,8 +26,8 @@ of them, and the `xtask` repository task runner. Three of the libraries
 (`physis-scale`, `physis-io` and `physis-surrogate`) never execute on
 `physis run`; the diagram draws them dashed. `physis-mpm` now runs through the
 `SoftBody<Material>` lowering, `physis-space` is linked into the CLI binary
-and now runs through `physis-discir`'s tiled module when `--tiles BX BY` is
-passed for the 2D conduction path, and `physis-reaction`'s spatial solver still
+and now runs through `physis-discir`'s tiled module when `--tiles` is
+passed for the 2D or 3D conduction path, and `physis-reaction`'s spatial solver still
 does not run from the CLI.
 
 | Crate | Role | Depends on | On the `physis run` path? |
@@ -36,10 +36,10 @@ does not run from the CLI.
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm` | yes |
-| `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps; tiled 2D conduction) |
+| `physis-discir` | CPU finite-volume transport, coupled incompressible flow, CFL control, local sub-stepping, tiled bricks, conservation ledger, 3D twins | `core`, `space` | yes (coupled flow, thermal 2D/3D and reaction steps; tiled 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport and pressure-projection kernels | `wgpu` | yes (the 2D thermal step, including the coupled flow path; the coupled pressure projection and reaction diffusion at ≥ 65,536 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA on space bricks with permeable walls, 1D bridge | `space` | partly: network + Michaelis–Menten |
-| `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | yes, via `discir::tiled::TiledDomain` for `--tiles` on 2D conduction |
+| `physis-space` | Sparse Morton bricks, 2–4 bucket schedule, refinement trigger, sleep/wake, split/merge with reflux | nothing outside `std` | yes, via `discir::tiled` for `--tiles` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors, arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime | `space` | no |
 | `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction` | no (separate CPU-only embed path) |
@@ -281,7 +281,7 @@ an `IncompressibleFlow`.
   shared face is exchanged through a face-keyed buffer, so mass is conserved
   however the domain is cut. Bricks are placed in the schedule's fine and
   coarse buckets by activity and sleep when quiet. The CLI calls it for
-  `--tiles BX BY` on the 2D conduction lowering; coupled, 3D and reaction
+  `--tiles` on the 2D and 3D conduction lowerings; coupled and reaction
   lowerings reject the flag with exit code `2`.
 - **Conservation ledger.** `ConservationLedger` (`conservation.rs:87`)
   accumulates boundary in/out per step and reports
@@ -317,16 +317,19 @@ The 3D conduction path (`execute_thermal3d`) is the same flux-form step on the
 mask, and the same Heun update and Kahan ledger. The conduction-only diffusion
 limit allows a 4.4519675925925934 s first step at `max_courant = 0.5`, so the
 5 s horizon takes two steps. Momentum, buoyancy and advection are not
-integrated there. The tiled bricks are now called by the CLI for the 2D
-conduction path when `--tiles BX BY` is passed; no other lowering uses them.
+integrated there. The tiled bricks are now called by the CLI for the 2D and
+3D conduction paths when `--tiles` is passed; no other lowering uses them.
 
 ### The tiled conduction run
 
 Passing `--tiles BX BY` routes the 2D conduction lowering to
-`discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`. The
-brick counts must divide the grid evenly. The new fifth example,
-`examples/conduction_2d.phys`, lowers to 128×128 cells and at `--tiles 4 4`
-becomes 16 bricks of 32×32 cells. Its stable tiled report lines are:
+`discir::tiled::TiledDomain` via `run_tiled` / `simulate::execute_tiled`, and
+`--tiles BX BY BZ` routes the 3D conduction lowering to
+`discir::tiled3d::TiledDomain3D` via `run_tiled` / `simulate::execute_tiled3d`.
+The brick counts must divide the grid evenly into cubic bricks. The new fifth
+example, `examples/conduction_2d.phys`, lowers to 128×128 cells and at
+`--tiles 4 4` becomes 16 bricks of 32×32 cells. Its stable tiled report lines
+are:
 
 <!-- architecture-tiled-run-output: docs_snippets.rs checks these lines -->
 
@@ -352,18 +355,18 @@ adaptivity and skipped work. The tiled report omits `max CFL`, temperature and
 
 ```text
 $ ./target/debug/physis run examples/hot_sphere_2d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a 2D coupled thermal–flow run
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a 2D coupled thermal–flow run
 exit: 2
-$ ./target/debug/physis run examples/hot_sphere_3d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a 3D thermal run
+$ ./target/debug/physis run examples/hot_sphere_3d.phys --grid 32 --tiles 2 2 2; echo "exit: $?"
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a 3D coupled thermal–flow run
 exit: 2
 $ ./target/debug/physis run examples/tissue_oxygen_2d.phys --tiles 2 2; echo "exit: $?"
-error: --tiles only supports the 2D conduction thermal path; this module lowers to a reaction–diffusion run
+error: --tiles only supports the 2D and 3D conduction thermal paths; this module lowers to a reaction–diffusion run
 exit: 2
 ```
 
 `--tiles` also rejects a decomposition that does not evenly divide the grid and
-a missing `BY` brick count.
+a missing `BY` brick count in 2D or `BZ` brick count in 3D.
 
 ### The MPM soft-body run
 
@@ -686,7 +689,7 @@ and rotates through the grid.
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
 | Body motion and interface traction | `vel`/`omega` are parsed; a gravity-declared 3D body moves through `Flow3DBody` and a 2D gravity body through `RigidBody2D` | A body without `gravity` is held at its initial position; the 2D and 3D couple lowers temperature continuity only | The body note states whether motion is integrated; `acceptance.rs::the_3d_coupled_run_raises_a_plume_and_conserves_energy` and `a_3d_gravity_declared_body_settles_like_the_library` |
-| Tiled execution outside 2D conduction | `physis_space::Space`, `Schedule` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain`; the CLI wires the 2D conduction path through `--tiles BX BY` | Coupled, 3D and reaction runs reject `--tiles` with exit code `2`; there is no tiled GPU path | `rg -n "run_tiled\|execute_tiled" crates/physis-cli/src` shows the 2D-conduction dispatch; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two`; a tiled run prints `backend: cpu (tiled)` and the `tiling:` note |
+| Tiled execution outside 2D/3D conduction | `physis_space::Space`, `Schedule3` (2–4 buckets + sleep/wake), `discir::tiled::TiledDomain` and `discir::tiled3d::TiledDomain3D`; the CLI wires the 2D and 3D conduction paths through `--tiles` and `--amr` | Coupled and reaction runs reject `--tiles`/`--amr` with exit code `2`; there is no tiled GPU path | `rg -n "run_tiled\|execute_tiled" crates/physis-cli/src` shows the conduction dispatch; `acceptance.rs::tiled_rejects_unsupported_combinations_with_exit_two`; a tiled run prints `backend: cpu (tiled)` and the `tiling:` note |
 | Adaptive resolution (split/merge + reflux) | `physis_space::refine::Patch::split`/`merge` and the conservative coarse–fine flux register | The refined grid never changes mid-run; `refine` is an advisory note | `rg -n "refine::" crates/physis-cli` → no matches; the note says refinement is not applied |
 | MPM fluid coupling and damage | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy, and two-way coupling to a 3D incompressible flow; the CLI now lowers a `SoftBody<Material>` box to an MPM gravity solve | The CLI path has no fluid solve, and no damage declaration is integrated; the two-way `Flow3D` coupling and `FractureBody` damage remain library APIs | The MPM run prints `not coupled: fluid flow; damage is off unless a damage declaration is integrated`; the lowering note says the MPM body is not coupled to a fluid solve; `rg -n Flow3D crates/physis-cli/src/lower.rs` finds no MPM coupling |
 | Learned surrogate | `physis-surrogate` spectral operator, regime check and conservation guard | A `surrogate` solve clause is rejected during lowering | `rg -n surrogate crates/physis-cli/src` → one match, `lower.rs:2360` "is not supported yet" |

@@ -26,10 +26,12 @@ The short version of the current state:
   hot-sphere, conduction, tissue, 3D and soft-block examples run end to end;
   `capillary_o2.phys` checks but is not lowered because its `SoftVolume3D`
   domain and `surrogate` clause are outside the subset.
-- `--tiles BX BY` runs the 2D conduction path on a `BX x BY` brick
-  decomposition. Coupled, 3D and reaction runs reject the flag with exit code
-  `2` and an error naming the lowering; the flag also requires two brick counts
-  that divide the grid evenly.
+- `--tiles BX BY` (or `BX BY BZ` in 3D) runs the 2D or 3D conduction path on a
+  cubic brick decomposition. Coupled and reaction runs reject the flag with
+  exit code `2` and an error naming the lowering; the flag also requires two
+  brick counts in 2D (three in 3D) that divide the grid evenly. `--amr` runs
+  the same conduction paths adaptively, with `--amr-max-level` capping the
+  refinement.
 - The Metal step in `physis-gpu` runs the thermal step with
   `--backend gpu`: the 2D coupled and conduction-only paths and the 3D
   conduction path; a coupled 2D run also puts the pressure projection on the
@@ -915,9 +917,9 @@ cover.
   concentration. `--grid`, `--steps` and `--json` apply to all paths (for the
   reaction path `--grid N` overrides the analytic-depth grid with an `N × N`
   grid, so `--grid 256` reaches the device diffusion path), and
-  `--tiles BX BY` applies to the 2D conduction path only: it steps the same
-  `Grid2D` as a brick decomposition, reports bricks, level distribution and
-  skipped brick-steps, and rejects coupled, 3D and reaction lowerings with
+  `--tiles BX BY` appears on the 2D and 3D conduction paths: it steps the same
+  grid as a brick decomposition, reports bricks, level distribution and
+  skipped brick-steps, and rejects coupled and reaction lowerings with
   status `2`. Tiling is measured about 1.5× slower at 4,000 cells; the win is
   adaptivity and skipped work. `refine`, `sleep` and the accelerator `target`
   are advisory notes, and mass is reported as constant because no path
