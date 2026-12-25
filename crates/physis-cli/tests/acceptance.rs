@@ -439,8 +439,8 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
         "the body is no longer described as held fixed:\n{notes}"
     );
     assert!(
-        notes.contains("translation is held"),
-        "the held-translation advisory must stay:\n{notes}"
+        notes.contains("held at its initial position"),
+        "the held-body advisory must stay:\n{notes}"
     );
     assert!(
         !notes.contains("rotation is not integrated"),
@@ -448,10 +448,13 @@ fn the_hot_sphere_run_integrates_buoyant_flow() {
     );
 }
 
-/// A two-dimensional steel ball in a quiescent viscous tank. `gravity` is the
-/// body property text (`gravity: (0, -9.81)<m/s^2>,` or empty for a held body).
+/// A two-dimensional steel ball in a quiescent viscous tank. `velocity` is the
+/// `vel` tuple text (for example `(0.01, 0)`) and `gravity` is the body
+/// property text (`gravity: (0, -9.81)<m/s^2>,` or empty for a gravity-free
+/// body).
 fn settling_source(
     solid_density: f64,
+    velocity: &str,
     gravity: &str,
     height: f64,
     start_y: f64,
@@ -469,7 +472,7 @@ fn settling_source(
          field T : Scalar<K> @Cell over Tank = 293.15<K>\n\
          body Ball : RigidBody<Solid> {{\n\
              shape: Circle2D(radius: 5<mm>), pos: (0.03, {start_y})<m>,\n\
-             vel: (0, 0)<m/s>, omega: 0<rad/s>, {gravity}\n\
+             vel: {velocity}<m/s>, omega: 0<rad/s>, {gravity}\n\
              field T_s : Scalar<K> @Cell over self = 293.15<K>\n\
          }}\n\
          law FluidMomentum(m: Water) over Tank \\ Ball conserves momentum {{\n\
@@ -501,6 +504,7 @@ const BALL_RADIUS: f64 = 0.005;
 fn a_settling_sphere_approaches_its_terminal_velocity() {
     let fixture = TempPhys::new(&settling_source(
         7850.0,
+        "(0, 0)",
         "gravity: (0, -9.81)<m/s^2>,",
         0.6,
         0.55,
@@ -554,6 +558,7 @@ fn a_settling_sphere_approaches_its_terminal_velocity() {
 fn the_settling_body_and_fluid_momentum_budget_closes() {
     let fixture = TempPhys::new(&settling_source(
         7850.0,
+        "(0, 0)",
         "gravity: (0, -9.81)<m/s^2>,",
         0.6,
         0.55,
@@ -573,6 +578,7 @@ fn the_settling_body_and_fluid_momentum_budget_closes() {
 fn a_neutrally_buoyant_sphere_stays_within_one_cell() {
     let fixture = TempPhys::new(&settling_source(
         998.0,
+        "(0, 0)",
         "gravity: (0, -9.81)<m/s^2>,",
         0.12,
         0.06,
@@ -598,7 +604,7 @@ fn a_neutrally_buoyant_sphere_stays_within_one_cell() {
 
 #[test]
 fn a_body_without_gravity_or_velocity_does_not_drift() {
-    let fixture = TempPhys::new(&settling_source(7850.0, "", 0.12, 0.06, 0.05));
+    let fixture = TempPhys::new(&settling_source(7850.0, "(0, 0)", "", 0.12, 0.06, 0.05));
     let output = fixture.run_with(&["--steps", "200"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = stdout(&output);
@@ -621,6 +627,106 @@ fn a_body_without_gravity_or_velocity_does_not_drift() {
     );
     assert!(velocity[1].abs() < 1.0e-12, "{velocity:?}\n{report}");
     assert!((centre[1] - 0.06).abs() < 1.0e-12, "{centre:?}\n{report}");
+}
+
+/// A body that declares a velocity and no gravity must translate through the
+/// grid instead of being held, re-rasterising its region as it goes.
+#[test]
+fn a_body_with_a_declared_velocity_moves_without_gravity() {
+    let fixture = TempPhys::new(&settling_source(7850.0, "(0.01, 0)", "", 0.12, 0.06, 0.05));
+    let output = fixture.run_with(&["--steps", "40"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the moving run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let centre = tuple_after(&report, "body centre:");
+    let velocity = tuple_after(&report, "body velocity:");
+    let travelled = value_after(&report, "body distance travelled:");
+    let seconds = value_after(&report, "simulated seconds:");
+    let energy_drift = relative_after(&report, "energy drift:");
+    let mass_drift = relative_after(&report, "mass drift:");
+    let residual = value_after(&report, "momentum residual:");
+    println!(
+        "declared-velocity motion: centre x {:.6} m (from 0.03), velocity x {:.6} m/s, \
+         travelled {:.6} m over {:.4} s, energy drift {energy_drift:e}, momentum residual \
+         {residual:e}",
+        centre[0], velocity[0], travelled, seconds
+    );
+    let expected = 0.01 * seconds;
+    assert!(
+        centre[0] > 0.03 + 0.5 * expected,
+        "the body must move along +x at its declared velocity; centre is {:?} m after {:?} s\n{report}",
+        centre,
+        seconds
+    );
+    assert!(
+        travelled > 0.5 * expected,
+        "the body must travel close to its declared displacement {expected:e} m, travelled \
+         {travelled:e} m\n{report}"
+    );
+    assert!(
+        velocity[0] > 0.5 * 0.01 && velocity[0] < 0.01,
+        "the body must start at its declared velocity and decelerate against the fluid, got \
+         {:?} m/s\n{report}",
+        velocity
+    );
+    assert!(
+        energy_drift < 1.0e-9,
+        "energy drift {energy_drift:e} must stay below 1e-9\n{report}"
+    );
+    assert!(
+        mass_drift < 1.0e-12,
+        "mass drift {mass_drift:e} must stay at round-off\n{report}"
+    );
+    assert!(
+        residual < 1.0e-10,
+        "the body + fluid momentum residual {residual:e} must stay below 1e-10\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("release translation and rotation"),
+        "the body note must say the declared velocity releases the body:\n{notes}"
+    );
+}
+
+/// The 3D twin: a body that declares a velocity and no gravity must translate
+/// through the grid instead of being held.
+#[test]
+fn a_3d_body_with_a_declared_velocity_moves_without_gravity() {
+    let source = SETTLING_3D_SOURCE
+        .replace("vel: (0, 0, 0)<m/s>", "vel: (0.01, 0, 0)<m/s>")
+        .replace("gravity: (0, -9.81, 0)<m/s^2>,", "");
+    let fixture = TempPhys::new(&source);
+    let output = fixture.run_with(&["--backend", "cpu", "--grid", "20", "--steps", "20"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D moving run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    let centre = tuple3_after(&report, "body centre:")[0];
+    let velocity = tuple3_after(&report, "body velocity:")[0];
+    let residual = value_after(&report, "body + fluid momentum residual:");
+    assert!(
+        centre > 0.05,
+        "the body must move along +x from 0.05 m, got {centre} m\n{report}"
+    );
+    assert!(
+        velocity > 0.0,
+        "the body must keep an +x velocity, got {velocity} m/s\n{report}"
+    );
+    assert!(
+        !report.contains("(held;"),
+        "the body must not be reported as held:\n{report}"
+    );
+    assert!(
+        residual < 1.0e-10,
+        "the body + fluid momentum residual {residual:e} must stay below 1e-10\n{report}"
+    );
 }
 
 #[test]

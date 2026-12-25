@@ -1107,10 +1107,10 @@ pub fn execute_coupled_3d(
     device: &Device,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    if config.body_gravity == [0.0, 0.0, 0.0] {
-        execute_coupled_3d_held(config, step_cap, device, sink)
-    } else {
+    if config.body_released() {
         execute_coupled_3d_free(config, step_cap, device, sink)
+    } else {
+        execute_coupled_3d_held(config, step_cap, device, sink)
     }
 }
 

@@ -17,12 +17,12 @@
 //! `Grid3D`/`Region3D`, piecewise `HeatCapacity3D`, and `AdvectionDiffusion3D`
 //! with `CflControl3D`. A declared momentum law lifts the 3D path to
 //! [`IncompressibleFlow3D`] with Boussinesq buoyancy and Brinkman no-slip on
-//! the sphere; a body that declares `gravity` translates and rotates through
-//! the grid, while a body without gravity is held. Without a momentum law the
-//! run stays conduction only.
+//! the sphere; a body that declares `gravity`, `vel` or `omega` translates and
+//! rotates through the grid, while a body that declares none of them is held.
+//! Without a momentum law the run stays conduction only.
 //!
-//! Everything the numerical core does not integrate — interface tractions,
-//! rigid-body motion when no gravity is declared, and the
+//! Everything the numerical core does not integrate — declared interface
+//! tractions, rigid-body motion when the body is held, and the
 //! `refine`/`sleep`/`target` hints — is reported as an advisory note instead of
 //! being silently replaced by a default.
 //! Declarations outside the supported subset fail with
@@ -77,7 +77,7 @@ const FLOW_BODY_CELLS_3D_ACROSS: f64 = 4.0;
 /// of `examples/hot_sphere_3d.phys` takes about half a minute for two steps in
 /// a debug build, so a default grid above the budget stays on the
 /// conduction-only path with a note. An explicit `--grid` overrides the
-/// budget for a gravity-released body, and above the device threshold the
+/// budget for a released body, and above the device threshold the
 /// coupled run uses the device projection instead of the host solve.
 const FLOW_3D_CELL_BUDGET: usize = 64_000;
 
@@ -417,6 +417,16 @@ pub struct FlowThermalConfig {
     pub notes: Vec<String>,
 }
 
+impl FlowThermalConfig {
+    /// Whether the body is released rather than held: gravity or a declared
+    /// initial velocity/angular velocity integrates its motion.
+    pub fn body_released(&self) -> bool {
+        self.body_gravity != [0.0, 0.0]
+            || self.body_velocity != [0.0, 0.0]
+            || self.body_angular_velocity != 0.0
+    }
+}
+
 /// Incompressible momentum on an open two-dimensional channel.
 ///
 /// A body-less momentum module whose domain declares `inflow` lowers here:
@@ -451,9 +461,9 @@ pub struct ChannelConfig {
 /// buoyancy reading the temperature field and a Brinkman penalty on the
 /// `Sphere3D`; the energy law is the piecewise 3D advection–diffusion model the
 /// conduction path integrates, advected by the projected velocity. A body that
-/// declares `gravity` is released, translating and rotating through the grid
-/// with its region re-rasterised each step; a body without `gravity` is held at
-/// its initial position.
+/// declares `gravity`, `vel` or `omega` is released, translating and rotating
+/// through the grid with its region re-rasterised each step; a body that
+/// declares none of them is held at its initial position.
 ///
 /// [`IncompressibleFlow3D`]: physis_discir::flow3d::IncompressibleFlow3D
 #[derive(Debug)]
@@ -502,6 +512,16 @@ pub struct FlowThermal3DConfig {
     pub mass: f64,
     /// Properties accepted but not integrated by the reference solver.
     pub notes: Vec<String>,
+}
+
+impl FlowThermal3DConfig {
+    /// Whether the body is released rather than held: gravity or a declared
+    /// initial velocity/angular velocity integrates its motion.
+    pub fn body_released(&self) -> bool {
+        self.body_gravity != [0.0; 3]
+            || self.body_velocity != [0.0; 3]
+            || self.body_angular_velocity != [0.0; 3]
+    }
 }
 
 /// One species' concentration field on the reaction grid.
@@ -1815,13 +1835,18 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
              integrated; the body stays at its initial position",
             body.name
         )]
+    } else if !body_shape.released() {
+        vec![format!(
+            "body `{}`: no gravity, velocity or angular velocity is declared, so the body is \
+             held at its initial position and the interface traction does not move it",
+            body.name
+        )]
     } else if body_shape.gravity == [0.0, 0.0] {
         vec![format!(
-            "body `{}`: no gravity is declared, so translation is held at the initial position \
-             and the declared velocity is not applied; free translation is integrated when the \
-             body declares `gravity`, while rotation about the centre is integrated from the \
-             interface torque (initial omega = {} rad/s)",
-            body.name, body_shape.angular_velocity
+            "body `{}`: no gravity is declared, so the declared initial velocity {:?} m/s and \
+             angular velocity {} rad/s release translation and rotation through the grid, \
+             integrated from the immersed-interface traction",
+            body.name, body_shape.velocity, body_shape.angular_velocity
         )]
     } else {
         vec![format!(
@@ -1836,6 +1861,8 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
              density and the displaced fluid density",
             body.name, body_shape.gravity
         ));
+    }
+    if coupled && body_shape.released() {
         notes.push(format!(
             "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
              comes to rest on the floor instead of leaving the domain",
@@ -1967,10 +1994,15 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     if coupled {
+        let motion = if body_shape.released() {
+            "driving the body's translation and rotation"
+        } else {
+            "though the body is held because neither gravity nor a velocity is declared"
+        };
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
              the interface traction is integrated from the Brinkman penalization force and torque, \
-             driving the body's translation and rotation",
+             {motion}",
             couple.name
         ));
     } else {
@@ -2263,24 +2295,30 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
 
     let grid = choose_grid3d(domain, &geometry, &body_shape, cells, coupled)?;
     // The 64,000-cell budget guards the default host-coupled 3D solve. An
-    // explicit `--grid` is a request for that resolution for a gravity-released
-    // body, which can use the device projection above the threshold; a held
-    // body above the budget stays on the conduction-only path.
+    // explicit `--grid` is a request for that resolution for a released body,
+    // which can use the device projection above the threshold; a held body
+    // above the budget stays on the conduction-only path.
     let coupled = coupled
         && (grid.nx() * grid.ny() * grid.nz() <= FLOW_3D_CELL_BUDGET
-            || (cells.is_some() && body_shape.gravity != [0.0, 0.0, 0.0]));
+            || (cells.is_some() && body_shape.released()));
     if !coupled {
         notes.push(format!(
             "body `{}`: rigid-body motion (translation/rotation through the grid) is not \
              integrated; the body stays at its initial position",
             body.name
         ));
+    } else if !body_shape.released() {
+        notes.push(format!(
+            "body `{}`: no gravity, velocity or angular velocity is declared, so the body is \
+             held at its initial position and the interface traction does not move it",
+            body.name
+        ));
     } else if body_shape.gravity == [0.0, 0.0, 0.0] {
         notes.push(format!(
-            "body `{}`: no gravity is declared, so the body is held at its initial position; \
-             free translation and rotation are integrated when the body declares `gravity` \
-             (initial omega = {:?} rad/s)",
-            body.name, body_shape.angular_velocity
+            "body `{}`: no gravity is declared, so the declared initial velocity {:?} m/s and \
+             angular velocity {:?} rad/s release translation and rotation through the grid, \
+             integrated from the immersed-interface traction",
+            body.name, body_shape.velocity, body_shape.angular_velocity
         ));
     } else {
         notes.push(format!(
@@ -2293,6 +2331,8 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
              density and the displaced fluid density",
             body.name, body_shape.gravity
         ));
+    }
+    if coupled && body_shape.released() {
         notes.push(format!(
             "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
              comes to rest on the floor instead of leaving the domain",
@@ -2423,10 +2463,10 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     if coupled {
-        let motion = if body_shape.gravity == [0.0, 0.0, 0.0] {
-            "the body is held because no gravity is declared"
-        } else {
+        let motion = if body_shape.released() {
             "body motion and rotation are integrated from the immersed-interface traction"
+        } else {
+            "the body is held because neither gravity nor a velocity is declared"
         };
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
@@ -4132,6 +4172,14 @@ struct BodyGeometry {
     gravity: [f64; 2],
 }
 
+impl BodyGeometry {
+    /// Whether gravity or a declared initial velocity/angular velocity
+    /// releases the body rather than holding it.
+    fn released(&self) -> bool {
+        self.gravity != [0.0, 0.0] || self.velocity != [0.0, 0.0] || self.angular_velocity != 0.0
+    }
+}
+
 fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
     if body.ty.name != "RigidBody" {
         return Err(LowerError::new(
@@ -4243,6 +4291,14 @@ struct BodyGeometry3D {
     velocity: [f64; 3],
     angular_velocity: [f64; 3],
     gravity: [f64; 3],
+}
+
+impl BodyGeometry3D {
+    /// Whether gravity or a declared initial velocity/angular velocity
+    /// releases the body rather than holding it.
+    fn released(&self) -> bool {
+        self.gravity != [0.0; 3] || self.velocity != [0.0; 3] || self.angular_velocity != [0.0; 3]
+    }
 }
 
 fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {

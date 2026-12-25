@@ -143,8 +143,9 @@ Both paths accept the same declarations:
 
 - exactly one `Volume2D` domain with `box` and `adaptive` attributes and no
   `embedded_in`;
-- exactly one `RigidBody<Material>` with a `Circle2D` shape and a `pos`; `vel`
-  and `omega` are parsed and ignored (`lower.rs:1869`);
+- exactly one `RigidBody<Material>` with a `Circle2D` shape and a `pos`; in the
+  coupled path `vel`, `omega` and `gravity` release the body (a body that
+  declares none of them is held);
 - `Scalar<K> @Cell` temperature fields, one on the fluid domain and one on the
   body;
 - exactly one energy law per phase; with a momentum law present the fluid
@@ -194,8 +195,9 @@ turns the momentum law and velocity field into notes and stays conduction-only;
 an explicit `--grid` runs the coupled solve. The 3D coupled path has the same
 operator split as 2D, a multigrid-preconditioned CG projection, and a
 `Flow3DBody` that applies Boussinesq buoyancy, Brinkman no-slip and interface
-traction/torque: a body that declares `gravity` translates and rotates through
-the grid, while a body without gravity is held. Above 32,768 cells the coupled
+traction/torque: a body that declares `gravity`, `vel` or `omega` translates
+and rotates through the grid, while a body that declares none of them is held.
+Above 32,768 cells the coupled
 path puts the projection and the staggered advection–diffusion thermal step on
 the device (see ADR 0006).
 The `Sphere3D` becomes a `Region3D` mask.
@@ -374,8 +376,9 @@ normal speed on inlet faces, extrapolates the outlet, and balances the outlet
 flux after projection (`balance_outflow_flux`), so an open channel conserves
 volume. A `Flow3DBody` adds the body's rigid-body
 degrees of freedom, re-rasterises the `Region3D` each step, and reports the
-body centre, velocity, torque, angular velocity and distance; a body without
-`gravity` is held, a body that declares `gravity` translates and rotates. The
+body centre, velocity, torque, angular velocity and distance; a body that
+declares `gravity`, `vel` or `omega` is released, while a body that declares
+none of them is held. The
 lid-driven cavity at Re = 100 is the 2D flow benchmark
 (`crates/physis-discir/tests/flow_cavity.rs`): on a 32×32 grid it reaches
 steady state in 1924 steps with a maximum u-profile error of 0.00410 against
@@ -777,7 +780,8 @@ solves from 512 iterations to 16 (ADR 0006). Between the projection and
 transport the projected 3D velocity stays device-resident
 (`projection3d_resident`), so the thermal step reads the corrected faces with
 no host velocity round trip. Below 32,768 cells the 3D coupled run stays on the
-host with a note. A gravity-declared body moves through `Flow3DBody`.
+host with a note. A released body (declared `gravity`, `vel` or `omega`) moves
+through `Flow3DBody`.
 
 `execute_reaction` handles `Config::Reaction`: each step is one double-single
 pointwise dispatch from `physis_gpu::ReactionSolver` that combines the explicit
@@ -1103,7 +1107,7 @@ runs the coupled solve.
 
 | Gap | What exists | Where the gap lives | How verified |
 | --- | --- | --- | --- |
-| General interface traction and held-body motion | `vel`/`omega` are parsed; a gravity-declared 2D body moves through `RigidBody2D` (translation and interface torque) and a gravity-declared 3D body through `Flow3DBody` (translation and rotation) | A body without `gravity` is held at its initial position; in 2D its declared velocity is not applied but rotation about the centre is integrated from the interface torque with the declared initial omega, while in 3D the body stays held with zero angular velocity. The couple lowers temperature continuity via piecewise material properties, with interface traction coming from the Brinkman penalty rather than a declared traction | The body note states whether motion is integrated; `acceptance.rs::a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
+| General interface traction and held-body motion | `vel`/`omega`/`gravity` release a body in the coupled 2D (`RigidBody2D`, translation and interface torque) and 3D (`Flow3DBody`, translation and rotation) paths; a body that declares none of them is held at its initial position | Declared interface traction is still not wired: the couple lowers temperature continuity via piecewise material properties and the interface traction comes from the Brinkman penalty rather than a declared `traction`/force term | The body note states whether motion is integrated; `acceptance.rs::a_body_with_a_declared_velocity_moves_without_gravity`, `a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
 | Tiled and adaptive execution on the GPU | `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` run the brick schedules on the CPU; the CLI wires both 2D and 3D conduction lowerings to `--tiles` and `--amr` | A `--backend gpu` request with either flag prints a note and steps on the CPU; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `acceptance.rs::tiled_3d_conduction_matches_the_dense_drift_and_reports_the_decomposition`, `amr_3d_conduction_run_reports_splits_merges_and_conservation`; a `--tiles 4 4 --backend gpu` run prints the CPU note |
 | MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, 3D material validation, and two-way coupling to a 3D incompressible flow; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity or scalar damage from body properties, and couples an elastic body to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | Fluid coupling is accepted on an elastic `SoftBody` only, and J2 plasticity and scalar damage cannot both be declared on one body | `rg -n "only supported for an elastic" crates/physis-cli/src/lower.rs`; `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` tests |
 | Learned surrogate outside the 2D diffusion and periodic-advection regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes (CLI), plus the 3D periodic operator/regime/runtime; a `surrogate` clause is accepted and runs a 2D learned step when the problem is inside a regime | The CLI 3D, coupled and reaction solves report a note and fall back to the FVM reference, as do 2D solves on a non-unit grid, with non-uniform diffusivity/capacity or with a velocity outside the trained speed band; the 3D periodic operator is crate-level | `simulate::plan_surrogate_thermal`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`; `acceptance.rs::surrogate_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` tests |
@@ -1287,7 +1291,7 @@ steps: 32
 simulated seconds: 5.0
 max CFL: 0.002104305043878675
 pressure CG iterations per step: mean 9.84375, max 11
-body centre: (1.0, 1.0, 1.8) m (held; declare `gravity` to release translation and rotation)
+body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
@@ -1344,8 +1348,8 @@ The coupled run on the CPU:
 <!-- architecture-flow-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-note: body `Sphere`: no gravity is declared, so translation is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity`, while rotation about the centre is integrated from the interface torque (initial omega = 0 rad/s)
-note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, driving the body's translation and rotation
+note: body `Sphere`: no gravity, velocity or angular velocity is declared, so the body is held at its initial position and the interface traction does not move it
+note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, though the body is held because neither gravity nor a velocity is declared
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint

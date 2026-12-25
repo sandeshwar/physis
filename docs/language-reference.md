@@ -1016,20 +1016,20 @@ cover.
   slope limiter): it is second order on smooth monotone fields and falls back
   to first-order upwind across the immersed-body temperature jump, so the
   advected temperature stays inside the known range. A body that
-  declares `gravity: (…)` releases its translation: the net weight and the
-  momentum the Brinkman penalty removes from the fluid move it, the body region
-  is re-rasterised each step, and its position, velocity, force, torque and
-  distance are reported. A body without `gravity` keeps its initial translation
-  (and in 3D stays held); rotation about the centre is integrated from the
-  interface torque with the declared initial omega. Without a momentum law the
-  run is conduction-only with a fixed initial velocity. A `Volume3D` domain
-  instead takes the 3D path: one `Volume3D` box, one `Sphere3D` rigid body, the
-  same fluid/solid thermal laws and couple, on a cell-centred `Grid3D`. A
-  momentum law lowers to the 3D coupled flow path; the default grid above the
-  coupled solver's 64,000-cell budget (including the 80³ example) stays
-  conduction-only, while an explicit `--grid` runs the coupled solve. A body
-  that declares `gravity` translates and rotates through the grid; a body
-  without gravity is held. The 3D coupled path puts the projection and thermal
+  declares `gravity: (…)`, `vel` or `omega` is released: the net weight, the
+  declared initial velocity/angular velocity and the momentum the Brinkman
+  penalty removes from the fluid move it, the body region is re-rasterised each
+  step, and its position, velocity, force, torque and distance are reported. A
+  body that declares none of them is held at its initial position. Without a
+  momentum law the run is conduction-only with a fixed initial velocity. A
+  `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
+  `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
+  cell-centred `Grid3D`. A momentum law lowers to the 3D coupled flow path; the
+  default grid above the coupled solver's 64,000-cell budget (including the 80³
+  example) stays conduction-only, while an explicit `--grid` runs the coupled
+  solve. A body that declares `gravity`, `vel` or `omega` translates and
+  rotates through the grid; a body that declares none of them is held. The
+  coupled path puts the projection and thermal
   diffusion on the device at 32,768 cells or more and keeps them on the host
   below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells

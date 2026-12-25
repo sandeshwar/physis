@@ -234,6 +234,12 @@ impl RigidBody3D {
         self.gravity != [0.0; 3]
     }
 
+    /// Whether the body is released rather than held: a declared gravity or
+    /// initial velocity/angular velocity integrates its motion.
+    pub fn released(&self) -> bool {
+        self.gravity_active() || self.velocity != [0.0; 3] || self.angular_velocity != [0.0; 3]
+    }
+
     /// Translational added mass, kg: four times the displaced fluid's discrete
     /// mass, mirroring the 2D coupling.
     pub fn added_mass(&self, fluid_density: f64, region: &Region3D, grid: &Grid3D) -> f64 {
