@@ -565,8 +565,10 @@ an `adaptive` range, and rejects every other `domain` attribute or
 
 ```text
 material-decl    = "material" ident "{" material-entries "}" ;
-material-entries = { ( binding | phase-decl ) [ "," | ";" ] } ;
-phase-decl       = "phase" ident "{" bindings "}" ;
+material-entries = { ( binding | phase-decl | constitutive-decl ) [ "," | ";" ] } ;
+phase-decl       = "phase" ident "{" phase-entries "}" ;
+phase-entries    = { ( binding | constitutive-decl ) [ "," | ";" ] } ;
+constitutive-decl = "constitutive" ident "=" expression ;
 bindings         = { binding [ "," | ";" ] } ;
 binding          = ident ":" expression ;
 ```
@@ -607,9 +609,25 @@ material Water { rho0 998.0<kg/m³> }
 diag/material.phys:1:23: error: expected `:`
 ```
 
-There are no constitutive-equation blocks in the AST yet; a material is a name,
-a list of bindings, and optional phase blocks. The blueprint's constitutive
-phase curves are not represented.
+A `constitutive` declaration states a constitutive relation for one target
+binding of the material or phase:
+
+```phys
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>,
+    k0: 45.0<W/(m*K)>, T_ref: 293.15<K>,
+    constitutive k = k0 * (1.0 - 0.001<1/K> * (T - T_ref))
+}
+```
+
+The checker types the right-hand side with the dimensions of the known
+material properties and the material's bindings (a phase also sees the
+material's flat bindings), then compares it with the target binding's
+dimension. A relation whose dimension disagrees with its target is rejected.
+Identifiers the checker cannot type, such as the field `T`, leave the
+dependent subexpression untyped, as elsewhere in the checker. A `constitutive`
+declaration is a relation, not a replacement for the binding's value: the
+binding remains the value that laws read (`m.k`).
 
 ### `species`
 
@@ -1128,10 +1146,11 @@ cover.
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
-- **Material and species semantics.** Materials carry flat bindings and
-  optional `phase` blocks whose known bindings are type-checked, with duplicate
-  phase names and undeclared phase references rejected; constitutive equations
-  are not represented yet. Species gain atom and charge data only from a
+- **Material and species semantics.** Materials carry flat bindings, optional
+  `phase` blocks whose known bindings are type-checked, with duplicate phase
+  names and undeclared phase references rejected, and `constitutive` equations
+  that are dimension-checked against their target binding but are not yet
+  evaluated or lowered. Species gain atom and charge data only from a
   `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
   `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other

@@ -264,6 +264,16 @@ pub enum DiagnosticKind {
         /// The phase name as written.
         phase: String,
     },
+    /// A constitutive equation's expression has the wrong dimension for its
+    /// target binding.
+    ConstitutiveDimension {
+        /// The target binding named by the equation.
+        target: String,
+        /// The dimension the target binding carries.
+        expected: Dimension,
+        /// The dimension found on the right-hand side.
+        found: Dimension,
+    },
     /// A reaction's `rate` names a rate law the checker does not know.
     UnknownRateLaw {
         /// The rate-law name as written.

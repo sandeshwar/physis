@@ -5,9 +5,10 @@
 //! the same text.
 
 use crate::ast::{
-    Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Frame, Function, Item, Law, Material, Member, Phase, Population,
-    Reaction, Solve, SolveClause, Species, Stmt, StoichTerm, StringPart, TypeRef, UnaryOp,
+    Argument, AssignOp, Attribute, BinOp, Binding, Body, Constitutive, Couple, Dimension, Domain,
+    DomainSet, Expr, Field, FieldType, Frame, Function, Item, Law, Material, Member, Phase,
+    Population, Reaction, Solve, SolveClause, Species, Stmt, StoichTerm, StringPart, TypeRef,
+    UnaryOp,
 };
 
 const INDENT: &str = "    ";
@@ -83,6 +84,7 @@ fn format_material(out: &mut String, material: &Material) {
     out.push_str(&material.name);
     out.push_str(" {\n");
     format_bindings(out, &material.entries);
+    format_constitutive_at(out, &material.constitutive, 1);
     for phase in &material.phases {
         format_phase(out, phase);
     }
@@ -95,8 +97,22 @@ fn format_phase(out: &mut String, phase: &Phase) {
     out.push_str(&phase.name);
     out.push_str(" {\n");
     format_bindings_at(out, &phase.entries, 2);
+    format_constitutive_at(out, &phase.constitutive, 2);
     out.push_str(INDENT);
     out.push_str("}\n");
+}
+
+fn format_constitutive_at(out: &mut String, equations: &[Constitutive], depth: usize) {
+    for equation in equations {
+        for _ in 0..depth {
+            out.push_str(INDENT);
+        }
+        out.push_str("constitutive ");
+        out.push_str(&equation.target);
+        out.push_str(" = ");
+        write_expr(out, &equation.value, 0);
+        out.push('\n');
+    }
 }
 
 fn format_bindings(out: &mut String, entries: &[Binding]) {

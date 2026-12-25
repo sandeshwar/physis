@@ -134,6 +134,57 @@ material Water {
 }
 
 #[test]
+fn constitutive_equations_are_typed_against_their_targets() {
+    let valid = "\
+material Steel {
+    rho0: 7850.0<kg/m³>,
+    k0: 45.0<W/(m*K)>,
+    T_ref: 293.15<K>,
+    k: 45.0<W/(m*K)>,
+    constitutive k = k0 * (1.0 + 0.001<1/K> * (T - T_ref))
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        cp0: 490.0<J/(kg*K)>,
+        constitutive cp = cp0 * (T / T_ref)
+    }
+}
+";
+    assert_eq!(diagnostics(valid), Vec::new());
+
+    let mismatch = "\
+material Steel {
+    k: 45.0<W/(m*K)>,
+    constitutive k = 1.0<Pa*s>
+}
+";
+    let found = diagnostics(mismatch);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::ConstitutiveDimension { target, .. } if target == "k"
+        )),
+        "{found:#?}"
+    );
+
+    let phase_mismatch = "\
+material Steel {
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        constitutive cp = 490.0<K>
+    }
+}
+";
+    let found = diagnostics(phase_mismatch);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::ConstitutiveDimension { target, .. } if target == "cp"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn a_phase_must_be_declared_to_be_referenced() {
     let valid = "\
 domain Tank : Volume3D<m>

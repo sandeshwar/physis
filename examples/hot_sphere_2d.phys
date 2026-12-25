@@ -2,8 +2,10 @@
 domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2mm..5cm]
 
 material Water {
-    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
-    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>
+    rho0: 998.0<kg/m³>, rho: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>,
+    cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>,
+    T_ref: 293.15<K>,
+    constitutive rho = rho0 * (1.0 - beta * (T - T_ref))
 }
 
 material Steel {

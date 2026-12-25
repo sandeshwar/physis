@@ -9,9 +9,11 @@
 //! carried into lowering. Unknown attribute and binding names stay
 //! uninterpreted so the language keeps its extensible declaration form.
 
+use std::collections::BTreeMap;
+
 use physis_core::{Base, Dimension, Rational, parse_unit};
 use physis_syntax::ast::{
-    Argument, BinOp, Binding, Domain, Expr, Material, Reaction, Species, UnaryOp,
+    Argument, BinOp, Binding, Constitutive, Domain, Expr, Material, Reaction, Species, UnaryOp,
 };
 
 use crate::check::world::error;
@@ -112,6 +114,13 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
 /// Checks that the known bindings of a material match their dimensions.
 pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
     let mut diagnostics = check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS);
+    let material_dimensions = binding_dimensions(&material.entries);
+    diagnostics.extend(check_constitutive(
+        &material.name,
+        None,
+        &material_dimensions,
+        &material.constitutive,
+    ));
     let mut seen = std::collections::BTreeSet::new();
     for phase in &material.phases {
         if !seen.insert(phase.name.as_str()) {
@@ -132,6 +141,78 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
             &phase.entries,
             MATERIAL_BINDINGS,
         ));
+        let mut phase_dimensions = material_dimensions.clone();
+        phase_dimensions.extend(binding_dimensions(&phase.entries));
+        diagnostics.extend(check_constitutive(
+            &material.name,
+            Some(&phase.name),
+            &phase_dimensions,
+            &phase.constitutive,
+        ));
+    }
+    diagnostics
+}
+
+/// The dimensions the checker knows for a material's bindings: the known
+/// material properties plus any binding whose expression is typeable.
+fn binding_dimensions(entries: &[Binding]) -> BTreeMap<String, Dimension> {
+    let mut dimensions = known_material_dimensions();
+    for binding in entries {
+        if let Ok(Some(dimension)) = expression_dimension(&binding.value) {
+            dimensions.insert(binding.name.clone(), dimension);
+        }
+    }
+    dimensions
+}
+
+fn known_material_dimensions() -> BTreeMap<String, Dimension> {
+    MATERIAL_BINDINGS
+        .iter()
+        .filter_map(|spec| {
+            let unit = parse_unit(spec.unit).ok()?;
+            Some((spec.name.to_string(), *unit.dimension()))
+        })
+        .collect()
+}
+
+/// Checks each constitutive equation's right-hand side against its target's
+/// dimension. A target with no known dimension, or a right-hand side that
+/// depends on untyped names, is left uninterpreted.
+fn check_constitutive(
+    declaration: &str,
+    phase: Option<&str>,
+    dimensions: &BTreeMap<String, Dimension>,
+    equations: &[Constitutive],
+) -> Vec<CheckDiagnostic> {
+    let context = phase
+        .map(|phase| format!(" in phase `{phase}`"))
+        .unwrap_or_default();
+    let mut diagnostics = Vec::new();
+    for equation in equations {
+        let Some(expected) = dimensions.get(&equation.target).copied() else {
+            continue;
+        };
+        match expression_dimension_with(&equation.value, dimensions) {
+            Ok(Some(found)) if found != expected => diagnostics.push(error(
+                declaration,
+                DiagnosticKind::ConstitutiveDimension {
+                    target: equation.target.clone(),
+                    expected,
+                    found,
+                },
+                format!(
+                    "constitutive equation for `{}`{context} has dimension `{found}` but its target requires `{expected}`",
+                    equation.target
+                ),
+            )),
+            Ok(_) => {}
+            Err(problem) => report_value_error(
+                declaration,
+                &format!("constitutive equation for `{}`{context}", equation.target),
+                problem,
+                &mut diagnostics,
+            ),
+        }
     }
     diagnostics
 }
@@ -687,6 +768,15 @@ fn attribute_error(domain: &Domain, attribute: &str, detail: impl Into<String>) 
 /// The dimension of a scalar value expression, or `None` when it depends on a
 /// name the checker does not type.
 fn expression_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
+    expression_dimension_with(expr, &BTreeMap::new())
+}
+
+/// The dimension of a scalar value expression, resolving identifiers from
+/// `dimensions` when their dimensions are known.
+fn expression_dimension_with(
+    expr: &Expr,
+    dimensions: &BTreeMap<String, Dimension>,
+) -> Result<Option<Dimension>, ValueError> {
     match expr {
         Expr::Number(_) => Ok(Some(Dimension::dimensionless())),
         Expr::Quantity { value, unit } => {
@@ -702,22 +792,28 @@ fn expression_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
         Expr::Unary {
             op: UnaryOp::Neg | UnaryOp::Pos,
             expr,
-        } => expression_dimension(expr),
+        } => expression_dimension_with(expr, dimensions),
         Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
         Expr::String(_) | Expr::InterpolatedString(_) => Err(ValueError::Shape(
             "must be a quantity, not a string".to_string(),
         )),
-        Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
-        Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } => Ok(None),
+        Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs, dimensions),
+        Expr::Ident(name) => Ok(dimensions.get(name).copied()),
+        Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } => Ok(None),
         _ => Ok(None),
     }
 }
 
-fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimension>, ValueError> {
+fn binary_dimension(
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    dimensions: &BTreeMap<String, Dimension>,
+) -> Result<Option<Dimension>, ValueError> {
     match op {
         BinOp::Add | BinOp::Sub => {
-            let left = expression_dimension(lhs)?;
-            let right = expression_dimension(rhs)?;
+            let left = expression_dimension_with(lhs, dimensions)?;
+            let right = expression_dimension_with(rhs, dimensions)?;
             match (left, right) {
                 (Some(left), Some(right)) if left != right => Err(ValueError::Dimensional(
                     format!("cannot combine `{left}` and `{right}`"),
@@ -727,12 +823,12 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             }
         }
         BinOp::Mul | BinOp::Div | BinOp::Pow => {
-            let Some(left) = expression_dimension(lhs)? else {
+            let Some(left) = expression_dimension_with(lhs, dimensions)? else {
                 return Ok(None);
             };
             let dimension = match op {
                 BinOp::Mul | BinOp::Div => {
-                    let Some(right) = expression_dimension(rhs)? else {
+                    let Some(right) = expression_dimension_with(rhs, dimensions)? else {
                         return Ok(None);
                     };
                     if op == BinOp::Mul {
@@ -754,8 +850,8 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             "must be a scalar value, not a range".to_string(),
         )),
         BinOp::Mod => {
-            let left = expression_dimension(lhs)?;
-            let right = expression_dimension(rhs)?;
+            let left = expression_dimension_with(lhs, dimensions)?;
+            let right = expression_dimension_with(rhs, dimensions)?;
             match (left, right) {
                 (Some(left), Some(right))
                     if left.is_dimensionless() && right.is_dimensionless() =>
