@@ -290,7 +290,7 @@ runs are rejected with status `2` and a message naming the lowering.
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
 solve). The precise list, with the commands used to verify it, is in
-[Runtime limits](docs/language-reference.md#runtime-limits). Semantic
+[Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
 diagnostics also name a declaration rather than a source span because the AST
 does not retain spans.
 
