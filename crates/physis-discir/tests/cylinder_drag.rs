@@ -1,12 +1,13 @@
-//! Flow past a circular cylinder at Re = 100 and Re = 200 in a plane channel
-//! with a parabolic (Poiseuille) inlet and a zero-gradient outlet.
+//! Flow past a circular cylinder at Re = 40, Re = 100 and Re = 200 in a plane
+//! channel with a parabolic (Poiseuille) inlet and a zero-gradient outlet.
 //!
 //! The geometry is the Schäfer & Turek (1996) channel: `2.2 × 0.41` with a
 //! `D = 0.1` cylinder centred at `(0.2, 0.2)`, no-slip channel walls at
-//! `y = 0` and `y = 0.41`, and `U = 1`, so `ν = U D / Re` is `0.001` at
-//! `Re = 100` and `0.0005` at `Re = 200` and the blockage ratio is
-//! `D/H ≈ 0.244`. The cylinder is a Brinkman penalized region; the drag and
-//! lift forces are the reactions to the momentum the fluid loses to the body,
+//! `y = 0` and `y = 0.41`, and `U = 1`, so `ν = U D / Re` is `0.0025` at
+//! `Re = 40`, `0.001` at `Re = 100` and `0.0005` at `Re = 200` and the
+//! blockage ratio is `D/H ≈ 0.244`. The cylinder is a Brinkman penalized
+//! region; the drag and lift forces are the reactions to the momentum the
+//! fluid loses to the body,
 //!
 //! ```text
 //! F = -(drag_impulse + body_pressure_impulse) / dt,
@@ -22,6 +23,8 @@
 //!   (DFG 2D-2): channel `2.2 × 0.41`, `D = 0.1`, parabolic inlet with mean
 //!   `U = 1`, `Re = 100`. Published results: `c_D,max` 3.22–3.24 and `St`
 //!   0.295–0.305.
+//! * Unconfined 2D cylinder at `Re = 40` is steady (Tritton 1959; Fornberg
+//!   1985): `c_D ≈ 1.5–1.6` and no vortex shedding.
 //! * Unconfined 2D cylinder at `Re = 100` (Williamson 1996; Norberg 2003):
 //!   `c_D ≈ 1.34` and `St ≈ 0.165`; at `Re = 200`, `c_D ≈ 1.30` and
 //!   `St ≈ 0.20`.
@@ -49,6 +52,7 @@ const CHANNEL_HEIGHT: f64 = 0.41;
 const DIAMETER: f64 = 0.1;
 const CENTRE: [f64; 2] = [0.2, 0.2];
 const INFLOW: f64 = 1.0;
+const VISCOSITY_RE40: f64 = 2.5e-3;
 const VISCOSITY: f64 = 1.0e-3;
 const VISCOSITY_RE200: f64 = 5.0e-4;
 const PENALTY_TIME: f64 = 1.0e-4;
@@ -59,6 +63,8 @@ const PRESSURE_TOLERANCE: f64 = 1.0e-8;
 /// DFG 2D-2, parabolic inlet).
 const LITERATURE_CONFINED_CD: f64 = 3.22;
 const LITERATURE_CONFINED_ST: f64 = 0.30;
+/// Unconfined `Re = 40` steady cylinder (Tritton 1959; Fornberg 1985).
+const LITERATURE_UNCONFINED_CD_RE40: f64 = 1.55;
 /// Unconfined `Re = 100` cylinder (Williamson 1996; Norberg 2003).
 const LITERATURE_UNCONFINED_CD: f64 = 1.34;
 const LITERATURE_UNCONFINED_ST: f64 = 0.165;
@@ -66,6 +72,80 @@ const LITERATURE_UNCONFINED_ST: f64 = 0.165;
 /// vortex street is stronger and the Strouhal number approaches 0.20.
 const LITERATURE_UNCONFINED_CD_RE200: f64 = 1.30;
 const LITERATURE_UNCONFINED_ST_RE200: f64 = 0.20;
+
+struct SteadyCylinderReport {
+    cells_per_diameter: f64,
+    cd: f64,
+    cd_viscous: f64,
+    cd_pressure: f64,
+    cd_drift: f64,
+    cl_steady: f64,
+    cl_oscillation_early: f64,
+    cl_oscillation_late: f64,
+    max_divergence: f64,
+    mean_pressure_iterations: f64,
+}
+
+fn run_steady(nx: usize, ny: usize, viscosity: f64, duration: f64) -> SteadyCylinderReport {
+    let grid = Grid2D::new(0.0, 0.0, CHANNEL_LENGTH, CHANNEL_HEIGHT, nx, ny).unwrap();
+    let body = Region::disk(&grid, CENTRE, DIAMETER / 2.0);
+    let config = FlowConfig::new(viscosity)
+        .with_bounds(FlowBounds::inflow_outflow())
+        .with_inflow_velocity(INFLOW)
+        .with_brinkman(Brinkman::new(PENALTY_TIME))
+        .with_pressure_tolerance(PRESSURE_TOLERANCE);
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    flow.set_velocity_fn(|_, _| [INFLOW, 0.0]);
+
+    let cfl = CflControl::new(MAX_COURANT);
+    let scale = 0.5 * INFLOW * INFLOW * DIAMETER;
+    let mut cd = Vec::new();
+    let mut cd_viscous = Vec::new();
+    let mut cd_pressure = Vec::new();
+    let mut cl = Vec::new();
+    let mut total_iterations = 0usize;
+    let mut worst_divergence: f64 = 0.0;
+    // Step at the CFL limit rather than truncating the final step to the
+    // remaining budget: a tiny trailing `dt` amplifies the force estimate.
+    while flow.time() < duration {
+        let step = flow.step(&cfl, duration, None, Some(&body)).unwrap();
+        total_iterations += step.pressure_iterations;
+        worst_divergence = worst_divergence.max(step.max_divergence);
+        let viscous = -step.impulse.drag[0] / step.dt / scale;
+        let pressure = -step.body_pressure_impulse[0] / step.dt / scale;
+        let lift = -(step.impulse.drag[1] + step.body_pressure_impulse[1]) / step.dt / scale;
+        cd_viscous.push(viscous);
+        cd_pressure.push(pressure);
+        cd.push(viscous + pressure);
+        cl.push(lift);
+    }
+
+    let n = cd.len();
+    let quarter = (n / 4).max(1);
+    let mean = |series: &[f64]| series.iter().sum::<f64>() / series.len() as f64;
+    let cd_steady = mean(&cd[n - quarter..]);
+    let cd_previous = mean(&cd[n - 2 * quarter..n - quarter]);
+    let cl_steady = mean(&cl[n - quarter..]);
+    let oscillation = |series: &[f64]| {
+        series
+            .iter()
+            .map(|value| (value - cl_steady).abs())
+            .fold(0.0, f64::max)
+    };
+
+    SteadyCylinderReport {
+        cells_per_diameter: DIAMETER / grid.dx(),
+        cd: cd_steady,
+        cd_viscous: mean(&cd_viscous[n - quarter..]),
+        cd_pressure: mean(&cd_pressure[n - quarter..]),
+        cd_drift: (cd_steady - cd_previous).abs(),
+        cl_steady,
+        cl_oscillation_early: oscillation(&cl[..quarter]),
+        cl_oscillation_late: oscillation(&cl[n - quarter..]),
+        max_divergence: worst_divergence,
+        mean_pressure_iterations: total_iterations as f64 / n as f64,
+    }
+}
 
 struct CylinderReport {
     cells_per_diameter: f64,
@@ -180,6 +260,71 @@ fn upward_crossings(time: &[f64], signal: &[f64], level: f64) -> Vec<f64> {
 fn parabolic_inlet(y: f64, mean: f64) -> f64 {
     let normalized = y / CHANNEL_HEIGHT;
     6.0 * mean * normalized * (1.0 - normalized)
+}
+
+#[test]
+fn cylinder_at_re_40_has_steady_wake() {
+    let report = run_steady(132, 25, VISCOSITY_RE40, 6.0);
+    println!(
+        "cylinder Re=40, {:.1} cells/D:\n  \
+         Cd = {:.4} (pressure {:.4}, viscous {:.4}), drift {:.2e}\n  \
+         Cl steady {:.4}, oscillation early {:.4} -> late {:.2e}\n  \
+         max |div v| = {:.2e}, mean CG = {:.1}",
+        report.cells_per_diameter,
+        report.cd,
+        report.cd_pressure,
+        report.cd_viscous,
+        report.cd_drift,
+        report.cl_steady,
+        report.cl_oscillation_early,
+        report.cl_oscillation_late,
+        report.max_divergence,
+        report.mean_pressure_iterations,
+    );
+    println!(
+        "  literature: unconfined Re=40 (Tritton 1959; Fornberg 1985) Cd = {:.2}, steady wake; \
+         the confined uniform-inlet channel (D/H = {:.3}) raises drag",
+        LITERATURE_UNCONFINED_CD_RE40,
+        DIAMETER / CHANNEL_HEIGHT,
+    );
+
+    // Confinement (D/H ≈ 0.244) and the uniform inlet push the drag well above
+    // the unconfined 1.5–1.6 reference. A 6-cell/D grid limits the resolution.
+    assert!(
+        report.cd > LITERATURE_UNCONFINED_CD_RE40 * 1.5,
+        "Cd {:.4} is not above the unconfined value {LITERATURE_UNCONFINED_CD_RE40}",
+        report.cd
+    );
+    assert!(
+        (2.5..=4.0).contains(&report.cd),
+        "Cd {:.4} fell outside the resolution-limited band 2.5–4.0",
+        report.cd
+    );
+    // Steady state: the late-quarter Cd agrees with the preceding quarter.
+    assert!(
+        report.cd_drift < 0.01,
+        "Cd drift {:.2e} over the sampled window is too large for a steady wake",
+        report.cd_drift
+    );
+    // Steady wake: the lift settles to a constant (nonzero because the cylinder
+    // centre at y = 0.2 sits below the channel midplane y = 0.205) and its
+    // oscillation rings down from the initial transient.
+    assert!(
+        report.cl_oscillation_late < 0.01,
+        "late lift oscillation {:.2e} indicates an unsteady wake",
+        report.cl_oscillation_late
+    );
+    assert!(
+        report.cl_oscillation_early > 5.0 * report.cl_oscillation_late.max(1.0e-12),
+        "lift oscillation did not decay: early {:.4}, late {:.2e}",
+        report.cl_oscillation_early,
+        report.cl_oscillation_late
+    );
+    assert!(
+        report.max_divergence < 0.05,
+        "max |div v| {:.2e} exceeds 0.05",
+        report.max_divergence
+    );
 }
 
 #[test]
