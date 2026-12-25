@@ -4,7 +4,7 @@ use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
 use crate::calculus::{
-    Equation, FieldFormError, Form, Term, check_equation, check_forms, check_frames,
+    Equation, FieldFormError, Form, Frame, Term, check_equation, check_forms, check_frames,
     divergence_form, field_form, simplify,
 };
 use crate::check::conservation::check_conservation;
@@ -403,8 +403,36 @@ pub(crate) fn check_body_declaration(world: &World, body: &Body) -> Vec<CheckDia
 }
 
 /// Checks the declared type of one field.
-pub(crate) fn check_field(world: &World, declaration: &str, field: &Field) -> Vec<CheckDiagnostic> {
+///
+/// `inferred` is the frame the declaration site implies: Eulerian for a
+/// top-level field, Lagrangian for a body or population member. An explicit
+/// `[frame: …]` attribute that contradicts it is reported; the scope still
+/// uses the explicit frame for derivative checks.
+pub(crate) fn check_field(
+    world: &World,
+    declaration: &str,
+    field: &Field,
+    inferred: Frame,
+) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
+    if let Some(declared) = field.frame {
+        let declared = Frame::from(declared);
+        if declared != inferred {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::FrameViolation {
+                    detail: format!(
+                        "field `{}` is declared `{}` but its declaration site infers `{}`",
+                        field.name, declared, inferred
+                    ),
+                },
+                format!(
+                    "field `{}` declares the {} frame, but a field here is {}",
+                    field.name, declared, inferred
+                ),
+            ));
+        }
+    }
     if let Some(unit) = &field.ty.unit
         && parse_unit(&unit.text).is_err()
     {
@@ -488,7 +516,7 @@ pub(crate) fn check_body(
     let mut diagnostics = Vec::new();
     for member in members {
         if let Member::Field(field) = member {
-            diagnostics.extend(check_field(world, declaration, field));
+            diagnostics.extend(check_field(world, declaration, field, Frame::Lagrangian));
         }
     }
     diagnostics

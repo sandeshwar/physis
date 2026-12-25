@@ -120,6 +120,11 @@ fn format_field(out: &mut String, field: &Field) {
     out.push_str(&field.name);
     out.push_str(" : ");
     write_field_type(out, &field.ty);
+    if let Some(frame) = field.frame {
+        out.push_str(" [frame: ");
+        out.push_str(frame.as_str());
+        out.push(']');
+    }
     if let Some(domain) = &field.over {
         out.push_str(" over ");
         out.push_str(domain);

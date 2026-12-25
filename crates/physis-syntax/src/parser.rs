@@ -6,7 +6,7 @@
 
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Couple, Dimension, Domain, DomainSet,
-    Expr, Field, FieldType, Item, Law, Material, Member, Param, Population, Reaction, Solve,
+    Expr, Field, FieldType, Frame, Item, Law, Material, Member, Param, Population, Reaction, Solve,
     SolveClause, Species, Stmt, StoichTerm, TypeRef, UnaryOp,
 };
 use crate::lexer::{self, Token, TokenKind};
@@ -333,6 +333,7 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident("a field name")?;
         self.expect(&TokenKind::Colon, "`:`")?;
         let ty = self.parse_field_type()?;
+        let frame = self.parse_field_frame()?;
         let over = if self.eat_word("over") {
             Some(self.expect_ident("a domain name")?)
         } else {
@@ -346,9 +347,32 @@ impl<'a> Parser<'a> {
         Ok(Field {
             name,
             ty,
+            frame,
             over,
             init,
         })
+    }
+
+    fn parse_field_frame(&mut self) -> Result<Option<Frame>, ParseError> {
+        if !self.eat(&TokenKind::LBracket) {
+            return Ok(None);
+        }
+        let attribute = self.expect_ident("a field attribute name")?;
+        if attribute != "frame" {
+            return Err(self.error_here(format!("unknown field attribute `{attribute}`")));
+        }
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let value_span = self.peek().span;
+        let value = self.expect_ident("`eulerian` or `lagrangian`")?;
+        self.expect(&TokenKind::RBracket, "`]`")?;
+        match value.as_str() {
+            "eulerian" => Ok(Some(Frame::Eulerian)),
+            "lagrangian" => Ok(Some(Frame::Lagrangian)),
+            other => Err(self.error_at(
+                value_span,
+                format!("unknown frame `{other}`: expected `eulerian` or `lagrangian`"),
+            )),
+        }
     }
 
     fn parse_field_type(&mut self) -> Result<FieldType, ParseError> {
