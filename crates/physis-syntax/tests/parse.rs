@@ -38,6 +38,41 @@ fn every_byte_prefix_parses_without_panicking() {
 }
 
 #[test]
+fn function_declarations_round_trip_through_the_formatter() {
+    let source = "\
+function speed(d: Scalar<m>, t: Scalar<s>) = d / t
+fn area(r: <m>) = 3 * r ^ 2
+fn average(a, b) = (a + b) / 2
+";
+    let items = parse_module(source);
+    assert_eq!(items.len(), 3);
+
+    let formatted = format(&items);
+    assert!(
+        formatted.contains("function speed(d: Scalar<m>, t: Scalar<s>) = d / t"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("function area(r: Scalar<m>) = "),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("function average(a, b) = "),
+        "{formatted}"
+    );
+
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items);
+    assert_eq!(format(&reparsed), formatted);
+}
+
+#[test]
+fn a_function_requires_an_expression_body() {
+    let errors = parse("function f(x: Scalar<m>) =\n").expect_err("expected a parse error");
+    assert!(!errors.is_empty());
+}
+
+#[test]
 fn malformed_snippets_report_errors_with_spans() {
     let cases = [
         ("unclosed braces", "material Water { rho0: 1.0<K>"),
@@ -293,6 +328,7 @@ solve S2 for 1<s> { target : gpu_auto(precision: f32) }
             Item::Reaction(_) => "reaction",
             Item::Couple(_) => "couple",
             Item::Solve(_) => "solve",
+            Item::Function(_) => "function",
         })
         .collect();
     assert_eq!(

@@ -377,6 +377,9 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),
             Item::Solve(solve) => diagnostics.extend(interface::check_solve(&world, solve)),
+            Item::Function(function) => {
+                diagnostics.extend(balance::check_function(&world, function));
+            }
         }
         for diagnostic in &mut diagnostics[before..] {
             diagnostic.fill_span(item.span());

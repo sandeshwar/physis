@@ -23,6 +23,7 @@ pub enum Item {
     Reaction(Reaction),
     Couple(Couple),
     Solve(Solve),
+    Function(Function),
 }
 
 impl Item {
@@ -39,6 +40,7 @@ impl Item {
             Item::Reaction(item) => item.span,
             Item::Couple(item) => item.span,
             Item::Solve(item) => item.span,
+            Item::Function(item) => item.span,
         }
     }
 }
@@ -244,6 +246,28 @@ impl PartialEq for Population {
 pub struct Param {
     pub name: String,
     pub ty: TypeRef,
+}
+
+/// A parameter of a user-defined function, with an optional type annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParam {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+}
+
+/// `function average(a: Scalar<m>, b: Scalar<m>) = (a + b) / 2`
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<FunctionParam>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.params == other.params && self.body == other.body
+    }
 }
 
 /// A set expression over domains, used by `over` and `on` clauses.
