@@ -671,21 +671,18 @@ cargo run -p xtask -- bench --check
 
 ### What the CLI needs
 
-`physis-gpu` exposes the 3D projection (`PressureProjection3D`) and the 3D
-thermal transport (`DsTransportSolver3D`), but the 3D momentum prediction is
-still host-only. `physis-cli` needs:
-
-- a public predictor entry point for `IncompressibleFlow3D` (the 2D analogue is
-  `IncompressibleFlow::predict_velocity`), so the CLI can hand the predicted
-  staggered faces to the device without stepping the full CPU flow;
-- a 3D device flow path analogous to `DeviceFlow` in
-  `crates/physis-cli/src/gpu.rs`: extract the predicted `FaceVector3D` into
-  flat face arrays, call `PressureProjection3D`, write the corrected velocity
-  back into the flow and hand it to the thermal step, carrying the previous
-  pressure as the warm start;
-- the same cell-count gate the 2D path uses (`DEVICE_PROJECTION_MIN_CELLS`,
-  65,536); the 3D crossover is dispatch-bound and will need measuring on the
-  CLI fixture.
+This gap is now wired. `physis_gpu::MomentumPredictor3D` runs advection,
+viscosity, Boussinesq buoyancy and Brinkman penalization on the three staggered
+face families in double-single, and
+`IncompressibleFlow3D::predict_velocity` is the host reference the CLI and the
+`physis-gpu` tests compare against. `execute_coupled_3d` hands the device
+prediction to `IncompressibleFlow3D::step_from_prediction` (and
+`Flow3DBody::step_with_prediction` for a released body) before the device
+projection, so the momentum half no longer runs on the host above the device
+threshold. On a 20³ body-in-fluid fixture the predicted faces agree with the
+host to 5.9e-14 relative, with drag at 1.2e-13 and torque at 5.5e-14
+(`cargo test -p physis-gpu --test momentum3d -- --nocapture`). The 3D coupled
+gate remains the measured `DEVICE_PROJECTION3D_MIN_CELLS` = 32,768 cells.
 
 ## 3D coupled step: device-resident velocity
 

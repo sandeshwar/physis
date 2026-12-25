@@ -41,7 +41,7 @@ pub enum MomentumBc {
 }
 
 impl MomentumBc {
-    fn code(self) -> u32 {
+    pub(crate) fn code(self) -> u32 {
         match self {
             Self::NoSlip => 0,
             Self::Periodic => 1,

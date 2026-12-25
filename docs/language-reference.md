@@ -52,8 +52,10 @@ The short version of the current state:
   diffusion step, capillary wall exchange, Michaelis–Menten uptake and
   conservation accumulators on the device at 65,536 cells or more and keeps
   them on the host below with a note; the device field is read back only at
-  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU,
-  and the 3D spatial reaction solver has no GPU path. The reaction kinetics,
+  census. In 3D, the coupled path puts the momentum prediction, Brinkman
+  penalization, pressure projection and coupled thermal step on the device at
+  32,768 cells or more, and the 3D spatial reaction solver has no GPU path. The
+  reaction kinetics,
   spatial SSA and bridge in `physis-reaction` are implemented and tested;
   `physis run` uses the Michaelis–Menten network and integrates the declared
   finite-permeability wall (an undeclared permeability is the
@@ -1029,9 +1031,9 @@ cover.
   example) stays conduction-only, while an explicit `--grid` runs the coupled
   solve. A body that declares `gravity`, `vel` or `omega` translates and
   rotates through the grid; a body that declares none of them is held. The
-  coupled path puts the projection and thermal
-  diffusion on the device at 32,768 cells or more and keeps them on the host
-  below with a note; the 2D coupled path puts the momentum prediction,
+  coupled path puts the momentum prediction, Brinkman penalization, projection
+  and thermal diffusion on the device at 32,768 cells or more and keeps them on
+  the host below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells
   or more and keeps them on the host below. The 2D and 3D flow lowerings always
   use no-slip bounds: the library's inflow/outflow boundaries (with the 2D
@@ -1088,16 +1090,16 @@ cover.
   device solve is dispatch-bound and 2.3× slower, while measured end to end in
   release (`--steps 2`, best of three) the GPU run is 5.3× faster than the CPU
   at 256² and 45× faster at 512², and the device projection is 5.4× (47×)
-  faster than the mixed path there. In 3D, momentum prediction and Brinkman
-  penalization stay on the CPU. A 2D reaction run puts its zero-velocity
+  faster than the mixed path there. A 2D reaction run puts its zero-velocity
   diffusion step, capillary wall exchange, implicit Michaelis–Menten uptake
   and conservation accumulators on the device at 65,536 cells or more and
   keeps them on the host below with a note; the device field is read back only
   at census, and a fixed-concentration wall stays entirely on the host. The 3D conduction thermal step also runs on the device
   at 65,536 cells or more, agreeing with the CPU sphere mean to `4.8e-15`
-  relative with a `3.9e-16` relative energy drift; the 3D coupled flow path
-  uses the device projection and thermal diffusion at 32,768 cells or more and
-  stays on the host below with a note. The spatial 3D reaction solver has no
+  relative with a `3.9e-16` relative energy drift; the 3D coupled path
+  uses the device momentum prediction, Brinkman penalization, projection and
+  thermal diffusion at 32,768 cells or more and stays on the host below with a
+  note. The spatial 3D reaction solver has no
   GPU path. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,

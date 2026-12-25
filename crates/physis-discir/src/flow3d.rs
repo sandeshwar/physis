@@ -623,6 +623,65 @@ impl MomentumBalance3D {
     }
 }
 
+/// The momentum predictor of one 3D flow step, before the pressure projection.
+#[derive(Clone, Debug)]
+pub struct MomentumPrediction3D {
+    /// Step length actually taken, in seconds.
+    pub dt: f64,
+    /// Predicted face velocity `v*` after advection, viscosity, buoyancy and
+    /// Brinkman penalization.
+    pub velocity: FaceVector3D,
+    /// Momentum the Brinkman penalty removed from the fluid, kg·m/s.
+    pub drag: [f64; 3],
+    /// Torque impulse the penalty delivered, kg·m²/s.
+    pub penalty_torque: [f64; 3],
+}
+
+struct PredictionData3D {
+    dt: f64,
+    adv_u: Scalar3D,
+    adv_v: Scalar3D,
+    adv_w: Scalar3D,
+    lap_u: Scalar3D,
+    lap_v: Scalar3D,
+    lap_w: Scalar3D,
+    buoy_u: Scalar3D,
+    buoy_v: Scalar3D,
+    buoy_w: Scalar3D,
+    mask: Option<brinkman3d::FaceMask3D>,
+    u_pred: Scalar3D,
+    v_pred: Scalar3D,
+    w_pred: Scalar3D,
+    drag: [f64; 3],
+    penalty_torque: [f64; 3],
+}
+
+/// The host predictor's advective, viscous and buoyancy face fields.
+struct StepTerms3D {
+    adv_u: Scalar3D,
+    adv_v: Scalar3D,
+    adv_w: Scalar3D,
+    lap_u: Scalar3D,
+    lap_v: Scalar3D,
+    lap_w: Scalar3D,
+    buoy_u: Scalar3D,
+    buoy_v: Scalar3D,
+    buoy_w: Scalar3D,
+}
+
+/// How the per-term impulse budget of a step is assembled.
+enum StepImpulses3D {
+    /// The host predictor kept the advective, viscous and buoyancy fields, so
+    /// the budget is split term by term.
+    Terms(Box<StepTerms3D>),
+    /// An off-device predictor only supplies the predicted velocity and the
+    /// penalty reaction; the non-drag change is booked as one advective lump.
+    Lumped {
+        momentum_before: [f64; 3],
+        angular_before: [f64; 3],
+    },
+}
+
 /// Diagnostics from one [`IncompressibleFlow3D::step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowStep3D {
@@ -937,13 +996,46 @@ impl IncompressibleFlow3D {
     ///
     /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
     /// solid region on another grid.
-    pub fn step(
-        &mut self,
+    /// Predicts the momentum half of a step without projecting it.
+    ///
+    /// Advection, explicit viscosity, Boussinesq buoyancy and Brinkman
+    /// penalization are applied on the staggered faces; the result is enforced
+    /// on the boundary faces exactly as [`Self::step`] does before its pressure
+    /// solve. An off-device predictor (for example the GPU kernel in
+    /// `physis-gpu`) returns the same fields and feeds them to
+    /// [`Self::step_from_prediction`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
+    /// solid region on another grid.
+    pub fn predict_velocity(
+        &self,
         cfl: &CflControl3D,
         dt_requested: f64,
         temperature: Option<&Scalar3D>,
         body: Option<&Region3D>,
-    ) -> Result<FlowStep3D, FlowError3D> {
+    ) -> Result<MomentumPrediction3D, FlowError3D> {
+        let data = self.predict_data(cfl, dt_requested, temperature, body)?;
+        Ok(MomentumPrediction3D {
+            dt: data.dt,
+            velocity: FaceVector3D {
+                x: data.u_pred,
+                y: data.v_pred,
+                z: data.w_pred,
+            },
+            drag: data.drag,
+            penalty_torque: data.penalty_torque,
+        })
+    }
+
+    fn predict_data(
+        &self,
+        cfl: &CflControl3D,
+        dt_requested: f64,
+        temperature: Option<&Scalar3D>,
+        body: Option<&Region3D>,
+    ) -> Result<PredictionData3D, FlowError3D> {
         let dt = self.clamp_dt(cfl, dt_requested)?;
         let grid = self.grid.clone();
         let bounds = self.config.bounds;
@@ -951,8 +1043,6 @@ impl IncompressibleFlow3D {
         let nu = self.config.kinematic_viscosity;
         let rho = self.config.density;
         let body_force = self.config.body_force;
-        let pivot = self.body_pivot;
-        let centre = momentum3d::cell_bounds(bounds);
 
         if let Some(body) = body
             && !body.matches(&grid)
@@ -1107,6 +1197,167 @@ impl IncompressibleFlow3D {
             }
         }
         momentum3d::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &mut w_pred, &grid, walls);
+
+        Ok(PredictionData3D {
+            dt,
+            adv_u,
+            adv_v,
+            adv_w,
+            lap_u,
+            lap_v,
+            lap_w,
+            buoy_u,
+            buoy_v,
+            buoy_w,
+            mask,
+            u_pred,
+            v_pred,
+            w_pred,
+            drag,
+            penalty_torque,
+        })
+    }
+
+    /// Advances the flow by one step.
+    ///
+    /// `temperature` is required when buoyancy is configured; `body` is the
+    /// solid region for Brinkman penalization (ignored when no penalty is
+    /// configured).
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
+    /// solid region on another grid.
+    pub fn step(
+        &mut self,
+        cfl: &CflControl3D,
+        dt_requested: f64,
+        temperature: Option<&Scalar3D>,
+        body: Option<&Region3D>,
+    ) -> Result<FlowStep3D, FlowError3D> {
+        let data = self.predict_data(cfl, dt_requested, temperature, body)?;
+        let PredictionData3D {
+            dt,
+            adv_u,
+            adv_v,
+            adv_w,
+            lap_u,
+            lap_v,
+            lap_w,
+            buoy_u,
+            buoy_v,
+            buoy_w,
+            mask,
+            u_pred,
+            v_pred,
+            w_pred,
+            drag,
+            penalty_torque,
+        } = data;
+        self.finish_step(
+            cfl,
+            dt,
+            body,
+            u_pred,
+            v_pred,
+            w_pred,
+            mask,
+            drag,
+            penalty_torque,
+            StepImpulses3D::Terms(Box::new(StepTerms3D {
+                adv_u,
+                adv_v,
+                adv_w,
+                lap_u,
+                lap_v,
+                lap_w,
+                buoy_u,
+                buoy_v,
+                buoy_w,
+            })),
+        )
+    }
+
+    /// Advances the flow from a momentum prediction computed elsewhere.
+    ///
+    /// The projection, boundary enforcement and diagnostics are the same as
+    /// [`Self::step`]; only the predictor is supplied by the caller (for
+    /// example the 3D device kernel in `physis-gpu`). The per-term impulse
+    /// budget is collapsed into one advective lump, while the Brinkman drag
+    /// reaction is still booked separately, so a coupled body residual closes
+    /// on the same total momentum and angular momentum. Boundary momentum
+    /// fluxes are zero for the no-slip, periodic and uniform-inflow domains
+    /// this entry point serves.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid `dt`, a buoyancy model without a temperature, or a
+    /// solid region on another grid.
+    pub fn step_from_prediction(
+        &mut self,
+        cfl: &CflControl3D,
+        dt_requested: f64,
+        prediction: MomentumPrediction3D,
+        temperature: Option<&Scalar3D>,
+        body: Option<&Region3D>,
+    ) -> Result<FlowStep3D, FlowError3D> {
+        let dt = self.clamp_dt(cfl, dt_requested)?;
+        if let Some(body) = body
+            && !body.matches(&self.grid)
+        {
+            return Err(FlowError3D::SolidGridMismatch);
+        }
+        if self.config.buoyancy.is_some() && temperature.is_none() {
+            return Err(FlowError3D::MissingTemperature);
+        }
+        let grid = self.grid.clone();
+        let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region));
+        let momentum_before = self.momentum();
+        let angular_before = self.angular_momentum();
+        let FaceVector3D { x, y, z } = prediction.velocity;
+        self.finish_step(
+            cfl,
+            dt,
+            body,
+            x,
+            y,
+            z,
+            mask,
+            prediction.drag,
+            prediction.penalty_torque,
+            StepImpulses3D::Lumped {
+                momentum_before,
+                angular_before,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_step(
+        &mut self,
+        cfl: &CflControl3D,
+        dt: f64,
+        body: Option<&Region3D>,
+        u_pred: Scalar3D,
+        v_pred: Scalar3D,
+        w_pred: Scalar3D,
+        mask: Option<brinkman3d::FaceMask3D>,
+        drag: [f64; 3],
+        penalty_torque: [f64; 3],
+        impulses: StepImpulses3D,
+    ) -> Result<FlowStep3D, FlowError3D> {
+        let grid = self.grid.clone();
+        let bounds = self.config.bounds;
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let nu = self.config.kinematic_viscosity;
+        let rho = self.config.density;
+        let body_force = self.config.body_force;
+        let pivot = self.body_pivot;
+        let centre = momentum3d::cell_bounds(bounds);
+        let walls = self.walls();
+        let (iu0, iu1) = momentum3d::u_face_range(&grid, bounds);
+        let (jv0, jv1) = momentum3d::v_face_range(&grid, bounds);
+        let (kw0, kw1) = momentum3d::w_face_range(&grid, bounds);
 
         let predicted = FaceVector3D {
             x: u_pred.clone(),
@@ -1283,88 +1534,152 @@ impl IncompressibleFlow3D {
         }
         physical_pressure.set_bounds(centre);
 
-        let impulse = FlowImpulse3D {
-            advective: [
-                rho * dt * balance3d::weighted_x_range(&adv_u, &grid, iu0, iu1),
-                rho * dt * balance3d::weighted_y_range(&adv_v, &grid, jv0, jv1),
-                rho * dt * balance3d::weighted_z_range(&adv_w, &grid, kw0, kw1),
-            ],
-            viscous: [
-                rho * dt * nu * balance3d::weighted_x_range(&lap_u, &grid, iu0, iu1),
-                rho * dt * nu * balance3d::weighted_y_range(&lap_v, &grid, jv0, jv1),
-                rho * dt * nu * balance3d::weighted_z_range(&lap_w, &grid, kw0, kw1),
-            ],
-            pressure: [
-                -rho * dt * balance3d::weighted_x_range(&applied_gradient.x, &grid, iu0, iu1),
-                -rho * dt * balance3d::weighted_y_range(&applied_gradient.y, &grid, jv0, jv1),
-                -rho * dt * balance3d::weighted_z_range(&applied_gradient.z, &grid, kw0, kw1),
-            ],
-            body: [
-                rho * dt * body_force[0] * balance3d::count_x(&grid, iu0, iu1),
-                rho * dt * body_force[1] * balance3d::count_y(&grid, jv0, jv1),
-                rho * dt * body_force[2] * balance3d::count_z(&grid, kw0, kw1),
-            ],
-            buoyancy: [
-                rho * dt * balance3d::weighted_x_range(&buoy_u, &grid, iu0, iu1),
-                rho * dt * balance3d::weighted_y_range(&buoy_v, &grid, jv0, jv1),
-                rho * dt * balance3d::weighted_z_range(&buoy_w, &grid, kw0, kw1),
-            ],
-            drag,
+        let (impulse, angular_impulse, inflow, outflow) = match impulses {
+            StepImpulses3D::Terms(terms) => {
+                let StepTerms3D {
+                    adv_u,
+                    adv_v,
+                    adv_w,
+                    lap_u,
+                    lap_v,
+                    lap_w,
+                    buoy_u,
+                    buoy_v,
+                    buoy_w,
+                } = *terms;
+                let impulse = FlowImpulse3D {
+                    advective: [
+                        rho * dt * balance3d::weighted_x_range(&adv_u, &grid, iu0, iu1),
+                        rho * dt * balance3d::weighted_y_range(&adv_v, &grid, jv0, jv1),
+                        rho * dt * balance3d::weighted_z_range(&adv_w, &grid, kw0, kw1),
+                    ],
+                    viscous: [
+                        rho * dt * nu * balance3d::weighted_x_range(&lap_u, &grid, iu0, iu1),
+                        rho * dt * nu * balance3d::weighted_y_range(&lap_v, &grid, jv0, jv1),
+                        rho * dt * nu * balance3d::weighted_z_range(&lap_w, &grid, kw0, kw1),
+                    ],
+                    pressure: [
+                        -rho * dt
+                            * balance3d::weighted_x_range(&applied_gradient.x, &grid, iu0, iu1),
+                        -rho * dt
+                            * balance3d::weighted_y_range(&applied_gradient.y, &grid, jv0, jv1),
+                        -rho * dt
+                            * balance3d::weighted_z_range(&applied_gradient.z, &grid, kw0, kw1),
+                    ],
+                    body: [
+                        rho * dt * body_force[0] * balance3d::count_x(&grid, iu0, iu1),
+                        rho * dt * body_force[1] * balance3d::count_y(&grid, jv0, jv1),
+                        rho * dt * body_force[2] * balance3d::count_z(&grid, kw0, kw1),
+                    ],
+                    buoyancy: [
+                        rho * dt * balance3d::weighted_x_range(&buoy_u, &grid, iu0, iu1),
+                        rho * dt * balance3d::weighted_y_range(&buoy_v, &grid, jv0, jv1),
+                        rho * dt * balance3d::weighted_z_range(&buoy_w, &grid, kw0, kw1),
+                    ],
+                    drag,
+                };
+                let sum_angular = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+                    [x[0] + y[0] + z[0], x[1] + y[1] + z[1], x[2] + y[2] + z[2]]
+                };
+                let scale_angular =
+                    |v: [f64; 3], factor: f64| [v[0] * factor, v[1] * factor, v[2] * factor];
+                let angular_advective = sum_angular(
+                    balance3d::angular_x_range(&adv_u, &grid, iu0, iu1, pivot),
+                    balance3d::angular_y_range(&adv_v, &grid, jv0, jv1, pivot),
+                    balance3d::angular_z_range(&adv_w, &grid, kw0, kw1, pivot),
+                );
+                let angular_viscous = sum_angular(
+                    balance3d::angular_x_range(&lap_u, &grid, iu0, iu1, pivot),
+                    balance3d::angular_y_range(&lap_v, &grid, jv0, jv1, pivot),
+                    balance3d::angular_z_range(&lap_w, &grid, kw0, kw1, pivot),
+                );
+                let angular_pressure = sum_angular(
+                    balance3d::angular_x_range(&applied_gradient.x, &grid, iu0, iu1, pivot),
+                    balance3d::angular_y_range(&applied_gradient.y, &grid, jv0, jv1, pivot),
+                    balance3d::angular_z_range(&applied_gradient.z, &grid, kw0, kw1, pivot),
+                );
+                let angular_body = sum_angular(
+                    scale_angular(
+                        balance3d::angular_x_count(&grid, iu0, iu1, pivot),
+                        rho * dt * body_force[0],
+                    ),
+                    scale_angular(
+                        balance3d::angular_y_count(&grid, jv0, jv1, pivot),
+                        rho * dt * body_force[1],
+                    ),
+                    scale_angular(
+                        balance3d::angular_z_count(&grid, kw0, kw1, pivot),
+                        rho * dt * body_force[2],
+                    ),
+                );
+                let angular_buoyancy = sum_angular(
+                    balance3d::angular_x_range(&buoy_u, &grid, iu0, iu1, pivot),
+                    balance3d::angular_y_range(&buoy_v, &grid, jv0, jv1, pivot),
+                    balance3d::angular_z_range(&buoy_w, &grid, kw0, kw1, pivot),
+                );
+                let (angular_inflow, angular_outflow) =
+                    boundary_angular_flux(&projected, &grid, bounds, pivot, rho, dt);
+                let angular_impulse = FlowAngularImpulse3D {
+                    advective: scale_angular(angular_advective, rho * dt),
+                    viscous: scale_angular(angular_viscous, rho * dt * nu),
+                    pressure: scale_angular(angular_pressure, -rho * dt),
+                    body: angular_body,
+                    buoyancy: scale_angular(angular_buoyancy, rho * dt),
+                    inflow: angular_inflow,
+                    outflow: angular_outflow,
+                    enforcement: enforcement_angular,
+                };
+                let (inflow, outflow) = boundary_momentum_flux(&projected, &grid, rho, dt);
+                (impulse, angular_impulse, inflow, outflow)
+            }
+            StepImpulses3D::Lumped {
+                momentum_before,
+                angular_before,
+            } => {
+                let momentum_pred = balance3d::momentum(&predicted, &grid, rho);
+                let momentum_after = balance3d::momentum(&projected, &grid, rho);
+                let angular_pred =
+                    balance3d::angular_momentum(&u_pred, &v_pred, &w_pred, &grid, pivot);
+                let angular_after =
+                    balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
+                let impulse = FlowImpulse3D {
+                    advective: [
+                        momentum_pred[0] - momentum_before[0] - drag[0],
+                        momentum_pred[1] - momentum_before[1] - drag[1],
+                        momentum_pred[2] - momentum_before[2] - drag[2],
+                    ],
+                    viscous: [0.0; 3],
+                    pressure: [
+                        momentum_after[0] - momentum_pred[0],
+                        momentum_after[1] - momentum_pred[1],
+                        momentum_after[2] - momentum_pred[2],
+                    ],
+                    body: [0.0; 3],
+                    buoyancy: [0.0; 3],
+                    drag,
+                };
+                let angular_impulse = FlowAngularImpulse3D {
+                    advective: [
+                        angular_pred[0] - angular_before[0] - penalty_torque[0],
+                        angular_pred[1] - angular_before[1] - penalty_torque[1],
+                        angular_pred[2] - angular_before[2] - penalty_torque[2],
+                    ],
+                    viscous: [0.0; 3],
+                    pressure: [
+                        angular_after[0] - angular_pred[0],
+                        angular_after[1] - angular_pred[1],
+                        angular_after[2] - angular_pred[2],
+                    ],
+                    body: [0.0; 3],
+                    buoyancy: [0.0; 3],
+                    inflow: [0.0; 3],
+                    outflow: [0.0; 3],
+                    enforcement: enforcement_angular,
+                };
+                (impulse, angular_impulse, [0.0; 3], [0.0; 3])
+            }
         };
 
-        let sum_angular = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
-            [x[0] + y[0] + z[0], x[1] + y[1] + z[1], x[2] + y[2] + z[2]]
-        };
-        let scale_angular =
-            |v: [f64; 3], factor: f64| [v[0] * factor, v[1] * factor, v[2] * factor];
-        let angular_advective = sum_angular(
-            balance3d::angular_x_range(&adv_u, &grid, iu0, iu1, pivot),
-            balance3d::angular_y_range(&adv_v, &grid, jv0, jv1, pivot),
-            balance3d::angular_z_range(&adv_w, &grid, kw0, kw1, pivot),
-        );
-        let angular_viscous = sum_angular(
-            balance3d::angular_x_range(&lap_u, &grid, iu0, iu1, pivot),
-            balance3d::angular_y_range(&lap_v, &grid, jv0, jv1, pivot),
-            balance3d::angular_z_range(&lap_w, &grid, kw0, kw1, pivot),
-        );
-        let angular_pressure = sum_angular(
-            balance3d::angular_x_range(&applied_gradient.x, &grid, iu0, iu1, pivot),
-            balance3d::angular_y_range(&applied_gradient.y, &grid, jv0, jv1, pivot),
-            balance3d::angular_z_range(&applied_gradient.z, &grid, kw0, kw1, pivot),
-        );
-        let angular_body = sum_angular(
-            scale_angular(
-                balance3d::angular_x_count(&grid, iu0, iu1, pivot),
-                rho * dt * body_force[0],
-            ),
-            scale_angular(
-                balance3d::angular_y_count(&grid, jv0, jv1, pivot),
-                rho * dt * body_force[1],
-            ),
-            scale_angular(
-                balance3d::angular_z_count(&grid, kw0, kw1, pivot),
-                rho * dt * body_force[2],
-            ),
-        );
-        let angular_buoyancy = sum_angular(
-            balance3d::angular_x_range(&buoy_u, &grid, iu0, iu1, pivot),
-            balance3d::angular_y_range(&buoy_v, &grid, jv0, jv1, pivot),
-            balance3d::angular_z_range(&buoy_w, &grid, kw0, kw1, pivot),
-        );
-        let (angular_inflow, angular_outflow) =
-            boundary_angular_flux(&projected, &grid, bounds, pivot, rho, dt);
-        let angular_impulse = FlowAngularImpulse3D {
-            advective: scale_angular(angular_advective, rho * dt),
-            viscous: scale_angular(angular_viscous, rho * dt * nu),
-            pressure: scale_angular(angular_pressure, -rho * dt),
-            body: angular_body,
-            buoyancy: scale_angular(angular_buoyancy, rho * dt),
-            inflow: angular_inflow,
-            outflow: angular_outflow,
-            enforcement: enforcement_angular,
-        };
-
-        let (inflow, outflow) = boundary_momentum_flux(&projected, &grid, rho, dt);
         let courant = self.courant(&u_pred, &v_pred, &w_pred, dt, cfl);
         let max_speed = FaceVector3D {
             x: u_new.clone(),

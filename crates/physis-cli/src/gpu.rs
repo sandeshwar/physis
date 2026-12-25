@@ -10,7 +10,8 @@ use physis_discir::flow::{
     FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
 };
 use physis_discir::flow3d::{
-    Flow3DBody, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, RigidBody3D,
+    Flow3DBody, FlowBc3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, MomentumPrediction3D,
+    RigidBody3D,
 };
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
@@ -19,11 +20,12 @@ use physis_discir::{
 };
 use physis_gpu::{
     CoupledModel, CoupledModel3D, Device, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
-    Grid3D as GpuGrid3D, MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy,
-    MomentumConfig, MomentumInflowProfile, MomentumPredictor, PressureProjection,
-    PressureProjection3D, ProjectionBounds, ProjectionBounds3D, ProjectionConfig,
-    ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D, TransportModel,
-    TransportModel3D,
+    Grid3D as GpuGrid3D, MomentumAdvection3D, MomentumBc, MomentumBounds, MomentumBounds3D,
+    MomentumBrinkman, MomentumBrinkman3D, MomentumBuoyancy, MomentumBuoyancy3D, MomentumConfig,
+    MomentumConfig3D, MomentumInflowProfile, MomentumPredictor, MomentumPredictor3D,
+    PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
+    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, StaggeredVelocity3D,
+    TransportModel, TransportModel3D,
 };
 
 use crate::lower::{
@@ -418,8 +420,9 @@ pub(crate) fn coupled3d_note(config: &FlowThermal3DConfig) -> String {
     if cells >= threshold {
         format!(
             "the 3D coupled pressure projection runs on the device ({cells} cells, at or above \
-             the {threshold} cell threshold); the 3D thermal advection-diffusion step runs on the \
-             device with the projected staggered velocity"
+             the {threshold} cell threshold); the 3D momentum prediction and Brinkman penalization \
+             run on the device; the 3D thermal advection-diffusion step runs on the device with \
+             the projected staggered velocity"
         )
     } else {
         format!(
@@ -995,6 +998,163 @@ fn flow_config_3d_gpu(config: &FlowThermal3DConfig) -> FlowConfig3D {
     flow_config
 }
 
+/// The 3D GPU momentum configuration: maps the host flow settings onto the
+/// device predictor.
+fn momentum_config_3d(grid: &Grid3D, flow: &IncompressibleFlow3D) -> MomentumConfig3D {
+    let config = flow.config();
+    let bounds = config.bounds;
+    let map_bc = |bc: FlowBc3D| match bc {
+        FlowBc3D::NoSlip => MomentumBc::NoSlip,
+        FlowBc3D::Periodic => MomentumBc::Periodic,
+        FlowBc3D::Inflow => MomentumBc::Inflow,
+        FlowBc3D::Outflow => MomentumBc::Outflow,
+    };
+    let advection = match config.advection {
+        AdvectionScheme::Upwind => MomentumAdvection3D::Upwind,
+        AdvectionScheme::SecondOrderUpwind => MomentumAdvection3D::SecondOrderUpwind,
+        AdvectionScheme::LimitedSecondOrderUpwind => MomentumAdvection3D::LimitedSecondOrderUpwind,
+    };
+    let mut momentum = MomentumConfig3D::new(grid.dx(), grid.dy(), grid.dz())
+        .with_origin(grid.origin())
+        .with_viscosity(config.kinematic_viscosity)
+        .with_density(config.density)
+        .with_body_force(config.body_force)
+        .with_bounds(MomentumBounds3D {
+            left: map_bc(bounds.left),
+            right: map_bc(bounds.right),
+            bottom: map_bc(bounds.bottom),
+            top: map_bc(bounds.top),
+            back: map_bc(bounds.back),
+            front: map_bc(bounds.front),
+        })
+        .with_lid_velocity(config.lid_velocity)
+        .with_inflow(config.inflow_velocity)
+        .with_advection(advection);
+    if let Some(buoyancy) = config.buoyancy {
+        momentum = momentum.with_buoyancy(MomentumBuoyancy3D {
+            gravity: buoyancy.gravity,
+            beta: buoyancy.beta,
+            t_ref: buoyancy.t_ref,
+        });
+    }
+    if let Some(brinkman) = config.brinkman {
+        momentum = momentum.with_brinkman(MomentumBrinkman3D {
+            penalty_time: brinkman.penalty_time,
+            solid_velocity: brinkman.solid_velocity,
+            solid_angular_velocity: brinkman.solid_angular_velocity,
+            solid_pivot: brinkman.solid_pivot,
+            passes: brinkman.passes,
+        });
+    }
+    momentum
+}
+
+/// Builds a staggered `FaceVector3D` from the flat device slices.
+fn velocity_from_slices_3d(
+    grid: &Grid3D,
+    velocity_x: &[f64],
+    velocity_y: &[f64],
+    velocity_z: &[f64],
+) -> FaceVector3D {
+    let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+    let mut x_face = Scalar3D::x_face(grid.clone());
+    let mut y_face = Scalar3D::y_face(grid.clone());
+    let mut z_face = Scalar3D::z_face(grid.clone());
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..=nx {
+                x_face.set(i, j, k, [velocity_x[i + (nx + 1) * (j + ny * k)]]);
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 0..=ny {
+            for i in 0..nx {
+                y_face.set(i, j, k, [velocity_y[i + nx * (j + (ny + 1) * k)]]);
+            }
+        }
+    }
+    for k in 0..=nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                z_face.set(i, j, k, [velocity_z[i + nx * (j + ny * k)]]);
+            }
+        }
+    }
+    FaceVector3D {
+        x: x_face,
+        y: y_face,
+        z: z_face,
+    }
+}
+
+/// The device 3D momentum predictor used by the coupled run.
+struct DeviceMomentum3D<'a> {
+    predictor: MomentumPredictor3D<'a>,
+    config: MomentumConfig3D,
+}
+
+impl<'a> DeviceMomentum3D<'a> {
+    fn new(device: &'a Device, grid: &Grid3D, flow: &IncompressibleFlow3D) -> Result<Self, String> {
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let gpu_grid = GpuGrid3D::new(nx as u32, ny as u32, nz as u32)
+            .map_err(|error| format!("GPU 3D grid rejected: {error}"))?;
+        let config = momentum_config_3d(grid, flow);
+        let predictor = MomentumPredictor3D::new(device, gpu_grid, &config)
+            .map_err(|error| format!("GPU 3D momentum predictor setup failed: {error}"))?;
+        Ok(Self { predictor, config })
+    }
+
+    /// Predicts the momentum half of a step on the device.
+    #[allow(clippy::too_many_arguments)]
+    fn predict(
+        &mut self,
+        grid: &Grid3D,
+        flow: &IncompressibleFlow3D,
+        dt: f64,
+        temperature: &Scalar3D,
+        region: &Region3D,
+    ) -> Result<MomentumPrediction3D, String> {
+        self.config = momentum_config_3d(grid, flow);
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let velocity_x = flatten_x3d(flow.velocity(), nx, ny, nz);
+        let velocity_y = flatten_y3d(flow.velocity(), nx, ny, nz);
+        let velocity_z = flatten_z3d(flow.velocity(), nx, ny, nz);
+        let mut temperature_flat = Vec::with_capacity(nx * ny * nz);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    temperature_flat.push(temperature.value(i as isize, j as isize, k as isize));
+                }
+            }
+        }
+        let body = body_mask_3d(grid, region);
+        let outcome = self
+            .predictor
+            .predict(
+                &self.config,
+                dt,
+                &velocity_x,
+                &velocity_y,
+                &velocity_z,
+                Some(&temperature_flat),
+                Some(&body),
+            )
+            .map_err(|error| format!("GPU 3D momentum prediction failed: {error}"))?;
+        Ok(MomentumPrediction3D {
+            dt,
+            velocity: velocity_from_slices_3d(
+                grid,
+                &outcome.velocity_x,
+                &outcome.velocity_y,
+                &outcome.velocity_z,
+            ),
+            drag: outcome.drag,
+            penalty_torque: outcome.penalty_torque,
+        })
+    }
+}
+
 /// Aggregated diagnostics for the 3D GPU coupled loop.
 struct Gpu3DStats {
     steps: usize,
@@ -1098,9 +1258,9 @@ fn finish_coupled_3d_gpu(
     }
 }
 
-/// Runs a coupled 3D thermal–flow configuration with the projection and the
-/// coupled thermal advection–diffusion on the device by at most `step_cap`
-/// steps.
+/// Runs a coupled 3D thermal–flow configuration with the momentum prediction,
+/// Brinkman penalization, projection and coupled thermal advection–diffusion
+/// on the device by at most `step_cap` steps.
 pub fn execute_coupled_3d(
     config: &FlowThermal3DConfig,
     step_cap: Option<u32>,
@@ -1129,6 +1289,7 @@ fn execute_coupled_3d_held(
     flow.set_body_pivot(config.sphere_centre);
 
     let sphere = &config.sphere;
+    let mut momentum = DeviceMomentum3D::new(device, &config.grid, &flow)?;
     let mut temperature = config.temperature.clone();
     let capacity = config.capacity.clone();
     let diffusivity = config.diffusivity.clone();
@@ -1164,8 +1325,15 @@ fn execute_coupled_3d_held(
             max_acceleration,
             remaining,
         )?;
+        let prediction = momentum.predict(&config.grid, &flow, dt, &temperature, sphere)?;
         let mut flow_step = flow
-            .step(&config.cfl, dt, Some(&temperature), Some(sphere))
+            .step_from_prediction(
+                &config.cfl,
+                dt,
+                prediction,
+                Some(&temperature),
+                Some(sphere),
+            )
             .map_err(|error| format!("flow step failed: {error}"))?;
         let momentum_pred = flow.momentum();
         let angular_pred = flow.angular_momentum();
@@ -1261,6 +1429,7 @@ fn execute_coupled_3d_free(
     }
 
     let mut region = coupled.region().clone();
+    let mut momentum = DeviceMomentum3D::new(device, &config.grid, coupled.flow())?;
     let mut temperature = config.temperature.clone();
     let mut capacity = config.capacity.clone();
     let mut diffusivity = config.diffusivity.clone();
@@ -1319,8 +1488,18 @@ fn execute_coupled_3d_free(
         let carried_inertia = body_before.moment_of_inertia()
             + body_before.rotational_added_inertia(config.density, &region_before, &config.grid);
 
+        coupled
+            .stage_body()
+            .map_err(|error| format!("flow step failed: {error}"))?;
+        let prediction = momentum.predict(
+            &config.grid,
+            coupled.flow(),
+            dt,
+            &temperature,
+            &region_before,
+        )?;
         let mut step = coupled
-            .step(&config.cfl, dt, Some(&temperature))
+            .step_with_prediction(&config.cfl, dt, Some(&temperature), prediction)
             .map_err(|error| format!("flow step failed: {error}"))?;
         let fluid_pred = coupled.flow().momentum();
         let angular_pred = coupled.flow().angular_momentum();

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 380" width="720" height="380" role="img" aria-labelledby="title desc">
   <title id="title">What runs on the GPU and what runs on the host</title>
-  <desc id="desc">The Metal device evaluates double-single transport kernels, the 2D momentum prediction and pressure projection at 65,536 cells, the 3D projection with its geometric V-cycle and device-resident velocity at 32,768 cells, and the 2D reaction diffusion step. The host parses, checks and lowers, decides CFL buckets, predicts 3D momentum and applies Brinkman penalization (and the 2D path below 65,536 cells), uploads, drives the step loop, reads back at census intervals and computes the conservation report.</desc>
+  <desc id="desc">The Metal device evaluates double-single transport kernels, the 2D momentum prediction and pressure projection at 65,536 cells, the 3D momentum prediction, projection with its geometric V-cycle and device-resident velocity at 32,768 cells, and the 2D reaction diffusion step. The host parses, checks and lowers, decides CFL buckets, predicts momentum and applies Brinkman penalization below the device thresholds, uploads, drives the step loop, reads back at census intervals and computes the conservation report.</desc>
   <defs>
     <marker id="arrow3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
@@ -45,7 +45,7 @@
 
   <text class="n" x="24" y="240">Every value is an (hi, lo) f32 pair: ~45-48 bits.</text>
   <text class="n" x="24" y="254">Five kernel programs; nine dispatches per local step.</text>
-  <text class="n" x="24" y="268">2D momentum + projection ≥ 65,536 cells; 3D V-cycle projection ≥ 32,768 cells.</text>
+  <text class="n" x="24" y="268">2D momentum + projection ≥ 65,536 cells; 3D momentum + V-cycle projection ≥ 32,768 cells.</text>
 
   <rect class="row" x="410" y="44" width="286" height="34" rx="4"/>
   <text class="k" x="420" y="58">parse · check · lower</text>
@@ -80,7 +80,7 @@
   <path class="back" d="M322 221 H398"/>
   <text class="lbl" x="360" y="215" text-anchor="middle">readback</text>
 
-  <text class="n" x="12" y="322">Device work is arithmetic: ds (hi, lo) pairs of f32, transport, 2D/3D projections and the 3D V-cycle.</text>
-  <text class="n" x="12" y="336">Host work is control, the CFL decision, 3D (and small-2D) momentum prediction, Brinkman penalization, census reads</text>
+  <text class="n" x="12" y="322">Device work is arithmetic: ds (hi, lo) pairs of f32, transport, momentum prediction, 2D/3D projections and the 3D V-cycle.</text>
+  <text class="n" x="12" y="336">Host work is control, the CFL decision, below-threshold momentum prediction and Brinkman penalization, census reads</text>
   <text class="n" x="12" y="350">and the conservation ledger. Files: cli/src/gpu.rs, gpu/src/transport.rs, projection3d.wgsl.</text>
 </svg>

@@ -40,7 +40,7 @@ use crate::advection3d::CflControl3D;
 use crate::field3d::Scalar3D;
 use crate::grid3d::{Grid3D, Region3D};
 
-use super::{FlowError3D, FlowStep3D, IncompressibleFlow3D};
+use super::{FlowError3D, FlowStep3D, IncompressibleFlow3D, MomentumPrediction3D};
 
 /// Why a rigid 3D body could not be built or advanced.
 #[derive(Clone, Debug, PartialEq)]
@@ -557,6 +557,29 @@ impl Flow3DBody {
         self.flow.time()
     }
 
+    /// Pushes the body's current velocity, rotation and pivot into the flow
+    /// configuration.
+    ///
+    /// Call this before computing an off-device momentum prediction so the
+    /// Brinkman penalty targets the body's current rigid-body motion.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a body whose centre has left the domain.
+    pub fn stage_body(&mut self) -> Result<(), Flow3DBodyError> {
+        if !self.body.within(&self.grid) {
+            return Err(BodyError3D::OutsideDomain {
+                centre: self.body.centre,
+            }
+            .into());
+        }
+        self.flow.set_body_velocity(self.body.velocity);
+        self.flow
+            .set_body_angular_velocity(self.body.angular_velocity);
+        self.flow.set_body_pivot(self.body.centre);
+        Ok(())
+    }
+
     /// Advances the coupled flow and sphere by one step.
     ///
     /// `temperature` is required when buoyancy is configured. The step length
@@ -573,12 +596,33 @@ impl Flow3DBody {
         dt_requested: f64,
         temperature: Option<&Scalar3D>,
     ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
-        if !self.body.within(&self.grid) {
-            return Err(BodyError3D::OutsideDomain {
-                centre: self.body.centre,
-            }
-            .into());
-        }
+        self.stage_body()?;
+        let prediction =
+            self.flow
+                .predict_velocity(cfl, dt_requested, temperature, Some(&self.region))?;
+        self.step_with_prediction(cfl, dt_requested, temperature, prediction)
+    }
+
+    /// Advances the coupled flow and sphere from an off-device momentum
+    /// prediction.
+    ///
+    /// The body reaction, re-rasterisation and momentum audits are identical to
+    /// [`Self::step`]; only the flow's predictor is supplied by the caller.
+    /// Stage the body with [`Self::stage_body`] before computing the
+    /// prediction so the penalty targets the current rigid-body motion.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid step, a missing temperature, or a body that leaves
+    /// the domain.
+    pub fn step_with_prediction(
+        &mut self,
+        cfl: &CflControl3D,
+        dt_requested: f64,
+        temperature: Option<&Scalar3D>,
+        prediction: MomentumPrediction3D,
+    ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
+        self.stage_body()?;
         let density = self.flow.config().density;
         let added_mass = self.body.added_mass(density, &self.region, &self.grid);
         let added_inertia = self
@@ -586,10 +630,6 @@ impl Flow3DBody {
             .rotational_added_inertia(density, &self.region, &self.grid);
         let carried_mass = self.body.mass() + added_mass;
         let carried_inertia = self.body.moment_of_inertia() + added_inertia;
-        self.flow.set_body_velocity(self.body.velocity);
-        self.flow
-            .set_body_angular_velocity(self.body.angular_velocity);
-        self.flow.set_body_pivot(self.body.centre);
 
         let fluid_before = self.flow.momentum();
         let body_before = scale3(self.body.velocity, carried_mass);
@@ -598,9 +638,13 @@ impl Flow3DBody {
         let body_angular_before = scale3(self.body.angular_velocity, carried_inertia);
         let total_angular_before = add3(fluid_angular_before, body_angular_before);
 
-        let flow_step = self
-            .flow
-            .step(cfl, dt_requested, temperature, Some(&self.region))?;
+        let flow_step = self.flow.step_from_prediction(
+            cfl,
+            dt_requested,
+            prediction,
+            temperature,
+            Some(&self.region),
+        )?;
         let body_step = self.body.advance(
             flow_step.dt,
             flow_step.impulse.drag,

@@ -88,14 +88,13 @@ in release
 256² (0.17 s against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s);
 against the mixed path (device thermal step, host prediction and projection)
 the device path is 5.4× faster at 256² (0.93 s) and 47× faster at 512²
-(13.3 s). Momentum prediction and Brinkman penalization stay on the host in the
-3D path. The
+(13.3 s). The 3D coupled path puts its momentum prediction, Brinkman
+penalization, pressure projection and coupled thermal advection–diffusion on
+the device at 32,768 cells or more and keeps them on the host below with a
+note. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
 laws and no momentum law) and for the 3D conduction path. The reaction path
-puts its diffusion step on the device at 65,536 cells or more. A 3D coupled
-thermal–flow run uses the device pressure projection and coupled
-advection–diffusion at 32,768 cells or more and stays on the host below, with
-a note.
+puts its diffusion step on the device at 65,536 cells or more.
 
 The report below pins the CPU reference solver so it is reproducible on every
 machine.
@@ -300,9 +299,9 @@ With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
 the GPU run takes 0.093 s against 0.300 s for the CPU (release, 3.2×). A 3D
-*coupled flow* run uses the device pressure projection and coupled
-advection–diffusion at 32,768 cells or more and stays on the host below, with
-a note.
+*coupled flow* run uses the device momentum prediction, Brinkman penalization,
+pressure projection and coupled advection–diffusion at 32,768 cells or more and
+stays on the host below, with a note.
 
 Its stable CPU lines are:
 
@@ -374,14 +373,14 @@ sphere mean temperature: 599.5167872879864 K
 water mean temperature: 293.15005434316697 K
 ```
 
-With `--backend gpu` the same 32³ run puts the pressure projection and the
-advection–diffusion thermal step on the Metal device, advecting against the
-projected staggered velocity:
+With `--backend gpu` the same 32³ run puts the momentum prediction, Brinkman
+penalization, pressure projection and the advection–diffusion thermal step on
+the Metal device, advecting against the projected staggered velocity:
 
 <!-- quickstart-3d-coupled-gpu-run-output: docs_snippets.rs compares these lines and skips without an adapter -->
 
 ```text
-note: the 3D coupled pressure projection runs on the device (32768 cells, at or above the 32768 cell threshold); the 3D thermal advection-diffusion step runs on the device with the projected staggered velocity
+note: the 3D coupled pressure projection runs on the device (32768 cells, at or above the 32768 cell threshold); the 3D momentum prediction and Brinkman penalization run on the device; the 3D thermal advection-diffusion step runs on the device with the projected staggered velocity
 grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: gpu (metal)
 steps: 32
