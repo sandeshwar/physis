@@ -77,12 +77,20 @@ pub struct Species {
     pub entries: Vec<Binding>,
 }
 
+/// `Reaction<A -> B>`, naming the source and target species of a reaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionType {
+    pub source: String,
+    pub target: String,
+}
+
 /// `Scalar<K> @Cell`
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldType {
     pub name: String,
     pub unit: Option<Dimension>,
     pub marker: Option<String>,
+    pub reaction: Option<ReactionType>,
 }
 
 /// The reference frame declared on a field, as in `[frame: lagrangian]`.

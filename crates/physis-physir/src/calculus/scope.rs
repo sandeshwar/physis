@@ -188,6 +188,9 @@ impl Scope {
         frame: Frame,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        if field.ty.reaction.is_some() {
+            return;
+        }
         match field_statics(&field.ty, Some(frame)) {
             Ok(statics) => {
                 self.define(field.name.clone(), statics);

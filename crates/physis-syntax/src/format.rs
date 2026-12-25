@@ -137,6 +137,13 @@ fn format_field(out: &mut String, field: &Field) {
 
 fn write_field_type(out: &mut String, ty: &FieldType) {
     out.push_str(&ty.name);
+    if let Some(reaction) = &ty.reaction {
+        out.push('<');
+        out.push_str(&reaction.source);
+        out.push_str(" -> ");
+        out.push_str(&reaction.target);
+        out.push('>');
+    }
     if let Some(unit) = &ty.unit {
         write_dimension(out, unit);
     }
