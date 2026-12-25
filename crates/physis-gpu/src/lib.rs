@@ -26,6 +26,12 @@
 //! boundaries, Euler or Heun), again in double-single with a batched
 //! submission and a `f64` census audit.
 //!
+//! [`DsAmrTransport2D`] steps the bricks of a 2D adaptive patch: the host
+//! keeps the quadtree and the split/merge decisions, and the device runs the
+//! same per-level upwind sweep (with `dt / 2^level` subcycling and the
+//! coarse–fine register folded into the coarse cells) as
+//! `physis_discir::amr::Patch::advance`.
+//!
 //! [`DsAmrTransport3D`] steps the bricks of a 3D adaptive patch: the host
 //! keeps the octree and the split/merge decisions, and the device runs the
 //! same per-level upwind sweep (with `dt / 2^level` subcycling and the
@@ -70,6 +76,7 @@
 //! device and `DsTransportSolver3D::new_coupled_with_velocity` binds those
 //! buffers directly, removing the per-step velocity readback and upload.
 
+mod amr2d;
 mod amr3d;
 mod audit;
 mod device;
@@ -90,6 +97,7 @@ mod transport;
 mod transport3d;
 mod velocity3d;
 
+pub use amr2d::{AmrBrick2D, DsAmrTransport2D};
 pub use amr3d::{AmrBrick3D, DsAmrTransport3D};
 pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};

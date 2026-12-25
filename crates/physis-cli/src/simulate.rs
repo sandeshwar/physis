@@ -311,6 +311,8 @@ pub struct AmrOutcome {
     pub diffusivity: f64,
     /// Grid-averaged volumetric heat capacity.
     pub capacity: f64,
+    /// Backend line the report prints, e.g. `cpu (amr)` or `gpu (metal) (amr)`.
+    pub backend: String,
 }
 
 /// Honest statement about what adaptive brick refinement costs on one CPU
@@ -3498,6 +3500,57 @@ pub fn execute_amr(
     max_level: u8,
     step_cap: Option<u32>,
 ) -> Result<AmrOutcome, String> {
+    let setup = amr_setup(config, max_level, step_cap)?;
+    let temperature = &config.temperature;
+    let initial = |x: f64, y: f64| {
+        let i = x.floor() as isize;
+        let j = y.floor() as isize;
+        temperature.value(i, j)
+    };
+    let mut domain = AmrDomain::adaptive(setup.amr_config, initial)
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+    let report = domain.run(setup.intervals);
+
+    Ok(AmrOutcome {
+        report,
+        simulated_seconds: setup.intervals as f64 * setup.coarse_dt,
+        elapsed: Duration::ZERO,
+        bricks_xy: [setup.bricks[0] as usize, setup.bricks[1] as usize],
+        max_level,
+        coarse_dt: setup.coarse_dt,
+        diffusivity: setup.diffusivity,
+        capacity: setup.capacity,
+        backend: "cpu (amr)".to_owned(),
+    })
+}
+
+/// Prepared inputs for one 2D adaptive conduction run.
+pub(crate) struct AmrSetup {
+    pub amr_config: AmrConfig,
+    pub intervals: u32,
+    pub coarse_dt: f64,
+    pub diffusivity: f64,
+    pub capacity: f64,
+    pub bricks: [u32; 2],
+}
+
+/// Reduces a 2D conduction lowering to the adaptive brick model.
+///
+/// The piecewise conductivity and capacity are reduced to their grid averages
+/// and the initial field is sampled onto the base brick grid; the coarse
+/// interval uses the same CFL limit as the dense thermal path and each
+/// level-`l` brick subcycles by `2^l`.
+///
+/// # Errors
+///
+/// Returns a message when the grid does not decompose into square bricks of
+/// the base brick side, when the maximum level is outside the patch's range,
+/// or when the CFL control rejects the step.
+pub(crate) fn amr_setup(
+    config: &ThermalConfig,
+    max_level: u8,
+    step_cap: Option<u32>,
+) -> Result<AmrSetup, String> {
     let grid = &config.grid;
     let nx = grid.nx();
     let ny = grid.ny();
@@ -3558,13 +3611,6 @@ pub fn execute_amr(
     let mean_capacity = capacity_sum / cells;
     let diffusivity = mean_diffusivity / (dx * dy);
 
-    let temperature = &config.temperature;
-    let initial = |x: f64, y: f64| {
-        let i = x.floor() as isize;
-        let j = y.floor() as isize;
-        temperature.value(i, j)
-    };
-
     let amr_config = AmrConfig {
         bricks,
         max_level,
@@ -3575,19 +3621,13 @@ pub fn execute_amr(
         indicator: Indicator::Gradient,
         ..AmrConfig::default()
     };
-    let mut domain = AmrDomain::adaptive(amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
-    let report = domain.run(intervals);
-
-    Ok(AmrOutcome {
-        report,
-        simulated_seconds: intervals as f64 * coarse_dt,
-        elapsed: Duration::ZERO,
-        bricks_xy: [bricks[0] as usize, bricks[1] as usize],
-        max_level,
+    Ok(AmrSetup {
+        amr_config,
+        intervals,
         coarse_dt,
         diffusivity,
         capacity: mean_capacity,
+        bricks,
     })
 }
 
@@ -6779,7 +6819,7 @@ impl fmt::Display for AmrReport<'_> {
             self.config.grid.ny(),
             self.config.grid.dx()
         )?;
-        writeln!(f, "backend: cpu (amr)")?;
+        writeln!(f, "backend: {}", self.outcome.backend)?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
         writeln!(f, "mass drift: 0.0 (relative 0.0)")?;
@@ -6826,7 +6866,10 @@ impl fmt::Display for AmrReport<'_> {
 pub fn amr_to_json(outcome: &AmrOutcome, config: &ThermalConfig) -> String {
     let report = &outcome.report;
     let mut out = String::from("{\n");
-    out.push_str("  \"backend\": \"cpu (amr)\",\n");
+    out.push_str(&format!(
+        "  \"backend\": {},\n",
+        json_string(&outcome.backend)
+    ));
     out.push_str(&format!("  \"steps\": {},\n", report.intervals));
     out.push_str(&format!(
         "  \"simulated_seconds\": {},\n",

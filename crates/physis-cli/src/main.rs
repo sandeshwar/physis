@@ -750,9 +750,9 @@ fn run_tiled(
 ///
 /// Like `--tiles`, the adaptive driver carries the 2D and 3D conduction
 /// thermal models; every other lowering (coupled flow, reaction) is rejected
-/// with exit code 2 instead of being silently stepped on the dense grid. A 3D
-/// run with `--backend gpu` steps its bricks on the device while the split and
-/// merge decisions stay on the host; the 2D adaptive schedule remains CPU-only.
+/// with exit code 2 instead of being silently stepped on the dense grid. A 2D
+/// or 3D run with `--backend gpu` steps its bricks on the device while the
+/// split and merge decisions stay on the host.
 fn run_amr(
     config: &lower::Config,
     max_level: u8,
@@ -763,16 +763,47 @@ fn run_amr(
 ) -> u8 {
     match config {
         lower::Config::Thermal(thermal) => {
-            if backend == BackendRequest::Gpu {
-                eprintln!(
-                    "note: the 2D adaptive schedule steps on the CPU; \
-                     the device adaptive solver covers the 3D path"
-                );
-            }
             if thermal.surrogate.is_some() {
                 eprintln!(
                     "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
                 );
+            }
+            if backend == BackendRequest::Gpu {
+                let device = match backend::resolve(BackendRequest::Gpu, physis_gpu::Device::new) {
+                    Ok(Resolution::Gpu(device)) => device,
+                    Ok(Resolution::Cpu { .. }) => {
+                        unreachable!("an explicit GPU request cannot resolve to the CPU")
+                    }
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                };
+                eprintln!(
+                    "note: the 2D adaptive bricks step on the device \
+                     (per-level upwind sweep in double-single); split and merge \
+                     decisions stay on the host"
+                );
+                let mut outcome = match gpu::execute_amr(thermal, max_level, steps, &device) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return 2;
+                    }
+                };
+                outcome.elapsed = started.elapsed();
+                if json {
+                    print!("{}", simulate::amr_to_json(&outcome, thermal));
+                } else {
+                    println!(
+                        "{}",
+                        simulate::AmrReport {
+                            outcome: &outcome,
+                            config: thermal,
+                        }
+                    );
+                }
+                return 0;
             }
             let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {
                 Ok(outcome) => outcome,
