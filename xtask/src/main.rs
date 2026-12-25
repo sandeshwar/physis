@@ -22,7 +22,10 @@ use physis_discir::{
     CflControl3D, ConservationLedger, ConservationLedger3D, DURATION, FaceVector3D, Grid2D, Grid3D,
     HeatCapacity3D, HotSphereCase, Location, Location3D, Material, Region3D, Scalar2D, Scalar3D,
 };
-use physis_gpu::{Device, Grid, StencilSolver, smooth_field};
+use physis_gpu::{
+    AdvectionScheme3D, CoupledModel3D, Device, DsTransportSolver3D, Grid, Grid3D as GpuGrid3D,
+    StencilSolver, TimeScheme3D, smooth_field,
+};
 use physis_mpm::{Mat3, Mpm, MpmConfig, NeoHookean, block};
 use physis_reaction::bridge::Wall;
 use physis_reaction::spatial::{Diffusivity, SpatialGrid, SpatialSsa};
@@ -65,7 +68,7 @@ const TAU_ACCURACY_BAND: f64 = 0.01;
 /// Allowed relative change of the tau-leap speedup over exact SSA.
 const TAU_SPEEDUP_BAND: f64 = 0.50;
 
-const METRIC_KEYS: [&str; 17] = [
+const METRIC_KEYS: [&str; 18] = [
     "advection_2d_order",
     "advection_3d_order",
     "hot_sphere_energy_drift",
@@ -73,6 +76,7 @@ const METRIC_KEYS: [&str; 17] = [
     "mpm_wave_speed_error",
     "ssa_diffusion_length",
     "gpu_f32_throughput",
+    "coupled3d_gpu_throughput",
     "pressure_3d_warm_iterations",
     "cavity_2d_ghia_error",
     "cavity_3d_midplane_error",
@@ -244,6 +248,7 @@ struct Measurements {
     mpm_wave_speed_error: f64,
     ssa_diffusion_length: f64,
     gpu_f32_throughput: Option<f64>,
+    coupled3d_gpu_throughput: Option<f64>,
     pressure_3d_warm_iterations: f64,
     cavity_2d_ghia_error: f64,
     cavity_3d_midplane_error: f64,
@@ -267,6 +272,7 @@ impl Measurements {
             "mpm_wave_speed_error": self.mpm_wave_speed_error,
             "ssa_diffusion_length": self.ssa_diffusion_length,
             "gpu_f32_throughput": self.gpu_f32_throughput,
+            "coupled3d_gpu_throughput": self.coupled3d_gpu_throughput,
             "pressure_3d_warm_iterations": self.pressure_3d_warm_iterations,
             "cavity_2d_ghia_error": self.cavity_2d_ghia_error,
             "cavity_3d_midplane_error": self.cavity_3d_midplane_error,
@@ -303,6 +309,9 @@ fn measure() -> Result<Measurements, String> {
     eprintln!("xtask bench: GPU stencil throughput…");
     let (gpu_f32_throughput, gpu_adapter) = gpu_throughput();
 
+    eprintln!("xtask bench: 3D coupled GPU throughput (32³)…");
+    let coupled3d_gpu_throughput = coupled3d_gpu_throughput();
+
     eprintln!("xtask bench: 3D pressure iterations (32³)…");
     let pressure_3d_warm_iterations = pressure_3d_warm_iterations();
 
@@ -338,6 +347,7 @@ fn measure() -> Result<Measurements, String> {
         mpm_wave_speed_error,
         ssa_diffusion_length,
         gpu_f32_throughput,
+        coupled3d_gpu_throughput,
         pressure_3d_warm_iterations,
         cavity_2d_ghia_error,
         cavity_3d_midplane_error,
@@ -1208,6 +1218,190 @@ fn gpu_throughput() -> (Option<f64>, Option<String>) {
     (Some(throughput), Some(adapter))
 }
 
+// --- 3D coupled GPU throughput --------------------------------------------
+
+/// Matches the `coupled_transport3d_throughput` example fixture: a 32³ cube
+/// with a solid sphere in the middle and the analytic swirl velocity.
+const COUPLED3D_N: u32 = 32;
+const COUPLED3D_STEPS: u32 = 20;
+const COUPLED3D_REPEATS: usize = 3;
+const COUPLED3D_FLUID_CAPACITY: f64 = 4.0e6;
+const COUPLED3D_FLUID_DIFFUSIVITY: f64 = 1.0e-3;
+const COUPLED3D_SOLID_CAPACITY: f64 = 4.5e6;
+const COUPLED3D_SOLID_DIFFUSIVITY: f64 = 1.0e-2;
+const COUPLED3D_BASE_SPEED: f64 = 0.05;
+const COUPLED3D_SWIRL_SPEED: f64 = 0.15;
+const COUPLED3D_PERIOD: f64 = 1.5;
+
+struct Coupled3dVelocity {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<f64>,
+}
+
+fn coupled3d_swirl(t: f64) -> f64 {
+    COUPLED3D_SWIRL_SPEED * (0.5 + 0.5 * (2.0 * PI * t / COUPLED3D_PERIOD).cos())
+}
+
+fn coupled3d_analytic_velocity(x: f64, y: f64, z: f64, t: f64) -> [f64; 3] {
+    let amplitude = coupled3d_swirl(t);
+    let u = COUPLED3D_BASE_SPEED + amplitude * (PI * x).sin() * (PI * y).cos() * (PI * z).cos();
+    let v = -amplitude * (PI * x).cos() * (PI * y).sin() * (PI * z).cos();
+    [u, v, 0.0]
+}
+
+fn coupled3d_velocity(grid: &Grid3D, t: f64) -> Coupled3dVelocity {
+    let n = grid.nx();
+    let dx = grid.dx();
+    let dy = grid.dy();
+    let dz = grid.dz();
+    let mut x = vec![0.0; (n + 1) * n * n];
+    let mut y = vec![0.0; n * (n + 1) * n];
+    let mut z = vec![0.0; n * n * (n + 1)];
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..=n {
+                let [u, _, _] = coupled3d_analytic_velocity(
+                    i as f64 * dx,
+                    (j as f64 + 0.5) * dy,
+                    (k as f64 + 0.5) * dz,
+                    t,
+                );
+                x[i + (n + 1) * (j + n * k)] = u;
+            }
+        }
+    }
+    for k in 0..n {
+        for j in 0..=n {
+            for i in 0..n {
+                let [_, v, _] = coupled3d_analytic_velocity(
+                    (i as f64 + 0.5) * dx,
+                    j as f64 * dy,
+                    (k as f64 + 0.5) * dz,
+                    t,
+                );
+                y[i + n * (j + (n + 1) * k)] = v;
+            }
+        }
+    }
+    for k in 0..=n {
+        for j in 0..n {
+            for i in 0..n {
+                let [_, _, w] = coupled3d_analytic_velocity(
+                    (i as f64 + 0.5) * dx,
+                    (j as f64 + 0.5) * dy,
+                    k as f64 * dz,
+                    t,
+                );
+                z[i + n * (j + n * k)] = w;
+            }
+        }
+    }
+    Coupled3dVelocity { x, y, z }
+}
+
+/// Best wall-clock throughput (cells/s) of the 3D coupled thermal step on the
+/// device at 32³. Uses the fixture of
+/// `crates/physis-gpu/examples/coupled_transport3d_throughput.rs` (32³ cube,
+/// sphere, analytic swirl) with the TVD-limited scheme the model defaults to.
+fn coupled3d_gpu_throughput() -> Option<f64> {
+    let device = match Device::new() {
+        Ok(device) => device,
+        Err(error) => {
+            eprintln!("xtask bench:   skipped, no usable GPU adapter ({error})");
+            return None;
+        }
+    };
+    let adapter = device.info().name.clone();
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "xtask bench:   skipped, {adapter} timing needs an optimised build (use --release)"
+        );
+        return None;
+    }
+    match coupled3d_gpu_throughput_on(&device) {
+        Ok(throughput) => {
+            eprintln!(
+                "xtask bench:   {adapter}: 32^3 coupled {throughput:.3e} cells/s (best of {COUPLED3D_REPEATS})"
+            );
+            Some(throughput)
+        }
+        Err(error) => {
+            eprintln!("xtask bench:   skipped, 3D coupled step failed ({error})");
+            None
+        }
+    }
+}
+
+fn coupled3d_gpu_throughput_on(device: &Device) -> Result<f64, physis_gpu::GpuError> {
+    let cpu_grid = Grid3D::cube(1.0, COUPLED3D_N as usize).unwrap();
+    let gpu_grid = GpuGrid3D::cube(COUPLED3D_N)?;
+    let dx = cpu_grid.dx();
+    let n = COUPLED3D_N as usize;
+    let mut capacity = vec![0.0; gpu_grid.len()];
+    let mut diffusivity = vec![0.0; gpu_grid.len()];
+    let mut field = vec![0.0; gpu_grid.len()];
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let [cx, cy, cz] = cpu_grid.cell_center(x, y, z);
+                let inside =
+                    ((cx - 0.5) * (cx - 0.5) + (cy - 0.5) * (cy - 0.5) + (cz - 0.5) * (cz - 0.5))
+                        .sqrt()
+                        <= 0.3;
+                let (cap, diff) = if inside {
+                    (COUPLED3D_SOLID_CAPACITY, COUPLED3D_SOLID_DIFFUSIVITY)
+                } else {
+                    (COUPLED3D_FLUID_CAPACITY, COUPLED3D_FLUID_DIFFUSIVITY)
+                };
+                let index = gpu_grid.index(x as u32, y as u32, z as u32);
+                capacity[index] = cap;
+                diffusivity[index] = diff;
+                field[index] =
+                    300.0 + 20.0 * (PI * cx).sin() * (PI * cy).cos() + 10.0 * (PI * cz).sin();
+            }
+        }
+    }
+    let initial = coupled3d_velocity(&cpu_grid, 0.0);
+    let model = CoupledModel3D::new(
+        dx,
+        dx,
+        dx,
+        initial.x,
+        initial.y,
+        initial.z,
+        capacity,
+        diffusivity,
+        0.5,
+    )
+    .with_scheme(AdvectionScheme3D::LimitedSecondOrderUpwind)
+    .with_time(TimeScheme3D::Heun);
+    let mut solver = DsTransportSolver3D::new_coupled(device, gpu_grid, model)?;
+    let dt = 0.9 * solver.stable_dt();
+    let velocities: Vec<Coupled3dVelocity> = (0..COUPLED3D_STEPS)
+        .map(|step| coupled3d_velocity(&cpu_grid, step as f64 * dt))
+        .collect();
+
+    solver.upload_state(&field)?;
+    solver.update_velocity(&velocities[0].x, &velocities[0].y, &velocities[0].z)?;
+    solver.step(dt)?;
+    solver.read_f64()?;
+
+    let cells = gpu_grid.cells() as f64;
+    let mut best = f64::INFINITY;
+    for _ in 0..COUPLED3D_REPEATS {
+        solver.upload_state(&field)?;
+        let started = Instant::now();
+        for velocity in &velocities {
+            solver.update_velocity(&velocity.x, &velocity.y, &velocity.z)?;
+            solver.step(dt)?;
+        }
+        best = best.min(started.elapsed().as_secs_f64());
+        solver.read_f64()?;
+    }
+    Ok(cells * f64::from(COUPLED3D_STEPS) / best.max(f64::MIN_POSITIVE))
+}
+
 // --- 3D conjugate ----------------------------------------------------------
 
 const CONJUGATE_N: usize = 48;
@@ -1950,38 +2144,49 @@ fn tau_leap_metrics() -> (f64, Option<f64>) {
     let cells = tau_all_cells(&grid);
     let wall = Wall::permeable(2, 1000.0, 1.0);
 
-    let mut tau =
-        SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, TAU_HIGH_THRESHOLD)
-            .unwrap();
-    tau.seed_cells(&cells, &[0, 0]).unwrap();
-    tau.set_wall(WallSide3::Left, wall.clone()).unwrap();
-
-    let mut ssa =
-        SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, TAU_HIGH_THRESHOLD)
-            .unwrap();
-    ssa.seed_cells(&cells, &[0, 0]).unwrap();
-    ssa.set_wall(WallSide3::Left, wall).unwrap();
+    let fresh = || {
+        let mut solver =
+            SpatialSsa3::with_threshold(net.clone(), grid.clone(), TAU_SEED, TAU_HIGH_THRESHOLD)
+                .unwrap();
+        solver.seed_cells(&cells, &[0, 0]).unwrap();
+        solver.set_wall(WallSide3::Left, wall.clone()).unwrap();
+        solver
+    };
 
     let continuum = tau_continuum_mean_o2(&net, &grid, burn_in + window);
 
-    let tau_started = Instant::now();
-    tau.run_tau(burn_in, dt).unwrap();
-    tau.reset_statistics();
-    tau.run_tau(burn_in + window, dt).unwrap();
-    let tau_elapsed = tau_started.elapsed();
+    // The exact-SSA side of the ratio is the noisy one, so measure the pair
+    // several times and keep the median speedup rather than one sample.
+    let repeats = if cfg!(debug_assertions) { 1 } else { 3 };
+    let mut speedups = Vec::with_capacity(repeats);
+    let mut tau_mean = 0.0;
+    for _ in 0..repeats {
+        let mut tau = fresh();
+        let tau_started = Instant::now();
+        tau.run_tau(burn_in, dt).unwrap();
+        tau.reset_statistics();
+        tau.run_tau(burn_in + window, dt).unwrap();
+        let tau_elapsed = tau_started.elapsed();
 
-    let ssa_started = Instant::now();
-    ssa.run(burn_in, dt).unwrap();
-    ssa.reset_statistics();
-    ssa.run(burn_in + window, dt).unwrap();
-    let ssa_elapsed = ssa_started.elapsed();
+        let mut ssa = fresh();
+        let ssa_started = Instant::now();
+        ssa.run(burn_in, dt).unwrap();
+        ssa.reset_statistics();
+        ssa.run(burn_in + window, dt).unwrap();
+        let ssa_elapsed = ssa_started.elapsed();
 
-    let tau_mean = tau_mean_o2(&tau, &grid);
+        tau_mean = tau_mean_o2(&tau, &grid);
+        if !cfg!(debug_assertions) {
+            speedups.push(ssa_elapsed.as_secs_f64() / tau_elapsed.as_secs_f64().max(1e-9));
+        }
+    }
+
     let accuracy = (tau_mean - continuum).abs() / continuum;
-    let speedup = if cfg!(debug_assertions) {
+    let speedup = if speedups.is_empty() {
         None
     } else {
-        Some(ssa_elapsed.as_secs_f64() / tau_elapsed.as_secs_f64().max(1e-9))
+        speedups.sort_by(f64::total_cmp);
+        Some(speedups[speedups.len() / 2])
     };
     eprintln!(
         "xtask bench:   tau mean O2 {tau_mean:.2} vs continuum {continuum:.2} \
@@ -2049,6 +2254,9 @@ fn read_baseline(path: &Path) -> Result<Measurements, String> {
         mpm_wave_speed_error: required("mpm_wave_speed_error")?,
         ssa_diffusion_length: required("ssa_diffusion_length")?,
         gpu_f32_throughput: metrics.get("gpu_f32_throughput").and_then(Value::as_f64),
+        coupled3d_gpu_throughput: metrics
+            .get("coupled3d_gpu_throughput")
+            .and_then(Value::as_f64),
         pressure_3d_warm_iterations: required("pressure_3d_warm_iterations")?,
         cavity_2d_ghia_error: required("cavity_2d_ghia_error")?,
         cavity_3d_midplane_error: required("cavity_3d_midplane_error")?,
@@ -2162,6 +2370,13 @@ fn compare(baseline: &Measurements, measured: &Measurements) -> Vec<Outcome> {
         ),
     ];
     outcomes.push(gpu_outcome(baseline, measured));
+    outcomes.push(gpu_metric_outcome(
+        "coupled3d_gpu_throughput",
+        baseline.coupled3d_gpu_throughput,
+        measured.coupled3d_gpu_throughput,
+        &baseline.environment,
+        &measured.environment,
+    ));
     outcomes.push(absolute_band(
         "pressure_3d_warm_iterations",
         baseline.pressure_3d_warm_iterations,
@@ -2221,54 +2436,68 @@ fn compare(baseline: &Measurements, measured: &Measurements) -> Vec<Outcome> {
 }
 
 fn gpu_outcome(baseline: &Measurements, measured: &Measurements) -> Outcome {
-    let metric = "gpu_f32_throughput";
-    match (&baseline.gpu_f32_throughput, &measured.gpu_f32_throughput) {
+    gpu_metric_outcome(
+        "gpu_f32_throughput",
+        baseline.gpu_f32_throughput,
+        measured.gpu_f32_throughput,
+        &baseline.environment,
+        &measured.environment,
+    )
+}
+
+fn gpu_metric_outcome(
+    metric: &'static str,
+    baseline: Option<f64>,
+    measured: Option<f64>,
+    baseline_environment: &Environment,
+    measured_environment: &Environment,
+) -> Outcome {
+    let band = format!("within ±{:.0}% of baseline", THROUGHPUT_BAND * 100.0);
+    match (baseline, measured) {
         (Some(baseline_value), Some(measured_value)) => {
-            if baseline.environment.gpu_adapter != measured.environment.gpu_adapter {
+            if baseline_environment.gpu_adapter != measured_environment.gpu_adapter {
                 Outcome {
                     metric,
-                    baseline: Some(*baseline_value),
-                    measured: Some(*measured_value),
-                    band: format!("within ±{:.0}% of baseline", THROUGHPUT_BAND * 100.0),
+                    baseline: Some(baseline_value),
+                    measured: Some(measured_value),
+                    band,
                     status: Status::Skip(format!(
                         "adapter changed ({} -> {})",
-                        baseline
-                            .environment
+                        baseline_environment
                             .gpu_adapter
                             .as_deref()
                             .unwrap_or("unknown"),
-                        measured
-                            .environment
+                        measured_environment
                             .gpu_adapter
                             .as_deref()
                             .unwrap_or("unknown")
                     )),
                 }
             } else {
-                relative_band(metric, *baseline_value, *measured_value, THROUGHPUT_BAND)
+                relative_band(metric, baseline_value, measured_value, THROUGHPUT_BAND)
             }
         }
         (None, None) => Outcome {
             metric,
             baseline: None,
             measured: None,
-            band: format!("within ±{:.0}% of baseline", THROUGHPUT_BAND * 100.0),
+            band,
             status: Status::Skip(
                 "no throughput measured on this run (no adapter or unoptimised build)".into(),
             ),
         },
-        (None, Some(_)) => Outcome {
+        (None, Some(measured_value)) => Outcome {
             metric,
             baseline: None,
-            measured: measured.gpu_f32_throughput,
-            band: format!("within ±{:.0}% of baseline", THROUGHPUT_BAND * 100.0),
+            measured: Some(measured_value),
+            band,
             status: Status::Skip("baseline has no GPU measurement".into()),
         },
-        (Some(_), None) => Outcome {
+        (Some(baseline_value), None) => Outcome {
             metric,
-            baseline: baseline.gpu_f32_throughput,
+            baseline: Some(baseline_value),
             measured: None,
-            band: format!("within ±{:.0}% of baseline", THROUGHPUT_BAND * 100.0),
+            band,
             status: Status::Skip(
                 "no throughput measured on this run (no adapter or unoptimised build)".into(),
             ),
@@ -2401,6 +2630,7 @@ mod tests {
             mpm_wave_speed_error: -0.0014,
             ssa_diffusion_length: 3.003,
             gpu_f32_throughput: Some(1.0e9),
+            coupled3d_gpu_throughput: Some(4.0e7),
             pressure_3d_warm_iterations: 8.0,
             cavity_2d_ghia_error: 0.056,
             cavity_3d_midplane_error: 0.037,
@@ -2491,6 +2721,14 @@ mod tests {
         let mut measured = healthy();
         measured.gpu_f32_throughput = None;
         measured.environment.gpu_adapter = None;
+        assert!(failures(&baseline, &measured).is_empty());
+
+        let mut measured = healthy();
+        measured.coupled3d_gpu_throughput = Some(2.0e7);
+        assert_eq!(failures(&baseline, &measured), ["coupled3d_gpu_throughput"]);
+        measured.coupled3d_gpu_throughput = Some(4.5e7);
+        assert!(failures(&baseline, &measured).is_empty());
+        measured.coupled3d_gpu_throughput = None;
         assert!(failures(&baseline, &measured).is_empty());
     }
 
@@ -2591,6 +2829,10 @@ mod tests {
         assert_eq!(loaded.advection_2d_order, measured.advection_2d_order);
         assert_eq!(loaded.environment, measured.environment);
         assert_eq!(loaded.gpu_f32_throughput, measured.gpu_f32_throughput);
+        assert_eq!(
+            loaded.coupled3d_gpu_throughput,
+            measured.coupled3d_gpu_throughput
+        );
         assert_eq!(
             loaded.pressure_3d_warm_iterations,
             measured.pressure_3d_warm_iterations

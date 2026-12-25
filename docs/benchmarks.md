@@ -31,6 +31,7 @@ be tried locally, which is how the guard itself is exercised.
 | `mpm_wave_speed_error` | Signed relative error of the axial bar wave speed against `sqrt(E/ρ)` | `crates/physis-mpm/tests/wave_speed.rs` |
 | `ssa_diffusion_length` | Fitted reaction–diffusion length (in cells) of a spatial-SSA profile with `D = 9`, `k = 1` | `crates/physis-reaction/tests/spatial.rs` (`diffusion_limit_profile_matches_analytic_length_within_10_percent`) |
 | `gpu_f32_throughput` | Plain-`f32` stencil throughput in cells/s: 512×512 cells, 100 iterations after 5 warm-up, median of 5 batches | `crates/physis-gpu/examples/throughput.rs` protocol |
+| `coupled3d_gpu_throughput` | 3D coupled thermal-step throughput in cells/s on the device: 32³ grid, 20 Heun steps with a staggered-velocity upload per step, best of 3 repeats | `crates/physis-gpu/examples/coupled_transport3d_throughput.rs` (32³ fixture) |
 | `pressure_3d_warm_iterations` | Mean warm-started multigrid-preconditioned CG iterations of the 3D pressure projection over a sphere-carved predictor at 32³ (after a cold first step) | `crates/physis-discir/tests/flow3d_pressure.rs` (`body_in_fluid_pressure_solve_at_64_cubed`, run at 32³) |
 | `cavity_2d_ghia_error` | Max `|Δu|` against Ghia et al. (1982) Table I for the 2D lid-driven cavity at Re = 100 and 16² | `crates/physis-discir/tests/flow3d_cavity.rs` (`run_2d(16)` and `ghia_error`) |
 | `cavity_3d_midplane_error` | Max `|Δu|` between the 3D lid-driven cavity mid-plane profile and the 2D cavity at Re = 100 and 16³ | `crates/physis-discir/tests/flow3d_cavity.rs` (`lid_driven_cavity_re100_matches_2d`) |
@@ -40,14 +41,14 @@ be tried locally, which is how the guard itself is exercised.
 | `rayleigh_benard3d_critical_ra` | Interpolated critical Rayleigh number from the linear growth rates at Ra = 1500 and Ra = 1800 on the 16×16×4 periodic slab | `crates/physis-discir/tests/rayleigh_benard3d.rs` (`onset_brackets_the_critical_rayleigh_number_in_3d`) |
 | `natural_convection3d_plume_peak` | Peak upward velocity in the plume column above the hot sphere at `n = 12` for the 3D natural-convection case | `crates/physis-discir/tests/natural_convection3d.rs` (`run_case(12)`) |
 | `tau_leap_accuracy` | Relative error of the tau-leaped mean O2 against the threshold-1 continuum reference on the 5×2×2 tissue slab | `crates/physis-reaction/tests/spatial3d_tau.rs` (`tissue_slab_tau_leap_matches_continuum_inside_5_percent_and_beats_exact_ssa`) |
-| `tau_leap_speedup` | Exact-SSA wall clock divided by tau-leap wall clock on the same tissue slab (skipped in debug builds) | `crates/physis-reaction/tests/spatial3d_tau.rs` (same test) |
+| `tau_leap_speedup` | Exact-SSA wall clock divided by tau-leap wall clock on the same tissue slab, median of 3 repeats (skipped in debug builds) | `crates/physis-reaction/tests/spatial3d_tau.rs` (same test) |
 
 The hot-sphere mass total is constant by construction in the closed tank, so the
 energy drift is the meaningful conservation measurement there; the tissue case
 carries the mass (oxygen) balance. The CPU accuracy and iteration metrics are
 deterministic: they come from fixed grids, fixed seeds and fixed step counts, so
-a re-run reproduces the same bits. Only the GPU throughput and the tau-leap
-speedup are timing-sensitive. The 3D cavity, 3D MMS, Rayleigh–Bénard and
+a re-run reproduces the same bits. Only the GPU throughput metrics and the
+tau-leap speedup are timing-sensitive. The 3D cavity, 3D MMS, Rayleigh–Bénard and
 natural-convection measurements are deterministic but release-only in practice:
 their steady-state and growth-rate runs are slow enough that `bench --check` is
 always run with `--release`.
@@ -68,7 +69,8 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `tissue_oxygen_drift` | 2.768e-16 | ≤ max(10× baseline, 1e-12) |
 | `mpm_wave_speed_error` | −1.373e-3 | ±0.01 absolute |
 | `ssa_diffusion_length` | 3.0029 cells | ±10% of baseline |
-| `gpu_f32_throughput` | 7.304e9 cells/s | ±30% of baseline |
+| `gpu_f32_throughput` | 7.791e9 cells/s | ±30% of baseline |
+| `coupled3d_gpu_throughput` | 3.442e7 cells/s | ±30% of baseline |
 | `pressure_3d_warm_iterations` | 7.0 | ±3.0 iterations absolute |
 | `cavity_2d_ghia_error` | 0.0355 | ±0.01 absolute |
 | `cavity_3d_midplane_error` | 0.0511 | ±0.01 absolute |
@@ -79,6 +81,12 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `natural_convection3d_plume_peak` | 0.2619 m/s | ±20% of baseline |
 | `tau_leap_accuracy` | 3.787e-3 | ±0.01 absolute |
 | `tau_leap_speedup` | 6.28× | ±50% of baseline |
+
+This refresh re-measured the timing metrics after the TVD, 3D momentum, tiled
+GPU and reaction work: `tau_leap_speedup` now uses the median of 3 repeats,
+`coupled3d_gpu_throughput` was added for the 32³ 3D coupled device step, and
+`gpu_f32_throughput` was re-measured (within its band). The deterministic
+metrics did not move.
 
 Bands in detail:
 
@@ -105,15 +113,18 @@ Bands in detail:
   value) and the `n = 12` plume peak velocity (±20%, leaving room for the
   resolution study while catching a stalled or unbounded plume).
 - **Tau-leap speedup** compares exact SSA and tau-leaping on the same machine
-  in the same process, so it is robust to absolute speed. The ±50% relative band
-  still catches a regression toward the test's 4× floor.
+  in the same process, so it is robust to absolute speed. The measurement takes
+  the median of 3 repeats so a single scheduling hiccup cannot move the ratio.
+  The ±50% relative band still catches a regression toward the test's 4× floor.
 - **Masked GPU metrics**: when no adapter is available (headless CI, a VM), the
-  throughput measurement is skipped and the check still passes. It is also
+  throughput measurements are skipped and the check still passes. They are also
   skipped when `xtask` is a debug build (host dispatch overhead halves the
   measured rate) and when the adapter name differs from the baseline's:
   cells/second on a different GPU is not a comparison. The tau-leap speedup is
   likewise skipped in a debug build. Regenerate the baseline on the machine in
-  question to record its throughput.
+  question to record its throughput. Both `gpu_f32_throughput` and
+  `coupled3d_gpu_throughput` use the same ±30% relative band; the 3D coupled
+  step guards the 3D coupled device path and the `n = 32` fixture.
 - **MPM wave speed** and **SSA diffusion length** have their own explicit bands
   (`±0.01` absolute and `±10%` relative), both tighter than the acceptance tests
   those fixtures guard (`5%` and `10%` relative to the analytic value).
@@ -123,8 +134,9 @@ Bands in detail:
 These are the `physis run` and library throughput wall clocks behind the GPU
 claims (release build, Apple M4 Max / Metal, best of three, timing-dependent).
 They are not part of `xtask bench` because they move with machine load and the
-GPU model. Re-run them with `scripts/gpu-speedup.sh` and the example commands
-below.
+GPU model; only the 32³ 3D coupled step throughput is guarded as
+`coupled3d_gpu_throughput`. Re-run them with `scripts/gpu-speedup.sh` and the
+example commands below.
 
 | Workload | CPU | GPU | Speed-up | Command |
 | --- | --- | --- | --- | --- |

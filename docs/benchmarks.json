@@ -1,16 +1,17 @@
 {
-  "commit": "19955c9c8fe22dff8984830789392b23e6f1f51c",
+  "commit": "15e02cc91cc6ff74d8a27fbe961f174c583862b9",
   "environment": {
     "gpu_adapter": "Apple M4 Max"
   },
-  "measured_at_unix": 1798186529,
+  "measured_at_unix": 1798221548,
   "metrics": {
     "advection_2d_order": 1.9498441694834365,
     "advection_3d_order": 1.8821076711599884,
     "cavity_2d_ghia_error": 0.03546230986408161,
     "cavity_3d_midplane_error": 0.05108517874253854,
     "conjugate_3d_temperature_error": 0.0037014626484636196,
-    "gpu_f32_throughput": 7303841465.538259,
+    "coupled3d_gpu_throughput": 34417230.67227718,
+    "gpu_f32_throughput": 7791374811.601345,
     "hot_sphere_energy_drift": 0.0,
     "mms_coupled3d_temperature_order": 1.9107955435905872,
     "mms_coupled_velocity_order": 1.90740401504467,
@@ -20,9 +21,9 @@
     "rayleigh_benard3d_critical_ra": 1677.0437189474594,
     "ssa_diffusion_length": 3.002935900082134,
     "tau_leap_accuracy": 0.003787258626752945,
-    "tau_leap_speedup": 6.283302843762982,
+    "tau_leap_speedup": 6.284223944250926,
     "tissue_oxygen_drift": 2.767967795019342e-16
   },
-  "reason": "3D validation baselines: 3D cavity mid-plane error vs 2D, 3D coupled MMS temperature order, 3D Rayleigh-Benard critical Ra and natural-convection plume peak at n=12",
+  "reason": "add the 32^3 3D coupled GPU throughput guard; refresh timing baselines after today's TVD, 3D momentum, tiled GPU and reaction work (tau-leap speedup now median of 3 repeats)",
   "schema": 1
 }
