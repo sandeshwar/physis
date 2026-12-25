@@ -696,7 +696,9 @@ needs more iterations and pays a fixed dispatch and host-sync cost per step.
 At 80×80 (6,400 cells) the device projection is dispatch-bound and **2.3×
 slower** than the host solve. Measured end to end in release against the mixed
 path (device thermal step, host projection), the device projection makes the
-coupled run **4.5× faster at 256²** and **25.8× faster at 512²**. At 256² the
+coupled run **5.4× faster at 256²** and **47× faster at 512²**; against the CPU
+backend the GPU run is **5.3× faster at 256²** and **45× faster at 512²**
+(`--steps 2`, best of three). At 256² the
 reaction diffusion path is **1.32× faster** than the CPU reference (495 s
 against 655 s over the full tissue horizon), despite the one host readback per
 step, and agrees with it to **1.5e-8** relative in penetration depth and in
@@ -965,8 +967,9 @@ keeps the host solve. `Config::Mpm`, `Config::ReactionSpatial3D` and an
 out-of-regime `surrogate` run stay on the CPU with a note. A 2D coupled run
 projects pressure on the device at 65,536 cells or more and keeps it on the
 host below, stating the choice in a note: at 80×80 the device solve is
-dispatch-bound and 2.3× slower, while end to end from 256² it is 4.5× faster
-(and 25.8× faster at 512²) than the mixed path.
+dispatch-bound and 2.3× slower, while end to end from 256² it is 5.4× faster
+(and 47× faster at 512²) than the mixed path and 5.3× (45×) faster than the
+CPU backend.
 
 ## What is not wired yet
 
@@ -1011,7 +1014,7 @@ steps one uniform grid.
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256) | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
-| Device vs host projection | 2.3× slower at 80², 4.5× faster at 256², 25.8× faster at 512² end to end (release) | measured against the mixed path (device thermal step, host projection); timing-dependent |
+| Device vs host projection | 2.3× slower at 80², 5.4× faster at 256², 47× faster at 512² end to end (release); CPU vs GPU 5.3× and 45× | measured against the mixed path (device thermal step, host projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
 | Plume | peak 0.0007926734404617871 m/s at 0.75 R off the axis; column mean 0.00015408439202784852 m/s over 48 cells; edge return flow -0.00011263889885697206 m/s | same run |
 | Pressure solve | 160.09803921568627 CG iterations per step on average, max 174; `max div v` 6.29502858531545e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
@@ -1019,7 +1022,7 @@ steps one uniform grid.
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
-| 3D GPU speed at 96³ | 0.091 s GPU against 0.340 s CPU (release) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
+| 3D GPU speed at 96³ | 0.093 s GPU against 0.300 s CPU (3.2×, release) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
 | 3D coupled result at 32³ | 32 steps, 599.5167872879977 K sphere, 293.15005434316697 K water, max CFL 0.0021034808099576916, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
 | 3D coupled GPU result at 32³ | device projection and thermal diffusion, max CFL 0.00210348081001272, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872879922 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
 | 3D coupled projection threshold | 32,768 cells (32³) | `DEVICE_PROJECTION3D_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` |
@@ -1126,8 +1129,8 @@ water mean temperature: 293.15009736380546 K
 
 With `--backend gpu` the 3D conduction thermal step runs on the Metal device,
 agreeing with the CPU sphere mean to `4.8e-15` relative and keeping the
-relative energy drift at `3.9e-16`; at 96³ the GPU run takes 0.091 s against
-0.340 s for the CPU (release). The GPU report's stable lines:
+relative energy drift at `3.9e-16`; at 96³ the GPU run takes 0.093 s against
+0.300 s for the CPU (release, 3.2×). The GPU report's stable lines:
 
 <!-- architecture-3d-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
