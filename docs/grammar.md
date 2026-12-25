@@ -218,7 +218,8 @@ nabla           = "∇", [ "·", unary | "×", unary | unary ] ;
 partial         = "∂", ( "/", "∂", ident, unary
                        | unary, "/", "∂", ident ) ;
 
-integral        = "∫", [ surface ], expression, [ measure ] ;
+integral        = ( "∫", [ surface ], expression, [ measure ] )
+                | ( "integral", [ surface ], expression, [ measure ] ) ;
 surface         = "_", ident ;
 measure         = ident ;   (* must start with "d" and have length > 1 *)
 
@@ -233,6 +234,11 @@ identifier after `_`, so `∫_S f dA` and `∫ _S f dA` both work. The optional
 character. Because the integrand is a full expression, a measure that touches a
 numeric integrand is read as a unit suffix: `∫ 2dA` is the integral of the
 quantity `2dA`, not an integral with measure `dA`.
+
+The ASCII form is the prefix `integral`, optionally followed by the surface
+(`integral_S f dA`) or a space-separated `_S` (`integral _S f dA`). `integral(f)`
+adjacent to a parenthesis stays an ordinary call; write `integral (f)` or
+`integral_S (f)` for an integral whose integrand is a group.
 
 ### Primary and postfix expressions
 
@@ -333,8 +339,8 @@ character column.
   type names, and `@Cell` is an ordinary marker.
 - Unit literals are opaque text. `physis-core::parse_unit` defines the real unit
   language, but the syntax grammar accepts any non-empty balanced text.
-- The blueprint lists `integral` as an ASCII spelling of `∫`. The parser has no
-  such rewrite: `integral(x)` is an ordinary call. The ASCII spellings that do
-  exist are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and `D/Dt`.
+- The ASCII spellings are `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`,
+  `D/Dt`, and the `integral` prefix. Call syntax still takes precedence, so
+  `integral(x)` is an ordinary call.
 - There are no control-flow or function-definition productions, no indexing, no
   modulo, and no string interpolation.
