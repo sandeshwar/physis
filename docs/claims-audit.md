@@ -4,7 +4,7 @@ This page is the truth table for every quantitative measurement claim in
 `README.md`, `docs/benchmarks.md`, `docs/architecture.md`, the fourteen ADRs
 and `docs/language-reference.md`. Each row records the claim, the value the
 document states, the test or command that reproduces it, and the result of
-running that reproduction on this worktree (2026-12-24, Apple M4 Max, Metal).
+running that reproduction on this worktree (2026-12-25, Apple M4 Max, Metal).
 
 Status vocabulary:
 
@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 233 | 4 | 17 | 26 | 280 |
+| 252 | 4 | 17 | 28 | 301 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `810` | `cargo test --workspace` reports 810 passed (776 library/integration + 34 doctests); `cargo test --workspace -- --list` lists the same total | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `862` | `cargo test --workspace` reports 862 passed (828 library/integration + 34 doctests; one ignored cylinder refinement) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -67,7 +67,7 @@ claims pinned by the docs-snippet tests.
 | R30 | Reaction GPU vs CPU at 256²: 1.32× faster, 495 s against 655 s (release) | `1.32` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | R31 | Reaction GPU agreement with CPU at 256² (depth, supplied, consumed) | `1.5e-8` | same `--grid 256` runs in `--json`: depth relative 1.49e-8, supplied and consumed 1.43e-8; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` bounds the forced-device example at 1e-6 | verified |
 | R32 | 3D conduction GPU path: `backend: gpu (metal)`, sphere 598.3089873403524 K, water 293.15009736380557 K, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement at sphere mean | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu` prints these lines; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
-| R33 | 3D GPU speed at 96³: 0.091 s GPU against 0.340 s CPU | `0.091` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
+| R33 | 3D GPU speed at 96³: 0.093 s GPU against 0.300 s CPU (3.2×) | `0.093` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
 | R34 | `physis check` tissue_oxygen_3d reports ok items | `9` | `physis check examples/tissue_oxygen_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R35 | 3D tissue grid | `16` | `physis run examples/tissue_oxygen_3d.phys --backend cpu` prints `grid: 16 x 8 x 8 cells`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R36 | 3D tissue steps | `202` | same run; same test | verified |
@@ -143,9 +143,9 @@ claims pinned by the docs-snippet tests.
 | G25 | Dispatch cap ~524,280 cells per axis and ~1.07B cells per buffer | `524280` | arithmetic from verified limits (65535×8; 4095 MiB / 4 B) | verified |
 | G26 | Double-single is 1.3–1.6× slower at 512² | `1.3` | `throughput` example; current `1.25x` | excluded |
 | G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
-| G28 | Coupled thermal-step throughput 41× / 68× at 512² / 1280² | `41` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
+| G28 | Coupled thermal-step throughput 35× / 53× at 512² / 1280² (was 41× / 68× before the TVD limiter) | `35` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
 | G29 | Device pressure projection threshold: device at ≥ 65,536 cells (256×256), host below | `65536` | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; a 256² run prints `note: the coupled pressure projection runs on the device (65536 cells, at or above the 65536 cell threshold)` and the 80² run prints the host note; `acceptance.rs::gpu_device_projection_matches_the_cpu_at_256` | verified |
-| G30 | Device projection end-to-end speed-up vs mixed path (release): 4.5× at 256², 25.8× at 512² | `4.5` | timing-dependent measurement against the device-thermal/host-projection path | excluded |
+| G30 | Device projection end-to-end speed-up vs mixed path (release, `--steps 2`): 5.4× at 256², 47× at 512²; CPU vs GPU 5.3× / 45× | `5.4` | timing-dependent measurement against the device-thermal/host-projection path and the CPU backend | excluded |
 | G31 | Device projection at 80² is dispatch-bound and 2.3× slower than the host projection | `2.3` | timing-dependent measurement | excluded |
 | G32 | 3D CPU pressure multigrid cuts the 64³ cold iteration count to 16 (from 563) | `16` | `cargo test -p physis-discir --test flow3d_pressure -- --nocapture` prints `cold 16` | verified |
 | G33 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |
@@ -311,7 +311,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `810` | `cargo test --workspace` reports 810 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `862` | `cargo test --workspace` reports 862 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
@@ -335,7 +335,7 @@ claims pinned by the docs-snippet tests.
 | A22 | Reaction diffusion threshold: device at ≥ 65,536 cells, host note at 961 cells | `65536` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note, `--grid 256 --backend gpu` prints the device note; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | A23 | Reaction GPU 256² result: 196,738 warm-up + 11,651 steps, 495 s vs 655 s (1.32×), agreement 1.5e-8 | `495` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
-| A25 | 3D GPU speed at 96³: 0.091 s GPU against 0.340 s CPU | `0.091` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
+| A25 | 3D GPU speed at 96³: 0.093 s GPU against 0.300 s CPU (3.2×) | `0.093` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
 | A26 | 3D coupled result at `--grid 32`: 32 steps, 599.5167872879864 K sphere, 293.15005434316697 K water, zero drift | `599.5167872879864` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A27 | 3D coupled GPU result at `--grid 32`: energy drift 3.814697265625e-6 (relative 3.895032077081651e-16) | `3.895032077081651e-16` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu`; `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A28 | 3D CPU pressure multigrid: 64³ cold 16 iterations, warm mean 11.0 | `16` | `physis-discir` `flow3d_pressure` prints `3D pressure n=64^3: cold 16, warm mean 11.0` | verified |
@@ -376,6 +376,32 @@ claims pinned by the docs-snippet tests.
 | T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `20275984722` | same run and test | verified |
 | T24 | `--spatial-tau` 3D tissue O2 molecules after | `34079902372` | same run and test | verified |
 
+## Newest validation wave
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| V01 | 2D inflow/outflow Poiseuille mid-channel L2 error (%) | `0.0827` | `cargo test -p physis-discir --test inflow_outflow_channel -- --nocapture` prints `0.0827%` | verified |
+| V02 | 2D channel outlet/inlet flux mismatch | `4.066e-14` | same test prints `relative mismatch=4.066e-14` | verified |
+| V03 | 2D uniform inlet outlet profile error (%) | `0.160` | same test prints `x = 1.938: L2 error vs Poiseuille = 0.160%` | verified |
+| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St | `3.0910` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2730` | verified |
+| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St | `3.28` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.287` against the published `3.22`/`0.30` | verified |
+| V06 | Cylinder Re = 200 on 6 cells/D: Cd and St | `2.7490` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2804` | verified |
+| V07 | Rayleigh–Bénard Ra = 5000 Nu vs Clever & Busse 2.112 (+1.3%) | `2.1393` | `cargo test -p physis-discir --test rayleigh_benard_finite_amplitude -- --nocapture` | verified |
+| V08 | Rayleigh–Bénard Ra = 3000 Nu and rise to Ra = 5000 | `1.6772` | same test prints `+27.6%` | verified |
+| V09 | 3D Taylor–Green mean observed spatial order | `1.979` | `cargo test -p physis-discir --test taylor_green3d_order -- --nocapture` | verified |
+| V10 | 3D multigrid Poisson mean observed order | `2.001` | `cargo test -p physis-discir --test poisson3d_order -- --nocapture` | verified |
+| V11 | de Vahl Davis cavity Ra = 1e3 Nu (benchmark 1.118) | `1.12012` | `cargo test -p physis-discir --test natural_convection_cavity -- --nocapture` | verified |
+| V12 | de Vahl Davis cavity Ra = 1e4 Nu (benchmark 2.243) | `2.26813` | same test | verified |
+| V13 | Conjugate convection Ra_D and 64² solid temperature drop | `1382` | `cargo test -p physis-discir --test conjugate_convection -- --nocapture`; drop `0.2838` | verified |
+| V14 | 3D MPM resampling: particle axis 0.0298 → 0.0250 m and 54 splits | `0.0298` | `cargo test -p physis-mpm --test resample3d -- --nocapture` | verified |
+| V15 | Coupled temporal order (velocity) | `1.101` | `cargo test -p physis-discir --test mms_temporal -- --nocapture`; temperature `1.042`/`1.081` | verified |
+| V16 | Thermal Heun sub-step alone temporal order | `1.947` | same test prints orders `1.947` and `1.968` | verified |
+| V17 | 3D square duct fine L2 error (%) and convergence ratio | `0.8920` | `cargo test -p physis-discir --test flow3d_duct -- --nocapture`; ratio `3.89` | verified |
+| V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.3485` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `2.66e-16` | verified |
+| V19 | 3D SSA threshold sweep spread across 1/100/1000 (%) | `0.06` | `cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture`; resolved continuum `0.79%` from pure SSA | verified |
+| V20 | 3D GPU speed at 96³ (release) | `3.2` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
+| V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
+
 ## Excluded (non-deterministic or hardware-dependent)
 
 All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
@@ -385,10 +411,10 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
 - GPU throughput and double-single cost multipliers (README R16/R17,
   benchmarks B07, ADR 0006 G03/G04/G09/G15/G22, ADR 0009 D08/D09,
   architecture A12/A13).
-- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 41–68×
+- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 35–53×
   range is the coupled thermal step alone and G30/G31 compare the device
-  projection against the mixed path end to end) and the 96³ 3D GPU/CPU wall
-  times (R33, A25).
+  projection against the mixed path and the CPU end to end) and the 96³ 3D
+  GPU/CPU wall times (R33, A25).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18), reaction solver
   costs (ADR 0008 K09), and the 256² reaction CPU/GPU wall times (R30, A23).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).
@@ -412,7 +438,11 @@ cargo test -p physis-discir --test advection --test hot_sphere -- --nocapture
 cargo test -p physis-discir --test flow_cavity --test flow3d_pressure -- --nocapture
 cargo test -p physis-discir --test mms_coupled --test mms_coupled3d --test flux_direction --test flux_direction_3d -- --nocapture
 cargo test -p physis-discir --test rayleigh_benard3d --test flow3d_cavity --test flow_cavity_high_re --test natural_convection3d -- --nocapture
-cargo test -p physis-mpm --test free_fall --test wave_speed --test energy --test mass --test material_3d --test coupling3d -- --nocapture
+cargo test -p physis-discir --test inflow_outflow_channel --test flow3d_inflow --test flow3d_duct -- --nocapture
+cargo test -p physis-discir --test poisson3d_order --test natural_convection_cavity --test mms_temporal -- --nocapture
+cargo test -p physis-discir --test cylinder_drag --test rayleigh_benard_finite_amplitude --test conjugate_convection --test taylor_green3d_order -- --nocapture
+cargo test -p physis-mpm --test free_fall --test wave_speed --test energy --test mass --test material_3d --test coupling3d --test resample3d -- --nocapture
+cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture
 cargo test -p physis-reaction -- --nocapture
 cargo test -p physis-space -- --nocapture
 cargo test -p physis-scale -- --nocapture
@@ -428,8 +458,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 137 claims and
-exits 0 on the current tree (`check-claims: all 137 checked claims match
+measured value falls outside the documented tolerance. It checks 153 claims and
+exits 0 on the current tree (`check-claims: all 153 checked claims match
 docs/claims-audit.md`). The 26 guards from the 3D wave cover the seventh
 example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity
@@ -438,8 +468,11 @@ the z-bar MPM validation. The 29 guards added for the TVD and validation wave
 cover the 2D and 3D manufactured-solution orders, the 3D Rayleigh–Bénard
 critical-Rayleigh bracket, the 3D and high-Re cavities, 3D natural convection,
 3D MPM coupling, the GPU coupled limiter, `--spatial-tau`, and the new
-benchmark baselines. To demonstrate the guard, R08 was temporarily changed
-from `598.9964179535083` to `600.0`; the script exited 1 with `STALE R08:
-documented 600.0, tree produces 598.9964179535083`, and exit 0 was restored
-after reverting the value. Unguarded and excluded claims are not in the
-checked subset.
+benchmark baselines. The 12 guards added for the newest validation wave cover
+the 2D and 3D inflow/outflow channels, the 3D square duct, the 3D multigrid
+Poisson order, the de Vahl Davis cavity, the coupled and Heun temporal orders,
+3D MPM resampling and the 3D SSA threshold sweep. To demonstrate the guard,
+R08 was temporarily changed from `598.9964179535083` to `600.0`; the script
+exited 1 with `STALE R08: documented 600.0, tree produces 598.9964179535083`,
+and exit 0 was restored after reverting the value. Unguarded and excluded
+claims are not in the checked subset.

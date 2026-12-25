@@ -81,8 +81,10 @@ reference to round-off. The coupled run also puts the pressure projection on
 the device once the grid reaches 65,536 cells (256×256); below that it keeps
 the projection on the host and prints a note, because the device solve is
 dispatch-bound and 2.3× slower at 80×80. Measured end to end in release
-against the mixed path (device thermal step, host projection), the device
-projection makes the coupled run 4.5× faster at 256² and 25.8× faster at 512².
+(`--steps 2`, best of three), the GPU backend is 5.3× faster than the CPU at
+256² (0.17 s against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s);
+against the mixed path (device thermal step, host projection) the device
+projection is 5.4× faster at 256² (0.93 s) and 47× faster at 512² (13.3 s).
 Momentum prediction and Brinkman penalization stay on the host either way. The
 same GPU thermal step also runs for a conduction-only module (one with thermal
 laws and no momentum law) and for the 3D conduction path. The reaction path
@@ -198,8 +200,8 @@ water mean temperature: 293.1517366517635 K
 - `pressure CG iterations per step` reports the conjugate-gradient work of
   the projection: the host solve is warm-started and preconditioned by an
   incomplete Cholesky factorisation; the device solve (from 256×256) is a
-  Jacobi-preconditioned double-single CG, so its iteration count is higher and
-  grows with the grid.
+  V-cycle-preconditioned double-single CG with Jacobi smoothing, so its
+  iteration count is higher and grows with the grid.
 - `max |div v| after projection` is the largest discrete divergence over the
   fluid cells right after the projection (the immersed body is not fluid).
 - `max slip speed on body` is the residual slip on a face touching the body
@@ -231,6 +233,18 @@ chosen from the `adaptive` range, add `--grid 48`; the report then shows
 
 An unsupported declaration or a bad run setting exits `2` with an `error:` line
 naming the declaration; a checker error exits `1` before any stepping starts.
+
+The solver's quantitative validation lives in the crate test suites rather than
+the CLI: `cargo test -p physis-discir` covers the 2D and 3D channel Poiseuille
+flows (inflow/outflow boundaries with a homogeneous Dirichlet pressure outlet in
+2D), the parabolic-inlet cylinder at Re = 100 and 200 (the 12-cell/D refinement
+runs with `--ignored` in release), de Vahl Davis and finite-amplitude
+Rayleigh–Bénard convection, 3D Taylor–Green and Poisson convergence, the 3D
+square duct, temporal order and conjugate convection;
+`cargo test -p physis-mpm --test resample3d` covers 3D resampling and
+`cargo test -p physis-reaction --test spatial3d_threshold` the threshold sweep.
+[`docs/claims-audit.md`](claims-audit.md) lists every value with its
+reproduction command.
 
 ### Run the reaction example
 
@@ -282,9 +296,9 @@ in the 2D conduction path.
 With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
-the GPU run takes 0.091 s against 0.340 s for the CPU (release). A 3D *coupled
-flow* run uses the device pressure projection and thermal diffusion at 32,768
-cells or more and stays on the host below, with a note.
+the GPU run takes 0.093 s against 0.300 s for the CPU (release, 3.2×). A 3D
+*coupled flow* run uses the device pressure projection and thermal diffusion at
+32,768 cells or more and stays on the host below, with a note.
 
 Its stable CPU lines are:
 

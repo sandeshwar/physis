@@ -60,10 +60,13 @@ checks without being lowered.
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
-  projection runs on the device: measured end to end in release against the
-  mixed path (device thermal step, host projection), the coupled run is 4.5×
-  faster at 256² and 25.8× faster at 512². The GPU report's stable lines are
-  pinned below.
+  projection runs on the device: measured end to end in release (`--steps 2`,
+  best of three), the GPU backend is 5.3× faster than the CPU at 256² (0.17 s
+  against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s). Against the
+  mixed path (device thermal step, host projection) the device projection is
+  5.4× faster at 256² (0.93 s) and 47× faster at 512² (13.3 s). The earlier
+  4.5×/25.8× predated the 2D coarse-grid V-cycle. The GPU report's stable lines
+  are pinned below.
 
 <!-- readme-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
 
@@ -117,8 +120,8 @@ water mean temperature: 293.1517366517635 K
   (metal)`, energy drift `3.814697265625e-6` (relative
   `3.8952375049298194e-16`), sphere `598.3089873403524 K` and water
   `293.15009736380557 K`, agreeing with the CPU sphere mean to `4.8e-15`
-  relative. At 96³ the GPU run takes 0.091 s against 0.340 s for the CPU
-  (release). An explicit `--grid` on the 3D module runs the coupled 3D flow
+  relative. At 96³ the GPU run takes 0.093 s against 0.300 s for the CPU
+  (release, 3.2×). An explicit `--grid` on the 3D module runs the coupled 3D flow
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
   steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device pressure projection
@@ -185,8 +188,8 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **810 tests** (776 library/integration plus 34
-  doctests). `cargo fmt --all --check` and
+- `cargo test --workspace` passes **862 tests** (828 library/integration plus 34
+  doctests; one ignored 12-cell/D cylinder benchmark). `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records the clean-checkout
@@ -205,6 +208,29 @@ See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
+boundaries and the pressure outlet became a homogeneous Dirichlet condition in
+2D (the 3D projection balances the outlet flux), which removes the singular
+open-domain Poisson problem and keeps the outlet divergence at round-off. The
+new channel fixtures match plane Poiseuille to 0.0827% at mid-channel in 2D and
+0.3485% in 3D, with 3D inlet/outlet flux matching to 2.66e-16. The cylinder
+benchmark now uses the parabolic inlet: Re = 100 measures Cd 3.091/St 0.273 on
+the bounded 6-cell/D grid and Cd 3.28/St 0.287 on the 12-cell/D refinement, and
+Re = 200 measures Cd 2.749/St 0.280. Natural convection now includes de Vahl
+Davis (Nu 1.12012 at Ra = 1e3, 2.26813 at Ra = 1e4), finite-amplitude
+Rayleigh–Bénard (Nu 2.1393 at Ra = 5000 against Clever & Busse 2.112) and
+conjugate convection around a hot disc (Ra_D = 1382). Spatial convergence is
+measured at order 1.979 for 3D Taylor–Green and 2.001 for the 3D multigrid
+Poisson solve, and the 3D square duct matches its series solution to 0.892%
+with a 3.89× refinement ratio. The temporal study shows the coupled split is
+first order (velocity 1.10, temperature 1.04–1.08) even though the thermal Heun
+sub-step alone is second order (1.95). 3D MPM resampling bounds the particle
+axis from 0.0298 m to 0.0250 m with exact mass and zero energy change, and
+a threshold sweep over 1/100/1000 spreads the steady-state O2 mean by only
+0.06%. The GPU speedups were refreshed after the V-cycle and TVD limiter: 5.3×
+at 256² and 45× at 512² against the CPU (5.4×/47× against the mixed path), and
+3.2× at 96³.
 
 2026-12-25: the coupled advection is now TVD-limited second-order upwind (a
 minmod slope limiter) in the 2D momentum and thermal operators, the 3D thermal
@@ -321,6 +347,10 @@ keeps them on the host below with a note; the 3D spatial reaction solver and
 `Config::Mpm` stay on the CPU with a note. `--tiles BX BY [BZ]` and `--amr` run
 the 2D and 3D conduction paths on the brick decomposition; coupled and reaction
 runs are rejected with status `2` and a message naming the lowering.
+Inflow/outflow boundary conditions, the 3D momentum limiter choice and MPM
+resampling remain library-level: the CLI lowers no-slip flow domains, leaves
+3D momentum advection at the unlimited second-order default, and does not
+expose resampling.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
