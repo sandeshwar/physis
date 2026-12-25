@@ -247,9 +247,10 @@ field q : Flux<W/(m*K)> @Face over Tank = 1<W/(m*K)>
 field speed : Scalar<mm/s> @Cell over Tank = 2.5<mm/s>
 ```
 
-The checker resolves every unit it needs in order to type an expression. It
-calls `physis_core::parse_unit` and reports an `UnitNotParseable` diagnostic if
-the text is malformed; the core function returns
+The checker validates every unit literal it sees — in expressions, field types,
+domain type arguments, attributes, bindings and solve settings — and reports an
+`UnitNotParseable` diagnostic naming the declaration and the place where the
+unit appeared. It calls `physis_core::parse_unit`; the core function returns
 `Result<Unit, UnitError>`. `UnitError` distinguishes `Empty`,
 `UnexpectedCharacter`, `UnexpectedEnd`, `UnknownUnit`, `UnbalancedParenthesis`,
 `ZeroDivisor`, `NonFiniteScale`, `NestingTooDeep`, and `Overflow`, and carries
@@ -469,8 +470,9 @@ diag/domain.phys:1:13: error: expected `:`
 ```
 
 The parser does not validate the type name, the coordinate unit, the box, or the
-adaptive range. `physis check` resolves an `embedded_in` name and any parameter
-mentioned by an attribute, but not the geometry. `physis run` is stricter about
+adaptive range. `physis check` resolves an `embedded_in` name, validates the
+coordinate unit and the units of attribute values, checks the box geometry, and
+resolves any parameter mentioned by an attribute. `physis run` is stricter about
 the one domain it supports: it requires `Volume2D` with a parseable coordinate
 unit, a two-axis `box`, and an `adaptive` range, and rejects every other
 `domain` attribute or `embedded_in`.
@@ -920,10 +922,6 @@ cover.
   declarations and body properties are indexed, but only their fields are
   checked. Attributes, material binding values and solve settings are not a
   typed semantic model.
-- **Unit coverage everywhere.** A unit is validated when an expression or field
-  type is type-checked. Units in untyped positions, such as a domain type
-  argument, escape `physis check`; `physis run` validates the coordinate unit of
-  the one domain it supports.
 - **Markers as the primary topological form.** The type name decides the form
   when it is known, so `Scalar @Cell` is a 0-form at cells and cannot be used as
   a 3-form. The marker is only a fallback for an unknown type name. There is no
