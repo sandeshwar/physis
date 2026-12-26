@@ -195,13 +195,13 @@ device: the report says `backend: gpu (metal)` and agrees with the CPU
 reference to round-off. The coupled run also puts the momentum prediction, Brinkman penalization and
 pressure projection on the device once the grid reaches 65,536 cells
 (256×256); below that it keeps them on the host and prints a note, because the
-device solve is dispatch-bound and 2.3× slower at 80×80. Measured end to end
-in release
-(`--steps 2`, best of three), the GPU backend is 5.3× faster than the CPU at
-256² (0.17 s against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s);
+device momentum path is dispatch-bound and 1.8× slower at 80×80. Measured end
+to end in release
+(`--steps 2`, best of three), the GPU backend is 6.2× faster than the CPU at
+256² (0.124 s against 0.766 s) and 59× faster at 512² (0.193 s against 11.4 s);
 against the mixed path (device thermal step, host prediction and projection)
-the device path is 5.4× faster at 256² (0.93 s) and 47× faster at 512²
-(13.3 s). The 3D coupled path puts its momentum prediction, Brinkman
+the device path is 7.9× faster at 256² (0.978 s) and 59× faster at 512²
+(11.4 s). The 3D coupled path puts its momentum prediction, Brinkman
 penalization, pressure projection and coupled thermal advection–diffusion on
 the device at 32,768 cells or more and keeps them on the host below with a
 note. The

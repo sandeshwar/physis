@@ -155,10 +155,10 @@ claims pinned by the docs-snippet tests.
 | G25 | Dispatch cap ~524,280 cells per axis and ~1.07B cells per buffer | `524280` | arithmetic from verified limits (65535×8; 4095 MiB / 4 B) | verified |
 | G26 | Double-single is 1.3–1.6× slower at 512² | `1.3` | `throughput` example; current `1.25x` | excluded |
 | G27 | Census readback is 8×13.2 MB at 1280² | `13.2` | derived from 1280² haloed f32 pair and `CENSUS_BUCKETS = 8` | verified |
-| G28 | Coupled thermal-step throughput 35× / 53× at 512² / 1280² (was 41× / 68× before the TVD limiter) | `35` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
+| G28 | Coupled thermal-step throughput 46× / 80× at 512² / 1280² | `46` | `cargo run --release -p physis-gpu --example coupled_throughput`; thermal step alone, library-level, not an end-to-end CLI speed-up | excluded |
 | G29 | Device pressure projection threshold: device at ≥ 65,536 cells (256×256), host below | `65536` | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; a 256² run prints `note: the coupled pressure projection runs on the device (65536 cells, at or above the 65536 cell threshold)` and the 80² run prints the host note; `acceptance.rs::gpu_device_projection_matches_the_cpu_at_256` | verified |
-| G30 | Device projection end-to-end speed-up vs mixed path (release, `--steps 2`): 5.4× at 256², 47× at 512²; CPU vs GPU 5.3× / 45× | `5.4` | timing-dependent measurement against the device-thermal/host-prediction-and-projection path and the CPU backend | excluded |
-| G31 | Device projection at 80² is dispatch-bound and 2.3× slower than the host projection | `2.3` | timing-dependent measurement | excluded |
+| G30 | Device momentum path end-to-end speed-up vs mixed path (release, `--steps 2`): 7.9× at 256², 59× at 512²; CPU vs GPU 6.2× / 59× | `7.9` | timing-dependent measurement against the device-thermal/host-prediction-and-projection path and the CPU backend | excluded |
+| G31 | Device momentum path at 80² is dispatch-bound and 1.8× slower than the host path | `1.8` | timing-dependent measurement | excluded |
 | G32 | 3D CPU pressure multigrid cuts the 64³ cold iteration count to 16 (from 563) | `16` | `cargo test -p physis-discir --test flow3d_pressure -- --nocapture` prints `cold 16` | verified |
 | G33 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |
 | G34 | 3D GPU V-cycle at 64³: 16 cold vs 512 Jacobi-only (32× fewer) | `32` | ADR 0006 measured table; iteration counts deterministic on the fixture | verified |
@@ -424,9 +424,9 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
 - GPU throughput and double-single cost multipliers (README R16/R17,
   benchmarks B07, ADR 0006 G03/G04/G09/G15/G22, ADR 0009 D08/D09,
   architecture A12/A13).
-- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 35–53×
+- GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 46–80×
   range is the coupled thermal step alone and G30/G31 compare the device
-  projection against the mixed path and the CPU end to end) and the 96³ 3D
+  momentum path against the mixed path and the CPU end to end) and the 96³ 3D
   GPU/CPU wall times (R33, A25).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18), reaction solver
   costs (ADR 0008 K09), and the 256² reaction CPU/GPU wall times (R30, A23).

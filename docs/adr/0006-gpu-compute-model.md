@@ -223,17 +223,14 @@ data and `dt`.
 
 | Grid | CPU wall | GPU wall (best) | GPU-only | GPU throughput | Thermal-step speed-up |
 | --- | --- | --- | --- | --- | --- |
-| 512² (262k cells) | 1.039 s, **1.01e7 cells/s** | 0.0295 s | 5.49 ms | **3.55e8 cells/s** wall, 1.91e9 GPU-only | **35x** |
-| 1280² (1.64M cells) | 2.553 s, **1.28e7 cells/s** | 0.0482 s | 13.1 ms | **6.80e8 cells/s** wall, 2.51e9 GPU-only | **53x** |
+| 512² (262k cells) | 0.706 s, **1.49e7 cells/s** | 0.0153 s | 2.86 ms | **6.86e8 cells/s** wall, 3.67e9 GPU-only | **46x** |
+| 1280² (1.64M cells) | 2.264 s, **1.45e7 cells/s** | 0.0283 s | 8.72 ms | **1.16e9 cells/s** wall, 3.76e9 GPU-only | **80x** |
 
-The coupled step costs roughly 2e9 cells/s on the GPU (two passes over the
-faces per Heun stage, now with the TVD minmod limiter), below the uniform
-transport solver's GPU-only rate (~3.6e9 cells/s at 512²) because the limiter
-adds arithmetic, and the CPU reference stays flat at ~1.0-1.3e7 cells/s, so the
-thermal-step speed-up grows with the grid. Both sides are slower than the
-pre-TVD figures (41x at 512² and 68x at 1280²): the limiter costs more per cell
-on the GPU, so the ratio went down. These figures are the thermal step alone,
-measured at library level; they are not an end-to-end CLI speed-up.
+The coupled step costs roughly 3.7e9 cells/s on the GPU (two passes over the
+faces per Heun stage with the TVD minmod limiter), while the CPU reference
+stays flat at ~1.4e7 cells/s, so the thermal-step speed-up grows with the grid.
+These figures are the thermal step alone, measured at library level; they are
+not an end-to-end CLI speed-up.
 
 Commands:
 
@@ -250,36 +247,36 @@ The CLI now wires this path. `physis-cli`'s `execute_coupled` builds a
 piecewise capacity/diffusivity and the `Region` mask, constructs
 `DsTransportSolver::new_coupled`, and per step calls `update_velocity` with the
 projected velocity before `step`, reading the field back at census intervals.
-The momentum prediction and Brinkman penalization still run on the host and
-dominate the wall clock below the projection threshold. The pressure projection
-now runs on the device from 65,536 cells (see the next section); at 80×80 it
-stays on the host and the run is about as fast as the CPU one. The 35–53×
-figures above are the coupled thermal step alone, not an end-to-end CLI
-speed-up.
+The momentum prediction and Brinkman penalization run on the host below the
+65,536-cell threshold and dominate the wall clock there. From 65,536 cells the
+device predicts momentum and projects pressure (see the next section); at
+80×80 the run stays on the host path and takes about as long as the CPU one.
+The 46–80× figures above are the coupled thermal step alone, not an end-to-end
+CLI speed-up.
 
-## Coupled pressure projection: device from 65,536 cells
+## Coupled momentum step: device from 65,536 cells
 
-The coupled momentum step splits by cost. Momentum prediction and Brinkman
-penalization stay on the host (`IncompressibleFlow::predict_velocity`); the
-pressure projection runs on the device through `PressureProjection` when the
-grid has at least **65,536 cells** (256×256) and stays on the host below that.
-The rule is `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`
-(overridable with `PHYSIS_GPU_PROJECTION_MIN_CELLS` for measurements), and
-every coupled run prints the choice and the cell count in a `note:` line.
+The coupled momentum step splits by cost. Below the threshold, the momentum
+prediction and Brinkman penalization run on the host
+(`IncompressibleFlow::predict_velocity`) and the pressure projection stays on
+the host reference solver. When the grid has at least **65,536 cells**
+(256×256), the momentum prediction runs through `MomentumPredictor` and the
+pressure projection through `PressureProjection` on the device. The rule is
+`DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` (overridable
+with `PHYSIS_GPU_PROJECTION_MIN_CELLS` for measurements), and every coupled
+run prints the choice and the cell count in a `note:` line.
 
 The threshold is a measured crossover. The device solve is a
 V-cycle-preconditioned CG in double-single, while the host solve uses an
 IC(0)-preconditioned CG warm-started from the previous potential. The device
 pays a fixed dispatch and host-sync cost per step. At 80×80 (6,400 cells) the
-grid is dispatch-bound and the device projection is **2.3× slower** than the
-host solve, so the CLI keeps the host path there and says why. Measured end to
-end in release (`--steps 2`, best of three), the GPU backend is **5.3× faster
-than the CPU at 256²** (0.17 s against 0.90 s) and **45× faster at 512²**
-(0.28 s against 12.8 s). Against the mixed path (device thermal step, host
-projection) the device projection is **5.4× faster at 256²** (0.93 s) and
-**47× faster at 512²** (13.3 s). The earlier 4.5×/25.8× predated the 2D
-coarse-grid V-cycle; the TVD limiter costs both sides (see the thermal-step
-table above), but the device projection wins more than that at both grids.
+grid is dispatch-bound and the device momentum path is **1.8× slower** than
+the host path, so the CLI keeps the host path there and says why. Measured end
+to end in release (`--steps 2`, best of three), the GPU backend is **6.2×
+faster than the CPU at 256²** (0.124 s against 0.766 s) and **59× faster at
+512²** (0.193 s against 11.4 s). Against the mixed path (device thermal step,
+host prediction and projection) the device momentum path is **7.9× faster at
+256²** (0.978 s) and **59× faster at 512²** (11.4 s).
 
 The 80×80 coupled report keeps its numbers (sphere 598.9964179535209 K, water
 293.1517366517635 K, energy residual 1.9073486328125e-6 J, relative
@@ -487,14 +484,14 @@ queries around the two cell-parallel stages. The CPU column is
 
 | Grid | Cells | CPU wall | CPU throughput | GPU wall (best) | GPU throughput | GPU-only | Speed-up |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 32³ | 32,768 | 0.0895 s | 7.32e6 cells/s | 0.01684 s | **3.89e7 cells/s** | 1.66e8 cells/s | **5.3x** |
-| 64³ | 262,144 | 0.6905 s | 7.59e6 cells/s | 0.04964 s | **1.06e8 cells/s** | 2.69e8 cells/s | **13.9x** |
+| 32³ | 32,768 | 0.0884 s | 7.41e6 cells/s | 0.0167 s | **3.92e7 cells/s** | 1.66e8 cells/s | **5.3x** |
+| 64³ | 262,144 | 0.681 s | 7.70e6 cells/s | 0.0506 s | **1.04e8 cells/s** | 3.04e8 cells/s | **13.5x** |
 
 Agreement against the CPU after the timed 20 steps was 1.41e-13 (32³) and
 4.77e-13 (64³); the audited relative drift was 8.6e-17 and 1.9e-16. These are
 slower than the pre-TVD 6.6x/14.5x on both sides because the coupled 3D
 advection now runs the limited second-order flux: the GPU speed-up fell to
-5.3x/13.9x. The host-device gap is larger than the uniform 3D path's because
+5.3x/13.5x. The host-device gap is larger than the uniform 3D path's because
 each step re-uploads the three face arrays from the host (at 64³ that is about
 6.4 MB per step); a CLI path that keeps the projected velocity on the device
 would remove that upload.

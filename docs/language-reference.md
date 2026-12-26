@@ -1379,9 +1379,9 @@ cover.
   projects pressure on the device when the grid has at least 65,536 cells
   (256×256) and keeps them on the host below, stating the projection choice in
   a `note:` line: at 80×80 the
-  device solve is dispatch-bound and 2.3× slower, while measured end to end in
-  release (`--steps 2`, best of three) the GPU run is 5.3× faster than the CPU
-  at 256² and 45× faster at 512², and the device projection is 5.4× (47×)
+  device momentum path is dispatch-bound and 1.8× slower, while measured end to
+  end in release (`--steps 2`, best of three) the GPU run is 6.2× faster than
+  the CPU at 256² and 59× faster at 512², and the device path is 7.9× (59×)
   faster than the mixed path there. A 2D reaction run puts its zero-velocity
   diffusion step, capillary wall exchange, implicit Michaelis–Menten uptake
   and conservation accumulators on the device at 65,536 cells or more and

@@ -915,13 +915,12 @@ The thresholds are measured crossovers, not guesses. The 2D device solve is a
 V-cycle-preconditioned double-single CG, while the host solve uses an
 IC(0)-preconditioned CG warm-started from the previous potential; the device
 pays a fixed dispatch and host-sync cost per step. At 80×80 (6,400 cells) the
-device projection is dispatch-bound and **2.3× slower** than the host solve.
+device momentum path is dispatch-bound and **1.8× slower** than the host path.
 Measured end to end in release (`--steps 2`, best of three), the GPU backend is
-**5.3× faster than the CPU at 256²** (0.17 s against 0.90 s) and **45× faster
-at 512²** (0.28 s against 12.8 s); against the mixed path (device thermal step,
-host prediction and projection) the device path is **5.4× faster at 256²** (0.93 s) and
-**47× faster at 512²** (13.3 s). The earlier 4.5×/25.8× predated the 2D
-coarse-grid V-cycle. At 256² the reaction step on the device is **111× faster**
+**6.2× faster than the CPU at 256²** (0.124 s against 0.766 s) and **59× faster
+at 512²** (0.193 s against 11.4 s); against the mixed path (device thermal step,
+host prediction and projection) the device path is **7.9× faster at 256²** (0.978 s) and
+**59× faster at 512²** (11.4 s). At 256² the reaction step on the device is **111× faster**
 than the CPU reference in this run (8.8 s against 977 s over the full tissue
 horizon; the CPU run shared the machine with other worktree jobs, and the
 earlier clean 655 s reference gives ≈74×), and agrees with it to **2.6e-8**
@@ -1226,9 +1225,9 @@ tau-leaping) on the host, with only the continuum diffusion step on the device
 at 65,536 cells or more. A 2D coupled run
 predicts momentum and projects pressure on the device at 65,536 cells or more
 and keeps both on the host below, stating the projection choice in a note: at
-80×80 the device solve is
-dispatch-bound and 2.3× slower, while end to end from 256² it is 5.4× faster
-(and 47× faster at 512²) than the mixed path and 5.3× (45×) faster than the
+80×80 the device momentum path is
+dispatch-bound and 1.8× slower, while end to end from 256² it is 7.9× faster
+(and 59× faster at 512²) than the mixed path and 6.2× (59×) faster than the
 CPU backend.
 
 ## What is not wired yet
@@ -1271,7 +1270,7 @@ steps one uniform grid.
 | Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256); the 2D coupled momentum predictor uses the same gate | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
-| Device vs host path | 2.3× slower at 80², 5.4× faster at 256², 47× faster at 512² end to end (release); CPU vs GPU 5.3× and 45× | measured against the mixed path (device thermal step, host prediction and projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
+| Device vs host path | 1.8× slower at 80², 7.9× faster at 256², 59× faster at 512² end to end (release); CPU vs GPU 6.2× and 59× | measured against the mixed path (device thermal step, host prediction and projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
 | Plume | peak 0.0007926734404617871 m/s at 0.75 R off the axis; column mean 0.00015408439202784852 m/s over 48 cells; edge return flow -0.00011263889885697206 m/s | same run |
 | Pressure solve | 160.09803921568627 CG iterations per step on average, max 174; `max div v` 6.29502858531545e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
