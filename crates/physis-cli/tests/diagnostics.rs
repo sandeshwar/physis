@@ -1,7 +1,7 @@
 //! End-to-end rendering of semantic diagnostics with real source spans.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +25,71 @@ fn check(path: &PathBuf) -> String {
         .expect("the physis binary runs");
     assert_eq!(output.status.code(), Some(1), "expected a failed check");
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root")
+}
+
+/// Extracts the variant names declared in `DiagnosticKind`.
+fn diagnostic_kind_variants(source: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    let mut inside = false;
+    for line in source.lines() {
+        if line.trim_end() == "pub enum DiagnosticKind {" {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if line == "}" {
+            break;
+        }
+        let Some(rest) = line.strip_prefix("    ") else {
+            continue;
+        };
+        let Some(first) = rest.chars().next() else {
+            continue;
+        };
+        if !first.is_ascii_uppercase() {
+            continue;
+        }
+        let name: String = rest
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+            .collect();
+        if !name.is_empty() {
+            variants.push(name);
+        }
+    }
+    variants
+}
+
+#[test]
+fn every_diagnostic_kind_is_catalogued() {
+    let root = workspace_root();
+    let source = fs::read_to_string(root.join("crates/physis-physir/src/check/mod.rs"))
+        .expect("read the checker source");
+    let variants = diagnostic_kind_variants(&source);
+    assert!(
+        variants.len() >= 40,
+        "expected to find the DiagnosticKind variants, found {variants:?}"
+    );
+
+    let doc = fs::read_to_string(root.join("docs/reference/diagnostics.md"))
+        .expect("read docs/reference/diagnostics.md");
+    let missing: Vec<&String> = variants
+        .iter()
+        .filter(|variant| !doc.contains(&format!("| `{variant}` |")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "docs/reference/diagnostics.md is missing DiagnosticKind rows for: {missing:?}"
+    );
 }
 
 #[test]
