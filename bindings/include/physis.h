@@ -23,10 +23,14 @@ typedef enum physis_severity {
     PHYSIS_SEVERITY_WARNING = 1
 } physis_severity;
 
-/* One diagnostic: a NUL-terminated UTF-8 message and its severity. */
+/* One diagnostic: a NUL-terminated UTF-8 message, its severity and the
+   1-based line and column of the offending span. Together they reproduce the
+   `path:line:column: severity: message` line `physis check` prints. */
 typedef struct physis_diagnostic {
     const char *message;
     physis_severity severity;
+    size_t line;
+    size_t column;
 } physis_diagnostic;
 
 /* A batch of diagnostics owned by the library until physis_diagnostics_free. */
@@ -65,9 +69,10 @@ const char *physis_version(void);
  *
  * Returns a diagnostics batch. `status` is PHYSIS_OK when no error-severity
  * diagnostics were found, PHYSIS_ERROR_CHECK when at least one was, and a
- * negative code for unusable input. Messages are the text `physis check` prints
- * after the `path: severity:` prefix; syntax errors also carry the location as
- * `line L, column C: <message>`.
+ * negative code for unusable input. `message` is the text `physis check` prints
+ * after its `path:line:column: severity:` prefix, and `line`/`column` are the
+ * 1-based location it prints in that prefix. Both syntax and semantic
+ * diagnostics carry a location.
  *
  * The caller must release the batch with physis_diagnostics_free.
  */

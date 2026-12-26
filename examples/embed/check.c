@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
     for (size_t index = 0; index < diagnostics.count; index++) {
         const physis_diagnostic *item = &diagnostics.items[index];
         failed |= item->severity == PHYSIS_SEVERITY_ERROR;
-        fprintf(stderr, "%s: %s: %s\n", path,
+        fprintf(stderr, "%s:%zu:%zu: %s: %s\n", path, item->line, item->column,
                 item->severity == PHYSIS_SEVERITY_ERROR ? "error" : "warning",
                 item->message);
     }

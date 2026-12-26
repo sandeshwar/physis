@@ -1105,7 +1105,10 @@ the solver's output fields, adding no crate to the CLI.
 ### `physis-ffi`
 
 Three C entry points declared in `bindings/include/physis.h`, with panics caught
-at the boundary. `physis_run_file` writes the same JSON as `physis run --json`
+at the boundary. `physis_check` returns each diagnostic's message, severity and
+1-based `line`/`column`, so a host can reproduce `physis check`'s
+`path:line:column: severity: message` output. `physis_run_file` writes the same
+JSON as `physis run --json`
 by compiling the CLI's `lower.rs` and `simulate.rs` into the FFI crate. The host
 path is CPU-only: the crate does not depend on `physis-gpu`, so the report's
 `backend` field always reads `"cpu"`, including for a module whose `physis run`

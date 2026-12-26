@@ -55,7 +55,8 @@ impl From<CheckSeverity> for PhysisSeverity {
     }
 }
 
-/// One diagnostic message and its severity.
+/// One diagnostic message, its severity and the 1-based source location of
+/// the offending span.
 ///
 /// `message` points at a NUL-terminated UTF-8 string owned by the surrounding
 /// [`PhysisDiagnostics`]; do not free it directly.
@@ -63,10 +64,14 @@ impl From<CheckSeverity> for PhysisSeverity {
 #[derive(Debug, Clone, Copy)]
 pub struct PhysisDiagnostic {
     /// NUL-terminated message text, as `physis check` prints it after the
-    /// `path: severity:` prefix.
+    /// `path:line:column: severity:` prefix.
     pub message: *mut c_char,
     /// Whether the diagnostic is an error or a warning.
     pub severity: PhysisSeverity,
+    /// 1-based line of the offending span, matching `physis check`.
+    pub line: usize,
+    /// 1-based column of the offending span, matching `physis check`.
+    pub column: usize,
 }
 
 /// A batch of diagnostics returned by [`physis_check`].
@@ -110,6 +115,9 @@ pub extern "C" fn physis_version() -> *const c_char {
 
 /// Parses and checks `source` (`len` bytes, not NUL-terminated).
 ///
+/// Each returned [`PhysisDiagnostic`] carries the message text, severity and
+/// 1-based source span that `physis check` prints.
+///
 /// # Safety
 ///
 /// `source` must point to at least `len` readable bytes for the duration of the
@@ -138,21 +146,37 @@ fn check_source(source: *const c_char, len: usize) -> PhysisDiagnostics {
     collect_diagnostics(text)
 }
 
+/// One diagnostic before it is copied into the ABI struct.
+struct Collected {
+    severity: PhysisSeverity,
+    line: usize,
+    column: usize,
+    message: String,
+}
+
 fn collect_diagnostics(source: &str) -> PhysisDiagnostics {
-    let mut collected: Vec<(PhysisSeverity, String)> = Vec::new();
+    let mut collected: Vec<Collected> = Vec::new();
     match parse(source) {
         Ok(items) => {
             for diagnostic in check_items(&items) {
-                collected.push((diagnostic.severity.into(), diagnostic.message));
+                let (line, column) = line_column(source, diagnostic.span.start);
+                collected.push(Collected {
+                    severity: diagnostic.severity.into(),
+                    line,
+                    column,
+                    message: diagnostic.message,
+                });
             }
         }
         Err(errors) => {
             for error in errors {
                 let (line, column) = line_column(source, error.span.start);
-                collected.push((
-                    PhysisSeverity::Error,
-                    format!("line {line}, column {column}: {}", error.message),
-                ));
+                collected.push(Collected {
+                    severity: PhysisSeverity::Error,
+                    line,
+                    column,
+                    message: error.message,
+                });
             }
         }
     }
@@ -177,18 +201,20 @@ fn line_column(source: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn into_abi(collected: Vec<(PhysisSeverity, String)>) -> PhysisDiagnostics {
+fn into_abi(collected: Vec<Collected>) -> PhysisDiagnostics {
     if collected.is_empty() {
         return PhysisDiagnostics::error(PHYSIS_OK);
     }
     let failed = collected
         .iter()
-        .any(|(severity, _)| *severity == PhysisSeverity::Error);
+        .any(|item| item.severity == PhysisSeverity::Error);
     let items: Vec<PhysisDiagnostic> = collected
         .into_iter()
-        .map(|(severity, message)| PhysisDiagnostic {
-            message: leak_message(&message),
-            severity,
+        .map(|item| PhysisDiagnostic {
+            message: leak_message(&item.message),
+            severity: item.severity,
+            line: item.line,
+            column: item.column,
         })
         .collect();
     let count = items.len();

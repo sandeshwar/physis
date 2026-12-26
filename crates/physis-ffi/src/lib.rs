@@ -5,7 +5,8 @@
 //!
 //! - [`physis_check`] parses and type-checks a module held in memory and
 //!   returns a heap-allocated [`PhysisDiagnostics`] the caller releases with
-//!   [`physis_diagnostics_free`];
+//!   [`physis_diagnostics_free`]; each diagnostic carries the message,
+//!   severity and 1-based line/column that `physis check` prints;
 //! - [`physis_run_file`] runs the reference CPU solver on a module on disk and
 //!   writes the same JSON object that `physis run --json` prints;
 //! - [`physis_version`] reports the crate version.
