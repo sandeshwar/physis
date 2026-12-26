@@ -1721,7 +1721,137 @@ solve SurrogateConduction for 39.0625<s> {
         &["common", "thermal", "surrogate"],
         &docs,
     );
+
+    let taylor_green = temp_phys(&root, "surrogate-taylor-green", TAYLOR_GREEN_SURROGATE);
+    let report = check_json_report(
+        &root,
+        "taylor-green surrogate",
+        &[
+            "run",
+            taylor_green.to_str().expect("utf-8 temp path"),
+            "--grid",
+            "16",
+            "--steps",
+            "1",
+            "--backend",
+            "cpu",
+            "--json",
+        ],
+        &["common", "flow3d", "surrogate"],
+        &docs,
+    );
+    let JsonValue::Object(map) = &report else {
+        panic!("taylor-green surrogate: the JSON report is not an object");
+    };
+    assert_eq!(
+        map.get("surrogate_regime"),
+        Some(&JsonValue::String("taylor_green3d".to_owned())),
+        "taylor-green surrogate: the report must carry the documented regime key"
+    );
+
+    let clean_check = ["check", "examples/hot_sphere_2d.phys", "--json"];
+    check_json_report(&root, "check", &clean_check, &["check"], &docs);
+
+    let broken_check = temp_phys(
+        &root,
+        "check-broken",
+        "domain Tank : Volume3D<m>\nlaw Broken over Tank {\n    1<m> == 1<s>\n}\n",
+    );
+    let output = Command::new(EXE)
+        .args(["check", "--json"])
+        .arg(&broken_check)
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report = parse_json(&stdout).unwrap_or_else(|error| {
+        panic!("check: stdout is not valid JSON ({error}):\n{stdout}");
+    });
+    let JsonValue::Object(map) = &report else {
+        panic!("check: the JSON report is not an object:\n{stdout}");
+    };
+    let (_, documented) = documented_json_keys(&docs, "check");
+    for key in map.keys() {
+        assert!(
+            documented.contains(key),
+            "check: JSON field `{key}` is not documented in docs/reference/json.md:\n{stdout}"
+        );
+    }
+    let Some(JsonValue::Array(diagnostics)) = map.get("diagnostics") else {
+        panic!("check: `diagnostics` is not an array:\n{stdout}");
+    };
+    let Some(JsonValue::Object(diagnostic)) = diagnostics.first() else {
+        panic!("check: `diagnostics` is empty:\n{stdout}");
+    };
+    for key in [
+        "severity",
+        "file",
+        "line",
+        "column",
+        "message",
+        "declaration",
+    ] {
+        assert!(
+            diagnostic.contains_key(key),
+            "check: diagnostic field `{key}` is missing:\n{stdout}"
+        );
+    }
+    for key in diagnostic.keys() {
+        assert!(
+            documented.contains(key),
+            "check: diagnostic field `{key}` is not documented in docs/reference/json.md:\n{stdout}"
+        );
+    }
 }
+
+/// A 16³ coupled case whose Taylor–Green seed selects the non-uniform 3D
+/// surrogate regime.
+const TAYLOR_GREEN_SURROGATE: &str = r#"domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = taylor_green(0.05<m/s>)
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Sphere3D(radius: 0.125<m>), pos: (0.5, 0.5, 0.5)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidMomentum(m: Fluid) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * ∇v
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateCoupled for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.6006061769548886)
+}
+"#;
 
 fn temp_phys(root: &Path, name: &str, source: &str) -> PathBuf {
     let dir = root.join("target/tmp");
@@ -1731,7 +1861,13 @@ fn temp_phys(root: &Path, name: &str, source: &str) -> PathBuf {
     path
 }
 
-fn check_json_report(root: &Path, label: &str, arguments: &[&str], sections: &[&str], docs: &str) {
+fn check_json_report(
+    root: &Path,
+    label: &str,
+    arguments: &[&str],
+    sections: &[&str],
+    docs: &str,
+) -> JsonValue {
     let output = Command::new(EXE)
         .args(arguments)
         .current_dir(root)
@@ -1771,6 +1907,7 @@ fn check_json_report(root: &Path, label: &str, arguments: &[&str], sections: &[&
             "{label}: JSON field `{key}` is not documented in docs/reference/json.md:\n{stdout}"
         );
     }
+    value
 }
 
 /// Returns `(required, documented)` for one `json-report-keys` table.
