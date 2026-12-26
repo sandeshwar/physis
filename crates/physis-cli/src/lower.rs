@@ -4940,10 +4940,10 @@ fn taylor_green_amplitude(
     default_unit: Option<&str>,
     field: &str,
 ) -> Result<Option<f64>, LowerError> {
-    let Expr::Call { callee, args } = expr else {
+    let ExprKind::Call { callee, args } = &expr.kind else {
         return Ok(None);
     };
-    let Expr::Ident(name) = callee.as_ref() else {
+    let ExprKind::Ident(name) = &callee.kind else {
         return Ok(None);
     };
     if name != "taylor_green" {
