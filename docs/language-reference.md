@@ -137,7 +137,9 @@ otherwise at the declaration header. They report:
 
 Warnings are advisory and do not fail the command; errors do. Exit status is
 `0` for a clean check, `1` for syntax or semantic errors, and `2` for an I/O
-failure or an error from `physis run` after checking.
+failure or an error from `physis run` after checking. Every typed checker
+diagnostic variant, its severity and these exit codes are catalogued in the
+[diagnostics reference](reference/diagnostics.md).
 
 For example, an unknown unit is rejected before any lowering:
 

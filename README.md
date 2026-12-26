@@ -480,6 +480,8 @@ diagnostics carry the offending expression's source span.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
 - [JSON report reference](docs/reference/json.md): every field of
   `physis run --json` by solver kind, with units.
+- [Diagnostics reference](docs/reference/diagnostics.md): every checker
+  diagnostic variant, its severity, and the CLI exit codes.
 - [Examples](examples/README.md): the ten reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the nine lowered paths,
