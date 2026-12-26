@@ -14,9 +14,9 @@ crates**, and **Stages 4–5 (hardware backend for the whole stack and the
 scale/renormalisation runtime) have not been attempted** beyond the slices
 listed below.
 
-## 0.2.1 — 2026-12-25
+## 0.2.1 — 2026-12-26
 
-The second release of the 0.2 series, covering the 234 commits landed since
+The second release of the 0.2 series, covering the 280 commits landed since
 0.2.0 (`556bb4c`): the language/checker wave, the expanded GPU runtime,
 MPM plastic-damage and coupling, and the validation wave.
 
@@ -48,12 +48,25 @@ MPM plastic-damage and coupling, and the validation wave.
   field markers select the topological form.
 - Semantic diagnostics carry the offending expression's source span.
 
+### CLI and diagnostics
+
+- `physis check <module>.phys --json` writes one JSON object (`ok`, `items`,
+  `diagnostics` with `severity`, `file`, `line`, `column`, `message`,
+  `declaration`) to stdout, keeping the exit codes (`0` clean, `1` errors).
+- `physis fmt --check <file>` is a formatting gate: it prints nothing and exits
+  `0` when the file is already formatted, `1` when formatting would change it,
+  and `2` on an I/O failure.
+- `docs/reference/diagnostics.md` is the complete catalogue of
+  `DiagnosticKind` variants, their severities and the CLI exit codes.
+
 ### Runtime
 
-- `physis run` puts 2D and 3D `--tiles` brick layouts and 3D `--amr` adaptive
-  bricks on the device (`DsTiledTransportSolver`,
-  `DsTiledTransportSolver3D`, `DsAmrTransport3D`), with split/merge decisions
-  on the host.
+- `physis run` puts 2D and 3D `--tiles` brick layouts and 2D and 3D `--amr`
+  adaptive bricks on the device (`DsTiledTransportSolver`,
+  `DsTiledTransportSolver3D`, `DsAmrTransport2D`, `DsAmrTransport3D`), with
+  split/merge decisions on the host. A 2D `--amr --backend gpu` run steps its
+  per-level upwind sweeps through `DsAmrTransport2D` and reports
+  `backend: gpu (metal) (amr)`.
 - 3D momentum prediction runs on the device; the 3D coupled path runs
   momentum prediction, Brinkman penalization, pressure projection and coupled
   advection–diffusion on the device at 32,768 cells or more.
@@ -61,16 +74,19 @@ MPM plastic-damage and coupling, and the validation wave.
   at 65,536 cells or more; 2D reaction diffusion puts Michaelis–Menten uptake,
   wall exchange (permeable and fixed-concentration) and the ledger on the
   device.
-- The learned surrogate runs in the 3D periodic regime and in the held-body,
-  zero-velocity 3D coupled thermal–flow slice, falling back to the FVM
-  reference outside its regime; the 2D advection regime is reachable from the
-  CLI.
+- The learned surrogate runs in the 3D periodic regime (including a banded
+  Fourier `NonUniformOperator3D` trained on the Taylor–Green vortex and used
+  in the held-body coupled 3D path driven by `taylor_green(<amplitude>)`, up to
+  `0.06 m/s`) and in the held-body, zero-velocity 3D coupled thermal–flow slice,
+  falling back to the FVM reference outside its regime; the 2D advection regime
+  is reachable from the CLI.
 - `--zoom-runtime` runs the unsteady zoom runtime and `--upscale` covers 3D
   conduction; `--amr` covers 2D and 3D conduction.
-- A declared constant couple `traction` is integrated on the 2D body, and
-  `vel`/`omega` release a body without `gravity`. Open boundaries are read
-  from the declaration; a well-mixed `population` lowers to a Gillespie
-  birth–death run (`examples/population_growth.phys`).
+- A declared constant couple `traction` is integrated on the 2D and 3D bodies
+  (`traction × 2πR` N and `traction × 4πR²` N), and `vel`/`omega` release a
+  body without `gravity`. Open boundaries are read from the declaration; a
+  well-mixed `population` lowers to a Gillespie birth–death run
+  (`examples/population_growth.phys`).
 - The coupled momentum, thermal and 3D momentum operators advect with the
   TVD-limited second-order upwind scheme, with the same minmod limiter in the
   GPU thermal kernel.
@@ -92,12 +108,25 @@ MPM plastic-damage and coupling, and the validation wave.
   Taylor–Green, 3D multigrid Poisson, 3D square-duct, temporal-order, 3D MPM
   resampling and 3D SSA threshold fixtures, plus refreshed benchmark baselines,
   a CLI flag matrix and all-example / GPU-vs-CPU harnesses.
+- The 3D coupled temporal-order study (`mms_temporal3d`) measures first-order
+  splitting on a fixed 16³ grid (`u` order `1.047`/`1.083`, `T` order
+  `1.035`/`1.077`); the 3D thermal Heun sub-step alone is second order
+  (`T` order `2.039`/`2.044` on 24³).
+- Refreshed 2D GPU speedups after the momentum predictor: the GPU backend is
+  6.2× faster than the CPU at 256² and **59× faster at 512²** (0.193 s against
+  11.4 s), and 7.9× (59×) faster than the mixed path.
+- The benchmark guard adds `coupled3d_gpu_throughput` for the 32³ 3D coupled
+  device step (3.442e7 cells/s, ±30% band) and re-measures
+  `gpu_f32_throughput` (7.791e9 cells/s).
+- `docs/coverage.md` adds a listing-based coverage audit per crate (source
+  lines, public functions, tests and untested functions) and fills three test
+  gaps (timestep, rate, key).
 - `docs/claims-audit.md` is refreshed to 262 verified rows with no stale or
   unguarded changes in the checked subset.
 
 ### Behaviour changes
 
-- The workspace test count is **1091** (1057 library/integration + 34
+- The workspace test count is **1103** (1069 library/integration + 34
   doctests; one ignored cylinder refinement), up from 1011 in 0.2.0.
 - Semantic diagnostics now point at the offending expression span instead of
   only naming the declaration.
