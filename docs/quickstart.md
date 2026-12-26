@@ -39,6 +39,10 @@ domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2<mm>..5<cm>]
 material Water {
 ```
 
+For a CI gate, pass `--check`: `physis fmt --check <file>` prints nothing and
+exits `0` when the file is byte-identical to its formatted form, exits `1`
+when formatting would change it, and reports syntax errors like `physis check`.
+
 Run the simulation with the default `--backend auto`:
 
 ```sh
@@ -873,7 +877,8 @@ rate, and the right side is the divergence of a heat flux. `conserves energy`
 passes because the equation contains both a conserved-density time derivative
 and the matching energy divergence.
 
-To reformat a module without checking it, use `physis fmt minimal.phys`.
+To reformat a module without checking it, use `physis fmt minimal.phys`;
+`physis fmt --check minimal.phys` exits `0` only when it is already formatted.
 
 ## Next steps
 

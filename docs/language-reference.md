@@ -157,6 +157,18 @@ checker calls `physis_core::parse_unit` on every field unit, law quantity and
 expression can still escape, for example a coordinate unit in a domain type
 argument; `physis run` validates the domain's coordinate unit while lowering.
 
+## What `physis fmt` does
+
+`physis fmt` reads one file, parses it with `physis_syntax::parse`, and prints
+the canonical form from `physis_syntax::format` to stdout without changing the
+file. The canonical printer drops comments and normalises whitespace and item
+layout, so a round trip is not guaranteed to preserve the original bytes.
+
+Pass `--check` to use it as a gate: `physis fmt --check <file>` prints nothing
+and exits `0` when the file is byte-identical to its formatted form, exits `1`
+and names the file on stderr when formatting would change it, and reports
+syntax errors the same way `physis check` does. I/O failures exit `2`.
+
 ## Dimensional type system
 
 `physis-core` implements the dimensional model exactly. A `Dimension` is seven
