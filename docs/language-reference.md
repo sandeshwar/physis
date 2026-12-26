@@ -699,6 +699,19 @@ dependent subexpression untyped, as elsewhere in the checker. A `constitutive`
 declaration is a relation, not a replacement for the binding's value: the
 binding remains the value that laws read (`m.k`).
 
+`physis run` evaluates the flat `constitutive` relations of a material when it
+lowers a thermal or coupled-flow solve. A relation built from scalar material
+bindings evaluates to a constant. A relation that depends on the temperature
+field the path carries is evaluated at the material's reference temperature,
+and a linear relation also reports its slope per kelvin. The run notes state
+the evaluated value and what the solver does with it: on the coupled flow path
+a linear density relation is compared with the Boussinesq buoyancy the solver
+integrates from `rho0`, `beta` and `T_ref`, while every other material
+property remains its constant binding value. A relation that names another
+field, or uses an expression the scalar evaluator does not support, is
+reported as symbolic and left uninterpreted. Phase-level `constitutive`
+relations are not evaluated yet.
+
 ### `species`
 
 ```text
@@ -1238,8 +1251,10 @@ cover.
 - **Material and species semantics.** Materials carry flat bindings, optional
   `phase` blocks whose known bindings are type-checked, with duplicate phase
   names and undeclared phase references rejected, and `constitutive` equations
-  that are dimension-checked against their target binding but are not yet
-  evaluated or lowered. Species gain atom and charge data only from a
+  that are dimension-checked against their target binding and evaluated at
+  lowering (constants, and linear temperature relations compared with the
+  coupled flow's Boussinesq buoyancy; phase-level relations stay uninterpreted).
+  Species gain atom and charge data only from a
   `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
   `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other

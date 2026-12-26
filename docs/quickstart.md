@@ -224,6 +224,7 @@ they look like this on this machine:
 ```text
 note: body `Sphere`: no gravity, velocity or angular velocity is declared, so the body is held at its initial position and the interface traction does not move it
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, though the body is held because neither gravity nor a velocity is declared
+note: constitutive `rho` in material `Water`: evaluated at T_ref = 293.15 K to 9.98e2 kg/m³ with slope -2.0958e-1 (kg/m³)/K in `T`; matches the Boussinesq buoyancy the coupled flow integrates from rho0 = 9.98e2 kg/m³, beta = 2.1e-4 1/K and T_ref = 293.15 K
 note: refine `Tank`: the reference grid is uniform, so refinement is not applied
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
