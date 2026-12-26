@@ -1224,7 +1224,8 @@ method. Unknown advisory setting names and target arguments remain accepted at
 check time. `physis run` accepts a horizon and `timestep:
 local_cfl(max_courant: …)`, reports `refine`, `sleep` and `target` as
 advisory notes, and dispatches a `surrogate` clause to the learned path or the
-FVM fallback.
+FVM fallback. The accepted regimes, report fields and fallback conditions are
+in the [surrogate reference](reference/surrogate.md).
 
 ### `function`
 
@@ -1414,7 +1415,11 @@ cover.
   the 16×16×16 periodic unit cube with diffusivity `1e-3` m²/s, uniform
   capacity, a smooth field in `[0.5, 1.5]` and the trained step, and the same
   3D step for the held-body, zero-velocity, non-buoyant slice of the 3D coupled
-  thermal–flow path; it falls back to the FVM reference with a note otherwise. Populations, multiple
+  thermal–flow path (or the held-body coupled path driven by a prescribed
+  `taylor_green(<amplitude>)` vortex up to `0.06` m/s); it falls back to the FVM
+  reference with a note otherwise. The
+  [surrogate reference](reference/surrogate.md) lists the exact conditions.
+  Populations, multiple
   domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
   rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a

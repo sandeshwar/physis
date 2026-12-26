@@ -1450,6 +1450,173 @@ fn tiled_rejections_match_docs() {
     }
 }
 
+const SURROGATE_ADVECTION_2D: &str = r#"domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = (0.032, 0)<m/s>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Circle2D(radius: 0.125<m>), pos: (0.5, 0.5)<m>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateAdvection for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.3)
+}
+"#;
+
+const SURROGATE_TAYLOR_GREEN_3D: &str = r#"domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = taylor_green(0.05<m/s>)
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Sphere3D(radius: 0.125<m>), pos: (0.5, 0.5, 0.5)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidMomentum(m: Fluid) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * ∇v
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateCoupled for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.6006061769548886)
+}
+"#;
+
+/// The surrogate reference pins the report lines of a 2D advection run and a
+/// 3D Taylor–Green run.
+#[test]
+fn surrogate_reference_reports_match_cli() {
+    let root = workspace_root();
+    let page = root.join("docs/reference/surrogate.md");
+
+    let advection = temp_phys(
+        &root,
+        "surrogate-reference-advection-2d",
+        SURROGATE_ADVECTION_2D,
+    );
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            advection.to_str().expect("utf-8 temp path"),
+            "--grid",
+            "32",
+            "--backend",
+            "cpu",
+            "--steps",
+            "200",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 2D advection surrogate run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let expected = text_block_after(&page, "<!-- surrogate-advection-output");
+    assert_lines_present(
+        &actual,
+        &expected,
+        "docs/reference/surrogate.md 2D advection",
+    );
+
+    let taylor_green = temp_phys(
+        &root,
+        "surrogate-reference-taylor-green-3d",
+        SURROGATE_TAYLOR_GREEN_3D,
+    );
+    let output = Command::new(EXE)
+        .args([
+            "run",
+            taylor_green.to_str().expect("utf-8 temp path"),
+            "--grid",
+            "16",
+            "--backend",
+            "cpu",
+            "--steps",
+            "10",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D Taylor–Green surrogate run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let expected = text_block_after(&page, "<!-- surrogate-taylor-green-output");
+    assert_lines_present(
+        &actual,
+        &expected,
+        "docs/reference/surrogate.md 3D Taylor–Green",
+    );
+}
+
 fn check_command_path(line: &str) -> Option<&str> {
     let command = line.trim().strip_prefix("$ ").unwrap_or(line.trim());
     let mut after_check = false;
