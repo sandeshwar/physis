@@ -414,6 +414,8 @@ claims pinned by the docs-snippet tests.
 | V20 | 3D GPU speed at 96³ (release) | `3.4` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
 | V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
 | V22 | 3D unit-cube heat mode observed order and fine L2 error | `2.011` | `cargo test -p physis-discir --test heat3d_mode -- --nocapture`; fine error `5.961e-5` | verified |
+| V23 | Coupled 3D temporal order (velocity) | `1.047` | `cargo test -p physis-discir --test mms_temporal3d -- --nocapture`; temperature `1.035`/`1.077` | verified |
+| V24 | 3D thermal Heun sub-step alone temporal order | `2.039` | same test prints orders `2.039` and `2.044` | verified |
 
 ## Excluded (non-deterministic or hardware-dependent)
 
