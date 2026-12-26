@@ -69,8 +69,8 @@ The rate law is checked separately.
 | `ChargeImbalance` | error | Reactant and product electric charges differ. |
 | `UnknownSpecies` | warning | A species has no formula in the builtin or declared table; atom balance is skipped for that side. |
 | `BadCoefficient` | error | A stoichiometric coefficient is not an integer. |
-| `UnknownRateLaw` | error | A `rate` names a rate law other than `arrhenius`, `mass_action` or `michaelis_menten`. |
-| `RateLaw` | error | A `rate` law is malformed or omits a required argument. |
+| `UnknownRateLaw` | error | A `rate` or `rate_law` binding names a rate law other than `arrhenius`, `mass_action` or `michaelis_menten`. |
+| `RateLaw` | error | A `rate` or `rate_law` is malformed or omits a required argument. |
 
 `reaction Burn over Tissue { 2 O2 -> O2 }` reports `AtomImbalance` (four oxygen
 atoms on the left, two on the right).
@@ -110,11 +110,12 @@ described set and the conserving laws over it.
 
 | Variant | Severity | Meaning |
 | --- | --- | --- |
-| `UndefinedReference` | error | A referenced domain, material, body, field or boundary variable is not declared. |
+| `UndefinedReference` | error | A referenced domain, material, body, field, species, rate-law parameter, constitutive target or boundary variable is not declared. |
 | `UnknownGeometryType` | error | A domain type or body shape name is not a known geometry. |
 | `DomainBoxArity` | error | A `box:` attribute does not have one range per space dimension. |
 | `DomainAttribute` | error | A domain attribute has the wrong shape or an out-of-range value (for example `adaptive` or `inflow`). |
 | `BindingDimension` | error | A material, phase or species binding carries the wrong dimension. |
+| `BindingType` | error | A material, phase, species, reaction or domain binding has the wrong kind of value, such as a number where a string label or formula is expected. |
 | `DuplicatePhase` | error | A material declares the same phase more than once. |
 | `ConstitutiveDimension` | error | A `constitutive` equation's right-hand side has the wrong dimension for its target binding. |
 

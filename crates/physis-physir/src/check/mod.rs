@@ -283,6 +283,14 @@ pub enum DiagnosticKind {
         /// The dimension found on the value.
         found: Dimension,
     },
+    /// A declaration binding or property carries the wrong kind of value, such
+    /// as a number where a string label or formula is expected.
+    BindingType {
+        /// The binding name.
+        binding: String,
+        /// What kind of value the property requires.
+        expected: String,
+    },
     /// A material declares the same phase more than once.
     DuplicatePhase {
         /// The phase name as written.
@@ -438,7 +446,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 diagnostics.extend(bindings::check_material(material));
             }
             Item::Species(species) => {
-                diagnostics.extend(bindings::check_species(species));
+                diagnostics.extend(bindings::check_species(&world, species));
             }
             Item::Field(field) => {
                 diagnostics.extend(balance::check_field(
@@ -464,7 +472,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
             }
             Item::Law(law) => diagnostics.extend(balance::check_law(&world, law)),
             Item::Reaction(reaction) => {
-                diagnostics.extend(bindings::check_reaction(reaction));
+                diagnostics.extend(bindings::check_reaction(&world, reaction));
                 diagnostics.extend(stoichiometry::check_reaction(&world, reaction));
             }
             Item::Couple(couple) => diagnostics.extend(interface::check_couple(&world, couple)),

@@ -4,10 +4,11 @@
 //! dimension: `adaptive` is a positive, increasing range of lengths and
 //! `inflow` is a positive velocity (`box` is owned by
 //! [`super::geometry`]). Known material, species and reaction bindings
-//! similarly carry a dimension, and a reaction's `rate` is a typed rate law,
-//! so a value written with the wrong unit is diagnosed here rather than being
-//! carried into lowering. Unknown attribute and binding names stay
-//! uninterpreted so the language keeps its extensible declaration form.
+//! similarly carry a dimension, a string-like label or a reference, and a
+//! reaction's `rate` is a typed rate law, so a value written with the wrong
+//! unit, kind or target is diagnosed here rather than being carried into
+//! lowering. Unknown attribute and binding names stay uninterpreted so the
+//! language keeps its extensible declaration form.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ use physis_syntax::ast::{
     UnaryOp,
 };
 
-use crate::check::world::error;
+use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
 /// A named binding or attribute with a fixed dimension, and the unit text used
@@ -62,14 +63,42 @@ const MATERIAL_BINDINGS: &[TypedName] = &[
         unit: "Pa",
     },
     TypedName {
+        name: "youngs",
+        unit: "Pa",
+    },
+    TypedName {
         name: "nu",
         unit: "1",
+    },
+    TypedName {
+        name: "poisson",
+        unit: "1",
+    },
+    TypedName {
+        name: "viscosity",
+        unit: "Pa*s",
+    },
+    TypedName {
+        name: "dynamic_viscosity",
+        unit: "Pa*s",
+    },
+    TypedName {
+        name: "D",
+        unit: "m^2/s",
+    },
+    TypedName {
+        name: "diffusivity",
+        unit: "m^2/s",
     },
 ];
 
 const SPECIES_BINDINGS: &[TypedName] = &[
     TypedName {
         name: "D",
+        unit: "m^2/s",
+    },
+    TypedName {
+        name: "diffusivity",
         unit: "m^2/s",
     },
     TypedName {
@@ -86,6 +115,55 @@ const REACTION_BINDINGS: &[TypedName] = &[TypedName {
     name: "activation_energy",
     unit: "J/mol",
 }];
+
+/// Binding and property names that carry human-readable text or a name rather
+/// than a physical quantity.
+const TEXT_PROPERTIES: &[&str] = &["title", "label", "name", "description", "units", "formula"];
+
+/// Whether `name` is a known text-valued binding or property.
+pub(crate) fn is_text_property(name: &str) -> bool {
+    TEXT_PROPERTIES.contains(&name)
+}
+
+/// Whether `expr` can supply text. Chemical formulas and other name-like
+/// bindings may be written as a bare identifier (`formula: O2`) as well as a
+/// quoted string.
+pub(crate) fn is_text_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::String(_) | ExprKind::InterpolatedString(_) | ExprKind::Ident(_)
+    )
+}
+
+/// Checks a known text-valued binding in a declaration entry list.
+fn check_text_bindings_in(
+    declaration: &str,
+    phase: Option<&str>,
+    bindings: &[Binding],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let context = phase
+        .map(|phase| format!(" in phase `{phase}`"))
+        .unwrap_or_default();
+    for binding in bindings {
+        if !is_text_property(&binding.name) || is_text_expr(&binding.value) {
+            continue;
+        }
+        let mut diagnostic = error(
+            declaration,
+            DiagnosticKind::BindingType {
+                binding: binding.name.clone(),
+                expected: "text".to_string(),
+            },
+            format!(
+                "binding `{}`{context} must be a string or name, e.g. `{}: \"…\"`",
+                binding.name, binding.name
+            ),
+        );
+        diagnostic.fill_span(binding.value.span);
+        diagnostics.push(diagnostic);
+    }
+}
 
 /// Semantic errors found while evaluating one value expression.
 struct ValueError {
@@ -120,6 +198,15 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
         match attribute.name.as_str() {
             "adaptive" => check_adaptive(domain, &attribute.value, &mut diagnostics),
             "inflow" => check_inflow(domain, &attribute.value, &mut diagnostics),
+            name if is_text_property(name) && !is_text_expr(&attribute.value) => {
+                let mut diagnostic = attribute_error(
+                    domain,
+                    name,
+                    "must be a string or name, e.g. `title: \"…\"`",
+                );
+                diagnostic.fill_span(attribute.value.span);
+                diagnostics.push(diagnostic);
+            }
             _ => {}
         }
     }
@@ -129,10 +216,13 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
 /// Checks that the known bindings of a material match their dimensions.
 pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
     let mut diagnostics = check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS);
+    check_text_bindings_in(&material.name, None, &material.entries, &mut diagnostics);
     let material_dimensions = binding_dimensions(&material.entries);
+    let material_targets = binding_names(&material.entries);
     diagnostics.extend(check_constitutive(
         &material.name,
         None,
+        &material_targets,
         &material_dimensions,
         &material.constitutive,
     ));
@@ -156,16 +246,30 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
             &phase.entries,
             MATERIAL_BINDINGS,
         ));
+        check_text_bindings_in(
+            &material.name,
+            Some(&phase.name),
+            &phase.entries,
+            &mut diagnostics,
+        );
         let mut phase_dimensions = material_dimensions.clone();
         phase_dimensions.extend(binding_dimensions(&phase.entries));
+        let mut phase_targets = material_targets.clone();
+        phase_targets.extend(binding_names(&phase.entries));
         diagnostics.extend(check_constitutive(
             &material.name,
             Some(&phase.name),
+            &phase_targets,
             &phase_dimensions,
             &phase.constitutive,
         ));
     }
     diagnostics
+}
+
+/// The declared binding names in an entry list.
+fn binding_names(entries: &[Binding]) -> std::collections::BTreeSet<String> {
+    entries.iter().map(|binding| binding.name.clone()).collect()
 }
 
 /// The dimensions the checker knows for a material's bindings: the known
@@ -190,12 +294,13 @@ fn known_material_dimensions() -> BTreeMap<String, Dimension> {
         .collect()
 }
 
-/// Checks each constitutive equation's right-hand side against its target's
-/// dimension. A target with no known dimension, or a right-hand side that
-/// depends on untyped names, is left uninterpreted.
+/// Checks each constitutive equation's target and right-hand side against the
+/// target binding's dimension. A target with no known dimension, or a
+/// right-hand side that depends on untyped names, is left uninterpreted.
 fn check_constitutive(
     declaration: &str,
     phase: Option<&str>,
+    targets: &std::collections::BTreeSet<String>,
     dimensions: &BTreeMap<String, Dimension>,
     equations: &[Constitutive],
 ) -> Vec<CheckDiagnostic> {
@@ -204,6 +309,19 @@ fn check_constitutive(
         .unwrap_or_default();
     let mut diagnostics = Vec::new();
     for equation in equations {
+        if !targets.contains(&equation.target) {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::UndefinedReference {
+                    name: equation.target.clone(),
+                },
+                format!(
+                    "constitutive equation targets undeclared binding `{}`{context}",
+                    equation.target
+                ),
+            ));
+            continue;
+        }
         let Some(expected) = dimensions.get(&equation.target).copied() else {
             continue;
         };
@@ -233,36 +351,78 @@ fn check_constitutive(
 }
 
 /// Checks that the known bindings of a species declaration match their
-/// dimensions.
-pub(crate) fn check_species(species: &Species) -> Vec<CheckDiagnostic> {
-    check_bindings(&species.name, &species.entries, SPECIES_BINDINGS)
-}
-
-/// Checks that the known bindings of a reaction declaration match their
-/// dimensions and that any `rate` binding is a typed rate law.
-pub(crate) fn check_reaction(reaction: &Reaction) -> Vec<CheckDiagnostic> {
-    let mut diagnostics = check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS);
-    if let Some(rate) = reaction
-        .entries
-        .iter()
-        .find(|binding| binding.name == "rate")
+/// dimensions, and that a species relation names a declared domain.
+pub(crate) fn check_species(world: &World, species: &Species) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = check_bindings(&species.name, &species.entries, SPECIES_BINDINGS);
+    check_text_bindings_in(&species.name, None, &species.entries, &mut diagnostics);
+    if let Some(domain) = &species.domain
+        && !world.domains.contains(domain)
     {
-        check_rate_law(reaction, &rate.value, &mut diagnostics);
+        diagnostics.push(error(
+            &species.name,
+            DiagnosticKind::UndefinedReference {
+                name: domain.clone(),
+            },
+            format!("species `{}` names unknown domain `{domain}`", species.name),
+        ));
     }
     diagnostics
 }
 
+/// Checks that the known bindings of a reaction declaration match their
+/// dimensions and that any `rate` binding is a typed rate law.
+pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS);
+    check_text_bindings_in(&reaction.name, None, &reaction.entries, &mut diagnostics);
+    if let Some(over) = &reaction.over {
+        crate::check::balance::check_domain_set(world, &reaction.name, over, &mut diagnostics);
+    }
+    let dimensions = reaction_dimensions(reaction);
+    for rate in reaction
+        .entries
+        .iter()
+        .filter(|binding| matches!(binding.name.as_str(), "rate" | "rate_law"))
+    {
+        check_rate_law(world, reaction, &dimensions, &rate.value, &mut diagnostics);
+    }
+    diagnostics
+}
+
+/// Dimensions the checker knows for a reaction's bindings: the known
+/// `activation_energy` plus any binding whose expression is typeable. A `rate`
+/// law may refer to these by name.
+fn reaction_dimensions(reaction: &Reaction) -> BTreeMap<String, Dimension> {
+    let mut dimensions = BTreeMap::new();
+    for spec in REACTION_BINDINGS {
+        if let Ok(unit) = parse_unit(spec.unit) {
+            dimensions.insert(spec.name.to_string(), *unit.dimension());
+        }
+    }
+    for binding in &reaction.entries {
+        if let Ok(Some(dimension)) = expression_dimension_with(&binding.value, &dimensions) {
+            dimensions.insert(binding.name.clone(), dimension);
+        }
+    }
+    dimensions
+}
+
 /// Checks a reaction's `rate` binding, either a typed rate-law call or a plain
 /// expression with the dimension of the reaction's rate constant.
-fn check_rate_law(reaction: &Reaction, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
+fn check_rate_law(
+    world: &World,
+    reaction: &Reaction,
+    dimensions: &BTreeMap<String, Dimension>,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     if let ExprKind::Call { callee, args } = &value.kind {
-        check_rate_law_call(reaction, callee, args, diagnostics);
+        check_rate_law_call(world, reaction, dimensions, callee, args, diagnostics);
         return;
     }
     let order = reaction_order(reaction);
     let expected = rate_constant_dimension(order);
     let expected_unit = rate_constant_unit(order);
-    match expression_dimension(value) {
+    match expression_dimension_with(value, dimensions) {
         Ok(Some(found)) if found != expected => {
             let mut diagnostic = error(
                 &reaction.name,
@@ -284,7 +444,9 @@ fn check_rate_law(reaction: &Reaction, value: &Expr, diagnostics: &mut Vec<Check
 }
 
 fn check_rate_law_call(
+    world: &World,
     reaction: &Reaction,
+    dimensions: &BTreeMap<String, Dimension>,
     callee: &Expr,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
@@ -297,9 +459,9 @@ fn check_rate_law_call(
         return;
     };
     match law.as_str() {
-        "arrhenius" => check_arrhenius(reaction, args, diagnostics),
-        "mass_action" => check_mass_action(reaction, args, diagnostics),
-        "michaelis_menten" => check_michaelis_menten(reaction, args, diagnostics),
+        "arrhenius" => check_arrhenius(reaction, dimensions, args, diagnostics),
+        "mass_action" => check_mass_action(reaction, dimensions, args, diagnostics),
+        "michaelis_menten" => check_michaelis_menten(world, reaction, dimensions, args, diagnostics),
         other => diagnostics.push(error(
             &reaction.name,
             DiagnosticKind::UnknownRateLaw {
@@ -312,7 +474,12 @@ fn check_rate_law_call(
     }
 }
 
-fn check_arrhenius(reaction: &Reaction, args: &[Argument], diagnostics: &mut Vec<CheckDiagnostic>) {
+fn check_arrhenius(
+    reaction: &Reaction,
+    dimensions: &BTreeMap<String, Dimension>,
+    args: &[Argument],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     let order = reaction_order(reaction);
     let expected = rate_constant_dimension(order);
     let expected_unit = rate_constant_unit(order);
@@ -340,33 +507,52 @@ fn check_arrhenius(reaction: &Reaction, args: &[Argument], diagnostics: &mut Vec
                 has_a = true;
                 check_law_argument(
                     reaction,
-                    "arrhenius",
-                    "A",
+                    "`arrhenius` argument `A`",
                     value,
                     expected,
                     &expected_unit,
+                    dimensions,
                     diagnostics,
                 );
             }
             "Ea" => {
                 has_ea = true;
+                if let ExprKind::Ident(reference) = &value.kind
+                    && !reaction
+                        .entries
+                        .iter()
+                        .any(|binding| binding.name == *reference)
+                {
+                    let mut diagnostic = error(
+                        &reaction.name,
+                        DiagnosticKind::UndefinedReference {
+                            name: reference.clone(),
+                        },
+                        format!(
+                            "`arrhenius` argument `Ea` names unknown reaction binding `{reference}`"
+                        ),
+                    );
+                    diagnostic.fill_span(value.span);
+                    diagnostics.push(diagnostic);
+                    continue;
+                }
                 check_law_argument(
                     reaction,
-                    "arrhenius",
-                    "Ea",
+                    "`arrhenius` argument `Ea`",
                     value,
                     energy,
                     "J/mol",
+                    dimensions,
                     diagnostics,
                 );
             }
             "T" => check_law_argument(
                 reaction,
-                "arrhenius",
-                "T",
+                "`arrhenius` argument `T`",
                 value,
                 temperature,
                 "K",
+                dimensions,
                 diagnostics,
             ),
             other => diagnostics.push(rate_law_error(
@@ -393,6 +579,7 @@ fn check_arrhenius(reaction: &Reaction, args: &[Argument], diagnostics: &mut Vec
 
 fn check_mass_action(
     reaction: &Reaction,
+    dimensions: &BTreeMap<String, Dimension>,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
@@ -408,11 +595,11 @@ fn check_mass_action(
                 has_k = true;
                 check_law_argument(
                     reaction,
-                    "mass_action",
-                    name,
+                    &format!("`mass_action` argument `{name}`"),
                     value,
                     expected,
                     &expected_unit,
+                    dimensions,
                     diagnostics,
                 );
             }
@@ -424,11 +611,11 @@ fn check_mass_action(
                 has_k = true;
                 check_law_argument(
                     reaction,
-                    "mass_action",
-                    "k",
+                    "`mass_action` argument `k`",
                     value,
                     expected,
                     &expected_unit,
+                    dimensions,
                     diagnostics,
                 );
             }
@@ -443,7 +630,9 @@ fn check_mass_action(
 }
 
 fn check_michaelis_menten(
+    world: &World,
     reaction: &Reaction,
+    dimensions: &BTreeMap<String, Dimension>,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
@@ -469,11 +658,11 @@ fn check_michaelis_menten(
                 has_vmax = true;
                 check_law_argument(
                     reaction,
-                    "michaelis_menten",
-                    "Vmax",
+                    "`michaelis_menten` argument `Vmax`",
                     value,
                     vmax,
                     "mol/(m³*s)",
+                    dimensions,
                     diagnostics,
                 );
             }
@@ -481,21 +670,37 @@ fn check_michaelis_menten(
                 has_km = true;
                 check_law_argument(
                     reaction,
-                    "michaelis_menten",
-                    "Km",
+                    "`michaelis_menten` argument `Km`",
                     value,
                     km,
                     "mol/m³",
+                    dimensions,
                     diagnostics,
                 );
             }
             "substrate" => {
                 has_substrate = true;
-                if !matches!(&value.kind, ExprKind::Ident(_)) {
-                    diagnostics.push(rate_law_error(
+                match &value.kind {
+                    ExprKind::Ident(name) => {
+                        if !world.declares_species(name)
+                            && world.species(name).is_none()
+                            && !world.fields.contains_key(name)
+                        {
+                            let mut diagnostic = error(
+                                &reaction.name,
+                                DiagnosticKind::UndefinedReference { name: name.clone() },
+                                format!(
+                                    "`michaelis_menten` substrate `{name}` is not a declared species"
+                                ),
+                            );
+                            diagnostic.fill_span(value.span);
+                            diagnostics.push(diagnostic);
+                        }
+                    }
+                    _ => diagnostics.push(rate_law_error(
                         reaction,
                         "`michaelis_menten` argument `substrate` must name a species",
-                    ));
+                    )),
                 }
             }
             other => diagnostics.push(rate_law_error(
@@ -522,14 +727,14 @@ fn check_michaelis_menten(
 
 fn check_law_argument(
     reaction: &Reaction,
-    law: &str,
-    argument: &str,
+    construct: &str,
     value: &Expr,
     expected: Dimension,
     expected_unit: &str,
+    dimensions: &BTreeMap<String, Dimension>,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    match expression_dimension(value) {
+    match expression_dimension_with(value, dimensions) {
         Ok(Some(found)) if found != expected => {
             let mut diagnostic = error(
                 &reaction.name,
@@ -538,20 +743,13 @@ fn check_law_argument(
                     expected,
                     found,
                 },
-                format!(
-                    "`{law}` argument `{argument}` has dimension `{found}`; expected `{expected_unit}`"
-                ),
+                format!("{construct} has dimension `{found}`; expected `{expected_unit}`"),
             );
             diagnostic.fill_span(value.span);
             diagnostics.push(diagnostic);
         }
         Ok(_) => {}
-        Err(problem) => report_value_error(
-            &reaction.name,
-            &format!("`{law}` argument `{argument}`"),
-            problem,
-            diagnostics,
-        ),
+        Err(problem) => report_value_error(&reaction.name, construct, problem, diagnostics),
     }
 }
 

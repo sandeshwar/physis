@@ -638,10 +638,13 @@ frame-attr       = "[" "frame" ":" ( "eulerian" | "lagrangian" ) "]" ;
 A material is a list of named values plus optional phase blocks. Each value is
 an arbitrary expression, normally a quantity. Separators are optional; the next
 `name:` starts the next binding. `physis check` type-checks the known material
-properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` in
-`Pa*s`, `cp` in `J/(kg*K)`, `k` in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`,
-`E` in `Pa`, and `nu` dimensionless. Other binding names are accepted as
-arbitrary expressions.
+properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` and its
+aliases `viscosity` and `dynamic_viscosity` in `Pa*s`, `cp` in `J/(kg*K)`, `k`
+in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`, `E` and `youngs` in `Pa`, `nu`
+and `poisson` dimensionless, and `D` and `diffusivity` in `m²/s`. The text-like
+properties `title`, `label`, `name`, `description`, `units` and `formula` need
+a string or identifier. Other binding names are accepted as arbitrary
+expressions.
 
 A material or phase binding may carry an optional
 `[frame: eulerian|lagrangian]` attribute after its value. It records the frame
@@ -693,7 +696,8 @@ material Steel {
 The checker types the right-hand side with the dimensions of the known
 material properties and the material's bindings (a phase also sees the
 material's flat bindings), then compares it with the target binding's
-dimension. A relation whose dimension disagrees with its target is rejected.
+dimension. The target must be a declared material or phase binding, and a
+relation whose dimension disagrees with its target is rejected.
 Identifiers the checker cannot type, such as the field `T`, leave the
 dependent subexpression untyped, as elsewhere in the checker. A `constitutive`
 declaration is a relation, not a replacement for the binding's value: the
@@ -744,8 +748,11 @@ declaration: a `formula` binding (a string or identifier, such as
 supplies the elementary charge. A species without a formula is not in the
 checker's table, so a reaction that uses it gets an `unknown species` warning
 and skips atom balance for that side. The known species bindings are also
-typed: `D` is a diffusivity (`m²/s`) and `charge` and `atoms` are
-dimensionless; other binding names are accepted as arbitrary expressions.
+typed: `D` and `diffusivity` are diffusivities (`m²/s`), and `charge` and
+`atoms` are dimensionless. The text-like properties `title`, `label`, `name`,
+`description`, `units` and `formula` need a string or identifier, and a
+`in`/`over` domain must be declared. Other binding names are accepted as
+arbitrary expressions.
 
 ### `field`
 
@@ -898,6 +905,10 @@ The inelastic model is also selected by body properties:
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
 
+The text-like body properties `title`, `label`, `name`, `description`, `units`
+and `formula` need a string or identifier. Unknown body properties remain
+uninterpreted.
+
 Declaring both a `yield_stress` and a `fracture_strength`/`fracture_energy`
 pair selects the combined plastic-damage model: the J2 return map runs on the
 effective elastic stress with the yield surface softened by `(1 − d)`, and
@@ -949,7 +960,10 @@ population-decl = "population" ident ":" type-ref [ "over" ident ] [ "{" members
 ```
 
 A population is a stochastic ensemble over an optional domain, with the same
-member syntax as a body. The braces are optional.
+member syntax as a body. The braces are optional. The known properties are
+`species`, `count`, `birth`, `death`, `replicates`, `seed` and the text-like
+`title`, `label`, `name`, `description`, `units` and `formula`; other
+properties remain uninterpreted.
 
 ```phys
 population Cells : Agents<Cell> over Tissue {
@@ -1055,14 +1069,18 @@ diag/reaction.phys:1:28: error: expected `->`
 ```
 
 The checker balances atom counts element by element, compares molar mass from
-the standard atomic weights in `physis-physir`, and compares net charge. Species
-come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and `ATP` as a
-zero-atom energy carrier) plus any `species` declaration with a `formula`
-binding. An unknown species produces a warning and skips atom balance for the
-whole side. A reaction's `activation_energy` binding is typed in `J/mol` (for
-example `activation_energy: 40.0<kJ/mol>`).
+the standard atomic weights in `physis-physir`, and compares net charge. The
+reaction's `over` domain set resolves against declared domains and bodies.
+Species come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and
+`ATP` as a zero-atom energy carrier) plus any `species` declaration with a
+`formula` binding. An unknown species produces a warning and skips atom balance
+for the whole side. A reaction's `activation_energy` binding is typed in
+`J/mol` (for example `activation_energy: 40.0<kJ/mol>`). The text-like
+bindings `title`, `label`, `name`, `description`, `units` and `formula` need a
+string or identifier; other binding names remain uninterpreted.
 
-A `rate` binding is a typed rate law. The accepted forms are:
+A `rate` binding (with `rate_law` accepted as an alias) is a typed rate law.
+The accepted forms are:
 
 - `arrhenius(A: …, Ea: …, T: …)` — `A` is the rate constant, `Ea` is an
   activation energy in `J/mol`, and `T` (optional) is a temperature in `K`.
@@ -1072,13 +1090,15 @@ A `rate` binding is a typed rate law. The accepted forms are:
   order.
 - `michaelis_menten(Vmax: …, Km: …, substrate: …)` — `Vmax` is a volumetric
   rate in `mol/(m³*s)`, `Km` is a concentration in `mol/m³`, and `substrate`
-  names a species.
+  names a declared or builtin species (or a species-valued field).
 - A plain expression whose dimension is the reaction's rate constant.
 
 The rate constant is `1/s` for a first-order reaction and `(m³/mol)^(n−1)/s`
 for order `n`, where `n` is the sum of the reactant stoichiometric
-coefficients. A value with any other dimension is rejected, and an unknown
-rate-law name is reported.
+coefficients. A value with any other dimension is rejected, an `Ea` identifier
+must name one of the reaction's bindings, an unknown `substrate` is an
+undefined reference, and an unknown rate-law name is reported. Unknown
+rate-law argument names and untypeable identifiers remain uninterpreted.
 
 ```phys
 domain Tissue : Volume3D<m>
@@ -1196,7 +1216,9 @@ dimension. It validates the `timestep` setting as `local_cfl(max_courant:
 <expr>)`: `max_courant` must be a dimensionless scalar expression and, when
 written as a literal, a positive number at most `1`. A `target` call is checked
 for the known `gpu_auto` arguments: `precision` names a precision such as `f32`
-or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. Any other
+or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. A `surrogate`
+whose `via` call is `learned_operator` checks that `error_bound` is a positive
+dimensionless scalar and `enforce_conservation` is a boolean. Any other
 `timestep` method name is rejected with `local_cfl` named as the supported
 method. Unknown advisory setting names and target arguments remain accepted at
 check time. `physis run` accepts a horizon and `timestep:
@@ -1247,7 +1269,13 @@ cover.
   `rate` law), and body and population properties are checked: body `gravity`, `vel`, `omega`, lengths,
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
-  replicates and seed. Other declaration properties remain uninterpreted.
+  replicates and seed. Known text-like properties accept strings or names,
+  material aliases (`youngs`, `poisson`, `viscosity`, `dynamic_viscosity`,
+  `diffusivity`) are typed, species domains and reaction domain sets resolve,
+  `michaelis_menten` substrates and constitutive targets resolve, and known
+  `learned_operator` surrogate arguments are typed. Unknown domain attributes,
+  binding and property names, and solve settings remain uninterpreted, and
+  label and formula text is not evaluated.
 - **Material and species semantics.** Materials carry flat bindings, optional
   `phase` blocks whose known bindings are type-checked, with duplicate phase
   names and undeclared phase references rejected, and `constitutive` equations
