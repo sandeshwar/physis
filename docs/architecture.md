@@ -463,6 +463,11 @@ The same wave added flow and coupling validation that runs on every change:
 - **3D lid-driven cavity** (`flow3d_cavity.rs`): at 16³ and `Re = 100`, 594
   steps take the mid-plane `u` profile within `0.0511` of the 2D cavity; the
   2D and 3D errors against Ghia are `0.0355` and `0.0541`.
+- **3D lid-driven cavity at Re = 400** (`flow3d_cavity_re400.rs`): at 16³ the
+  TVD-limited momentum solve settles in 857 steps (mean CG `6.0`, max `10`);
+  the mid-plane `u` profile is within `0.1027` of the 2D cavity at the same
+  resolution, and the 2D and 3D errors against Ghia at Re = 400 are `0.1342`
+  and `0.1648` (asserted bands `< 0.15`, `< 0.15`, `< 0.18`).
 - **3D natural convection** (`natural_convection3d.rs`): a hot sphere in a
   cold `20³` box takes 61 steps, reaches a peak upward plume of `0.3636 m/s`
   (mean `0.1911 m/s`), keeps the energy drift at `0`, and gives a Nusselt
@@ -1304,6 +1309,7 @@ steps one uniform grid.
 | GPU coupled limiter | 50-step coupled GPU vs CPU max relative difference 1.429e-10, smooth field 2.637e-11, 500-step energy drift 1.910e-15 | `physis-gpu` `coupled_transport` test; `cargo test -p physis-gpu --test coupled_transport -- --nocapture` |
 | 3D Rayleigh–Bénard | interpolated critical Rayleigh number 1677.0 vs continuum 1707.762 (1.8% error); growth -1.39 at Ra=1500, +0.97 at Ra=1800 | `physis-discir` `rayleigh_benard3d` test |
 | 3D lid-driven cavity, Re = 100 | 16³, 594 steps; mid-plane vs 2D max |Δu| 0.0511; 2D vs Ghia 0.0355; 3D vs Ghia 0.0541 | `physis-discir` `flow3d_cavity` test |
+| 3D lid-driven cavity, Re = 400 | 16³, 857 steps, mean CG 6.0 (max 10); mid-plane vs 2D max |Δu| 0.1027; 2D vs Ghia 0.1342; 3D vs Ghia 0.1648 | `physis-discir` `flow3d_cavity_re400` test |
 | 3D natural convection | 20³, 61 steps, plume peak 0.3636 m/s (mean 0.1911 m/s), symmetry < 6e-13, energy drift 0, steady Nu 4.70 vs Churchill 6.21 at Ra_D=6400 | `physis-discir` `natural_convection3d` test |
 | High-Re cavity | Re = 400: 3162 steps, max |Δu| 0.05554; Re = 1000: 4205 steps, max |Δu| 0.10615 on 32² | `physis-discir` `flow_cavity_high_re` test |
 | 3D MPM coupling | sphere terminal velocity 4.326728e-3 m/s vs Stokes 4.360000e-3 and Schiller–Naumann 4.320076e-3 (0.154% error); worst ledger 1.798e-12 | `physis-mpm` `coupling3d` test |
@@ -1623,6 +1629,11 @@ interpolated critical Rayleigh number 1677.0 vs continuum 1707.762 (relative err
 
 $ cargo test -p physis-discir --test flow3d_cavity -- --nocapture
   mid-plane vs 2D max |Δu| = 0.05109; 2D vs Ghia max |Δu| = 0.03546; 3D vs Ghia max |Δu| = 0.05406
+
+$ cargo test -p physis-discir --test flow3d_cavity_re400 -- --nocapture
+3D cavity Re=400 n=16: 857 steps, mean CG 6.0 (max 10), steady 9.91e-6
+2D cavity Re=400 n=16: 1143 steps, mean CG 27.5 (max 37), steady 1.00e-5
+  mid-plane vs 2D max |Δu| = 0.10265; 2D vs Ghia max |Δu| = 0.13416; 3D vs Ghia max |Δu| = 0.16480
 
 $ cargo test -p physis-discir --test flow_cavity_high_re -- --nocapture
 cavity Re=400 n=32: 3162 steps, max |Δv|/dt 9.98e-6
