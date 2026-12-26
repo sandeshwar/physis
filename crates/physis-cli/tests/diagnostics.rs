@@ -79,6 +79,64 @@ fn a_mismatch_inside_an_equation_points_at_the_offending_term() {
 }
 
 #[test]
+fn check_json_reports_an_example_and_a_seeded_bad_module() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root");
+    let output = Command::new(EXE)
+        .args(["check", "examples/hot_sphere_2d.phys", "--json"])
+        .current_dir(&root)
+        .output()
+        .expect("the physis binary runs");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        r#"{"ok":true,"items":12,"diagnostics":[]}"#
+    );
+
+    let path = scratch("json");
+    fs::write(
+        &path,
+        "domain Tank : Volume3D<m>\nlaw Broken over Tank {\n    1<m> == 1<s>\n}\n",
+    )
+    .expect("write the module");
+    let output = Command::new(EXE)
+        .args(["check", "--json"])
+        .arg(&path)
+        .output()
+        .expect("the physis binary runs");
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let expected = format!(
+        "{{\"ok\":false,\"items\":2,\"diagnostics\":[{{\"severity\":\"error\",\"file\":\"{}\",\"line\":3,\"column\":5,\"message\":\"equation `1<m> == 1<s>` is dimensionally unbalanced\",\"declaration\":\"Broken\"}}]}}",
+        path.display()
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), expected);
+
+    let path = scratch("json-syntax");
+    fs::write(&path, "domain Tank : Volume2D<m> [box: (0..1,\n")
+        .expect("write the malformed module");
+    let output = Command::new(EXE)
+        .args(["check", "--json"])
+        .arg(&path)
+        .output()
+        .expect("the physis binary runs");
+    let _ = fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"ok\":false,\"items\":0,\"diagnostics\":["),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"severity\":\"error\""), "{stdout}");
+    assert!(stdout.contains("\"declaration\":null"), "{stdout}");
+}
+
+#[test]
 fn syntax_errors_keep_their_line_and_column_rendering() {
     let path = scratch("syntax");
     fs::write(&path, "domain Tank : Volume2D<m> [box: (0..1,\n")

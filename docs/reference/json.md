@@ -6,12 +6,43 @@ output can be piped directly into a JSON reader. Units are SI; `1` means a
 dimensionless quantity. Counts (`steps`, `cells`, `particles`, `molecules`) are
 integers.
 
+`physis check <module>.phys --json` reports its result the same way; see
+[check diagnostics](#check-diagnostics).
+
 Every report carries the [common fields](#common-fields). A run also adds the
 fields of the solver kind it lowered to, and the optional
 [surrogate fields](#surrogate-fields) when the module declares a `surrogate`
 solve clause. A field marked **always** is present in every report of that
 kind; the other fields appear only when the condition in the **When** column
 holds. Keys whose value would be non-finite are written as `null`.
+
+## Check diagnostics
+
+`physis check <module>.phys --json` writes one JSON object to standard output
+and nothing to standard error, for both clean and rejected modules. The exit
+status is unchanged: `0` when the module checks clean (`ok` is `true`), `1`
+when any error-severity diagnostic is reported (`ok` is `false`).
+
+```text
+$ physis check examples/hot_sphere_2d.phys --json
+{"ok":true,"items":12,"diagnostics":[]}
+$ physis check broken.phys --json
+{"ok":false,"items":2,"diagnostics":[{"severity":"error","file":"broken.phys","line":3,"column":5,"message":"equation `1<m> == 1<s>` is dimensionally unbalanced","declaration":"Broken"}]}
+```
+
+<!-- json-report-keys: check -->
+| Field | Type | When | Meaning |
+| --- | --- | --- | --- |
+| `ok` | boolean | always | `true` when no error-severity diagnostic was reported. |
+| `items` | integer | always | Top-level declarations parsed; `0` for syntax errors. |
+| `diagnostics` | array | always | Diagnostics in source order; empty when the module checks clean. |
+| `severity` | — | in each diagnostic | `"error"` or `"warning"`. |
+| `file` | — | in each diagnostic | Path exactly as passed on the command line. |
+| `line` | integer | in each diagnostic | 1-based line of the diagnostic span. |
+| `column` | integer | in each diagnostic | 1-based column, counting Unicode scalar values. |
+| `message` | — | in each diagnostic | Diagnostic text without the `Declaration:` prefix. |
+| `declaration` | — | in each diagnostic | Name of the declaration the diagnostic came from, or `null` for a syntax error. |
+<!-- /json-report-keys -->
 
 ## Common fields
 

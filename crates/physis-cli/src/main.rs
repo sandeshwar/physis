@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use physis_physir::check::{CheckDiagnostic, diagnose};
 use physis_physir::{Diagnostic, Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
 
@@ -34,6 +35,9 @@ enum Command {
     Check {
         /// Path to the Physis module to check
         file: PathBuf,
+        /// Print the diagnostics as one JSON object
+        #[arg(long)]
+        json: bool,
     },
     /// Reformat a Physis module
     Fmt {
@@ -114,7 +118,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let status = match &cli.command {
-        Command::Check { file } => check(file),
+        Command::Check { file, json } => check(file, *json),
         Command::Fmt { file } => fmt(file),
         Command::Run {
             file,
@@ -1091,27 +1095,116 @@ fn config_kind(config: &lower::Config) -> &'static str {
     }
 }
 
-fn check(path: &Path) -> u8 {
+fn check(path: &Path, json: bool) -> u8 {
     let source = match read_source(path) {
         Ok(source) => source,
         Err(status) => return status,
     };
     match parse(&source) {
         Ok(items) => {
-            let diagnostics = check_items(&items);
+            let diagnostics = diagnose(&items);
+            if json {
+                let failed = diagnostics
+                    .iter()
+                    .any(|found| found.diagnostic.severity == Severity::Error);
+                print!(
+                    "{}",
+                    render_check_json(path, &source, items.len(), &diagnostics)
+                );
+                return u8::from(failed);
+            }
             if diagnostics.is_empty() {
                 println!("ok: {} items", items.len());
                 return 0;
             }
-            let (rendered, failed) = render_check_diagnostics(path, &source, &diagnostics);
+            let plain: Vec<Diagnostic> = diagnostics
+                .into_iter()
+                .map(|found| found.diagnostic)
+                .collect();
+            let (rendered, failed) = render_check_diagnostics(path, &source, &plain);
             eprint!("{rendered}");
             u8::from(failed)
         }
         Err(errors) => {
-            eprint!("{}", render_diagnostics(path, &source, &errors));
+            if json {
+                print!("{}", render_parse_json(path, &source, &errors));
+            } else {
+                eprint!("{}", render_diagnostics(path, &source, &errors));
+            }
             1
         }
     }
+}
+
+fn render_check_json(
+    path: &Path,
+    source: &str,
+    items: usize,
+    diagnostics: &[CheckDiagnostic],
+) -> String {
+    let failed = diagnostics
+        .iter()
+        .any(|found| found.diagnostic.severity == Severity::Error);
+    let mut out = format!("{{\"ok\":{},\"items\":{items},\"diagnostics\":[", !failed);
+    for (index, found) in diagnostics.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let (line, column) = line_column(source, found.diagnostic.span.start);
+        let severity = match found.diagnostic.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let prefix = format!("{}: ", found.declaration);
+        let message = found
+            .diagnostic
+            .message
+            .strip_prefix(&prefix)
+            .unwrap_or(&found.diagnostic.message);
+        out.push_str(&format!(
+            "{{\"severity\":{},\"file\":{},\"line\":{line},\"column\":{column},\"message\":{},\"declaration\":{}}}",
+            json_string(severity),
+            json_string(&path.display().to_string()),
+            json_string(message),
+            json_string(&found.declaration),
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn render_parse_json(path: &Path, source: &str, errors: &[ParseError]) -> String {
+    let mut out = "{\"ok\":false,\"items\":0,\"diagnostics\":[".to_string();
+    for (index, error) in errors.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let (line, column) = line_column(source, error.span.start);
+        out.push_str(&format!(
+            "{{\"severity\":\"error\",\"file\":{},\"line\":{line},\"column\":{column},\"message\":{},\"declaration\":null}}",
+            json_string(&path.display().to_string()),
+            json_string(&error.message),
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn fmt(path: &Path) -> u8 {
