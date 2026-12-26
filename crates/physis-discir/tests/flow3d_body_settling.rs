@@ -162,3 +162,33 @@ fn momentum_ledger_closes_every_step() {
         "the sphere must be moving for the ledger to balance real impulses"
     );
 }
+
+#[test]
+fn momentum_ledger_closes_with_a_declared_external_force() {
+    let grid = Grid3D::cube(EXTENT, 16).unwrap();
+    let config = FlowConfig3D::new(VISCOSITY / FLUID_DENSITY)
+        .with_density(FLUID_DENSITY)
+        .with_brinkman(Brinkman3D::new(1.0e-4))
+        .with_bounds(FlowBounds3D::no_slip())
+        .with_pressure_tolerance(1.0e-8);
+    let mut gravity_free = body();
+    gravity_free.gravity = [0.0; 3];
+    gravity_free.external_force = [0.3, 0.0, 0.0];
+    assert!(gravity_free.released());
+    let mut coupled = Flow3DBody::new(grid, config, gravity_free).unwrap();
+    let cfl = CflControl3D::new(1.0);
+    let mut worst: f64 = 0.0;
+    for _ in 0..5 {
+        let step = coupled.step(&cfl, 1.0e-4, None).unwrap();
+        worst = worst.max(step.momentum_residual_relative());
+    }
+    assert!(
+        coupled.body().velocity[0] > 0.0,
+        "the declared external force must accelerate the sphere, got {:?}",
+        coupled.body().velocity
+    );
+    assert!(
+        worst < 1.0e-10,
+        "worst body + fluid momentum residual {worst:.3e} exceeds 1e-10"
+    );
+}

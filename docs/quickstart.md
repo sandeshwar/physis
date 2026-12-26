@@ -470,8 +470,10 @@ the module takes the conduction-only path. An explicit `--grid` selects the
 coupled 3D solve; at `--grid 32` (32,768 cells, the device threshold) the run
 takes 32 steps and reaches 599.5167872879864 K in the sphere and
 293.15005434316697 K in the water with zero drift. The body is held because it
-declares no `gravity`, `vel` or `omega`; a body that declares any of them
-translates and rotates through the grid. Its stable lines are:
+declares no `gravity`, `vel` or `omega`; a body that declares any of them, or a
+constant couple `traction`, translates and rotates through the grid. A uniform
+3D traction integrates over the sphere as `traction × 4πR²` N and is reported
+in both the text and JSON output. Its stable lines are:
 
 <!-- quickstart-3d-coupled-run-output: docs_snippets.rs compares these lines -->
 

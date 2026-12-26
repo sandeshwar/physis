@@ -40,6 +40,7 @@ use crate::simulate::{
     Amr3dOutcome, AmrOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink,
     HostFlow, Outcome, SpatialEngine, Tiled3dGpuOutcome, TiledGpuOutcome, amr_setup, amr3d_setup,
     clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
+    traction_force_3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -1748,6 +1749,7 @@ fn finish_coupled_3d_gpu(
     let sphere_mean = mean_temperature3d(temperature, region);
     let water_mean = mean_temperature3d(temperature, &region.complement());
     let plume = plume_profile3d(flow, region, body.centre, config.sphere_radius);
+    let traction_force = traction_force_3d(config);
     Outcome {
         backend,
         steps: stats.steps,
@@ -1774,6 +1776,8 @@ fn finish_coupled_3d_gpu(
             body_velocity: body.velocity,
             body_angular_velocity: body.angular_velocity,
             body_force: body.force,
+            body_traction: config.body_traction,
+            body_traction_force: traction_force,
             body_torque: body.torque,
             body_travel: body.travelled,
             body_held,
@@ -1959,6 +1963,10 @@ fn execute_coupled_3d_free(
     )
     .map_err(|error| format!("the body could not be built: {error}"))?;
     body.angular_velocity = config.body_angular_velocity;
+    let traction_force = traction_force_3d(config);
+    if let Some(force) = traction_force {
+        body.external_force = force;
+    }
     let mut coupled = Flow3DBody::new(config.grid.clone(), flow_config_3d_gpu(config), body)
         .map_err(|error| format!("the coupled 3D flow could not be built: {error}"))?;
     if config.velocity != [0.0, 0.0, 0.0] {
@@ -2067,6 +2075,7 @@ fn execute_coupled_3d_free(
             step.flow.impulse.body,
             step.flow.impulse.buoyancy,
             scale3_3d(config.body_gravity, net_weight * step.flow.dt),
+            scale3_3d(body_before.external_force, step.flow.dt),
             step.body.wall_impulse,
             sub3(step.flow.inflow, step.flow.outflow),
         ] {
