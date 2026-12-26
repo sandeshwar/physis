@@ -68,7 +68,7 @@ fields depend on how the clause was resolved.
 | --- | --- | --- | --- |
 | `solver` | — | a `surrogate` clause is declared | `"surrogate (learned_operator)"` when the learned operator ran, otherwise `"fvm (reference finite-volume)"`. |
 | `surrogate_target` | — | a `surrogate` clause is declared | Name of the law or reaction the clause targets. |
-| `surrogate_regime` | — | the learned operator ran | Learned regime key: `diffusion`, `advection` or `advection3d`. |
+| `surrogate_regime` | — | the learned operator ran | Learned regime key: `diffusion`, `advection`, `advection3d` or `taylor_green3d`. |
 | `surrogate_agreement` | 1 | the learned operator ran | Relative L2 difference between the surrogate trajectory and the FVM reference of the same regime. |
 | `surrogate_audit` | — | the learned operator ran | Per-step conservation audit object; see [surrogate audit](#surrogate-audit). |
 | `surrogate_fallback` | — | the run fell back to the FVM reference | Reason the state was outside the learned operator's accepted regime. |

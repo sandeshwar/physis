@@ -271,7 +271,9 @@ water mean temperature: 293.15539664715544 K
   a 3D incompressible flow. `physis-surrogate` implements a
   conservation-bounded learned coarse step in 2D and 3D
   ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and runs from a `surrogate`
-  solve clause inside its diffusion or periodic-advection regimes.
+  solve clause inside its diffusion or periodic-advection regimes. The
+  [surrogate reference](docs/reference/surrogate.md) lists the accepted
+  conditions, report fields and fallbacks.
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
@@ -479,6 +481,9 @@ diagnostics carry the offending expression's source span.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
 - [JSON report reference](docs/reference/json.md): every field of
   `physis run --json` by solver kind, with units.
+- [Surrogate reference](docs/reference/surrogate.md): the learned diffusion,
+  advection and Taylor–Green regimes, the report fields, training and the FVM
+  fallback.
 - [Diagnostics reference](docs/reference/diagnostics.md): every checker
   diagnostic variant, its severity, and the CLI exit codes.
 - [Examples](examples/README.md): the ten reference programs and the C

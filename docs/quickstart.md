@@ -457,7 +457,8 @@ The remaining 3D example, `capillary_o2.phys`, checks clean but `physis run`
 exits `2`: its `SoftVolume3D` tissue domain is outside the lowering subset.
 (`surrogate` solve clauses are accepted now and fall back to the FVM
 reference when the problem leaves the learned operator's diffusion or periodic
-advection regime.)
+advection regime; the [surrogate reference](reference/surrogate.md) lists the
+exact conditions and report fields.)
 
 ### Run the 3D coupled flow with an explicit grid
 
@@ -888,6 +889,8 @@ To reformat a module without checking it, use `physis fmt minimal.phys`;
   precise remaining limits.
 - [JSON report reference](reference/json.md) for every field of
   `physis run --json` by solver kind.
+- [Surrogate reference](reference/surrogate.md) for the learned regimes, what
+  the report prints, and the FVM fallback.
 - [Examples](../examples/README.md) for the ten reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the nine lowered paths,
