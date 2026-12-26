@@ -43,7 +43,7 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
 
 ## Status
 
-- `physis check` accepts all ten reference examples:
+- `physis check` accepts all eleven reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
@@ -52,8 +52,9 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
   `examples/soft_block_2d.phys` (`ok: 4 items`),
   `examples/tissue_oxygen_3d.phys` (`ok: 9 items`),
   `examples/soft_bar_yield_3d.phys` (`ok: 4 items`),
-  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`) and
-  `examples/thermal_phases_2d.phys` (`ok: 12 items`). It checks names, units,
+  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`),
+  `examples/thermal_phases_2d.phys` (`ok: 12 items`) and
+  `examples/thermal_phases_3d.phys` (`ok: 12 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -214,6 +215,26 @@ mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
 sphere mean temperature: 598.1600054702662 K
 water mean temperature: 293.15539664715544 K
+```
+- `physis run examples/thermal_phases_3d.phys --backend cpu` lowers the 3D
+  language-feature conduction module on a 16×16×16 grid: 2 steps over 5.0
+  simulated seconds with zero relative mass and energy drift, ending at
+  598.3089873403553 K in the sphere and 293.1622655395616 K in the water. It
+  carries the same newer declaration surface into a `Volume3D` box and
+  `Sphere3D` body. Its stable lines are:
+
+<!-- readme-phases-3d-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 16 x 16 x 16 cells (0.025 m per cell)
+backend: cpu
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.3089873403553 K
+water mean temperature: 293.1622655395616 K
 ```
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
@@ -481,7 +502,7 @@ diagnostics carry the offending expression's source span.
   `physis run --json` by solver kind, with units.
 - [Diagnostics reference](docs/reference/diagnostics.md): every checker
   diagnostic variant, its severity, and the CLI exit codes.
-- [Examples](examples/README.md): the ten reference programs and the C
+- [Examples](examples/README.md): the eleven reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the nine lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
@@ -492,7 +513,7 @@ diagnostics carry the offending expression's source span.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all ten example programs, and the documented check/run output
+documentation, all eleven example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.

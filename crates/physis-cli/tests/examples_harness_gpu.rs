@@ -112,6 +112,12 @@ const EXAMPLES: &[Example] = &[
         drifts: &[DriftKind::Mass, DriftKind::Energy],
     },
     Example {
+        name: "thermal_phases_3d.phys",
+        expect: Expect::Runs,
+        means: &["sphere mean temperature:", "water mean temperature:"],
+        drifts: &[DriftKind::Mass, DriftKind::Energy],
+    },
+    Example {
         name: "tissue_oxygen_2d.phys",
         expect: Expect::Runs,
         means: &[

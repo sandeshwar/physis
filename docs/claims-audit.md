@@ -94,6 +94,10 @@ claims pinned by the docs-snippet tests.
 | R57 | language-feature conduction steps | `3` | `physis run examples/thermal_phases_2d.phys --backend cpu`; `docs_snippets.rs::phases_conduction_run_matches_docs` | verified |
 | R58 | language-feature conduction final sphere mean (K) | `598.1600054702662` | same run and test | verified |
 | R59 | language-feature conduction final water mean (K) | `293.15539664715544` | same run and test | verified |
+| R60 | `physis check` thermal_phases_3d reports ok items | `12` | `physis check examples/thermal_phases_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R61 | 3D language-feature conduction steps | `2` | `physis run examples/thermal_phases_3d.phys --backend cpu`; `docs_snippets.rs::phases_conduction_3d_run_matches_docs` | verified |
+| R62 | 3D language-feature conduction final sphere mean (K) | `598.3089873403553` | same run and test | verified |
+| R63 | 3D language-feature conduction final water mean (K) | `293.1622655395616` | same run and test | verified |
 
 ## docs/benchmarks.md
 

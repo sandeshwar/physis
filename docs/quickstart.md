@@ -169,6 +169,8 @@ $ ./target/debug/physis check examples/soft_block_fluid_3d.phys
 ok: 5 items
 $ ./target/debug/physis check examples/thermal_phases_2d.phys
 ok: 12 items
+$ ./target/debug/physis check examples/thermal_phases_3d.phys
+ok: 12 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -649,6 +651,33 @@ sphere mean temperature: 598.1600054702662 K
 water mean temperature: 293.15539664715544 K
 ```
 
+### Run the 3D language-feature conduction example
+
+```sh
+./target/debug/physis run examples/thermal_phases_3d.phys --backend cpu
+```
+
+`thermal_phases_3d.phys` carries the same declaration surface into a `Volume3D`
+box with a `Sphere3D` body: user-defined functions, material `phase` blocks and
+phase references, an interpolated phase title, explicit
+`[frame: eulerian]` / `[frame: lagrangian]` fields, a `eulerian(...)` frame
+conversion, `v[0]` vector indexing, `%` modulo and member assignment. The small
+box keeps the default grid at 16×16×16 cells. Its stable lines are:
+
+<!-- quickstart-phases-3d-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 16 x 16 x 16 cells (0.025 m per cell)
+backend: cpu
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.3089873403553 K
+water mean temperature: 293.1622655395616 K
+```
+
 ### Run the tiled conduction example
 
 ```sh
@@ -888,7 +917,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`;
   precise remaining limits.
 - [JSON report reference](reference/json.md) for every field of
   `physis run --json` by solver kind.
-- [Examples](../examples/README.md) for the ten reference programs and the C
+- [Examples](../examples/README.md) for the eleven reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the nine lowered paths,
   the 3D parity map and what is not wired yet.
