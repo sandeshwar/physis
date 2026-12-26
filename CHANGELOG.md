@@ -120,13 +120,16 @@ MPM plastic-damage and coupling, and the validation wave.
   `gpu_f32_throughput` (7.791e9 cells/s).
 - `docs/coverage.md` adds a listing-based coverage audit per crate (source
   lines, public functions, tests and untested functions) and fills three test
-  gaps (timestep, rate, key).
-- `docs/claims-audit.md` is refreshed to 262 verified rows with no stale or
+  gaps (timestep, rate, key). `docs/reference/json.md` documents the
+  `physis run --json` report shape with docs-snippet tests.
+  `examples/thermal_phases_2d.phys` tours the new language features and
+  `docs/quickstart.md` is a verified walkthrough.
+- `docs/claims-audit.md` is refreshed to 268 verified rows with no stale or
   unguarded changes in the checked subset.
 
 ### Behaviour changes
 
-- The workspace test count is **1103** (1069 library/integration + 34
+- The workspace test count is **1107** (1073 library/integration + 34
   doctests; one ignored cylinder refinement), up from 1011 in 0.2.0.
 - Semantic diagnostics now point at the offending expression span instead of
   only naming the declaration.

@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 266 | 0 | 17 | 28 | 311 |
+| 268 | 0 | 17 | 29 | 314 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `1103` | `cargo test --workspace -- --list` lists 1104 tests (1069 library/integration + 34 doctests; one ignored cylinder refinement → 1103 passed) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `1107` | `cargo test --workspace -- --list` lists 1108 tests (1074 library/integration + 34 doctests; one ignored cylinder refinement → 1107 passed) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -323,7 +323,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `1103` | `cargo test --workspace` reports 1103 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `1107` | `cargo test --workspace` reports 1107 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
@@ -473,8 +473,8 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 162 claims and
-exits 0 on the current tree (`check-claims: all 162 checked claims match
+measured value falls outside the documented tolerance. It checks 167 claims and
+exits 0 on the current tree (`check-claims: all 167 checked claims match
 docs/claims-audit.md`). The 26 guards from the 3D wave cover the seventh
 example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity
@@ -486,7 +486,9 @@ critical-Rayleigh bracket, the 3D and high-Re cavities, 3D natural convection,
 benchmark baselines. The 12 guards added for the newest validation wave cover
 the 2D and 3D inflow/outflow channels, the 3D square duct, the 3D multigrid
 Poisson order, the de Vahl Davis cavity, the coupled and Heun temporal orders,
-3D MPM resampling and the 3D SSA threshold sweep. To demonstrate the guard,
+3D MPM resampling and the 3D SSA threshold sweep. The 4 guards added for the
+`thermal_phases_2d` feature tour cover its check summary and 3-step conduction
+run (R56–R59). To demonstrate the guard,
 R08 was temporarily changed from `598.9964179535083` to `600.0`; the script
 exited 1 with `STALE R08: documented 600.0, tree produces 598.9964179535083`,
 and exit 0 was restored after reverting the value. Unguarded and excluded
