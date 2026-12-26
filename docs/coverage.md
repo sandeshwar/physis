@@ -1,6 +1,7 @@
 # Test coverage audit
 
-Snapshot: `physis-coverage` worktree (2026-12-25), base `15e02cc`.
+Snapshot: `physis-cover2` worktree (2026-12-26), base `de8f218` (counts
+refreshed from the original `physis-coverage` audit at `15e02cc`).
 
 ## Method
 
@@ -31,22 +32,22 @@ cargo fmt --all --check
 
 | Crate | Src lines | Public fns | Tests | Tests / pub fn | Untested\* |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| physis-surrogate | 4,528 | 215 | 40 | 0.19 | 36 |
-| physis-space | 5,303 | 246 | 52 | 0.21 | 39 |
-| physis-scale | 6,499 | 170 | 44 | 0.26 | 39 |
-| physis-mpm | 7,606 | 277 | 83 | 0.30 | 30 |
-| physis-gpu | 15,215 | 237 | 70 | 0.30 | 35 |
-| physis-discir | 18,832 | 546 | 195 | 0.36 | 92 |
-| physis-reaction | 7,854 | 216 | 83 | 0.38 | 42 |
+| physis-surrogate | 5,032 | 230 | 56 | 0.24 | 23 |
+| physis-space | 5,340 | 256 | 57 | 0.22 | 42 |
+| physis-scale | 6,499 | 170 | 50 | 0.29 | 24 |
+| physis-mpm | 7,644 | 279 | 84 | 0.30 | 31 |
+| physis-gpu | 16,041 | 244 | 72 | 0.30 | 37 |
+| physis-discir | 19,004 | 551 | 200 | 0.36 | 95 |
+| physis-reaction | 7,854 | 216 | 83 | 0.38 | 40 |
 | physis-io | 1,979 | 42 | 25 | 0.60 | 4 |
-| physis-core | 2,306 | 51 | 53 | 1.04 | 7 |
-| physis-physir | 9,936 | 62 | 228 | 3.68 | 17 |
-| physis-cli | 19,887 | 55 | 136 | 2.47 | 41 |
+| physis-core | 2,306 | 56 | 53 | 0.95 | 7 |
+| physis-physir | 9,944 | 63 | 233 | 3.70 | 18 |
+| physis-cli | 20,510 | 57 | 145 | 2.54 | 42 |
 | physis-syntax | 3,781 | 11 | 33 | 3.00 | 1 |
 | physis-ffi | 545 | 0 | 10 | — | 0 |
 
-Totals (excluding `xtask`): 104,271 source lines, 2,128 public functions,
-1,052 tests, 383 public functions not named in any test body.
+Totals (excluding `xtask`): 105,934 source lines, 2,175 public functions,
+1,091 tests, 364 public functions not named in any test body.
 
 ## Findings
 
@@ -60,8 +61,9 @@ Totals (excluding `xtask`): 104,271 source lines, 2,128 public functions,
   `space3d`/`schedule3d`, `physis-scale` `zoom3d`/`tensor3d`, and
   `physis-surrogate`'s Fourier/regime 3D paths) have far fewer tests per
   public entry point than their 2D counterparts, even where the 3D API is
-  larger. `physis-surrogate` has the lowest ratio (0.19) and the most
-  untested accessors/helpers (`regime`, `fourier`, `runtime`, `data`).
+  larger. `physis-space` now has the lowest ratio (0.22), closely followed by
+  `physis-surrogate` (0.24) and `physis-scale` (0.29); `physis-surrogate`'s
+  remaining untested names are mostly accessors and `runtime`/`data` glue.
 - **Untested control primitives.** A few small functions with real branch
   logic had no test that names them: the Morton bit interleaving in
   `physis-space::key`, the local sub-stepping threshold in
@@ -94,24 +96,44 @@ behaviours found above:
   substrate concentrations, ignores the rest, and that `validate` reports
   order `0` and order greater than the substrate count.
 
+A second round targeted the weakest areas named in "Next steps" above:
+
+- `crates/physis-surrogate/tests/basis_helpers.rs` (4 tests) — the 2D/3D
+  Fourier index algebra: all 81/125 retained modes collapse onto exactly the
+  41/63 independent conjugate pairs, `independent_mode`/`independent_index`
+  round-trip, signed modes and `slot` fold negative frequencies, `is_canonical`
+  boundaries, malformed-lattice rejections (`Empty`, `NotPowerOfTwo`,
+  `OddLength`, `BandTooWide`, with `k_band = n/2 - 1` accepted), and
+  `tail_fraction` at zero energy (`0`, not NaN) and for a zero-mean Nyquist
+  checkerboard (`1`).
+- `crates/physis-surrogate/tests/regime_helpers.rs` (8 tests) — `matches`
+  requires both lattice and band, accessor bounds, the inclusive velocity
+  limit and non-finite speeds, error precedence (grid > non-finite > amplitude
+  > smoothness) in 2D and 3D, and constructor preconditions.
+- `crates/physis-space/tests/bucket_edges.rs` (5 tests) — the shared CFL
+  bucket rule at exact halving boundaries and with NaN/negative/infinite
+  activity and non-positive `fine_activity`; sleeping 3D bricks counted
+  without entering a bucket and empty out-of-range buckets; the deviation
+  activity measure (offset-invariant, uniform brick is quiet) in 2D/3D;
+  zero and saturating `WorkReport` counters; and the 63-bit 3D Morton limit
+  (coordinates above `MAX_COORD` masked).
+- `crates/physis-scale/tests/tensor_bounds3d.rs` (6 tests) — `eigenvalues3`
+  (sorted, both Jacobi rotation signs, trace/Frobenius invariants),
+  `symmetrise3`/`mul_vec3`/`max_abs3`/`max_abs_diff3`, `Bounds3::check` at
+  and just outside the relative bounds (including an anisotropic tensor whose
+  diagonal is inside the band while its eigenvalues are not), `Bounds3::of`,
+  `level_for3` and the `Model3::zoom` ratio/config/range rejections.
+
 ## Next steps
 
 - Install `cargo-llvm-cov` (with the `llvm-tools` component) and run it in CI
   to replace this listing-based snapshot with line/branch numbers.
-- Prioritise direct tests for `physis-surrogate` `regime`/`fourier` helpers and
-  the 3D paths in `physis-space` and `physis-scale`, where the test-to-API
-  ratio is lowest.
+- Remaining thin spots are `physis-mpm` / `physis-gpu` at 0.30; in
+  `physis-surrogate` and `physis-space` the untested names left are mostly
+  accessors and internal helpers that are better judged by line coverage.
 
 ## Verification
 
-`cargo fmt --all --check` passes. The focused tests for the three gaps above
-pass, as do the `physis-io`, `physis-scale` and `physis-surrogate` doctests on
-re-run.
-
-The full `cargo test --workspace` run on this worktree has three pre-existing
-failures in `crates/physis-cli/tests/acceptance.rs`
-(`a_small_3d_thermal_run_stays_on_the_host_with_a_note`,
-`gpu_3d_thermal_matches_the_cpu`,
-`gpu_backend_runs_the_example_and_agrees_with_the_cpu`). All three fail with
-`FluidSolid: unknown identifier 'traction'` while compiling the generated 3D
-thermal case, which is unrelated to the test-only additions in this audit.
+`cargo test -p physis-surrogate -p physis-space -p physis-scale` passes,
+including the tests above; `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` pass.
