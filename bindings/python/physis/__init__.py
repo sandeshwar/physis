@@ -1,7 +1,8 @@
 """ctypes bindings for the Physis C ABI.
 
 No third-party dependency: the package loads the shared library built by
-``cargo build -p physis-ffi`` and exposes two calls.
+``cargo build -p physis-ffi`` and exposes ``check``, ``run_file`` and
+``version``.
 
     >>> import physis
     >>> physis.check(open("examples/hot_sphere_2d.phys").read())
@@ -11,6 +12,9 @@ No third-party dependency: the package loads the shared library built by
 
 The library is looked up in ``$PHYSIS_LIB`` first, then next to this package and
 in the checkout's ``target/debug`` and ``target/release`` directories.
+
+Run ``python3 -m physis`` (with ``PYTHONPATH=bindings/python``) to see the
+demo print the headline fields of the ``physis run --json`` report.
 """
 
 from __future__ import annotations
@@ -58,6 +62,8 @@ class _Diagnostic(ctypes.Structure):
     _fields_ = [
         ("message", ctypes.c_char_p),
         ("severity", ctypes.c_int),
+        ("line", ctypes.c_size_t),
+        ("column", ctypes.c_size_t),
     ]
 
 
@@ -126,8 +132,9 @@ def _raise_for(status: int) -> None:
 def check(source) -> list[str]:
     """Parse and type-check ``source`` and return its diagnostic messages.
 
-    ``source`` may be ``str`` or UTF-8 ``bytes``. Diagnostics keep the text
-    ``physis check`` prints after its ``path: severity:`` prefix. Invalid input
+    ``source`` may be ``str`` or UTF-8 ``bytes``. Each message is the text
+    ``physis check`` prints after its ``path:line:column: severity:`` prefix;
+    the 1-based line and column live on the diagnostic struct. Invalid input
     (bad UTF-8, a caught panic) raises :class:`RuntimeError`; ordinary checker
     errors are returned as messages.
     """

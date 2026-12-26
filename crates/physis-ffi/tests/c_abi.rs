@@ -33,7 +33,15 @@ const TRUNCATED: &str = "domain Tank : Volume2D<m> [box: (0..1,";
 
 struct Checked {
     status: i32,
-    messages: Vec<(PhysisSeverity, String)>,
+    messages: Vec<Located>,
+}
+
+#[derive(Debug)]
+struct Located {
+    severity: PhysisSeverity,
+    line: usize,
+    column: usize,
+    message: String,
 }
 
 fn check(source: &str) -> Checked {
@@ -44,7 +52,12 @@ fn check(source: &str) -> Checked {
         // non-null, and owns them until `physis_diagnostics_free`.
         let items = unsafe { std::slice::from_raw_parts(diagnostics.items, diagnostics.count) };
         for item in items {
-            messages.push((item.severity, message_of(item)));
+            messages.push(Located {
+                severity: item.severity,
+                line: item.line,
+                column: item.column,
+                message: message_of(item),
+            });
         }
     }
     let mut diagnostics = diagnostics;
@@ -306,8 +319,13 @@ fn broken_file_matches_the_cli_message() {
     let checked = check(BROKEN);
     assert_eq!(checked.status, PHYSIS_ERROR_CHECK);
     assert_eq!(checked.messages.len(), 1);
-    assert_eq!(checked.messages[0].0, PhysisSeverity::Error);
-    assert_eq!(checked.messages[0].1, BROKEN_MESSAGE);
+    assert_eq!(checked.messages[0].severity, PhysisSeverity::Error);
+    assert_eq!(checked.messages[0].message, BROKEN_MESSAGE);
+    assert_eq!(
+        (checked.messages[0].line, checked.messages[0].column),
+        (1, 9),
+        "semantic diagnostics must carry the offending span"
+    );
 }
 
 #[test]
@@ -315,12 +333,54 @@ fn truncated_source_reports_an_error_instead_of_crashing() {
     let checked = check(TRUNCATED);
     assert_eq!(checked.status, PHYSIS_ERROR_CHECK);
     assert_eq!(checked.messages.len(), 1);
-    assert_eq!(checked.messages[0].0, PhysisSeverity::Error);
-    assert!(
-        checked.messages[0].1.contains("expected"),
-        "unexpected message: {}",
-        checked.messages[0].1
+    assert_eq!(checked.messages[0].severity, PhysisSeverity::Error);
+    assert_eq!(checked.messages[0].message, "expected `)`");
+    assert_eq!(
+        (checked.messages[0].line, checked.messages[0].column),
+        (1, 38),
+        "syntax errors must carry the offending span"
     );
+}
+
+/// Renders one host diagnostic exactly as `physis check` does, to prove the
+/// message, severity and span fields agree with the CLI.
+#[test]
+fn check_diagnostics_match_the_cli_line_for_line() {
+    let dir = std::env::temp_dir().join(format!("physis-ffi-check-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create the scratch directory");
+    for (name, source) in [("broken.phys", BROKEN), ("truncated.phys", TRUNCATED)] {
+        let path = dir.join(name);
+        fs::write(&path, source).expect("write the module");
+        let checked = check(source);
+        assert_eq!(checked.status, PHYSIS_ERROR_CHECK, "{name}");
+        let mut host = String::new();
+        for item in &checked.messages {
+            let severity = match item.severity {
+                PhysisSeverity::Error => "error",
+                PhysisSeverity::Warning => "warning",
+            };
+            host.push_str(&format!(
+                "{}:{}:{}: {severity}: {}\n",
+                path.display(),
+                item.line,
+                item.column,
+                item.message
+            ));
+        }
+        let output = Command::new(ensure_cli_binary())
+            .arg("check")
+            .arg(&path)
+            .output()
+            .expect("run physis check");
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            host,
+            "the host diagnostics must match `physis check` for {name}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -352,10 +412,15 @@ fn run_file_returns_the_cli_json() {
         "\"energy_drift_relative\": 0.0,",
         "\"sphere_mean_temperature\": 598.9964179535083,",
         "\"water_mean_temperature\": 293.1517366517634,",
+        "\"max_velocity\": 0.0019750133915201347,",
         "\"mean_upward_velocity_above_sphere\": 0.00015408439202784852,",
         "\"max_divergence\": 6.29502858531545e-15,",
         "\"plume_cells\": 48,",
+        "\"body_net_force\": [0.0, 0.0],",
+        "\"body_traction\": null,",
+        "\"operator_split\": \"momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity\",",
         "\"grid\": {\"nx\": 80, \"ny\": 80, \"dx\": 0.025},",
+        "\"notes\": [\"body `Sphere`:",
     ] {
         assert!(
             report.contains(expected),
@@ -451,7 +516,13 @@ fn c_example_compiles_and_runs() {
         .expect("run the compiled example on a broken module");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(BROKEN_MESSAGE), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "{}:1:9: error: {BROKEN_MESSAGE}",
+            broken.display()
+        )),
+        "the C host must print the CLI's path:line:column shape: {stderr}"
+    );
     let _ = fs::remove_dir_all(&out_dir);
 }
 
@@ -489,6 +560,17 @@ fn python_demo_prints_drift_numbers() {
         stdout.contains("water mean temperature: 293.1517366517634 K"),
         "stdout: {stdout}"
     );
+    assert!(
+        stdout.contains("max velocity: 0.0019750133915201347 m/s"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("plume cells: 48"), "stdout: {stdout}");
+    assert!(stdout.contains("body traction: None"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("operator split: momentum prediction"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("note: body `Sphere`:"), "stdout: {stdout}");
 }
 
 fn static_library_name() -> &'static str {
