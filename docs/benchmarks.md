@@ -163,6 +163,51 @@ V-cycle, so the 2D ratios rose: the 2D coupled thermal step went from 35× to
 (110,592 cells) the step is still dispatch-bound and 1.8× slower on the GPU
 (0.038 s against 0.021 s).
 
+### Tiled and adaptive GPU paths
+
+The tiled (`--tiles`) and adaptive (`--amr`) conduction drivers have their own
+device paths (`DsTiledTransportSolver` / `DsTiledTransportSolver3D` and
+`DsAmrTransport2D` / `DsAmrTransport3D`). On the device every brick advances
+together: the tiled driver packs the bricks into one device field and gathers
+halos on the device, while the adaptive driver keeps the tree and the
+split/merge decisions on the host and steps each refinement level's dense view
+on the device. Best-of-three release wall clocks on 2026-12-26 (Apple M4 Max /
+Metal), from the CLI's reported `elapsed`:
+
+| Workload | Dense CPU | Dense GPU | Tiled GPU | Adaptive GPU | Adaptive CPU |
+| --- | --- | --- | --- | --- | --- |
+| 2D conduction, 512², 3 steps | 0.066 s | 0.039 s | 0.040 s (`--tiles 4 4`) | 0.310 s | 0.375 s |
+| 3D conduction, 80³, 2 steps | 0.166 s | 0.060 s | 0.061 s (`--tiles 2 2 2`) | 0.115 s | 0.055 s |
+
+The commands (the 3D default grid is the conduction-only path; `--grid`
+switches the 3D module to the coupled path, as in the rows above):
+
+```sh
+cargo run --release -p physis-cli -- run examples/conduction_2d.phys --grid 512 --steps 3 --backend cpu
+cargo run --release -p physis-cli -- run examples/conduction_2d.phys --grid 512 --steps 3 --backend gpu
+cargo run --release -p physis-cli -- run examples/conduction_2d.phys --grid 512 --steps 3 --tiles 4 4 --backend gpu
+cargo run --release -p physis-cli -- run examples/conduction_2d.phys --grid 512 --steps 3 --amr --backend gpu
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --steps 2 --backend cpu
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --steps 2 --backend gpu
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --steps 2 --tiles 2 2 2 --backend gpu
+cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --steps 2 --amr --backend gpu
+```
+
+The tiled device path matches the dense device step: on the 2D 512² run
+`--tiles 4 4` is 16 bricks of 128×128 cells and 6 dispatches per step (0.040 s
+against 0.039 s dense), and on the 3D 80³ run `--tiles 2 2 2` is 8 bricks of
+40×40×40 cells and 5 dispatches per step (0.061 s against 0.060 s dense). The
+CPU tiled solver caps a brick side at 64 cells, so the 128-cell 2D brick is
+accepted only by the device tiled path.
+
+The adaptive path is a resolvability demonstration rather than a speedup. It
+builds 4,156 bricks (20 splits) for 2D 512² and 1,056 bricks (8 splits) for 3D
+80³, and the host splits/merges and per-interval readbacks dominate: adaptive
+GPU is 0.310 s against 0.039 s dense GPU in 2D and 0.115 s against 0.060 s in
+3D. In 2D the device stepping is 1.2× faster than adaptive CPU (0.310 s against
+0.375 s); in 3D the adaptive CPU path is faster (0.055 s against 0.115 s)
+because it skips unrefined bricks without the device readback.
+
 ## Changing a baseline
 
 A baseline change must be deliberate: `--save` refuses without

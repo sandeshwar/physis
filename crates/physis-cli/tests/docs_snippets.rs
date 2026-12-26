@@ -1208,6 +1208,154 @@ fn tiled_gpu_conduction_run_matches_cli() {
     }
 }
 
+/// The tiled and adaptive benchmark layouts at the documented sizes, pinned in
+/// `docs/benchmarks.md`. Adapter-dependent, so it skips cleanly when no adapter
+/// exists.
+#[test]
+fn gpu_tiled_and_adaptive_benchmark_layouts_match_cli() {
+    if physis_gpu::Device::new().is_err() {
+        eprintln!("skipping gpu_tiled_and_adaptive_benchmark_layouts_match_cli: no GPU adapter");
+        return;
+    }
+    let root = workspace_root();
+    let run = |args: &[&str]| {
+        let output = Command::new(EXE)
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "`physis {}` failed:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            String::from_utf8_lossy(&output.stdout).trim_end()
+        )
+    };
+
+    let report = run(&[
+        "run",
+        "examples/conduction_2d.phys",
+        "--grid",
+        "512",
+        "--steps",
+        "3",
+        "--tiles",
+        "4",
+        "4",
+        "--backend",
+        "gpu",
+    ]);
+    for expected in [
+        "grid: 512 x 512 cells (0.003125 m per cell)",
+        "backend: gpu (",
+        "steps: 3",
+        "bricks: 16 (4 x 4 of 128 x 128 cells)",
+        "dispatches per step: 6",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the 2D tiled GPU benchmark report is missing `{expected}`:\n{report}"
+        );
+    }
+    assert!(
+        report.lines().any(|line| line.ends_with("(tiled)")),
+        "the 2D tiled GPU benchmark must report the tiled backend:\n{report}"
+    );
+
+    let report = run(&[
+        "run",
+        "examples/conduction_2d.phys",
+        "--grid",
+        "512",
+        "--steps",
+        "3",
+        "--amr",
+        "--backend",
+        "gpu",
+    ]);
+    for expected in [
+        "grid: 512 x 512 cells (0.003125 m per cell)",
+        "backend: gpu (",
+        "steps: 3",
+        "amr bricks: 4156 (64 x 64 base bricks, up to level 1)",
+        "amr splits: 20",
+        "amr merges: 0",
+        "amr cells per level: [260864, 5120]",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the 2D adaptive GPU benchmark report is missing `{expected}`:\n{report}"
+        );
+    }
+    assert!(
+        report.lines().any(|line| line.ends_with("(amr)")),
+        "the 2D adaptive GPU benchmark must report the adaptive backend:\n{report}"
+    );
+
+    let report = run(&[
+        "run",
+        "examples/hot_sphere_3d.phys",
+        "--steps",
+        "2",
+        "--tiles",
+        "2",
+        "2",
+        "2",
+        "--backend",
+        "gpu",
+    ]);
+    for expected in [
+        "grid: 80 x 80 x 80 cells (0.025 m per cell)",
+        "backend: gpu (",
+        "steps: 2",
+        "bricks: 8 (2 x 2 x 2 of 40 x 40 x 40 cells)",
+        "dispatches per step: 5",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the 3D tiled GPU benchmark report is missing `{expected}`:\n{report}"
+        );
+    }
+    assert!(
+        report.lines().any(|line| line.ends_with("(tiled)")),
+        "the 3D tiled GPU benchmark must report the tiled backend:\n{report}"
+    );
+
+    let report = run(&[
+        "run",
+        "examples/hot_sphere_3d.phys",
+        "--steps",
+        "2",
+        "--amr",
+        "--backend",
+        "gpu",
+    ]);
+    for expected in [
+        "grid: 80 x 80 x 80 cells (0.025 m per cell)",
+        "backend: gpu (",
+        "steps: 2",
+        "amr bricks: 1056 (10 x 10 x 10 base bricks, up to level 1)",
+        "amr splits: 8",
+        "amr merges: 0",
+        "amr cells per level: [507904, 32768]",
+    ] {
+        assert!(
+            report.contains(expected),
+            "the 3D adaptive GPU benchmark report is missing `{expected}`:\n{report}"
+        );
+    }
+    assert!(
+        report.lines().any(|line| line.ends_with("(amr)")),
+        "the 3D adaptive GPU benchmark must report the adaptive backend:\n{report}"
+    );
+}
+
 /// The MPM soft-body run's stable lines, pinned in the quickstart, the
 /// examples README and the architecture page.
 #[test]

@@ -582,8 +582,10 @@ tiling: a brick decomposition for adaptivity, not a speedup: measured about 1.5x
 
 The `tiling:` line is the honest speed story: the brick decomposition is
 measured about 1.5× slower than the dense grid at 4,000 cells; its value is
-adaptivity and skipped work. The tiled report omits `max CFL`, temperature and
-`operator split` lines. On the device the 2D `--tiles` run uses
+adaptivity and skipped work. On the device the packed brick layout matches the
+dense device step (0.040 s for 16 bricks at 512² in 2D, 0.061 s for 8 bricks
+at 80³ in 3D; see the numbers table). The tiled report omits `max CFL`,
+temperature and `operator split` lines. On the device the 2D `--tiles` run uses
 `DsTiledTransportSolver` for the brick layout: the halo gather and two-level
 cell buckets run on the GPU, every brick advances together, and the report
 names the cell buckets and dispatches instead of brick-level sleeps and skipped
@@ -669,7 +671,11 @@ conservation numbers. The 2D adaptive path has the same device stepping
 through `physis-gpu::DsAmrTransport2D`: on
 `examples/conduction_2d.phys --amr --backend gpu` it reports
 `backend: gpu (metal) (amr)` and matches the CPU adaptive run's 268 bricks, 4
-splits and conservation numbers.
+splits and conservation numbers. Measured at 512² in 2D and 80³ in 3D, the
+adaptive GPU path stays slower than the dense device step (0.310 s against
+0.039 s, and 0.115 s against 0.060 s): the adaptive bricks are a resolvability
+demonstration, not a speedup, because the host tree work and per-interval
+readbacks dominate.
 
 ### The language-feature conduction example
 
@@ -1292,6 +1298,8 @@ steps one uniform grid.
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
 | 3D GPU speed at 96³ | 0.089 s GPU against 0.301 s CPU (3.4×, release); 48³ is dispatch-bound (0.038 s GPU against 0.021 s CPU) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
+| 2D tiled and adaptive GPU wall clocks | 512², 3 steps: dense CPU 0.066 s, dense GPU 0.039 s, tiled GPU 0.040 s (16 bricks of 128×128, 6 dispatches/step), adaptive GPU 0.310 s against adaptive CPU 0.375 s (4,156 bricks, 20 splits) | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --backend cpu/gpu`, `--tiles 4 4 --backend gpu`, `--amr --backend cpu/gpu`; best of three, timing-dependent |
+| 3D tiled and adaptive GPU wall clocks | 80³, 2 steps: dense CPU 0.166 s, dense GPU 0.060 s, tiled GPU 0.061 s (8 bricks of 40×40×40, 5 dispatches/step), adaptive GPU 0.115 s against adaptive CPU 0.055 s (1,056 bricks, 8 splits) | `physis run examples/hot_sphere_3d.phys --steps 2 --backend cpu/gpu`, `--tiles 2 2 2 --backend gpu`, `--amr --backend cpu/gpu`; best of three, timing-dependent |
 | 3D coupled result at 32³ | 32 steps, 599.5167872879864 K sphere, 293.15005434316697 K water, max CFL 0.002104305043878675, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
 | 3D coupled GPU result at 32³ | device momentum prediction and Brinkman penalization, device projection and coupled advection–diffusion against the projected staggered velocity, max CFL 0.002104305044024009, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872879917 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
 | 3D momentum predictor (GPU) | 20³ body-in-fluid: max relative velocity difference 5.9e-14, drag 1.2e-13, torque 5.5e-14 | `physis-gpu` `tests/momentum3d.rs`; `cargo test -p physis-gpu --test momentum3d -- --nocapture` |
