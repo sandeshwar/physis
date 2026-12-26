@@ -9,6 +9,7 @@ use physis_core::parse_unit;
 use physis_syntax::Span;
 use physis_syntax::ast::{Expr, ExprKind, Member, Population};
 
+use crate::check::bindings::{is_text_expr, is_text_property};
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -20,6 +21,19 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
     let mut diagnostics = Vec::new();
 
     check_species(world, population, &mut diagnostics);
+    for member in &population.entries {
+        if let Member::Property(binding) = member
+            && is_text_property(&binding.name)
+            && !is_text_expr(&binding.value)
+        {
+            diagnostics.push(property_error_at(
+                population,
+                &binding.name,
+                binding.value.span,
+                "must be a string or name",
+            ));
+        }
+    }
     if let Some(domain) = &population.over
         && !world.domains.contains(domain)
     {

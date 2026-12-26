@@ -202,7 +202,9 @@ required arrow and then ordinary `bindings`. An `activation_energy` binding is
 typed in `J/mol`, and a `rate` binding is a typed rate law: a call such as
 `arrhenius(A: …, Ea: …)`, `mass_action(k: …)` or `michaelis_menten(…)`, or a
 plain expression whose dimension is the reaction's rate constant (`1/s` for a
-first-order reaction). Other bindings are uninterpreted.
+first-order reaction). Known text-like bindings (`title`, `label`, `name`,
+`description`, `units`, `formula`) accept strings or identifiers. Other
+bindings are uninterpreted.
 
 ### Domain sets
 

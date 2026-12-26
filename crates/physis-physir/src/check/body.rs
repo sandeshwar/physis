@@ -2,15 +2,17 @@
 //!
 //! A body property either has a fixed dimension (`gravity` in `m/s^2`, `vel`
 //! in `m/s`, stresses in `Pa`, fracture energy in `J/m^2`, lengths as `pos`,
-//! `spacing` or `size`, and dimensionless `max_stretch`) or names a declared
-//! entity (`fluid` names a material, `load_axis` is one of `x`, `y` or `z`).
-//! `shape` and `pos` geometry is owned by [`super::balance`]; unknown properties
-//! stay uninterpreted so declarations remain extensible.
+//! `spacing` or `size`, and dimensionless `max_stretch`), names a declared
+//! entity (`fluid` names a material, `load_axis` is one of `x`, `y` or `z`),
+//! or carries text (`title`, `label`, `name`, `description`, `units` and
+//! `formula`). `shape` and `pos` geometry is owned by [`super::balance`];
+//! unknown properties stay uninterpreted so declarations remain extensible.
 
 use physis_core::{Dimension, Rational, parse_unit};
 use physis_syntax::Span;
 use physis_syntax::ast::{BinOp, Body, Expr, ExprKind, Member, UnaryOp};
 
+use crate::check::bindings::{is_text_expr, is_text_property};
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -77,6 +79,15 @@ pub(crate) fn check_body_properties(world: &World, body: &Body) -> Vec<CheckDiag
             continue;
         };
         let name = binding.name.as_str();
+        if is_text_property(name) {
+            if !is_text_expr(&binding.value) {
+                let mut diagnostic =
+                    property_error(body, name, "must be a string or name, e.g. `label: \"…\"`");
+                diagnostic.fill_span(binding.value.span);
+                diagnostics.push(diagnostic);
+            }
+            continue;
+        }
         match name {
             "omega" => check_angular_rate(body, "omega", &binding.value, &mut diagnostics),
             "fluid" => check_fluid(world, body, &binding.value, &mut diagnostics),

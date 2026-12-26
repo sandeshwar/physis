@@ -727,7 +727,7 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                 }
                 check_guard(world, &solve.name, "refine", condition, &mut diagnostics);
             }
-            SolveClause::Surrogate { target, .. } => {
+            SolveClause::Surrogate { target, via } => {
                 if !world.laws.contains(target) && !world.reactions.contains(target) {
                     diagnostics.push(error(
                         &solve.name,
@@ -737,6 +737,7 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                         format!("surrogate target `{target}` is not a declared law or reaction"),
                     ));
                 }
+                check_surrogate(world, &solve.name, via, &mut diagnostics);
             }
             SolveClause::Setting { name, value } => match name.as_str() {
                 "timestep" => check_timestep(world, &solve.name, value, &mut diagnostics),
@@ -1006,6 +1007,66 @@ fn check_target(
             "precision" => check_precision(world, declaration, value, diagnostics),
             "tolerance" => {
                 check_dimensionless_argument(world, declaration, "tolerance", value, diagnostics)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks a `surrogate` strategy expression. The implemented
+/// `learned_operator(error_bound: …, enforce_conservation: …)` constructor has
+/// a dimensionless positive error bound and a boolean conservation flag; other
+/// constructors and argument names stay advisory.
+fn check_surrogate(
+    world: &World,
+    declaration: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let ExprKind::Call { callee, args } = &value.kind else {
+        return;
+    };
+    let ExprKind::Ident(name) = &callee.kind else {
+        return;
+    };
+    if name != "learned_operator" {
+        return;
+    }
+    for argument in args {
+        let Argument::Named { name, value } = argument else {
+            continue;
+        };
+        match name.as_str() {
+            "error_bound" => {
+                check_dimensionless_argument(world, declaration, "error_bound", value, diagnostics);
+                if let Some(number) = literal_number(value)
+                    && !(number.is_finite() && number > 0.0)
+                {
+                    diagnostics.push(anchored(
+                        error(
+                            declaration,
+                            DiagnosticKind::Dimensional {
+                                detail: format!(
+                                    "`error_bound` must be a positive number, found {number}"
+                                ),
+                            },
+                            format!("`error_bound` must be a positive number, found {number}"),
+                        ),
+                        value.span,
+                    ));
+                }
+            }
+            "enforce_conservation" if !matches!(value.kind, ExprKind::Bool(_)) => {
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::InvalidSolveSetting {
+                            setting: "surrogate".to_string(),
+                        },
+                        "`enforce_conservation` must be `true` or `false`",
+                    ),
+                    value.span,
+                ));
             }
             _ => {}
         }
