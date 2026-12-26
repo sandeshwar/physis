@@ -10,6 +10,7 @@ use physis_syntax::{ParseError, format, parse};
 use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
+mod constitutive;
 mod export;
 mod gpu;
 mod lower;

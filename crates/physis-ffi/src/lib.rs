@@ -38,6 +38,8 @@
 
 // Reusing the CLI's modules verbatim keeps the host report identical to the
 // command-line report without touching the `physis-cli` crate.
+#[path = "../../physis-cli/src/constitutive.rs"]
+mod constitutive;
 #[path = "../../physis-cli/src/lower.rs"]
 mod lower;
 // The CLI's human-readable `Report` renderer is unreachable from the JSON-only

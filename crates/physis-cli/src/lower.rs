@@ -51,6 +51,8 @@ use physis_syntax::ast::{
     UnaryOp,
 };
 
+use crate::constitutive::{ConstitutiveEvaluation, evaluate_material};
+
 /// How many cells we want across the diameter of a body before accepting a
 /// coarser grid from the adaptive range.
 const BODY_CELLS_ACROSS: f64 = 8.0;
@@ -2114,6 +2116,30 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         Some(fluid_material.reference_temperature()),
     )?;
 
+    let boussinesq = (coupled
+        && momentum_law.is_some_and(|law| references_name(law, &fluid_temperature.name)))
+    .then(|| BoussinesqDensity {
+        rho0: fluid_material.density(),
+        beta: fluid_material.thermal_expansion(),
+        t_ref: fluid_material.reference_temperature(),
+    });
+    append_constitutive_notes(
+        &mut notes,
+        &materials,
+        &fluid_material_name,
+        &fluid_temperature.name,
+        fluid_material.reference_temperature(),
+        boussinesq,
+    )?;
+    append_constitutive_notes(
+        &mut notes,
+        &materials,
+        &solid_material_name,
+        &solid_temperature.name,
+        solid_material.reference_temperature(),
+        None,
+    )?;
+
     let water_temperature = initial_scalar(fluid_temperature, &domain.name)?;
     let sphere_temperature = initial_scalar(solid_temperature, &body.name)?;
 
@@ -2582,6 +2608,30 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         &solid_material_name,
         MaterialRole::Solid,
         Some(fluid_material.reference_temperature()),
+    )?;
+
+    let boussinesq = (coupled
+        && momentum_law.is_some_and(|law| references_name(law, &fluid_temperature.name)))
+    .then(|| BoussinesqDensity {
+        rho0: fluid_material.density(),
+        beta: fluid_material.thermal_expansion(),
+        t_ref: fluid_material.reference_temperature(),
+    });
+    append_constitutive_notes(
+        &mut notes,
+        &materials,
+        &fluid_material_name,
+        &fluid_temperature.name,
+        fluid_material.reference_temperature(),
+        boussinesq,
+    )?;
+    append_constitutive_notes(
+        &mut notes,
+        &materials,
+        &solid_material_name,
+        &solid_temperature.name,
+        solid_material.reference_temperature(),
+        None,
     )?;
 
     let water_temperature = initial_scalar(fluid_temperature, &domain.name)?;
@@ -4634,6 +4684,190 @@ fn check_couple(
     Ok(())
 }
 
+/// The Boussinesq buoyancy a coupled flow integrates for its material density.
+#[derive(Clone, Copy)]
+struct BoussinesqDensity {
+    rho0: f64,
+    beta: f64,
+    t_ref: f64,
+}
+
+/// Evaluates the named material's `constitutive` relations and appends the
+/// lowering notes that say what the solver does with each one.
+fn append_constitutive_notes(
+    notes: &mut Vec<String>,
+    materials: &[&AstMaterial],
+    material_name: &str,
+    temperature_field: &str,
+    reference_temperature: f64,
+    boussinesq: Option<BoussinesqDensity>,
+) -> Result<(), LowerError> {
+    let material = materials
+        .iter()
+        .copied()
+        .find(|material| material.name == material_name)
+        .ok_or_else(|| LowerError::new(material_name, "material is not declared"))?;
+    notes.extend(constitutive_notes(
+        material,
+        temperature_field,
+        reference_temperature,
+        boussinesq,
+    ));
+    Ok(())
+}
+
+/// Reports what a solver path does with a material's `constitutive` relations.
+///
+/// Each relation is evaluated once at lowering time: a constant relation to a
+/// value, and a relation linear in the path's temperature field to the value at
+/// `reference_temperature` and its slope. `boussinesq` is present when the
+/// coupled flow integrates a Boussinesq buoyancy term, so a linear density
+/// relation can be matched against the solver's linearisation.
+fn constitutive_notes(
+    material: &AstMaterial,
+    temperature_field: &str,
+    reference_temperature: f64,
+    boussinesq: Option<BoussinesqDensity>,
+) -> Vec<String> {
+    evaluate_material(
+        material,
+        Some(temperature_field),
+        Some(reference_temperature),
+    )
+    .into_iter()
+    .map(|(target, evaluation)| {
+        constitutive_note(
+            material,
+            &target,
+            &evaluation,
+            temperature_field,
+            reference_temperature,
+            boussinesq,
+        )
+    })
+    .collect()
+}
+
+fn constitutive_note(
+    material: &AstMaterial,
+    target: &str,
+    evaluation: &ConstitutiveEvaluation,
+    temperature_field: &str,
+    reference_temperature: f64,
+    boussinesq: Option<BoussinesqDensity>,
+) -> String {
+    let unit = target_unit(material, target);
+    let prefix = format!("constitutive `{target}` in material `{}`", material.name);
+    match evaluation {
+        ConstitutiveEvaluation::Constant(value) => format!(
+            "{prefix}: evaluated at lowering to {}; the solver uses the constant binding `{target}`",
+            quantity_text(*value, unit.as_ref())
+        ),
+        ConstitutiveEvaluation::Linear {
+            at_reference,
+            per_kelvin,
+        } => {
+            let mut note = format!(
+                "{prefix}: evaluated at T_ref = {reference_temperature} K to {} with slope {} in \
+                 `{temperature_field}`",
+                quantity_text(*at_reference, unit.as_ref()),
+                slope_text(*per_kelvin, unit.as_ref())
+            );
+            if target == "rho"
+                && let Some(boussinesq) = boussinesq
+            {
+                let expected_slope = -boussinesq.rho0 * boussinesq.beta;
+                if close_enough(*at_reference, boussinesq.rho0)
+                    && close_enough(*per_kelvin, expected_slope)
+                {
+                    note.push_str(&format!(
+                        "; matches the Boussinesq buoyancy the coupled flow integrates from rho0 = \
+                         {}, beta = {:e} 1/K and T_ref = {} K",
+                        quantity_text(boussinesq.rho0, unit.as_ref()),
+                        boussinesq.beta,
+                        boussinesq.t_ref
+                    ));
+                } else {
+                    note.push_str(&format!(
+                        "; the coupled flow's Boussinesq buoyancy integrates rho0 = {}, beta = {:e} \
+                         1/K and T_ref = {} K instead",
+                        quantity_text(boussinesq.rho0, unit.as_ref()),
+                        boussinesq.beta,
+                        boussinesq.t_ref
+                    ));
+                }
+            } else {
+                note.push_str(&format!(
+                    "; the solver evaluates `{target}` as the constant binding, not per cell"
+                ));
+            }
+            note
+        }
+        ConstitutiveEvaluation::TemperatureDependent { at_reference } => format!(
+            "{prefix}: depends non-linearly on `{temperature_field}`; evaluated at T_ref = \
+             {reference_temperature} K to {}; the solver uses the constant binding `{target}`",
+            quantity_text(*at_reference, unit.as_ref())
+        ),
+        ConstitutiveEvaluation::Symbolic { names } => format!(
+            "{prefix}: not evaluated at lowering (depends on {}); the solver uses the constant \
+             binding `{target}`",
+            names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ConstitutiveEvaluation::Unsupported => format!(
+            "{prefix}: not evaluated at lowering (unsupported expression); the solver uses the \
+             constant binding `{target}`"
+        ),
+    }
+}
+
+/// The unit a target binding declares and the factor that converts it to SI.
+fn target_unit(material: &AstMaterial, target: &str) -> Option<(String, f64)> {
+    material
+        .entries
+        .iter()
+        .find(|binding| binding.name == target)
+        .and_then(|binding| match &binding.value.kind {
+            ExprKind::Quantity { unit, .. } => parse_unit(&unit.text)
+                .ok()
+                .map(|parsed| (unit.text.clone(), parsed.scale())),
+            _ => None,
+        })
+}
+
+fn quantity_text(value: f64, unit: Option<&(String, f64)>) -> String {
+    match unit {
+        Some((text, scale)) => format!("{} {text}", compact_number(value / scale)),
+        None => compact_number(value),
+    }
+}
+
+fn slope_text(value: f64, unit: Option<&(String, f64)>) -> String {
+    match unit {
+        Some((text, scale)) => format!("{} ({text})/K", compact_number(value / scale)),
+        None => format!("{} 1/K", compact_number(value)),
+    }
+}
+
+/// Formats a value in scientific notation without trailing mantissa zeros, so
+/// a bound like `9.98e2` does not print the last bits of a unit conversion.
+fn compact_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let raw = format!("{value:.10e}");
+    let (mantissa, exponent) = raw.split_once('e').expect("scientific notation");
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    format!("{mantissa}e{exponent}")
+}
+
+fn close_enough(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
+}
+
 enum MaterialRole {
     Fluid,
     Solid,
@@ -5444,5 +5678,27 @@ fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lower_with_grid;
+    use physis_syntax::parse;
+
+    #[test]
+    fn the_hot_sphere_constitutive_density_is_evaluated_at_lowering() {
+        let source = include_str!("../../../examples/hot_sphere_2d.phys");
+        let items = parse(source).expect("the hot-sphere example parses");
+        let config = lower_with_grid(&items, None).expect("the hot-sphere example lowers");
+        let notes = config.notes().join("\n");
+        assert!(
+            notes.contains("constitutive `rho` in material `Water`"),
+            "lowering must report the evaluated density relation:\n{notes}"
+        );
+        assert!(
+            notes.contains("matches the Boussinesq buoyancy"),
+            "the linear density relation must match the buoyancy the flow integrates:\n{notes}"
+        );
     }
 }
