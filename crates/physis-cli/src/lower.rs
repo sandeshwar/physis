@@ -484,6 +484,25 @@ pub struct ChannelConfig {
     pub notes: Vec<String>,
 }
 
+/// A non-uniform initial velocity profile declared in a 3D module.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VelocityProfile3D {
+    /// The periodic-unit-cube Taylor–Green vortex of the given amplitude, m/s.
+    TaylorGreen {
+        /// Peak speed of the continuum field, in m/s.
+        amplitude: f64,
+    },
+}
+
+impl VelocityProfile3D {
+    /// Peak speed of the profile, in m/s.
+    pub fn amplitude(self) -> f64 {
+        match self {
+            Self::TaylorGreen { amplitude } => amplitude,
+        }
+    }
+}
+
 /// Coupled incompressible flow and thermal transport on a 3D fluid/solid grid.
 ///
 /// The momentum law lowers to an [`IncompressibleFlow3D`] with Boussinesq
@@ -532,6 +551,8 @@ pub struct FlowThermal3DConfig {
     pub fluid_material: Material,
     /// Declared initial velocity in m/s.
     pub velocity: [f64; 3],
+    /// A spatially varying initial velocity profile, when one was declared.
+    pub velocity_profile: Option<VelocityProfile3D>,
     /// Kinematic viscosity `mu / rho0` in m²/s.
     pub kinematic_viscosity: f64,
     /// Reference density in kg/m³.
@@ -2655,7 +2676,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         diffusivity.set_value(i, j, k, value);
     }
 
-    let velocity = velocity_field3d(&fields, &domain.name)?;
+    let (velocity, velocity_profile) = velocity_field3d(&fields, &domain.name)?;
     if velocity != [0.0, 0.0, 0.0] && !coupled {
         notes.push(format!(
             "advection uses the fixed initial velocity ({velocity:?} m/s); it is not updated by the momentum law"
@@ -2775,11 +2796,18 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             grid.ny(),
             grid.nz()
         ));
-        notes.push(format!(
-            "advection uses the projected velocity; the declared initial velocity {:?} m/s only \
-             seeds the first step",
-            velocity
-        ));
+        match velocity_profile {
+            Some(profile) => notes.push(format!(
+                "advection uses the projected velocity; the declared Taylor–Green initial \
+                 velocity (amplitude {} m/s) seeds the first step",
+                profile.amplitude()
+            )),
+            None => notes.push(format!(
+                "advection uses the projected velocity; the declared initial velocity {:?} m/s \
+                 only seeds the first step",
+                velocity
+            )),
+        }
         notes.push(
             "mass: the flow transports no mass through the closed tank; the material mass total is constant"
                 .to_string(),
@@ -2803,6 +2831,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             solid_material,
             fluid_material,
             velocity,
+            velocity_profile,
             kinematic_viscosity: fluid_dynamic_viscosity / fluid_density,
             density: fluid_density,
             buoyancy,
@@ -4954,13 +4983,16 @@ fn velocity_field(fields: &[&Field], domain: &str) -> Result<[f64; 2], LowerErro
     }
 }
 
-fn velocity_field3d(fields: &[&Field], domain: &str) -> Result<[f64; 3], LowerError> {
+fn velocity_field3d(
+    fields: &[&Field],
+    domain: &str,
+) -> Result<([f64; 3], Option<VelocityProfile3D>), LowerError> {
     let velocity: Vec<&&Field> = fields
         .iter()
         .filter(|field| field.ty.name == "Vector")
         .collect();
     match velocity.as_slice() {
-        [] => Ok([0.0, 0.0, 0.0]),
+        [] => Ok(([0.0, 0.0, 0.0], None)),
         [field] => {
             if field.ty.marker.as_deref() != Some("Edge") {
                 return Err(LowerError::new(
@@ -4984,13 +5016,57 @@ fn velocity_field3d(fields: &[&Field], domain: &str) -> Result<[f64; 3], LowerEr
                 )
             })?;
             let default = field.ty.unit.as_ref().map(|unit| unit.text.as_str());
-            vector3_in(init, default, "m/s", &field.name, "initial velocity")
+            if let Some(amplitude) = taylor_green_amplitude(init, default, &field.name)? {
+                return Ok((
+                    [0.0, 0.0, 0.0],
+                    Some(VelocityProfile3D::TaylorGreen { amplitude }),
+                ));
+            }
+            let velocity = vector3_in(init, default, "m/s", &field.name, "initial velocity")?;
+            Ok((velocity, None))
         }
         [_, extra, ..] => Err(LowerError::new(
             &extra.name,
             "multiple vector fields are not supported yet",
         )),
     }
+}
+
+/// Recognises the `taylor_green(<amplitude>)` initial-velocity form.
+fn taylor_green_amplitude(
+    expr: &Expr,
+    default_unit: Option<&str>,
+    field: &str,
+) -> Result<Option<f64>, LowerError> {
+    let ExprKind::Call { callee, args } = &expr.kind else {
+        return Ok(None);
+    };
+    let ExprKind::Ident(name) = &callee.kind else {
+        return Ok(None);
+    };
+    if name != "taylor_green" {
+        return Ok(None);
+    }
+    let [Argument::Positional(amplitude)] = args.as_slice() else {
+        return Err(LowerError::new(
+            field,
+            "`taylor_green` takes one amplitude in m/s",
+        ));
+    };
+    let amplitude = quantity_in(
+        amplitude,
+        default_unit,
+        "m/s",
+        field,
+        "Taylor–Green amplitude",
+    )?;
+    if amplitude <= 0.0 {
+        return Err(LowerError::new(
+            field,
+            "a Taylor–Green amplitude must be positive",
+        ));
+    }
+    Ok(Some(amplitude))
 }
 
 fn lower_solve(

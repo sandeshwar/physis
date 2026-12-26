@@ -34,6 +34,10 @@
 //!   [`train3d`] / [`runtime3d`] — the 3D periodic analogue: a dense `nx * ny *
 //!   nz` state, an orthonormal 3D DFT with Hermitian-pair multipliers, the same
 //!   FVM-generated data and conservation-audited runtime.
+//! - [`nonuniform3d`] — the 3D learned operator for a non-uniform velocity
+//!   ([`physis_discir::TaylorGreen3D`]): a banded complex matrix over the
+//!   retained modes, trained by per-row least squares and checked against the
+//!   same regime and audit.
 //!
 //! ```no_run
 //! use physis_surrogate::runtime::SurrogateRuntime;
@@ -82,6 +86,7 @@ pub mod field;
 pub mod field3d;
 pub mod fourier;
 pub mod fourier3d;
+pub mod nonuniform3d;
 pub mod regime;
 pub mod regime3d;
 pub mod runtime;
@@ -99,6 +104,9 @@ pub use field::{Field, FieldError};
 pub use field3d::Field3D;
 pub use fourier::FourierBasis;
 pub use fourier3d::FourierBasis3D;
+pub use nonuniform3d::{
+    CoupledRow, CoupledTerm, NonUniformOperator3D, NonUniformTrainConfig, train_nonuniform_3d,
+};
 pub use regime::{Regime, RegimeError, Truncation};
 pub use regime3d::{Regime3D, RegimeError3D, Truncation3D};
 pub use runtime::{RunReport, StepAudit, Surrogate, SurrogateRuntime};
@@ -107,4 +115,7 @@ pub use spectral::{BasisError, SpectralBasis, SpectralOperator};
 pub use train::{
     AdvectionSetup, TrainConfig, TrainingReport, advection_setup, standard_setup, train,
 };
-pub use train3d::{Setup3D, advection_setup_3d, standard3d_setup};
+pub use train3d::{
+    Setup3D, TaylorGreenSetup3D, advection_setup_3d, standard_taylor_green_setup, standard3d_setup,
+    taylor_green_setup_3d,
+};

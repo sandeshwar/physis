@@ -5420,3 +5420,170 @@ fn surrogate_3d_coupled_outside_regime_falls_back_to_the_fvm_numbers() {
         );
     }
 }
+
+/// A 16³ unit-cube coupled thermal–flow case whose Taylor–Green velocity,
+/// held body and uniform material put its energy step inside the learned
+/// non-uniform 3D regime.
+const SURROGATE_COUPLED_TAYLOR_GREEN_3D: &str = r#"domain Tank : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 1mm..1m]
+
+material Fluid {
+    rho0: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>,
+    mu: 1.0e-3<Pa*s>, beta: 0.0<1/K>, T_ref: 1.0<K>
+}
+
+material Solid {
+    rho: 1.0<kg/m³>, cp: 1.0<J/(kg*K)>, k: 1.0e-3<W/(m*K)>
+}
+
+field v : Vector<m/s> @Edge over Tank = taylor_green(0.05<m/s>)
+field p : Scalar<Pa> @Cell over Tank = 101325.0<Pa>
+field T : Scalar<K> @Cell over Tank = 1.0<K>
+
+body Sphere : RigidBody<Solid> {
+    shape: Sphere3D(radius: 0.125<m>), pos: (0.5, 0.5, 0.5)<m>,
+    vel: (0, 0, 0)<m/s>, omega: (0, 0, 0)<rad/s>,
+    field T_s : Scalar<K> @Cell over self = 1.0<K>
+}
+
+law FluidMomentum(m: Fluid) over Tank \ Sphere conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * ∇v
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+law FluidThermal(m: Fluid) over Tank \ Sphere conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+}
+
+law SolidThermal(m: Solid) over Sphere conserves energy {
+    m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Fluid.k * ∇T · n_out)|_S == (-Solid.k * ∇Sphere.T_s · n_out)|_S
+}
+
+solve SurrogateCoupled for 39.0625<s> {
+    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)
+    timestep : local_cfl(max_courant: 0.6006061769548886)
+}
+"#;
+
+#[test]
+fn surrogate_3d_coupled_taylor_green_inside_regime_runs_with_the_nonuniform_operator() {
+    let case = TempPhys::new(SURROGATE_COUPLED_TAYLOR_GREEN_3D);
+    let output = case.run_with(&["--grid", "16", "--backend", "cpu", "--steps", "10"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D Taylor–Green surrogate run must succeed:\nstderr:\n{}",
+        stderr(&output)
+    );
+    let report = stdout(&output);
+    assert!(
+        report.contains("solver: surrogate (learned_operator)"),
+        "the report must name the solver that ran:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate regime: Taylor–Green advection–diffusion (16x16x16 periodic)"),
+        "the report must name the non-uniform regime:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate conservation: 10/10 steps audited, max drift 0.0 (bitwise)"),
+        "the report must carry the per-step conservation audit:\n{report}"
+    );
+    assert!(
+        report.contains("surrogate agreement vs FVM:"),
+        "the report must carry the FVM agreement:\n{report}"
+    );
+    assert!(
+        report.contains("operator split: momentum prediction"),
+        "the coupled momentum step must still run:\n{report}"
+    );
+    assert!(report.contains("steps: 10"), "{report}");
+
+    let json = case.run_with(&[
+        "--grid",
+        "16",
+        "--backend",
+        "cpu",
+        "--steps",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the JSON 3D Taylor–Green surrogate run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    assert!(
+        body.contains("\"solver\": \"surrogate (learned_operator)\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("\"surrogate_regime\": \"taylor_green3d\""),
+        "{body}"
+    );
+    assert!(body.contains("\"max_drift\": 0.0"), "{body}");
+    assert!(body.contains("\"zero_drift_steps\": 10"), "{body}");
+    assert!(body.contains("\"surrogate_agreement\":"), "{body}");
+}
+
+#[test]
+fn surrogate_3d_coupled_taylor_green_outside_regime_falls_back_to_the_fvm_numbers() {
+    let too_fast = SURROGATE_COUPLED_TAYLOR_GREEN_3D.replace("0.05<m/s>", "0.1<m/s>");
+    let case = TempPhys::new(&too_fast);
+    let fallback = case.run_with(&["--grid", "16", "--backend", "cpu", "--steps", "5"]);
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "the 3D Taylor–Green fallback run must succeed:\nstderr:\n{}",
+        stderr(&fallback)
+    );
+    assert!(
+        stderr(&fallback).contains(
+            "note: surrogate `FluidThermal`: the learned 3D Taylor–Green operator was trained \
+             for amplitudes up to 0.06 m/s, but this solve declares 0.1 m/s"
+        ),
+        "the fallback must say why:\n{}",
+        stderr(&fallback)
+    );
+    let report = stdout(&fallback);
+    assert!(
+        report.contains("solver: fvm (reference finite-volume)"),
+        "the report must name the FVM:\n{report}"
+    );
+    assert!(!report.contains("solver: surrogate"), "{report}");
+
+    let plain_source = too_fast.replace(
+        "    surrogate FluidThermal via learned_operator(error_bound: 1e-3, enforce_conservation: true)\n",
+        "",
+    );
+    let plain = TempPhys::new(&plain_source);
+    let plain_output = plain.run_with(&["--grid", "16", "--backend", "cpu", "--steps", "5"]);
+    assert_eq!(
+        plain_output.status.code(),
+        Some(0),
+        "the plain 3D Taylor–Green run must succeed:\nstderr:\n{}",
+        stderr(&plain_output)
+    );
+    let plain_report = stdout(&plain_output);
+    for key in [
+        "steps:",
+        "simulated seconds:",
+        "max CFL:",
+        "mass drift:",
+        "energy drift:",
+        "sphere mean temperature:",
+        "water mean temperature:",
+    ] {
+        assert_eq!(
+            report_line(&report, key),
+            report_line(&plain_report, key),
+            "the 3D Taylor–Green fallback must produce the FVM numbers for `{key}`"
+        );
+    }
+}
