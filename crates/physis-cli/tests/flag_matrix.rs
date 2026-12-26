@@ -557,3 +557,74 @@ fn every_example_succeeds_or_rejects_every_flag_combination_cleanly() {
         "some flag combinations returned an unexpected exit code; see the table above"
     );
 }
+
+#[test]
+fn fmt_check_passes_formatted_examples_and_fails_misformatted_copies() {
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let root = temp_root();
+    fs::create_dir_all(&root).expect("the temp directory is writable");
+
+    for example in EXAMPLES {
+        let source_path = examples_dir.join(example);
+        let formatted = Command::new(EXE)
+            .args(["fmt", source_path.to_str().expect("utf-8 path")])
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            formatted.status.code(),
+            Some(0),
+            "{example}: fmt failed:\n{}",
+            String::from_utf8_lossy(&formatted.stderr)
+        );
+        let canonical = String::from_utf8(formatted.stdout).expect("formatted output is utf-8");
+
+        let canonical_path = root.join(example);
+        fs::write(&canonical_path, &canonical).expect("the formatted copy is writable");
+
+        let passed = Command::new(EXE)
+            .args([
+                "fmt",
+                "--check",
+                canonical_path.to_str().expect("utf-8 path"),
+            ])
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            passed.status.code(),
+            Some(0),
+            "{example}: fmt --check rejected its formatted output:\n{}",
+            String::from_utf8_lossy(&passed.stderr)
+        );
+        assert!(
+            passed.stdout.is_empty() && passed.stderr.is_empty(),
+            "{example}: fmt --check must print nothing when the file is formatted"
+        );
+
+        let misformatted_path = root.join(format!("misformatted-{example}"));
+        fs::write(&misformatted_path, format!("  {canonical}"))
+            .expect("the misformatted copy is writable");
+        let failed = Command::new(EXE)
+            .args([
+                "fmt",
+                "--check",
+                misformatted_path.to_str().expect("utf-8 path"),
+            ])
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            failed.status.code(),
+            Some(1),
+            "{example}: fmt --check accepted a misformatted copy"
+        );
+        assert!(
+            failed.stdout.is_empty(),
+            "{example}: fmt --check must not print the module on failure"
+        );
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("misformatted-"),
+            "{example}: fmt --check must name the misformatted file on stderr"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

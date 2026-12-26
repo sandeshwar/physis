@@ -43,6 +43,9 @@ enum Command {
     Fmt {
         /// Path to the Physis module to reformat
         file: PathBuf,
+        /// Check that the file is already canonically formatted without printing it
+        #[arg(long)]
+        check: bool,
     },
     /// Run the simulation described by a Physis module
     Run {
@@ -119,7 +122,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let status = match &cli.command {
         Command::Check { file, json } => check(file, *json),
-        Command::Fmt { file } => fmt(file),
+        Command::Fmt { file, check } => fmt(file, *check),
         Command::Run {
             file,
             steps,
@@ -1207,15 +1210,24 @@ fn json_string(value: &str) -> String {
     out
 }
 
-fn fmt(path: &Path) -> u8 {
+fn fmt(path: &Path, check: bool) -> u8 {
     let source = match read_source(path) {
         Ok(source) => source,
         Err(status) => return status,
     };
     match parse(&source) {
         Ok(items) => {
-            print!("{}", format(&items));
-            0
+            let formatted = format(&items);
+            if !check {
+                print!("{formatted}");
+                return 0;
+            }
+            if formatted == source {
+                0
+            } else {
+                eprintln!("physis: {}: not canonically formatted", path.display());
+                1
+            }
         }
         Err(errors) => {
             eprint!("{}", render_diagnostics(path, &source, &errors));
