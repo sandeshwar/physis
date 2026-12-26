@@ -89,6 +89,7 @@ run_cached checktissue3d "./target/debug/physis check examples/tissue_oxygen_3d.
 run_cached checkbar "./target/debug/physis check examples/soft_bar_yield_3d.phys"
 run_cached checkfluid "./target/debug/physis check examples/soft_block_fluid_3d.phys"
 run_cached checkphases "./target/debug/physis check examples/thermal_phases_2d.phys"
+run_cached checkphases3d "./target/debug/physis check examples/thermal_phases_3d.phys"
 
 run_cached cli2d "./target/debug/physis run examples/hot_sphere_2d.phys --backend cpu"
 run_cached cli3d "./target/debug/physis run examples/hot_sphere_3d.phys --backend cpu"
@@ -101,6 +102,7 @@ run_cached mpmcli "./target/debug/physis run examples/soft_block_2d.phys"
 run_cached softbar "./target/debug/physis run examples/soft_bar_yield_3d.phys"
 run_cached softfluid "./target/debug/physis run examples/soft_block_fluid_3d.phys"
 run_cached cliphases "./target/debug/physis run examples/thermal_phases_2d.phys --backend cpu"
+run_cached cliphases3d "./target/debug/physis run examples/thermal_phases_3d.phys --backend cpu"
 
 run_cached mpm "cargo test --quiet -p physis-mpm --test free_fall --test wave_speed --test energy --test mass -- --nocapture"
 run_cached mpmmat "cargo test --quiet -p physis-mpm --test material_3d -- --nocapture"
@@ -175,6 +177,10 @@ check_sed R56 checkphases 'ok: ([0-9]+) items' 0 abs
 check_sed R57 cliphases '^steps: ([0-9]+)' 0 abs
 check_sed R58 cliphases 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
 check_sed R59 cliphases 'water mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R60 checkphases3d 'ok: ([0-9]+) items' 0 abs
+check_sed R61 cliphases3d '^steps: ([0-9]+)' 0 abs
+check_sed R62 cliphases3d 'sphere mean temperature: ([-0-9.eE+]+)' 1e-9 rel
+check_sed R63 cliphases3d 'water mean temperature: ([-0-9.eE+]+)' 1e-9 rel
 
 check_sed R21 tile2d 'bricks: ([0-9]+) \(' 0 abs
 check_sed R22 tile2d 'skipped brick-steps: ([0-9]+)' 0 abs

@@ -701,6 +701,28 @@ sphere mean temperature: 598.1600054702662 K
 water mean temperature: 293.15539664715544 K
 ```
 
+### The 3D language-feature conduction example
+
+`examples/thermal_phases_3d.phys` is the `Volume3D` / `Sphere3D` twin: it
+lowers through the same conduction path as `hot_sphere_3d.phys` and exercises
+the newer declaration surface in three dimensions, with the same advisory phase
+bindings and functions. The small 0.4 m box gives a default 16×16×16 grid, so
+the pinned two-step run stays quick. Its stable lines are:
+
+<!-- architecture-phases-3d-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 16 x 16 x 16 cells (0.025 m per cell)
+backend: cpu
+steps: 2
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.3089873403553 K
+water mean temperature: 293.1622655395616 K
+```
+
 ### The 3D spatial reaction run
 
 `execute_reaction_spatial3d` runs `physis_reaction::spatial3d::SpatialSsa3` on
@@ -1391,6 +1413,8 @@ ok: 9 items
 $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
 ok: 4 items
 $ ./target/debug/physis check examples/thermal_phases_2d.phys
+ok: 12 items
+$ ./target/debug/physis check examples/thermal_phases_3d.phys
 ok: 12 items
 ```
 

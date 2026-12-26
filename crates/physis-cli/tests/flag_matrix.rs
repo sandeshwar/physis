@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXE: &str = env!("CARGO_BIN_EXE_physis");
 
-/// The eight example programs this matrix runs.
+/// Every example program this matrix runs.
 const EXAMPLES: &[&str] = &[
     "capillary_o2.phys",
     "conduction_2d.phys",
@@ -24,6 +24,7 @@ const EXAMPLES: &[&str] = &[
     "soft_block_2d.phys",
     "soft_block_fluid_3d.phys",
     "thermal_phases_2d.phys",
+    "thermal_phases_3d.phys",
     "tissue_oxygen_2d.phys",
     "tissue_oxygen_3d.phys",
 ];
@@ -34,6 +35,7 @@ const FIELD_EXPORTS: &[&str] = &[
     "hot_sphere_2d.phys",
     "hot_sphere_3d.phys",
     "thermal_phases_2d.phys",
+    "thermal_phases_3d.phys",
     "tissue_oxygen_2d.phys",
     "tissue_oxygen_3d.phys",
 ];
@@ -126,7 +128,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "tiles-2x2x2",
-            expect: Expect::Rejects,
+            expect: Expect::RunsOnly("thermal_phases_3d.phys"),
             flags: Box::new(|_| args(&["--tiles", "2", "2", "2"])),
         },
         Case {
@@ -141,32 +143,56 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "amr",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--amr"])),
         },
         Case {
             name: "amr-level-2",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--amr", "--amr-max-level", "2"])),
         },
         Case {
             name: "amr-level-0",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--amr", "--amr-max-level", "0"])),
         },
         Case {
             name: "amr-json",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--amr", "--json"])),
         },
         Case {
             name: "upscale-8",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--upscale", "8"])),
         },
         Case {
             name: "upscale-zoom",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--upscale", "8", "--zoom-threshold", "0.5"])),
         },
         Case {
@@ -181,7 +207,11 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "upscale-json",
-            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
+            expect: Expect::RunsOn(&[
+                "conduction_2d.phys",
+                "thermal_phases_2d.phys",
+                "thermal_phases_3d.phys",
+            ]),
             flags: Box::new(|_| args(&["--upscale", "8", "--json"])),
         },
         Case {
@@ -332,7 +362,7 @@ fn base_args(example: &str) -> Vec<String> {
         | "hot_sphere_2d.phys"
         | "hot_sphere_3d.phys"
         | "thermal_phases_2d.phys" => "32",
-        "soft_block_2d.phys" | "tissue_oxygen_2d.phys" => "16",
+        "soft_block_2d.phys" | "thermal_phases_3d.phys" | "tissue_oxygen_2d.phys" => "16",
         "soft_bar_yield_3d.phys" | "soft_block_fluid_3d.phys" | "tissue_oxygen_3d.phys" => "8",
         _ => return args(&["--steps", "1"]),
     };
