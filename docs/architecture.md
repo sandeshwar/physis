@@ -519,6 +519,10 @@ run by `cargo test`:
   `1.042`/`1.081`) because momentum uses a single explicit Euler prediction;
   the thermal Heun sub-step alone, with a prescribed velocity and Strang
   forcing, is second order (`T` order `1.947`/`1.968`).
+- **3D temporal order** (`mms_temporal3d.rs`): the same split on a fixed 16³
+  grid is first order in time (`u` order `1.047`/`1.083`, `T` order
+  `1.035`/`1.077`); the 3D thermal Heun sub-step alone, with a prescribed
+  velocity on a 24³ grid, is second order (`T` order `2.039`/`2.044`).
 - **3D MPM resampling** (`resample3d.rs`): a stretched 3D bar is bounded from
   a `0.0298 m` particle axis to `0.0250 m` by 54 splits with exact mass, zero
   resampling energy change, and lower total-energy drift (`6.866e-2 J` against
@@ -1306,6 +1310,7 @@ steps one uniform grid.
 | 3D heat mode (unit cube) | 16/32³ relative L2 2.402e-4, 5.961e-5; order 2.011 | `physis-discir` `heat3d_mode` test |
 | 3D square duct | 2×16×16 L2 error 0.8920%, peak u 0.734458 vs 0.736714; coarse/fine ratio 3.89 | `physis-discir` `flow3d_duct` test |
 | Temporal order | Coupled split: u order 1.101/1.098, T 1.042/1.081 on 32²; Heun thermal alone: T 1.947/1.968 | `physis-discir` `mms_temporal` test |
+| 3D temporal order | Coupled split: u order 1.047/1.083, T 1.035/1.077 on 16³; Heun thermal alone on 24³: T 2.039/2.044 | `physis-discir` `mms_temporal3d` test |
 | 3D MPM resampling | 90 → 144 particles by 54 splits; max particle axis 0.0298 → 0.0250 m; max stretch 1.492 → 1.499; mass exact, energy change 0; total-energy drift 6.866e-2 vs 3.002e-1 J | `physis-mpm` `resample3d` test |
 | 3D SSA threshold sweep | thresholds 1/100/1000 mean O₂ 242.27–242.41 (0.06% spread); resolved continuum 232.07 (0.79% from SSA); dt = 0.1 worst offset 5.28% | `physis-reaction` `spatial3d_threshold` test |
 | 3D tissue result | 16×8×8 grid, 202 steps, 555 warm-up steps, before 33,068,903,301, inflow 22,326,835,493, consumed 20,665,379,430, after 34,730,359,364 molecules, integer balance exact, diffusion length 1.2221565628142982e-4 m vs 1.2598815766974242e-4 m analytic (2.99%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
@@ -1600,6 +1605,10 @@ mean orders: velocity 1.907, temperature 1.972; second order (>= 1.8): velocity 
 
 $ cargo test -p physis-discir --test mms_coupled3d -- --nocapture
 3D mean temperature order 1.911; TVD-limited second-order upwind in thermal_model
+
+$ cargo test -p physis-discir --test mms_temporal3d -- --nocapture
+temporal orders (fixed grid, vs dt=0.00025): u=[1.0468264067787207, 1.082654048869827] T=[1.0354637024546756, 1.0770839288419483]
+heun-only 3d temporal orders: T=[2.039442195229421, 2.0442033676745663]
 
 $ cargo test -p physis-discir --test rayleigh_benard3d -- --nocapture
 interpolated critical Rayleigh number 1677.0 vs continuum 1707.762 (relative error 0.018)
