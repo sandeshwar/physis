@@ -520,7 +520,6 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: gpu (metal)
 steps: 32
 simulated seconds: 5.0
-pressure CG iterations per step: mean 9.75, max 12
 energy drift: 3.814697265625e-6 (relative 3.895032077081651e-16)
 sphere mean temperature: 599.5167872879917 K
 water mean temperature: 293.1500543431671 K
