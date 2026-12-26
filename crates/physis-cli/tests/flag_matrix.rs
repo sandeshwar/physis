@@ -628,3 +628,28 @@ fn fmt_check_passes_formatted_examples_and_fails_misformatted_copies() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn completions_print_scripts_for_each_shell() {
+    for shell in ["bash", "zsh", "fish"] {
+        let output = Command::new(EXE)
+            .args(["completions", shell])
+            .output()
+            .expect("the physis binary runs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{shell}: completions failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let script = String::from_utf8(output.stdout).expect("completion script is utf-8");
+        assert!(
+            !script.trim().is_empty(),
+            "{shell}: completion script is empty"
+        );
+        assert!(
+            script.contains("--backend") || script.contains("-l backend"),
+            "{shell}: completion script does not mention --backend"
+        );
+    }
+}

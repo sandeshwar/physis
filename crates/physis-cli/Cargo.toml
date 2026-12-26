@@ -15,6 +15,7 @@ surrogate = ["dep:physis-surrogate"]
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
 physis-core.workspace = true
 physis-discir.workspace = true
 physis-reaction.workspace = true
