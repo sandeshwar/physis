@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 use physis_physir::check::{CheckDiagnostic, diagnose};
 use physis_physir::{Diagnostic, Severity, check::check as check_items};
 use physis_syntax::{ParseError, format, parse};
@@ -117,6 +118,12 @@ enum Command {
         #[arg(long, value_name = "N")]
         pvd_every: Option<usize>,
     },
+    /// Print a shell completion script to stdout
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 fn main() -> ExitCode {
@@ -191,8 +198,15 @@ fn main() -> ExitCode {
                 },
             )
         }
+        Command::Completions { shell } => completions(*shell),
     };
     ExitCode::from(status)
+}
+
+fn completions(shell: Shell) -> u8 {
+    let mut command = Cli::command();
+    generate(shell, &mut command, "physis", &mut std::io::stdout());
+    0
 }
 
 struct RunOptions {

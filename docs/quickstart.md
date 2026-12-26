@@ -43,6 +43,18 @@ For a CI gate, pass `--check`: `physis fmt --check <file>` prints nothing and
 exits `0` when the file is byte-identical to its formatted form, exits `1`
 when formatting would change it, and reports syntax errors like `physis check`.
 
+Print a shell completion script with `physis completions <bash|zsh|fish>`. The
+script goes to stdout and covers every subcommand and flag, including
+`--backend`. For example, for zsh:
+
+```sh
+./target/release/physis completions zsh > _physis
+```
+
+Source the script from your shell configuration, or install the one for bash
+under `~/.local/share/bash-completion/completions/physis` and the one for fish
+under `~/.config/fish/completions/physis.fish`.
+
 Run the simulation with the default `--backend auto`:
 
 ```sh

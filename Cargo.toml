@@ -22,6 +22,7 @@ physis-scale = { path = "crates/physis-scale" }
 physis-mpm = { path = "crates/physis-mpm" }
 physis-surrogate = { path = "crates/physis-surrogate" }
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 wgpu = "=31.0.1"
 
 [workspace.lints.rust]
