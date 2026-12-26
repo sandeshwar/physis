@@ -16,7 +16,7 @@ listed below.
 
 ## 0.2.1 — 2026-12-25
 
-The second release of the 0.2 series, covering the 234 commits landed since
+The second release of the 0.2 series, covering the 264 commits landed since
 0.2.0 (`556bb4c`): the language/checker wave, the expanded GPU runtime,
 MPM plastic-damage and coupling, and the validation wave.
 
@@ -50,10 +50,10 @@ MPM plastic-damage and coupling, and the validation wave.
 
 ### Runtime
 
-- `physis run` puts 2D and 3D `--tiles` brick layouts and 3D `--amr` adaptive
-  bricks on the device (`DsTiledTransportSolver`,
-  `DsTiledTransportSolver3D`, `DsAmrTransport3D`), with split/merge decisions
-  on the host.
+- `physis run` puts 2D and 3D `--tiles` brick layouts and 2D and 3D `--amr`
+  adaptive bricks on the device (`DsTiledTransportSolver`,
+  `DsTiledTransportSolver3D`, `DsAmrTransport2D`, `DsAmrTransport3D`), with
+  split/merge decisions on the host.
 - 3D momentum prediction runs on the device; the 3D coupled path runs
   momentum prediction, Brinkman penalization, pressure projection and coupled
   advection–diffusion on the device at 32,768 cells or more.
@@ -91,13 +91,20 @@ MPM plastic-damage and coupling, and the validation wave.
   finite-amplitude), de Vahl Davis and conjugate natural convection, 3D
   Taylor–Green, 3D multigrid Poisson, 3D square-duct, temporal-order, 3D MPM
   resampling and 3D SSA threshold fixtures, plus refreshed benchmark baselines,
-  a CLI flag matrix and all-example / GPU-vs-CPU harnesses.
-- `docs/claims-audit.md` is refreshed to 262 verified rows with no stale or
+  a 3D coupled GPU throughput guard, a CLI flag matrix and all-example /
+  GPU-vs-CPU harnesses.
+- `docs/coverage.md` is a listing-based test-coverage audit, and three gaps it
+  found have focused tests (`physis-discir` timestep, `physis-reaction`
+  Arrhenius, `physis-space` Morton keys). `docs/reference/json.md` documents
+  the `physis run --json` report shape with docs-snippet tests.
+  `examples/thermal_phases_2d.phys` tours the new language features, and
+  `docs/quickstart.md` is a verified walkthrough.
+- `docs/claims-audit.md` is refreshed to 268 verified rows with no stale or
   unguarded changes in the checked subset.
 
 ### Behaviour changes
 
-- The workspace test count is **1091** (1057 library/integration + 34
+- The workspace test count is **1107** (1073 library/integration + 34
   doctests; one ignored cylinder refinement), up from 1011 in 0.2.0.
 - Semantic diagnostics now point at the offending expression span instead of
   only naming the declaration.
