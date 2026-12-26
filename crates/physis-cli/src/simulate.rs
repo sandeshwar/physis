@@ -23,7 +23,7 @@ use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
     FluxBalance, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region, Region3D, Scalar2D,
-    Scalar3D, TimeScheme,
+    Scalar3D, TaylorGreen3D, TimeScheme,
 };
 #[cfg(feature = "surrogate")]
 use physis_surrogate::Field as SurrogateField;
@@ -44,13 +44,15 @@ use physis_surrogate::fourier::FourierBasis;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::fourier3d::FourierBasis3D;
 #[cfg(feature = "surrogate")]
+use physis_surrogate::nonuniform3d::NonUniformTrainConfig;
+#[cfg(feature = "surrogate")]
 use physis_surrogate::regime::Regime;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::regime3d::Regime3D;
 #[cfg(feature = "surrogate")]
 use physis_surrogate::runtime::{Surrogate, SurrogateRuntime};
 #[cfg(feature = "surrogate")]
-use physis_surrogate::runtime3d::SurrogateRuntime3D;
+use physis_surrogate::runtime3d::{Surrogate3D, SurrogateRuntime3D};
 #[cfg(feature = "surrogate")]
 use physis_surrogate::spectral::SpectralBasis;
 #[cfg(feature = "surrogate")]
@@ -58,7 +60,11 @@ use physis_surrogate::train::{
     ALPHA, K_BAND, LATTICE, MAX_SPEED, TrainConfig, advection_setup, standard_setup,
 };
 #[cfg(feature = "surrogate")]
-use physis_surrogate::train3d::{ALPHA_3D, K_BAND_3D, LATTICE_3D, MAX_SPEED_3D, standard3d_setup};
+use physis_surrogate::train3d::{
+    ALPHA_3D, K_BAND_3D, LATTICE_3D, MAX_SPEED_3D, MAX_TAYLOR_GREEN_AMPLITUDE_3D,
+    TAYLOR_GREEN_HELD_OUT_SAMPLES_3D, TAYLOR_GREEN_TRAIN_SAMPLES_3D, standard3d_setup,
+    taylor_green_setup_3d,
+};
 
 use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
@@ -75,7 +81,7 @@ use crate::lower::SurrogateClause;
 use crate::lower::{
     AVOGADRO, ChannelConfig, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid,
     MpmModel, PopulationConfig, ReactionConfig, ReactionSpatial3DConfig, Thermal3DConfig,
-    ThermalConfig,
+    ThermalConfig, VelocityProfile3D,
 };
 
 /// The operator split the coupled thermal–flow path applies each step.
@@ -206,6 +212,8 @@ pub enum SurrogateRegime {
     Advection,
     /// The 16x16x16 periodic 3D advection–diffusion operator.
     Periodic3D,
+    /// The 16x16x16 periodic 3D operator trained on the Taylor–Green vortex.
+    TaylorGreen3D,
 }
 
 impl SurrogateRegime {
@@ -215,6 +223,7 @@ impl SurrogateRegime {
             Self::Diffusion => "diffusion (32x32 Neumann)",
             Self::Advection => "advection–diffusion (32x32 periodic)",
             Self::Periodic3D => "advection–diffusion (16x16x16 periodic)",
+            Self::TaylorGreen3D => "Taylor–Green advection–diffusion (16x16x16 periodic)",
         }
     }
 
@@ -224,6 +233,7 @@ impl SurrogateRegime {
             Self::Diffusion => "diffusion",
             Self::Advection => "advection",
             Self::Periodic3D => "advection3d",
+            Self::TaylorGreen3D => "taylor_green3d",
         }
     }
 }
@@ -285,6 +295,8 @@ pub struct SurrogatePlan3D {
     pub target: String,
     /// Uniform advection velocity the 3D operator runs with.
     pub velocity: [f64; 3],
+    /// Amplitude of the Taylor–Green vortex when that is the selected regime.
+    pub taylor_green: Option<f64>,
     /// Coarse step length of the learned operator, in seconds.
     pub dt: f64,
     /// The state the learned operator starts from.
@@ -2012,7 +2024,10 @@ fn execute_flow3d_held(
 ) -> Result<Outcome, String> {
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
-    if config.velocity != [0.0, 0.0, 0.0] {
+    if let Some(VelocityProfile3D::TaylorGreen { amplitude }) = config.velocity_profile {
+        let vortex = TaylorGreen3D::new(amplitude);
+        flow.set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
+    } else if config.velocity != [0.0, 0.0, 0.0] {
         let velocity = config.velocity;
         flow.set_velocity_fn(|_, _, _| velocity);
     }
@@ -2162,7 +2177,12 @@ fn execute_flow3d_free(
     body.angular_velocity = config.body_angular_velocity;
     let mut coupled = Flow3DBody::new(config.grid.clone(), flow_config_3d(config), body)
         .map_err(|error| format!("the coupled 3D flow could not be built: {error}"))?;
-    if config.velocity != [0.0, 0.0, 0.0] {
+    if let Some(VelocityProfile3D::TaylorGreen { amplitude }) = config.velocity_profile {
+        let vortex = TaylorGreen3D::new(amplitude);
+        coupled
+            .flow_mut()
+            .set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
+    } else if config.velocity != [0.0, 0.0, 0.0] {
         let velocity = config.velocity;
         coupled.flow_mut().set_velocity_fn(|_, _, _| velocity);
     }
@@ -2639,9 +2659,9 @@ fn plan_surrogate_thermal(
             .with_bounds(Bounds::neumann());
     let trained_dt = match regime {
         SurrogateRegime::Diffusion => STABILITY_FRACTION * trained_dx * trained_dx / ALPHA,
-        SurrogateRegime::Advection | SurrogateRegime::Periodic3D => {
-            ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA
-        }
+        SurrogateRegime::Advection
+        | SurrogateRegime::Periodic3D
+        | SurrogateRegime::TaylorGreen3D => ADVECTION_DT_FRACTION * trained_dx * trained_dx / ALPHA,
     };
     let stable_dt = config.cfl.stable_dt(&model).ok_or_else(|| {
         format!("{label}: the solve has no finite CFL step; falling back to the FVM reference")
@@ -2649,7 +2669,9 @@ fn plan_surrogate_thermal(
     if (stable_dt - trained_dt).abs() > 1e-9 * trained_dt {
         let suggestion = match regime {
             SurrogateRegime::Diffusion => "set `max_courant: 0.8` for the trained step".to_owned(),
-            SurrogateRegime::Advection | SurrogateRegime::Periodic3D => {
+            SurrogateRegime::Advection
+            | SurrogateRegime::Periodic3D
+            | SurrogateRegime::TaylorGreen3D => {
                 let rate = config.cfl.local_cfl(&model, 1.0).max_abs();
                 format!(
                     "set `max_courant: {}` for the trained step",
@@ -2693,7 +2715,7 @@ fn run_surrogate_thermal(
             )?;
             run_surrogate_operator(config, plan, setup.operator, &setup.solver, step_cap, sink)
         }
-        SurrogateRegime::Periodic3D => Err(format!(
+        SurrogateRegime::Periodic3D | SurrogateRegime::TaylorGreen3D => Err(format!(
             "surrogate `{}`: the 3D periodic regime cannot cover a 2D thermal solve",
             plan.target
         )),
@@ -2935,6 +2957,7 @@ fn plan_surrogate_thermal3d(
     Ok(SurrogatePlan3D {
         target: clause.target.clone(),
         velocity: [0.0; 3],
+        taylor_green: None,
         dt: trained_dt,
         initial,
     })
@@ -2971,25 +2994,52 @@ fn plan_surrogate_flow3d(
     }
     if config.buoyancy.is_some() {
         return Err(format!(
-            "{label}: the shipped 3D operator advects with one uniform velocity, but a buoyancy \
-             law drives a non-uniform velocity field; falling back to the FVM reference"
+            "{label}: a buoyancy law drives a time-varying non-uniform velocity field, which \
+             the shipped 3D operators do not cover; falling back to the FVM reference"
         ));
     }
-    if config.velocity != [0.0, 0.0, 0.0] {
-        return Err(format!(
-            "{label}: the shipped 3D operator advects with one uniform velocity, but the coupled \
-             projection on the tank walls makes the declared velocity {:?} m/s non-uniform; \
-             falling back to the FVM reference",
-            config.velocity
-        ));
-    }
-    let mut velocity = FaceVector3D::zero(&config.grid);
+    let taylor_green = match config.velocity_profile {
+        Some(VelocityProfile3D::TaylorGreen { amplitude }) => {
+            if amplitude > MAX_TAYLOR_GREEN_AMPLITUDE_3D {
+                return Err(format!(
+                    "{label}: the learned 3D Taylor–Green operator was trained for amplitudes up \
+                     to {MAX_TAYLOR_GREEN_AMPLITUDE_3D} m/s, but this solve declares {amplitude} \
+                     m/s; falling back to the FVM reference"
+                ));
+            }
+            Some(amplitude)
+        }
+        None => {
+            if config.velocity != [0.0, 0.0, 0.0] {
+                return Err(format!(
+                    "{label}: the shipped 3D operators cover a uniform zero velocity or the \
+                     Taylor–Green profile, but the coupled projection on the tank walls makes \
+                     the declared velocity {:?} m/s non-uniform; falling back to the FVM \
+                     reference",
+                    config.velocity
+                ));
+            }
+            None
+        }
+    };
+    let mut velocity = match taylor_green {
+        Some(amplitude) => TaylorGreen3D::new(amplitude).face_velocity(&config.grid),
+        None => FaceVector3D::zero(&config.grid),
+    };
     velocity.set_bounds(Bounds3D::periodic());
-    let thermal_model = AdvectionDiffusion3D::from_fields(velocity, config.diffusivity.clone())
-        .with_capacity(config.capacity.field().clone())
-        .with_bounds(Bounds3D::periodic());
-    let flow_model =
-        AdvectionDiffusion3D::uniform(&config.grid, [0.0, 0.0, 0.0], config.kinematic_viscosity);
+    let thermal_model =
+        AdvectionDiffusion3D::from_fields(velocity.clone(), config.diffusivity.clone())
+            .with_capacity(config.capacity.field().clone())
+            .with_bounds(Bounds3D::periodic());
+    let flow_model = AdvectionDiffusion3D::from_fields(
+        velocity,
+        Scalar3D::constant(
+            config.grid.clone(),
+            physis_discir::Location3D::Cell,
+            config.kinematic_viscosity,
+        ),
+    )
+    .with_bounds(Bounds3D::periodic());
     let thermal_rate = config.cfl.local_cfl(&thermal_model, 1.0).max_abs();
     let flow_rate = config.cfl.local_cfl(&flow_model, 1.0).max_abs();
     let rate = thermal_rate.max(flow_rate);
@@ -3011,6 +3061,7 @@ fn plan_surrogate_flow3d(
     Ok(SurrogatePlan3D {
         target: clause.target.clone(),
         velocity: [0.0; 3],
+        taylor_green,
         dt: trained_dt,
         initial,
     })
@@ -3170,11 +3221,66 @@ fn run_surrogate_flow3d(
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default())
-        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
-    let mut runtime = SurrogateRuntime3D::new(setup.operator);
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
+    if let Some(amplitude) = plan.taylor_green {
+        let vortex = TaylorGreen3D::new(amplitude);
+        flow.set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
+    } else if config.velocity != [0.0, 0.0, 0.0] {
+        let velocity = config.velocity;
+        flow.set_velocity_fn(|_, _, _| velocity);
+    }
+    if let Some(amplitude) = plan.taylor_green {
+        let setup = taylor_green_setup_3d(
+            amplitude,
+            &NonUniformTrainConfig::default(),
+            TAYLOR_GREEN_TRAIN_SAMPLES_3D,
+            TAYLOR_GREEN_HELD_OUT_SAMPLES_3D,
+        )
+        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
+        return run_surrogate_flow3d_operator(
+            config,
+            plan,
+            setup.operator,
+            &setup.solver,
+            SurrogateRegime::TaylorGreen3D,
+            flow,
+            step_cap,
+            sink,
+        );
+    }
+    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default())
+        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
+    run_surrogate_flow3d_operator(
+        config,
+        plan,
+        setup.operator,
+        &setup.solver,
+        SurrogateRegime::Periodic3D,
+        flow,
+        step_cap,
+        sink,
+    )
+}
+
+/// Runs one chosen 3D coupled operator and audits every step.
+#[cfg(feature = "surrogate")]
+#[allow(clippy::too_many_arguments)]
+fn run_surrogate_flow3d_operator<S>(
+    config: &FlowThermal3DConfig,
+    plan: &SurrogatePlan3D,
+    operator: S,
+    reference_solver: &SurrogateSolver3D,
+    regime: SurrogateRegime,
+    mut flow: IncompressibleFlow3D,
+    step_cap: Option<u32>,
+    sink: &mut dyn FrameSink,
+) -> Result<Outcome, String>
+where
+    S: Surrogate3D,
+    S::Error: fmt::Display,
+{
+    let mut runtime = SurrogateRuntime3D::new(operator);
     let sphere = &config.sphere;
 
     let raw_steps = config.duration / plan.dt;
@@ -3244,7 +3350,7 @@ fn run_surrogate_flow3d(
     }
 
     let final_scalar = current.to_scalar3d(&config.grid);
-    let reference = setup.solver.run(&plan.initial, steps);
+    let reference = reference_solver.run(&plan.initial, steps);
     let agreement = current.relative_error(&reference);
     let mut ledger = ConservationLedger3D::new();
     ledger.begin_energy(&config.temperature, &config.capacity);
@@ -3298,7 +3404,7 @@ fn run_surrogate_flow3d(
         surrogate: Some(SurrogateOutcome {
             target: plan.target.clone(),
             ran: true,
-            regime: Some(SurrogateRegime::Periodic3D),
+            regime: Some(regime),
             agreement: Some(agreement),
             fallback: None,
             audit: Some(SurrogateAudit {

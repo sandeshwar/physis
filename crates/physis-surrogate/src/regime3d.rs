@@ -191,6 +191,16 @@ impl Regime3D {
         Ok(())
     }
 
+    /// Checks the largest sampled speed of a velocity field against the band.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegimeError3D::OutOfVelocity`] when the speed is non-finite
+    /// or exceeds [`Regime3D::max_speed`].
+    pub fn check_speed(&self, speed: f64) -> Result<(), RegimeError3D> {
+        self.check_velocity([speed, 0.0, 0.0])
+    }
+
     /// Checks a state against the regime.
     ///
     /// # Errors

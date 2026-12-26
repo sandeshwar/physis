@@ -759,8 +759,9 @@ fn infer_parameter(scope: &crate::calculus::Scope, expr: &Expr, param: &str) -> 
         Expr::Quantity { value, .. } => infer_parameter(scope, value, param),
         Expr::Member { base, .. } => infer_parameter(scope, base, param),
         Expr::FrameConversion { expr, .. } => infer_parameter(scope, expr, param),
-        Expr::Index { base, index } => infer_parameter(scope, base, param)
-            .or_else(|| infer_parameter(scope, index, param)),
+        Expr::Index { base, index } => {
+            infer_parameter(scope, base, param).or_else(|| infer_parameter(scope, index, param))
+        }
         Expr::Integral { integrand, .. } => infer_parameter(scope, integrand, param),
         Expr::Ident(_)
         | Expr::Number(_)

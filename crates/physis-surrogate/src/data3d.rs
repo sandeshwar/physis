@@ -6,7 +6,7 @@
 //! Heun step. Fields are drawn from a SplitMix64 stream, so the dataset is
 //! reproducible bit-for-bit.
 
-use physis_discir::{AdvectionDiffusion3D, Bounds3D, Grid3D};
+use physis_discir::{AdvectionDiffusion3D, Bounds3D, FaceVector3D, Grid3D, Location3D, Scalar3D};
 
 use crate::data::{ADVECTION_DT_FRACTION, Rng};
 use crate::fft::Complex;
@@ -22,6 +22,7 @@ pub struct Solver3D {
     alpha: f64,
     dt: f64,
     velocity: [f64; 3],
+    max_speed: f64,
 }
 
 impl Solver3D {
@@ -48,12 +49,46 @@ impl Solver3D {
             AdvectionDiffusion3D::uniform(&grid, velocity, alpha).with_bounds(Bounds3D::periodic());
         let spacing = grid.dx().min(grid.dy()).min(grid.dz());
         let dt = ADVECTION_DT_FRACTION * spacing * spacing / alpha;
+        let max_speed =
+            (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2])
+                .sqrt();
         Self {
             grid,
             model,
             alpha,
             dt,
             velocity,
+            max_speed,
+        }
+    }
+
+    /// An advection–diffusion solver with a spatially varying velocity field.
+    ///
+    /// The step is the same `dt = 0.05 dx^2 / alpha` as the uniform solver.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `alpha` is not positive or the velocity field is not on
+    /// `grid`.
+    pub fn from_velocity_field(grid: Grid3D, velocity: FaceVector3D, alpha: f64) -> Self {
+        assert!(alpha > 0.0, "diffusivity must be positive");
+        assert!(
+            velocity.x.on_grid(&grid) && velocity.y.on_grid(&grid) && velocity.z.on_grid(&grid),
+            "velocity field does not match the grid"
+        );
+        let spacing = grid.dx().min(grid.dy()).min(grid.dz());
+        let dt = ADVECTION_DT_FRACTION * spacing * spacing / alpha;
+        let max_speed = velocity.max_speed();
+        let diffusivity = Scalar3D::constant(grid.clone(), Location3D::Cell, alpha);
+        let model = AdvectionDiffusion3D::from_fields(velocity, diffusivity)
+            .with_bounds(Bounds3D::periodic());
+        Self {
+            grid,
+            model,
+            alpha,
+            dt,
+            velocity: [0.0; 3],
+            max_speed,
         }
     }
 
@@ -67,9 +102,14 @@ impl Solver3D {
         self.alpha
     }
 
-    /// The uniform advection velocity.
+    /// The uniform advection velocity, or zero for a spatially varying field.
     pub fn velocity(&self) -> [f64; 3] {
         self.velocity
+    }
+
+    /// The largest sampled speed of the velocity field, in m/s.
+    pub fn max_speed(&self) -> f64 {
+        self.max_speed
     }
 
     /// The lattice.
@@ -139,7 +179,7 @@ impl Dataset3D {
         held_out: usize,
         seed: u64,
     ) -> Result<Self, RegimeError3D> {
-        regime.check_velocity(solver.velocity())?;
+        regime.check_speed(solver.max_speed())?;
         let basis = FourierBasis3D::new(solver.n(), solver.n(), solver.n(), regime.k_band())
             .expect("regime was built for this lattice");
         let make = |count: usize, stream: u64| -> Result<Vec<Sample3D>, RegimeError3D> {

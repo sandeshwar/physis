@@ -59,6 +59,7 @@ pub mod grid;
 pub mod grid3d;
 pub mod kahan;
 pub mod material;
+pub mod taylor_green;
 pub mod tiled;
 pub mod tiled3d;
 pub mod timestep;
@@ -81,6 +82,7 @@ pub use grid::{Bc, Bounds, Grid2D, GridError, Location, Region};
 pub use grid3d::{Bounds3D, Grid3D, Location3D, Region3D};
 pub use kahan::KahanSum;
 pub use material::{Material, MaterialError};
+pub use taylor_green::TaylorGreen3D;
 pub use timestep::{CflControl, LocalAdvance};
 
 /// Picks discrete schemes and synthesizes conservative interface stencils.

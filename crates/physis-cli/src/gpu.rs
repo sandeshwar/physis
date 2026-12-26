@@ -38,8 +38,7 @@ use crate::lower::{
 use crate::simulate::{
     Amr3dOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow,
     Outcome, SpatialEngine, Tiled3dGpuOutcome, TiledGpuOutcome, amr3d_setup, clamp_coupled_dt3d,
-    conservation_3d, mean_temperature3d,
-    phase_fields_3d, plume_profile3d,
+    conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.

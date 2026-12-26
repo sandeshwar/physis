@@ -332,6 +332,62 @@ the regime's tail-energy analysis, so each `step` runs two 3D analyses and one
 synthesis; a kernel that fuses the tail check into the operator's own analysis
 would remove one transform.
 
+### 3c. A non-uniform velocity: the Taylor–Green cube
+
+A uniform velocity is a translation, so its FVM step is diagonal in the
+periodic Fourier basis. A spatially varying velocity is not, and a diagonal
+multiplier cannot represent it: multiplication by `u(x)` convolves Fourier
+modes. `physis-discir::TaylorGreen3D` supplies the standard divergence-free
+vortex on `[0, 1]³` (`k = 2π`),
+
+```text
+u =  A sin(kx) cos(ky) cos(kz)
+v = -A cos(kx) sin(ky) cos(kz)
+w =  0
+```
+
+sampled on the staggered face centres. At `A = 0.05 m/s` its sampled peak
+speed is `0.0481 m/s` inside the trained `0.06 m/s` band, and it vanishes on
+the cube walls.
+
+**Operator.** `NonUniformOperator3D` keeps a banded complex matrix over the
+retained `16³` band (`|p|, |q|, |r| <= 4`, 365 independent modes). Each output
+mode `k` is a learned linear combination of the input modes within
+`|k - k'|∞ <= 1` (and their conjugate partners, so real fields stay real);
+that band carries all but a few parts in `10⁵` of the one-step map's energy.
+The DC row is fixed at the identity and the DC input does not feed non-DC
+outputs, because periodic advection–diffusion with a divergence-free velocity
+leaves the domain mean unchanged; this also keeps a constant field constant.
+The shipped operator has `7,787` complex weights.
+
+**Data and training.** 128 train / 32 held-out pairs on the same `16³` cube,
+`dt = 0.05 dx² / alpha = 0.1953 s`, fields of modes `|p|, |q|, |r| <= 3`
+(one below the band, so the velocity's wavenumber-one coupling stays nearly in
+band), centred on 1 with extreme deviation 0.45. Training solves one
+ridge-regularised (`1e-9`) least-squares problem per row directly with a
+complex Cholesky factorisation; the initial operator is the identity. Loss
+falls `7.69e-5 → 7.53e-7`.
+
+**Held-out error and conservation.** One step against the FVM after the
+conservation fix-up: worst held-out relative L2 `1.08e-3` (mean `9.30e-4`;
+identity baseline worst `1.03e-2`). Over 200 steps: `max_drift = 0.0` bitwise
+on every step (`max_field_residual < 1e-12`), `max_abs_ratio = 0.9885`, and
+the trajectory matches the solver to `4.85e-4` relative L2. The regime is
+`Regime3D::periodic(16, 16, 16, 4, 0.06)` with the sampled speed checked
+against the same band; a faster vortex is rejected with
+`RegimeError3D::OutOfVelocity`.
+
+**CLI slice.** A 3D module may declare
+`field v : Vector<m/s> @Edge over Tank = taylor_green(<amplitude>)`. For a
+held body, no buoyancy, uniform material at the trained diffusivity and
+capacity, and the trained coupled CFL step, the CLI runs the non-uniform
+operator for the energy step instead of falling back. The report names
+`Taylor–Green advection–diffusion (16x16x16 periodic)` (JSON
+`taylor_green3d`) and gives the per-step drift and the agreement against the
+periodic FVM reference of the same fixed vortex. The momentum step still runs;
+the surrogate freezes the declared vortex for the energy advance, so a
+velocity that evolves under momentum or buoyancy remains outside the regime.
+
 ### 4. Where conservation is enforced, and why the reported residual is 0
 
 The walls are Neumann, so nothing crosses them and the volume integral of the
@@ -453,12 +509,18 @@ amplitude and tail-energy bounds. A wrong lattice returns the typed
 `RegimeError3D::OutOfSize`; a velocity outside the band returns
 `RegimeError3D::OutOfVelocity`.
 
+The non-uniform 3D regime is the same cube and band with the prescribed
+Taylor–Green face velocity, amplitude at most `0.06 m/s` (sampled peak
+`0.0481 m/s` at `0.05`); the operator checks the same state band and its own
+sampled speed. Other spatially varying velocity fields are not covered.
+
 Outside those regimes, the operators have no error bound and refuse to run.
-They are not general: a spatially varying velocity, other diffusivities, other
-`dt`, mixed walls, 3D lattices other than the trained 16³ cube, or fields with
-structure below `2 dx` each need their own data and their own band. With
-Neumann walls and a uniform velocity there is no diagonal multiplier to train
-(section 3a), so that combination is deliberately not claimed.
+They are not general: a different spatially varying velocity, other
+diffusivities, other `dt`, mixed walls, 3D lattices other than the trained 16³
+cube, or fields with structure below `2 dx` each need their own data and their
+own band. With Neumann walls and a uniform velocity there is no diagonal
+multiplier to train (section 3a), so that combination is deliberately not
+claimed.
 
 ## Alternatives rejected
 
@@ -515,6 +577,14 @@ Neumann walls and a uniform velocity there is no diagonal multiplier to train
   multipliers at `16³`, `2.05e-8` worst held-out error, bitwise-zero drift over
   200 steps, typed `OutOfSize`/`OutOfVelocity` rejections, and a `5.3×` / `3.4×`
   release speed-up at `16³` / `32³` that narrows as `N³ log N` overtakes `N³`.
+- The non-uniform Taylor–Green slice shows what changes when the diagonal
+  assumption is dropped: the operator becomes a `7,787`-weight banded matrix
+  (coupling within `|Δk|∞ <= 1`), trained by direct least squares per row, and
+  reaches `1.08e-3` worst held-out error and `4.85e-4` over 200 steps with
+  bitwise-zero drift. The CLI runs it for a coupled 3D module that declares
+  `taylor_green(<amplitude>)`, reporting the regime, agreement and drift; the
+  frozen-vortex restriction and the `0.06 m/s` amplitude band are part of the
+  claim.
 - Deferred — what moving it into the GPU kernel (§6.4) would need:
   - **Transform** — a warp-tiled batched FFT over the sub-domain instead of the
     scalar `O(N log N)` loop here; the mirrored extension doubles the length, so
