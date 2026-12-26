@@ -23,6 +23,7 @@ const EXAMPLES: &[&str] = &[
     "soft_bar_yield_3d.phys",
     "soft_block_2d.phys",
     "soft_block_fluid_3d.phys",
+    "thermal_phases_2d.phys",
     "tissue_oxygen_2d.phys",
     "tissue_oxygen_3d.phys",
 ];
@@ -32,6 +33,7 @@ const FIELD_EXPORTS: &[&str] = &[
     "conduction_2d.phys",
     "hot_sphere_2d.phys",
     "hot_sphere_3d.phys",
+    "thermal_phases_2d.phys",
     "tissue_oxygen_2d.phys",
     "tissue_oxygen_3d.phys",
 ];
@@ -40,6 +42,7 @@ const FIELD_EXPORTS: &[&str] = &[
 const TWO_D_FIELDS: &[&str] = &[
     "conduction_2d.phys",
     "hot_sphere_2d.phys",
+    "thermal_phases_2d.phys",
     "tissue_oxygen_2d.phys",
 ];
 
@@ -118,7 +121,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "tiles-2x2",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--tiles", "2", "2"])),
         },
         Case {
@@ -133,37 +136,37 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "tiles-json",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--tiles", "2", "2", "--json"])),
         },
         Case {
             name: "amr",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--amr"])),
         },
         Case {
             name: "amr-level-2",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--amr", "--amr-max-level", "2"])),
         },
         Case {
             name: "amr-level-0",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--amr", "--amr-max-level", "0"])),
         },
         Case {
             name: "amr-json",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--amr", "--json"])),
         },
         Case {
             name: "upscale-8",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--upscale", "8"])),
         },
         Case {
             name: "upscale-zoom",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--upscale", "8", "--zoom-threshold", "0.5"])),
         },
         Case {
@@ -178,7 +181,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "upscale-json",
-            expect: Expect::RunsOnly("conduction_2d.phys"),
+            expect: Expect::RunsOn(&["conduction_2d.phys", "thermal_phases_2d.phys"]),
             flags: Box::new(|_| args(&["--upscale", "8", "--json"])),
         },
         Case {
@@ -325,7 +328,10 @@ fn cases() -> Vec<Case> {
 /// examples (and the reaction warm-up) so the full matrix stays quick.
 fn base_args(example: &str) -> Vec<String> {
     let grid = match example {
-        "conduction_2d.phys" | "hot_sphere_2d.phys" | "hot_sphere_3d.phys" => "32",
+        "conduction_2d.phys"
+        | "hot_sphere_2d.phys"
+        | "hot_sphere_3d.phys"
+        | "thermal_phases_2d.phys" => "32",
         "soft_block_2d.phys" | "tissue_oxygen_2d.phys" => "16",
         "soft_bar_yield_3d.phys" | "soft_block_fluid_3d.phys" | "tissue_oxygen_3d.phys" => "8",
         _ => return args(&["--steps", "1"]),

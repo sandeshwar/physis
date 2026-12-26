@@ -4,6 +4,117 @@ This is the shortest path from a checkout to a checked module and a running
 thermal simulation. It takes about five minutes on a machine with a Rust
 toolchain.
 
+## Walkthrough
+
+This tour exercises the current CLI on the hot-sphere module. Run every command
+from the repository root; the sections below link to the reference pages for
+the full flag list and report fields.
+
+Build the release binary:
+
+```sh
+cargo build --release -p physis-cli
+```
+
+The first build ends with (timing depends on your machine and cache):
+
+```text
+    Finished `release` profile [optimized] target(s) in 42.46s
+```
+
+Type-check the module. `check` prints one summary line and exits `0`:
+
+```text
+$ ./target/release/physis check examples/hot_sphere_2d.phys
+ok: 12 items
+```
+
+`fmt` prints the canonically formatted module to stdout without changing the
+file. Pipe or redirect it to save the result; the first lines are:
+
+```text
+$ ./target/release/physis fmt examples/hot_sphere_2d.phys | head -n 3
+domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2<mm>..5<cm>]
+
+material Water {
+```
+
+Run the simulation with the default `--backend auto`:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys
+```
+
+On this Metal machine `auto` selects the GPU. The stdout report starts:
+
+```text
+grid: 80 x 80 cells (0.025 m per cell)
+backend: gpu (metal)
+steps: 51
+simulated seconds: 5.0
+```
+
+and ends with:
+
+```text
+mass drift: 0.0 (relative 0.0)
+energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
+sphere mean temperature: 598.9964179535209 K
+water mean temperature: 293.1517366517635 K
+```
+
+Advisory `note:` lines go to stderr and `elapsed:` varies per run. Without a
+GPU adapter, `auto` chooses `backend: cpu` and the CPU energy drift is `0.0`;
+the pinned CPU reference and a reading guide are in
+[the hot-sphere section](#4-run-the-hot-sphere-example).
+
+To require the device, ask for it explicitly:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys --backend gpu
+```
+
+It reports `backend: gpu (metal)` and exits `3` when no adapter exists. At this
+80×80 grid the pressure projection stays on the host:
+
+```text
+note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins
+backend: gpu (metal)
+```
+
+Add `--png PATH` to the run to write the final temperature field as a PNG
+heatmap:
+
+```sh
+./target/release/physis run examples/hot_sphere_2d.phys --png hot_sphere_2d.png
+```
+
+The run writes the file and reports its size on stderr:
+
+```text
+export: hot_sphere_2d.png (25748 bytes)
+```
+
+`--vti PATH` writes the final scalar field as a VTK XML image, and `--pvd DIR`
+writes a step-indexed `.vti` series; see
+[ADR 0012](adr/0012-field-export.md) for the export formats.
+
+For scripts, add `--json`. It prints one pretty-printed JSON object on stdout
+that mirrors the text report plus `operator_split`, `grid` and `notes` (the
+notes are still written to stderr as well). Shortening the run with `--steps`
+keeps this first look small:
+
+```text
+$ ./target/release/physis run examples/hot_sphere_2d.phys --json --steps 1 --backend cpu | head -n 5
+{
+  "backend": "cpu",
+  "steps": 1,
+  "simulated_seconds": 0.0994335153889575,
+  "max_courant": 0.000637649798085499,
+```
+
+Drop `--steps` to run the full 51-step horizon.
+
 ## 1. Install the pinned toolchain
 
 The workspace pins Rust 1.95.0 with `rustfmt` and `clippy` in
@@ -52,6 +163,8 @@ $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
 ok: 4 items
 $ ./target/debug/physis check examples/soft_block_fluid_3d.phys
 ok: 5 items
+$ ./target/debug/physis check examples/thermal_phases_2d.phys
+ok: 12 items
 ```
 
 `ok` means the parser accepted the file and the semantic checker found no
@@ -221,9 +334,9 @@ water mean temperature: 293.1517366517635 K
 - `sphere mean temperature` and `water mean temperature` are the volume means of
   the two phases at the end of the horizon.
 - Every `note:` line names something the run accepted but did not integrate
-  (rigid-body motion, interface traction, refinement, sleep/wake, the
-  accelerator target, the unused pressure field, and the structural mass
-  argument), or states a solver choice. The momentum, buoyancy, no-slip and
+  (rigid-body motion, a stress-derived interface traction, refinement,
+  sleep/wake, the accelerator target, the unused pressure field, and the
+  structural mass argument), or states a solver choice. The momentum, buoyancy, no-slip and
   operator-split notes are there to state what *is* integrated, because those
   were notes-only in earlier revisions; the projection note states whether the
   coupled run used the device path (momentum prediction and projection move
@@ -298,7 +411,7 @@ in the 2D conduction path.
 With `--backend gpu` the 3D conduction thermal step runs on the Metal device:
 the report says `backend: gpu (metal)`, agrees with the CPU sphere mean to
 `4.8e-15` relative, and keeps the relative energy drift at `3.9e-16`. At 96³
-the GPU run takes 0.093 s against 0.300 s for the CPU (release, 3.2×). A 3D
+the GPU run takes 0.089 s against 0.301 s for the CPU (release, 3.4×). A 3D
 *coupled flow* run uses the device momentum prediction, Brinkman penalization,
 pressure projection and coupled advection–diffusion at 32,768 cells or more and
 stays on the host below, with a note.
@@ -497,10 +610,38 @@ amr register traffic: 0.0 (peak pending 0.0)
 
 Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
 and covers the 2D and 3D conduction lowerings; the coupled and reaction
-lowerings reject it with exit code `2`. On the 3D conduction lowering, adding
-`--backend gpu` steps each refinement level's brick grid on the device
+lowerings reject it with exit code `2`. Adding `--backend gpu` steps each
+refinement level's brick grid on the device for both 2D and 3D conduction
 (`backend: gpu (metal) (amr)`) while the split and merge decisions stay on the
-host; the 2D adaptive schedule remains CPU-only and prints a note.
+host.
+
+### Run the language-feature conduction example
+
+```sh
+./target/debug/physis run examples/thermal_phases_2d.phys --backend cpu
+```
+
+`thermal_phases_2d.phys` is the hot-steel disk reduced to 2D conduction, written
+with the newer declaration surface: user-defined functions, material `phase`
+blocks and phase references such as `m.Solid.rho`, an interpolated phase title,
+explicit `[frame: eulerian]` / `[frame: lagrangian]` fields, a `eulerian(...)`
+frame conversion, `v[0]` vector indexing, `%` modulo and member assignment. It
+lowers to the same 128×128 conduction path as `conduction_2d.phys`. Its stable
+lines are:
+
+<!-- quickstart-phases-run-output: docs_snippets.rs checks these lines -->
+
+```text
+grid: 128 x 128 cells (0.0125 m per cell)
+backend: cpu
+steps: 3
+simulated seconds: 5.0
+max CFL: 0.5
+mass drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
+sphere mean temperature: 598.1600054702662 K
+water mean temperature: 293.15539664715544 K
+```
 
 ### Run the tiled conduction example
 
@@ -560,9 +701,9 @@ tiling: the 2D brick decomposition steps on the device with a device-side halo g
 `--tiles BX BY [BZ]` is wired for the 2D and 3D conduction lowerings. Coupled
 and reaction modules exit `2` and print one `error:` line naming the lowering
 that was refused; `--tiles` also requires two brick counts in 2D (three in 3D)
-and a decomposition that divides the grid evenly. A 2D `--amr` run with
-`--backend gpu` prints a note and stays on the CPU; a 3D `--amr` run executes
-its adaptive bricks on the device and reports `backend: gpu (metal) (amr)`. The
+and a decomposition that divides the grid evenly. A 2D or 3D `--amr` run with
+`--backend gpu` executes its adaptive bricks on the device and reports
+`backend: gpu (metal) (amr)`. The
 exact rejection lines are pinned in the
 [architecture page](architecture.md#the-tiled-conduction-run).
 
@@ -658,10 +799,12 @@ not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
 The same body properties select the other inelastic model:
-`fracture_strength` with `fracture_energy` enables scalar tensile damage, while
-`yield_stress` with `hardening` enables J2 plasticity; a body cannot declare
-both yet. `spacing` sets the material-point lattice, and the run stays on the
-CPU with no fluid coupling.
+`fracture_strength` with `fracture_energy` enables scalar tensile damage,
+`yield_stress` with `hardening` enables J2 plasticity, and declaring both
+selects the combined plastic-damage model, where scalar damage softens the J2
+yield surface and degrades the stress, and the report splits plastic and
+damage dissipation. `spacing` sets the
+material-point lattice, and the run stays on the CPU with no fluid coupling.
 
 ### Run the coupled soft-body example
 
@@ -736,9 +879,11 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the nine reference programs and the C
+- [JSON report reference](reference/json.md) for every field of
+  `physis run --json` by solver kind.
+- [Examples](../examples/README.md) for the ten reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the seven lowered paths,
+- [Architecture](architecture.md) for the crate map, the nine lowered paths,
   the 3D parity map and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal

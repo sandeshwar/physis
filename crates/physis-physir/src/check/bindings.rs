@@ -9,9 +9,13 @@
 //! carried into lowering. Unknown attribute and binding names stay
 //! uninterpreted so the language keeps its extensible declaration form.
 
+use std::collections::BTreeMap;
+
 use physis_core::{Base, Dimension, Rational, parse_unit};
+use physis_syntax::Span;
 use physis_syntax::ast::{
-    Argument, BinOp, Binding, Domain, Expr, Material, Reaction, Species, UnaryOp,
+    Argument, BinOp, Binding, Constitutive, Domain, Expr, ExprKind, Material, Reaction, Species,
+    UnaryOp,
 };
 
 use crate::check::world::error;
@@ -84,7 +88,20 @@ const REACTION_BINDINGS: &[TypedName] = &[TypedName {
 }];
 
 /// Semantic errors found while evaluating one value expression.
-enum ValueError {
+struct ValueError {
+    kind: ValueErrorKind,
+    /// The offending sub-expression when the checker narrowed it down.
+    span: Option<Span>,
+}
+
+impl ValueError {
+    fn new(kind: ValueErrorKind) -> Self {
+        Self { kind, span: None }
+    }
+}
+
+/// The category of a [`ValueError`].
+enum ValueErrorKind {
     /// The unit text does not parse.
     UnitNotParseable(String),
     /// Two operands of an arithmetic expression disagree.
@@ -112,6 +129,13 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
 /// Checks that the known bindings of a material match their dimensions.
 pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
     let mut diagnostics = check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS);
+    let material_dimensions = binding_dimensions(&material.entries);
+    diagnostics.extend(check_constitutive(
+        &material.name,
+        None,
+        &material_dimensions,
+        &material.constitutive,
+    ));
     let mut seen = std::collections::BTreeSet::new();
     for phase in &material.phases {
         if !seen.insert(phase.name.as_str()) {
@@ -132,6 +156,78 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
             &phase.entries,
             MATERIAL_BINDINGS,
         ));
+        let mut phase_dimensions = material_dimensions.clone();
+        phase_dimensions.extend(binding_dimensions(&phase.entries));
+        diagnostics.extend(check_constitutive(
+            &material.name,
+            Some(&phase.name),
+            &phase_dimensions,
+            &phase.constitutive,
+        ));
+    }
+    diagnostics
+}
+
+/// The dimensions the checker knows for a material's bindings: the known
+/// material properties plus any binding whose expression is typeable.
+fn binding_dimensions(entries: &[Binding]) -> BTreeMap<String, Dimension> {
+    let mut dimensions = known_material_dimensions();
+    for binding in entries {
+        if let Ok(Some(dimension)) = expression_dimension(&binding.value) {
+            dimensions.insert(binding.name.clone(), dimension);
+        }
+    }
+    dimensions
+}
+
+fn known_material_dimensions() -> BTreeMap<String, Dimension> {
+    MATERIAL_BINDINGS
+        .iter()
+        .filter_map(|spec| {
+            let unit = parse_unit(spec.unit).ok()?;
+            Some((spec.name.to_string(), *unit.dimension()))
+        })
+        .collect()
+}
+
+/// Checks each constitutive equation's right-hand side against its target's
+/// dimension. A target with no known dimension, or a right-hand side that
+/// depends on untyped names, is left uninterpreted.
+fn check_constitutive(
+    declaration: &str,
+    phase: Option<&str>,
+    dimensions: &BTreeMap<String, Dimension>,
+    equations: &[Constitutive],
+) -> Vec<CheckDiagnostic> {
+    let context = phase
+        .map(|phase| format!(" in phase `{phase}`"))
+        .unwrap_or_default();
+    let mut diagnostics = Vec::new();
+    for equation in equations {
+        let Some(expected) = dimensions.get(&equation.target).copied() else {
+            continue;
+        };
+        match expression_dimension_with(&equation.value, dimensions) {
+            Ok(Some(found)) if found != expected => diagnostics.push(error(
+                declaration,
+                DiagnosticKind::ConstitutiveDimension {
+                    target: equation.target.clone(),
+                    expected,
+                    found,
+                },
+                format!(
+                    "constitutive equation for `{}`{context} has dimension `{found}` but its target requires `{expected}`",
+                    equation.target
+                ),
+            )),
+            Ok(_) => {}
+            Err(problem) => report_value_error(
+                declaration,
+                &format!("constitutive equation for `{}`{context}", equation.target),
+                problem,
+                &mut diagnostics,
+            ),
+        }
     }
     diagnostics
 }
@@ -159,7 +255,7 @@ pub(crate) fn check_reaction(reaction: &Reaction) -> Vec<CheckDiagnostic> {
 /// Checks a reaction's `rate` binding, either a typed rate-law call or a plain
 /// expression with the dimension of the reaction's rate constant.
 fn check_rate_law(reaction: &Reaction, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
-    if let Expr::Call { callee, args } = value {
+    if let ExprKind::Call { callee, args } = &value.kind {
         check_rate_law_call(reaction, callee, args, diagnostics);
         return;
     }
@@ -167,17 +263,21 @@ fn check_rate_law(reaction: &Reaction, value: &Expr, diagnostics: &mut Vec<Check
     let expected = rate_constant_dimension(order);
     let expected_unit = rate_constant_unit(order);
     match expression_dimension(value) {
-        Ok(Some(found)) if found != expected => diagnostics.push(error(
-            &reaction.name,
-            DiagnosticKind::BindingDimension {
-                binding: "rate".to_string(),
-                expected,
-                found,
-            },
-            format!(
-                "`rate` has dimension `{found}`; a reaction of order {order} needs a `{expected_unit}` rate law"
-            ),
-        )),
+        Ok(Some(found)) if found != expected => {
+            let mut diagnostic = error(
+                &reaction.name,
+                DiagnosticKind::BindingDimension {
+                    binding: "rate".to_string(),
+                    expected,
+                    found,
+                },
+                format!(
+                    "`rate` has dimension `{found}`; a reaction of order {order} needs a `{expected_unit}` rate law"
+                ),
+            );
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
         Ok(_) => {}
         Err(problem) => report_value_error(&reaction.name, "binding `rate`", problem, diagnostics),
     }
@@ -189,7 +289,7 @@ fn check_rate_law_call(
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let Expr::Ident(law) = callee else {
+    let ExprKind::Ident(law) = &callee.kind else {
         diagnostics.push(rate_law_error(
             reaction,
             "the `rate` law must call a named law, e.g. `arrhenius(...)`",
@@ -391,7 +491,7 @@ fn check_michaelis_menten(
             }
             "substrate" => {
                 has_substrate = true;
-                if !matches!(value, Expr::Ident(_)) {
+                if !matches!(&value.kind, ExprKind::Ident(_)) {
                     diagnostics.push(rate_law_error(
                         reaction,
                         "`michaelis_menten` argument `substrate` must name a species",
@@ -430,17 +530,21 @@ fn check_law_argument(
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     match expression_dimension(value) {
-        Ok(Some(found)) if found != expected => diagnostics.push(error(
-            &reaction.name,
-            DiagnosticKind::BindingDimension {
-                binding: "rate".to_string(),
-                expected,
-                found,
-            },
-            format!(
-                "`{law}` argument `{argument}` has dimension `{found}`; expected `{expected_unit}`"
-            ),
-        )),
+        Ok(Some(found)) if found != expected => {
+            let mut diagnostic = error(
+                &reaction.name,
+                DiagnosticKind::BindingDimension {
+                    binding: "rate".to_string(),
+                    expected,
+                    found,
+                },
+                format!(
+                    "`{law}` argument `{argument}` has dimension `{found}`; expected `{expected_unit}`"
+                ),
+            );
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
         Ok(_) => {}
         Err(problem) => report_value_error(
             &reaction.name,
@@ -517,18 +621,22 @@ fn check_bindings_in(
         };
         let expected = parse_unit(spec.unit).expect("declared binding units are valid");
         match expression_dimension(&binding.value) {
-            Ok(Some(found)) if found != *expected.dimension() => diagnostics.push(error(
-                declaration,
-                DiagnosticKind::BindingDimension {
-                    binding: binding.name.clone(),
-                    expected: *expected.dimension(),
-                    found,
-                },
-                format!(
-                    "binding `{}`{context} has dimension `{found}` but needs a `{}` quantity",
-                    binding.name, spec.unit
-                ),
-            )),
+            Ok(Some(found)) if found != *expected.dimension() => {
+                let mut diagnostic = error(
+                    declaration,
+                    DiagnosticKind::BindingDimension {
+                        binding: binding.name.clone(),
+                        expected: *expected.dimension(),
+                        found,
+                    },
+                    format!(
+                        "binding `{}`{context} has dimension `{found}` but needs a `{}` quantity",
+                        binding.name, spec.unit
+                    ),
+                );
+                diagnostic.fill_span(binding.value.span);
+                diagnostics.push(diagnostic);
+            }
             Ok(_) => {}
             Err(problem) => report_value_error(
                 declaration,
@@ -542,11 +650,11 @@ fn check_bindings_in(
 }
 
 fn check_adaptive(domain: &Domain, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
-    let Expr::Binary {
+    let ExprKind::Binary {
         op: BinOp::Range,
         lhs,
         rhs,
-    } = value
+    } = &value.kind
     else {
         diagnostics.push(attribute_error(
             domain,
@@ -579,17 +687,21 @@ fn check_adaptive(domain: &Domain, value: &Expr, diagnostics: &mut Vec<CheckDiag
 fn check_inflow(domain: &Domain, value: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
     let expected = parse_unit("m/s").expect("the velocity unit is valid");
     match expression_dimension(value) {
-        Ok(Some(found)) if found != *expected.dimension() => diagnostics.push(error(
-            &domain.name,
-            DiagnosticKind::DimensionMismatch {
-                left: *expected.dimension(),
-                right: found,
-            },
-            format!(
-                "the `inflow` of `{}` has dimension `{found}`; expected a velocity (`m/s`)",
-                domain.name
-            ),
-        )),
+        Ok(Some(found)) if found != *expected.dimension() => {
+            let mut diagnostic = error(
+                &domain.name,
+                DiagnosticKind::DimensionMismatch {
+                    left: *expected.dimension(),
+                    right: found,
+                },
+                format!(
+                    "the `inflow` of `{}` has dimension `{found}`; expected a velocity (`m/s`)",
+                    domain.name
+                ),
+            );
+            diagnostic.fill_span(value.span);
+            diagnostics.push(diagnostic);
+        }
         Ok(_) => {
             if let Some(speed) = si_magnitude(value)
                 && !(speed.is_finite() && speed > 0.0)
@@ -617,7 +729,7 @@ fn range_endpoint(
     let length = Dimension::base(Base::Length);
     match expression_dimension(expr) {
         Ok(Some(found)) if found != length => {
-            diagnostics.push(error(
+            let mut diagnostic = error(
                 &domain.name,
                 DiagnosticKind::DimensionMismatch {
                     left: length,
@@ -627,7 +739,9 @@ fn range_endpoint(
                     "the `{attribute}` range of `{}` has dimension `{found}`; expected a length (`m`)",
                     domain.name
                 ),
-            ));
+            );
+            diagnostic.fill_span(expr.span);
+            diagnostics.push(diagnostic);
             None
         }
         Ok(_) => si_magnitude(expr),
@@ -649,27 +763,31 @@ fn report_value_error(
     problem: ValueError,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    match problem {
-        ValueError::UnitNotParseable(unit) => diagnostics.push(error(
+    let mut diagnostic = match problem.kind {
+        ValueErrorKind::UnitNotParseable(unit) => error(
             declaration,
             DiagnosticKind::UnitNotParseable { unit: unit.clone() },
             format!("{construct} has an unparseable unit `{unit}`"),
-        )),
-        ValueError::Dimensional(detail) => diagnostics.push(error(
+        ),
+        ValueErrorKind::Dimensional(detail) => error(
             declaration,
             DiagnosticKind::Dimensional {
                 detail: detail.clone(),
             },
             format!("{construct} is dimensionally invalid: {detail}"),
-        )),
-        ValueError::Shape(detail) => diagnostics.push(error(
+        ),
+        ValueErrorKind::Shape(detail) => error(
             declaration,
             DiagnosticKind::Dimensional {
                 detail: detail.clone(),
             },
             format!("{construct} {detail}"),
-        )),
+        ),
+    };
+    if let Some(span) = problem.span {
+        diagnostic.fill_span(span);
     }
+    diagnostics.push(diagnostic);
 }
 
 fn attribute_error(domain: &Domain, attribute: &str, detail: impl Into<String>) -> CheckDiagnostic {
@@ -687,52 +805,76 @@ fn attribute_error(domain: &Domain, attribute: &str, detail: impl Into<String>) 
 /// The dimension of a scalar value expression, or `None` when it depends on a
 /// name the checker does not type.
 fn expression_dimension(expr: &Expr) -> Result<Option<Dimension>, ValueError> {
-    match expr {
-        Expr::Number(_) => Ok(Some(Dimension::dimensionless())),
-        Expr::Quantity { value, unit } => {
-            if matches!(value.as_ref(), Expr::Tuple(_)) {
-                return Err(ValueError::Shape(
-                    "must be a scalar quantity, not a vector".to_string(),
-                ));
-            }
-            let unit = parse_unit(&unit.text)
-                .map_err(|_| ValueError::UnitNotParseable(unit.text.clone()))?;
-            Ok(Some(*unit.dimension()))
-        }
-        Expr::Unary {
-            op: UnaryOp::Neg | UnaryOp::Pos,
-            expr,
-        } => expression_dimension(expr),
-        Expr::Unary { .. } => Err(ValueError::Shape("must be a numeric scalar".to_string())),
-        Expr::String(_) | Expr::InterpolatedString(_) => Err(ValueError::Shape(
-            "must be a quantity, not a string".to_string(),
-        )),
-        Expr::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs),
-        Expr::Ident(_) | Expr::Call { .. } | Expr::Member { .. } | Expr::Index { .. } => Ok(None),
-        _ => Ok(None),
-    }
+    expression_dimension_with(expr, &BTreeMap::new())
 }
 
-fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimension>, ValueError> {
+/// The dimension of a scalar value expression, resolving identifiers from
+/// `dimensions` when their dimensions are known.
+fn expression_dimension_with(
+    expr: &Expr,
+    dimensions: &BTreeMap<String, Dimension>,
+) -> Result<Option<Dimension>, ValueError> {
+    let result = match &expr.kind {
+        ExprKind::Number(_) => Ok(Some(Dimension::dimensionless())),
+        ExprKind::Quantity { value, unit } => {
+            if matches!(&value.kind, ExprKind::Tuple(_)) {
+                return Err(ValueError::new(ValueErrorKind::Shape(
+                    "must be a scalar quantity, not a vector".to_string(),
+                )));
+            }
+            let unit = parse_unit(&unit.text).map_err(|_| {
+                ValueError::new(ValueErrorKind::UnitNotParseable(unit.text.clone()))
+            })?;
+            Ok(Some(*unit.dimension()))
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            expr,
+        } => expression_dimension_with(expr, dimensions),
+        ExprKind::Unary { .. } => Err(ValueError::new(ValueErrorKind::Shape(
+            "must be a numeric scalar".to_string(),
+        ))),
+        ExprKind::String(_) | ExprKind::InterpolatedString(_) => Err(ValueError::new(
+            ValueErrorKind::Shape("must be a quantity, not a string".to_string()),
+        )),
+        ExprKind::Binary { op, lhs, rhs } => binary_dimension(*op, lhs, rhs, dimensions),
+        ExprKind::Ident(name) => Ok(dimensions.get(name).copied()),
+        ExprKind::Call { .. } | ExprKind::Member { .. } | ExprKind::Index { .. } => Ok(None),
+        _ => Ok(None),
+    };
+    result.map_err(|mut error| {
+        if error.span.is_none() {
+            error.span = Some(expr.span);
+        }
+        error
+    })
+}
+
+fn binary_dimension(
+    op: BinOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    dimensions: &BTreeMap<String, Dimension>,
+) -> Result<Option<Dimension>, ValueError> {
     match op {
         BinOp::Add | BinOp::Sub => {
-            let left = expression_dimension(lhs)?;
-            let right = expression_dimension(rhs)?;
+            let left = expression_dimension_with(lhs, dimensions)?;
+            let right = expression_dimension_with(rhs, dimensions)?;
             match (left, right) {
-                (Some(left), Some(right)) if left != right => Err(ValueError::Dimensional(
-                    format!("cannot combine `{left}` and `{right}`"),
+                (Some(left), Some(right)) if left != right => Err(ValueError::new(
+                    ValueErrorKind::Dimensional(format!("cannot combine `{left}` and `{right}`")),
                 )),
                 (Some(dimension), _) | (None, Some(dimension)) => Ok(Some(dimension)),
                 (None, None) => Ok(None),
             }
         }
         BinOp::Mul | BinOp::Div | BinOp::Pow => {
-            let Some(left) = expression_dimension(lhs)? else {
+            let Some(left) = expression_dimension_with(lhs, dimensions)? else {
                 return Ok(None);
             };
             let dimension = match op {
                 BinOp::Mul | BinOp::Div => {
-                    let Some(right) = expression_dimension(rhs)? else {
+                    let Some(right) = expression_dimension_with(rhs, dimensions)? else {
                         return Ok(None);
                     };
                     if op == BinOp::Mul {
@@ -750,20 +892,20 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             };
             Ok(dimension)
         }
-        BinOp::Range => Err(ValueError::Shape(
+        BinOp::Range => Err(ValueError::new(ValueErrorKind::Shape(
             "must be a scalar value, not a range".to_string(),
-        )),
+        ))),
         BinOp::Mod => {
-            let left = expression_dimension(lhs)?;
-            let right = expression_dimension(rhs)?;
+            let left = expression_dimension_with(lhs, dimensions)?;
+            let right = expression_dimension_with(rhs, dimensions)?;
             match (left, right) {
                 (Some(left), Some(right))
                     if left.is_dimensionless() && right.is_dimensionless() =>
                 {
                     Ok(Some(Dimension::dimensionless()))
                 }
-                (Some(left), Some(right)) => Err(ValueError::Dimensional(format!(
-                    "modulo requires dimensionless operands, found `{left}` and `{right}`"
+                (Some(left), Some(right)) => Err(ValueError::new(ValueErrorKind::Dimensional(
+                    format!("modulo requires dimensionless operands, found `{left}` and `{right}`"),
                 ))),
                 _ => Ok(None),
             }
@@ -773,20 +915,20 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
 }
 
 fn rational_exponent(expr: &Expr) -> Option<Rational> {
-    match expr {
-        Expr::Number(text) => text
+    match &expr.kind {
+        ExprKind::Number(text) => text
             .parse::<i64>()
             .ok()
             .and_then(|value| Rational::new(value, 1)),
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::Div,
             lhs,
             rhs,
         } => {
-            let Expr::Number(numerator) = lhs.as_ref() else {
+            let ExprKind::Number(numerator) = &lhs.kind else {
                 return None;
             };
-            let Expr::Number(denominator) = rhs.as_ref() else {
+            let ExprKind::Number(denominator) = &rhs.kind else {
                 return None;
             };
             Rational::new(numerator.parse().ok()?, denominator.parse().ok()?)
@@ -797,17 +939,17 @@ fn rational_exponent(expr: &Expr) -> Option<Rational> {
 
 /// A literal quantity's magnitude in SI units, when it is a literal.
 fn si_magnitude(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => si_magnitude(expr).map(|value| -value),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => si_magnitude(expr),
-        Expr::Quantity { value, unit } => {
+        ExprKind::Quantity { value, unit } => {
             let scale = parse_unit(&unit.text).ok()?.scale();
             numeric_value(value).map(|value| value * scale)
         }
@@ -816,13 +958,13 @@ fn si_magnitude(expr: &Expr) -> Option<f64> {
 }
 
 fn numeric_value(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => numeric_value(expr).map(|value| -value),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => numeric_value(expr),

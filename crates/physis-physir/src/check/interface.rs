@@ -2,19 +2,27 @@
 //! attribute-driven parameters.
 
 use physis_core::{Base, Dimension, parse_unit};
+use physis_syntax::Span;
 use physis_syntax::ast::{
-    Argument, BinOp, Couple, DomainSet, Expr, Solve, SolveClause, Stmt, StringPart, TypeRef,
-    UnaryOp,
+    Argument, BinOp, Couple, DomainSet, Expr, ExprKind, Law, Solve, SolveClause, Stmt, StringPart,
+    TypeRef, UnaryOp,
 };
 use std::collections::BTreeSet;
 
 use crate::calculus::{Form, Scope, Statics, Term};
 use crate::check::balance::{check_assignment, check_domain_set, classify_translation};
+use crate::check::conservation::{BUILTIN_SYMBOLS, ConservedFlux, conserved_fluxes, term_symbols};
 use crate::check::world::{
-    World, domain_names, dotted_name, error, expressions_identifiers, restricted_variables,
-    statics_from_type_ref,
+    World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
+    restricted_variables, statics_from_type_ref,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
+
+/// Anchors a diagnostic at the expression that provoked it.
+fn anchored(mut diagnostic: CheckDiagnostic, span: Span) -> CheckDiagnostic {
+    diagnostic.fill_span(span);
+    diagnostic
+}
 
 /// Checks a `couple` block: declared boundary variables and dimensional
 /// agreement across the shared boundary.
@@ -23,6 +31,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
     check_domain_set(world, &couple.name, &couple.on, &mut diagnostics);
     check_interface_surface(couple, &mut diagnostics);
     check_interface_entities(world, couple, &mut diagnostics);
+    let conservation_laws = coupled_conservation_laws(world, couple);
     let mut scope = world.scope.clone();
     for (name, statics) in &world.law_locals {
         scope.define(name.clone(), *statics);
@@ -71,6 +80,22 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     right.as_ref().ok(),
                     &mut diagnostics,
                 );
+                if is_flux_continuity(lhs, rhs, left.as_ref().ok(), right.as_ref().ok()) {
+                    for (expr, term) in [(lhs, left.as_ref().ok()), (rhs, right.as_ref().ok())] {
+                        if is_flux_expression(expr, term)
+                            && let Some(term) = term
+                        {
+                            check_flux_against_laws(
+                                &couple.name,
+                                &couple.surface,
+                                world,
+                                &conservation_laws,
+                                term,
+                                &mut diagnostics,
+                            );
+                        }
+                    }
+                }
             }
             Stmt::Assign { target, value, .. } => {
                 diagnostics.extend(check_assignment(&couple.name, &scope, target, value));
@@ -331,6 +356,17 @@ fn check_traction(
     }
 }
 
+/// Whether an equation is a flux-continuity statement: either side is written
+/// as a flux or carries the face form.
+fn is_flux_continuity(lhs: &Expr, rhs: &Expr, left: Option<&Term>, right: Option<&Term>) -> bool {
+    is_flux_expression(lhs, left) || is_flux_expression(rhs, right)
+}
+
+/// Whether one side of a flux-continuity equation is a flux.
+fn is_flux_expression(expr: &Expr, term: Option<&Term>) -> bool {
+    contains_flux_marker(expr) || term.is_some_and(|term| term.form() == Form::Face)
+}
+
 /// Recognises a flux-continuity equation and checks that both sides carry the
 /// same form and the same orientation sign.
 fn check_flux_continuity(
@@ -342,10 +378,7 @@ fn check_flux_continuity(
     right: Option<&Term>,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let is_flux = |expr: &Expr, term: Option<&Term>| {
-        contains_flux_marker(expr) || term.is_some_and(|term| term.form() == Form::Face)
-    };
-    if !is_flux(lhs, left) && !is_flux(rhs, right) {
+    if !is_flux_continuity(lhs, rhs, left, right) {
         return;
     }
     if let (Some(left_negated), Some(right_negated)) =
@@ -381,12 +414,192 @@ fn check_flux_continuity(
     }
 }
 
+/// A conserving law that applies to one of the couple's coupled entities.
+struct CoupledLaw<'a> {
+    law: &'a Law,
+    /// Domains and bodies the law is over, after removing `\` operands.
+    entities: BTreeSet<String>,
+    /// The conserved fluxes the law declares.
+    fluxes: Vec<ConservedFlux>,
+}
+
+/// Every conserving law whose domain set overlaps the couple's coupled
+/// entities.
+fn coupled_conservation_laws<'a>(world: &'a World, couple: &Couple) -> Vec<CoupledLaw<'a>> {
+    let coupled = domain_names(&couple.on);
+    world
+        .law_decls
+        .iter()
+        .filter_map(|law| {
+            if law.conserves.is_empty() {
+                return None;
+            }
+            let entities = law_entities(law);
+            if !entities.is_empty() && entities.is_disjoint(&coupled) {
+                return None;
+            }
+            let fluxes = conserved_fluxes(&world.scope, law);
+            if fluxes.is_empty() {
+                return None;
+            }
+            Some(CoupledLaw {
+                law,
+                entities,
+                fluxes,
+            })
+        })
+        .collect()
+}
+
+/// The entities a law is over: the names in its `over` set minus the removed
+/// operands of `\`.
+fn law_entities(law: &Law) -> BTreeSet<String> {
+    let Some(over) = &law.over else {
+        return BTreeSet::new();
+    };
+    let mut entities = domain_names(over);
+    for removed in removed_names(over) {
+        entities.remove(&removed);
+    }
+    entities
+}
+
+/// Cross-checks one flux side of a couple against the conserving laws on the
+/// side's domain: the flux dimension must match one of their conserved flux
+/// dimensions, and the symbols it uses must be the symbols of that divergence.
+fn check_flux_against_laws(
+    declaration: &str,
+    surface: &str,
+    world: &World,
+    laws: &[CoupledLaw<'_>],
+    term: &Term,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    if laws.is_empty() {
+        return;
+    }
+    let symbols = term_symbols(term);
+    let side_entities: BTreeSet<String> = symbols
+        .iter()
+        .filter_map(|name| world.fields.get(name))
+        .filter_map(|site| site.domain.clone())
+        .collect();
+    let relevant: Vec<&CoupledLaw<'_>> = laws
+        .iter()
+        .filter(|law| {
+            side_entities.is_empty()
+                || law.entities.is_empty()
+                || !law.entities.is_disjoint(&side_entities)
+        })
+        .collect();
+    if relevant.is_empty() {
+        return;
+    }
+
+    let found_dimension = term.dimension();
+    let mut matching = Vec::new();
+    for law in &relevant {
+        for flux in &law.fluxes {
+            if flux.dimension == found_dimension {
+                matching.push((*law, flux));
+            }
+        }
+    }
+    if matching.is_empty() {
+        if let Some(law) = relevant.first()
+            && let Some(flux) = law.fluxes.first()
+        {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::CoupleFluxMismatch {
+                    quantity: flux.quantity.clone(),
+                    law: law.law.name.clone(),
+                    expected: flux.dimension,
+                    found: found_dimension,
+                },
+                format!(
+                    "the boundary flux across `{surface}` carries `{found_dimension}`, but `conserves {}` in law `{}` declares a flux of `{}`",
+                    flux.quantity, law.law.name, flux.dimension
+                ),
+            ));
+        }
+        return;
+    }
+
+    let found_symbols = flux_symbols(world, &symbols);
+    let mut fallback = None;
+    for (law, flux) in &matching {
+        let expected = flux_symbols(world, &flux.symbols);
+        if expected.is_empty() || found_symbols.is_subset(&expected) {
+            return;
+        }
+        if fallback.is_none() {
+            fallback = Some((*law, *flux, expected));
+        }
+    }
+    if let Some((law, flux, expected)) = fallback {
+        let expected = display_symbols(&expected);
+        let found = display_symbols(&found_symbols);
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::CoupleFluxSymbolMismatch {
+                quantity: flux.quantity.clone(),
+                law: law.law.name.clone(),
+                expected: expected.clone(),
+                found: found.clone(),
+            },
+            format!(
+                "the boundary flux across `{surface}` uses `{found}`, but `conserves {}` in law `{}` uses `{expected}` in its divergence",
+                flux.quantity, law.law.name
+            ),
+        ));
+    }
+}
+
+/// The known constitutive symbols of a flux expression: declared fields,
+/// material bindings and law locals, with scope builtins removed and
+/// qualified body fields reduced to the field name the law uses. Couple-local
+/// `let` aliases are opaque and are not compared.
+fn flux_symbols(world: &World, symbols: &BTreeSet<String>) -> BTreeSet<String> {
+    symbols
+        .iter()
+        .filter(|name| is_constitutive_symbol(world, name))
+        .map(|name| {
+            if world
+                .fields
+                .get(name)
+                .is_some_and(|site| site.domain.is_some())
+                && let Some((_, field)) = name.rsplit_once('.')
+            {
+                field.to_string()
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+fn is_constitutive_symbol(world: &World, name: &str) -> bool {
+    if BUILTIN_SYMBOLS.contains(&name) {
+        return false;
+    }
+    if world.fields.contains_key(name) || world.law_locals.contains_key(name) {
+        return true;
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(owner, _)| world.materials.contains(owner))
+}
+
+fn display_symbols(symbols: &BTreeSet<String>) -> String {
+    symbols.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
 /// Whether an expression is written as a flux: a `flux(…)` call or a normal
 /// component `… · n_out`.
 fn contains_flux_marker(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call { callee, args } => {
-            matches!(callee.as_ref(), Expr::Ident(name) if name == "flux")
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            matches!(&callee.kind, ExprKind::Ident(name) if name == "flux")
                 || contains_flux_marker(callee)
                 || args.iter().any(|arg| match arg {
                     Argument::Positional(expr) | Argument::Named { value: expr, .. } => {
@@ -394,28 +607,30 @@ fn contains_flux_marker(expr: &Expr) -> bool {
                     }
                 })
         }
-        Expr::Ident(name) => name == "n_out",
-        Expr::Member { base, .. }
-        | Expr::Unary { expr: base, .. }
-        | Expr::Grad(base)
-        | Expr::Divergence(base)
-        | Expr::Curl(base)
-        | Expr::MaterialDerivative(base)
-        | Expr::FrameConversion { expr: base, .. }
-        | Expr::Abs(base)
-        | Expr::Where(base)
-        | Expr::Restrict { base, .. }
-        | Expr::Partial { expr: base, .. }
-        | Expr::Quantity { value: base, .. } => contains_flux_marker(base),
-        Expr::Index { base, index } => contains_flux_marker(base) || contains_flux_marker(index),
-        Expr::Binary { lhs, rhs, .. } => contains_flux_marker(lhs) || contains_flux_marker(rhs),
-        Expr::Tuple(items) => items.iter().any(contains_flux_marker),
-        Expr::Integral { integrand, .. } => contains_flux_marker(integrand),
-        Expr::InterpolatedString(parts) => parts.iter().any(|part| match part {
+        ExprKind::Ident(name) => name == "n_out",
+        ExprKind::Member { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Grad(base)
+        | ExprKind::Divergence(base)
+        | ExprKind::Curl(base)
+        | ExprKind::MaterialDerivative(base)
+        | ExprKind::FrameConversion { expr: base, .. }
+        | ExprKind::Abs(base)
+        | ExprKind::Where(base)
+        | ExprKind::Restrict { base, .. }
+        | ExprKind::Partial { expr: base, .. }
+        | ExprKind::Quantity { value: base, .. } => contains_flux_marker(base),
+        ExprKind::Index { base, index } => {
+            contains_flux_marker(base) || contains_flux_marker(index)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => contains_flux_marker(lhs) || contains_flux_marker(rhs),
+        ExprKind::Tuple(items) => items.iter().any(contains_flux_marker),
+        ExprKind::Integral { integrand, .. } => contains_flux_marker(integrand),
+        ExprKind::InterpolatedString(parts) => parts.iter().any(|part| match part {
             StringPart::Expr(expr) => contains_flux_marker(expr),
             StringPart::Literal(_) => false,
         }),
-        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => false,
+        ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::GradOp => false,
     }
 }
 
@@ -423,21 +638,21 @@ fn contains_flux_marker(expr: &Expr) -> bool {
 /// written negated, `Some(false)` when not, and `None` when additive terms
 /// disagree and the sign cannot be read from syntax.
 fn explicit_negation(expr: &Expr) -> Option<bool> {
-    match expr {
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr: inner,
         } => explicit_negation(inner).map(|negated| !negated),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos | UnaryOp::Not,
             expr: inner,
         } => explicit_negation(inner),
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::Mul | BinOp::Div | BinOp::Dot | BinOp::Cross,
             lhs,
             rhs,
         } => Some(explicit_negation(lhs)? ^ explicit_negation(rhs)?),
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::Add | BinOp::Sub,
             lhs,
             rhs,
@@ -446,8 +661,10 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
             let right = explicit_negation(rhs)?;
             (left == right).then_some(left)
         }
-        Expr::Binary { lhs, rhs, .. } => Some(explicit_negation(lhs)? ^ explicit_negation(rhs)?),
-        Expr::Call { callee, args } => {
+        ExprKind::Binary { lhs, rhs, .. } => {
+            Some(explicit_negation(lhs)? ^ explicit_negation(rhs)?)
+        }
+        ExprKind::Call { callee, args } => {
             let mut negated = explicit_negation(callee)?;
             for arg in args {
                 let expr = match arg {
@@ -457,32 +674,32 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
             }
             Some(negated)
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             let mut negated = false;
             for item in items {
                 negated ^= explicit_negation(item)?;
             }
             Some(negated)
         }
-        Expr::Member { base, .. }
-        | Expr::Index { base, .. }
-        | Expr::Grad(base)
-        | Expr::Divergence(base)
-        | Expr::Curl(base)
-        | Expr::MaterialDerivative(base)
-        | Expr::FrameConversion { expr: base, .. }
-        | Expr::Abs(base)
-        | Expr::Where(base)
-        | Expr::Restrict { base, .. }
-        | Expr::Partial { expr: base, .. }
-        | Expr::Quantity { value: base, .. } => explicit_negation(base),
-        Expr::Integral { integrand, .. } => explicit_negation(integrand),
-        Expr::Ident(_)
-        | Expr::Number(_)
-        | Expr::Bool(_)
-        | Expr::String(_)
-        | Expr::InterpolatedString(_)
-        | Expr::GradOp => Some(false),
+        ExprKind::Member { base, .. }
+        | ExprKind::Index { base, .. }
+        | ExprKind::Grad(base)
+        | ExprKind::Divergence(base)
+        | ExprKind::Curl(base)
+        | ExprKind::MaterialDerivative(base)
+        | ExprKind::FrameConversion { expr: base, .. }
+        | ExprKind::Abs(base)
+        | ExprKind::Where(base)
+        | ExprKind::Restrict { base, .. }
+        | ExprKind::Partial { expr: base, .. }
+        | ExprKind::Quantity { value: base, .. } => explicit_negation(base),
+        ExprKind::Integral { integrand, .. } => explicit_negation(integrand),
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::InterpolatedString(_)
+        | ExprKind::GradOp => Some(false),
     }
 }
 
@@ -543,27 +760,33 @@ fn check_horizon(
         Ok(term) => {
             let time = Dimension::base(Base::Time);
             if term.dimension() != time {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::DimensionMismatch {
-                        left: term.dimension(),
-                        right: time,
-                    },
-                    format!(
-                        "the solve horizon must be a time in seconds, found `{}`",
-                        term.dimension()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left: term.dimension(),
+                            right: time,
+                        },
+                        format!(
+                            "the solve horizon must be a time in seconds, found `{}`",
+                            term.dimension()
+                        ),
                     ),
+                    value.span,
                 ));
             } else if term.form() != Form::Point {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::TopologicalForm {
-                        detail: "the solve horizon must be a scalar time".to_string(),
-                    },
-                    format!(
-                        "the solve horizon must be a scalar time, found `{}`",
-                        term.form()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::TopologicalForm {
+                            detail: "the solve horizon must be a scalar time".to_string(),
+                        },
+                        format!(
+                            "the solve horizon must be a scalar time, found `{}`",
+                            term.form()
+                        ),
                     ),
+                    value.span,
                 ));
             }
         }
@@ -583,7 +806,7 @@ fn check_timestep(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let Expr::Call { callee, args } = value else {
+    let ExprKind::Call { callee, args } = &value.kind else {
         diagnostics.push(error(
             declaration,
             DiagnosticKind::InvalidSolveSetting {
@@ -593,7 +816,7 @@ fn check_timestep(
         ));
         return;
     };
-    let Expr::Ident(method) = callee.as_ref() else {
+    let ExprKind::Ident(method) = &callee.kind else {
         diagnostics.push(error(
             declaration,
             DiagnosticKind::InvalidSolveSetting {
@@ -674,26 +897,32 @@ fn check_courant(
     match world.scope.translate(value) {
         Ok(term) => {
             if term.dimension() != Dimension::dimensionless() {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::DimensionMismatch {
-                        left: term.dimension(),
-                        right: Dimension::dimensionless(),
-                    },
-                    format!(
-                        "`max_courant` must be dimensionless, found `{}`",
-                        term.dimension()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left: term.dimension(),
+                            right: Dimension::dimensionless(),
+                        },
+                        format!(
+                            "`max_courant` must be dimensionless, found `{}`",
+                            term.dimension()
+                        ),
                     ),
+                    value.span,
                 ));
                 return;
             }
             if term.form() != Form::Point {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::TopologicalForm {
-                        detail: "`max_courant` must be a scalar".to_string(),
-                    },
-                    format!("`max_courant` must be a scalar, found `{}`", term.form()),
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::TopologicalForm {
+                            detail: "`max_courant` must be a scalar".to_string(),
+                        },
+                        format!("`max_courant` must be a scalar, found `{}`", term.form()),
+                    ),
+                    value.span,
                 ));
                 return;
             }
@@ -715,14 +944,14 @@ fn check_courant(
 
 /// A numeric literal, including a dimensionless unit literal or a signed one.
 fn literal_number(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Quantity { value, .. } => literal_number(value),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Quantity { value, .. } => literal_number(value),
+        ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
         } => literal_number(expr).map(|number| -number),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Pos,
             expr,
         } => literal_number(expr),
@@ -737,7 +966,7 @@ fn check_sleep(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let Expr::Where(guard) = value else {
+    let ExprKind::Where(guard) = &value.kind else {
         diagnostics.push(error(
             declaration,
             DiagnosticKind::InvalidSolveSetting {
@@ -760,10 +989,10 @@ fn check_target(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let Expr::Call { callee, args } = value else {
+    let ExprKind::Call { callee, args } = &value.kind else {
         return;
     };
-    let Expr::Ident(target) = callee.as_ref() else {
+    let ExprKind::Ident(target) = &callee.kind else {
         return;
     };
     if target != "gpu_auto" {
@@ -791,21 +1020,24 @@ fn check_precision(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    if matches!(value, Expr::Ident(_)) {
+    if matches!(&value.kind, ExprKind::Ident(_)) {
         return;
     }
     match world.scope.translate(value) {
         Ok(term) if term.dimension() != Dimension::dimensionless() => {
-            diagnostics.push(error(
-                declaration,
-                DiagnosticKind::DimensionMismatch {
-                    left: term.dimension(),
-                    right: Dimension::dimensionless(),
-                },
-                format!(
-                    "`precision` must be dimensionless, found `{}`",
-                    term.dimension()
+            diagnostics.push(anchored(
+                error(
+                    declaration,
+                    DiagnosticKind::DimensionMismatch {
+                        left: term.dimension(),
+                        right: Dimension::dimensionless(),
+                    },
+                    format!(
+                        "`precision` must be dimensionless, found `{}`",
+                        term.dimension()
+                    ),
                 ),
+                value.span,
             ));
         }
         _ => diagnostics.push(error(
@@ -829,24 +1061,30 @@ fn check_dimensionless_argument(
     match world.scope.translate(value) {
         Ok(term) => {
             if term.dimension() != Dimension::dimensionless() {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::DimensionMismatch {
-                        left: term.dimension(),
-                        right: Dimension::dimensionless(),
-                    },
-                    format!(
-                        "`{argument}` must be dimensionless, found `{}`",
-                        term.dimension()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left: term.dimension(),
+                            right: Dimension::dimensionless(),
+                        },
+                        format!(
+                            "`{argument}` must be dimensionless, found `{}`",
+                            term.dimension()
+                        ),
                     ),
+                    value.span,
                 ));
             } else if term.form() != Form::Point {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::TopologicalForm {
-                        detail: format!("`{argument}` must be a scalar"),
-                    },
-                    format!("`{argument}` must be a scalar, found `{}`", term.form()),
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::TopologicalForm {
+                            detail: format!("`{argument}` must be a scalar"),
+                        },
+                        format!("`{argument}` must be a scalar, found `{}`", term.form()),
+                    ),
+                    value.span,
                 ));
             }
         }
@@ -879,15 +1117,15 @@ fn check_guard_dimensions(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    match value {
-        Expr::Where(inner) => {
+    match &value.kind {
+        ExprKind::Where(inner) => {
             check_guard_dimensions(world, declaration, setting, inner, diagnostics)
         }
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Not,
             expr,
         } => check_guard_dimensions(world, declaration, setting, expr, diagnostics),
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::And | BinOp::Or,
             lhs,
             rhs,
@@ -895,24 +1133,27 @@ fn check_guard_dimensions(
             check_guard_dimensions(world, declaration, setting, lhs, diagnostics);
             check_guard_dimensions(world, declaration, setting, rhs, diagnostics);
         }
-        Expr::Binary {
+        ExprKind::Binary {
             op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
             lhs,
             rhs,
         } => match (world.scope.translate(lhs), world.scope.translate(rhs)) {
             (Ok(left), Ok(right)) => {
                 if left.dimension() != right.dimension() {
-                    diagnostics.push(error(
-                        declaration,
-                        DiagnosticKind::DimensionMismatch {
-                            left: left.dimension(),
-                            right: right.dimension(),
-                        },
-                        format!(
-                            "guard compares `{}` with `{}`",
-                            left.dimension(),
-                            right.dimension()
+                    diagnostics.push(anchored(
+                        error(
+                            declaration,
+                            DiagnosticKind::DimensionMismatch {
+                                left: left.dimension(),
+                                right: right.dimension(),
+                            },
+                            format!(
+                                "guard compares `{}` with `{}`",
+                                left.dimension(),
+                                right.dimension()
+                            ),
                         ),
+                        value.span,
                     ));
                 }
             }
@@ -924,19 +1165,22 @@ fn check_guard_dimensions(
                 }
             }
         },
-        Expr::Bool(_) => {}
-        other => match world.scope.translate(other) {
+        ExprKind::Bool(_) => {}
+        _ => match world.scope.translate(value) {
             Ok(term) if term.dimension() != Dimension::dimensionless() => {
-                diagnostics.push(error(
-                    declaration,
-                    DiagnosticKind::DimensionMismatch {
-                        left: term.dimension(),
-                        right: Dimension::dimensionless(),
-                    },
-                    format!(
-                        "a guard must be a dimensionless comparison, found `{}`",
-                        term.dimension()
+                diagnostics.push(anchored(
+                    error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left: term.dimension(),
+                            right: Dimension::dimensionless(),
+                        },
+                        format!(
+                            "a guard must be a dimensionless comparison, found `{}`",
+                            term.dimension()
+                        ),
                     ),
+                    value.span,
                 ));
             }
             Ok(_) => diagnostics.push(error(
@@ -957,17 +1201,20 @@ fn check_boundary_variable(
     base: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    if !matches!(base, Expr::Ident(_) | Expr::Member { .. }) {
+    if !matches!(&base.kind, ExprKind::Ident(_) | ExprKind::Member { .. }) {
         return;
     }
     if scope.translate(base).is_ok() {
         return;
     }
     let name = dotted_name(base).unwrap_or_else(|| "boundary variable".to_string());
-    diagnostics.push(error(
-        declaration,
-        DiagnosticKind::UndeclaredBoundaryVariable { name: name.clone() },
-        format!("boundary variable `{name}` is not declared"),
+    diagnostics.push(anchored(
+        error(
+            declaration,
+            DiagnosticKind::UndeclaredBoundaryVariable { name: name.clone() },
+            format!("boundary variable `{name}` is not declared"),
+        ),
+        base.span,
     ));
 }
 

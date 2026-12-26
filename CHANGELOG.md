@@ -14,6 +14,106 @@ crates**, and **Stages 4–5 (hardware backend for the whole stack and the
 scale/renormalisation runtime) have not been attempted** beyond the slices
 listed below.
 
+## 0.2.1 — 2026-12-25
+
+The second release of the 0.2 series, covering the 234 commits landed since
+0.2.0 (`556bb4c`): the language/checker wave, the expanded GPU runtime,
+MPM plastic-damage and coupling, and the validation wave.
+
+### Language
+
+- `physis-syntax`: material `phase` blocks; string literals with interpolation,
+  raw strings (`r"..."`, `r#"..."#`) and narrow number-before-parentheses
+  implicit multiplication; vector indexing and `%`; pure user-defined
+  expression functions; member and compound assignment; the ASCII integral
+  prefix; explicit `[frame: eulerian|lagrangian]` field attributes; and a
+  source span on every expression.
+- `physis-physir`: typed domain attributes, material/species bindings, and
+  body and population properties; `Reaction<A -> B>` with typed rate laws and
+  `activation_energy`; material `constitutive` equations and per-binding
+  constitutive frames; explicit `eulerian()`/`lagrangian()` conversions;
+  population declarations; and distinct `Angle`, `Strain` and `Stoichiometry`
+  ratio kinds in `physis-core`.
+
+### Checker
+
+- Couple declarations are enforced: the named surface must bound the coupled
+  set, flux-continuity equations must agree in sign, dimension and known
+  constitutive symbols, and a `traction` binding must be a `Vector<Pa>`.
+- Conservation checking rejects density rates balanced only by a source and
+  non-zero boundary terms, and diagnoses named divergences that use different
+  flux symbols. Static exterior identities are proved.
+- Solve horizons, `refine`/`sleep` guards, `timestep` and the `gpu_auto`
+  target are validated; units are checked in untyped declaration positions;
+  field markers select the topological form.
+- Semantic diagnostics carry the offending expression's source span.
+
+### Runtime
+
+- `physis run` puts 2D and 3D `--tiles` brick layouts and 3D `--amr` adaptive
+  bricks on the device (`DsTiledTransportSolver`,
+  `DsTiledTransportSolver3D`, `DsAmrTransport3D`), with split/merge decisions
+  on the host.
+- 3D momentum prediction runs on the device; the 3D coupled path runs
+  momentum prediction, Brinkman penalization, pressure projection and coupled
+  advection–diffusion on the device at 32,768 cells or more.
+- The 3D spatial reaction solver's continuum diffusion step runs on the device
+  at 65,536 cells or more; 2D reaction diffusion puts Michaelis–Menten uptake,
+  wall exchange (permeable and fixed-concentration) and the ledger on the
+  device.
+- The learned surrogate runs in the 3D periodic regime and in the held-body,
+  zero-velocity 3D coupled thermal–flow slice, falling back to the FVM
+  reference outside its regime; the 2D advection regime is reachable from the
+  CLI.
+- `--zoom-runtime` runs the unsteady zoom runtime and `--upscale` covers 3D
+  conduction; `--amr` covers 2D and 3D conduction.
+- A declared constant couple `traction` is integrated on the 2D body, and
+  `vel`/`omega` release a body without `gravity`. Open boundaries are read
+  from the declaration; a well-mixed `population` lowers to a Gillespie
+  birth–death run (`examples/population_growth.phys`).
+- The coupled momentum, thermal and 3D momentum operators advect with the
+  TVD-limited second-order upwind scheme, with the same minmod limiter in the
+  GPU thermal kernel.
+
+### MPM
+
+- The combined J2 plasticity + scalar damage model (`PlasticDamageBody`, one
+  shared dissipation ledger) is implemented and exposed through body
+  properties, as are J2 plasticity and scalar damage separately.
+- Fluid coupling lowers for elastic, plastic, damaging and plastic-damage
+  bodies (`fluid: <material>`); particle resampling and the
+  `examples/soft_block_fluid_3d.phys` clinging/sphere validation are
+  available.
+
+### Validation and guards
+
+- New inflow/outflow channel, cylinder drag, Rayleigh–Bénard (critical and
+  finite-amplitude), de Vahl Davis and conjugate natural convection, 3D
+  Taylor–Green, 3D multigrid Poisson, 3D square-duct, temporal-order, 3D MPM
+  resampling and 3D SSA threshold fixtures, plus refreshed benchmark baselines,
+  a CLI flag matrix and all-example / GPU-vs-CPU harnesses.
+- `docs/claims-audit.md` is refreshed to 262 verified rows with no stale or
+  unguarded changes in the checked subset.
+
+### Behaviour changes
+
+- The workspace test count is **1091** (1057 library/integration + 34
+  doctests; one ignored cylinder refinement), up from 1011 in 0.2.0.
+- Semantic diagnostics now point at the offending expression span instead of
+  only naming the declaration.
+- Conservation and couple checks are stricter: a law balanced only by a
+  source/sink, a non-zero boundary term under `conserves`, an unbounded or
+  mismatched couple surface, or a non-`Vector<Pa>` traction is now rejected.
+- The README's unresolved merge text from the 3D AMR merge is resolved; 3D
+  `--tiles` and 3D `--amr` are both device paths.
+
+### Known limits
+
+The remaining limits are tracked in one place per topic instead of being
+repeated here: the [not-wired table](docs/architecture.md#what-is-not-wired-yet)
+for the library/CLI split and the [runtime limits](docs/language-reference.md#not-yet-implemented)
+for the checked language and `physis run` scope.
+
 ## 0.2.0 — 2026-12-24
 
 The first tagged release, covering the 215 commits landed since the Stage 1

@@ -6,7 +6,8 @@
 //! non-negative integers.
 
 use physis_core::parse_unit;
-use physis_syntax::ast::{Expr, Member, Population};
+use physis_syntax::Span;
+use physis_syntax::ast::{Expr, ExprKind, Member, Population};
 
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -37,14 +38,16 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
     match property(population, "count") {
         Some(expr) => match integer_value(expr) {
             Some(count) if count > 0 => {}
-            Some(_) => diagnostics.push(property_error(
+            Some(_) => diagnostics.push(property_error_at(
                 population,
                 "count",
+                expr.span,
                 "must be a positive integer, e.g. `count: 100`",
             )),
-            None => diagnostics.push(property_error(
+            None => diagnostics.push(property_error_at(
                 population,
                 "count",
+                expr.span,
                 "must be an integer literal, e.g. `count: 100`",
             )),
         },
@@ -63,14 +66,16 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
         has_rate = true;
         match rate_value(expr) {
             Some(value) if value > 0.0 => {}
-            Some(_) => diagnostics.push(property_error(
+            Some(_) => diagnostics.push(property_error_at(
                 population,
                 name,
+                expr.span,
                 "must be a positive rate, e.g. `0.5<1/s>`",
             )),
-            None => diagnostics.push(property_error(
+            None => diagnostics.push(property_error_at(
                 population,
                 name,
+                expr.span,
                 "must be a `1/s` quantity, e.g. `0.5<1/s>`",
             )),
         }
@@ -90,9 +95,10 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
         let minimum = if name == "replicates" { 1 } else { 0 };
         match integer_value(expr) {
             Some(value) if value >= minimum => {}
-            _ => diagnostics.push(property_error(
+            _ => diagnostics.push(property_error_at(
                 population,
                 name,
+                expr.span,
                 format!("must be an integer of at least {minimum}"),
             )),
         }
@@ -103,18 +109,22 @@ pub(crate) fn check_population(world: &World, population: &Population) -> Vec<Ch
 
 fn check_species(world: &World, population: &Population, diagnostics: &mut Vec<CheckDiagnostic>) {
     let named = match property(population, "species") {
-        Some(Expr::Ident(name)) | Some(Expr::String(name)) => Some(name.clone()),
-        Some(_) => {
-            diagnostics.push(error(
-                &population.name,
-                DiagnosticKind::PopulationSpecies { name: None },
-                format!(
-                    "population `{}` has a `species` binding that must be a species name",
-                    population.name
-                ),
-            ));
-            None
-        }
+        Some(expr) => match &expr.kind {
+            ExprKind::Ident(name) | ExprKind::String(name) => Some(name.clone()),
+            _ => {
+                let mut diagnostic = error(
+                    &population.name,
+                    DiagnosticKind::PopulationSpecies { name: None },
+                    format!(
+                        "population `{}` has a `species` binding that must be a species name",
+                        population.name
+                    ),
+                );
+                diagnostic.fill_span(expr.span);
+                diagnostics.push(diagnostic);
+                None
+            }
+        },
         None => population.ty.arg.clone(),
     };
     match named {
@@ -152,30 +162,41 @@ fn property_error(
     property: &str,
     detail: impl Into<String>,
 ) -> CheckDiagnostic {
+    property_error_at(population, property, Span::new(0, 0), detail)
+}
+
+fn property_error_at(
+    population: &Population,
+    property: &str,
+    span: Span,
+    detail: impl Into<String>,
+) -> CheckDiagnostic {
     let detail = detail.into();
-    error(
+    let mut diagnostic = error(
         &population.name,
         DiagnosticKind::PopulationProperty {
             property: property.to_string(),
             detail: detail.clone(),
         },
         format!("`{property}` {detail}"),
-    )
+    );
+    diagnostic.fill_span(span);
+    diagnostic
 }
 
 fn integer_value(expr: &Expr) -> Option<u64> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
         _ => None,
     }
 }
 
 fn rate_value(expr: &Expr) -> Option<f64> {
-    let Expr::Quantity { value, unit } = expr else {
+    let ExprKind::Quantity { value, unit } = &expr.kind else {
         return None;
     };
-    let magnitude = match value.as_ref() {
-        Expr::Number(text) => text.parse::<f64>().ok()?,
+    let magnitude = match &value.kind {
+        ExprKind::Number(text) => text.parse::<f64>().ok()?,
         _ => return None,
     };
     let parsed = parse_unit(&unit.text).ok()?;

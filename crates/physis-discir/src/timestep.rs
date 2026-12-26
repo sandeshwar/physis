@@ -275,6 +275,41 @@ mod tests {
     }
 
     #[test]
+    fn substep_threshold_is_clamped_and_switches_the_local_bucket() {
+        let control = CflControl::new(0.5);
+        assert_eq!(control.substep_threshold, 0.25);
+        assert_eq!(control.with_substep_threshold(0.9).substep_threshold, 0.5);
+        assert_eq!(control.with_substep_threshold(0.1).substep_threshold, 0.1);
+        for invalid in [0.0, -0.2, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                control.with_substep_threshold(invalid).substep_threshold,
+                0.25,
+                "invalid threshold {invalid} must fall back to half the CFL budget"
+            );
+        }
+
+        // A uniform current gives every cell the same CFL (about 0.16 at
+        // dt = 0.01, dx = 1/8), so the threshold alone decides the bucket split.
+        let grid = Grid2D::square(1.0, 8).unwrap();
+        let model =
+            AdvectionDiffusion::uniform(&grid, [1.0, 0.0], 0.0).with_bounds(Bounds::periodic());
+        let mut field = Scalar2D::constant(grid.clone(), Location::Cell, 1.0);
+        field.set_bounds(Bounds::periodic());
+        let dt = 0.01;
+        let cfl = control.local_cfl(&model, dt).max_abs();
+        assert!(cfl > 0.1 && cfl < 0.25, "unexpected CFL {cfl}");
+
+        let coarse = field.advance_local(&model, &control, dt).unwrap();
+        assert_eq!(coarse.fine_cells, 0);
+        assert_eq!(coarse.coarse_cells, grid.cell_count());
+
+        let eager = control.with_substep_threshold(0.1);
+        let fine = field.advance_local(&model, &eager, dt).unwrap();
+        assert_eq!(fine.fine_cells, grid.cell_count());
+        assert_eq!(fine.coarse_cells, 0);
+    }
+
+    #[test]
     fn local_step_conserves_and_stays_stable() {
         let grid = Grid2D::square(1.0, 40).unwrap();
         let mut velocity = crate::field::FaceVector2D::zero(&grid);

@@ -100,3 +100,47 @@ const fn squash(mut x: u64) -> u32 {
     x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF;
     x as u32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Key, decode, encode};
+
+    #[test]
+    fn morton_encoding_round_trips_and_interleaves_bits() {
+        // x occupies the even bits and y the odd bits: (3, 2) -> 0b1101.
+        assert_eq!(encode([0, 0]), 0);
+        assert_eq!(encode([1, 0]), 0b01);
+        assert_eq!(encode([0, 1]), 0b10);
+        assert_eq!(encode([1, 1]), 0b11);
+        assert_eq!(encode([3, 2]), 0b1101);
+
+        // High bits must survive the 32-bit spread/squash masks.
+        for tile in [
+            [0u32, 0u32],
+            [1, 2],
+            [65_535, 65_536],
+            [u32::MAX, 0],
+            [0xAAAA_AAAA, 0x5555_5555],
+            [u32::MAX, u32::MAX],
+        ] {
+            assert_eq!(
+                decode(encode(tile)),
+                tile,
+                "tile {tile:?} did not round-trip"
+            );
+        }
+
+        let key = Key::new(3, [7, 9]);
+        assert_eq!(key.level(), 3);
+        assert_eq!(key.tile(), [7, 9]);
+        assert_eq!(key.morton(), encode([7, 9]));
+    }
+
+    #[test]
+    fn morton_order_keeps_hierarchy_levels_separate() {
+        let fine = Key::new(0, [2, 5]);
+        let coarse = Key::new(1, [2, 5]);
+        assert_ne!(fine, coarse);
+        assert!(fine < coarse);
+    }
+}

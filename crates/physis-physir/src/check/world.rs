@@ -7,7 +7,8 @@ use crate::check::geometry::{DomainBox, box_attribute, coordinate_unit, domain_s
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 use physis_core::{Dimension, parse_unit};
 use physis_syntax::ast::{
-    Body, DomainSet, Expr, Field, Item, Law, Member, Population, Species, Stmt, StringPart, TypeRef,
+    Body, DomainSet, Expr, ExprKind, Field, Item, Law, Member, Population, Species, Stmt,
+    StringPart, TypeRef,
 };
 
 /// The atom counts, charge and molar mass of a chemical species.
@@ -58,6 +59,9 @@ pub(crate) struct World {
     pub(crate) populations: BTreeSet<String>,
     /// Declared laws.
     pub(crate) laws: BTreeSet<String>,
+    /// The law declarations themselves, for cross-checking couples against
+    /// their conservation claims.
+    pub(crate) law_decls: Vec<Law>,
     /// Declared reactions.
     pub(crate) reactions: BTreeSet<String>,
     /// Declared species names, including those without a formula.
@@ -83,6 +87,7 @@ impl World {
             bodies: BTreeSet::new(),
             populations: BTreeSet::new(),
             laws: BTreeSet::new(),
+            law_decls: Vec::new(),
             reactions: BTreeSet::new(),
             declared_species: BTreeSet::new(),
             species: builtin_species(),
@@ -115,6 +120,7 @@ impl World {
                 }
                 Item::Law(law) => {
                     world.laws.insert(law.name.clone());
+                    world.law_decls.push(law.clone());
                 }
                 Item::Reaction(reaction) => {
                     world.reactions.insert(reaction.name.clone());
@@ -339,8 +345,8 @@ fn species_formula(species: &Species) -> Option<BTreeMap<String, i128>> {
         if binding.name != "formula" {
             return None;
         }
-        match &binding.value {
-            Expr::String(text) | Expr::Ident(text) => parse_formula(text),
+        match &binding.value.kind {
+            ExprKind::String(text) | ExprKind::Ident(text) => parse_formula(text),
             _ => None,
         }
     })
@@ -356,13 +362,13 @@ fn species_charge(species: &Species) -> Option<i128> {
 }
 
 fn integer_value(expr: &Expr) -> Option<i128> {
-    match expr {
-        Expr::Number(text) => text.parse().ok(),
-        Expr::Unary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Unary {
             op: physis_syntax::ast::UnaryOp::Neg,
             expr,
         } => integer_value(expr)?.checked_neg(),
-        Expr::Unary {
+        ExprKind::Unary {
             op: physis_syntax::ast::UnaryOp::Pos,
             expr,
         } => integer_value(expr),
@@ -425,43 +431,43 @@ pub(crate) fn expressions_identifiers<'a>(
 }
 
 fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             names.insert(name.clone());
         }
-        Expr::Member { base, .. } => {
+        ExprKind::Member { base, .. } => {
             if let Some(dotted) = dotted_name(expr) {
                 names.insert(dotted);
             }
             collect_identifiers(base, names);
         }
-        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
-        Expr::InterpolatedString(parts) => {
+        ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::GradOp => {}
+        ExprKind::InterpolatedString(parts) => {
             for part in parts {
                 if let StringPart::Expr(expr) = part {
                     collect_identifiers(expr, names);
                 }
             }
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             for item in items {
                 collect_identifiers(item, names);
             }
         }
-        Expr::Quantity { value, .. } => collect_identifiers(value, names),
-        Expr::Unary { expr, .. }
-        | Expr::Grad(expr)
-        | Expr::Divergence(expr)
-        | Expr::Curl(expr)
-        | Expr::MaterialDerivative(expr)
-        | Expr::FrameConversion { expr, .. }
-        | Expr::Abs(expr)
-        | Expr::Where(expr) => collect_identifiers(expr, names),
-        Expr::Binary { lhs, rhs, .. } => {
+        ExprKind::Quantity { value, .. } => collect_identifiers(value, names),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Grad(expr)
+        | ExprKind::Divergence(expr)
+        | ExprKind::Curl(expr)
+        | ExprKind::MaterialDerivative(expr)
+        | ExprKind::FrameConversion { expr, .. }
+        | ExprKind::Abs(expr)
+        | ExprKind::Where(expr) => collect_identifiers(expr, names),
+        ExprKind::Binary { lhs, rhs, .. } => {
             collect_identifiers(lhs, names);
             collect_identifiers(rhs, names);
         }
-        Expr::Call { callee, args } => {
+        ExprKind::Call { callee, args } => {
             collect_identifiers(callee, names);
             for arg in args {
                 match arg {
@@ -474,14 +480,14 @@ fn collect_identifiers(expr: &Expr, names: &mut BTreeSet<String>) {
                 }
             }
         }
-        Expr::Restrict { base, .. } | Expr::Partial { expr: base, .. } => {
+        ExprKind::Restrict { base, .. } | ExprKind::Partial { expr: base, .. } => {
             collect_identifiers(base, names);
         }
-        Expr::Index { base, index } => {
+        ExprKind::Index { base, index } => {
             collect_identifiers(base, names);
             collect_identifiers(index, names);
         }
-        Expr::Integral {
+        ExprKind::Integral {
             integrand, measure, ..
         } => {
             collect_identifiers(integrand, names);
@@ -504,31 +510,31 @@ pub(crate) fn restricted_variables<'a>(
 }
 
 fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
-    if let Expr::Restrict { base, .. } = expr {
+    if let ExprKind::Restrict { base, .. } = &expr.kind {
         found.push(base);
     }
-    match expr {
-        Expr::Tuple(items) => {
+    match &expr.kind {
+        ExprKind::Tuple(items) => {
             for item in items {
                 collect_restricted(item, found);
             }
         }
-        Expr::Quantity { value, .. } => collect_restricted(value, found),
-        Expr::Unary { expr, .. }
-        | Expr::Grad(expr)
-        | Expr::Divergence(expr)
-        | Expr::Curl(expr)
-        | Expr::MaterialDerivative(expr)
-        | Expr::FrameConversion { expr, .. }
-        | Expr::Abs(expr)
-        | Expr::Where(expr)
-        | Expr::Restrict { base: expr, .. }
-        | Expr::Partial { expr, .. } => collect_restricted(expr, found),
-        Expr::Binary { lhs, rhs, .. } => {
+        ExprKind::Quantity { value, .. } => collect_restricted(value, found),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Grad(expr)
+        | ExprKind::Divergence(expr)
+        | ExprKind::Curl(expr)
+        | ExprKind::MaterialDerivative(expr)
+        | ExprKind::FrameConversion { expr, .. }
+        | ExprKind::Abs(expr)
+        | ExprKind::Where(expr)
+        | ExprKind::Restrict { base: expr, .. }
+        | ExprKind::Partial { expr, .. } => collect_restricted(expr, found),
+        ExprKind::Binary { lhs, rhs, .. } => {
             collect_restricted(lhs, found);
             collect_restricted(rhs, found);
         }
-        Expr::Call { callee, args } => {
+        ExprKind::Call { callee, args } => {
             collect_restricted(callee, found);
             for arg in args {
                 match arg {
@@ -541,33 +547,37 @@ fn collect_restricted<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
                 }
             }
         }
-        Expr::Member { base, .. } => collect_restricted(base, found),
-        Expr::Index { base, index } => {
+        ExprKind::Member { base, .. } => collect_restricted(base, found),
+        ExprKind::Index { base, index } => {
             collect_restricted(base, found);
             collect_restricted(index, found);
         }
-        Expr::Integral {
+        ExprKind::Integral {
             integrand, measure, ..
         } => {
             collect_restricted(integrand, found);
             let _ = measure;
         }
-        Expr::InterpolatedString(parts) => {
+        ExprKind::InterpolatedString(parts) => {
             for part in parts {
                 if let StringPart::Expr(expr) = part {
                     collect_restricted(expr, found);
                 }
             }
         }
-        Expr::Ident(_) | Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::GradOp => {}
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::GradOp => {}
     }
 }
 
 /// The final dotted name of a member chain, e.g. `Sphere.T_s`.
 pub(crate) fn dotted_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Ident(name) => Some(name.clone()),
-        Expr::Member { base, name } => Some(format!("{}.{}", dotted_name(base)?, name)),
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Member { base, name } => Some(format!("{}.{}", dotted_name(base)?, name)),
         _ => None,
     }
 }

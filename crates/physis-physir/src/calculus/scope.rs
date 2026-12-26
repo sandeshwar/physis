@@ -7,15 +7,15 @@
 //! checker can translate any law of a file without hand-writing the table.
 //!
 //! Translation never panics: every construct it cannot type becomes a
-//! [`Diagnostic`]. Expressions do not carry spans, so translation diagnostics
-//! fill in the span of the enclosing statement or field declaration.
+//! [`Diagnostic`] anchored at the smallest offending expression; callers fill
+//! the enclosing statement or field declaration when no expression span is set.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use physis_core::{Dimension, Quantity, Rational, Unit, parse_unit};
 use physis_syntax::ast::{
-    Argument, BinOp, Expr, Field, FieldType, Function, Item, Law, Member, Population, Stmt,
-    TypeRef, UnaryOp,
+    Argument, BinOp, Expr, ExprKind, Field, FieldType, Function, Item, Law, Member, Population,
+    Stmt, TypeRef, UnaryOp,
 };
 
 use crate::Diagnostic;
@@ -29,6 +29,14 @@ pub struct Symbol {
     pub name: String,
     /// The declared or inferred type.
     pub statics: Statics,
+}
+
+/// A named member of a material or body that is not a typed literal, kept as
+/// the expression to translate and an optional constitutive frame.
+#[derive(Debug, Clone)]
+struct OwnerMember {
+    value: Expr,
+    frame: Option<Frame>,
 }
 
 /// One balance equation of a law, both sides translated.
@@ -48,10 +56,11 @@ pub struct Equation {
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     symbols: BTreeMap<String, Symbol>,
-    owners: BTreeMap<String, BTreeMap<String, Expr>>,
+    owners: BTreeMap<String, BTreeMap<String, OwnerMember>>,
     aliases: BTreeMap<String, String>,
     functions: BTreeMap<String, Function>,
     disabled_functions: BTreeSet<String>,
+    resolving_members: BTreeSet<String>,
 }
 
 impl Scope {
@@ -134,7 +143,13 @@ impl Scope {
                                 );
                             }
                             Member::Property(binding) => {
-                                members.insert(binding.name.clone(), binding.value.clone());
+                                members.insert(
+                                    binding.name.clone(),
+                                    OwnerMember {
+                                        value: binding.value.clone(),
+                                        frame: None,
+                                    },
+                                );
                             }
                         }
                     }
@@ -149,8 +164,15 @@ impl Scope {
                 Item::Material(material) => {
                     let mut members = BTreeMap::new();
                     for binding in &material.entries {
-                        members.insert(binding.name.clone(), binding.value.clone());
-                        if let Some(statics) = literal_statics(&binding.value) {
+                        let frame = binding.frame.map(Frame::from);
+                        members.insert(
+                            binding.name.clone(),
+                            OwnerMember {
+                                value: binding.value.clone(),
+                                frame,
+                            },
+                        );
+                        if let Some(statics) = literal_statics(&binding.value, frame) {
                             let qualified = format!("{}.{}", material.name, binding.name);
                             self.symbols.insert(
                                 qualified.clone(),
@@ -165,8 +187,15 @@ impl Scope {
                     for phase in &material.phases {
                         let mut phase_members = BTreeMap::new();
                         for binding in &phase.entries {
-                            phase_members.insert(binding.name.clone(), binding.value.clone());
-                            if let Some(statics) = literal_statics(&binding.value) {
+                            let frame = binding.frame.map(Frame::from);
+                            phase_members.insert(
+                                binding.name.clone(),
+                                OwnerMember {
+                                    value: binding.value.clone(),
+                                    frame,
+                                },
+                            );
+                            if let Some(statics) = literal_statics(&binding.value, frame) {
                                 let qualified =
                                     format!("{}.{}.{}", material.name, phase.name, binding.name);
                                 self.symbols.insert(
@@ -229,7 +258,13 @@ impl Scope {
                     self.declare_field(Some(&population.name), field, frame, diagnostics);
                 }
                 Member::Property(binding) => {
-                    members.insert(binding.name.clone(), binding.value.clone());
+                    members.insert(
+                        binding.name.clone(),
+                        OwnerMember {
+                            value: binding.value.clone(),
+                            frame: None,
+                        },
+                    );
                 }
             }
         }
@@ -292,37 +327,50 @@ impl Scope {
 
     /// Translates a single expression.
     pub fn translate(&self, expr: &Expr) -> Result<Term, Diagnostic> {
-        match expr {
-            Expr::Ident(name) => self.symbol_term(name),
-            Expr::Number(text) => Ok(Term::number(parse_number(text)?)),
-            Expr::Bool(_) => Err(diagnostic("a boolean has no physical dimension")),
-            Expr::String(_) => Err(diagnostic("a string literal is not a term")),
-            Expr::InterpolatedString(_) => Err(diagnostic("an interpolated string is not a term")),
-            Expr::Tuple(items) => Ok(Term::vector(
+        self.translate_node(expr).map_err(|mut found| {
+            if found.span.start == found.span.end {
+                found.span = expr.span;
+            }
+            found
+        })
+    }
+
+    fn translate_node(&self, expr: &Expr) -> Result<Term, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.symbol_term(name),
+            ExprKind::Number(text) => Ok(Term::number(parse_number(text)?)),
+            ExprKind::Bool(_) => Err(diagnostic("a boolean has no physical dimension")),
+            ExprKind::String(_) => Err(diagnostic("a string literal is not a term")),
+            ExprKind::InterpolatedString(_) => {
+                Err(diagnostic("an interpolated string is not a term"))
+            }
+            ExprKind::Tuple(items) => Ok(Term::vector(
                 numeric_components(items)?,
                 Unit::dimensionless(),
             )),
-            Expr::Quantity { value, unit } => self.translate_quantity(value, unit),
-            Expr::Unary { op, expr } => match op {
+            ExprKind::Quantity { value, unit } => self.translate_quantity(value, unit),
+            ExprKind::Unary { op, expr } => match op {
                 UnaryOp::Neg => Ok(self.translate(expr)?.neg()),
                 UnaryOp::Pos => self.translate(expr),
                 UnaryOp::Not => Err(diagnostic("`!` does not apply to a physical term")),
             },
-            Expr::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs),
-            Expr::Call { callee, args } => self.translate_call(callee, args),
-            Expr::Member { base, name } => self.translate_member(base, name),
-            Expr::Index { base, index } => self.translate_index(base, index),
-            Expr::Restrict { base, surface } => Ok(self.translate(base)?.restrict(surface.clone())),
-            Expr::Grad(inner) => self.translate(inner)?.grad(),
-            Expr::GradOp => Ok(Term::grad_op()),
-            Expr::Divergence(inner) => self.translate(inner)?.divergence(),
-            Expr::Curl(inner) => self.translate(inner)?.curl(),
-            Expr::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
-            Expr::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
-            Expr::FrameConversion { target, expr } => {
+            ExprKind::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs),
+            ExprKind::Call { callee, args } => self.translate_call(callee, args),
+            ExprKind::Member { base, name } => self.translate_member(base, name),
+            ExprKind::Index { base, index } => self.translate_index(base, index),
+            ExprKind::Restrict { base, surface } => {
+                Ok(self.translate(base)?.restrict(surface.clone()))
+            }
+            ExprKind::Grad(inner) => self.translate(inner)?.grad(),
+            ExprKind::GradOp => Ok(Term::grad_op()),
+            ExprKind::Divergence(inner) => self.translate(inner)?.divergence(),
+            ExprKind::Curl(inner) => self.translate(inner)?.curl(),
+            ExprKind::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
+            ExprKind::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
+            ExprKind::FrameConversion { target, expr } => {
                 Ok(self.translate(expr)?.convert_frame(Frame::from(*target)))
             }
-            Expr::Integral {
+            ExprKind::Integral {
                 surface,
                 integrand,
                 measure,
@@ -330,8 +378,8 @@ impl Scope {
                 let integrand = self.translate(integrand)?;
                 Ok(Term::integral(surface.clone(), integrand, measure.clone()))
             }
-            Expr::Abs(inner) => Ok(self.translate(inner)?.magnitude()),
-            Expr::Where(_) => Err(diagnostic("a `where` guard has no physical value")),
+            ExprKind::Abs(inner) => Ok(self.translate(inner)?.magnitude()),
+            ExprKind::Where(_) => Err(diagnostic("a `where` guard has no physical value")),
         }
     }
 
@@ -410,9 +458,9 @@ impl Scope {
     ) -> Result<Term, Diagnostic> {
         let unit = parse_unit(&unit.text)
             .map_err(|error| diagnostic(format!("unknown unit `{}`: {error}", unit.text)))?;
-        match value {
-            Expr::Number(text) => Ok(Term::constant(Quantity::new(parse_number(text)?, unit))),
-            Expr::Tuple(items) => Ok(Term::vector(numeric_components(items)?, unit)),
+        match &value.kind {
+            ExprKind::Number(text) => Ok(Term::constant(Quantity::new(parse_number(text)?, unit))),
+            ExprKind::Tuple(items) => Ok(Term::vector(numeric_components(items)?, unit)),
             _ => Err(diagnostic(
                 "a unit literal can only scale a number or a tuple of numbers",
             )),
@@ -421,7 +469,7 @@ impl Scope {
 
     fn translate_binary(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Term, Diagnostic> {
         if let BinOp::Pow = op
-            && let Expr::Ident(word) = rhs
+            && let ExprKind::Ident(word) = &rhs.kind
             && word == "T"
         {
             return self.translate(lhs)?.transpose();
@@ -448,7 +496,7 @@ impl Scope {
     }
 
     fn translate_call(&self, callee: &Expr, args: &[Argument]) -> Result<Term, Diagnostic> {
-        let Expr::Ident(name) = callee else {
+        let ExprKind::Ident(name) = &callee.kind else {
             return Err(diagnostic("only named functions can be applied to terms"));
         };
         let mut positional = Vec::with_capacity(args.len());
@@ -557,7 +605,23 @@ impl Scope {
         }
         match self.owners.get(&owner) {
             Some(members) => match members.get(name) {
-                Some(value) => self.translate(value),
+                Some(member) => {
+                    if self.resolving_members.contains(&qualified) {
+                        return Err(diagnostic(format!(
+                            "recursive member reference to `{qualified}` is not supported"
+                        )));
+                    }
+                    let mut scope = self.clone();
+                    scope.resolving_members.insert(qualified.clone());
+                    let term = scope.translate(&member.value)?;
+                    Ok(match member.frame {
+                        Some(frame) => Term::symbol(
+                            qualified,
+                            Statics::new(term.dimension(), term.form(), Some(frame)),
+                        ),
+                        None => term,
+                    })
+                }
                 None => Err(diagnostic(format!("`{owner}` has no member `{name}`"))),
             },
             None => Err(diagnostic(format!(
@@ -627,19 +691,20 @@ fn half() -> Rational {
 /// The type of a material constant written as a literal.
 ///
 /// Material parameters stay symbolic (so `∇·(m.k * ∇T)` keeps its shape) but
-/// carry the dimension their literal declares.
-fn literal_statics(expr: &Expr) -> Option<Statics> {
-    match expr {
-        Expr::Number(_) => Some(Statics::new(Dimension::dimensionless(), Form::Point, None)),
-        Expr::Tuple(_) => Some(Statics::new(Dimension::dimensionless(), Form::Edge, None)),
-        Expr::Quantity { value, unit } => {
+/// carry the dimension their literal declares and any frame the binding
+/// declares.
+fn literal_statics(expr: &Expr, frame: Option<Frame>) -> Option<Statics> {
+    match &expr.kind {
+        ExprKind::Number(_) => Some(Statics::new(Dimension::dimensionless(), Form::Point, frame)),
+        ExprKind::Tuple(_) => Some(Statics::new(Dimension::dimensionless(), Form::Edge, frame)),
+        ExprKind::Quantity { value, unit } => {
             let unit = parse_unit(&unit.text).ok()?;
-            let form = match value.as_ref() {
-                Expr::Tuple(_) => Form::Edge,
-                Expr::Number(_) => Form::Point,
+            let form = match &value.kind {
+                ExprKind::Tuple(_) => Form::Edge,
+                ExprKind::Number(_) => Form::Point,
                 _ => return None,
             };
-            Some(Statics::new(*unit.dimension(), form, None))
+            Some(Statics::new(*unit.dimension(), form, frame))
         }
         _ => None,
     }
@@ -654,11 +719,11 @@ fn parse_number(text: &str) -> Result<f64, Diagnostic> {
 /// `+`). The language has no integer type, so this is the only statically
 /// known integer index.
 fn is_integer_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Number(text) => text
+    match &expr.kind {
+        ExprKind::Number(text) => text
             .parse::<f64>()
             .is_ok_and(|value| value.is_finite() && value.fract() == 0.0),
-        Expr::Unary {
+        ExprKind::Unary {
             op: UnaryOp::Neg | UnaryOp::Pos,
             expr,
         } => is_integer_literal(expr),
@@ -669,13 +734,13 @@ fn is_integer_literal(expr: &Expr) -> bool {
 fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
     items
         .iter()
-        .map(|item| match item {
-            Expr::Number(text) => parse_number(text),
-            Expr::Unary {
+        .map(|item| match &item.kind {
+            ExprKind::Number(text) => parse_number(text),
+            ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr,
-            } => match expr.as_ref() {
-                Expr::Number(text) => Ok(-parse_number(text)?),
+            } => match &expr.kind {
+                ExprKind::Number(text) => Ok(-parse_number(text)?),
                 _ => Err(diagnostic(
                     "a vector literal may only contain numeric components",
                 )),
@@ -688,17 +753,17 @@ fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
 }
 
 fn rational_exponent(expr: &Expr) -> Option<Rational> {
-    match expr {
-        Expr::Number(text) => text.parse::<i64>().ok().and_then(|n| Rational::new(n, 1)),
-        Expr::Binary {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse::<i64>().ok().and_then(|n| Rational::new(n, 1)),
+        ExprKind::Binary {
             op: BinOp::Div,
             lhs,
             rhs,
         } => {
-            let Expr::Number(numerator) = lhs.as_ref() else {
+            let ExprKind::Number(numerator) = &lhs.kind else {
                 return None;
             };
-            let Expr::Number(denominator) = rhs.as_ref() else {
+            let ExprKind::Number(denominator) = &rhs.kind else {
                 return None;
             };
             let numerator = numerator.parse::<i64>().ok()?;
@@ -710,9 +775,9 @@ fn rational_exponent(expr: &Expr) -> Option<Rational> {
 }
 
 fn dotted_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Ident(name) => Some(name.clone()),
-        Expr::Member { base, name } => Some(format!("{}.{}", dotted_name(base)?, name)),
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Member { base, name } => Some(format!("{}.{}", dotted_name(base)?, name)),
         _ => None,
     }
 }
@@ -817,12 +882,17 @@ fn binop_name(op: BinOp) -> &'static str {
 mod tests {
     use super::{Scope, statics_from_type_ref};
     use physis_core::parse_unit;
-    use physis_syntax::ast::{BinOp, Expr, TypeRef};
+    use physis_syntax::Span;
+    use physis_syntax::ast::{BinOp, Expr, ExprKind, TypeRef};
     use physis_syntax::{ast::Dimension, parse};
 
     fn scope() -> Scope {
         let items = parse("field T : Scalar<K> @Cell over Tank = 293.15<K>").unwrap();
         Scope::from_items(&items)
+    }
+
+    fn expr(kind: ExprKind) -> Expr {
+        Expr::new(kind, Span::new(0, 0))
     }
 
     #[test]
@@ -838,22 +908,22 @@ mod tests {
 
     #[test]
     fn undimensioned_calls_are_diagnostics() {
-        let call = Expr::Call {
-            callee: Box::new(Expr::Ident("mystery".to_string())),
+        let call = expr(ExprKind::Call {
+            callee: Box::new(expr(ExprKind::Ident("mystery".to_string()))),
             args: vec![],
-        };
+        });
         let error = scope().translate(&call).expect_err("unknown function");
         assert!(error.message.contains("mystery"));
     }
 
     #[test]
     fn comparisons_are_not_terms() {
-        let expr = Expr::Binary {
+        let comparison = expr(ExprKind::Binary {
             op: BinOp::Lt,
-            lhs: Box::new(Expr::Ident("T".to_string())),
-            rhs: Box::new(Expr::Number("1".to_string())),
-        };
-        let error = scope().translate(&expr).expect_err("comparison");
+            lhs: Box::new(expr(ExprKind::Ident("T".to_string()))),
+            rhs: Box::new(expr(ExprKind::Number("1".to_string()))),
+        });
+        let error = scope().translate(&comparison).expect_err("comparison");
         assert!(error.message.contains('<'));
     }
 
@@ -870,10 +940,10 @@ mod tests {
 
     #[test]
     fn quantities_require_a_numeric_value() {
-        let expr = Expr::Quantity {
-            value: Box::new(Expr::Ident("T".to_string())),
+        let quantity = expr(ExprKind::Quantity {
+            value: Box::new(expr(ExprKind::Ident("T".to_string()))),
             unit: Dimension::new("K"),
-        };
-        assert!(scope().translate(&expr).is_err());
+        });
+        assert!(scope().translate(&quantity).is_err());
     }
 }

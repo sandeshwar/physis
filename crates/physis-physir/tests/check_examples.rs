@@ -77,6 +77,30 @@ population Colony : Agents<O2> over Tank {
 }
 
 #[test]
+fn raw_string_labels_check_clean() {
+    let source = r##"
+domain Tank : Volume3D<m>
+species H2O in Tank {
+    formula: r"H2O",
+    label: r#"water "sample" \{T\}"#
+}
+"##;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
+fn implicit_multiplication_checks_clean() {
+    let source = r#"
+domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank
+law Scaled over Tank { 2(3<m>) == 6<m>, 2(T) == 2 * T }
+"#;
+    assert_eq!(check(&items(source)), Vec::new());
+    assert_eq!(diagnose(&items(source)), Vec::new());
+}
+
+#[test]
 fn every_example_program_checks_clean() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<_> = std::fs::read_dir(&directory)

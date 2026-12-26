@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use physis_discir::amr::AmrDomain;
 use physis_discir::amr3d::AmrDomain3D;
 use physis_discir::flow::{
     FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
@@ -20,14 +21,14 @@ use physis_discir::{
     Region3D, Scalar2D, Scalar3D, TimeScheme,
 };
 use physis_gpu::{
-    AmrBrick3D, CoupledModel, CoupledModel3D, Device, DsAmrTransport3D, DsTiledTransportSolver,
-    DsTiledTransportSolver3D, DsTransportSolver, DsTransportSolver3D, Grid as GpuGrid,
-    Grid3D as GpuGrid3D, MomentumAdvection3D, MomentumBc, MomentumBounds, MomentumBounds3D,
-    MomentumBrinkman, MomentumBrinkman3D, MomentumBuoyancy, MomentumBuoyancy3D, MomentumConfig,
-    MomentumConfig3D, MomentumInflowProfile, MomentumPredictor, MomentumPredictor3D,
-    PressureProjection, PressureProjection3D, ProjectionBounds, ProjectionBounds3D,
-    ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver, SpatialDiffusion3D,
-    StaggeredVelocity3D, TransportModel, TransportModel3D,
+    AmrBrick2D, AmrBrick3D, CoupledModel, CoupledModel3D, Device, DsAmrTransport2D,
+    DsAmrTransport3D, DsTiledTransportSolver, DsTiledTransportSolver3D, DsTransportSolver,
+    DsTransportSolver3D, Grid as GpuGrid, Grid3D as GpuGrid3D, MomentumAdvection3D, MomentumBc,
+    MomentumBounds, MomentumBounds3D, MomentumBrinkman, MomentumBrinkman3D, MomentumBuoyancy,
+    MomentumBuoyancy3D, MomentumConfig, MomentumConfig3D, MomentumInflowProfile, MomentumPredictor,
+    MomentumPredictor3D, PressureProjection, PressureProjection3D, ProjectionBounds,
+    ProjectionBounds3D, ProjectionConfig, ProjectionConfig3D, ReactionModel, ReactionSolver,
+    SpatialDiffusion3D, StaggeredVelocity3D, TransportModel, TransportModel3D,
 };
 use physis_reaction::spatial3d::{EdgeDiffuser, EdgeDiffusion, SpatialError3};
 
@@ -36,9 +37,9 @@ use crate::lower::{
     Thermal3DConfig, ThermalConfig,
 };
 use crate::simulate::{
-    Amr3dOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow,
-    Outcome, SpatialEngine, Tiled3dGpuOutcome, TiledGpuOutcome, amr3d_setup, clamp_coupled_dt3d,
-    conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
+    Amr3dOutcome, AmrOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink,
+    HostFlow, Outcome, SpatialEngine, Tiled3dGpuOutcome, TiledGpuOutcome, amr_setup, amr3d_setup,
+    clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -639,6 +640,84 @@ pub fn execute_tiled3d(
         sphere_mean,
         water_mean,
         elapsed: Duration::ZERO,
+    })
+}
+
+/// Advances the 2D adaptive conduction configuration on the device by at most
+/// `step_cap` coarse intervals, matching `simulate::execute_amr`.
+///
+/// The host keeps the quadtree and every split/merge decision (`adapt`), and
+/// hands each interval's brick layout to [`DsAmrTransport2D`]. The device runs
+/// the same level-by-level upwind sweep (and the same `dt / 2^level`
+/// subcycling) as the CPU patch, then the host reads the brick values and the
+/// coarse–fine register back before the next adaptation.
+///
+/// # Errors
+///
+/// Returns a message when the setup rejects the run, or a device setup, step
+/// or readback fails.
+pub fn execute_amr(
+    config: &ThermalConfig,
+    max_level: u8,
+    step_cap: Option<u32>,
+    device: &Device,
+) -> Result<AmrOutcome, String> {
+    let setup = amr_setup(config, max_level, step_cap)?;
+    let temperature = &config.temperature;
+    let initial = |x: f64, y: f64| {
+        let i = x.floor() as isize;
+        let j = y.floor() as isize;
+        temperature.value(i, j)
+    };
+    let mut domain = AmrDomain::adaptive(setup.amr_config, initial)
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+    let report = domain.run_with(setup.intervals, |patch, dt, velocity| {
+        let keys: Vec<_> = patch.keys().into_iter().collect();
+        let mut payload: Vec<(u8, [u32; 2], Vec<f64>)> = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if let Some(brick) = patch.brick(*key) {
+                payload.push((brick.level(), brick.tile(), brick.values().to_vec()));
+            }
+        }
+        let views: Vec<AmrBrick2D<'_>> = payload
+            .iter()
+            .map(|(level, tile, values)| AmrBrick2D {
+                level: *level,
+                tile: *tile,
+                values: values.as_slice(),
+            })
+            .collect();
+        let registers = patch.register_entries();
+        let mut stepper = DsAmrTransport2D::new(device, patch.max_level(), &views, &registers)
+            .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
+        stepper
+            .advance(velocity, dt)
+            .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
+        let updated = stepper
+            .read_bricks()
+            .map_err(|error| format!("GPU adaptive readback failed: {error}"))?;
+        for (key, values) in keys.iter().zip(updated) {
+            if let Some(brick) = patch.brick_mut(*key) {
+                brick.values_mut().copy_from_slice(&values);
+            }
+        }
+        patch.replace_registers(&stepper.take_registers());
+        patch.add_register_traffic(stepper.register_traffic());
+        Ok(())
+    })?;
+    Ok(AmrOutcome {
+        report,
+        simulated_seconds: setup.intervals as f64 * setup.coarse_dt,
+        elapsed: Duration::ZERO,
+        bricks_xy: [setup.bricks[0] as usize, setup.bricks[1] as usize],
+        max_level,
+        coarse_dt: setup.coarse_dt,
+        diffusivity: setup.diffusivity,
+        capacity: setup.capacity,
+        backend: format!(
+            "gpu ({}) (amr)",
+            device.info().backend.to_string().to_lowercase()
+        ),
     })
 }
 

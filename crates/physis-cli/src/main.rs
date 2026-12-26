@@ -31,11 +31,18 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Command {
     /// Type-check a Physis module
-    Check { file: PathBuf },
+    Check {
+        /// Path to the Physis module to check
+        file: PathBuf,
+    },
     /// Reformat a Physis module
-    Fmt { file: PathBuf },
+    Fmt {
+        /// Path to the Physis module to reformat
+        file: PathBuf,
+    },
     /// Run the simulation described by a Physis module
     Run {
+        /// Path to the Physis module to run
         file: PathBuf,
         /// Stop after this many time steps instead of running the horizon
         #[arg(long)]
@@ -138,6 +145,15 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let spatial_flag = if *spatial_tau {
+                Some("--spatial-tau")
+            } else if *spatial_exact {
+                Some("--spatial-exact")
+            } else if *spatial {
+                Some("--spatial")
+            } else {
+                None
+            };
             run(
                 file,
                 RunOptions {
@@ -151,7 +167,7 @@ fn main() -> ExitCode {
                     zoom_threshold: *zoom_threshold,
                     zoom_runtime: *zoom_runtime,
                     mpm: *mpm,
-                    spatial: *spatial || *spatial_exact || *spatial_tau,
+                    spatial: spatial_flag,
                     spatial_engine: if *spatial_tau {
                         simulate::SpatialEngine::Tau
                     } else {
@@ -182,7 +198,7 @@ struct RunOptions {
     zoom_threshold: Option<f64>,
     zoom_runtime: bool,
     mpm: bool,
-    spatial: bool,
+    spatial: Option<&'static str>,
     spatial_engine: simulate::SpatialEngine,
     export: export::ExportOptions,
 }
@@ -245,15 +261,10 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             return 2;
         }
     };
-    for note in config.notes() {
-        eprintln!("note: {note}");
-    }
 
-    if spatial && !matches!(config, lower::Config::ReactionSpatial3D(_)) {
-        let selector = match spatial_engine {
-            simulate::SpatialEngine::Exact => "--spatial",
-            simulate::SpatialEngine::Tau => "--spatial-tau",
-        };
+    if let Some(selector) = spatial
+        && !matches!(config, lower::Config::ReactionSpatial3D(_))
+    {
         eprintln!(
             "error: {selector} only supports the 3D spatial reaction solver; this module lowers to {}",
             config_kind(&config)
@@ -269,11 +280,14 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         eprintln!("error: export flags are not supported with --tiles or --amr");
         return 2;
     }
+    if upscale.is_some() && export.requested() {
+        eprintln!("error: export flags are not supported with --upscale");
+        return 2;
+    }
+    for note in config.notes() {
+        eprintln!("note: {note}");
+    }
     if let Some(ratio) = upscale {
-        if export.requested() {
-            eprintln!("error: export flags are not supported with --upscale");
-            return 2;
-        }
         if zoom_runtime {
             return run_zoom_runtime(&config, ratio, zoom_threshold, steps, json, backend);
         }
@@ -750,9 +764,9 @@ fn run_tiled(
 ///
 /// Like `--tiles`, the adaptive driver carries the 2D and 3D conduction
 /// thermal models; every other lowering (coupled flow, reaction) is rejected
-/// with exit code 2 instead of being silently stepped on the dense grid. A 3D
-/// run with `--backend gpu` steps its bricks on the device while the split and
-/// merge decisions stay on the host; the 2D adaptive schedule remains CPU-only.
+/// with exit code 2 instead of being silently stepped on the dense grid. A 2D
+/// or 3D run with `--backend gpu` steps its bricks on the device while the
+/// split and merge decisions stay on the host.
 fn run_amr(
     config: &lower::Config,
     max_level: u8,
@@ -763,16 +777,47 @@ fn run_amr(
 ) -> u8 {
     match config {
         lower::Config::Thermal(thermal) => {
-            if backend == BackendRequest::Gpu {
-                eprintln!(
-                    "note: the 2D adaptive schedule steps on the CPU; \
-                     the device adaptive solver covers the 3D path"
-                );
-            }
             if thermal.surrogate.is_some() {
                 eprintln!(
                     "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
                 );
+            }
+            if backend == BackendRequest::Gpu {
+                let device = match backend::resolve(BackendRequest::Gpu, physis_gpu::Device::new) {
+                    Ok(Resolution::Gpu(device)) => device,
+                    Ok(Resolution::Cpu { .. }) => {
+                        unreachable!("an explicit GPU request cannot resolve to the CPU")
+                    }
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                };
+                eprintln!(
+                    "note: the 2D adaptive bricks step on the device \
+                     (per-level upwind sweep in double-single); split and merge \
+                     decisions stay on the host"
+                );
+                let mut outcome = match gpu::execute_amr(thermal, max_level, steps, &device) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return 2;
+                    }
+                };
+                outcome.elapsed = started.elapsed();
+                if json {
+                    print!("{}", simulate::amr_to_json(&outcome, thermal));
+                } else {
+                    println!(
+                        "{}",
+                        simulate::AmrReport {
+                            outcome: &outcome,
+                            config: thermal,
+                        }
+                    );
+                }
+                return 0;
             }
             let mut outcome = match simulate::execute_amr(thermal, max_level, steps) {
                 Ok(outcome) => outcome,

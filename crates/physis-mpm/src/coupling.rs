@@ -77,6 +77,9 @@ use crate::grid::Walls;
 use crate::mat3::norm;
 use crate::material::NeoHookean;
 use crate::particle::Particle;
+use crate::plastic_damage::{
+    PlasticDamage, PlasticDamageBody, PlasticDamageConfig, PlasticDamageReport,
+};
 use crate::plasticity::{J2Plasticity, PlasticBody, PlasticConfig, PlasticReport, PlasticityError};
 use crate::solver::{Mpm, MpmConfig, StepError, StepReport};
 use crate::sum::Kahan;
@@ -264,12 +267,13 @@ mod sealed {
 impl sealed::Sealed for Mpm {}
 impl sealed::Sealed for PlasticBody {}
 impl sealed::Sealed for FractureBody {}
+impl sealed::Sealed for PlasticDamageBody {}
 
-/// The body-side surface the exchange needs, shared by the elastic, plastic
-/// and damaging MPM solvers.
+/// The body-side surface the exchange needs, shared by the elastic, plastic,
+/// damaging and plastic-damage MPM solvers.
 ///
-/// This trait is sealed: it is implemented by [`Mpm`], [`PlasticBody`] and
-/// [`FractureBody`] only.
+/// This trait is sealed: it is implemented by [`Mpm`], [`PlasticBody`],
+/// [`FractureBody`] and [`PlasticDamageBody`] only.
 pub trait CoupledBody: sealed::Sealed + Clone + fmt::Debug + PartialEq {
     /// The per-step report type of the body.
     type Report: Clone + Copy + fmt::Debug + PartialEq;
@@ -352,6 +356,31 @@ impl CoupledBody for FractureBody {
 
     fn step(&mut self) -> Result<Self::Report, CouplingError> {
         FractureBody::step(self).map_err(CouplingError::Damage)
+    }
+
+    fn total_energy(&self) -> f64 {
+        let [kinetic, elastic, gravitational, _] = self.energies();
+        kinetic + elastic + gravitational
+    }
+}
+
+impl CoupledBody for PlasticDamageBody {
+    type Report = PlasticDamageReport;
+
+    fn body_particles(&self) -> &[Particle] {
+        self.particles()
+    }
+
+    fn body_particles_mut(&mut self) -> &mut [Particle] {
+        self.particles_mut()
+    }
+
+    fn prime(&mut self) -> Result<(), CouplingError> {
+        PlasticDamageBody::prime(self).map_err(CouplingError::Plastic)
+    }
+
+    fn step(&mut self) -> Result<Self::Report, CouplingError> {
+        PlasticDamageBody::step(self).map_err(CouplingError::Plastic)
     }
 
     fn total_energy(&self) -> f64 {
@@ -573,6 +602,48 @@ impl Coupling<FractureBody> {
 
     /// The damaging body.
     pub fn damage_body(&self) -> &FractureBody {
+        &self.body
+    }
+}
+
+impl Coupling<PlasticDamageBody> {
+    /// Assembles a combined plastic-damage body on `geometry` and a flow on the
+    /// same lattice.
+    ///
+    /// The body runs with zero gravity, APIC transfer and open walls: the
+    /// coupling supplies the reduced gravity itself so buoyancy enters exactly
+    /// once, as for the other bodies.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid step or radius, a body with non-positive density, and
+    /// a fluid configuration the flow solver refuses.
+    pub fn plastic_damage(
+        geometry: Grid3D,
+        material: PlasticDamage,
+        particles: Vec<Particle>,
+        mut config: PlasticDamageConfig,
+        coupling: CouplingConfig,
+    ) -> Result<Self, CouplingError> {
+        let (effective_gravity, drag_coefficient, relaxation_time) =
+            coupling_setup(&particles, &coupling)?;
+        config.gravity = [0.0; 3];
+        config.scheme = TransferScheme::Apic;
+        config.walls = Walls::open();
+        let body = PlasticDamageBody::new(geometry.clone(), material, particles, config);
+        let flow = Flow3D::new(geometry, coupling.fluid)?;
+        Ok(Self::assemble(
+            body,
+            flow,
+            coupling,
+            effective_gravity,
+            drag_coefficient,
+            relaxation_time,
+        ))
+    }
+
+    /// The combined plastic-damage body.
+    pub fn plastic_damage_body(&self) -> &PlasticDamageBody {
         &self.body
     }
 }

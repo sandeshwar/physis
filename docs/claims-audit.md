@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 262 | 0 | 17 | 28 | 307 |
+| 266 | 0 | 17 | 28 | 311 |
 
 ## README.md
 
@@ -52,7 +52,7 @@ claims pinned by the docs-snippet tests.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `1011` | `cargo test --workspace -- --list` lists 1012 tests (977 library/integration + 34 doctests; one ignored cylinder refinement → 1011 passed) | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `1103` | `cargo test --workspace -- --list` lists 1104 tests (1069 library/integration + 34 doctests; one ignored cylinder refinement → 1103 passed) | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -67,7 +67,7 @@ claims pinned by the docs-snippet tests.
 | R30 | Reaction GPU vs CPU at 256²: ≈111× faster in this run (8.8 s against 977 s, release; CPU under concurrent load, earlier clean 655 s baseline ≈74×) | `111` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | R31 | Reaction GPU agreement with CPU at 256² (mean O₂, depth, supplied, consumed) | `2.6e-8` | same `--grid 256` runs in `--json`: mean O₂ 1.56e-8, depth 7.24e-9, consumed 2.61e-8, supplied 4.34e-9; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` bounds the forced-device example at 1e-6 | verified |
 | R32 | 3D conduction GPU path: `backend: gpu (metal)`, sphere 598.3089873403524 K, water 293.15009736380557 K, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement at sphere mean | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu` prints these lines; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
-| R33 | 3D GPU speed at 96³: 0.093 s GPU against 0.300 s CPU (3.2×) | `0.093` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
+| R33 | 3D GPU speed at 96³: 0.089 s GPU against 0.301 s CPU (3.4×); 48³ is dispatch-bound at 0.038 s GPU against 0.021 s CPU | `0.089` | `physis run examples/hot_sphere_3d.phys --grid 96/48 --backend gpu/cpu` (release); timing-dependent | excluded |
 | R34 | `physis check` tissue_oxygen_3d reports ok items | `9` | `physis check examples/tissue_oxygen_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R35 | 3D tissue grid | `16` | `physis run examples/tissue_oxygen_3d.phys --backend cpu` prints `grid: 16 x 8 x 8 cells`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R36 | 3D tissue steps | `202` | same run; same test | verified |
@@ -90,6 +90,10 @@ claims pinned by the docs-snippet tests.
 | R53 | MPM fluid-coupled soft-block terminal velocity (m/s) | `0.0043237826568003936` | same run and test | verified |
 | R54 | MPM fluid-coupled soft-block Schiller–Naumann error (%) | `0.08438762003685638` | same run and test | verified |
 | R55 | MPM fluid-coupled soft-block relative mass drift | `1.6176895428196529e-15` | same run and test | verified |
+| R56 | `physis check` thermal_phases_2d reports ok items | `12` | `physis check examples/thermal_phases_2d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
+| R57 | language-feature conduction steps | `3` | `physis run examples/thermal_phases_2d.phys --backend cpu`; `docs_snippets.rs::phases_conduction_run_matches_docs` | verified |
+| R58 | language-feature conduction final sphere mean (K) | `598.1600054702662` | same run and test | verified |
+| R59 | language-feature conduction final water mean (K) | `293.15539664715544` | same run and test | verified |
 
 ## docs/benchmarks.md
 
@@ -101,7 +105,7 @@ claims pinned by the docs-snippet tests.
 | B04 | `tissue_oxygen_drift` baseline | `2.764e-16` | `xtask bench`; current `2.76395857387148e-16` | verified |
 | B05 | `mpm_wave_speed_error` baseline | `-1.373e-3` | `xtask bench` and `physis-mpm` `wave_speed` test | verified |
 | B06 | `ssa_diffusion_length` baseline | `3.0029` | `xtask bench` (3.002936) and `physis-reaction` `spatial` test (3.003) | verified |
-| B07 | `gpu_f32_throughput` baseline | `7.421e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
+| B07 | `gpu_f32_throughput` baseline | `7.791e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
 | B08 | Order band ±0.2 absolute | `0.2` | `xtask/src/main.rs` `ORDER_BAND`; `xtask bench --check` | verified |
 | B09 | Drift band 10× baseline with floor 1e-12 | `1e-12` | `xtask/src/main.rs` `DRIFT_FACTOR`, `DRIFT_FLOOR` | verified |
 | B10 | GPU throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND` | verified |
@@ -117,6 +121,8 @@ claims pinned by the docs-snippet tests.
 | B20 | `mms_coupled_velocity_order` baseline | `1.9074` | `cargo run -p xtask -- bench`; `physis-discir` `mms_coupled` test | verified |
 | B21 | `tau_leap_accuracy` baseline | `3.787e-3` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
 | B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B23 | `coupled3d_gpu_throughput` baseline 32³ | `3.442e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B24 | 3D coupled throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND`; `xtask bench --check` | verified |
 
 ## ADR 0006: GPU compute model
 
@@ -317,7 +323,7 @@ claims pinned by the docs-snippet tests.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests passed | `1011` | `cargo test --workspace` reports 1011 passed, 0 failed | verified |
+| A01 | Workspace tests passed | `1103` | `cargo test --workspace` reports 1103 passed, 0 failed | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179535083 / 293.1517366517634 K, 51 steps, max CFL 0.015207727533686323, zero drift | `598.9964179535083` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007926734404617871 at 0.75 R; column mean 0.00015408439202784852 over 48 cells; edge -0.00011263889885697206 | `0.0007926734404617871` | same test and `acceptance` prints | verified |
@@ -341,7 +347,7 @@ claims pinned by the docs-snippet tests.
 | A22 | Reaction diffusion threshold: device at ≥ 65,536 cells, host note at 961 cells | `65536` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note, `--grid 256 --backend gpu` prints the device note; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | A23 | Reaction GPU 256² result: 196,864 warm-up + 11,651 steps, 8.8 s vs 977 s (≈111×; earlier clean 655 s baseline ≈74×), agreement 2.6e-8 | `8.8` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
-| A25 | 3D GPU speed at 96³: 0.093 s GPU against 0.300 s CPU (3.2×) | `0.093` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu` (release); timing-dependent | excluded |
+| A25 | 3D GPU speed at 96³: 0.089 s GPU against 0.301 s CPU (3.4×); 48³ is dispatch-bound at 0.038 s GPU against 0.021 s CPU | `0.089` | `physis run examples/hot_sphere_3d.phys --grid 96/48 --backend gpu/cpu` (release); timing-dependent | excluded |
 | A26 | 3D coupled result at `--grid 32`: 32 steps, 599.5167872879864 K sphere, 293.15005434316697 K water, zero drift | `599.5167872879864` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A27 | 3D coupled GPU result at `--grid 32`: energy drift 3.814697265625e-6 (relative 3.895032077081651e-16) | `3.895032077081651e-16` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu`; `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A28 | 3D CPU pressure multigrid: 64³ cold 16 iterations, warm mean 11.0 | `16` | `physis-discir` `flow3d_pressure` prints `3D pressure n=64^3: cold 16, warm mean 11.0` | verified |
@@ -405,8 +411,9 @@ claims pinned by the docs-snippet tests.
 | V17 | 3D square duct fine L2 error (%) and convergence ratio | `0.8920` | `cargo test -p physis-discir --test flow3d_duct -- --nocapture`; ratio `3.89` | verified |
 | V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.3485` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `2.66e-16` | verified |
 | V19 | 3D SSA threshold sweep spread across 1/100/1000 (%) | `0.06` | `cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture`; resolved continuum `0.79%` from pure SSA | verified |
-| V20 | 3D GPU speed at 96³ (release) | `3.2` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
+| V20 | 3D GPU speed at 96³ (release) | `3.4` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
 | V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
+| V22 | 3D unit-cube heat mode observed order and fine L2 error | `2.011` | `cargo test -p physis-discir --test heat3d_mode -- --nocapture`; fine error `5.961e-5` | verified |
 
 ## Excluded (non-deterministic or hardware-dependent)
 

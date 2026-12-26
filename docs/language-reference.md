@@ -29,13 +29,15 @@ The short version of the current state:
   `SoftVolume3D` domain is outside the subset.
 - `--tiles BX BY` (`--tiles BX BY BZ` in 3D) runs a conduction path on a brick
   decomposition, and `--amr` (with `--amr-max-level N`) runs it with adaptive
-  brick refinement. With `--backend gpu`, a 2D `--tiles BX BY` run steps the
-  brick layout on the device through `DsTiledTransportSolver` (device-side
-  halo gather, two-level cell buckets, every brick advancing together);
-  3D `--tiles` and `--amr` stay on the CPU and print a note when the GPU is
-  requested. Coupled and reaction runs reject either flag with exit code
-  `2` and an error naming the lowering; `--tiles` also requires two brick
-  counts in 2D (three in 3D) that divide the grid evenly.
+  brick refinement. With `--backend gpu`, a 2D or 3D `--tiles` run steps the
+  brick layout on the device through `DsTiledTransportSolver` /
+  `DsTiledTransportSolver3D` (device-side halo gather, two-level cell buckets,
+  every brick advancing together), and a 2D or 3D `--amr` run steps its refined
+  bricks on the device through `DsAmrTransport2D` / `DsAmrTransport3D` while
+  the split and merge decisions stay on the host. Coupled and reaction runs
+  reject either flag with exit code `2` and an error naming the lowering;
+  `--tiles` also requires two brick counts in 2D (three in 3D) that divide the
+  grid evenly.
 - `--upscale K` (with an optional `--zoom-threshold`) runs a steady 2D or 3D
   conduction comparison through `physis-scale`: it checks the upscaled effective
   tensors against their arithmetic/harmonic bounds, compares the coarse solve
@@ -58,7 +60,9 @@ The short version of the current state:
   diffusion step, capillary wall exchange, Michaelis–Menten uptake and
   conservation accumulators on the device at 65,536 cells or more and keeps
   them on the host below with a note; the device field is read back only at
-  census. In 3D, momentum prediction and Brinkman penalization stay on the CPU;
+  census. In 3D, the coupled path puts its momentum prediction, Brinkman
+  penalization, pressure projection and thermal advection–diffusion on the
+  device at 32,768 cells or more and keeps them on the host below with a note;
   the 3D spatial reaction solver's continuum diffusion step runs on the device
   at 65,536 cells or more, while its reactions, wall exchange and stochastic
   SSA stay on the host. The reaction kinetics,
@@ -114,8 +118,9 @@ run reports as many independent syntax mistakes as it can find.
 
 Semantic diagnostics use the same `path:line:column: error: Declaration: message`
 or `path:line:column: warning: Declaration: message` form. The span points at the
-offending statement when one can be identified, and otherwise at the declaration
-header. They report:
+offending expression when the checker narrows one down (for example the term
+whose operands disagree), then at the enclosing statement or binding, and
+otherwise at the declaration header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
 - unparseable units and dimensionally unbalanced equations, assignments,
@@ -127,7 +132,8 @@ header. They report:
   density rate balanced only by a source, a non-zero boundary term, or
   inconsistent named flux symbols;
 - reaction atom, molar-mass and charge imbalances;
-- `couple` boundary dimensions and unknown `refine`/`surrogate` targets.
+- `couple` boundary dimensions, flux-continuity agreement with conserving laws,
+  and unknown `refine`/`surrogate` targets.
 
 Warnings are advisory and do not fail the command; errors do. Exit status is
 `0` for a clean check, `1` for syntax or semantic errors, and `2` for an I/O
@@ -366,19 +372,26 @@ The attribute value must be `eulerian` or `lagrangian`. It is the field's
 effective frame, so the derivative rules follow it; when it contradicts the
 declaration site it is diagnosed as a frame error.
 
+A material or phase binding may also declare an explicit frame after its value,
+as in `k: 45.0<W/(m*K)> [frame: lagrangian]`. That records which frame the
+constitutive quantity is evaluated in, so a law's time derivative of the
+binding is checked against it. An unannotated material binding stays frame
+agnostic.
+
 | Declaration | Inferred frame |
 | --- | --- |
 | a top-level `field` | Eulerian |
 | a `field` member of a `body` or `population` | Lagrangian |
-| a material binding or numeric literal | no frame (frame agnostic) |
+| a material binding without `[frame: …]` or a numeric literal | no frame (frame agnostic) |
+| a material or phase binding with `[frame: …]` | the declared frame |
 | `g`, `x`, builtin vectors | Eulerian |
 
 The spelling of a derivative and the effective frame are then checked:
 
 | Source | AST | Rule |
 | --- | --- | --- |
-| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian fields; rejected on a Lagrangian field |
-| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian fields; rejected on a Eulerian field |
+| `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian quantities; rejected on a Lagrangian quantity |
+| `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian quantities; rejected on a Eulerian quantity |
 
 `d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
@@ -398,9 +411,9 @@ motion, whose differential relation is the material derivative
 `D/Dt = ∂/∂t + (v·∇)`; because it is a conversion rather than a derivative, the
 dimension is not divided by time. A conversion of a quantity that already has
 the target frame is a no-op and is rejected, as is a conversion of a
-frame-agnostic value such as a numeric literal or a material binding. The
-converted value still obeys the ordinary derivative and mixing rules, so
-`∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
+frame-agnostic value such as a numeric literal or an unannotated material
+binding. The converted value still obeys the ordinary derivative and mixing
+rules, so `∂(lagrangian(T))/∂t` and `D/Dt(eulerian(T_s))` remain frame errors.
 
 ```phys
 domain Tank : Volume2D<m> [box: (0..1, 0..1), adaptive: 1cm..1cm]
@@ -426,9 +439,25 @@ frames.phys:8:5: error: Frames: frame error in an equation
 An explicit `[frame: lagrangian]` on a free field contradicts its Eulerian
 declaration site and is rejected, so there is still no way to declare a
 Lagrangian free field. The explicit conversions `eulerian(f)` and
-`lagrangian(f)` are the frame conversion operators; `D/Dt` remains the
-explicit material derivative, and a material's constitutive bindings carry no
-frame.
+`lagrangian(f)` are the frame conversion operators and `D/Dt` remains the
+explicit material derivative.
+
+A constitutive binding that states its frame participates in the same checks:
+
+```phys
+material Steel {
+    k: 45.0<W/(m*K)> [frame: lagrangian],
+    phase Liquid { rate: 2.0<1/s> [frame: eulerian] }
+}
+law Solid(m: Steel) over Tank { D/Dt(m.k) == 0<W/(m*K*s)> }
+law Fluid(m: Steel) over Tank { ∂(m.Liquid.rate)/∂t == 0<1/s^2> }
+```
+
+`D/Dt(m.k)` accepts the Lagrangian `k`, while `∂(m.k)/∂t` is a frame error;
+the reverse holds for the Eulerian `rate`. The frame also participates in
+mixing checks, so a framed binding combined with a quantity of the other frame
+is rejected unless a conversion or material derivative makes the relationship
+explicit.
 
 ## Expressions
 
@@ -453,6 +482,12 @@ must be adjacent to its callee (`f (x)` is not a call). A restriction is
 written `|_S` or `|_ S`. A quantity suffix must be adjacent: `5<cm>` is a
 quantity, while `5 <cm>` is a comparison.
 
+At the same precedence as `*`, a bare numeric literal followed by a
+parenthesised expression is implicit multiplication: `2(x + 1)` and `2 (x + 1)`
+both mean `2 * (x + 1)`. The left operand must be the number literal itself, so
+`2m`, `2<m>`, and `2x` remain quantity suffixes, while `(a)(b)` and `2<m>(x)`
+are not implicit products. The formatter writes the explicit `*`.
+
 `v[i]` indexes a vector (`Vector`/`Edge`) by a dimensionless integer literal;
 the result is a scalar (`Scalar`/`Point`) of the element's dimension. Indexing a
 scalar, a dimensioned index such as `v[1<m>]`, and a non-integer index such as
@@ -461,14 +496,23 @@ requires two dimensionless scalars and produces a dimensionless scalar.
 
 ### String literals
 
-Strings are written in double quotes and support the escapes `\n`, `\t`, `\r`,
-`\"`, `\\`, `\{`, and `\}`; any other backslash sequence is preserved
-literally. A string with `{expr}` slots is interpolated, so `"T = {T}"` parses
-to `Expr::InterpolatedString` with literal and expression parts; the slot
-expressions use the full expression grammar and may contain nested strings.
-Literal braces are written `\{` and `\}`. Strings are accepted where a name or
-label is expected, such as a `title` binding or a species `formula`, while a
-string used where a quantity is expected is rejected by the checker.
+Quoted strings are written in double quotes and support the escapes `\n`,
+`\t`, `\r`, `\"`, `\\`, `\{`, and `\}`; any other backslash sequence is
+preserved literally. A quoted string with `{expr}` slots is interpolated, so
+`"T = {T}"` parses to `Expr::InterpolatedString` with literal and expression
+parts; the slot expressions use the full expression grammar and may contain
+nested strings. Literal braces are written `\{` and `\}`.
+
+Raw strings are written `r"..."` or `r#"..."#`, with any matching number of `#`
+delimiters. Their contents are verbatim: backslashes are not escapes and
+`{...}` is literal text, never an interpolation slot. For example,
+`r"C:\data\{T}"` has the value `C:\data\{T}`, and
+`r#"a "quoted" value"#` contains the inner quotes. A raw string is an ordinary
+`Expr::String` for the checker and is accepted wherever a quoted string is; the
+formatter canonicalizes it to an escaped quoted string. Strings are accepted
+where a name or label is expected, such as a `title` binding or a species
+`formula`, while a string used where a quantity is expected is rejected by the
+checker.
 
 ```phys
 material Water {
@@ -495,7 +539,9 @@ Unicode operators and their ASCII call spellings produce the same AST:
 A bare `∇` is an AST node of its own (`Expr::GradOp`). It is what makes the
 advection term `(v · ∇)v` parse: a parenthesised group whose value is a dot
 product with `GradOp`, followed by a primary expression, is treated as a
-multiplication. `∫_S f dA` is `Expr::Integral`; the surface is optional and the
+multiplication. Apart from that advection case, the only implicit product is a
+bare numeric literal followed by a parenthesised expression, as described
+above. `∫_S f dA` is `Expr::Integral`; the surface is optional and the
 `dA` measure is an identifier starting with `d`. The ASCII `integral` prefix
 takes the same parts: `integral f`, `integral f dA`, `integral_S f`, and
 `integral _S f dA` all produce `Expr::Integral`. Because call syntax requires
@@ -503,7 +549,8 @@ an adjacent parenthesis, `integral(f)` remains an ordinary call. `|x|` is
 absolute value, and a prefix `where` is a guard expression (`where |v| < 1<mm/s>`).
 
 There is no `if`/`for`/`while` expression. Calls to top-level `function`
-declarations are ordinary expression calls, and string literals interpolate `{expr}`.
+declarations are ordinary expression calls, and quoted string literals
+interpolate `{expr}` while raw string literals do not.
 
 ```phys
 law Continuity(m: Water) over Tank conserves mass {
@@ -565,10 +612,13 @@ an `adaptive` range, and rejects every other `domain` attribute or
 
 ```text
 material-decl    = "material" ident "{" material-entries "}" ;
-material-entries = { ( binding | phase-decl ) [ "," | ";" ] } ;
-phase-decl       = "phase" ident "{" bindings "}" ;
+material-entries = { ( binding | phase-decl | constitutive-decl ) [ "," | ";" ] } ;
+phase-decl       = "phase" ident "{" phase-entries "}" ;
+phase-entries    = { ( binding | constitutive-decl ) [ "," | ";" ] } ;
+constitutive-decl = "constitutive" ident "=" expression ;
 bindings         = { binding [ "," | ";" ] } ;
-binding          = ident ":" expression ;
+binding          = ident ":" expression [ frame-attr ] ;
+frame-attr       = "[" "frame" ":" ( "eulerian" | "lagrangian" ) "]" ;
 ```
 
 A material is a list of named values plus optional phase blocks. Each value is
@@ -578,6 +628,14 @@ properties against their dimensions: `rho` and `rho0` in `kg/m³`, `mu` in
 `Pa*s`, `cp` in `J/(kg*K)`, `k` in `W/(m*K)`, `beta` in `1/K`, `T_ref` in `K`,
 `E` in `Pa`, and `nu` dimensionless. Other binding names are accepted as
 arbitrary expressions.
+
+A material or phase binding may carry an optional
+`[frame: eulerian|lagrangian]` attribute after its value. It records the frame
+in which the constitutive quantity is evaluated and is used by the derivative
+and mixing checks: `∂(m.k)/∂t` is rejected for a Lagrangian binding, while
+`D/Dt(m.k)` is accepted (the reverse holds for a Eulerian binding). A binding
+without the attribute stays frame agnostic. The attribute is not accepted on
+species or reaction bindings.
 
 A `phase` block declares a named phase of the material with its own bindings.
 The checker type-checks each phase's known bindings with the same dimensions as
@@ -607,9 +665,25 @@ material Water { rho0 998.0<kg/m³> }
 diag/material.phys:1:23: error: expected `:`
 ```
 
-There are no constitutive-equation blocks in the AST yet; a material is a name,
-a list of bindings, and optional phase blocks. The blueprint's constitutive
-phase curves are not represented.
+A `constitutive` declaration states a constitutive relation for one target
+binding of the material or phase:
+
+```phys
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>,
+    k0: 45.0<W/(m*K)>, T_ref: 293.15<K>,
+    constitutive k = k0 * (1.0 - 0.001<1/K> * (T - T_ref))
+}
+```
+
+The checker types the right-hand side with the dimensions of the known
+material properties and the material's bindings (a phase also sees the
+material's flat bindings), then compares it with the target binding's
+dimension. A relation whose dimension disagrees with its target is rejected.
+Identifiers the checker cannot type, such as the field `T`, leave the
+dependent subexpression untyped, as elsewhere in the checker. A `constitutive`
+declaration is a relation, not a replacement for the binding's value: the
+binding remains the value that laws read (`m.k`).
 
 ### `species`
 
@@ -797,8 +871,11 @@ The inelastic model is also selected by body properties:
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
 
-J2 plasticity and scalar damage cannot both be declared on one body yet:
-`physis-mpm` has no combined plastic-damage solver.
+Declaring both a `yield_stress` and a `fracture_strength`/`fracture_energy`
+pair selects the combined plastic-damage model: the J2 return map runs on the
+effective elastic stress with the yield surface softened by `(1 − d)`, and
+scalar damage degrades the returned stress by the same factor, with one shared
+dissipation ledger.
 
 ```phys
 body Bar : SoftBody<Steel> {
@@ -1031,11 +1108,25 @@ for an unknown member or a dimension mismatch. Every rigid body carries the
 can update with `+=`. It requires the `on` set to be a `∂` boundary, compares
 the form and sign of both sides of a flux-continuity equation (a `flux(…)` call
 or a `… · n_out` normal component), and type-checks a `traction` binding as a
-force per area (`Vector<Pa>`). Because it reasons over declarations, it does not
-prove that the named boundaries touch or overlap geometrically, type `flux(…)`
-calls, read the orientation of an additive flux difference, or check a traction
-balance beyond that binding; the grammar has a single `traction` binding and no
-per-side traction equation.
+force per area (`Vector<Pa>`). `physis run` applies a constant `traction`
+binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as a uniform
+surface force on the 2D body; a stress-derived expression such as
+`sigma · n_out` is typed but not integrated, and the Brinkman penalization
+traction stays the default. For a flux-continuity equation it also
+cross-checks each flux side against the `conserves` laws over the coupled
+entities: the flux dimension must match the conserved flux dimension of the law
+on that side, and when the law's divergence names symbols (a material
+constitutive constant, a declared field, or a named flux such as `J`), the
+boundary flux's known symbols must be those of the divergence. A qualified body
+field such as `Sphere.T_s` and the field name `T_s` a law uses are treated as
+the same symbol. A `flux(…)` call has no checkable dimension or symbols, and a
+couple-local `let` alias used as the flux hides the symbols it aliases; both
+remain opaque and are not diagnosed. Because it reasons over declarations, it
+does not prove that the named boundaries touch or overlap geometrically, type
+`flux(…)` calls, prove that a boundary flux is the constitutive flux beyond
+this dimension and symbol agreement, read the orientation of an additive flux
+difference, or check a traction balance beyond that binding; the grammar has a
+single `traction` binding and no per-side traction equation.
 
 ### `solve`
 
@@ -1081,8 +1172,9 @@ or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. Any other
 `timestep` method name is rejected with `local_cfl` named as the supported
 method. Unknown advisory setting names and target arguments remain accepted at
 check time. `physis run` accepts a horizon and `timestep:
-local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target` as
-advisory notes.
+local_cfl(max_courant: …)`, reports `refine`, `sleep` and `target` as
+advisory notes, and dispatches a `surrogate` clause to the learned path or the
+FVM fallback.
 
 ### `function`
 
@@ -1128,10 +1220,11 @@ cover.
   `max_stretch`, plasticity and fracture parameters, `grip_velocity` and
   `fluid` material references; population species, count, birth/death rates,
   replicates and seed. Other declaration properties remain uninterpreted.
-- **Material and species semantics.** Materials carry flat bindings and
-  optional `phase` blocks whose known bindings are type-checked, with duplicate
-  phase names and undeclared phase references rejected; constitutive equations
-  are not represented yet. Species gain atom and charge data only from a
+- **Material and species semantics.** Materials carry flat bindings, optional
+  `phase` blocks whose known bindings are type-checked, with duplicate phase
+  names and undeclared phase references rejected, and `constitutive` equations
+  that are dimension-checked against their target binding but are not yet
+  evaluated or lowered. Species gain atom and charge data only from a
   `formula` and `charge` binding. Reactions may declare a typed
   `activation_energy` in `J/mol` and a typed `rate` law (`arrhenius`,
   `mass_action`, `michaelis_menten`, or a dimensioned rate expression); other
@@ -1148,35 +1241,49 @@ cover.
   are diagnosed because the checker cannot prove their cancellation or
   constitutive equivalence. The `conserves` clause names a quantity, not a flux
   symbol, so the checker cannot prove that a divergence's flux is the
-  constitutive flux the author intended, that boundary fluxes match across
-  coupled domains, or that the whole equation is a conservative discretisation.
-  Multiple laws conserving the same quantity are checked independently.
+  constitutive flux the author intended or that the whole equation is a
+  conservative discretisation; a `couple`'s flux-continuity equation is
+  cross-checked against the conserving laws' flux dimensions and known symbols,
+  but opaque expressions and couple-local aliases remain unproven. Multiple laws
+  conserving the same quantity are checked independently.
 - **Constitutive frames.** Fields accept an explicit
   `[frame: eulerian|lagrangian]` attribute that must agree with the declaration
-  site (top-level Eulerian, body and population fields Lagrangian), and
-  `eulerian(f)` / `lagrangian(f)` convert a quantity to the other frame.
-  A material's constitutive bindings still carry no frame, so a constitutive
-  law cannot yet declare which frame its rate is evaluated in.
+  site (top-level Eulerian, body and population fields Lagrangian). Material
+  and phase bindings accept the same attribute after their value, recording
+  which frame the constitutive quantity is evaluated in, and `eulerian(f)` /
+  `lagrangian(f)` convert a quantity to the other frame. The checker uses a
+  binding's frame in the derivative and mixing checks: an Eulerian time
+  derivative of a Lagrangian binding is rejected in favour of `D/Dt`, and the
+  reverse holds for an Eulerian binding. A binding without the attribute stays
+  frame agnostic.
 - **Couple enforcement.** Couples require the named surface to be a `∂`
   boundary whose declared domains/bodies match the coupled set (a surface
   naming an unrelated entity, omitting an entity the couple body references, or
   intersecting one entity with itself as `∂(A ∩ A)` is rejected), require
-  flux-continuity equations to match in sign and (when typeable) form, and
-  require a `traction` binding to be a `Vector<Pa>` force per area. The checker
-  cannot decide whether the declared domains/bodies actually touch or overlap
-  geometrically, what a `flux(…)` call carries (it remains opaque), the
-  orientation of an additive flux difference, or a traction balance beyond the
-  binding's own type; the grammar has a single `traction` binding and no
-  per-side traction equation.
+  flux-continuity equations to match in sign and (when typeable) form and to
+  agree in flux dimension and known constitutive symbols with the `conserves`
+  laws over the coupled entities, and require a `traction` binding to be a
+  `Vector<Pa>` force per area. The checker cannot decide whether the declared
+  domains/bodies actually touch or overlap geometrically, what a `flux(…)` call
+  carries (it remains opaque), whether a couple-local alias denotes the law's
+  flux, the orientation of an additive flux difference, or a traction balance
+  beyond the binding's own type; the grammar has a single `traction` binding
+  and no per-side traction equation. `physis run` integrates a constant
+  `traction` binding as a uniform surface force on the 2D body (the Brinkman
+  penalty is the default when the binding is absent or stress-derived).
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
   (`precision` and `tolerance`). Unknown setting names and target arguments are
   still accepted as advisory, so they are not a typed semantic model. `physis
-  run` supports only a horizon and `local_cfl(max_courant: …)`.
-- **Expression language.** No raw strings and no implicit multiplication except
-  the special `(v · ∇)v` advection case. User-defined functions are pure
-  expressions only: recursion and statement blocks are not supported.
+  run` takes a horizon and `local_cfl(max_courant: …)`, accepts the advisory
+  `refine`, `sleep` and `gpu_auto` `target` clauses (with notes), and accepts a
+  `surrogate` clause; unknown settings are rejected during lowering.
+- **Expression language.** Raw strings (`r"..."`, `r#"..."#`) and a narrow
+  number-before-parentheses implicit multiplication are supported; there is no
+  general implicit multiplication beyond that and the `(v · ∇)v` advection
+  case. User-defined functions are pure expressions only: recursion and
+  statement blocks are not supported.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
@@ -1188,11 +1295,14 @@ cover.
   slope limiter): it is second order on smooth monotone fields and falls back
   to first-order upwind across the immersed-body temperature jump, so the
   advected temperature stays inside the known range. A body that
-  declares `gravity: (…)`, `vel` or `omega` is released: the net weight, the
-  declared initial velocity/angular velocity and the momentum the Brinkman
+  declares `gravity: (…)`, `vel`, `omega` or a constant couple `traction` is
+  released: the net weight, the declared initial velocity/angular velocity, the
+  uniform interface traction (integrated as `traction × 2πR` N on the
+  unit-depth disk) and the momentum the Brinkman
   penalty removes from the fluid move it, the body region is re-rasterised each
-  step, and its position, velocity, force, torque and distance are reported. A
-  body that declares none of them is held at its initial position. Without a
+  step, and its position, velocity, force, torque, declared traction and
+  distance are reported. A body that declares none of them is held at its
+  initial position. Without a
   momentum law the run is conduction-only with a fixed initial velocity. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
@@ -1205,10 +1315,12 @@ cover.
   and thermal diffusion on the device at 32,768 cells or more and keeps them on
   the host below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells
-  or more and keeps them on the host below. The 2D and 3D flow lowerings always
-  use no-slip bounds: the library's inflow/outflow boundaries (with the 2D
-  homogeneous Dirichlet pressure outlet) and MPM resampling are not reachable
-  from `physis run` yet.
+  or more and keeps them on the host below. The 2D and 3D flow lowerings use
+  no-slip bounds; a body-less 2D momentum module whose domain declares an
+  `inflow` attribute takes the open-channel path (left-side inflow, right-side
+  zero-gradient outflow, homogeneous Dirichlet pressure outlet in 2D), and an
+  elastic `SoftBody` that declares `max_stretch` resamples its material points
+  when the particle axis exceeds the threshold.
   A single `reaction` declaration
   selects the reaction–diffusion path instead: a 2D tissue `Volume2D` uses the
   finite-volume operator split, and a 3D tissue `Volume3D` uses the spatial 3D
@@ -1224,9 +1336,10 @@ cover.
   and 3D conduction paths: they step the same `Grid2D` or `Grid3D` as a brick
   decomposition, report bricks, level distribution, splits/merges and skipped
   brick-steps, and reject coupled and reaction lowerings with status `2`.
-  With `--backend gpu`, a 2D `--tiles BX BY` run steps that brick decomposition
-  on the device through `DsTiledTransportSolver`; 3D `--tiles` and `--amr` stay
-  on the CPU and print a note when the GPU is requested.
+  With `--backend gpu`, a 2D or 3D `--tiles` run steps that brick decomposition
+  on the device through `DsTiledTransportSolver` / `DsTiledTransportSolver3D`,
+  and a 2D or 3D `--amr` run steps its refined bricks on the device through
+  `DsAmrTransport2D` / `DsAmrTransport3D`.
   Tiling is measured about 1.5× slower at 4,000 cells; the win is adaptivity
   and skipped work. `--upscale K` (with `--zoom-threshold`) runs the steady 2D
   and 3D conduction comparison through `physis-scale` and `--zoom-runtime` runs
@@ -1239,20 +1352,23 @@ cover.
   periodic uniform-advection regime (unit lattice, uniform diffusivity and
   capacity, trained step), and the learned 3D step for a conduction solve on
   the 16×16×16 periodic unit cube with diffusivity `1e-3` m²/s, uniform
-  capacity, a smooth field in `[0.5, 1.5]` and the trained step; it falls back
-  to the FVM reference with a note otherwise. Populations, multiple
+  capacity, a smooth field in `[0.5, 1.5]` and the trained step, and the same
+  3D step for the held-body, zero-velocity, non-buoyant slice of the 3D coupled
+  thermal–flow path; it falls back to the FVM reference with a note otherwise. Populations, multiple
   domains, multiple bodies, general interfaces and `SoftVolume3D` domains are
   rejected with status `2`. A `SoftBody<Material>` declaration selects the MPM
   path instead: one `Volume2D` or `Volume3D` domain, one `SoftBody` with a
   `Box2D` or `Box3D` shape, `pos` and a declared material density, and one
   `solve` block. The body is filled with material points and released under its
   declared `gravity` (or `vel`); optional `yield_stress`/`hardening` or
-  `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
+  `fracture_strength`/`fracture_energy` select J2 plasticity, scalar damage or
+  the combined plastic-damage model,
   and `grip_velocity` pulls the end layers apart. Declaring `fluid: <material>`
   on any `SoftBody` couples it two-way to a 3D incompressible flow on the same
-  grid, including bodies with J2 plasticity or scalar damage. The run reports
-  the particle count, centre-of-mass height and velocity, mass drift, and the
-  plasticity, damage or fluid-coupling figures with `backend: cpu (mpm)`.
+  grid, including bodies with J2 plasticity, scalar damage or both. The run
+  reports the particle count, centre-of-mass height and velocity, mass drift,
+  and the plasticity, damage, plastic-damage or fluid-coupling figures with
+  `backend: cpu (mpm)`.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a 2D device momentum
   predictor, a double-single
@@ -1276,8 +1392,9 @@ cover.
   relative with a `3.9e-16` relative energy drift; the 3D coupled path
   uses the device momentum prediction, Brinkman penalization, projection and
   thermal diffusion at 32,768 cells or more and stays on the host below with a
-  note. The spatial 3D reaction solver has no
-  GPU path. See
+  note. The spatial 3D reaction solver's exact hybrid continuum diffusion step
+  runs on the device at 65,536 cells or more, while its reactions, wall exchange
+  and stochastic SSA (and tau-leaping) stay on the host. See
   [`docs/adr/0006-gpu-compute-model.md`](adr/0006-gpu-compute-model.md).
 - **Reaction integration.** `physis-reaction` implements rate laws,
   deterministic and stochastic solvers, a spatial SSA (2D and 3D) with

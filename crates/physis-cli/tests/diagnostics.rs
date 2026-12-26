@@ -45,6 +45,40 @@ fn checker_diagnostics_print_the_offending_line_and_column() {
 }
 
 #[test]
+fn a_mismatch_inside_an_expression_points_at_the_offending_term() {
+    let path = scratch("expression");
+    fs::write(
+        &path,
+        "material Water {\n    rho0: 1.0<kg/m^3> + 2.0<s>\n}\n",
+    )
+    .expect("write the module");
+    let stderr = check(&path);
+    let _ = fs::remove_file(&path);
+    let expected = format!(
+        "{}:2:11: error: Water: binding `rho0` is dimensionally invalid: cannot combine `kg·m^-3` and `s`",
+        path.display()
+    );
+    assert_eq!(stderr.trim_end(), expected);
+}
+
+#[test]
+fn a_mismatch_inside_an_equation_points_at_the_offending_term() {
+    let path = scratch("equation");
+    fs::write(
+        &path,
+        "domain Tank : Volume3D<m>\nfield T : Scalar<K> @Cell over Tank = 293.15<K>\nlaw Bad over Tank {\n    T == 1<K> + 1<s>\n}\n",
+    )
+    .expect("write the module");
+    let stderr = check(&path);
+    let _ = fs::remove_file(&path);
+    let expected = format!(
+        "{}:4:10: error: Bad: cannot add quantities with dimensions `K` and `s`",
+        path.display()
+    );
+    assert_eq!(stderr.trim_end(), expected);
+}
+
+#[test]
 fn syntax_errors_keep_their_line_and_column_rendering() {
     let path = scratch("syntax");
     fs::write(&path, "domain Tank : Volume2D<m> [box: (0..1,\n")

@@ -1,0 +1,69 @@
+// Conjugate conduction of a hot steel sphere in water, written with the
+// newer declaration surface of the language: user-defined functions, material
+// phases and phase references, an interpolated phase title, explicit frame
+// attributes, a frame conversion, vector indexing, modulo and member
+// assignment.
+//
+// The physics is the same fluid-solid thermal drop as `conduction_2d.phys`
+// (blueprint 5.3, reduced to conduction): the sphere starts at 600 K in 293.15 K
+// water and relaxes through the ∂(Tank ∩ Sphere) temperature-continuity couple.
+domain Tank : Volume2D<m> [box: (0..1.6, 0..1.6), adaptive: 2mm..5cm]
+
+function diffusivity(k: Scalar<W/(m*K)>, rho: Scalar<kg/m³>, cp: Scalar<J/(kg*K)>) =
+    k / (rho * cp)
+function remainder(value: Scalar<1>, divisor: Scalar<1>) = value % divisor
+
+material Water {
+    rho0: 998.0<kg/m³>, mu: 1.0e-3<Pa*s>, cp: 4184.0<J/(kg*K)>,
+    k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>,
+    phase Liquid {
+        rho: 998.0<kg/m³>, k: 0.60<W/(m*K)>,
+        title: "water phase at {T_ref}"
+    }
+}
+
+material Steel {
+    rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>,
+    phase Solid {
+        rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>,
+        title: "steel phase at {rho} kg/m³"
+    }
+}
+
+field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
+field T : Scalar<K> @Cell [frame: eulerian] over Tank = 293.15<K>
+
+body Sphere : RigidBody<Steel> {
+    shape: Circle2D(radius: 5<cm>), pos: (1.0, 1.0)<m>,
+    vel: (0, 0)<m/s>, omega: 0<rad/s>,
+    field T_s : Scalar<K> @Cell [frame: lagrangian] over self = 600.0<K>
+}
+
+law FluidThermal(m: Water) over Tank \ Sphere conserves energy {
+    m.Liquid.rho * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.Liquid.k * ∇T)
+    let vx : Scalar<m/s> = v[0]
+    let alpha : Scalar<m²/s> = diffusivity(m.Liquid.k, m.Liquid.rho, m.cp)
+    let parity : Scalar<1> = remainder(7, 2)
+    vx == 0<m/s>
+    alpha == 1.437e-7<m²/s>
+    parity == 1
+}
+
+law SolidThermal(m: Steel) over Sphere conserves energy {
+    m.Solid.rho * m.Solid.cp * (DT_s/Dt) == ∇ · (m.Solid.k * ∇T_s)
+    let T_view : Scalar<K> = eulerian(T_s)
+    m.rho += 0.0<kg/m³>
+    T_view == 600.0<K>
+}
+
+couple FluidSolid on S = ∂(Tank ∩ Sphere) {
+    T|_S == Sphere.T_s|_S
+    (-Water.Liquid.k * ∇T · n_out)|_S == (-Steel.Solid.k * ∇Sphere.T_s · n_out)|_S
+    Sphere.ext_force += (0, 0)<N>
+}
+
+solve ThermalDrop for 5.0<s> {
+    refine Tank where |∇T| > 50<K/m>
+    timestep : local_cfl(max_courant: 0.5)
+    sleep : where |∂T/∂t| < 0.01<K/s>
+}

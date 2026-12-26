@@ -134,6 +134,57 @@ material Water {
 }
 
 #[test]
+fn constitutive_equations_are_typed_against_their_targets() {
+    let valid = "\
+material Steel {
+    rho0: 7850.0<kg/m³>,
+    k0: 45.0<W/(m*K)>,
+    T_ref: 293.15<K>,
+    k: 45.0<W/(m*K)>,
+    constitutive k = k0 * (1.0 + 0.001<1/K> * (T - T_ref))
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        cp0: 490.0<J/(kg*K)>,
+        constitutive cp = cp0 * (T / T_ref)
+    }
+}
+";
+    assert_eq!(diagnostics(valid), Vec::new());
+
+    let mismatch = "\
+material Steel {
+    k: 45.0<W/(m*K)>,
+    constitutive k = 1.0<Pa*s>
+}
+";
+    let found = diagnostics(mismatch);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::ConstitutiveDimension { target, .. } if target == "k"
+        )),
+        "{found:#?}"
+    );
+
+    let phase_mismatch = "\
+material Steel {
+    phase Solid {
+        cp: 490.0<J/(kg*K)>,
+        constitutive cp = 490.0<K>
+    }
+}
+";
+    let found = diagnostics(phase_mismatch);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::ConstitutiveDimension { target, .. } if target == "cp"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn a_phase_must_be_declared_to_be_referenced() {
     let valid = "\
 domain Tank : Volume3D<m>
@@ -514,6 +565,65 @@ law Bad over Sphere { D/Dt(eulerian(T_s)) == 0<K/s> }
 }
 
 #[test]
+fn constitutive_binding_frames_accept_their_derivative() {
+    let source = r#"
+domain Tank : Volume3D<m>
+material Steel {
+    rate: 2.0<1/s> [frame: lagrangian]
+    scaled: 2.0 * 1.0<W/(m*K)> [frame: lagrangian]
+    phase Liquid {
+        flux: 1.0<W/m²> [frame: eulerian]
+    }
+}
+law Solid(m: Steel) over Tank {
+    D/Dt(m.rate) == 0<1/s^2>
+    D/Dt(m.scaled) == 0<W/(m*K*s)>
+}
+law Fluid(m: Steel) over Tank { ∂(m.Liquid.flux)/∂t == 0<W/(m²*s)> }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn a_wrong_frame_derivative_of_a_constitutive_binding_is_reported() {
+    for (source, expected) in [
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { rate: 2.0<1/s> [frame: lagrangian] }
+law Bad(m: Steel) over Tank { ∂(m.rate)/∂t == 0<1/s^2> }
+"#,
+            "∂/∂t of a Lagrangian",
+        ),
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { rate: 2.0<1/s> [frame: eulerian] }
+law Bad(m: Steel) over Tank { D/Dt(m.rate) == 0<1/s^2> }
+"#,
+            "D/Dt of a Eulerian",
+        ),
+        (
+            r#"
+domain Tank : Volume3D<m>
+material Steel { phase Solid { rate: 2.0<1/s> [frame: lagrangian] } }
+law Bad(m: Steel) over Tank { ∂(m.Solid.rate)/∂t == 0<1/s^2> }
+"#,
+            "∂/∂t of a Lagrangian",
+        ),
+    ] {
+        let found = diagnostics(source);
+        assert!(
+            found.iter().any(|diagnostic| matches!(
+                &diagnostic.kind,
+                DiagnosticKind::FrameViolation { detail } if detail.contains(expected)
+            )),
+            "expected `{expected}` in {found:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_no_op_frame_conversion_is_reported() {
     let source = r#"
 domain Tank : Volume3D<m>
@@ -786,6 +896,116 @@ couple Bad on S = ∂(A ∩ B) {
             .contains("mismatched forms")),
         "expected a flux-form diagnostic, got {found:#?}"
     );
+}
+
+#[test]
+fn a_couple_flux_with_the_wrong_conserved_quantity_dimension_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+field v : Vector<m/s> @Edge over A
+field v_s : Vector<m/s> @Edge over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.rho0 * v · n_out)|_S == (-Steel.rho * v_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxMismatch { quantity, .. } if quantity == "energy"
+        ) && diagnostic.diagnostic.message.contains("boundary flux")),
+        "expected a conserved-flux dimension mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_with_the_wrong_constitutive_symbol_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Bad on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (-Water.k * ∇T_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxSymbolMismatch { quantity, law, .. }
+                if quantity == "energy" && law == "Solid"
+        ) && diagnostic.diagnostic.message.contains("Water.k")),
+        "expected a conserved-flux symbol mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_using_a_different_named_flux_symbol_is_reported() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field e : Scalar<J/m³> @Cell over A = 1<J/m³>
+field e_s : Scalar<J/m³> @Cell over B = 1<J/m³>
+field J : Flux<W/m²> @Face over A = 1<W/m²>
+field q : Flux<W/m²> @Face over A = 1<W/m²>
+field q_s : Flux<W/m²> @Face over B = 1<W/m²>
+law Left over A conserves energy { ∂e/∂t == ∇ · J }
+law Right over B conserves energy { ∂e_s/∂t == ∇ · q_s }
+couple Bad on S = ∂(A ∩ B) {
+    (q · n_out)|_S == (q_s · n_out)|_S
+}
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::CoupleFluxSymbolMismatch { quantity, expected, found, .. }
+                if quantity == "energy" && expected == "J" && found == "q"
+        )),
+        "expected a named flux symbol mismatch, got {found:#?}"
+    );
+}
+
+#[test]
+fn a_couple_flux_matching_the_conserved_law_checks_clean() {
+    let source = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+material Steel { rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)> }
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+law Fluid(m: Water) over A conserves energy {
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)
+}
+law Solid(m: Steel) over B conserves energy {
+    m.rho * m.cp * ∂T_s/∂t == ∇ · (m.k * ∇T_s)
+}
+couple Good on S = ∂(A ∩ B) {
+    (-Water.k * ∇T · n_out)|_S == (-Steel.k * ∇T_s · n_out)|_S
+}
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
 }
 
 #[test]
@@ -1284,4 +1504,35 @@ law Bad(m: Water) over Tank {
             issue.diagnostic.message
         );
     }
+}
+
+#[test]
+fn a_binding_mismatch_inside_an_expression_carries_the_offending_term_span() {
+    let source = "material Water {\n    rho0: 1.0<kg/m^3> + 2.0<s>\n}\n";
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::Dimensional { .. }))
+        .expect("the seeded mismatch is reported");
+    let span = diagnostic.diagnostic.span;
+    assert_eq!(line_column(source, span.start), (2, 11));
+    assert_eq!(&source[span.start..span.end], "1.0<kg/m^3> + 2.0<s>");
+}
+
+#[test]
+fn an_equation_mismatch_inside_an_expression_carries_the_offending_term_span() {
+    let source = r#"domain Tank : Volume3D<m>
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad over Tank {
+    T == 1<K> + 1<s>
+}
+"#;
+    let found = diagnostics(source);
+    let diagnostic = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::Dimensional { .. }))
+        .expect("the seeded mismatch is reported");
+    let span = diagnostic.diagnostic.span;
+    assert_eq!(line_column(source, span.start), (4, 10));
+    assert_eq!(&source[span.start..span.end], "1<K> + 1<s>");
 }
