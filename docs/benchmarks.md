@@ -140,29 +140,28 @@ example commands below.
 
 | Workload | CPU | GPU | Speed-up | Command |
 | --- | --- | --- | --- | --- |
-| 2D coupled, 256², 2 steps | 0.90 s | 0.17 s | **5.3×** | `cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --grid 256 --steps 2 --backend cpu` and `--backend gpu` |
-| 2D coupled, 512², 2 steps | 12.8 s | 0.28 s | **45×** | `cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --grid 512 --steps 2 --backend cpu` and `--backend gpu` |
+| 2D coupled, 256², 2 steps | 0.766 s | 0.124 s | **6.2×** | `cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --grid 256 --steps 2 --backend cpu` and `--backend gpu` |
+| 2D coupled, 512², 2 steps | 11.4 s | 0.193 s | **59×** | `cargo run --release -p physis-cli -- run examples/hot_sphere_2d.phys --grid 512 --steps 2 --backend cpu` and `--backend gpu` |
 | 3D conduction, 96³, 2 steps | 0.301 s | 0.089 s | **3.4×** | `cargo run --release -p physis-cli -- run examples/hot_sphere_3d.phys --grid 96 --steps 2 --backend cpu` and `--backend gpu` |
 | 3D conduction, 48³, 2 steps | 0.021 s | 0.038 s | **0.56×** | same command with `--grid 48` |
-| 2D coupled thermal step, 512², 40 steps | 1.039 s | 0.0295 s | **35×** | `cargo run --release -p physis-gpu --example coupled_throughput -- --nx 512 --steps 40 --repeat 3` |
-| 2D coupled thermal step, 1280², 20 steps | 2.553 s | 0.0482 s | **53×** | `cargo run --release -p physis-gpu --example coupled_throughput -- --nx 1280 --steps 20 --repeat 3` |
-| 3D coupled thermal step, 32³, 20 steps | 0.0895 s | 0.01684 s | **5.3×** | `cargo run --release -p physis-gpu --example coupled_transport3d_throughput -- --sizes 32,64 --steps 20 --repeat 3` |
-| 3D coupled thermal step, 64³, 20 steps | 0.6905 s | 0.04964 s | **13.9×** | same command |
+| 2D coupled thermal step, 512², 40 steps | 0.706 s | 0.0153 s | **46×** | `cargo run --release -p physis-gpu --example coupled_throughput -- --nx 512 --steps 40 --repeat 3` |
+| 2D coupled thermal step, 1280², 20 steps | 2.26 s | 0.0283 s | **80×** | `cargo run --release -p physis-gpu --example coupled_throughput -- --nx 1280 --steps 20 --repeat 3` |
+| 3D coupled thermal step, 32³, 20 steps | 0.0884 s | 0.0167 s | **5.3×** | `cargo run --release -p physis-gpu --example coupled_transport3d_throughput -- --sizes 32,64 --steps 20 --repeat 3` |
+| 3D coupled thermal step, 64³, 20 steps | 0.681 s | 0.0506 s | **13.5×** | same command |
 
-The 256² and 512² coupled GPU runs take the device pressure projection
-(`DEVICE_PROJECTION_MIN_CELLS` = 65,536). Forcing the mixed path (device
-thermal step, host projection) with `PHYSIS_GPU_PROJECTION_MIN_CELLS=999999999`
-gives 0.93 s at 256² and 13.3 s at 512², so the device projection is 5.4× and
-47× faster than the host projection there. The old 4.5×/25.8× figures predated
-the 2D coarse-grid V-cycle.
+The 256² and 512² coupled GPU runs take the device momentum prediction and
+pressure projection (`DEVICE_PROJECTION_MIN_CELLS` = 65,536). Forcing the mixed
+path (device thermal step, host momentum prediction and projection) with
+`PHYSIS_GPU_PROJECTION_MIN_CELLS=999999999` gives 0.978 s at 256² and 11.4 s at
+512², so the device momentum path is 7.9× and 59× faster than the host path
+there.
 
-Several ratios went **down** in this refresh: the TVD minmod limiter costs both
-sides, and the GPU pays the larger relative share, so the 2D coupled thermal
-step fell from 41× to 35× at 512² (68× to 53× at 1280²) and the 3D coupled
-thermal step fell from 6.6× to 5.3× at 32³ (14.5× to 13.9× at 64³). The 3D
-96³ end-to-end GPU/CPU ratio is 3.4× (0.089 s against 0.301 s), up from 3.2× in
-the previous refresh; at 48³ (110,592 cells) the step is still dispatch-bound
-and 1.8× slower on the GPU (0.038 s against 0.021 s).
+This refresh followed the 2D device momentum predictor and the coarse-grid
+V-cycle, so the 2D ratios rose: the 2D coupled thermal step went from 35× to
+46× at 512² (53× to 80× at 1280²). The 3D 96³ end-to-end GPU/CPU ratio is 3.4×
+(0.089 s against 0.301 s), up from 3.2× in the previous refresh; at 48³
+(110,592 cells) the step is still dispatch-bound and 1.8× slower on the GPU
+(0.038 s against 0.021 s).
 
 ## Changing a baseline
 

@@ -70,13 +70,12 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
   `293.1517366517635 K`, and a plume peak of `0.0007926734403478766 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
-  size the device projection is dispatch-bound and 2.3× slower. From 256×256 the
+  size the device momentum path is dispatch-bound and 1.8× slower. From 256×256 the
   momentum prediction and projection run on the device: measured end to end in release (`--steps 2`,
-  best of three), the GPU backend is 5.3× faster than the CPU at 256² (0.17 s
-  against 0.90 s) and 45× faster at 512² (0.28 s against 12.8 s). Against the
+  best of three), the GPU backend is 6.2× faster than the CPU at 256² (0.124 s
+  against 0.766 s) and 59× faster at 512² (0.193 s against 11.4 s). Against the
   mixed path (device thermal step, host prediction and projection) the device path is
-  5.4× faster at 256² (0.93 s) and 47× faster at 512² (13.3 s). The earlier
-  4.5×/25.8× predated the 2D coarse-grid V-cycle. The GPU report's stable lines
+  7.9× faster at 256² (0.978 s) and 59× faster at 512² (11.4 s). The GPU report's stable lines
   are pinned below.
 
 <!-- readme-gpu-run-output: docs_snippets.rs checks these lines and skips without an adapter -->
@@ -317,9 +316,9 @@ first order (velocity 1.10, temperature 1.04–1.08) even though the thermal Heu
 sub-step alone is second order (1.95). 3D MPM resampling bounds the particle
 axis from 0.0298 m to 0.0250 m with exact mass and zero energy change, and
 a threshold sweep over 1/100/1000 spreads the steady-state O2 mean by only
-0.06%. The GPU speedups were refreshed after the V-cycle and TVD limiter: 5.3×
-at 256² and 45× at 512² against the CPU (5.4×/47× against the mixed path), and
-3.4× at 96³.
+0.06%. The GPU speedups were refreshed after the 2D device momentum predictor
+and coarse-grid V-cycle: 6.2× at 256² and 59× at 512² against the CPU
+(7.9×/59× against the mixed path), and 3.4× at 96³.
 
 2026-12-25: `examples/soft_block_fluid_3d.phys` adds an MPM–fluid coupling
 example: a `fluid: Water` body property couples a settling `SoftBody<Rubber>`
