@@ -599,6 +599,11 @@ pub struct FlowOutcome3D {
     pub body_angular_velocity: [f64; 3],
     /// Final net force on the body, N.
     pub body_force: [f64; 3],
+    /// Declared uniform interface traction on the body in Pa, when the couple
+    /// binds `traction` to a constant `Vector<Pa>` quantity.
+    pub body_traction: Option<[f64; 3]>,
+    /// Declared interface traction integrated over the sphere surface, N.
+    pub body_traction_force: Option<[f64; 3]>,
     /// Final torque about the body centre, N·m.
     pub body_torque: [f64; 3],
     /// Path length the body travelled, m.
@@ -1950,6 +1955,15 @@ fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, S
     (capacity, diffusivity)
 }
 
+/// Total force on the sphere from a declared uniform interface traction:
+/// `traction × 4πR²`, in N.
+pub(crate) fn traction_force_3d(config: &FlowThermal3DConfig) -> Option<[f64; 3]> {
+    config.body_traction.map(|traction| {
+        let area = 4.0 * std::f64::consts::PI * config.sphere_radius.powi(2);
+        [traction[0] * area, traction[1] * area, traction[2] * area]
+    })
+}
+
 /// The 3D flow configuration shared by the host and device paths.
 fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
     let mut flow_config = FlowConfig3D::new(config.kinematic_viscosity)
@@ -2081,6 +2095,7 @@ fn execute_flow3d_held(
     }
 
     let sphere = &config.sphere;
+    let traction_force = traction_force_3d(config);
     let mut temperature = config.temperature.clone();
     let capacity = config.capacity.clone();
     let diffusivity = config.diffusivity.clone();
@@ -2184,6 +2199,8 @@ fn execute_flow3d_held(
             body_velocity: [0.0; 3],
             body_angular_velocity: [0.0; 3],
             body_force: [0.0; 3],
+            body_traction: config.body_traction,
+            body_traction_force: traction_force,
             body_torque: [0.0; 3],
             body_travel: 0.0,
             body_held: true,
@@ -2223,6 +2240,12 @@ fn execute_flow3d_free(
     .map_err(|error| format!("the body could not be built: {error}"))?;
     let mut body = body;
     body.angular_velocity = config.body_angular_velocity;
+    // A declared uniform surface traction integrates over the sphere to
+    // `traction × 4πR²`; the uniform moment about the centre is zero.
+    let traction_force = traction_force_3d(config);
+    if let Some(force) = traction_force {
+        body.external_force = force;
+    }
     let mut coupled = Flow3DBody::new(config.grid.clone(), flow_config_3d(config), body)
         .map_err(|error| format!("the coupled 3D flow could not be built: {error}"))?;
     if config.velocity != [0.0, 0.0, 0.0] {
@@ -2369,6 +2392,8 @@ fn execute_flow3d_free(
             body_velocity: body.velocity,
             body_angular_velocity: body.angular_velocity,
             body_force: body.force,
+            body_traction: config.body_traction,
+            body_traction_force: traction_force,
             body_torque: body.torque,
             body_travel: body.travelled,
             body_held: false,
@@ -3239,6 +3264,7 @@ fn run_surrogate_flow3d(
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
     let sphere = &config.sphere;
+    let traction_force = traction_force_3d(config);
 
     let raw_steps = config.duration / plan.dt;
     let natural = if (raw_steps - raw_steps.round()).abs() < 1e-9 {
@@ -3344,6 +3370,8 @@ fn run_surrogate_flow3d(
             body_velocity: [0.0; 3],
             body_angular_velocity: [0.0; 3],
             body_force: [0.0; 3],
+            body_traction: config.body_traction,
+            body_traction_force: traction_force,
             body_torque: [0.0; 3],
             body_travel: 0.0,
             body_held: true,
@@ -6600,6 +6628,23 @@ impl Report<'_> {
         )?;
         writeln!(
             f,
+            "body net force: ({:?}, {:?}, {:?}) N",
+            flow.body_force[0], flow.body_force[1], flow.body_force[2]
+        )?;
+        if let (Some(traction), Some(force)) = (flow.body_traction, flow.body_traction_force) {
+            writeln!(
+                f,
+                "declared interface traction: ({:?}, {:?}, {:?}) Pa",
+                traction[0], traction[1], traction[2]
+            )?;
+            writeln!(
+                f,
+                "declared interface traction force: ({:?}, {:?}, {:?}) N",
+                force[0], force[1], force[2]
+            )?;
+        }
+        writeln!(
+            f,
             "body angular velocity: ({:?}, {:?}, {:?}) rad/s",
             flow.body_angular_velocity[0],
             flow.body_angular_velocity[1],
@@ -8145,6 +8190,23 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(flow.body_force[1]),
                 json_number(flow.body_force[2])
             ));
+            match (flow.body_traction, flow.body_traction_force) {
+                (Some(traction), Some(force)) => {
+                    out.push_str(&format!(
+                        "  \"body_traction\": [{}, {}, {}],\n",
+                        json_number(traction[0]),
+                        json_number(traction[1]),
+                        json_number(traction[2])
+                    ));
+                    out.push_str(&format!(
+                        "  \"body_traction_force\": [{}, {}, {}],\n",
+                        json_number(force[0]),
+                        json_number(force[1]),
+                        json_number(force[2])
+                    ));
+                }
+                _ => out.push_str("  \"body_traction\": null,\n  \"body_traction_force\": null,\n"),
+            }
             out.push_str(&format!(
                 "  \"body_torque\": [{}, {}, {}],\n",
                 json_number(flow.body_torque[0]),

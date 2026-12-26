@@ -11,8 +11,12 @@
 //! where the volume integral is the face-weighted momentum sink the flow step
 //! books as [`FlowImpulse3D::drag`](super::FlowImpulse3D). Every face that
 //! touches a body cell contributes its own control volume, so the sum is the
-//! discrete force of the fluid on the sphere. At rest in still fluid both terms
-//! vanish, which is what makes a neutrally buoyant sphere stay put.
+//! discrete force of the fluid on the sphere, plus any declared external force
+//! [`RigidBody3D::external_force`]. A uniform interface traction `t` on the
+//! sphere's surface enters as that force, `F = t ∮ dA = t · 4πa²` for a sphere,
+//! and has zero moment about the centre, so it adds no torque. At rest in still
+//! fluid both terms vanish, which is what makes a neutrally buoyant sphere stay
+//! put.
 //!
 //! The sphere's velocity, centre and [`Region3D`] are advanced with the flow's
 //! own step, `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, and the mask is
@@ -112,6 +116,9 @@ pub struct RigidBody3D {
     pub fluid_density: f64,
     /// Gravitational acceleration in m/s²; zero leaves only the fluid traction.
     pub gravity: [f64; 3],
+    /// Declared external force in N, such as a uniform interface traction
+    /// integrated over the sphere surface; zero when none is declared.
+    pub external_force: [f64; 3],
     /// Net force on the sphere in N.
     pub force: [f64; 3],
     /// Net torque about the centre in N·m.
@@ -169,6 +176,7 @@ impl RigidBody3D {
             density,
             fluid_density,
             gravity,
+            external_force: [0.0; 3],
             force: [0.0; 3],
             torque: [0.0; 3],
             travelled: 0.0,
@@ -234,10 +242,14 @@ impl RigidBody3D {
         self.gravity != [0.0; 3]
     }
 
-    /// Whether the body is released rather than held: a declared gravity or
-    /// initial velocity/angular velocity integrates its motion.
+    /// Whether the body is released rather than held: a declared gravity, a
+    /// declared external force or initial velocity/angular velocity integrates
+    /// its motion.
     pub fn released(&self) -> bool {
-        self.gravity_active() || self.velocity != [0.0; 3] || self.angular_velocity != [0.0; 3]
+        self.gravity_active()
+            || self.external_force != [0.0; 3]
+            || self.velocity != [0.0; 3]
+            || self.angular_velocity != [0.0; 3]
     }
 
     /// Translational added mass, kg: four times the displaced fluid's discrete
@@ -282,7 +294,8 @@ impl RigidBody3D {
         let mut force = [0.0; 3];
         let mut torque = [0.0; 3];
         for k in 0..3 {
-            force[k] = -fluid_impulse[k] / dt + net_weight * self.gravity[k];
+            force[k] =
+                -fluid_impulse[k] / dt + net_weight * self.gravity[k] + self.external_force[k];
             torque[k] = -fluid_torque[k] / dt;
         }
         let previous = self.velocity;
@@ -678,6 +691,7 @@ impl Flow3DBody {
             flow_step.impulse.body,
             flow_step.impulse.buoyancy,
             scale3(self.body.gravity, net_weight * flow_step.dt),
+            scale3(self.body.external_force, flow_step.dt),
             body_step.wall_impulse,
             scale3(
                 [
@@ -787,4 +801,34 @@ fn scale3(v: [f64; 3], factor: f64) -> [f64; 3] {
 
 fn magnitude3(v: [f64; 3]) -> f64 {
     v[0].hypot(v[1]).hypot(v[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_external_force_accelerates_the_body_and_is_reported() {
+        let mut ball =
+            RigidBody3D::new([0.5, 0.5, 0.5], [0.0; 3], 0.05, 998.0, 998.0, [0.0; 3]).unwrap();
+        assert!(!ball.released(), "a body with no force is held");
+        ball.external_force = [0.3, -0.4, 0.5];
+        assert!(
+            ball.released(),
+            "a declared external force releases the body"
+        );
+        let dt = 1.0e-3;
+        let step = ball
+            .advance(dt, [0.0; 3], [0.0; 3], 0.0, 0.0, None)
+            .unwrap();
+        assert_eq!(step.force, [0.3, -0.4, 0.5]);
+        assert_eq!(ball.force, [0.3, -0.4, 0.5]);
+        let mass = ball.mass();
+        let expected = [0.3 / mass * dt, -0.4 / mass * dt, 0.5 / mass * dt];
+        assert!((step.velocity[0] - expected[0]).abs() < 1e-15);
+        assert!((step.velocity[1] - expected[1]).abs() < 1e-15);
+        assert!((step.velocity[2] - expected[2]).abs() < 1e-15);
+        assert!(step.centre[0] > 0.5 && step.centre[1] < 0.5 && step.centre[2] > 0.5);
+        assert_eq!(step.torque, [0.0; 3]);
+    }
 }

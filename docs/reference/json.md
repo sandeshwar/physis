@@ -164,6 +164,8 @@ The 3D coupled incompressible-flow and thermal path (`Config::Flow3D`). Run
 | `body_velocity` | m/s | always | Three-element `[vx, vy, vz]` body velocity. |
 | `body_angular_velocity` | rad/s | always | Three-element angular-velocity vector. |
 | `body_net_force` | N | always | Three-element net force vector. |
+| `body_traction` | Pa | always | Three-element declared uniform interface traction, or `null` when the couple declares none. |
+| `body_traction_force` | N | always | Three-element traction integrated over the sphere surface, or `null`. |
 | `body_torque` | N·m | always | Three-element torque vector about the body centre. |
 | `body_distance_travelled` | m | always | Path length the body travelled. |
 | `body_held` | — | always | `true` when the body was held at its initial position. |

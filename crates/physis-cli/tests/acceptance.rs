@@ -880,6 +880,30 @@ fn json_number(body: &str, key: &str) -> f64 {
         .unwrap_or_else(|error| panic!("`{key}` is not a JSON number {value:?}: {error}"))
 }
 
+fn json_tuple3(body: &str, key: &str) -> [f64; 3] {
+    let marker = format!("\"{key}\":");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("JSON has no `{key}`:\n{body}"))
+        + marker.len();
+    let inside = body[start..]
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(tuple, _)| tuple)
+        .unwrap_or_else(|| panic!("`{key}` is not a JSON array:\n{body}"));
+    let parts: Vec<f64> = inside
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse()
+                .unwrap_or_else(|error| panic!("`{key}` component is not a number: {error}"))
+        })
+        .collect();
+    assert_eq!(parts.len(), 3, "`{key}` needs three components:\n{body}");
+    [parts[0], parts[1], parts[2]]
+}
+
 #[test]
 fn an_unknown_timestep_method_is_rejected_with_its_declaration() {
     let source = fs::read_to_string(example()).expect("the example is readable");
@@ -2355,6 +2379,110 @@ fn a_3d_gravity_declared_body_settles_like_the_library() {
     assert!(
         report.contains("body angular velocity:"),
         "the report names the angular velocity:\n{report}"
+    );
+}
+
+/// A 3D body with a constant declared couple traction is pushed along the
+/// traction direction; the integrated surface force joins the momentum ledger
+/// and is reported in text and JSON.
+#[test]
+fn a_3d_body_with_a_declared_traction_accelerates_and_reports_the_force() {
+    let source = SETTLING_3D_SOURCE
+        .replace("gravity: (0, -9.81, 0)<m/s^2>,", "")
+        .replace(
+            "let traction : Vector<Pa> = sigma · n_out",
+            "let traction : Vector<Pa> = (100, 0, 0)<Pa>",
+        );
+    assert_ne!(
+        source, SETTLING_3D_SOURCE,
+        "the fixture changed the traction"
+    );
+    let fixture = TempPhys::new(&source);
+    let output = fixture.run_with(&["--backend", "cpu", "--grid", "20", "--steps", "1"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the 3D traction run must succeed:\nstderr:\n{}\nstdout:\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let report = stdout(&output);
+    let centre = tuple3_after(&report, "body centre:");
+    let velocity = tuple3_after(&report, "body velocity:");
+    let force = tuple3_after(&report, "body net force:");
+    let traction = tuple3_after(&report, "declared interface traction:");
+    let traction_force = tuple3_after(&report, "declared interface traction force:");
+    let travelled = value_after(&report, "body distance travelled:");
+    let residual = value_after(&report, "body + fluid momentum residual:");
+
+    let expected_force = 100.0 * 4.0 * std::f64::consts::PI * 0.01 * 0.01;
+    assert!(
+        velocity[0] > 0.0,
+        "the declared +x traction must accelerate the sphere, got {velocity:?} m/s\n{report}"
+    );
+    assert!(
+        centre[0] > 0.05 && travelled > 0.0,
+        "the sphere must move along +x from 0.05 m, centre {centre:?} m, travelled {travelled:e} m\n{report}"
+    );
+    assert!(
+        (traction[0] - 100.0).abs() < 1e-12
+            && traction[1].abs() < 1e-12
+            && traction[2].abs() < 1e-12,
+        "the report must repeat the declared traction (100, 0, 0) Pa, got {traction:?}\n{report}"
+    );
+    assert!(
+        (traction_force[0] - expected_force).abs() < 1e-12 * expected_force
+            && traction_force[1].abs() < 1e-12
+            && traction_force[2].abs() < 1e-12,
+        "the integrated traction force must be traction × 4πR² = {expected_force:e} N, got \
+         {traction_force:?}\n{report}"
+    );
+    assert!(
+        (force[0] - expected_force).abs() < 1e-9 * expected_force
+            && force[1].abs() < 1e-9
+            && force[2].abs() < 1e-9,
+        "at the first step the net force must equal the declared {expected_force:e} N, got \
+         {force:?}\n{report}"
+    );
+    assert!(
+        residual < 1e-10,
+        "the declared traction must enter the body+fluid momentum budget, residual {residual:e}\n{report}"
+    );
+    let notes = stderr(&output);
+    assert!(
+        notes.contains("declared uniform interface traction"),
+        "the couple note must state the declared traction:\n{notes}"
+    );
+    assert!(
+        !notes.contains("held at its initial position"),
+        "a declared traction must release the body:\n{notes}"
+    );
+
+    let json = fixture.run_with(&["--backend", "cpu", "--grid", "20", "--steps", "1", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(0),
+        "the 3D traction JSON run must succeed:\nstderr:\n{}",
+        stderr(&json)
+    );
+    let body = stdout(&json);
+    let json_traction = json_tuple3(&body, "body_traction");
+    let json_force = json_tuple3(&body, "body_traction_force");
+    assert!(
+        (json_traction[0] - 100.0).abs() < 1e-12
+            && json_traction[1].abs() < 1e-12
+            && json_traction[2].abs() < 1e-12,
+        "the JSON report must carry the declared traction (100, 0, 0) Pa, got {json_traction:?}\n{body}"
+    );
+    assert!(
+        (json_force[0] - expected_force).abs() < 1e-12 * expected_force
+            && json_force[1].abs() < 1e-12
+            && json_force[2].abs() < 1e-12,
+        "the JSON report must carry the integrated force {expected_force:e} N, got {json_force:?}\n{body}"
+    );
+    assert!(
+        !body.contains("\"body_traction\": null"),
+        "the JSON report must not null the declared traction:\n{body}"
     );
 }
 

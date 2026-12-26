@@ -1109,10 +1109,11 @@ can update with `+=`. It requires the `on` set to be a `∂` boundary, compares
 the form and sign of both sides of a flux-continuity equation (a `flux(…)` call
 or a `… · n_out` normal component), and type-checks a `traction` binding as a
 force per area (`Vector<Pa>`). `physis run` applies a constant `traction`
-binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>`) as a uniform
-surface force on the 2D body; a stress-derived expression such as
-`sigma · n_out` is typed but not integrated, and the Brinkman penalization
-traction stays the default. For a flux-continuity equation it also
+binding (for example `let traction : Vector<Pa> = (100, 0)<Pa>` in 2D or
+`(100, 0, 0)<Pa>` in 3D) as a uniform surface force on the body (integrated as
+`traction × 2πR` N in 2D and `traction × 4πR²` N in 3D); a stress-derived
+expression such as `sigma · n_out` is typed but not integrated, and the
+Brinkman penalization traction stays the default. For a flux-continuity equation it also
 cross-checks each flux side against the `conserves` laws over the coupled
 entities: the flux dimension must match the conserved flux dimension of the law
 on that side, and when the law's divergence names symbols (a material
@@ -1269,8 +1270,9 @@ cover.
   flux, the orientation of an additive flux difference, or a traction balance
   beyond the binding's own type; the grammar has a single `traction` binding
   and no per-side traction equation. `physis run` integrates a constant
-  `traction` binding as a uniform surface force on the 2D body (the Brinkman
-  penalty is the default when the binding is absent or stress-derived).
+  `traction` binding as a uniform surface force on the body (`traction × 2πR` in
+  2D and `traction × 4πR²` in 3D; the Brinkman penalty is the default when the
+  binding is absent or stress-derived).
 - **Advisory solve settings.** The checker validates the horizon as a scalar
   time, `refine` and `sleep` guards as dimensionless comparisons, `timestep` as
   `local_cfl(max_courant: …)`, and the known `gpu_auto` target arguments
@@ -1309,9 +1311,10 @@ cover.
   cell-centred `Grid3D`. A momentum law lowers to the 3D coupled flow path; the
   default grid above the coupled solver's 64,000-cell budget (including the 80³
   example) stays conduction-only, while an explicit `--grid` runs the coupled
-  solve. A body that declares `gravity`, `vel` or `omega` translates and
-  rotates through the grid; a body that declares none of them is held. The
-  coupled path puts the momentum prediction, Brinkman penalization, projection
+  solve. A body that declares `gravity`, `vel`, `omega` or a constant couple
+  `traction` translates and rotates through the grid; a body that declares none
+  of them is held. The declared 3D traction is integrated as `traction × 4πR²`
+  N on the sphere. The coupled path puts the momentum prediction, Brinkman penalization, projection
   and thermal diffusion on the device at 32,768 cells or more and keeps them on
   the host below with a note; the 2D coupled path puts the momentum prediction,
   Brinkman penalization and pressure projection on the device at 65,536 cells

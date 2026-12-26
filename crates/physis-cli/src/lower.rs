@@ -513,6 +513,13 @@ pub struct FlowThermal3DConfig {
     pub body_angular_velocity: [f64; 3],
     /// Gravity acting on the body in m/s²; zero when the body declares none.
     pub body_gravity: [f64; 3],
+    /// Declared uniform interface traction on the body in Pa, when the couple
+    /// binds `traction` to a constant `Vector<Pa>` quantity.
+    ///
+    /// The body is a sphere, so the traction integrates to
+    /// `traction × 4πR²` N on the body; a uniform traction has zero moment
+    /// about the centre.
+    pub body_traction: Option<[f64; 3]>,
     /// Initial temperature field.
     pub temperature: Scalar3D,
     /// Piecewise volumetric heat capacity.
@@ -547,10 +554,14 @@ pub struct FlowThermal3DConfig {
 }
 
 impl FlowThermal3DConfig {
-    /// Whether the body is released rather than held: gravity or a declared
-    /// initial velocity/angular velocity integrates its motion.
+    /// Whether the body is released rather than held: gravity, a declared
+    /// interface traction or a declared initial velocity/angular velocity
+    /// integrates its motion.
     pub fn body_released(&self) -> bool {
         self.body_gravity != [0.0; 3]
+            || self
+                .body_traction
+                .is_some_and(|traction| traction != [0.0; 3])
             || self.body_velocity != [0.0; 3]
             || self.body_angular_velocity != [0.0; 3]
     }
@@ -2367,6 +2378,16 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let geometry = domain_geometry3d(domain)?;
     let body_shape = body_geometry3d(body)?;
 
+    let couple = couples.first().ok_or_else(|| {
+        LowerError::new(
+            &body.name,
+            "a `couple` declaration is required for the body interface",
+        )
+    })?;
+    let traction = declared_traction3d(couple)?;
+    let traction_force = integrated_traction_force3d(&traction, body_shape.radius);
+    let released = body_shape.released() || traction_force.is_some_and(|force| force != [0.0; 3]);
+
     let coupled = resolves_momentum(&laws);
     let mut notes = Vec::new();
 
@@ -2377,14 +2398,23 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     // above the budget stays on the conduction-only path.
     let coupled = coupled
         && (grid.nx() * grid.ny() * grid.nz() <= FLOW_3D_CELL_BUDGET
-            || (cells.is_some() && body_shape.released()));
+            || (cells.is_some() && released));
     if !coupled {
         notes.push(format!(
             "body `{}`: rigid-body motion (translation/rotation through the grid) is not \
              integrated; the body stays at its initial position",
             body.name
         ));
-    } else if !body_shape.released() {
+    } else if let Some(force) = traction_force.filter(|force| *force != [0.0; 3]) {
+        notes.push(format!(
+            "body `{}`: the declared interface traction {:?} Pa releases translation and rotation \
+             through the grid; integrated over the {:.4} m² surface it is a force of {:?} N",
+            body.name,
+            traction.declared().unwrap_or([0.0; 3]),
+            4.0 * std::f64::consts::PI * body_shape.radius * body_shape.radius,
+            force
+        ));
+    } else if !released {
         notes.push(format!(
             "body `{}`: no gravity, velocity or angular velocity is declared, so the body is \
              held at its initial position and the interface traction does not move it",
@@ -2409,7 +2439,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             body.name, body_shape.gravity
         ));
     }
-    if coupled && body_shape.released() {
+    if coupled && released {
         notes.push(format!(
             "body `{}`: the tank walls confine the body (inelastic contact), so a settling body \
              comes to rest on the floor instead of leaving the domain",
@@ -2532,24 +2562,38 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         )
     })?;
 
-    let couple = couples.first().ok_or_else(|| {
-        LowerError::new(
-            &body.name,
-            "a `couple` declaration is required for the body interface",
-        )
-    })?;
     check_couple(couple, domain, body, fluid_temperature, solid_temperature)?;
     if coupled {
-        let motion = if body_shape.released() {
+        let motion = if released {
             "body motion and rotation are integrated from the immersed-interface traction"
         } else {
             "the body is held because neither gravity nor a velocity is declared"
         };
-        notes.push(format!(
-            "couple `{}`: temperature continuity is realised by the piecewise material properties; \
-             the interface traction is integrated from the Brinkman penalization force ({motion})",
-            couple.name
-        ));
+        match &traction {
+            CoupleTraction3D::Constant(declared) => {
+                let force = integrated_traction_force3d(&traction, body_shape.radius)
+                    .unwrap_or([0.0; 3]);
+                notes.push(format!(
+                    "couple `{}`: temperature continuity is realised by the piecewise material \
+                     properties; the declared uniform interface traction ({:?}, {:?}, {:?}) Pa is \
+                     integrated over the body surface as a force of ({:?}, {:?}, {:?}) N, and the \
+                     Brinkman penalization force and torque remain the fluid's no-slip reaction, \
+                     {motion}",
+                    couple.name,
+                    declared[0],
+                    declared[1],
+                    declared[2],
+                    force[0],
+                    force[1],
+                    force[2]
+                ));
+            }
+            _ => notes.push(format!(
+                "couple `{}`: temperature continuity is realised by the piecewise material properties; \
+                 the interface traction is integrated from the Brinkman penalization force ({motion})",
+                couple.name
+            )),
+        }
     } else {
         notes.push(format!(
             "couple `{}`: temperature continuity is realised by the piecewise material properties; \
@@ -2752,6 +2796,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             body_velocity: body_shape.velocity,
             body_angular_velocity: body_shape.angular_velocity,
             body_gravity: body_shape.gravity,
+            body_traction: traction.declared(),
             temperature,
             capacity,
             diffusivity,
@@ -4591,6 +4636,59 @@ fn integrated_traction_force(traction: &CoupleTraction, radius: f64) -> Option<[
     let [tx, ty] = traction.declared()?;
     let perimeter = std::f64::consts::TAU * radius;
     Some([tx * perimeter, ty * perimeter])
+}
+
+/// What a 3D couple's `traction` binding declares.
+enum CoupleTraction3D {
+    /// No `traction` binding; the Brinkman penalization is the default.
+    None,
+    /// A constant `Vector<Pa>` quantity that can be integrated over the sphere.
+    Constant([f64; 3]),
+    /// A `traction` binding that is not a constant vector (for example a
+    /// stress-derived `sigma · n_out`); the Brinkman default is kept.
+    Symbolic,
+}
+
+impl CoupleTraction3D {
+    fn declared(&self) -> Option<[f64; 3]> {
+        match self {
+            CoupleTraction3D::Constant(traction) => Some(*traction),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the `traction` binding of a 3D couple. The checker has already
+/// required it to be a `Vector<Pa>` force per area; here a constant quantity
+/// is lowered into a uniform surface traction and an expression-valued binding
+/// stays on the Brinkman default.
+fn declared_traction3d(couple: &Couple) -> Result<CoupleTraction3D, LowerError> {
+    let Some(value) = couple.body.iter().find_map(|statement| match statement {
+        Stmt::Let { name, value, .. } if name.eq_ignore_ascii_case("traction") => Some(value),
+        _ => None,
+    }) else {
+        return Ok(CoupleTraction3D::None);
+    };
+    let constant = match &value.kind {
+        ExprKind::Quantity { value, .. } => {
+            matches!(&value.kind, ExprKind::Tuple(items) if items.len() == 3)
+        }
+        ExprKind::Tuple(items) => items.len() == 3,
+        _ => false,
+    };
+    if !constant {
+        return Ok(CoupleTraction3D::Symbolic);
+    }
+    let traction = vector3_in(value, None, "Pa", &couple.name, "the declared `traction`")?;
+    Ok(CoupleTraction3D::Constant(traction))
+}
+
+/// Total force on a sphere of `radius` from a uniform surface traction:
+/// `traction × 4πR²`, in N.
+fn integrated_traction_force3d(traction: &CoupleTraction3D, radius: f64) -> Option<[f64; 3]> {
+    let [tx, ty, tz] = traction.declared()?;
+    let area = 4.0 * std::f64::consts::PI * radius * radius;
+    Some([tx * area, ty * area, tz * area])
 }
 
 fn check_couple(
