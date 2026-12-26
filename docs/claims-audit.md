@@ -29,7 +29,7 @@ claims pinned by the docs-snippet tests.
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 268 | 0 | 17 | 29 | 314 |
+| 270 | 0 | 17 | 31 | 318 |
 
 ## README.md
 
@@ -127,6 +127,8 @@ claims pinned by the docs-snippet tests.
 | B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 | B23 | `coupled3d_gpu_throughput` baseline 32³ | `3.442e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 | B24 | 3D coupled throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND`; `xtask bench --check` | verified |
+| B25 | 2D tiled and adaptive GPU wall clocks at 512²: dense CPU 0.066 s, dense GPU 0.039 s, tiled GPU 0.040 s, adaptive GPU 0.310 s, adaptive CPU 0.375 s | `0.066` | timing-dependent measurement (`physis run examples/conduction_2d.phys --grid 512 --steps 3 ...`, release, best of three); the guard `docs_snippets.rs::gpu_tiled_and_adaptive_benchmark_layouts_match_cli` pins the 16-brick/6-dispatch tiled and 4156-brick/20-split adaptive layouts | excluded |
+| B26 | 3D tiled and adaptive GPU wall clocks at 80³: dense CPU 0.166 s, dense GPU 0.060 s, tiled GPU 0.061 s, adaptive GPU 0.115 s, adaptive CPU 0.055 s | `0.166` | same timing-dependent measurement (`physis run examples/hot_sphere_3d.phys --steps 2 ...`, release, best of three); the guard pins the 8-brick/5-dispatch tiled and 1056-brick/8-split adaptive layouts | excluded |
 
 ## ADR 0006: GPU compute model
 
@@ -362,6 +364,11 @@ claims pinned by the docs-snippet tests.
 | A33 | Adaptive conduction bricks | `268` | `physis run examples/conduction_2d.phys --amr --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
 | A35 | Adaptive conduction relative energy drift | `1.553410460575873e-15` | same run and test | verified |
+| A36 | 2D 512² tiled GPU layout: 16 bricks (4×4 of 128×128), 6 dispatches per step | `16` | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --tiles 4 4 --backend gpu`; pinned in `docs_snippets.rs::gpu_tiled_and_adaptive_benchmark_layouts_match_cli` (skips without an adapter) | verified |
+| A37 | 2D 512² adaptive GPU layout: 4156 bricks (64×64 base, up to level 1), 20 splits, 0 merges, cells [260864, 5120] | `4156` | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --amr --backend gpu`; same test | verified |
+| A38 | 3D 80³ tiled GPU layout: 8 bricks (2×2×2 of 40×40×40), 5 dispatches per step | `8` | `physis run examples/hot_sphere_3d.phys --steps 2 --tiles 2 2 2 --backend gpu`; same test | verified |
+| A39 | 3D 80³ adaptive GPU layout: 1056 bricks (10×10×10 base, up to level 1), 8 splits, 0 merges, cells [507904, 32768] | `1056` | `physis run examples/hot_sphere_3d.phys --steps 2 --amr --backend gpu`; same test | verified |
+| A40 | 2D and 3D tiled/adaptive GPU wall clocks (the benchmarks table's timings) | `0.066` | timing-dependent measurement; see B25/B26 | excluded |
 
 ## TVD advection, the validation wave and `--spatial-tau`
 
@@ -432,8 +439,9 @@ All timing rows above are excluded from `scripts/check-claims.sh`. Summarised:
   architecture A12/A13).
 - GPU speed-ups (ADR 0011 H04/H06; ADR 0006 G28 and G30/G31, where the 46–80×
   range is the coupled thermal step alone and G30/G31 compare the device
-  momentum path against the mixed path and the CPU end to end) and the 96³ 3D
-  GPU/CPU wall times (R33, A25).
+  momentum path against the mixed path and the CPU end to end), the 96³ 3D
+  GPU/CPU wall times (R33, A25), and the tiled/adaptive GPU wall clocks
+  (B25/B26, A40).
 - Training and per-step surrogate timings (ADR 0014 Q17/Q18), reaction solver
   costs (ADR 0008 K09), and the 256² reaction CPU/GPU wall times (R30, A23).
 - Adapter-reported limits that are properties of the host GPU (ADR 0006 G07).

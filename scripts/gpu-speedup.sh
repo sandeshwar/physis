@@ -70,6 +70,32 @@ measure_case() {
     fi
 }
 
+# Runs the tiled and adaptive conduction paths at the benchmark sizes in
+# docs/benchmarks.md. An empty grid uses the 3D example's default conduction
+# grid, where the tiled and adaptive drivers are available.
+measure_conduction_case() {
+    local name=$1 file=$2 grid=$3 steps=$4
+    shift 4
+    local tiles=("$@")
+    local grid_args=()
+    if [[ -n "$grid" ]]; then
+        grid_args=(--grid "$grid")
+    fi
+    local cpu gpu tiles_gpu amr_gpu amr_cpu
+    cpu=$(best_of "$name dense cpu" "$BIN" run "$file" ${grid_args[@]+"${grid_args[@]}"} --steps "$steps" --backend cpu)
+    gpu=$(best_of "$name dense gpu" "$BIN" run "$file" ${grid_args[@]+"${grid_args[@]}"} --steps "$steps" --backend gpu)
+    tiles_gpu=$(best_of "$name tiled gpu" "$BIN" run "$file" ${grid_args[@]+"${grid_args[@]}"} --steps "$steps" \
+        --tiles "${tiles[@]}" --backend gpu)
+    amr_gpu=$(best_of "$name amr gpu" "$BIN" run "$file" ${grid_args[@]+"${grid_args[@]}"} --steps "$steps" \
+        --amr --backend gpu)
+    amr_cpu=$(best_of "$name amr cpu" "$BIN" run "$file" ${grid_args[@]+"${grid_args[@]}"} --steps "$steps" \
+        --amr --backend cpu)
+    printf '%-18s dense cpu %8.3f s  dense gpu %8.3f s  tiled gpu %8.3f s  amr gpu %8.3f s  amr cpu %8.3f s\n' \
+        "$name" "$cpu" "$gpu" "$tiles_gpu" "$amr_gpu" "$amr_cpu"
+}
+
 measure_case "2d-coupled-256" examples/hot_sphere_2d.phys 256 2
 measure_case "2d-coupled-512" examples/hot_sphere_2d.phys 512 2
 measure_case "3d-96" examples/hot_sphere_3d.phys 96 2
+measure_conduction_case "2d-tiled-amr-512" examples/conduction_2d.phys 512 3 4 4
+measure_conduction_case "3d-tiled-amr-80" examples/hot_sphere_3d.phys "" 2 2 2 2
