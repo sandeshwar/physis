@@ -9,38 +9,146 @@ use crate::stencil::{Boundary, Grid, STENCIL_ALPHA};
 /// `(alpha, 0, 0, 0)`, i.e. two `vec4`s.
 pub(crate) const PARAMS_BYTES: u64 = 32;
 
-/// Validates that `grid` fits the adapter's buffer and dispatch limits for a
-/// solver holding `planes` `f32` fields.
-pub(crate) fn check_grid(device: &Device, grid: Grid, planes: u64) -> Result<(), GpuError> {
-    let limits = device.limits();
-    let buffer_bytes = (grid.len() as u64) * 4;
-    if buffer_bytes > limits.max_storage_buffer_binding_size {
+/// Keep pending readbacks bounded on long runs. A timed batch also needs a
+/// timestamp query set, which Metal limits to a small pool.
+pub(crate) const MAX_PENDING_BATCHES: usize = 8;
+
+/// Each dynamic offset must be a multiple of the device alignment, even
+/// when a single uniform block is larger than that alignment.
+pub(crate) fn uniform_stride(bytes: u64, alignment: u32) -> u64 {
+    bytes.next_multiple_of(u64::from(alignment))
+}
+
+#[test]
+fn dynamic_uniform_blocks_respect_the_adapter_alignment() {
+    assert_eq!(uniform_stride(48, 32), 64);
+    assert_eq!(uniform_stride(48, 16), 48);
+    assert_eq!(uniform_stride(224, 64), 256);
+    assert_eq!(uniform_stride(64, 256), 256);
+}
+
+/// Check a pipeline's entire storage binding count before wgpu builds its layout.
+pub(crate) fn check_storage_buffers(
+    kernel: &str,
+    required: u32,
+    available: u32,
+) -> Result<(), GpuError> {
+    if available < required {
         return Err(GpuError::LimitExceeded(format!(
-            "field needs {buffer_bytes} bytes but max storage binding is {} bytes",
-            limits.max_storage_buffer_binding_size
-        )));
-    }
-    if buffer_bytes > limits.max_buffer_size {
-        return Err(GpuError::LimitExceeded(format!(
-            "field needs {buffer_bytes} bytes but max buffer size is {} bytes",
-            limits.max_buffer_size
-        )));
-    }
-    let total = buffer_bytes * planes;
-    if total > limits.max_buffer_size {
-        return Err(GpuError::LimitExceeded(format!(
-            "{planes} fields need {total} bytes but max buffer size is {} bytes",
-            limits.max_buffer_size
-        )));
-    }
-    let (groups_x, groups_y) = grid.dispatch_groups();
-    let max_groups = limits.max_compute_workgroups_per_dimension;
-    if groups_x > max_groups || groups_y > max_groups {
-        return Err(GpuError::LimitExceeded(format!(
-            "dispatch of {groups_x}x{groups_y} workgroups exceeds {max_groups} per axis"
+            "{kernel} needs {required} storage buffers per shader stage, device supports {available}"
         )));
     }
     Ok(())
+}
+
+/// Haloed fields and staggered face arrays are indexed by u32 in WGSL.
+/// Reject oversized grids before any host or device arithmetic can wrap.
+pub(crate) fn check_grid_shape(extents: &[u32]) -> Result<(), GpuError> {
+    extents
+        .iter()
+        .try_fold(1_u32, |len, extent| len.checked_mul(extent.checked_add(2)?))
+        .ok_or_else(|| {
+            GpuError::InvalidConfig("haloed grid exceeds 32-bit shader indexing".to_owned())
+        })?;
+    Ok(())
+}
+
+#[test]
+fn grid_rejects_overflow_in_halo_and_volume() {
+    use crate::grid3d::Grid3D;
+    assert!(Grid::new(u32::MAX, 1).is_err());
+    assert!(Grid::new(65534, 65534).is_err());
+    assert!(Grid::new(65533, 65533).is_ok());
+    assert!(Grid3D::new(1, 1, u32::MAX).is_err());
+    assert!(Grid3D::cube(2048).is_err());
+    assert!(Grid3D::cube(1024).is_ok());
+}
+
+/// Compare the largest individual allocation and binding to the device
+/// limits. Storage planes are separate buffers, each limited independently.
+pub(crate) fn check_workload(
+    limits: &wgpu::Limits,
+    kernel: &str,
+    storage_buffers: u32,
+    buffer_bytes: u64,
+    groups: [u32; 3],
+    workgroup: [u32; 3],
+) -> Result<(), GpuError> {
+    check_storage_buffers(
+        kernel,
+        storage_buffers,
+        limits.max_storage_buffers_per_shader_stage,
+    )?;
+    let max_bytes = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    if buffer_bytes > max_bytes {
+        return Err(GpuError::LimitExceeded(format!(
+            "{kernel} needs a {buffer_bytes} byte field, device supports {max_bytes} bytes per storage buffer"
+        )));
+    }
+    let max_groups = limits.max_compute_workgroups_per_dimension;
+    if groups.iter().any(|&count| count > max_groups) {
+        return Err(GpuError::LimitExceeded(format!(
+            "{kernel} dispatch of {groups:?} workgroups exceeds {max_groups} per axis"
+        )));
+    }
+    let [x, y, z] = workgroup;
+    if x > limits.max_compute_workgroup_size_x
+        || y > limits.max_compute_workgroup_size_y
+        || z > limits.max_compute_workgroup_size_z
+        || x * y * z > limits.max_compute_invocations_per_workgroup
+    {
+        return Err(GpuError::LimitExceeded(format!(
+            "{kernel} workgroup of {workgroup:?} exceeds device limits"
+        )));
+    }
+    Ok(())
+}
+
+/// All 2D transport and stencil kernels use an 8x8 workgroup.
+pub(crate) fn check_grid(
+    device: &Device,
+    grid: Grid,
+    bytes_per_cell: u64,
+    storage_buffers: u32,
+) -> Result<(), GpuError> {
+    let (groups_x, groups_y) = grid.dispatch_groups();
+    check_workload(
+        &device.wgpu_device().limits(),
+        "2D grid",
+        storage_buffers,
+        grid.len() as u64 * bytes_per_cell,
+        [groups_x, groups_y, 1],
+        [8, 8, 1],
+    )
+}
+
+#[test]
+fn workload_checks_individual_fields_and_dispatch_limits() {
+    let limits = wgpu::Limits {
+        max_storage_buffers_per_shader_stage: 9,
+        max_storage_buffer_binding_size: 1024,
+        max_buffer_size: 2048,
+        max_compute_workgroups_per_dimension: 8,
+        max_compute_workgroup_size_x: 128,
+        ..Default::default()
+    };
+    let check = |buffers, bytes, groups, threads| {
+        check_workload(
+            &limits,
+            "test",
+            buffers,
+            bytes,
+            [groups, 1, 1],
+            [threads, 1, 1],
+        )
+    };
+    assert!(check(9, 1024, 8, 128).is_ok());
+    assert!(check(9, 2048, 8, 128).is_err());
+    assert!(check(12, 1024, 8, 128).is_err());
+    assert!(check(9, 1024, 9, 128).is_err());
+    assert!(check(9, 1024, 8, 256).is_err());
 }
 
 /// Encodes the kernel uniform block for `grid` and `boundary`.

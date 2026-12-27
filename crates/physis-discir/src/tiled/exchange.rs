@@ -13,15 +13,46 @@ use std::collections::btree_map::Entry;
 use physis_space::Cell;
 use physis_space::advect::{Axis, Face};
 
+use crate::{Bc, Bounds, Grid2D};
+
 /// Fluxes published by the bricks built in one substep.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FaceExchange {
     faces: BTreeMap<Face, f64>,
+    periodic_high: [Option<i64>; 2],
 }
 
 impl FaceExchange {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(grid: &Grid2D, bounds: Bounds) -> Self {
+        Self {
+            faces: BTreeMap::new(),
+            periodic_high: [
+                (bounds.left == Bc::Periodic && bounds.right == Bc::Periodic)
+                    .then_some(grid.nx() as i64 - 1),
+                (bounds.bottom == Bc::Periodic && bounds.top == Bc::Periodic)
+                    .then_some(grid.ny() as i64 - 1),
+            ],
+        }
+    }
+
+    // Both ends of a periodic axis are the same physical face. A sleeping
+    // brick must see a flux published at the opposite end of the domain.
+    fn canonical(&self, mut face: Face) -> Face {
+        let (coordinate, high) = match face.axis {
+            Axis::X => (&mut face.cell.x, self.periodic_high[0]),
+            Axis::Y => (&mut face.cell.y, self.periodic_high[1]),
+        };
+        if Some(*coordinate) == high {
+            *coordinate = -1;
+        }
+        face
+    }
+
+    /// Close faces whose transfer was too small to wake their other owner.
+    pub(crate) fn close(&mut self, faces: impl IntoIterator<Item = Face>) {
+        for face in faces {
+            self.faces.remove(&self.canonical(face));
+        }
     }
 
     /// Publishes the flux through `face`.
@@ -29,12 +60,22 @@ impl FaceExchange {
     /// Two bricks that compute the same shared face must agree bit for bit;
     /// the returned flag is `false` when the face was already present.
     pub(crate) fn publish(&mut self, face: Face, flux: f64) -> bool {
-        match self.faces.entry(face) {
+        let key = self.canonical(face);
+        match self.faces.entry(key) {
             Entry::Vacant(slot) => {
                 slot.insert(flux);
                 true
             }
-            Entry::Occupied(slot) => {
+            Entry::Occupied(mut slot) => {
+                // If the two user-supplied periodic endpoint velocities differ,
+                // prefer the low face, independently of brick iteration order.
+                if face != key {
+                    return false;
+                }
+                if key.cell.x == -1 || key.cell.y == -1 {
+                    slot.insert(flux);
+                    return false;
+                }
                 debug_assert_eq!(
                     slot.get().to_bits(),
                     flux.to_bits(),
@@ -47,7 +88,10 @@ impl FaceExchange {
 
     /// Published flux through `face`; faces that were never built carry none.
     pub(crate) fn rate(&self, face: Face) -> f64 {
-        self.faces.get(&face).copied().unwrap_or(0.0)
+        self.faces
+            .get(&self.canonical(face))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Largest magnitude among `faces`, ignoring unpublished ones.

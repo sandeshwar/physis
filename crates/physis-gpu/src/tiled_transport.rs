@@ -20,15 +20,15 @@
 //! The gather is a single extra dispatch per state plane per step: two gathers
 //! (before the first and second fine stages) plus the same two stage
 //! dispatches, optional coarse dispatch and boundary-balance pass the dense
-//! solver issues. Nothing round-trips through the host between steps. Because
-//! the halo is a fixed geometric exchange rather than an adaptive schedule,
+//! solver issues. The field stays on the device between steps. Because
+//! the halo follows a fixed geometric exchange,
 //! this driver currently advances every brick at the same local step;
 //! brick-level sleeping and multi-rate buckets stay on the CPU path in
 //! `physis-discir::tiled`.
 
 use crate::device::{Device, GpuError};
 use crate::stencil::Grid;
-use crate::support::{check_grid, map_buffer, read_back, storage_entry};
+use crate::support::{MAX_PENDING_BATCHES, check_grid, map_buffer, read_back, storage_entry};
 use crate::transport::{
     LocalStep, PARAMS_BYTES, TransportModel, bind, interleave, make_layout, make_pipeline,
     params_buffer, params_bytes, shader_module, staging_buffer, uniform_entry,
@@ -181,10 +181,10 @@ impl<'a> DsTiledTransportSolver<'a> {
         let tile = [side[0] + 2 * HALO, side[1] + 2 * HALO];
         let tiled_width = bricks[0] * tile[0];
         let tiled_height = bricks[1] * tile[1];
-        let tiled_stride = tiled_width + 2;
-        let tiled_len = ((u64::from(tiled_height) + 2) * u64::from(tiled_stride)) as usize;
         let tiled_grid = Grid::new(tiled_width, tiled_height)?;
-        check_grid(device, tiled_grid, 12)?;
+        let tiled_stride = tiled_grid.stride();
+        let tiled_len = tiled_grid.len();
+        check_grid(device, tiled_grid, 8, 9)?;
 
         let mut max_rate = 0.0_f64;
         let mut rates = vec![0.0_f64; (nx as usize) * (ny as usize)];
@@ -344,13 +344,10 @@ impl<'a> DsTiledTransportSolver<'a> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(BALANCE_PARAMS_BYTES as u32),
+        let param_stride = crate::support::uniform_stride(
+            BALANCE_PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = BALANCE_PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis tiled transport balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -693,11 +690,9 @@ impl<'a> DsTiledTransportSolver<'a> {
         Ok(())
     }
 
-    /// Boundary amounts accumulated since the last [`Self::upload_state`], in
-    /// joules (or scalar units) over the whole time integrated so far.
-    ///
-    /// Steps still held in the current batch are included once they have been
-    /// submitted, which [`Self::read_f64`] forces.
+    /// Boundary amounts in joules (or scalar units) for batches read back
+    /// since the last [`Self::upload_state`]. Call [`Self::read_f64`] first to
+    /// include all recorded and submitted steps.
     #[must_use]
     pub fn boundary_totals(&self) -> (f64, f64) {
         (self.boundary_in, self.boundary_out)
@@ -727,11 +722,15 @@ impl<'a> DsTiledTransportSolver<'a> {
         }
         if self.batch_steps == 0 {
             self.batch_dt = coarse_dt;
+            if self.pending.len() >= MAX_PENDING_BATCHES {
+                self.collect_pending()?;
+            }
             let dims = [
                 self.tiled_width,
                 self.tiled_height,
                 self.tiled_stride,
-                u32::from(self.mixed),
+                // The low bit requests all faces. Higher bits locate the walls.
+                (HALO << 1) | u32::from(self.mixed),
             ];
             let speed = [self.speed[0], self.speed[1], self.speed[2], self.speed[3]];
             let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];

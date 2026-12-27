@@ -43,8 +43,59 @@ pub struct Exporter {
 struct SeriesState {
     writer: SeriesWriter,
     dir: PathBuf,
+    reserved: Vec<PathBuf>,
     next_frame: usize,
     last_time: Option<f64>,
+}
+
+// Resolve existing symlinks and relative aliases even when the output file
+// itself does not yet exist.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| format!("could not resolve {}: {error}", path.display()))?;
+    for ancestor in absolute.ancestors() {
+        if let Ok(mut resolved) = fs::canonicalize(ancestor) {
+            // Handle paths like new-directory/../source.phys before any
+            // directories are created. Resolve existing symlinks first.
+            for component in absolute.strip_prefix(ancestor).unwrap().components() {
+                if component == std::path::Component::ParentDir {
+                    resolved.pop();
+                } else {
+                    resolved.push(component);
+                }
+            }
+            return Ok(resolved);
+        }
+    }
+    Err(format!("could not resolve {}", path.display()))
+}
+
+fn conflicts(path: &Path, other: &Path) -> bool {
+    if path.starts_with(other) || other.starts_with(path) {
+        return true;
+    }
+    // Canonicalisation leaves hard links under their different names.
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (fs::metadata(path), fs::metadata(other)) {
+        use std::os::unix::fs::MetadataExt;
+        return a.dev() == b.dev() && a.ino() == b.ino();
+    }
+    false
+}
+
+fn distinct_path(path: &Path, reserved: &[PathBuf]) -> Result<PathBuf, String> {
+    let resolved = resolve(path)?;
+    if reserved.iter().any(|other| conflicts(&resolved, other)) {
+        return Err(format!(
+            "export path {} conflicts with the input or another output",
+            path.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn frame_path(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("frame-{index:04}.vti"))
 }
 
 impl Exporter {
@@ -52,11 +103,17 @@ impl Exporter {
     ///
     /// # Errors
     ///
-    /// Returns a message when the series directory or collection cannot be
-    /// created.
-    pub fn new(options: ExportOptions) -> Result<Self, String> {
+    /// Returns a message for conflicting paths or when the series cannot be created.
+    pub fn new(source: &Path, options: ExportOptions) -> Result<Self, String> {
+        let mut reserved = vec![resolve(source)?];
+        for path in options.vti.iter().chain(&options.png) {
+            reserved.push(distinct_path(path, &reserved)?);
+        }
         let series = match &options.pvd {
             Some(dir) => {
+                // Validate before replacing any existing collection.
+                reserved.push(distinct_path(&dir.join("series.pvd"), &reserved)?);
+                distinct_path(&frame_path(dir, 0), &reserved)?;
                 let writer = SeriesWriter::create(dir, "series.pvd").map_err(|error| {
                     format!(
                         "could not create the PVD series in {}: {error}",
@@ -66,6 +123,7 @@ impl Exporter {
                 Some(SeriesState {
                     writer,
                     dir: dir.clone(),
+                    reserved,
                     next_frame: 0,
                     last_time: None,
                 })
@@ -90,6 +148,9 @@ impl Exporter {
         time: f64,
     ) -> Result<&[(PathBuf, u64)], String> {
         if let Some(field) = field {
+            if self.series.is_some() {
+                self.add_frame(field, time)?;
+            }
             if let Some(path) = self.options.vti.clone() {
                 let bytes = encode_vti(field);
                 self.write(&path, &bytes)?;
@@ -97,9 +158,6 @@ impl Exporter {
             if let Some(path) = self.options.png.clone() {
                 let bytes = encode_heatmap(field, self.options.png_size)?;
                 self.write(&path, &bytes)?;
-            }
-            if self.series.is_some() {
-                self.add_frame(field, time)?;
             }
         }
         if let Some(series) = &self.series {
@@ -123,9 +181,10 @@ impl Exporter {
         {
             return Ok(());
         }
-        let path = series
-            .dir
-            .join(format!("frame-{:04}.vti", series.next_frame));
+        let path = frame_path(&series.dir, series.next_frame);
+        if series.next_frame > 0 {
+            distinct_path(&path, &series.reserved)?;
+        }
         let bytes = encode_vti(field);
         fs::write(&path, &bytes)
             .map_err(|error| format!("could not write {}: {error}", path.display()))?;

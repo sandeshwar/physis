@@ -23,7 +23,7 @@
 //! update actually applied.
 
 use crate::field::{FaceVector2D, Scalar2D};
-use crate::grid::Grid2D;
+use crate::grid::{Bc, Grid2D, Location};
 use crate::kahan::KahanSum;
 
 /// Reconstruction used for the advective face value.
@@ -154,6 +154,19 @@ impl AdvectionDiffusion {
             || !self.capacity.on_grid(grid)
         {
             return Err(StepError::GridMismatch);
+        }
+        if state.location() != Location::Cell
+            || self.capacity.location() != Location::Cell
+            || self.diffusivity.location() != Location::Cell
+            || self.velocity.x.location() != Location::XFace
+            || self.velocity.y.location() != Location::YFace
+        {
+            return Err(StepError::InvalidProperty(
+                "expected cell-centred scalars and face-normal velocities",
+            ));
+        }
+        if !state.max_abs().is_finite() {
+            return Err(StepError::InvalidProperty("state must be finite"));
         }
         for (i, j) in self.capacity.cells() {
             let capacity = self.capacity.value(i as isize, j as isize);
@@ -320,8 +333,6 @@ pub fn face_fluxes(state: &Scalar2D, model: &AdvectionDiffusion) -> FaceFluxes {
     sample.apply_boundary();
     let mut velocity = model.velocity.clone();
     velocity.apply_boundary();
-    let mut diffusivity = model.diffusivity.clone();
-    diffusivity.apply_boundary();
 
     let mut fluxes = FaceFluxes::new(grid);
     let dx = grid.dx();
@@ -375,8 +386,7 @@ pub fn face_fluxes(state: &Scalar2D, model: &AdvectionDiffusion) -> FaceFluxes {
     fluxes
 }
 
-/// Face value of the capacity: taken from the upwind cell, clamped into the
-/// interior so a face on the domain boundary never reads an unfilled ghost.
+/// Capacity of the upwind cell, including across periodic boundaries.
 fn capacity_at(capacity: &Scalar2D, i: isize, j: isize, speed: f64, axis: Axis) -> f64 {
     let (di, dj) = match axis {
         Axis::X => (1, 0),
@@ -387,19 +397,34 @@ fn capacity_at(capacity: &Scalar2D, i: isize, j: isize, speed: f64, axis: Axis) 
     } else {
         (i, j)
     };
-    let grid = capacity.grid();
-    capacity.value(
-        upstream.0.clamp(0, grid.nx() as isize - 1),
-        upstream.1.clamp(0, grid.ny() as isize - 1),
-    )
+    coefficient_value(capacity, upstream.0, upstream.1)
 }
 
-/// Conductivity `capacity * alpha` of one cell, clamped into the interior.
+/// Conductivity `capacity * alpha` of one cell.
 fn conductivity_at(model: &AdvectionDiffusion, i: isize, j: isize) -> f64 {
-    let grid = model.diffusivity.grid();
-    let i = i.clamp(0, grid.nx() as isize - 1);
-    let j = j.clamp(0, grid.ny() as isize - 1);
-    model.diffusivity.value(i, j) * model.capacity.value(i, j)
+    coefficient_value(&model.diffusivity, i, j) * coefficient_value(&model.capacity, i, j)
+}
+
+/// Material coefficients wrap on periodic axes. At a physical wall, extend
+/// the adjacent material regardless of the boundary value of the scalar.
+pub(crate) fn coefficient_index(index: isize, count: usize, low: Bc, high: Bc) -> isize {
+    let count = count as isize;
+    if index < 0 && matches!(low, Bc::Periodic) {
+        count - 1
+    } else if index >= count && matches!(high, Bc::Periodic) {
+        0
+    } else {
+        index.clamp(0, count - 1)
+    }
+}
+
+pub(crate) fn coefficient_value(field: &Scalar2D, i: isize, j: isize) -> f64 {
+    let grid = field.grid();
+    let b = field.bounds();
+    field.value(
+        coefficient_index(i, grid.nx(), b.left, b.right),
+        coefficient_index(j, grid.ny(), b.bottom, b.top),
+    )
 }
 
 impl Scalar2D {
@@ -575,9 +600,18 @@ fn face_value(
     }
 }
 
-fn harmonic(a: f64, b: f64) -> f64 {
-    let sum = a + b;
-    if sum > 0.0 { 2.0 * a * b / sum } else { 0.0 }
+pub(crate) fn harmonic(a: f64, b: f64) -> f64 {
+    let product = 2.0 * a * b;
+    if product.is_normal() {
+        return product / (a + b);
+    }
+    // The intermediate product can underflow or overflow even when the
+    // harmonic mean is representable. Scale by the smaller coefficient.
+    let lo = a.min(b);
+    if lo == 0.0 {
+        return 0.0;
+    }
+    lo * (2.0 / (1.0 + lo / a.max(b)))
 }
 
 #[cfg(test)]

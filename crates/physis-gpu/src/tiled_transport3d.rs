@@ -27,15 +27,14 @@
 
 use crate::device::{Device, GpuError};
 use crate::grid3d::{Grid3D, WORKGROUP_X, WORKGROUP_Y, WORKGROUP_Z};
-use crate::support::{map_buffer, read_back, storage_entry};
+use crate::support::{MAX_PENDING_BATCHES, map_buffer, read_back, storage_entry, uniform_stride};
 use crate::transport3d::{
-    AdvectionScheme3D, LocalStep3D, MAX_BATCH, ModelBits, STAGE_PARAMS_BYTES, TOTALS_BYTES,
-    TimeScheme3D, TransportBounds3D, TransportModel3D, bind, check_grid3d, interleave, make_layout,
-    make_pipeline, pair_buffer, put_ds, put_u32, shader_module, stage_params_bytes, staging_buffer,
-    uniform_entry, uniform_entry_dynamic,
+    AdvectionScheme3D, LocalStep3D, MAX_BATCH, ModelBits, STAGE_PARAMS_BYTES, STAGE_WGSL,
+    TOTALS_BYTES, TimeScheme3D, TransportBounds3D, TransportModel3D, bind, check_grid3d,
+    interleave, make_layout, make_pipeline, pair_buffer, put_ds, put_u32, shader_module,
+    stage_params_bytes, staging_buffer, uniform_entry, uniform_entry_dynamic,
 };
 
-const STAGE_WGSL: &str = include_str!("transport3d_stage.wgsl");
 const GATHER_WGSL: &str = include_str!("transport3d_gather.wgsl");
 const BALANCE_WGSL: &str = include_str!("transport3d_tiled_balance.wgsl");
 
@@ -195,7 +194,7 @@ impl<'a> DsTiledTransportSolver3D<'a> {
             bricks[1] * tile[1],
             bricks[2] * tile[2],
         )?;
-        check_grid3d(device, tiled_grid, 12)?;
+        check_grid3d(device, tiled_grid, 6)?;
 
         let mut max_rate = 0.0_f64;
         for z in 0..nz {
@@ -344,13 +343,10 @@ impl<'a> DsTiledTransportSolver3D<'a> {
             &stage_params_bytes(tiled_grid, &model_bits, 0.0),
         );
 
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(BALANCE_PARAMS_BYTES as u32),
+        let param_stride = uniform_stride(
+            BALANCE_PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = BALANCE_PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis tiled transport 3d balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -769,6 +765,9 @@ impl<'a> DsTiledTransportSolver3D<'a> {
     fn flush(&mut self) -> Result<(), GpuError> {
         if self.batch_steps == 0 {
             return Ok(());
+        }
+        if self.pending.len() >= MAX_PENDING_BATCHES {
+            self.collect_pending()?;
         }
         let steps = self.batch_steps;
         let bytes = u64::from(steps) * TOTALS_BYTES;

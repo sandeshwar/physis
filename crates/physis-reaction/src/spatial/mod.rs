@@ -7,7 +7,7 @@
 //! hopping rate of species `s` from one cell to each of its four neighbours is
 //!
 //! ```text
-//! a_hop = Dₛ · A / h² · c = Dₛ · A / h² · m / (A h) = Dₛ m / h²
+//! a_hop = Dₛ · A / h · c = Dₛ · A / h · m / (A h) = Dₛ m / h²
 //! ```
 //!
 //! i.e. `Dₛ / h²` per molecule per face, the standard lattice discretisation of
@@ -98,3 +98,23 @@ mod solver;
 pub use solver::{
     Diffusivity, SpatialError, SpatialGrid, SpatialRunReport, SpatialSsa, SpatialStep, WallSide,
 };
+
+/// Check the total after replacing a batch, counting duplicate cells once.
+/// Only build a set when the cheap upper bound cannot establish safety.
+pub(crate) fn population_fits<C: Copy + Eq + std::hash::Hash>(
+    existing: impl Iterator<Item = (C, u64)> + Clone,
+    cells: &[C],
+    total: u64,
+) -> bool {
+    let current: u128 = existing.clone().map(|(_, n)| u128::from(n)).sum();
+    let limit = u128::from(u64::MAX);
+    if (cells.len() as u128 * u128::from(total)).saturating_add(current) <= limit {
+        return true;
+    }
+    let unique: std::collections::HashSet<_> = cells.iter().copied().collect();
+    let remaining: u128 = existing
+        .filter(|(cell, _)| !unique.contains(cell))
+        .map(|(_, n)| u128::from(n))
+        .sum();
+    (unique.len() as u128 * u128::from(total)).saturating_add(remaining) <= limit
+}

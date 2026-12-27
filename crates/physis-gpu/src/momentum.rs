@@ -12,7 +12,7 @@
 //!     https://docs.rs/physis-discir
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::stencil::Grid;
 use crate::support::{map_buffer, storage_entry};
 
@@ -439,7 +439,7 @@ impl<'a> MomentumPredictor<'a> {
         });
         let shader = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis momentum kernels"),
-            source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{MOMENTUM_WGSL}").into()),
+            source: shader_source(wgpu_device, MOMENTUM_WGSL),
         });
         let pipeline = |entry: &str| {
             wgpu_device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

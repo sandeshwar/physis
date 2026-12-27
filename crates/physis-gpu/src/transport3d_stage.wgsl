@@ -10,8 +10,7 @@
 // Every state read resolves the configured limits: Neumann mirrors the
 // adjacent interior cell, Dirichlet puts the wall on the boundary face
 // (cell ghost `2w - interior`), and periodic wraps to the opposite side.
-// Capacity and conductivity still clamp into the interior, matching
-// `capacity_at` and `conductivity_at` in `physis-discir`; the advective
+// Capacity and conductivity wrap only at periodic boundaries. The advective
 // wall flux (and the Dirichlet diffusive flux) is summed by the balance pass.
 //
 // `stage1` computes the fluxes of `state` and writes `out = state - dt * div F`
@@ -68,75 +67,6 @@ var<storage, read> inv_capacity: array<vec2<f32>>;
 @group(0) @binding(6)
 var<storage, read_write> out: array<vec2<f32>>;
 
-fn slot(x: i32, y: i32, z: i32) -> u32 {
-    return ((u32(z) + 1u) * params.shape.y + (u32(y) + 1u)) * params.shape.x + (u32(x) + 1u);
-}
-
-fn to_ds(value: vec2<f32>) -> Ds {
-    return Ds(value.x, value.y);
-}
-
-const BC_NEUMANN: u32 = 0u;
-const BC_DIRICHLET: u32 = 1u;
-const BC_PERIODIC: u32 = 2u;
-
-fn wrap(index: i32, count: i32) -> i32 {
-    let m = index % count;
-    if (m < 0) {
-        return m + count;
-    }
-    return m;
-}
-
-// Mirrors `resolve` in physis-discir's 3D field: a ghost index stays in
-// `-1..=count`, and an index outside that range wraps only when that side is
-// periodic.
-fn resolve_axis(index: i32, count: i32, low: u32, high: u32) -> i32 {
-    if (index == -1 && low == BC_PERIODIC) {
-        return count - 1;
-    }
-    if (index == count && high == BC_PERIODIC) {
-        return 0;
-    }
-    if (index >= -1 && index <= count) {
-        return index;
-    }
-    if (index < 0) {
-        if (low == BC_PERIODIC) {
-            return wrap(index, count);
-        }
-        return -1;
-    }
-    if (high == BC_PERIODIC) {
-        return wrap(index, count);
-    }
-    return count;
-}
-
-fn wall_left() -> Ds {
-    return Ds(params.wall_x.x, params.wall_x.y);
-}
-
-fn wall_right() -> Ds {
-    return Ds(params.wall_x.z, params.wall_x.w);
-}
-
-fn wall_bottom() -> Ds {
-    return Ds(params.wall_y.x, params.wall_y.y);
-}
-
-fn wall_top() -> Ds {
-    return Ds(params.wall_y.z, params.wall_y.w);
-}
-
-fn wall_back() -> Ds {
-    return Ds(params.wall_z.x, params.wall_z.y);
-}
-
-fn wall_front() -> Ds {
-    return Ds(params.wall_z.z, params.wall_z.w);
-}
-
 fn state_at(x: i32, y: i32, z: i32, one: f32) -> Ds {
     let nx = i32(params.dims.x);
     let ny = i32(params.dims.y);
@@ -178,26 +108,6 @@ fn state_at(x: i32, y: i32, z: i32, one: f32) -> Ds {
         }
     }
     return value;
-}
-
-fn clamp_x(x: i32) -> i32 {
-    return clamp(x, 0, i32(params.dims.x) - 1);
-}
-
-fn clamp_y(y: i32) -> i32 {
-    return clamp(y, 0, i32(params.dims.y) - 1);
-}
-
-fn clamp_z(z: i32) -> i32 {
-    return clamp(z, 0, i32(params.dims.z) - 1);
-}
-
-fn capacity_at(x: i32, y: i32, z: i32) -> Ds {
-    return to_ds(capacity[slot(clamp_x(x), clamp_y(y), clamp_z(z))]);
-}
-
-fn conductivity_at(x: i32, y: i32, z: i32) -> Ds {
-    return to_ds(conductivity[slot(clamp_x(x), clamp_y(y), clamp_z(z))]);
 }
 
 fn speed_x() -> Ds {

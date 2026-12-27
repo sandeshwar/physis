@@ -299,3 +299,25 @@ fn closed_domain_keeps_every_drop_of_mass() {
     assert_eq!(report.mass_start, 64.0);
     assert!(report.mass_drift() < 1e-12);
 }
+
+#[test]
+fn a_flux_below_the_wake_threshold_cannot_drain_an_awake_tile() {
+    let mut space = Space3::new(1).unwrap();
+    space.alloc(0, [0, 0, 0]).unwrap();
+    space.alloc(0, [0, 0, 1]).unwrap();
+    space.set(Cell3::new(0, 0, 6), 1.);
+    let mut schedule = Schedule3::new(ScheduleConfig {
+        sleep_activity: 1e-9,
+        sleep_after: 1,
+        wake_flux: 0.2,
+        ..config(1e-6)
+    });
+    let report = run3(
+        &mut space,
+        &mut schedule,
+        &Advection3::new([0., 0., 1.], 1.),
+        1,
+    );
+    assert!(schedule.is_asleep(physis_space::Key3::new(0, [0, 0, 1])));
+    assert!(report.mass_drift() < 1e-14, "{report:?}");
+}

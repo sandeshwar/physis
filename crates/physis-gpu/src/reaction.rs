@@ -26,9 +26,9 @@
 //! stencil reads the previous step's output without a host round-trip.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::stencil::Grid;
-use crate::support::{check_grid, read_back, storage_entry};
+use crate::support::{check_workload, read_back, storage_entry};
 
 const REACTION_WGSL: &str = include_str!("reaction.wgsl");
 
@@ -159,14 +159,27 @@ impl<'a> ReactionSolver<'a> {
                 "too many product species".to_owned(),
             ));
         }
-        let planes = 2 + 2 * product_deltas.len() as u64;
-        check_grid(device, grid, planes)?;
-
+        // All products share one double-single buffer, with a dummy plane
+        // for zero-product reactions.
+        let product_planes = product_deltas.len().max(1) as u64;
+        let slots = grid.len() as u64 * product_planes;
+        if slots > u64::from(u32::MAX) {
+            return Err(GpuError::InvalidConfig(
+                "product buffer exceeds 32-bit shader indexing".to_owned(),
+            ));
+        }
         let wgpu_device = device.wgpu_device();
-        let source = format!("{DS_WGSL}\n{REACTION_WGSL}");
+        check_workload(
+            &wgpu_device.limits(),
+            "reaction",
+            9,
+            8 * slots,
+            [grid.width().div_ceil(WORKGROUP), grid.height(), 1],
+            [WORKGROUP, 1, 1],
+        )?;
         let module = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis reaction kernel"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: shader_source(wgpu_device, REACTION_WGSL),
         });
         let layout = wgpu_device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("physis reaction layout"),

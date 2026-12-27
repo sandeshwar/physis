@@ -30,6 +30,7 @@ impl Grid3D {
                 "grid extents must be positive".to_owned(),
             ));
         }
+        crate::support::check_grid_shape(&[nx, ny, nz])?;
         Ok(Self { nx, ny, nz })
     }
 

@@ -276,7 +276,7 @@ claims pinned by the docs-snippet tests.
 | I04 | `frame-64³.vti` size | `2097683` | same test | verified |
 | I05 | `series.pvd` (10 frames) size | `839` | same test | verified |
 | I06 | 10-frame series total size | `20977669` | same test | verified |
-| I07 | `velocity-64³.vti` size | `8389282` | same test | verified |
+| I07 | `velocity-64³.vti` size | `8389290` | same test | verified |
 | I08 | Stored-deflate block overhead 0.008% | `0.008` | arithmetic: 5 bytes per 65535-byte block | verified |
 
 ## ADR 0013: Material point method
@@ -363,7 +363,7 @@ claims pinned by the docs-snippet tests.
 | A32 | 3D tissue O2 wall flux | `1.1678493513484398e-7` | `physis run examples/tissue_oxygen_3d.phys --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A33 | Adaptive conduction bricks | `268` | `physis run examples/conduction_2d.phys --amr --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
-| A35 | Adaptive conduction relative energy drift | `1.553410460575873e-15` | same run and test | verified |
+| A35 | Adaptive conduction relative energy drift | `0.0` | same run and test | verified |
 | A36 | 2D 512² tiled GPU layout: 16 bricks (4×4 of 128×128), 6 dispatches per step | `16` | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --tiles 4 4 --backend gpu`; pinned in `docs_snippets.rs::gpu_tiled_and_adaptive_benchmark_layouts_match_cli` (skips without an adapter) | verified |
 | A37 | 2D 512² adaptive GPU layout: 4156 bricks (64×64 base, up to level 1), 20 splits, 0 merges, cells [260864, 5120] | `4156` | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --amr --backend gpu`; same test | verified |
 | A38 | 3D 80³ tiled GPU layout: 8 bricks (2×2×2 of 40×40×40), 5 dispatches per step | `8` | `physis run examples/hot_sphere_3d.phys --steps 2 --tiles 2 2 2 --backend gpu`; same test | verified |

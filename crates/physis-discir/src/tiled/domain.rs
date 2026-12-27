@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
 
-use physis_space::advect::{Face, SUBSTEPS};
-use physis_space::schedule::{Plan, Schedule, ScheduleConfig, max_gradient};
+use physis_space::advect::Face;
+use physis_space::schedule::{MAX_BUCKETS, Plan, Schedule, ScheduleConfig, max_gradient};
 use physis_space::{Cell, Key, MAX_LEVEL, Space, SpaceError, TILE_SIDE, Tile};
 
 use crate::field::{FaceVector2D, Scalar2D};
-use crate::flux::{AdvectionDiffusion, AdvectionScheme, FaceFluxes, StepError, face_fluxes};
-use crate::grid::{Bc, Bounds, Grid2D, GridError};
+use crate::flux::{
+    AdvectionDiffusion, AdvectionScheme, FaceFluxes, StepError, coefficient_value, face_fluxes,
+};
+use crate::grid::{Bc, Bounds, Grid2D, GridError, Location};
 use crate::kahan::KahanSum;
 
 use super::exchange::{FaceExchange, x_face, y_face};
@@ -109,7 +111,7 @@ impl From<SpaceError> for TiledError {
 pub struct TiledInterval {
     /// Bricks planned into the fine bucket.
     pub fine: usize,
-    /// Bricks planned into the coarse bucket.
+    /// Bricks planned into any coarser bucket.
     pub coarse: usize,
     /// Bricks inert at plan time.
     pub asleep: usize,
@@ -145,6 +147,13 @@ struct Brick {
 }
 
 impl Brick {
+    fn touches_wall(&self, grid: &Grid2D, bounds: Bounds) -> bool {
+        (self.origin[0] == 0 && matches!(bounds.left, Bc::Dirichlet(_)))
+            || (self.origin[0] + self.side == grid.nx() && matches!(bounds.right, Bc::Dirichlet(_)))
+            || (self.origin[1] == 0 && matches!(bounds.bottom, Bc::Dirichlet(_)))
+            || (self.origin[1] + self.side == grid.ny() && matches!(bounds.top, Bc::Dirichlet(_)))
+    }
+
     /// Global key of the x-face at `local` `[face, row]`.
     fn x_face(&self, local: [usize; 2]) -> Face {
         x_face(self.origin, self.side, local)
@@ -217,6 +226,7 @@ pub struct TiledDomain {
     state_bounds: Bounds,
     capacity_field: Scalar2D,
     tally: BucketTally,
+    bucket_steps: [u64; MAX_BUCKETS],
 }
 
 impl TiledDomain {
@@ -288,6 +298,7 @@ impl TiledDomain {
             activity: Activity::default(),
             state_bounds: Bounds::default(),
             tally: BucketTally::default(),
+            bucket_steps: [0; MAX_BUCKETS],
         })
     }
 
@@ -320,6 +331,21 @@ impl TiledDomain {
     pub fn with_schedule(mut self, config: ScheduleConfig) -> Self {
         self.schedule = Schedule::new(config);
         self
+    }
+
+    /// Replaces the schedule with a `buckets`-level one (`2..=4`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buckets` is outside `2..=4`.
+    pub fn with_buckets(mut self, config: ScheduleConfig, buckets: u8) -> Self {
+        self.schedule = Schedule::with_buckets(config, buckets);
+        self
+    }
+
+    /// Number of time-step buckets (`2..=4`).
+    pub fn bucket_levels(&self) -> u8 {
+        self.schedule.bucket_levels()
     }
 
     /// The parent grid.
@@ -357,7 +383,10 @@ impl TiledDomain {
 
     /// Replaces the state's boundary conditions.
     pub fn set_bounds(&mut self, bounds: Bounds) {
-        self.state_bounds = bounds;
+        if self.state_bounds != bounds {
+            self.state_bounds = bounds;
+            self.schedule.reset_activity();
+        }
     }
 
     /// Overwrites the brick state from a field on the same grid.
@@ -366,8 +395,13 @@ impl TiledDomain {
     ///
     /// Returns [`TiledError::GridMismatch`] if `field` has a different shape.
     pub fn set_field(&mut self, field: &Scalar2D) -> Result<(), TiledError> {
-        if field.grid() != &self.grid {
+        if field.grid() != &self.grid || field.location() != Location::Cell {
             return Err(TiledError::GridMismatch);
+        }
+        if !field.max_abs().is_finite() {
+            return Err(TiledError::Model(StepError::InvalidProperty(
+                "state must be finite",
+            )));
         }
         for brick in &self.bricks {
             let tile = self
@@ -384,13 +418,13 @@ impl TiledDomain {
                 }
             }
         }
+        self.schedule.reset_activity();
         Ok(())
     }
 
     /// Copies the brick state back into a dense field.
     pub fn to_field(&self) -> Scalar2D {
         let mut field = Scalar2D::cell(self.grid.clone());
-        field.set_bounds(self.state_bounds);
         for brick in &self.bricks {
             let Some(tile) = self.space.tile(brick.key) else {
                 continue;
@@ -405,6 +439,7 @@ impl TiledDomain {
                 }
             }
         }
+        field.set_bounds(self.state_bounds);
         field
     }
 
@@ -429,6 +464,7 @@ impl TiledDomain {
         let (scalar_start, energy_start) = self.totals();
         let stats_before = *self.schedule.stats();
         let tally_before = self.tally;
+        let bucket_steps_before = self.bucket_steps;
 
         let mut max_fine_bricks = 0;
         let mut max_coarse_bricks = 0;
@@ -442,7 +478,13 @@ impl TiledDomain {
 
         let (scalar_end, energy_end) = self.totals();
         let stats = *self.schedule.stats();
+        let work = BucketTally::work(
+            self.schedule.bucket_levels(),
+            stats.bucket_tiles,
+            std::array::from_fn(|bucket| self.bucket_steps[bucket] - bucket_steps_before[bucket]),
+        );
         TiledRunReport {
+            work,
             cells: self.grid.cell_count(),
             bricks: self.bricks.len(),
             bricks_xy: self.bricks_xy,
@@ -469,29 +511,41 @@ impl TiledDomain {
         }
     }
 
-    /// Plans one coarse interval, runs its two substeps and flushes the coarse
-    /// bucket.
+    /// Advances one master interval, flushing each bucket at its own period.
     pub fn step_interval(&mut self) -> TiledInterval {
         let dt = self.schedule.config().dt;
         let plan = {
             let (space, bricks, index) = (&self.space, &self.bricks, &self.index);
             let activity = self.activity;
             let mut measure = |key: &Key, tile: &Tile| {
+                // The gradient inside the store cannot see a prescribed
+                // wall outside it. Keep those bricks responsive to forcing.
+                if bricks[index[key]].touches_wall(&self.grid, self.state_bounds) {
+                    return f64::MAX;
+                }
                 activity_of(activity, space, bricks, index, *key, tile, dt)
             };
             self.schedule.plan_interval(space, &mut measure)
         };
 
+        let side = self.brick_side;
+        let cells = side * side;
+        let levels = usize::from(self.schedule.bucket_levels());
+        let master = self.schedule.master_substeps();
         let mut woken: BTreeSet<Key> = BTreeSet::new();
-        let mut coarse: BTreeMap<Key, Vec<f64>> = plan
-            .coarse
-            .iter()
-            .map(|key| (*key, vec![0.0; self.brick_side * self.brick_side]))
+        let mut accumulators: Vec<BTreeMap<Key, Vec<f64>>> = (0..levels)
+            .map(|bucket| {
+                plan.bucket(bucket)
+                    .iter()
+                    .filter(|_| bucket != 0)
+                    .map(|key| (*key, vec![0.0; cells]))
+                    .collect()
+            })
             .collect();
 
-        for _ in 0..SUBSTEPS {
+        for substep in 0..master {
             let built = loop {
-                let candidate = self.build_fluxes(&plan, &woken);
+                let mut candidate = self.build_fluxes(&plan, &woken);
                 let newly: Vec<Key> = self
                     .schedule
                     .asleep()
@@ -503,6 +557,15 @@ impl TiledDomain {
                     })
                     .collect();
                 if newly.is_empty() {
+                    // A sleeping neighbor applies no balance. Do not debit the
+                    // active owner for a sub-threshold transfer either.
+                    if self.schedule.config().wake_flux > 0.0 {
+                        for key in self.schedule.asleep() {
+                            candidate
+                                .exchange
+                                .close(self.bricks[self.index[&key]].border_faces());
+                        }
+                    }
                     break candidate;
                 }
                 for key in newly {
@@ -510,30 +573,52 @@ impl TiledDomain {
                     woken.insert(key);
                 }
             };
-            self.apply_substep(&plan, &woken, &built, &mut coarse);
-            self.tally.fine_brick_steps += (plan.fine.len() + woken.len()) as u64;
+
+            // Bucket 0 and woken bricks advance on every finest substep.
+            for key in plan.fine.iter().chain(woken.iter()) {
+                let brick = &self.bricks[self.index[key]];
+                let balances = self.balances(brick, &built.by_brick[key], &built.exchange);
+                self.apply_balances(*key, &balances, dt);
+            }
+
+            // Coarser buckets accumulate their balance over their period.
+            for (bucket, sums) in accumulators.iter_mut().enumerate().skip(1) {
+                for key in plan.bucket(bucket) {
+                    let brick = &self.bricks[self.index[key]];
+                    let balances = self.balances(brick, &built.by_brick[key], &built.exchange);
+                    if let Some(sum) = sums.get_mut(key) {
+                        for (total, balance) in sum.iter_mut().zip(balances) {
+                            *total += balance;
+                        }
+                    }
+                }
+            }
+
+            // Flush each coarser bucket when its period closes.
+            for (bucket, sums) in accumulators.iter_mut().enumerate().skip(1) {
+                if (substep + 1) % self.schedule.bucket_period(bucket) != 0 {
+                    continue;
+                }
+                for key in plan.bucket(bucket) {
+                    if let Some(sum) = sums.get_mut(key) {
+                        self.apply_balances(*key, sum, dt);
+                        sum.fill(0.0);
+                    }
+                }
+                let steps = plan.bucket(bucket).len() as u64;
+                self.bucket_steps[bucket] += steps;
+                self.tally.coarse_brick_steps += steps;
+            }
+
+            let fine_steps = (plan.fine.len() + woken.len()) as u64;
+            self.bucket_steps[0] += fine_steps;
+            self.tally.fine_brick_steps += fine_steps;
             self.tally.skipped_brick_steps += plan.asleep.saturating_sub(woken.len()) as u64;
         }
 
-        let side = self.brick_side;
-        for (key, balances) in coarse {
-            let Some(&position) = self.index.get(&key) else {
-                continue;
-            };
-            let brick = &self.bricks[position];
-            let Some(tile) = self.space.tile_mut(key) else {
-                continue;
-            };
-            for (index, balance) in balances.iter().enumerate() {
-                let (lx, ly) = (index % side, index / side);
-                *tile.value_mut(lx, ly) -= dt * balance / brick.capacity[index];
-            }
-        }
-        self.tally.coarse_brick_steps += plan.coarse.len() as u64;
-
         TiledInterval {
             fine: plan.fine.len(),
-            coarse: plan.coarse.len(),
+            coarse: plan.buckets().skip(1).map(<[_]>::len).sum(),
             asleep: plan.asleep,
             woken: woken.len(),
         }
@@ -543,13 +628,8 @@ impl TiledDomain {
     fn build_fluxes(&self, plan: &Plan, woken: &BTreeSet<Key>) -> BuiltFluxes {
         let side = self.brick_side;
         let mut by_brick = BTreeMap::new();
-        let mut exchange = FaceExchange::new();
-        for key in plan
-            .fine
-            .iter()
-            .chain(plan.coarse.iter())
-            .chain(woken.iter())
-        {
+        let mut exchange = FaceExchange::new(&self.grid, self.state_bounds);
+        for key in plan.awake_tiles().chain(woken.iter()) {
             let brick = &self.bricks[self.index[key]];
             let padded = self.gather(brick);
             let fluxes = face_fluxes(&padded, &brick.model);
@@ -622,46 +702,20 @@ impl TiledDomain {
         exchange.max_abs(self.bricks[self.index[&key]].border_faces())
     }
 
-    /// Advances the fine bricks and accumulates the coarse ones.
-    fn apply_substep(
-        &mut self,
-        plan: &Plan,
-        woken: &BTreeSet<Key>,
-        built: &BuiltFluxes,
-        coarse: &mut BTreeMap<Key, Vec<f64>>,
-    ) {
-        let fine: Vec<Key> = plan.fine.iter().chain(woken.iter()).copied().collect();
-        let mut advanced = Vec::with_capacity(fine.len());
-        for key in &fine {
-            let brick = &self.bricks[self.index[key]];
-            let fluxes = &built.by_brick[key];
-            advanced.push((*key, self.balances(brick, fluxes, &built.exchange)));
-        }
-        let mut accumulated = Vec::with_capacity(plan.coarse.len());
-        for key in &plan.coarse {
-            let brick = &self.bricks[self.index[key]];
-            let fluxes = &built.by_brick[key];
-            accumulated.push((*key, self.balances(brick, fluxes, &built.exchange)));
-        }
-
-        let dt = self.schedule.config().dt;
+    /// Applies a per-cell flux balance to a brick with time step `dt`.
+    fn apply_balances(&mut self, key: Key, balances: &[f64], dt: f64) {
         let side = self.brick_side;
-        for (key, balances) in advanced {
-            let brick = &self.bricks[self.index[&key]];
-            let Some(tile) = self.space.tile_mut(key) else {
-                continue;
-            };
-            for (index, balance) in balances.iter().enumerate() {
-                let (lx, ly) = (index % side, index / side);
-                *tile.value_mut(lx, ly) -= dt * balance / brick.capacity[index];
-            }
-        }
-        for (key, balances) in accumulated {
-            if let Some(slots) = coarse.get_mut(&key) {
-                for (slot, balance) in slots.iter_mut().zip(balances) {
-                    *slot += balance;
-                }
-            }
+        let Some(&position) = self.index.get(&key) else {
+            return;
+        };
+        let Some(tile) = self.space.tile_mut(key) else {
+            return;
+        };
+        let capacity = &self.bricks[position].capacity;
+        for (slot, (balance, capacity)) in balances.iter().zip(capacity).enumerate() {
+            let lx = slot % side;
+            let ly = slot / side;
+            *tile.value_mut(lx, ly) -= dt * balance / capacity;
         }
     }
 
@@ -760,15 +814,9 @@ fn build_brick(
     let padded_side = side + 2 * HALO;
     let x0 = grid.origin()[0] + (origin[0] as f64 - HALO as f64) * dx;
     let y0 = grid.origin()[1] + (origin[1] as f64 - HALO as f64) * dy;
-    let padded = Grid2D::new(
-        x0,
-        y0,
-        x0 + padded_side as f64 * dx,
-        y0 + padded_side as f64 * dy,
-        padded_side,
-        padded_side,
-    )
-    .map_err(TiledError::Grid)?;
+    let padded = grid
+        .padded_brick([x0, y0], padded_side)
+        .map_err(TiledError::Grid)?;
 
     let mut velocity = FaceVector2D::zero(&padded);
     for py in 0..padded_side {
@@ -795,10 +843,18 @@ fn build_brick(
     let mut capacity = Scalar2D::cell(padded.clone());
     for py in 0..padded_side {
         for px in 0..padded_side {
-            let global_x = clamp_cell(origin[0] as isize + px as isize - HALO as isize, grid.nx());
-            let global_y = clamp_cell(origin[1] as isize + py as isize - HALO as isize, grid.ny());
-            diffusivity.set_value(px, py, model.diffusivity.value(global_x, global_y));
-            capacity.set_value(px, py, model.capacity.value(global_x, global_y));
+            let global_x = origin[0] as isize + px as isize - HALO as isize;
+            let global_y = origin[1] as isize + py as isize - HALO as isize;
+            diffusivity.set_value(
+                px,
+                py,
+                coefficient_value(&model.diffusivity, global_x, global_y),
+            );
+            capacity.set_value(
+                px,
+                py,
+                coefficient_value(&model.capacity, global_x, global_y),
+            );
         }
     }
     diffusivity.set_bounds(Bounds::neumann());
@@ -826,11 +882,6 @@ fn build_brick(
         },
         capacity: real_capacity,
     })
-}
-
-/// Clamps a padded cell coordinate into the parent grid's interior.
-fn clamp_cell(coordinate: isize, cells: usize) -> isize {
-    coordinate.clamp(0, cells as isize - 1)
 }
 
 /// Resolves one axis of a ghost coordinate to a stored cell plus a Dirichlet

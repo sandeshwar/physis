@@ -3,14 +3,14 @@
 use std::fmt;
 use std::time::Duration;
 
-use physis_space::advect::SUBSTEPS;
+use physis_space::schedule::{MAX_BUCKETS, WorkReport};
 
 /// One of the scheduler's buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bucket {
     /// Bricks advanced with a fine `dt` on every substep.
     Fine,
-    /// Bricks advanced once per interval with `2 dt`.
+    /// Bricks advanced at any coarser step size.
     Coarse,
     /// Bricks frozen because they were asleep.
     Asleep,
@@ -28,6 +28,38 @@ pub struct BucketTally {
 }
 
 impl BucketTally {
+    /// Count the full resolution equivalent of the steps actually executed,
+    /// including bricks woken after the schedule was planned.
+    pub(crate) fn work(
+        bucket_levels: u8,
+        bucket_tiles: [u64; MAX_BUCKETS],
+        bucket_steps: [u64; MAX_BUCKETS],
+    ) -> WorkReport {
+        WorkReport {
+            bucket_levels,
+            bucket_tiles,
+            bucket_steps,
+            actual_tile_steps: bucket_steps.iter().sum(),
+            all_finest_tile_steps: bucket_steps
+                .iter()
+                .enumerate()
+                .map(|(level, steps)| steps << level)
+                .sum(),
+        }
+    }
+
+    pub(crate) fn distribution(&self, work: &WorkReport) -> [f64; 3] {
+        let fine = self.fine_brick_steps as f64;
+        let active = work.all_finest_tile_steps as f64;
+        let skipped = self.skipped_brick_steps as f64;
+        let total = active + skipped;
+        if total == 0.0 {
+            [0.0; 3]
+        } else {
+            [fine / total, (active - fine) / total, skipped / total]
+        }
+    }
+
     pub fn steps(&self, bucket: Bucket) -> u64 {
         match bucket {
             Bucket::Fine => self.fine_brick_steps,
@@ -66,6 +98,8 @@ pub struct TiledRunReport {
     pub scalar_end: f64,
     pub energy_start: f64,
     pub energy_end: f64,
+    /// Work at each time-step level over this run.
+    pub work: WorkReport,
     /// Brick-steps taken per bucket.
     pub steps: BucketTally,
     /// Largest number of bricks in the fine bucket in one interval.
@@ -115,7 +149,7 @@ impl TiledRunReport {
     /// Steps in `bucket` averaged over the bricks.
     ///
     /// Fine and skipped counts are brick-substeps; coarse counts are
-    /// brick-intervals, one per brick per interval.
+    /// steps across all coarser buckets.
     pub fn steps_per_brick(&self, bucket: Bucket) -> f64 {
         if self.bricks == 0 {
             0.0
@@ -125,17 +159,9 @@ impl TiledRunReport {
     }
 
     /// Share of the brick-substeps routed to each bucket, `[fine, coarse,
-    /// asleep]`, with a coarse interval counted as two substeps.
+    /// asleep]`, weighting each coarser step by its actual period.
     pub fn level_distribution(&self) -> [f64; 3] {
-        let fine = self.steps.fine_brick_steps as f64;
-        let coarse = (self.steps.coarse_brick_steps * SUBSTEPS as u64) as f64;
-        let skipped = self.steps.skipped_brick_steps as f64;
-        let total = fine + coarse + skipped;
-        if total == 0.0 {
-            [0.0; 3]
-        } else {
-            [fine / total, coarse / total, skipped / total]
-        }
+        self.steps.distribution(&self.work)
     }
 
     /// The wall clock spent per brick-step.

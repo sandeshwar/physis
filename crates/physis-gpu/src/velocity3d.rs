@@ -40,6 +40,7 @@ pub type FaceVelocityHost3D = (Vec<f64>, Vec<f64>, Vec<f64>);
 /// buffers.
 #[derive(Clone)]
 pub struct StaggeredVelocity3D {
+    device: wgpu::Device,
     grid: Grid3D,
     x: wgpu::Buffer,
     y: wgpu::Buffer,
@@ -62,6 +63,7 @@ impl StaggeredVelocity3D {
             })
         };
         Self {
+            device: device.wgpu_device().clone(),
             grid,
             x: buffer("physis staggered velocity x", faces_x),
             y: buffer("physis staggered velocity y", faces_y),
@@ -81,8 +83,21 @@ impl StaggeredVelocity3D {
         velocity_y: &[f64],
         velocity_z: &[f64],
     ) -> Result<Self, GpuError> {
+        Self::validate_host(grid, velocity_x, velocity_y, velocity_z)?;
+        let (x, y, z) = face_counts(grid);
+        let limits = device.limits();
+        let bytes = x.max(y).max(z) as u64 * 8;
+        if bytes
+            > limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size)
+        {
+            return Err(GpuError::LimitExceeded(format!(
+                "staggered velocity needs a {bytes} byte storage buffer"
+            )));
+        }
         let handle = Self::zeros(device, grid);
-        handle.write_host(device, velocity_x, velocity_y, velocity_z)?;
+        handle.upload(device, velocity_x, velocity_y, velocity_z);
         Ok(handle)
     }
 
@@ -98,7 +113,28 @@ impl StaggeredVelocity3D {
         velocity_y: &[f64],
         velocity_z: &[f64],
     ) -> Result<(), GpuError> {
-        let (faces_x, faces_y, faces_z) = face_counts(self.grid);
+        self.check_device(device)?;
+        Self::validate_host(self.grid, velocity_x, velocity_y, velocity_z)?;
+        self.upload(device, velocity_x, velocity_y, velocity_z);
+        Ok(())
+    }
+
+    pub(crate) fn check_device(&self, device: &Device) -> Result<(), GpuError> {
+        if device.wgpu_device() != &self.device {
+            return Err(GpuError::InvalidConfig(
+                "shared velocity was allocated on a different device".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_host(
+        grid: Grid3D,
+        velocity_x: &[f64],
+        velocity_y: &[f64],
+        velocity_z: &[f64],
+    ) -> Result<(), GpuError> {
+        let (faces_x, faces_y, faces_z) = face_counts(grid);
         if velocity_x.len() != faces_x || velocity_y.len() != faces_y || velocity_z.len() != faces_z
         {
             return Err(GpuError::InvalidConfig(format!(
@@ -118,11 +154,14 @@ impl StaggeredVelocity3D {
                 "velocity must be finite".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    fn upload(&self, device: &Device, velocity_x: &[f64], velocity_y: &[f64], velocity_z: &[f64]) {
         let queue = device.queue();
         queue.write_buffer(&self.x, 0, &interleave(velocity_x));
         queue.write_buffer(&self.y, 0, &interleave(velocity_y));
         queue.write_buffer(&self.z, 0, &interleave(velocity_z));
-        Ok(())
     }
 
     /// Copies the shared buffers back to the host as `f64` arrays.
@@ -132,8 +171,9 @@ impl StaggeredVelocity3D {
     ///
     /// # Errors
     ///
-    /// Returns a readback failure from the device.
+    /// Rejects a different device or returns a readback failure.
     pub fn read_host(&self, device: &Device) -> Result<FaceVelocityHost3D, GpuError> {
+        self.check_device(device)?;
         Ok((
             read_face_pairs(device, &self.x)?,
             read_face_pairs(device, &self.y)?,

@@ -315,18 +315,6 @@ fn run(path: &Path, options: RunOptions) -> u8 {
         }
         return run_upscale(&config, ratio, zoom_threshold, json, backend);
     }
-    let mut exporter = if export.requested() {
-        match export::Exporter::new(export) {
-            Ok(exporter) => Some(exporter),
-            Err(error) => {
-                eprintln!("error: {error}");
-                return 2;
-            }
-        }
-    } else {
-        None
-    };
-
     if let Some(tiles) = tiles.as_deref() {
         return run_tiled(&config, tiles, steps, json, backend, started);
     }
@@ -339,11 +327,26 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     // thermal run whose grid is below the device threshold stays on the host
     // and says why, without requiring an adapter.
     #[cfg(feature = "surrogate")]
-    let surrogate_resolution = simulate::resolve_surrogate(&config);
+    let surrogate_resolution = simulate::resolve_surrogate(&config, steps);
     #[cfg(feature = "surrogate")]
     let surrogate_run = matches!(surrogate_resolution, simulate::SurrogateResolution::Run);
     #[cfg(not(feature = "surrogate"))]
     let surrogate_run = false;
+    // Preflight only kernels the selected grid will dispatch. An unsupported
+    // projection must follow the same auto/explicit policy as device acquisition.
+    let acquire = || {
+        let device = physis_gpu::Device::new()?;
+        match &config {
+            lower::Config::Flow(flow) if gpu::device_projection_wins(&flow.grid) => {
+                physis_gpu::PressureProjection::check_limits(&device)?
+            }
+            lower::Config::Flow3D(flow) if gpu::coupled3d_uses_device(flow) => {
+                physis_gpu::PressureProjection3D::check_limits(&device)?
+            }
+            _ => {}
+        }
+        Ok(device)
+    };
     let resolution = if surrogate_run {
         Resolution::Cpu { note: None }
     } else {
@@ -351,7 +354,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             (lower::Config::Reaction(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
             (lower::Config::Reaction(reaction), _) => {
                 if gpu::reaction_uses_device(reaction) {
-                    match backend::resolve(backend, physis_gpu::Device::new) {
+                    match backend::resolve(backend, acquire) {
                         Ok(resolution) => resolution,
                         Err(message) => {
                             eprintln!("error: {message}");
@@ -385,7 +388,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             (lower::Config::Thermal3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
             (lower::Config::Thermal3D(thermal), _) => {
                 if gpu::thermal3d_uses_device(thermal) {
-                    match backend::resolve(backend, physis_gpu::Device::new) {
+                    match backend::resolve(backend, acquire) {
                         Ok(resolution) => resolution,
                         Err(message) => {
                             eprintln!("error: {message}");
@@ -401,7 +404,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             (lower::Config::Flow3D(_), BackendRequest::Cpu) => Resolution::Cpu { note: None },
             (lower::Config::Flow3D(flow), _) => {
                 if gpu::coupled3d_uses_device(flow) {
-                    match backend::resolve(backend, physis_gpu::Device::new) {
+                    match backend::resolve(backend, acquire) {
                         Ok(resolution) => resolution,
                         Err(message) => {
                             eprintln!("error: {message}");
@@ -431,7 +434,7 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             }
             (lower::Config::Channel(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Flow(_), _) | (lower::Config::Thermal(_), _) => {
-                match backend::resolve(backend, physis_gpu::Device::new) {
+                match backend::resolve(backend, acquire) {
                     Ok(resolution) => resolution,
                     Err(message) => {
                         eprintln!("error: {message}");
@@ -444,6 +447,18 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     if let Resolution::Cpu { note: Some(note) } = &resolution {
         eprintln!("note: {note}");
     }
+
+    let mut exporter = if export.requested() {
+        match export::Exporter::new(path, export) {
+            Ok(exporter) => Some(exporter),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
 
     let export_enabled = exporter.is_some();
     let mut no_frames = simulate::NoFrames;

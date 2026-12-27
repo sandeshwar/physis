@@ -156,3 +156,18 @@ fn explicit_wakes_are_counted_once() {
     assert_eq!(schedule.stats().wakes, before + 1);
     assert!(!schedule.is_asleep(key));
 }
+
+#[test]
+fn a_flux_below_the_wake_threshold_cannot_drain_an_awake_tile() {
+    let mut space = Space::new(1).unwrap();
+    space.alloc_rect(0, [0, 0], [1, 0]).unwrap();
+    space.set(Cell::new(6, 0), 1.);
+    let mut schedule = Schedule::new(ScheduleConfig {
+        sleep_after: 1,
+        wake_flux: 0.2,
+        ..config()
+    });
+    let report = run(&mut space, &mut schedule, &Advection::new([1., 0.], 1.), 1);
+    assert!(schedule.is_asleep(Key::new(0, [1, 0])));
+    assert!(report.mass_drift() < 1e-14, "{report:?}");
+}

@@ -91,7 +91,7 @@ impl MassAction {
         if substrates == 0 {
             return Err(RateError::NoSubstrates);
         }
-        if self.rate_constant < 0.0 {
+        if !self.rate_constant.is_finite() || self.rate_constant < 0.0 {
             return Err(RateError::InvalidParameter("rate_constant"));
         }
         Ok(())
@@ -217,9 +217,12 @@ impl Arrhenius {
                 found: substrates,
             });
         }
-        if !(self.temperature.is_finite() && self.temperature > 0.0)
-            || self.pre_exponential < 0.0
-            || self.activation_energy < 0.0
+        if !(self.temperature.is_finite()
+            && self.temperature > 0.0
+            && self.pre_exponential.is_finite()
+            && self.pre_exponential >= 0.0
+            && self.activation_energy.is_finite()
+            && self.activation_energy >= 0.0)
         {
             return Err(RateError::InvalidParameter("arrhenius"));
         }
@@ -266,7 +269,9 @@ impl PowerLaw {
                 found: substrates,
             });
         }
-        if self.exponents.iter().any(|p| !(p.is_finite() && *p >= 0.0)) || self.rate_constant < 0.0
+        if self.exponents.iter().any(|p| !(p.is_finite() && *p >= 0.0))
+            || !self.rate_constant.is_finite()
+            || self.rate_constant < 0.0
         {
             return Err(RateError::InvalidParameter("power_law"));
         }
@@ -404,6 +409,16 @@ mod tests {
         );
         // The measured saturation error is the analytic 1/101.
         assert!((rel_high - 1.0 / 101.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn all_rate_parameters_must_be_finite() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(MassAction::new(invalid).validate(1).is_err());
+            assert!(PowerLaw::new(invalid, vec![1.0]).validate(1).is_err());
+            assert!(Arrhenius::new(invalid, 0.0, 300.0).validate(1).is_err());
+            assert!(Arrhenius::new(1.0, invalid, 300.0).validate(1).is_err());
+        }
     }
 
     #[test]

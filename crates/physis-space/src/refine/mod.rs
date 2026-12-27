@@ -775,10 +775,33 @@ impl Patch {
     /// Advances every brick by `dt` at the coarsest level, subcycling finer
     /// levels by `2^level`.
     pub fn advance(&mut self, flow: &Flow, dt: f64) {
+        self.advance_with_diffusion(flow, dt, 0.0);
+    }
+
+    /// Advances advection and diffusion with a shared conservative face flux.
+    /// Diffusivity is measured in base cells squared per unit time.
+    pub fn advance_with_diffusion(&mut self, flow: &Flow, dt: f64, diffusivity: f64) {
         if dt <= 0.0 {
             return;
         }
         let max_level = self.used_max_level();
+        // A level-l step lasts dt * h. Diffusion scales as 1/h², and
+        // centre spacing across a coarse-fine face is at least h/2.
+        // Bound the sum of outgoing weights even at the finest level.
+        let cycles = if diffusivity > 0.0 {
+            let speed = flow.velocity.iter().map(|v| v.abs()).sum::<f64>();
+            let rate =
+                speed + 4.0 * flow.velocity.len() as f64 * diffusivity / cell_size(max_level);
+            (dt * rate).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        for _ in 0..cycles {
+            self.advance_cycle(flow, dt / cycles as f64, diffusivity, max_level);
+        }
+    }
+
+    fn advance_cycle(&mut self, flow: &Flow, dt: f64, diffusivity: f64, max_level: u8) {
         let substeps = 1u32 << max_level;
         for sub in 0..substeps {
             for level in 0..=max_level {
@@ -786,14 +809,14 @@ impl Patch {
                     continue;
                 }
                 let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, flow, step_dt);
+                self.step_level(level, flow, step_dt, diffusivity);
             }
         }
         let pending = self.pending_mass();
         self.stats.peak_pending = self.stats.peak_pending.max(pending);
     }
 
-    fn step_level(&mut self, level: u8, flow: &Flow, dt: f64) {
+    fn step_level(&mut self, level: u8, flow: &Flow, dt: f64, diffusivity: f64) {
         let entries: Vec<(CellId, f64)> = self
             .registers
             .iter()
@@ -835,7 +858,7 @@ impl Patch {
                         } else {
                             flow.velocity[1]
                         };
-                        if velocity == 0.0 {
+                        if velocity == 0.0 && diffusivity == 0.0 {
                             continue;
                         }
                         let (fx, fy) = if axis == 0 {
@@ -875,8 +898,10 @@ impl Patch {
                             };
                             let self_upwind = (velocity > 0.0) == (sign > 0);
                             let upwind = if self_upwind { value } else { other };
-                            let transfer =
-                                f64::from(sign) * velocity * upwind * (end - offset) * dt;
+                            let distance = 0.5 * (h + cell_size(neighbour.level));
+                            let flux = f64::from(sign) * velocity * upwind
+                                + diffusivity * (value - other) / distance;
+                            let transfer = flux * (end - offset) * dt;
                             delta -= transfer / area;
                             if neighbour.level < level {
                                 register.push((neighbour, transfer));

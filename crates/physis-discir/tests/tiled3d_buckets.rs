@@ -16,7 +16,7 @@ fn four_buckets_are_used_and_saved_work_is_reported() {
     // One brick per amplitude: a triangle inside each brick keeps the peak
     // gradient equal to the brick's amplitude and returns to zero at the
     // shared faces, so the four buckets are populated deterministically.
-    let amplitudes = [0.2, 0.06, 0.03, 0.006];
+    let amplitudes = [0.2, 0.04, 0.02, 0.006];
     let mut field = Scalar3D::from_fn(grid.clone(), Location3D::Cell, |x, _, _| {
         let cell = (x * NX as f64).floor() as usize;
         let local = cell % 16;
@@ -40,6 +40,9 @@ fn four_buckets_are_used_and_saved_work_is_reported() {
     println!("{report}");
 
     assert_eq!(report.bucket_levels, 4);
+    assert_eq!(report.work.bucket_steps, [8, 4, 2, 1]);
+    assert_eq!(report.awake_brick_steps(), 15);
+    assert_eq!(report.level_distribution(), [0.25, 0.75, 0.]);
     assert_eq!(
         report.work.tiles_per_bucket(),
         &[1, 1, 1, 1],

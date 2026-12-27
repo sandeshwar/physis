@@ -213,6 +213,13 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<ParseError>) {
             let start = i;
             i = scan_number(source, i);
             let text = source.get(start..i).unwrap_or_default().to_string();
+            if !text.parse::<f64>().is_ok_and(f64::is_finite) {
+                errors.push(error(
+                    start,
+                    i,
+                    "numeric literal must be finite".to_string(),
+                ));
+            }
             tokens.push(Token {
                 kind: TokenKind::Number(text),
                 span: Span::new(start, i),

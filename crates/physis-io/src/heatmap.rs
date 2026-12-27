@@ -103,16 +103,22 @@ pub fn render_heatmap(field: &Scalar2D, options: &HeatmapOptions) -> Result<Rgba
     let mut image = RgbaImage::new(options.width, options.height)?;
     let (nx, ny) = field.extents();
     let (min, max) = options.range.unwrap_or_else(|| field_range(field));
-    let span = max - min;
+    // Halve opposite extreme bounds before subtracting to avoid an infinite span.
+    let scale = if (max - min).is_infinite() { 0.5 } else { 1.0 };
+    let min = min * scale;
+    let span = max * scale - min;
 
+    // Map pixel centres onto the source grid, including when downsampling.
+    let sample = |pixel: u32, pixels: u32, samples: usize| {
+        ((2 * u64::from(pixel) + 1) * samples as u64 / (2 * u64::from(pixels))) as usize
+    };
     for py in 0..options.height {
-        let j =
-            ((u64::from(options.height - 1 - py) * ny as u64) / u64::from(options.height)) as usize;
+        let j = sample(options.height - 1 - py, options.height, ny);
         for px in 0..options.width {
-            let i = ((u64::from(px) * nx as u64) / u64::from(options.width)) as usize;
+            let i = sample(px, options.width, nx);
             let value = field.value(i as isize, j as isize);
             let color = if value.is_finite() && span > 0.0 && span.is_finite() {
-                ramp_color((value - min) / span)
+                ramp_color((value * scale - min) / span)
             } else if value.is_finite() {
                 ramp_color(0.5)
             } else {
@@ -166,6 +172,21 @@ mod tests {
         assert_eq!(image.pixel(0, 0), [13, 8, 135, 255]);
         assert_eq!(image.pixel(1, 0), [187, 55, 84, 255]);
         assert_eq!(image.pixel(2, 0), [252, 255, 164, 255]);
+    }
+
+    #[test]
+    fn downsample_uses_pixel_centres_and_handles_extreme_finite_ranges() {
+        let grid = Grid2D::new(0.0, 0.0, 3.0, 1.0, 3, 1).unwrap();
+        let mut field = Scalar2D::cell(grid);
+        field.set_value(0, 0, -f64::MAX);
+        field.set_value(1, 0, 0.0);
+        field.set_value(2, 0, f64::MAX);
+
+        let two = render_heatmap(&field, &HeatmapOptions::new(2, 1)).unwrap();
+        assert_eq!(two.pixel(0, 0), ramp_color(0.0));
+        assert_eq!(two.pixel(1, 0), ramp_color(1.0));
+        let one = render_heatmap(&field, &HeatmapOptions::new(1, 1)).unwrap();
+        assert_eq!(one.pixel(0, 0), ramp_color(0.5));
     }
 
     #[test]

@@ -1257,6 +1257,15 @@ The checker types the body in a scope with its parameters and checks each call
 for the right argument count, dimension and topological form. A function is a
 pure expression: it has no statement block, and recursive calls are rejected.
 
+The CLI learned operator advances 2D conduction by whole steps of its trained
+duration. If the requested horizon requires a partial step, Physis uses the
+finite-volume solver and reports why. A `--steps` cap can end the run before
+the partial step. When `error_bound` is present, Physis also advances the
+training reference solver and checks the relative L2 error of the temperature
+field after every step. This adds work to the run. If the trajectory exceeds
+the bound, the finite-volume solver recomputes it before any frames are
+exported.
+
 ## Not yet implemented
 
 This list is the remaining gap between the blueprint and the code. The semantic

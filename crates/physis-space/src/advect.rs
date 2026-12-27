@@ -315,6 +315,16 @@ pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advect
                 .filter(|key| carried.max_border_flux(space, *key) > schedule.config().wake_flux)
                 .collect();
             if newly.is_empty() {
+                // The receiver applies no balance while it sleeps. Close
+                // sub-threshold faces on the donor side too. Added faces
+                // are already in `changed`, so both balances refresh below.
+                if schedule.config().wake_flux > 0.0 {
+                    for key in schedule.asleep() {
+                        for (cell, axis) in space.border_faces(key) {
+                            carried.faces.remove(&Face { cell, axis });
+                        }
+                    }
+                }
                 break;
             }
             for key in newly {

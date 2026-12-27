@@ -22,8 +22,8 @@ Scope notes:
   `Scalar3D` at the time. It now has `Grid3D`, `Scalar3D`, `Vector3D` and
   `FaceVector3D`, so this ADR is extended (not replaced) with a 3D path, a
   multi-array vector path and a time-series index.
-- Nothing else in the pipeline changes: the crate is additive, one workspace
-  dependency line, and the CLI wiring is deferred to the CLI owner.
+- The CLI uses this crate for scalar snapshots and time series. The solver
+  still owns the field layout and the times at which samples are available.
 
 ## Decision
 
@@ -99,9 +99,11 @@ values }`. Two constructors exist:
 
 Values are component-fastest per point: `u, v, w` for point 0, then point 1,
 and so on, with points in the same `i`-fastest order as the scalar writer.
-Each array declares the byte `offset` of its first value inside the appended
-block, so `VtiFrame::from_bytes` can read them independently and preserve the
-component order.
+Each array has its own little-endian `UInt64` payload length followed by the
+raw values. Its `offset` counts bytes from immediately after the `_` marker to
+that array’s length prefix. The second array starts at `8 + 24 · point_count`.
+`VtiFrame::from_bytes` also reads older Physis frames with one shared length
+prefix.
 
 Staggered velocities (`FaceVector3D`) are not exported yet: their components
 live on different face families, and flattening them to cell-centred point
@@ -130,8 +132,9 @@ parses with any XML parser.
 
 `SeriesWriter::create(dir, "series.pvd")` is the incremental form used by a
 run: `add_frame(time, path)` appends the frame, rewrites the `.pvd`
-immediately, and stores a path relative to the series directory when the frame
-lives under it (so the collection stays movable). Duplicate timestamps are
+by replacing the index with a complete temporary file, and stores frame paths
+relative to the collection’s own directory when the frame lives under the
+series directory. This keeps nested collections movable. Duplicate timestamps are
 compared by exact bit pattern and rejected with `PvdError::DuplicateTime`;
 NaN/infinite times are rejected with `PvdError::NonFiniteTime`. If the rewrite
 fails, the frame is not recorded, so the in-memory list never claims a frame
@@ -141,8 +144,8 @@ frames written so far.
 ### 5. PNG heatmap with a dependency-free encoder (`src/png.rs`, `src/heatmap.rs`)
 
 The encoder writes the PNG signature, `IHDR` (8-bit, colour type 6 = RGBA, no
-interlace), a single `IDAT` holding a zlib stream made entirely of **stored**
-deflate blocks, and `IEND`. Each block is `BFINAL/LEN/NLEN/raw bytes` with
+interlace), one or more `IDAT` chunks holding a zlib stream made entirely of
+**stored** deflate blocks, and `IEND`. Each block is `BFINAL/LEN/NLEN/raw bytes` with
 `LEN ^ NLEN == 0xFFFF`; rows carry filter byte `0`. CRC-32 is computed over
 each chunk type and body; Adler-32 over the unfiltered scanlines, as zlib
 requires. Stored blocks mean no Huffman code, no match finder, and a stream
@@ -154,8 +157,8 @@ inferno-like ramp (`(13,8,135)` → `(84,2,163)` → `(187,55,84)` → `(249,142
 → `(252,255,164)`), linearly interpolated and rounded. The field minimum maps
 to 0 and its maximum to 1 (`HeatmapOptions::with_range` pins a shared scale for
 animation frames); a constant field maps to 0.5; non-finite samples are
-transparent. Scaling is nearest-neighbour, so every output pixel is exactly one
-sample's colour, and rows are flipped so `+y` points up.
+transparent. Each output pixel takes the colour of the sample nearest its
+centre. Rows are flipped so `+y` points up.
 
 ### 6. Round-trip and structure tests
 
@@ -215,7 +218,7 @@ Measured by `tests/export.rs` on the same machine, from uncompressed appended
 | `frame-64³.vti` (one `Float64` array) | **2,097,683 bytes** (2,097,152 payload + 531 header/marker) |
 | `series.pvd` (10 frames) | **839 bytes** (83.9 bytes per `<DataSet>` line) |
 | 10-frame series (10 × frame + index) | **20,977,669 bytes** |
-| `velocity-64³.vti` (3-component velocity + magnitude) | **8,389,282 bytes** (6,291,456 + 2,097,152 payload + 674 header/marker) |
+| `velocity-64³.vti` (3-component velocity + magnitude) | **8,389,290 bytes** (6,291,456 + 2,097,152 payload + 682 header/marker) |
 
 So a scalar 3D frame costs exactly `8 · nx · ny · nz` bytes plus ~530 bytes of
 fixed header: **~2.0 MiB per 64³ frame**, and a 10-frame run is **~20.0 MiB**
@@ -243,29 +246,18 @@ let mut series = SeriesWriter::create("out", "series.pvd")?;
 series.add_frame(time, "out/frame-0100.vti")?;
 ```
 
-For the CLI, exposing this needs additive flags on `physis run` (for example
-`--vti <path>` and `--png <path>` plus `--png-size WxH`). The lowered
-`ThermalConfig`/`ReactionConfig` already produce a `Scalar2D` temperature or O₂
-field in `simulate.rs`; the handler only has to keep the final field instead of
-dropping it after the report and hand it to `VtiImage`/`render_heatmap`.
+`physis run` writes the final scalar field with `--vti <path>` for both 2D and
+3D runs. For a 2D field, `--png <path>` adds a heatmap at the field resolution
+or at the size selected by `--png-size WxH`.
 
-For 3D and series export the CLI has to do a little more, because the run loop
-owns time and naming:
-
-- keep the 3D state each output step (`Scalar3D`, and `Vector3D` where the case
-  has a velocity) instead of only the final field;
-- add `--vti3d <path>` (or a per-frame template such as `--vti3d out/frame-%04d.vti`)
-  and `--velocity3d <path>` flags mapped to `VtiImage::from_scalar3d` /
-  `VtiFrame::from_vector3d`;
-- add `--pvd <dir/series.pvd>` plus an output cadence (every `N` steps or every
-  `dt`); the handler writes each frame itself and calls
-  `SeriesWriter::create` once and `add_frame(time, frame_path)` per frame,
-  passing the run's actual time so the collection stays in step order. Duplicate
-  timestamps are surfaced as `PvdError::DuplicateTime`, which the CLI should
-  report rather than ignore.
-
-No change to `physis-discir` or the solver is required. That wiring is not part
-of this change.
+`--pvd <dir>` writes `series.pvd` and `frame-0000.vti` in that directory.
+The default series contains the final frame. With `--pvd-every N`, the CLI
+also records every Nth step at the run's actual simulation time and avoids
+duplicating a final frame already recorded at that time. Export paths must
+be distinct from the source module and each other. The CLI checks the index
+and first frame before creating the collection, then checks subsequent frame
+names as they are generated. Velocity frames are available through
+`VtiFrame` in the Rust API.
 
 ## Alternatives rejected
 

@@ -1,7 +1,7 @@
 //! A minimal RGBA PNG encoder with no external dependencies.
 //!
 //! The encoder writes the eight-byte signature, `IHDR` (8-bit, colour type 6,
-//! no interlacing), one `IDAT` holding a zlib stream of *stored* deflate
+//! no interlacing), `IDAT` chunks holding a zlib stream of *stored* deflate
 //! blocks, and `IEND`. Stored blocks mean the deflate layer is a length-prefixed
 //! copy: no Huffman tables, no match finder, and the bytes are trivially
 //! checkable. That trades roughly 0.02 % of file size for a few dozen lines of
@@ -29,11 +29,16 @@ impl RgbaImage {
     ///
     /// Rejects a zero dimension or an image too large to address.
     pub fn new(width: u32, height: u32) -> Result<Self, PngError> {
-        let pixels = Self::checked_len(width, height)?;
+        let len = Self::checked_len(width, height)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(len)
+            .map_err(|_| PngError::TooLarge)?;
+        pixels.resize(len, 0);
         Ok(Self {
             width,
             height,
-            pixels: vec![0; pixels],
+            pixels,
         })
     }
 
@@ -73,25 +78,45 @@ impl RgbaImage {
     }
 
     /// Colour of pixel `(x, y)`, counted from the top-left corner.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is out of bounds.
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let start = ((y as usize * self.width as usize) + x as usize) * 4;
+        let start = self.pixel_offset(x, y);
         let mut out = [0u8; 4];
         out.copy_from_slice(&self.pixels[start..start + 4]);
         out
     }
 
     /// Sets the colour of pixel `(x, y)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either coordinate is out of bounds.
     pub fn set(&mut self, x: u32, y: u32, color: [u8; 4]) {
-        let start = ((y as usize * self.width as usize) + x as usize) * 4;
+        let start = self.pixel_offset(x, y);
         self.pixels[start..start + 4].copy_from_slice(&color);
+    }
+
+    fn pixel_offset(&self, x: u32, y: u32) -> usize {
+        assert!(x < self.width && y < self.height, "pixel out of bounds");
+        ((y as usize * self.width as usize) + x as usize) * 4
     }
 
     fn checked_len(width: u32, height: u32) -> Result<usize, PngError> {
         if width == 0 || height == 0 {
             return Err(PngError::Empty);
         }
+        // PNG dimensions are 31-bit. This also bounds the byte count below 2^64.
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(PngError::TooLarge);
+        }
         let bytes = u64::from(width) * u64::from(height) * 4;
-        usize::try_from(bytes).map_err(|_| PngError::TooLarge)
+        if bytes > isize::MAX as u64 {
+            return Err(PngError::TooLarge);
+        }
+        Ok(bytes as usize)
     }
 }
 
@@ -100,7 +125,7 @@ impl RgbaImage {
 pub enum PngError {
     /// One dimension is zero.
     Empty,
-    /// The raster does not fit the address space.
+    /// The raster exceeds PNG or memory limits.
     TooLarge,
     /// A supplied buffer has the wrong size.
     WrongLength {
@@ -115,7 +140,7 @@ impl std::fmt::Display for PngError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PngError::Empty => write!(f, "a PNG needs a positive width and height"),
-            PngError::TooLarge => write!(f, "image dimensions overflow the address space"),
+            PngError::TooLarge => write!(f, "image dimensions exceed PNG or memory limits"),
             PngError::WrongLength { expected, got } => {
                 write!(f, "expected {expected} RGBA bytes, got {got}")
             }
@@ -143,7 +168,9 @@ pub fn encode_png(image: &RgbaImage) -> Vec<u8> {
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
 
-    chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    for data in zlib_stored(&raw).chunks(i32::MAX as usize) {
+        chunk(&mut out, b"IDAT", data);
+    }
     chunk(&mut out, b"IEND", &[]);
     out
 }
@@ -318,7 +345,25 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "pixel out of bounds")]
+    fn past_the_last_column_is_not_the_next_row() {
+        RgbaImage::new(2, 2).unwrap().set(2, 0, [0; 4]);
+    }
+
+    #[test]
     fn bad_buffers_are_rejected() {
+        assert!(matches!(
+            RgbaImage::new(u32::MAX, u32::MAX),
+            Err(PngError::TooLarge)
+        ));
+        assert!(matches!(
+            RgbaImage::new(i32::MAX as u32, i32::MAX as u32),
+            Err(PngError::TooLarge)
+        ));
+        assert!(matches!(
+            RgbaImage::from_rgba(u32::MAX, 1, Vec::new()),
+            Err(PngError::TooLarge)
+        ));
         assert!(matches!(RgbaImage::new(0, 4), Err(PngError::Empty)));
         assert!(matches!(
             RgbaImage::from_rgba(2, 2, vec![0; 3]),

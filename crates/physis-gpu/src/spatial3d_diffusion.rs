@@ -19,7 +19,7 @@
 //! census bookkeeping unchanged.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::support::{read_back, storage_entry};
 
 const DIFFUSION_WGSL: &str = include_str!("spatial3d_diffusion.wgsl");
@@ -142,10 +142,9 @@ impl<'a> SpatialDiffusion3D<'a> {
         }
 
         let wgpu_device = device.wgpu_device();
-        let source = format!("{DS_WGSL}\n{DIFFUSION_WGSL}");
         let module = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis spatial 3D diffusion kernel"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: shader_source(wgpu_device, DIFFUSION_WGSL),
         });
         let layout = wgpu_device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("physis spatial 3D diffusion layout"),

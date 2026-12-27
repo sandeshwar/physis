@@ -571,3 +571,70 @@ fn a_uniform_field_is_untouched() {
     println!("worst uniform-field change: {worst:.3e}");
     assert!(worst < 1.0e-10, "a uniform field moved by {worst:.3e}");
 }
+
+#[test]
+fn periodic_material_seams_transfer_the_same_heat_on_both_sides() {
+    use physis_gpu::CoupledModel3D;
+    let Some((device, _guard)) = device_or_skip("periodic material seams") else {
+        return;
+    };
+    let grid = Grid3D::cube(4).unwrap();
+    let mut capacity = vec![1.0; grid.len()];
+    let mut field = vec![0.0; grid.len()];
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                if [x, y, z].contains(&3) {
+                    capacity[grid.index(x, y, z)] = 2.0;
+                    field[grid.index(x, y, z)] = 1.0;
+                }
+            }
+        }
+    }
+    let diffusivity = vec![1.0; grid.len()];
+    let uniform = TransportModel3D::new(
+        1.0,
+        1.0,
+        1.0,
+        [0.5; 3],
+        capacity.clone(),
+        diffusivity.clone(),
+        0.5,
+    )
+    .with_scheme(AdvectionScheme3D::Upwind)
+    .with_time(TimeScheme3D::Euler)
+    .with_bounds(TransportBounds3D::periodic());
+    let faces = vec![0.5; 5 * 4 * 4];
+    let coupled = CoupledModel3D::new(
+        1.0,
+        1.0,
+        1.0,
+        faces.clone(),
+        faces.clone(),
+        faces,
+        capacity,
+        diffusivity,
+        0.5,
+    )
+    .with_scheme(AdvectionScheme3D::Upwind)
+    .with_time(TimeScheme3D::Euler)
+    .with_bounds(TransportBounds3D::periodic());
+    for mut solver in [
+        DsTransportSolver3D::new(&device, grid, uniform).unwrap(),
+        DsTransportSolver3D::new_coupled(&device, grid, coupled).unwrap(),
+    ] {
+        solver.upload_state(&field).unwrap();
+        let dt = 1.0 / 32.0;
+        solver.step(dt).unwrap();
+        let updated = solver.read_f64().unwrap();
+        // Each low face receives advection 0.5 * 2 plus conduction
+        // harmonic(1, 2) = 4/3. The three other faces are cold.
+        let corner = updated[grid.index(0, 0, 0)];
+        assert!((corner - 7.0 * dt).abs() < 1e-12, "corner = {corner}");
+        let (inflow, outflow) = solver.boundary_totals();
+        assert!(
+            inflow > 0.0 && (inflow - outflow).abs() < 1e-12,
+            "flux = {inflow}, {outflow}"
+        );
+    }
+}

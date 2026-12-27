@@ -29,7 +29,9 @@ use std::fmt;
 
 use crate::case::{SPHERE_RADIUS, SPHERE_TEMPERATURE, TANK_EXTENT, WATER_TEMPERATURE};
 use crate::field3d::{FaceVector3D, Scalar3D};
-use crate::flux::{AdvectionScheme, FluxBalance, StepError, TimeScheme};
+use crate::flux::{
+    AdvectionScheme, FluxBalance, StepError, TimeScheme, coefficient_index, harmonic,
+};
 use crate::grid::GridError;
 use crate::grid3d::{Bounds3D, Grid3D, Location3D, Region3D};
 use crate::kahan::KahanSum;
@@ -131,6 +133,20 @@ impl AdvectionDiffusion3D {
             || !self.capacity.on_grid(grid)
         {
             return Err(StepError::GridMismatch);
+        }
+        if state.location() != Location3D::Cell
+            || self.capacity.location() != Location3D::Cell
+            || self.diffusivity.location() != Location3D::Cell
+            || self.velocity.x.location() != Location3D::XFace
+            || self.velocity.y.location() != Location3D::YFace
+            || self.velocity.z.location() != Location3D::ZFace
+        {
+            return Err(StepError::InvalidProperty(
+                "expected cell-centred scalars and face-normal velocities",
+            ));
+        }
+        if !state.max_abs().is_finite() {
+            return Err(StepError::InvalidProperty("state must be finite"));
         }
         for (i, j, k) in self.capacity.cells() {
             let capacity = self.capacity.value(i as isize, j as isize, k as isize);
@@ -296,8 +312,6 @@ pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFlux
     sample.apply_boundary();
     let mut velocity = model.velocity.clone();
     velocity.apply_boundary();
-    let mut diffusivity = model.diffusivity.clone();
-    diffusivity.apply_boundary();
 
     let mut fluxes = FaceFluxes3D::new(grid);
     let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
@@ -358,8 +372,7 @@ pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFlux
     fluxes
 }
 
-/// Face value of the capacity: taken from the upwind cell, clamped into the
-/// interior so a face on the domain boundary never reads an unfilled ghost.
+/// Capacity of the upwind cell, including across periodic boundaries.
 fn capacity_at(capacity: &Scalar3D, i: isize, j: isize, k: isize, speed: f64, axis: Axis3D) -> f64 {
     let (di, dj, dk) = axis.offset();
     let upstream = if speed >= 0.0 {
@@ -367,21 +380,22 @@ fn capacity_at(capacity: &Scalar3D, i: isize, j: isize, k: isize, speed: f64, ax
     } else {
         (i, j, k)
     };
-    let grid = capacity.grid();
-    capacity.value(
-        upstream.0.clamp(0, grid.nx() as isize - 1),
-        upstream.1.clamp(0, grid.ny() as isize - 1),
-        upstream.2.clamp(0, grid.nz() as isize - 1),
-    )
+    coefficient_value3d(capacity, upstream.0, upstream.1, upstream.2)
 }
 
-/// Conductivity `capacity * alpha` of one cell, clamped into the interior.
+/// Conductivity `capacity * alpha` of one cell.
 fn conductivity_at(model: &AdvectionDiffusion3D, i: isize, j: isize, k: isize) -> f64 {
-    let grid = model.diffusivity.grid();
-    let i = i.clamp(0, grid.nx() as isize - 1);
-    let j = j.clamp(0, grid.ny() as isize - 1);
-    let k = k.clamp(0, grid.nz() as isize - 1);
-    model.diffusivity.value(i, j, k) * model.capacity.value(i, j, k)
+    coefficient_value3d(&model.diffusivity, i, j, k) * coefficient_value3d(&model.capacity, i, j, k)
+}
+
+pub(crate) fn coefficient_value3d(field: &Scalar3D, i: isize, j: isize, k: isize) -> f64 {
+    let grid = field.grid();
+    let b = field.bounds();
+    field.value(
+        coefficient_index(i, grid.nx(), b.left, b.right),
+        coefficient_index(j, grid.ny(), b.bottom, b.top),
+        coefficient_index(k, grid.nz(), b.back, b.front),
+    )
 }
 
 impl Scalar3D {
@@ -546,11 +560,6 @@ fn face_value(
     }
 }
 
-fn harmonic(a: f64, b: f64) -> f64 {
-    let sum = a + b;
-    if sum > 0.0 { 2.0 * a * b / sum } else { 0.0 }
-}
-
 /// Builds a stable `dt` from the local velocity and diffusivity in 3D.
 ///
 /// The CFL number of a cell is
@@ -608,7 +617,7 @@ impl CflControl3D {
     /// diffusivity (no limit).
     pub fn stable_dt(&self, model: &AdvectionDiffusion3D) -> Option<f64> {
         let rate = self.local_cfl(model, 1.0).max_abs();
-        if rate > 0.0 && rate.is_finite() {
+        if rate > 0.0 {
             Some(self.max_courant / rate)
         } else {
             None
@@ -619,7 +628,8 @@ impl CflControl3D {
     ///
     /// # Errors
     ///
-    /// Returns [`StepError`] when `requested` is not a positive finite number.
+    /// Returns [`StepError`] for an invalid request or when no positive
+    /// step can satisfy the stability limit.
     pub fn clamp_dt(&self, requested: f64, model: &AdvectionDiffusion3D) -> Result<f64, StepError> {
         if !requested.is_finite() {
             return Err(StepError::NonFiniteDt);
@@ -628,6 +638,9 @@ impl CflControl3D {
             return Err(StepError::NonPositiveDt);
         }
         Ok(match self.stable_dt(model) {
+            Some(limit) if limit <= 0.0 => {
+                return Err(StepError::InvalidProperty("no positive stable time step"));
+            }
             Some(limit) => requested.min(limit),
             None => requested,
         })

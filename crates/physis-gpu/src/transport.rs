@@ -33,18 +33,18 @@
 //!
 //! Steps are also batched: up to [`MAX_BATCH`] steps with the same coarse step
 //! are recorded into one command buffer and submitted together, with one
-//! uniform slot per step for the balance bookkeeping. The per-step device wait
-//! and 16-byte totals readback are gone; the host waits only when
-//! [`DsTransportSolver::read_f64`] is called (the census readback).
+//! uniform slot per step for the balance bookkeeping. The host collects
+//! timings and boundary totals at [`DsTransportSolver::read_f64`] or when
+//! the pending batch pool fills.
 //!
 //! When the adapter supports `TIMESTAMP_QUERY`, every step is bracketed by
 //! timestamps around its compute passes, so [`DsTransportSolver::gpu_timings`]
 //! reports GPU-only time next to the host wall clock.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::stencil::Grid;
-use crate::support::{check_grid, map_buffer, read_back, storage_entry};
+use crate::support::{MAX_PENDING_BATCHES, check_grid, map_buffer, read_back, storage_entry};
 
 const STAGE_WGSL: &str = include_str!("transport_stage.wgsl");
 const COARSE_WGSL: &str = include_str!("transport_coarse.wgsl");
@@ -67,11 +67,6 @@ const TOTALS_BYTES: u64 = 16;
 /// Largest number of steps recorded into one command buffer. The parameter and
 /// totals rings are sized for this many slots.
 const MAX_BATCH: u32 = 32;
-
-/// Timestamp query sets are pooled: Metal caps how many counter sample buffers
-/// can exist at once, so batches reuse a small pool and the host drains it when
-/// it fills.
-const QUERY_POOL: usize = 8;
 
 /// Coefficients and control for one thermal advection–diffusion solve.
 ///
@@ -350,7 +345,7 @@ impl<'a> DsTransportSolver<'a> {
                 }
             }
         }
-        check_grid(device, grid, 25)?;
+        check_grid(device, grid, 8, 9)?;
 
         let mut max_rate = 0.0_f64;
         let mut mask = vec![0.0_f32; len];
@@ -387,7 +382,7 @@ impl<'a> DsTransportSolver<'a> {
         let module = |label: &str, body: &str| {
             wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
+                source: shader_source(wgpu_device, body),
             })
         };
         let stage_module = module("physis transport stage kernel", STAGE_WGSL);
@@ -557,13 +552,10 @@ impl<'a> DsTransportSolver<'a> {
             speed,
         );
 
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(PARAMS_BYTES as u32),
+        let param_stride = crate::support::uniform_stride(
+            PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -573,7 +565,7 @@ impl<'a> DsTransportSolver<'a> {
 
         let timestamps = device.supports_timestamps();
         let query_pool = if timestamps {
-            (0..QUERY_POOL)
+            (0..MAX_PENDING_BATCHES)
                 .map(|slot| {
                     wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some(&format!("physis transport timestamps {slot}")),
@@ -801,7 +793,7 @@ impl<'a> DsTransportSolver<'a> {
                 "velocity must be finite".to_owned(),
             ));
         }
-        check_grid(device, grid, 25)?;
+        check_grid(device, grid, 8, 12)?;
 
         let mut velocity_x = model.velocity_x.clone();
         let mut velocity_y = model.velocity_y.clone();
@@ -809,28 +801,14 @@ impl<'a> DsTransportSolver<'a> {
             penalize_body_faces(nx, ny, body, &mut velocity_x, &mut velocity_y);
         }
 
-        let mut max_rate = 0.0_f64;
-        for y in 0..ny {
-            for x in 0..nx {
-                let rate = coupled_rate(
-                    &velocity_x,
-                    &velocity_y,
-                    &model.diffusivity,
-                    x,
-                    y,
-                    nx,
-                    stride,
-                    model.dx,
-                    model.dy,
-                );
-                if !rate.is_finite() {
-                    return Err(GpuError::InvalidConfig(
-                        "local CFL rate is not finite".to_owned(),
-                    ));
-                }
-                max_rate = max_rate.max(rate);
-            }
-        }
+        let max_rate = coupled_max_rate(
+            &velocity_x,
+            &velocity_y,
+            &model.diffusivity,
+            grid,
+            model.dx,
+            model.dy,
+        )?;
 
         let wgpu_device = device.wgpu_device();
         let balance_module =
@@ -946,13 +924,10 @@ impl<'a> DsTransportSolver<'a> {
             0.0,
         );
 
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(PARAMS_BYTES as u32),
+        let param_stride = crate::support::uniform_stride(
+            PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis coupled balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -1041,7 +1016,7 @@ impl<'a> DsTransportSolver<'a> {
 
         let timestamps = device.supports_timestamps();
         let query_pool = if timestamps {
-            (0..QUERY_POOL)
+            (0..MAX_PENDING_BATCHES)
                 .map(|slot| {
                     wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some(&format!("physis coupled timestamps {slot}")),
@@ -1162,18 +1137,16 @@ impl<'a> DsTransportSolver<'a> {
         self.timestamps
     }
 
-    /// Caps how many steps share one submission. `1` submits and reads the
-    /// boundary totals every step, which is the unbatched reference path used
-    /// to check that batching does not move the conservation audit.
+    /// Caps how many steps share one submission. Set to 1 for an unbatched
+    /// reference run. Readback can still be deferred until several submissions
+    /// are pending.
     pub fn set_batch_limit(&mut self, limit: u32) {
         self.batch_limit = limit.clamp(1, MAX_BATCH);
     }
 
-    /// Boundary amounts accumulated since the last [`Self::upload_state`], in
-    /// joules (or scalar units) over the whole time integrated so far.
-    ///
-    /// Steps still held in the current batch are included once they have been
-    /// submitted, which [`Self::read_f64`] forces.
+    /// Boundary amounts in joules (or scalar units) for batches read back
+    /// since the last [`Self::upload_state`]. Call [`Self::read_f64`] first to
+    /// include all recorded and submitted steps.
     #[must_use]
     pub fn boundary_totals(&self) -> (f64, f64) {
         (self.boundary_in, self.boundary_out)
@@ -1246,13 +1219,7 @@ impl<'a> DsTransportSolver<'a> {
                 "velocity must be finite".to_owned(),
             ));
         }
-        self.flush()?;
-        self.collect_pending()?;
-
-        let stride = self.grid.stride() as usize;
-        let dx = self.dx;
-        let dy = self.dy;
-        let Mode::Coupled(state) = &mut self.mode else {
+        let Mode::Coupled(state) = &self.mode else {
             return Err(GpuError::InvalidConfig(
                 "update_velocity needs a coupled solver".to_owned(),
             ));
@@ -1262,22 +1229,21 @@ impl<'a> DsTransportSolver<'a> {
         if let Some(body) = &state.body {
             penalize_body_faces(nx, ny, body, &mut penalized_x, &mut penalized_y);
         }
-        let mut max_rate = 0.0_f64;
-        for y in 0..ny {
-            for x in 0..nx {
-                max_rate = max_rate.max(coupled_rate(
-                    &penalized_x,
-                    &penalized_y,
-                    &state.diffusivity,
-                    x,
-                    y,
-                    nx,
-                    stride,
-                    dx,
-                    dy,
-                ));
-            }
-        }
+        let max_rate = coupled_max_rate(
+            &penalized_x,
+            &penalized_y,
+            &state.diffusivity,
+            self.grid,
+            self.dx,
+            self.dy,
+        )?;
+
+        // Queue writes follow previously submitted work. Keep the pending
+        // batches intact until both their timings and totals are collected.
+        self.flush()?;
+        let Mode::Coupled(state) = &self.mode else {
+            unreachable!("mode checked above");
+        };
         self.device
             .queue()
             .write_buffer(&state.velocity_x, 0, &interleave(&penalized_x));
@@ -1294,8 +1260,8 @@ impl<'a> DsTransportSolver<'a> {
     /// coarse step is clamped to [`Self::stable_dt`], exactly like
     /// `CflControl::clamp_dt` on the CPU path. For the coupled model it is one
     /// Heun step (`physis-discir`'s `Scalar2D::advance`). The step is recorded
-    /// into the current submission batch and returns without waiting for the
-    /// device; [`Self::read_f64`] or a batch boundary flushes it.
+    /// into the current submission batch. The host collects completed work
+    /// at [`Self::read_f64`] or when the pending batch pool fills.
     pub fn step(&mut self, requested: f64) -> Result<LocalStep, GpuError> {
         if !(requested.is_finite() && requested > 0.0) {
             return Err(GpuError::InvalidConfig(
@@ -1313,12 +1279,13 @@ impl<'a> DsTransportSolver<'a> {
         }
         if self.batch_steps == 0 {
             self.batch_dt = coarse_dt;
-            if self.pending.len() >= QUERY_POOL {
+            if self.pending.len() >= MAX_PENDING_BATCHES {
                 self.drain_timings()?;
+                self.collect_pending()?;
             }
             if self.timestamps {
                 self.batch_query_slot = Some(self.query_next);
-                self.query_next = (self.query_next + 1) % QUERY_POOL;
+                self.query_next = (self.query_next + 1) % MAX_PENDING_BATCHES;
             }
             match &self.mode {
                 Mode::Uniform(state) => {
@@ -1611,7 +1578,7 @@ impl<'a> DsTransportSolver<'a> {
 pub(crate) fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
+        source: shader_source(device, body),
     })
 }
 
@@ -1678,28 +1645,40 @@ fn penalize_body_faces(
     }
 }
 
-/// Local CFL rate of cell `(x, y)` for a staggered velocity field, matching
-/// `CflControl::local_cfl` in `physis-discir`.
-#[allow(clippy::too_many_arguments)]
-fn coupled_rate(
+/// Largest staggered CFL rate, matching the local CFL in physis-discir.
+fn coupled_max_rate(
     velocity_x: &[f64],
     velocity_y: &[f64],
     diffusivity: &[f64],
-    x: usize,
-    y: usize,
-    nx: usize,
-    stride: usize,
+    grid: Grid,
     dx: f64,
     dy: f64,
-) -> f64 {
-    let u_west = velocity_x[y * (nx + 1) + x];
-    let u_east = velocity_x[y * (nx + 1) + x + 1];
-    let v_south = velocity_y[y * nx + x];
-    let v_north = velocity_y[(y + 1) * nx + x];
-    let advective = (u_west.abs() + u_east.abs()) / dx + (v_south.abs() + v_north.abs()) / dy;
-    let alpha = diffusivity[(y + 1) * stride + (x + 1)];
-    let diffusive = 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy));
-    advective + diffusive
+) -> Result<f64, GpuError> {
+    let nx = grid.width() as usize;
+    let ny = grid.height() as usize;
+    let stride = grid.stride() as usize;
+    let mut max_rate = 0.0_f64;
+    for y in 0..ny {
+        for x in 0..nx {
+            let u_west = velocity_x[y * (nx + 1) + x];
+            let u_east = velocity_x[y * (nx + 1) + x + 1];
+            let v_south = velocity_y[y * nx + x];
+            let v_north = velocity_y[(y + 1) * nx + x];
+            let advective =
+                (u_west.abs() + u_east.abs()) / dx + (v_south.abs() + v_north.abs()) / dy;
+            let alpha = diffusivity[(y + 1) * stride + (x + 1)];
+            let diffusive = 2.0 * alpha * (1.0 / (dx * dx) + 1.0 / (dy * dy));
+            let rate = advective + diffusive;
+            if !rate.is_finite() {
+                return Err(GpuError::InvalidConfig(
+                    "local CFL rate is not finite".to_owned(),
+                ));
+            }
+            max_rate = max_rate.max(rate);
+        }
+    }
+
+    Ok(max_rate)
 }
 
 /// Encodes the coupled kernel uniform block: `dims`, `geom` and the

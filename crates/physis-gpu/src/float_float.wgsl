@@ -59,9 +59,19 @@ fn ds_quick_two_sum(a: f32, b: f32, one: f32) -> vec2<f32> {
     return vec2<f32>(s, ds_opaque_sub(b, ds_opaque_sub(s, a, one), one));
 }
 
-// Fused product: `(hi, lo)` with `hi + lo == a * b` exactly.
+// Compensated product: `(hi, lo)` with `hi + lo == a * b` exactly.
 fn ds_two_prod(a: f32, b: f32) -> vec2<f32> {
     let p = a * b;
+    if DS_SPLIT_PRODUCT {
+        // Dekker split. Round each significand to 12 bits. Using integer
+        // masks keeps the compiler from reassociating the split away.
+        let ah = bitcast<f32>((bitcast<u32>(a) + 0x800u) & 0xfffff000u);
+        let bh = bitcast<f32>((bitcast<u32>(b) + 0x800u) & 0xfffff000u);
+        let al = a - ah;
+        let bl = b - bh;
+        let residual = (((ah * bh - p) + al * bh) + ah * bl) + al * bl;
+        return vec2<f32>(p, residual);
+    }
     let err = fma(a, b, -p);
     return vec2<f32>(p, err);
 }

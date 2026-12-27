@@ -25,6 +25,10 @@ pub enum BodyError {
     InvalidSpacing,
     /// Density must be positive.
     InvalidDensity,
+    /// The particle lattice cannot fit in memory.
+    TooManyParticles,
+    /// The requested dimensions and density produce a non-physical particle.
+    InvalidParticleMass,
 }
 
 impl fmt::Display for BodyError {
@@ -33,6 +37,10 @@ impl fmt::Display for BodyError {
             BodyError::EmptyExtent => "body extent must be positive on every axis",
             BodyError::InvalidSpacing => "particle spacing must be positive",
             BodyError::InvalidDensity => "density must be positive",
+            BodyError::TooManyParticles => "particle lattice exceeds available capacity",
+            BodyError::InvalidParticleMass => {
+                "particle mass and volume must be finite and positive"
+            }
         };
         f.write_str(text)
     }
@@ -120,10 +128,19 @@ pub fn block(
         step[axis] = extent / counts[axis] as f64;
         volume *= extent;
     }
-    let total = counts[0] * counts[1] * counts[2];
+    let total = counts
+        .into_iter()
+        .try_fold(1_usize, usize::checked_mul)
+        .ok_or(BodyError::TooManyParticles)?;
     let rest_volume = volume / total as f64;
     let mass = density * rest_volume;
-    let mut particles = Vec::with_capacity(total);
+    if !(mass.is_finite() && mass > 0.0 && rest_volume.is_finite() && rest_volume > 0.0) {
+        return Err(BodyError::InvalidParticleMass);
+    }
+    let mut particles = Vec::new();
+    particles
+        .try_reserve_exact(total)
+        .map_err(|_| BodyError::TooManyParticles)?;
     for k in 0..counts[2] {
         for j in 0..counts[1] {
             for i in 0..counts[0] {
@@ -158,6 +175,20 @@ mod tests {
         let particles = block([1.0, 0.0, 0.0], [1.01, 0.01, 0.01], 0.1, 1.0).unwrap();
         assert_eq!(particles.len(), 1);
         assert!((particles[0].position[0] - 1.005).abs() < 1e-15);
+    }
+
+    #[test]
+    fn rejects_unrepresentable_particle_lattices() {
+        for high in [[1.0; 3], [1.0, 1e-30, 1e-30]] {
+            assert_eq!(
+                block([0.0; 3], high, 1e-30, 1.0),
+                Err(BodyError::TooManyParticles)
+            );
+        }
+        assert_eq!(
+            block([0.0; 3], [2.0; 3], 2.0, f64::MAX),
+            Err(BodyError::InvalidParticleMass)
+        );
     }
 
     #[test]

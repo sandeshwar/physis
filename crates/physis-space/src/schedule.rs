@@ -11,9 +11,8 @@
 //! largest bucket whose step keeps `activity * step` inside the budget that
 //! `fine_activity` allows at `dt`. Concretely a brick with activity `a` may
 //! take steps up to `dt * fine_activity / a`, so bucket
-//! `b = clamp(ceil(log2(fine_activity / a)), 0, N - 1)`. With `N = 2` this is
-//! exactly the original two-level rule: `a >= fine_activity` is fine, anything
-//! quieter is coarse.
+//! `b = clamp(floor(log2(fine_activity / a)), 0, N - 1)`. With `N = 2`
+//! the coarse step is safe at or below half the fine-step budget.
 //!
 //! Sleep and wake are unchanged: bricks quiet for
 //! [`ScheduleConfig::sleep_after`] intervals go inert and take no steps until
@@ -53,7 +52,8 @@ pub struct ScheduleConfig {
     /// Consecutive quiet intervals before a brick sleeps.
     pub sleep_after: u32,
     /// Boundary flux magnitude (per substep) that wakes a sleeping brick.
-    /// Zero wakes on any non-zero flux, which keeps mass exact.
+    /// Zero wakes on any non-zero flux. Faces into tiles that remain
+    /// asleep carry no flux, so both sides account for the same transfer.
     pub wake_flux: f64,
 }
 
@@ -525,6 +525,13 @@ impl Schedule {
         plan
     }
 
+    /// Clears sleep and quiet history after an external change to the field
+    /// or its boundary conditions, preserving configuration and work counters.
+    pub fn reset_activity(&mut self) {
+        self.stats.wakes += self.state.values().filter(|state| state.asleep).count() as u64;
+        self.state.clear();
+    }
+
     /// Wakes a brick; returns `false` if it was already awake.
     pub fn wake(&mut self, key: Key) -> bool {
         let state = self.state.entry(key).or_default();
@@ -586,8 +593,14 @@ pub fn bucket_for_activity(fine_activity: f64, activity: f64, buckets: u8) -> us
     if activity.is_nan() || activity <= 0.0 {
         return levels - 1;
     }
-    let doublings = (fine_activity / activity).log2().ceil();
-    (doublings as usize).min(levels - 1)
+    // Test the budget directly to avoid rounding up just below a power of two.
+    let mut bucket = 0;
+    let mut cost = activity;
+    while bucket + 1 < levels && 2.0 * cost <= fine_activity {
+        bucket += 1;
+        cost *= 2.0;
+    }
+    bucket
 }
 
 /// Activity that ignores the values themselves and only reports motion, for

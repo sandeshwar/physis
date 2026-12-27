@@ -13,12 +13,12 @@
 // pair is the same `(hi, lo)` the old separate kernels wrote to global memory,
 // so the update is bit-identical to the multi-dispatch path.
 //
-// When `dims.w == 1` every face is also written to the global flux planes for
-// the coarse-bucket update. When it is 0 (a uniform fine bucket) only the wall
-// faces are written, because that is all the balance kernel reads.
+// Mixed buckets need all faces for the coarse update. Uniform fine buckets
+// only need the physical walls for balance. In tiled layouts those walls
+// are inset from the edges of the packed plane by the halo width.
 
 struct TransportParams {
-    // (nx, ny, stride, store_flux)
+    // (nx, ny, stride, (halo << 1) | store_flux)
     dims: vec4<u32>,
     // (dx, dy, dt, one); `one` is exactly 1.0 at runtime.
     geom: vec4<f32>,
@@ -112,11 +112,11 @@ fn harmonic(a: Ds, b: Ds, one: f32) -> Ds {
 fn face_x(i: i32, j: i32, one: f32) -> Ds {
     let speed = params.speed.x;
     let direction = select(1, -1, speed >= 0.0);
-    let near = state_at(i + direction, j);
-    let far = state_at(i + 2 * direction, j);
+    let upstream = select(i, i - 1, speed >= 0.0);
+    let near = state_at(upstream, j);
+    let far = state_at(upstream + direction, j);
     let phi = ds_sub(ds_mul_f32(near, 1.5), ds_mul_f32(far, 0.5), one);
 
-    let upstream = select(i, i - 1, speed >= 0.0);
     let advective = ds_mul(ds_mul_f32(phi, speed), capacity_at(upstream, j));
 
     let gradient = ds_mul_f32(
@@ -132,11 +132,11 @@ fn face_x(i: i32, j: i32, one: f32) -> Ds {
 fn face_y(i: i32, j: i32, one: f32) -> Ds {
     let speed = params.speed.y;
     let direction = select(1, -1, speed >= 0.0);
-    let near = state_at(i, j + direction);
-    let far = state_at(i, j + 2 * direction);
+    let upstream = select(j, j - 1, speed >= 0.0);
+    let near = state_at(i, upstream);
+    let far = state_at(i, upstream + direction);
     let phi = ds_sub(ds_mul_f32(near, 1.5), ds_mul_f32(far, 0.5), one);
 
-    let upstream = select(j, j - 1, speed >= 0.0);
     let advective = ds_mul(ds_mul_f32(phi, speed), capacity_at(i, upstream));
 
     let gradient = ds_mul_f32(
@@ -157,7 +157,8 @@ fn stage(
     let nx = params.dims.x;
     let ny = params.dims.y;
     let one = params.geom.w;
-    let store_flux = params.dims.w == 1u;
+    let store_flux = (params.dims.w & 1u) != 0u;
+    let halo = params.dims.w >> 1u;
     let x0 = gid.x - lid.x;
     let y0 = gid.y - lid.y;
     let tid = lid.y * TILE + lid.x;
@@ -172,7 +173,9 @@ fn stage(
         if (i <= nx && j < ny) {
             let flux = face_x(i32(i), i32(j), one);
             pair = vec2<f32>(flux.hi, flux.lo);
-            if (store_flux || i == 0u || i == nx) {
+            // Both neighbouring groups stage a shared face, but only the
+            // group on its positive side writes it to global memory.
+            if ((lx < TILE || i == nx) && (store_flux || i == halo || i == nx - halo)) {
                 flux_x_out[slot(i32(i), i32(j))] = pair;
             }
         }
@@ -189,7 +192,7 @@ fn stage(
         if (i < nx && j <= ny) {
             let flux = face_y(i32(i), i32(j), one);
             pair = vec2<f32>(flux.hi, flux.lo);
-            if (store_flux || j == 0u || j == ny) {
+            if ((ly < TILE || j == ny) && (store_flux || j == halo || j == ny - halo)) {
                 flux_y_out[slot(i32(i), i32(j))] = pair;
             }
         }

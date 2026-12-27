@@ -193,7 +193,9 @@ Without an adapter:
   package is installed. The script points `PHYSIS_LIB` at the freshly built
   shared library and `PYTHONPATH` at `bindings/python`. Without `python3`, the
   stage is skipped and the C ABI test `python_demo_prints_drift_numbers` prints
-  `skipping: python3 is not available`.
+  `skipping: python3 is not available`. After `cargo build -p physis-ffi`,
+  run `python3 -m unittest discover -s bindings/python` to check report
+  resizing, path handling, and the nonthermal demo output.
 - The C example needs a C11 compiler and the static library built by
   `cargo build -p physis-ffi`. Without `cc`, the stage and the
   `c_example_compiles_and_runs` test skip; on Linux the link adds

@@ -365,11 +365,13 @@ fn reuploading_the_velocity_does_not_move_the_step() {
         .stable_dt(&model)
         .expect("thermal stability limit");
 
+    // More velocity updates than the timestamp pool can hold.
+    let steps = 10;
     let mut plain = gpu_solver(&fixture, &device);
     plain
         .upload_state(&fixture.temperature_gpu)
         .expect("upload");
-    for _ in 0..5 {
+    for _ in 0..steps {
         plain.step(dt).expect("step");
     }
     let expected = plain.read_f64().expect("read");
@@ -378,15 +380,28 @@ fn reuploading_the_velocity_does_not_move_the_step() {
     reuploaded
         .upload_state(&fixture.temperature_gpu)
         .expect("upload");
-    for _ in 0..5 {
+    for _ in 0..steps {
         reuploaded.step(dt).expect("step");
+        // Re-uploading the same velocity must preserve the thermal state,
+        // boundary ledger and the timing samples of every submitted batch.
+        reuploaded
+            .update_velocity(&fixture.vx_flat, &fixture.vy_flat)
+            .expect("velocity");
     }
-    // A second momentum step would produce a fresh velocity; re-uploading the
-    // same one must leave the thermal state bit-identical.
-    reuploaded
-        .update_velocity(&fixture.vx_flat, &fixture.vy_flat)
-        .expect("velocity");
     let actual = reuploaded.read_f64().expect("read");
+    if reuploaded.timestamps_enabled() {
+        assert_eq!(reuploaded.gpu_timings().expect("timings").steps, steps);
+    }
+    assert_eq!(reuploaded.boundary_totals(), plain.boundary_totals());
+
+    let stable = reuploaded.stable_dt();
+    let too_fast = vec![f64::MAX; fixture.vx_flat.len()];
+    assert!(
+        reuploaded
+            .update_velocity(&too_fast, &fixture.vy_flat)
+            .is_err()
+    );
+    assert_eq!(reuploaded.stable_dt(), stable);
 
     let mut error = 0.0_f64;
     for y in 0..fixture.grid.ny() {

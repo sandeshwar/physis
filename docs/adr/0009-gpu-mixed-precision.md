@@ -33,7 +33,7 @@ five-point stencil in that representation across **two dispatches per step**.
 `Ds { hi, lo }` with Knuth's `ds_two_sum`, `ds_quick_two_sum`, an fma-based
 `ds_two_prod`, and `ds_add` / `ds_sub` / `ds_mul_f32` / `ds_mul` built on them.
 
-The primitives are **not** textbook Dekker. wgpu never calls
+The hardware path uses fused multiplication. wgpu never calls
 `MTLCompileOptions::setFastMathEnabled`, so Metal compiles WGSL with fast math
 on and freely reassociates the algebra behind an error-free transform. Measured
 on this machine:
@@ -53,6 +53,13 @@ multiplier is a *runtime* value holding exactly `1.0`. It is bit-identical to
 passes `one = 1.0` from its uniform block. `tests/ds_precision.rs` asserts the
 exactness of all primitives on every run so a compiler change cannot silently
 degrade the compensation.
+
+Software adapters can implement WGSL `fma` as a multiply followed by a
+separate add. On llvmpipe this makes `fma(a, b, -p)` return zero even when
+the rounded product has a nonzero residual. For adapters classified as
+`DeviceType::Cpu`, the shader prelude selects a split product at compile
+time. Integer masks round each significand to 12 bits, and the high and low
+parts recover the product residual. The same exactness probe covers both paths.
 
 ### 2. Two-pass kernel (`src/stencil_ds.wgsl`)
 

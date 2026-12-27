@@ -42,13 +42,13 @@ impl Field {
     ///
     /// # Panics
     ///
-    /// Panics when either axis is zero.
+    /// Panics for an empty axis or a field size that overflows usize.
     pub fn zeros(nx: usize, ny: usize) -> Self {
         assert!(nx > 0 && ny > 0, "a field needs at least one cell per axis");
         Self {
             nx,
             ny,
-            values: vec![0.0; nx * ny],
+            values: vec![0.0; nx.checked_mul(ny).expect("field size overflows usize")],
         }
     }
 
@@ -62,7 +62,7 @@ impl Field {
         if nx == 0 || ny == 0 {
             return Err(FieldError::Empty);
         }
-        if values.len() != nx * ny {
+        if nx.checked_mul(ny) != Some(values.len()) {
             return Err(FieldError::LengthMismatch);
         }
         Ok(Self { nx, ny, values })
@@ -212,6 +212,14 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::Field;
+
+    #[test]
+    fn rejects_overflowing_buffer_dimensions() {
+        assert_eq!(
+            Field::from_values(usize::MAX, 2, vec![]),
+            Err(crate::field::FieldError::LengthMismatch)
+        );
+    }
 
     #[test]
     fn round_trips_through_the_solver_grid() {

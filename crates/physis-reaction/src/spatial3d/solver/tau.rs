@@ -143,6 +143,9 @@ impl SpatialSsa3 {
         let reactions = self.net.reactions().len();
         let start = self.time;
         let end = start + dt;
+        if !end.is_finite() || end <= start {
+            return Err(SpatialError3::InvalidTime(dt));
+        }
         self.expand_frontier()?;
         let mut region_flips = if self.threshold.is_some() {
             self.reclassify()?
@@ -271,6 +274,12 @@ impl SpatialSsa3 {
                 } else {
                     self.time + tau
                 };
+                if next <= self.time {
+                    return Err(SpatialError3::LeapRejected {
+                        time: self.time,
+                        tau,
+                    });
+                }
                 self.flush_all(next);
                 self.time = next;
                 changed.fill(false);

@@ -1610,8 +1610,16 @@ fn has_adapter() -> bool {
 
 #[test]
 fn gpu_device_projection_matches_the_cpu_at_256() {
-    if !has_adapter() {
-        eprintln!("skipping gpu_device_projection_matches_the_cpu_at_256: no adapter");
+    let Ok(device) = physis_gpu::Device::new() else {
+        return;
+    };
+    if physis_gpu::PressureProjection::check_limits(&device).is_err() {
+        let explicit = run_example(&["--backend", "gpu", "--grid", "256", "--steps", "1"]);
+        assert_eq!(explicit.status.code(), Some(3), "{}", stderr(&explicit));
+        let auto = run_example(&["--backend", "auto", "--grid", "256", "--steps", "1"]);
+        assert!(auto.status.success(), "{}", stderr(&auto));
+        assert!(stderr(&auto).contains("falling back to the CPU"));
+        assert!(stdout(&auto).contains("backend: cpu"));
         return;
     }
 
@@ -2490,12 +2498,14 @@ fn a_3d_body_with_a_declared_traction_accelerates_and_reports_the_force() {
 /// advection–diffusion on the device and agrees with the CPU reference.
 #[test]
 fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
-    if !has_adapter() {
-        eprintln!(
-            "skipping a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal: no adapter"
-        );
+    let Ok(device) = physis_gpu::Device::new() else {
+        return;
+    };
+    if let Err(err) = physis_gpu::PressureProjection3D::check_limits(&device) {
+        eprintln!("skipping 3D device projection: {err}");
         return;
     }
+    let expected_backend = format!("backend: gpu ({})", device.info().backend).to_lowercase();
     let source = SETTLING_3D_SOURCE.replace(
         "field v : Vector<m/s> @Edge over Tank = (0, 0, 0)",
         "field v : Vector<m/s> @Edge over Tank = (0.01, 0, 0)",
@@ -2518,10 +2528,8 @@ fn a_3d_coupled_grid_96_run_uses_device_projection_and_gpu_thermal() {
     let cpu_report = stdout(&cpu);
     let gpu_report = stdout(&gpu);
     assert!(
-        gpu_report
-            .lines()
-            .any(|line| line == "backend: gpu (metal)"),
-        "the 3D GPU run must report the Metal backend:\n{gpu_report}"
+        gpu_report.lines().any(|line| line == expected_backend),
+        "the 3D GPU run must report the selected backend:\n{gpu_report}"
     );
     assert!(
         stderr(&gpu).contains("the 3D coupled pressure projection runs on the device"),

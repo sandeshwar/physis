@@ -61,6 +61,7 @@ impl Grid {
                 "grid width and height must be positive".to_owned(),
             ));
         }
+        crate::support::check_grid_shape(&[width, height])?;
         Ok(Self { width, height })
     }
 
@@ -272,7 +273,7 @@ impl<'a> StencilSolver<'a> {
         grid: Grid,
         boundary: Boundary,
     ) -> Result<Self, GpuError> {
-        check_grid(device, grid, 2)?;
+        check_grid(device, grid, 4, 2)?;
 
         let wgpu_device = device.wgpu_device();
         let buffers = [

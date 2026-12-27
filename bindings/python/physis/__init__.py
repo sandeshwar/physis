@@ -30,6 +30,9 @@ __all__ = [
     "version",
     "PHYSIS_OK",
     "PHYSIS_ERROR_CHECK",
+    "PHYSIS_ERROR_IO",
+    "PHYSIS_ERROR_SOLVER",
+    "PHYSIS_ERROR_BUFFER_TOO_SMALL",
     "PHYSIS_ERROR_INVALID_ARGUMENT",
     "PHYSIS_ERROR_UTF8",
     "PHYSIS_ERROR_PANIC",
@@ -160,19 +163,19 @@ def run_file(path) -> dict:
     is ``"cpu"`` even when ``physis run`` would default to a GPU.
     """
     encoded = os.fsencode(path)
-    # The report carries `elapsed_seconds`, so its length can differ between the
-    # size query and the real call. Retry if the buffer was just short.
+    if b"\0" in encoded:
+        raise ValueError("embedded null byte in path")
+    # Even a size query runs the full simulation. Start with room for a
+    # typical report and use the returned size if a larger buffer is needed.
+    capacity = 64 * 1024
     for _ in range(3):
-        needed = ctypes.c_size_t(0)
-        status = _lib.physis_run_file(encoded, None, ctypes.byref(needed))
-        if status != PHYSIS_ERROR_BUFFER_TOO_SMALL:
-            _raise_for(status)
-        if needed.value == 0:
-            raise RuntimeError("physis: library reported an empty JSON buffer")
-        buffer = ctypes.create_string_buffer(needed.value)
+        needed = ctypes.c_size_t(capacity)
+        buffer = ctypes.create_string_buffer(capacity)
         status = _lib.physis_run_file(encoded, buffer, ctypes.byref(needed))
         if status == PHYSIS_OK:
             return json.loads(buffer.value.decode("utf-8"))
         if status != PHYSIS_ERROR_BUFFER_TOO_SMALL:
             _raise_for(status)
+        # elapsed_seconds can gain digits on the next run.
+        capacity = max(2 * capacity, needed.value + 64)
     raise RuntimeError("physis: report size kept changing; the buffer was never large enough")

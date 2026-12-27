@@ -9,7 +9,25 @@ use crate::device::{Device, GpuError};
 use crate::support::{read_back, storage_entry};
 
 /// WGSL source for the double-single primitives (concatenated into kernels).
-pub const WGSL: &str = include_str!("float_float.wgsl");
+pub const WGSL: &str = concat!(
+    "const DS_SPLIT_PRODUCT = false;\n",
+    include_str!("float_float.wgsl")
+);
+
+/// Software adapters such as llvmpipe may lower WGSL fma to separate
+/// multiply and add operations. Select the non-fused residual at compile
+/// time so hardware adapters keep the original fast path.
+pub(crate) fn shader_source(device: &wgpu::Device, body: &str) -> wgpu::ShaderSource<'static> {
+    let prelude = if device.adapter_info().device_type == wgpu::DeviceType::Cpu {
+        concat!(
+            "const DS_SPLIT_PRODUCT = true;\n",
+            include_str!("float_float.wgsl")
+        )
+    } else {
+        WGSL
+    };
+    wgpu::ShaderSource::Wgsl(format!("{prelude}\n{body}").into())
+}
 
 const PROBE_WGSL: &str = include_str!("probe.wgsl");
 
@@ -221,7 +239,7 @@ pub fn probe_primitives(
     });
     let shader = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("physis ds probe kernel"),
-        source: wgpu::ShaderSource::Wgsl(format!("{WGSL}\n{PROBE_WGSL}").into()),
+        source: shader_source(wgpu_device, PROBE_WGSL),
     });
     let pipeline = wgpu_device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("physis ds probe pipeline"),
