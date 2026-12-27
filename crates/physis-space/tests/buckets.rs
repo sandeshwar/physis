@@ -375,7 +375,7 @@ fn three_buckets_consume_three_levels_and_stay_conserved() {
 }
 
 #[test]
-fn bucket_assignment_generalises_the_two_level_rule() {
+fn bucket_assignment_respects_the_step_budget() {
     let two_config = ScheduleConfig {
         dt: 0.2,
         fine_activity: 1e-2,
@@ -384,9 +384,8 @@ fn bucket_assignment_generalises_the_two_level_rule() {
         wake_flux: 0.0,
     };
     let two = Schedule::with_buckets(two_config, 2);
-    // The original rule: at or above the threshold is fine, quieter is coarse.
     for activity in [0.0, 1e-6, 5e-3, 9.9e-3, 1e-2, 1.0, 1e6] {
-        let expected = usize::from(activity < 1e-2);
+        let expected = usize::from(activity <= 5e-3);
         assert_eq!(
             two.bucket_for_activity(activity),
             expected,
@@ -396,8 +395,10 @@ fn bucket_assignment_generalises_the_two_level_rule() {
 
     let four = Schedule::with_buckets(two_config, 4);
     assert_eq!(four.bucket_for_activity(1e-2), 0);
-    assert_eq!(four.bucket_for_activity(7e-3), 1);
-    assert_eq!(four.bucket_for_activity(3e-3), 2);
+    assert_eq!(four.bucket_for_activity(7e-3), 0);
+    assert_eq!(four.bucket_for_activity(3e-3), 1);
+    assert_eq!(four.bucket_for_activity(2.5e-3), 2);
+    assert_eq!(four.bucket_for_activity(2.5e-3_f64.next_up()), 1);
     assert_eq!(four.bucket_for_activity(1e-3), 3);
     assert_eq!(four.bucket_for_activity(0.0), 3);
     // Negative or NaN activity is as quiet as it gets: coarsest bucket.

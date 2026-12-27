@@ -46,15 +46,31 @@
 //! projection overwrites those buffers.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::grid3d::Grid3D;
-use crate::support::{map_buffer, read_back, storage_entry};
+use crate::support::{MAX_PENDING_BATCHES, map_buffer, read_back, storage_entry};
 use crate::velocity3d::StaggeredVelocity3D;
 
-const STAGE_WGSL: &str = include_str!("transport3d_stage.wgsl");
-const BALANCE_WGSL: &str = include_str!("transport3d_balance.wgsl");
-const COUPLED_STAGE_WGSL: &str = include_str!("transport3d_coupled_stage.wgsl");
-const COUPLED_BALANCE_WGSL: &str = include_str!("transport3d_coupled_balance.wgsl");
+const STAGE_WGSL: &str = concat!(
+    include_str!("transport3d_stage.wgsl"),
+    "\n",
+    include_str!("transport3d_boundary.wgsl")
+);
+const BALANCE_WGSL: &str = concat!(
+    include_str!("transport3d_balance.wgsl"),
+    "\n",
+    include_str!("transport3d_boundary.wgsl")
+);
+const COUPLED_STAGE_WGSL: &str = concat!(
+    include_str!("transport3d_coupled_stage.wgsl"),
+    "\n",
+    include_str!("transport3d_boundary.wgsl")
+);
+const COUPLED_BALANCE_WGSL: &str = concat!(
+    include_str!("transport3d_coupled_balance.wgsl"),
+    "\n",
+    include_str!("transport3d_boundary.wgsl")
+);
 
 /// Bytes of the stage parameter block.
 const STAGE_PARAMS_BYTES: u64 = 192;
@@ -67,9 +83,6 @@ const TOTALS_BYTES: u64 = 16;
 
 /// Largest number of steps recorded into one command buffer.
 const MAX_BATCH: u32 = 32;
-
-/// Timestamp query sets are pooled (Metal caps live counter sample buffers).
-const QUERY_POOL: usize = 8;
 
 /// Advective face reconstruction, matching `physis_discir::AdvectionScheme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -247,7 +260,8 @@ pub struct TransportModel3D {
     pub scheme: AdvectionScheme3D,
     /// Time integrator.
     pub time: TimeScheme3D,
-    /// Boundary conditions of the transported state.
+    /// Boundary conditions of the transported state. Material properties wrap
+    /// at periodic boundaries and extend to physical walls.
     pub bounds: TransportBounds3D,
     /// Largest admissible local Courant number.
     pub max_courant: f64,
@@ -359,7 +373,8 @@ pub struct CoupledModel3D {
     pub scheme: AdvectionScheme3D,
     /// Time integrator.
     pub time: TimeScheme3D,
-    /// Boundary conditions of the transported state.
+    /// Boundary conditions of the transported state. Material properties wrap
+    /// at periodic boundaries and extend to physical walls.
     pub bounds: TransportBounds3D,
     /// Largest admissible local Courant number.
     pub max_courant: f64,
@@ -588,7 +603,7 @@ impl<'a> DsTransportSolver3D<'a> {
                 }
             }
         }
-        check_grid3d(device, grid, 9)?;
+        check_grid3d(device, grid, 6)?;
 
         let mut max_rate = 0.0_f64;
         for z in 0..grid.nz() {
@@ -717,13 +732,10 @@ impl<'a> DsTransportSolver3D<'a> {
             ),
         );
 
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(BALANCE_PARAMS_BYTES as u32),
+        let param_stride = crate::support::uniform_stride(
+            BALANCE_PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = BALANCE_PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport 3d balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -798,7 +810,7 @@ impl<'a> DsTransportSolver3D<'a> {
 
         let timestamps = device.supports_timestamps();
         let query_pool = if timestamps {
-            (0..QUERY_POOL)
+            (0..MAX_PENDING_BATCHES)
                 .map(|slot| {
                     wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some(&format!("physis transport 3d timestamps {slot}")),
@@ -893,6 +905,7 @@ impl<'a> DsTransportSolver3D<'a> {
         model: CoupledModel3D,
         velocity: StaggeredVelocity3D,
     ) -> Result<Self, GpuError> {
+        velocity.check_device(device)?;
         if velocity.grid() != grid {
             return Err(GpuError::InvalidConfig(
                 "shared velocity was built for a different grid".to_owned(),
@@ -965,7 +978,7 @@ impl<'a> DsTransportSolver3D<'a> {
             ));
         }
         model.bounds.validate()?;
-        check_grid3d(device, grid, 12)?;
+        check_grid3d(device, grid, 9)?;
 
         let max_rate = coupled_max_rate3d(
             &model.velocity_x,
@@ -1096,13 +1109,10 @@ impl<'a> DsTransportSolver3D<'a> {
             ),
         );
 
-        let alignment = u64::from(
-            wgpu_device
-                .limits()
-                .min_uniform_buffer_offset_alignment
-                .max(BALANCE_PARAMS_BYTES as u32),
+        let param_stride = crate::support::uniform_stride(
+            BALANCE_PARAMS_BYTES,
+            wgpu_device.limits().min_uniform_buffer_offset_alignment,
         );
-        let param_stride = BALANCE_PARAMS_BYTES.div_ceil(alignment) * alignment;
         let params_balance = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport 3d coupled balance params"),
             size: u64::from(MAX_BATCH) * param_stride,
@@ -1179,7 +1189,7 @@ impl<'a> DsTransportSolver3D<'a> {
 
         let timestamps = device.supports_timestamps();
         let query_pool = if timestamps {
-            (0..QUERY_POOL)
+            (0..MAX_PENDING_BATCHES)
                 .map(|slot| {
                     wgpu_device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some(&format!("physis transport 3d timestamps {slot}")),
@@ -1265,14 +1275,16 @@ impl<'a> DsTransportSolver3D<'a> {
         self.timestamps
     }
 
-    /// Caps how many steps share one submission. `1` submits and reads the
-    /// boundary totals every step, the unbatched reference path.
+    /// Caps how many steps share one submission. Set to 1 for an unbatched
+    /// reference run. Readback can still be deferred until several submissions
+    /// are pending.
     pub fn set_batch_limit(&mut self, limit: u32) {
         self.batch_limit = limit.clamp(1, MAX_BATCH);
     }
 
-    /// Boundary amounts accumulated since the last [`Self::upload_state`], in
-    /// joules (or scalar units).
+    /// Boundary amounts in joules (or scalar units) for batches read back
+    /// since the last [`Self::upload_state`]. Call [`Self::read_f64`] first to
+    /// include all recorded and submitted steps.
     #[must_use]
     pub fn boundary_totals(&self) -> (f64, f64) {
         (self.boundary_in, self.boundary_out)
@@ -1400,9 +1412,9 @@ impl<'a> DsTransportSolver3D<'a> {
 
     /// Advances one step of at most `requested` seconds, clamped to
     /// [`Self::stable_dt`] exactly like `CflControl3D::clamp_dt` on the CPU
-    /// path. The step is recorded into the current submission batch and
-    /// returns without waiting for the device; [`Self::read_f64`] or a batch
-    /// boundary flushes it.
+    /// path. The step is recorded into the current submission batch. The
+    /// host collects completed work at [`Self::read_f64`] or when the pending
+    /// batch pool fills.
     pub fn step(&mut self, requested: f64) -> Result<LocalStep3D, GpuError> {
         if !(requested.is_finite() && requested > 0.0) {
             return Err(GpuError::InvalidConfig(
@@ -1417,12 +1429,13 @@ impl<'a> DsTransportSolver3D<'a> {
         }
         if self.batch_steps == 0 {
             self.batch_dt = dt;
-            if self.pending.len() >= QUERY_POOL {
+            if self.pending.len() >= MAX_PENDING_BATCHES {
                 self.drain_timings()?;
+                self.collect_pending()?;
             }
             if self.timestamps {
                 self.batch_query_slot = Some(self.query_next);
-                self.query_next = (self.query_next + 1) % QUERY_POOL;
+                self.query_next = (self.query_next + 1) % MAX_PENDING_BATCHES;
             }
             // The stage buffer holds every cell-parallel parameter and is
             // rewritten once per batch when the step length changes.
@@ -2018,51 +2031,34 @@ impl ConservationAudit3D {
 // Buffers, layouts and parameter encoding
 // ---------------------------------------------------------------------------
 
-/// Validates that `grid` fits the adapter's buffer and dispatch limits for a
-/// solver holding `planes` double-single fields.
-fn check_grid3d(device: &Device, grid: Grid3D, planes: u64) -> Result<(), GpuError> {
-    let limits = device.limits();
-    let buffer_bytes = (grid.len() as u64) * 8;
-    if buffer_bytes > limits.max_storage_buffer_binding_size {
-        return Err(GpuError::LimitExceeded(format!(
-            "3D field needs {buffer_bytes} bytes but max storage binding is {} bytes",
-            limits.max_storage_buffer_binding_size
-        )));
-    }
-    if buffer_bytes > limits.max_buffer_size {
-        return Err(GpuError::LimitExceeded(format!(
-            "3D field needs {buffer_bytes} bytes but max buffer size is {} bytes",
-            limits.max_buffer_size
-        )));
-    }
-    let total = buffer_bytes * planes;
-    if total > limits.max_buffer_size {
-        return Err(GpuError::LimitExceeded(format!(
-            "{planes} 3D fields need {total} bytes but max buffer size is {} bytes",
-            limits.max_buffer_size
-        )));
-    }
+/// Check both the cell-parallel stage and the 256-thread wall reduction.
+fn check_grid3d(device: &Device, grid: Grid3D, storage_buffers: u32) -> Result<(), GpuError> {
+    use crate::grid3d::{WORKGROUP_X, WORKGROUP_Y, WORKGROUP_Z};
+    let limits = device.wgpu_device().limits();
     let (groups_x, groups_y, groups_z) = grid.dispatch_groups();
-    let max_groups = limits.max_compute_workgroups_per_dimension;
-    if groups_x > max_groups || groups_y > max_groups || groups_z > max_groups {
-        return Err(GpuError::LimitExceeded(format!(
-            "dispatch of {groups_x}x{groups_y}x{groups_z} workgroups exceeds {max_groups} per axis"
-        )));
-    }
-    if crate::grid3d::WORKGROUP_X * crate::grid3d::WORKGROUP_Y * crate::grid3d::WORKGROUP_Z
-        > limits.max_compute_invocations_per_workgroup
-    {
-        return Err(GpuError::LimitExceeded(
-            "the 8x8x4 workgroup exceeds the adapter's invocation limit".to_owned(),
-        ));
-    }
-    Ok(())
+    let bytes = grid.len() as u64 * 8;
+    crate::support::check_workload(
+        &limits,
+        "3D transport",
+        storage_buffers,
+        bytes,
+        [groups_x, groups_y, groups_z],
+        [WORKGROUP_X, WORKGROUP_Y, WORKGROUP_Z],
+    )?;
+    crate::support::check_workload(
+        &limits,
+        "3D transport balance",
+        storage_buffers - 1,
+        bytes,
+        [1, 1, 1],
+        [256, 1, 1],
+    )
 }
 
 fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{body}").into()),
+        source: shader_source(device, body),
     })
 }
 

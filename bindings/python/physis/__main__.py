@@ -15,22 +15,30 @@ def main(argv: list[str]) -> int:
     repo = Path(__file__).resolve().parents[3]
     path = Path(argv[1]) if len(argv) > 1 else repo / "examples" / "hot_sphere_2d.phys"
     report = run_file(path)
-    grid = report["grid"]
     print(f"physis {version()} - {path}")
-    print(f"grid: {grid['nx']} x {grid['ny']} cells ({grid['dx']} m per cell)")
+    if "grid" in report:
+        grid = report["grid"]
+        axes = [axis for axis in "xyz" if f"n{axis}" in grid]
+        shape = " x ".join(str(grid[f"n{axis}"]) for axis in axes)
+        spacing = [grid.get(f"d{axis}", grid["dx"]) for axis in axes]
+        sizes = str(grid["dx"]) if len(set(spacing)) == 1 else " x ".join(map(str, spacing))
+        print(f"grid: {shape} cells ({sizes} m per cell)")
     print(f"steps: {report['steps']}")
     print(f"simulated seconds: {report['simulated_seconds']}")
-    print(f"max CFL: {report['max_courant']}")
-    print(
-        f"mass drift: {report['mass_drift']} "
-        f"(relative {report['mass_drift_relative']})"
-    )
-    print(
-        f"energy drift: {report['energy_drift']} "
-        f"(relative {report['energy_drift_relative']})"
-    )
-    print(f"sphere mean temperature: {report['sphere_mean_temperature']} K")
-    print(f"water mean temperature: {report['water_mean_temperature']} K")
+    if "max_courant" in report:
+        print(f"max CFL: {report['max_courant']}")
+    for quantity in ("mass", "energy", "element"):
+        key = f"{quantity}_drift"
+        if key in report:
+            line = f"{quantity} drift: {report[key]}"
+            relative = f"{key}_relative"
+            if relative in report:
+                line += f" (relative {report[relative]})"
+            print(line)
+    for region in ("sphere", "water"):
+        key = f"{region}_mean_temperature"
+        if key in report:
+            print(f"{region} mean temperature: {report[key]} K")
     return 0
 
 

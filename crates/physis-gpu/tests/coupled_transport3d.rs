@@ -511,3 +511,35 @@ fn coupled_energy_drift_stays_below_threshold_over_500_steps() {
     );
     assert!(drift < 1.0e-12, "3D coupled energy drifted by {drift:.3e}");
 }
+
+#[test]
+fn shared_velocity_rejects_mismatched_devices_before_submission() {
+    use physis_gpu::{GpuError, StaggeredVelocity3D};
+
+    let Some((device, _guard)) = device_or_skip("shared velocity device checks") else {
+        return;
+    };
+    let Ok(other) = Device::new() else {
+        return;
+    };
+    let fixture = fixture(4);
+    let velocity = StaggeredVelocity3D::zeros(&device, fixture.gpu_grid);
+    let initial = &fixture.initial_velocity;
+    assert!(matches!(
+        velocity.write_host(&other, &initial.x, &initial.y, &initial.z),
+        Err(GpuError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        velocity.read_host(&other),
+        Err(GpuError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        DsTransportSolver3D::new_coupled_with_velocity(
+            &other,
+            fixture.gpu_grid,
+            gpu_model(&fixture),
+            velocity,
+        ),
+        Err(GpuError::InvalidConfig(_))
+    ));
+}

@@ -201,3 +201,50 @@ fn png_size_without_png_is_rejected() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--png-size requires --png"));
 }
+
+#[test]
+fn conflicting_exports_preserve_the_module_and_existing_collection() {
+    let dir = temp_path("conflict");
+    fs::create_dir(&dir).unwrap();
+    let input = dir.join("source.phys");
+    let source = fs::read(example("conduction_2d.phys")).unwrap();
+    fs::write(&input, &source).unwrap();
+    let index = dir.join("series.pvd");
+    fs::write(&index, b"previous collection").unwrap();
+    let out = dir.join("result.vti");
+    let frame = dir.join("frame-0000.vti");
+    let alias = dir.join("missing/../source.phys");
+    #[cfg(unix)]
+    let hard_link = dir.join("link.phys");
+    #[cfg(unix)]
+    fs::hard_link(&input, &hard_link).unwrap();
+    for (vti, flag, other) in [
+        (&input, "--png", &out),
+        (&alias, "--png", &out),
+        #[cfg(unix)]
+        (&hard_link, "--png", &out),
+        (&out, "--png", &out),
+        (&index, "--pvd", &dir),
+        (&frame, "--pvd", &dir),
+    ] {
+        let result = run(&[
+            "run",
+            input.to_str().unwrap(),
+            "--backend",
+            "cpu",
+            "--steps",
+            "1",
+            "--vti",
+            vti.to_str().unwrap(),
+            flag,
+            other.to_str().unwrap(),
+        ]);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(stderr(&result).contains("conflicts"), "{}", stderr(&result));
+    }
+    assert_eq!(fs::read(&input).unwrap(), source);
+    assert_eq!(fs::read(&index).unwrap(), b"previous collection");
+    assert!(!frame.exists());
+    assert!(!out.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

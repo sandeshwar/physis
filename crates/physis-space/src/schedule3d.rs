@@ -214,6 +214,13 @@ impl Schedule3 {
         plan
     }
 
+    /// Clears sleep and quiet history after an external change to the field
+    /// or its boundary conditions, preserving configuration and work counters.
+    pub fn reset_activity(&mut self) {
+        self.stats.wakes += self.state.values().filter(|state| state.asleep).count() as u64;
+        self.state.clear();
+    }
+
     /// Wakes a brick; returns `false` if it was already awake.
     pub fn wake(&mut self, key: Key3) -> bool {
         let state = self.state.entry(key).or_default();

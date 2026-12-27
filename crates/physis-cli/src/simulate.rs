@@ -56,6 +56,35 @@ use crate::lower::{
 pub const FLOW_SPLIT: &str = "momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> \
      pressure projection -> energy advection-diffusion with the projected velocity";
 
+/// Refuse a stalled or non-finite step before entering another solver iteration.
+pub(crate) fn advance_time(time: f64, dt: f64, horizon: f64) -> Result<f64, String> {
+    let next = time + dt;
+    if !next.is_finite() || next <= time {
+        return Err(format!(
+            "solver cannot advance time from {time} s with a step of {dt} s"
+        ));
+    }
+    Ok(next.min(horizon))
+}
+
+/// Partition the horizon without ever enlarging a CFL-limited step to fit
+/// the interval counter. An explicit step cap may stop a long run early.
+fn coarse_intervals(horizon: f64, stable: f64, cap: Option<u32>) -> Result<(u32, f64), String> {
+    let needed = (horizon / stable).ceil().max(1.0);
+    if let Some(limit) = cap
+        && f64::from(limit) < needed
+    {
+        return Ok((limit, stable));
+    }
+    if needed > f64::from(u32::MAX) {
+        return Err(
+            "the solve exceeds the supported interval count, shorten the horizon or use --steps"
+                .to_owned(),
+        );
+    }
+    Ok((needed as u32, horizon / needed))
+}
+
 /// A completed run.
 #[derive(Debug)]
 pub struct Outcome {
@@ -203,6 +232,10 @@ pub struct SurrogatePlan {
     pub target: String,
     /// Coarse step length of the learned operator, in seconds.
     pub dt: f64,
+    /// Whole trained steps requested after applying the optional cap.
+    pub steps: usize,
+    /// Relative L2 tolerance against the reference trajectory, when requested.
+    pub error_bound: Option<f64>,
     /// The state the learned operator starts from.
     pub initial: SurrogateField,
 }
@@ -966,7 +999,7 @@ where
     let cell = config.grid.dx().min(config.grid.dy());
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -1168,7 +1201,7 @@ where
                 angular_momentum_residual.max(angular_delta.abs() / angular_scale);
         }
 
-        time = (time + flow_step.dt).min(horizon);
+        time = advance_time(time, flow_step.dt, horizon)?;
         steps += 1;
         max_courant = max_courant.max(flow_step.courant);
         max_velocity = max_velocity.max(flow_step.max_speed);
@@ -1386,7 +1419,7 @@ fn execute_flow3d_held(
         .unwrap_or(0.0);
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -1421,7 +1454,7 @@ fn execute_flow3d_held(
         ledger.account_flux(&energy_step.fluxes, flow_step.dt);
         temperature = energy_step.state;
 
-        time = (time + flow_step.dt).min(horizon);
+        time = advance_time(time, flow_step.dt, horizon)?;
         steps += 1;
         max_courant = max_courant.max(flow_step.courant);
         max_velocity = max_velocity.max(flow_step.max_speed);
@@ -1534,7 +1567,7 @@ fn execute_flow3d_free(
 
     let cell = config.grid.dx().min(config.grid.dy()).min(config.grid.dz());
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -1602,7 +1635,7 @@ fn execute_flow3d_free(
             region = next_region;
         }
 
-        time = (time + flow_step.dt).min(horizon);
+        time = advance_time(time, flow_step.dt, horizon)?;
         steps += 1;
         max_courant = max_courant.max(flow_step.courant);
         max_velocity = max_velocity.max(flow_step.max_speed);
@@ -1826,10 +1859,13 @@ fn execute_thermal(
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     if let Some(clause) = &config.surrogate {
-        return match plan_surrogate_thermal(config, clause) {
-            Ok(plan) => match run_surrogate_thermal(config, &plan, step_cap, sink) {
+        return match plan_surrogate_thermal(config, clause, step_cap) {
+            Ok(plan) => match run_surrogate_thermal(config, &plan, sink) {
                 Ok((outcome, _)) => Ok(outcome),
-                Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason, sink),
+                Err(SurrogateFailure::Rejected(reason)) => {
+                    execute_thermal_fallback(config, step_cap, clause, reason, sink)
+                }
+                Err(SurrogateFailure::Export(error)) => Err(error),
             },
             Err(reason) => execute_thermal_fallback(config, step_cap, clause, reason, sink),
         };
@@ -1869,10 +1905,10 @@ fn execute_thermal_fallback(
 /// accepted regime, so the caller can avoid dispatching a surrogate solve to
 /// the GPU backend.
 #[cfg(feature = "surrogate")]
-pub fn resolve_surrogate(config: &Config) -> SurrogateResolution {
+pub fn resolve_surrogate(config: &Config, step_cap: Option<u32>) -> SurrogateResolution {
     match config {
         Config::Thermal(thermal) => match &thermal.surrogate {
-            Some(clause) => match plan_surrogate_thermal(thermal, clause) {
+            Some(clause) => match plan_surrogate_thermal(thermal, clause, step_cap) {
                 Ok(_) => SurrogateResolution::Run,
                 Err(reason) => SurrogateResolution::Fallback(reason),
             },
@@ -1887,6 +1923,7 @@ pub fn resolve_surrogate(config: &Config) -> SurrogateResolution {
 fn plan_surrogate_thermal(
     config: &ThermalConfig,
     clause: &SurrogateClause,
+    step_cap: Option<u32>,
 ) -> Result<SurrogatePlan, String> {
     let label = format!("surrogate `{}`", clause.target);
     let initial = SurrogateField::from_scalar2d(&config.temperature);
@@ -1963,11 +2000,34 @@ fn plan_surrogate_thermal(
              to the FVM reference"
         ));
     }
+    // The operator was trained for a fixed dt. Rounding a partial step up
+    // and then clamping the reported time would mislabel the final field.
+    let raw = config.duration / trained_dt;
+    let count = step_cap.map_or(raw, |cap| raw.min(f64::from(cap)));
+    let rounded = count.round();
+    if !count.is_finite()
+        || count >= usize::MAX as f64
+        || (rounded == 0.0 && step_cap != Some(0))
+        || (count - rounded).abs() > 8.0 * f64::EPSILON * count
+    {
+        return Err(format!(
+            "{label}: the requested duration requires a partial or unsupported number of trained steps of {trained_dt} s, falling back to the FVM reference"
+        ));
+    }
     Ok(SurrogatePlan {
+        steps: rounded as usize,
+        error_bound: clause.error_bound,
         target: clause.target.clone(),
         dt: trained_dt,
         initial,
     })
+}
+
+#[cfg(feature = "surrogate")]
+#[derive(Debug)]
+enum SurrogateFailure {
+    Rejected(String),
+    Export(String),
 }
 
 /// Advances a 2D conduction problem with the learned operator and audits every
@@ -1976,22 +2036,20 @@ fn plan_surrogate_thermal(
 fn run_surrogate_thermal(
     config: &ThermalConfig,
     plan: &SurrogatePlan,
-    step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
-) -> Result<(Outcome, SurrogateField), String> {
-    let setup = standard_setup(&TrainConfig::default())
-        .map_err(|error| format!("surrogate `{}`: training failed: {error}", plan.target))?;
-    let raw_steps = config.duration / plan.dt;
-    let natural = if (raw_steps - raw_steps.round()).abs() < 1e-9 {
-        raw_steps.round() as usize
-    } else {
-        raw_steps.ceil() as usize
-    };
-    let steps = match step_cap {
-        Some(cap) => natural.min(cap as usize),
-        None => natural,
-    };
+) -> Result<(Outcome, SurrogateField), SurrogateFailure> {
+    let setup = standard_setup(&TrainConfig::default()).map_err(|error| {
+        SurrogateFailure::Rejected(format!(
+            "surrogate `{}`: training failed: {error}",
+            plan.target
+        ))
+    })?;
+    let steps = plan.steps;
+    let mut reference = plan.error_bound.map(|bound| (bound, plan.initial.clone()));
     let mut runtime = SurrogateRuntime::new(setup.operator);
+    // Validate before publishing any frames. A rejected trajectory can then
+    // fall back to the FVM without mixing two runs in the same time series.
+    let mut export = None;
     let mut current = plan.initial.clone();
     let initial_max = current.max_abs().max(f64::MIN_POSITIVE);
     let field_range = current.range();
@@ -2001,13 +2059,26 @@ fn run_surrogate_thermal(
     let mut max_residual = 0.0_f64;
     let mut zero_drift_steps = 0usize;
     for index in 0..steps {
+        if export.is_none() && sink.due(index + 1) {
+            export = Some((index, current.clone(), runtime.clone()));
+        }
         let (next, audit) = runtime.step(index, &current).map_err(|error| {
-            format!(
-                "surrogate `{}` rejected a state at step {index}: {error}; falling back to the \
-                 FVM reference",
+            SurrogateFailure::Rejected(format!(
+                "surrogate `{}` rejected a state at step {index}: {error}, falling back to the FVM reference",
                 plan.target
-            )
+            ))
         })?;
+        if let Some((bound, state)) = &mut reference {
+            *state = setup.solver.step(state);
+            let error = next.relative_error(state);
+            if !error.is_finite() || error > *bound {
+                return Err(SurrogateFailure::Rejected(format!(
+                    "surrogate `{}` exceeded error_bound {bound:e} at step {} (relative L2 error {error:e}), falling back to the FVM reference",
+                    plan.target,
+                    index + 1
+                )));
+            }
+        }
         max_abs_ratio = max_abs_ratio.max(audit.max_abs / initial_max);
         max_drift = max_drift.max(audit.correction.drift.abs());
         max_shift = max_shift.max(audit.correction.shift_percent_of_range);
@@ -2016,17 +2087,26 @@ fn run_surrogate_thermal(
             zero_drift_steps += 1;
         }
         current = next;
-        let step = index + 1;
-        if sink.due(step) {
-            let time = (step as f64 * plan.dt).min(config.duration);
-            sink.record(
-                step,
-                time,
-                &FinalField::TwoD {
-                    name: "temperature".to_owned(),
-                    field: current.to_scalar2d(&config.grid),
-                },
-            )?;
+    }
+    // Replay only the exported suffix, using bounded memory even on long runs.
+    if let Some((first, mut field, mut replay)) = export {
+        for index in first..steps {
+            field = replay
+                .step(index, &field)
+                .map_err(|error| SurrogateFailure::Export(error.to_string()))?
+                .0;
+            let step = index + 1;
+            if sink.due(step) {
+                sink.record(
+                    step,
+                    (step as f64 * plan.dt).min(config.duration),
+                    &FinalField::TwoD {
+                        name: "temperature".to_owned(),
+                        field: field.to_scalar2d(&config.grid),
+                    },
+                )
+                .map_err(SurrogateFailure::Export)?;
+            }
         }
     }
 
@@ -2098,7 +2178,7 @@ fn execute_thermal_fvm(
     ledger.begin_energy(&temperature, &config.capacity);
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -2114,7 +2194,7 @@ fn execute_thermal_fvm(
         ledger.account_flux(&advance.fluxes, advance.coarse_dt);
         max_courant = max_courant.max(advance.max_courant);
         temperature = advance.state;
-        time = (time + advance.coarse_dt).min(horizon);
+        time = advance_time(time, advance.coarse_dt, horizon)?;
         steps += 1;
         if sink.due(steps) {
             sink.record(
@@ -2212,16 +2292,7 @@ pub fn execute_amr(
         .cfl
         .clamp_dt(horizon, &model)
         .map_err(|error| format!("adaptive step rejected: {error}"))?;
-    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
-    let intervals = match step_cap {
-        Some(cap) => cap.min(needed),
-        None => needed,
-    };
-    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
-        stable_coarse
-    } else {
-        horizon / intervals.max(1) as f64
-    };
+    let (intervals, coarse_dt) = coarse_intervals(horizon, stable_coarse, step_cap)?;
 
     let cells = (nx * ny) as f64;
     let mut diffusivity_sum = 0.0;
@@ -2301,16 +2372,7 @@ pub fn execute_tiled(
         .cfl
         .clamp_dt(horizon, &model)
         .map_err(|error| format!("tiled step rejected: {error}"))?;
-    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
-    let intervals = match step_cap {
-        Some(cap) => cap.min(needed),
-        None => needed,
-    };
-    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
-        stable_coarse
-    } else {
-        horizon / intervals.max(1) as f64
-    };
+    let (intervals, coarse_dt) = coarse_intervals(horizon, stable_coarse, step_cap)?;
 
     let mut domain = TiledDomain::from_field(&config.temperature, bricks, model)
         .map_err(|error| format!("tiled solver rejected the run: {error}"))?;
@@ -2386,16 +2448,7 @@ pub fn execute_amr3d(
         .cfl
         .clamp_dt(horizon, &model)
         .map_err(|error| format!("adaptive step rejected: {error}"))?;
-    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
-    let intervals = match step_cap {
-        Some(cap) => cap.min(needed),
-        None => needed,
-    };
-    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
-        stable_coarse
-    } else {
-        horizon / intervals.max(1) as f64
-    };
+    let (intervals, coarse_dt) = coarse_intervals(horizon, stable_coarse, step_cap)?;
 
     let mut diffusivity_sum = 0.0;
     let mut capacity_sum = 0.0;
@@ -2410,7 +2463,7 @@ pub fn execute_amr3d(
     let cells = (nx * ny * nz) as f64;
     let mean_diffusivity = diffusivity_sum / cells;
     let mean_capacity = capacity_sum / cells;
-    let diffusivity = mean_diffusivity / (dx * dy * dz);
+    let diffusivity = mean_diffusivity / (dx * dx);
 
     let temperature = &config.temperature;
     let initial = |x: f64, y: f64, z: f64| {
@@ -2478,16 +2531,7 @@ pub fn execute_tiled3d(
         .cfl
         .clamp_dt(horizon, &model)
         .map_err(|error| format!("tiled step rejected: {error}"))?;
-    let needed = (horizon / stable_coarse).ceil().max(1.0) as u32;
-    let intervals = match step_cap {
-        Some(cap) => cap.min(needed),
-        None => needed,
-    };
-    let coarse_dt = if step_cap.is_some_and(|cap| cap < needed) {
-        stable_coarse
-    } else {
-        horizon / intervals.max(1) as f64
-    };
+    let (intervals, coarse_dt) = coarse_intervals(horizon, stable_coarse, step_cap)?;
 
     let mut domain = TiledDomain3D::from_field(&config.temperature, bricks, model)
         .map_err(|error| format!("tiled solver rejected the run: {error}"))?;
@@ -2519,7 +2563,7 @@ fn execute_thermal3d(
     ledger.begin_energy(&temperature, &config.capacity);
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -2539,7 +2583,7 @@ fn execute_thermal3d(
         ledger.account_flux(&advance.fluxes, dt);
         max_courant = max_courant.max(config.cfl.local_cfl(&model, dt).max_abs());
         temperature = advance.state;
-        time = (time + dt).min(horizon);
+        time = advance_time(time, dt, horizon)?;
         steps += 1;
         if sink.due(steps) {
             sink.record(
@@ -3149,7 +3193,7 @@ where
     let initial_totals = species_totals(&state);
     let o2_initial = initial_totals[config.substrate];
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut time = 0.0;
     let mut steps = 0;
     let mut max_courant: f64 = 0.0;
@@ -3167,7 +3211,7 @@ where
         consumed += step_consumed;
         max_courant = max_courant.max(cfl_rate * step);
         state = next;
-        time = (time + step).min(horizon);
+        time = advance_time(time, step, horizon)?;
         steps += 1;
         if sink.due(steps) {
             sink.record(
@@ -3298,14 +3342,21 @@ fn execute_reaction_spatial3d(
         SpatialEngine::Tau => SpatialSsa3::new(config.network.clone(), grid.clone(), SEED),
     }
     .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
-    let cells: Vec<_> = (0..grid.cells()).map(|index| grid.cell_of(index)).collect();
-    let initial: Vec<u64> = config
+    let initial = config
         .initial_concentrations
         .iter()
-        .map(|concentration| (concentration * AVOGADRO * volume).round().max(0.0) as u64)
-        .collect();
+        .map(|concentration| {
+            let count = (concentration * AVOGADRO * volume).round();
+            // u64::MAX rounds up to 2^64 in f64. Exclude that endpoint
+            // before conversion, which otherwise saturates silently.
+            if !(0.0..u64::MAX as f64).contains(&count) {
+                return Err("initial molecule count is outside the u64 range".to_owned());
+            }
+            Ok(count as u64)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     solver
-        .seed_cells(&cells, &initial)
+        .seed_all(&initial)
         .map_err(|error| format!("spatial 3D solver rejected the initial state: {error}"))?;
     let mut outside = vec![0.0; species];
     let mut permeability = vec![0.0; species];
@@ -3373,7 +3424,7 @@ fn execute_reaction_spatial3d(
         Ok(field)
     };
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut steps = Vec::new();
     let mut time = 0.0;
     while time < horizon - tolerance {
@@ -3386,7 +3437,7 @@ fn execute_reaction_spatial3d(
             SpatialEngine::Tau => solver.tau_step(step),
         };
         steps.push(advanced.map_err(|error| format!("spatial 3D step failed: {error}"))?);
-        time += step;
+        time = advance_time(time, step, horizon)?;
         let step_count = steps.len();
         if sink.due(step_count) {
             sink.record(
@@ -5905,6 +5956,22 @@ mod tests {
     use physis_discir::{AdvectionDiffusion, CflControl, Grid2D};
 
     #[test]
+    fn interval_counts_respect_stability_and_the_requested_cap() {
+        assert_eq!(
+            super::coarse_intervals(1.0, 0.4, None).unwrap(),
+            (3, 1.0 / 3.0)
+        );
+        let long = f64::from(u32::MAX) + 1.;
+        assert!(super::coarse_intervals(long, 1.0, None).is_err());
+        assert_eq!(
+            super::coarse_intervals(long, 1.0, Some(5)).unwrap(),
+            (5, 1.0)
+        );
+        assert!(super::advance_time(1., 1e-25, 2.).is_err());
+        assert!(super::advance_time(0., f64::NAN, 1.).is_err());
+    }
+
+    #[test]
     fn the_coupled_step_is_clamped_by_the_buoyant_acceleration() {
         let grid = Grid2D::square(1.0, 24).unwrap();
         let mut flow = IncompressibleFlow::new(
@@ -5993,15 +6060,75 @@ mod surrogate_tests {
         }
     }
 
+    fn uniform_config() -> ThermalConfig {
+        smooth_config(
+            &SurrogateField::from_values(LATTICE, LATTICE, vec![1.; LATTICE * LATTICE]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn fractional_trained_steps_use_the_reference_unless_capped_earlier() {
+        let mut config = uniform_config();
+        let dt = config.duration / 200.;
+        config.duration = dt * 1.5;
+        let clause = config.surrogate.as_ref().unwrap();
+        let capped = plan_surrogate_thermal(&config, clause, Some(1)).unwrap();
+        assert_eq!(capped.steps, 1);
+        let outcome = execute_thermal(&config, None, &mut NoFrames).unwrap();
+        assert!(!outcome.surrogate.unwrap().ran);
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.simulated_seconds, config.duration);
+        config.duration = 1e-14;
+        let short = execute_thermal(&config, None, &mut NoFrames).unwrap();
+        assert_eq!(short.steps, 1);
+        assert_eq!(short.simulated_seconds, config.duration);
+    }
+
+    #[test]
+    fn export_failure_does_not_restart_the_solver() {
+        struct FailingSink(usize);
+        impl FrameSink for FailingSink {
+            fn due(&self, step: usize) -> bool {
+                step == 2
+            }
+            fn record(&mut self, step: usize, _: f64, _: &FinalField) -> Result<(), String> {
+                assert_eq!(step, 2);
+                self.0 += 1;
+                Err("write failed".to_owned())
+            }
+        }
+        let mut sink = FailingSink(0);
+        let error = execute_thermal(&uniform_config(), Some(2), &mut sink).unwrap_err();
+        assert_eq!(error, "write failed");
+        assert_eq!(sink.0, 1);
+    }
+
+    #[test]
+    fn a_violated_error_bound_falls_back_before_export() {
+        let mut config = uniform_config();
+        // A small unresolved mode is inside the amplitude and smoothness
+        // regime, but exceeds the requested trajectory tolerance.
+        for i in 0..LATTICE {
+            for j in 0..LATTICE {
+                config
+                    .temperature
+                    .set_value(i, j, if i % 2 == 0 { 1.001 } else { 0.999 });
+            }
+        }
+        config.surrogate.as_mut().unwrap().error_bound = Some(1e-12);
+        let outcome = execute_thermal(&config, Some(1), &mut NoFrames).unwrap();
+        let fallback = outcome.surrogate.unwrap().fallback.unwrap();
+        assert!(fallback.contains("error_bound"), "{fallback}");
+    }
+
     #[test]
     fn surrogate_trajectory_matches_reference_fvm() {
         let setup = standard_setup(&TrainConfig::default()).unwrap();
         let initial = setup.dataset.held_out[0].input.clone();
         let config = smooth_config(&initial);
         let clause = config.surrogate.as_ref().unwrap();
-        let plan = plan_surrogate_thermal(&config, clause).unwrap();
-        let (outcome, final_field) =
-            run_surrogate_thermal(&config, &plan, Some(200), &mut NoFrames).unwrap();
+        let plan = plan_surrogate_thermal(&config, clause, Some(200)).unwrap();
+        let (outcome, final_field) = run_surrogate_thermal(&config, &plan, &mut NoFrames).unwrap();
         let audit = outcome.surrogate.as_ref().unwrap().audit.unwrap();
         assert_eq!(audit.steps, 200);
         assert_eq!(audit.max_drift, 0.0);

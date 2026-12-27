@@ -35,7 +35,12 @@ impl Field3D {
             nx,
             ny,
             nz,
-            values: vec![0.0; nx * ny * nz],
+            values: vec![
+                0.0;
+                nx.checked_mul(ny)
+                    .and_then(|n| n.checked_mul(nz))
+                    .expect("field size overflows usize")
+            ],
         }
     }
 
@@ -54,7 +59,7 @@ impl Field3D {
         if nx == 0 || ny == 0 || nz == 0 {
             return Err(FieldError::Empty);
         }
-        if values.len() != nx * ny * nz {
+        if nx.checked_mul(ny).and_then(|n| n.checked_mul(nz)) != Some(values.len()) {
             return Err(FieldError::LengthMismatch);
         }
         Ok(Self { nx, ny, nz, values })
@@ -218,6 +223,14 @@ impl Field3D {
 #[cfg(test)]
 mod tests {
     use super::Field3D;
+
+    #[test]
+    fn rejects_overflowing_buffer_dimensions() {
+        assert_eq!(
+            Field3D::from_values(2, usize::MAX, 2, vec![]),
+            Err(crate::field::FieldError::LengthMismatch)
+        );
+    }
 
     #[test]
     fn round_trips_through_the_solver_grid() {

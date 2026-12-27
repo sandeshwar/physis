@@ -478,8 +478,8 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 7.450580596923828e-9 (relative 1.546108179736618e-15)
-energy drift: 0.03125 (relative 1.553410460575873e-15)
+temperature integral drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
 amr merges: 0

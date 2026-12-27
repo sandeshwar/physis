@@ -13,7 +13,7 @@
 
 use crate::audit::{AuditedStencil, DriftReport, run_audit};
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::stencil::{Boundary, Grid};
 use crate::support::{
     check_grid, field_buffer, params_buffer, read_back, storage_entry, uniform_entry,
@@ -37,7 +37,7 @@ pub struct DsStencilSolver<'a> {
 impl<'a> DsStencilSolver<'a> {
     /// Compiles both passes and allocates the ping-pong hi/lo planes.
     pub fn new(device: &'a Device, grid: Grid, boundary: Boundary) -> Result<Self, GpuError> {
-        check_grid(device, grid, 4)?;
+        check_grid(device, grid, 4, 4)?;
 
         let wgpu_device = device.wgpu_device();
         let hi = [
@@ -67,7 +67,7 @@ impl<'a> DsStencilSolver<'a> {
         });
         let shader = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis ds stencil kernel"),
-            source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{KERNEL}").into()),
+            source: shader_source(wgpu_device, KERNEL),
         });
         let make_pipeline = |label: &str, entry_point: &str| {
             wgpu_device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

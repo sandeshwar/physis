@@ -9,7 +9,7 @@
 //! each of its six neighbours is
 //!
 //! ```text
-//! a_hop = Dₛ · A / h² · c = Dₛ · h² / h² · m / h³ = Dₛ m / h²
+//! a_hop = Dₛ · A / h · c = Dₛ · h² / h · m / h³ = Dₛ m / h²
 //! ```
 //!
 //! i.e. `Dₛ / h²` per molecule per face, the standard lattice discretisation

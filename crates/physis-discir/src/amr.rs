@@ -102,10 +102,9 @@ pub struct AmrConfig {
     pub max_level: u8,
     /// Advection velocity in base cells per unit time.
     pub velocity: [f64; 2],
-    /// Diffusivity in base cells² per unit time, used by the flux-residual
-    /// indicator.
+    /// Diffusivity in base cells² per unit time, used for transport and the flux-residual indicator.
     pub diffusivity: f64,
-    /// Coarse interval; a level-`l` brick steps `dt / 2^l`.
+    /// Coarse interval; levels subcycle by `2^l` with extra cycles for diffusion stability.
     pub dt: f64,
     /// Split a brick whose indicator exceeds this.
     pub refine_threshold: f64,
@@ -253,7 +252,8 @@ impl AmrDomain {
     /// Advances the patch by one coarse interval.
     pub fn advance(&mut self) {
         let flow = Flow::new(self.config.velocity);
-        self.patch.advance(&flow, self.config.dt);
+        self.patch
+            .advance_with_diffusion(&flow, self.config.dt, self.config.diffusivity);
     }
 
     /// Runs `intervals` coarse intervals and measures the outcome.

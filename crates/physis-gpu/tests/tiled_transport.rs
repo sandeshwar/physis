@@ -83,6 +83,63 @@ fn smooth_field(grid: Grid) -> Vec<f64> {
 }
 
 #[test]
+fn negative_advection_moves_a_pulse_across_brick_faces() {
+    let Some((device, _guard)) =
+        device_or_skip("negative_advection_moves_a_pulse_across_brick_faces")
+    else {
+        return;
+    };
+    let grid = Grid::new(16, 16).unwrap();
+    let mut initial = vec![0.0; grid.len()];
+    initial[grid.index(8, 8)] = 1.0;
+    for (velocity, neighbor) in [
+        ([-1.0, 0.0], grid.index(7, 8)),
+        ([0.0, -1.0], grid.index(8, 7)),
+    ] {
+        let model = TransportModel::new(
+            1.0,
+            1.0,
+            velocity,
+            vec![1.0; grid.len()],
+            vec![0.0; grid.len()],
+            MAX_COURANT,
+        );
+        let mut solver = DsTiledTransportSolver::new(&device, grid, [2, 2], model).unwrap();
+        solver.upload_state(&initial).unwrap();
+        solver.step(0.25).unwrap();
+        let field = solver.read_f64().unwrap();
+        // Each upwind half-step keeps 1 - 1.5/8 of the pulse and gives
+        // 2/8 to the adjacent downstream cell. These are binary fractions.
+        assert_eq!(field[grid.index(8, 8)], (13.0 / 16.0) * (13.0 / 16.0));
+        assert_eq!(field[neighbor], 2.0 * (13.0 / 16.0) * (2.0 / 8.0));
+    }
+}
+
+#[test]
+fn all_fine_tiled_balance_counts_the_physical_walls() {
+    let Some((device, _guard)) = device_or_skip("all_fine_tiled_balance_counts_the_physical_walls")
+    else {
+        return;
+    };
+    let grid = Grid::new(16, 8).unwrap();
+    let model = TransportModel::new(
+        1.0,
+        1.0,
+        [1.0, -1.0],
+        vec![1.0; grid.len()],
+        vec![0.0; grid.len()],
+        MAX_COURANT,
+    );
+    let mut solver = DsTiledTransportSolver::new(&device, grid, [2, 1], model).unwrap();
+    assert_eq!(solver.coarse_cells(), 0);
+    solver.upload_state(&vec![1.0; grid.len()]).unwrap();
+    solver.step(0.125).unwrap();
+    solver.read_f64().unwrap();
+    // Unit flux over 8 + 16 faces in each direction for 1/8 second.
+    assert_eq!(solver.boundary_totals(), (3.0, 3.0));
+}
+
+#[test]
 fn tiled_gpu_matches_dense_gpu_bit_for_bit() {
     let Some((device, _guard)) = device_or_skip("tiled_gpu_matches_dense_gpu_bit_for_bit") else {
         return;

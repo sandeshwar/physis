@@ -107,11 +107,14 @@ pub enum GridError {
     DegenerateAxis,
     /// A coordinate was not finite.
     NonFinite,
+    /// A scalar field with ghost cells would exceed the addressable size.
+    TooLarge,
 }
 
 impl fmt::Display for GridError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            GridError::TooLarge => write!(f, "grid is too large for a field with ghost cells"),
             GridError::Empty => write!(f, "a grid needs at least one cell per axis"),
             GridError::DegenerateAxis => write!(f, "grid extents must be positive and finite"),
             GridError::NonFinite => write!(f, "grid origin must be finite"),
@@ -120,6 +123,23 @@ impl fmt::Display for GridError {
 }
 
 impl std::error::Error for GridError {}
+
+/// Check the largest scalar face field, including one extra normal sample
+/// and a ghost layer at both ends of each axis, before any allocation.
+pub(crate) fn validate_storage(shape: &[usize]) -> Result<(), GridError> {
+    for normal in 0..shape.len() {
+        let bytes = shape
+            .iter()
+            .enumerate()
+            .try_fold(size_of::<f64>(), |bytes, (axis, &n)| {
+                bytes.checked_mul(n.checked_add(2 + usize::from(axis == normal))?)
+            });
+        if bytes.is_none_or(|bytes| bytes > isize::MAX as usize) {
+            return Err(GridError::TooLarge);
+        }
+    }
+    Ok(())
+}
 
 /// A uniform rectangular grid of cells, centred on `(x0, y0)`.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,21 +165,39 @@ impl Grid2D {
         if nx == 0 || ny == 0 {
             return Err(GridError::Empty);
         }
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        if !dx.is_finite() || !dy.is_finite() || dx <= 0.0 || dy <= 0.0 {
-            return Err(GridError::DegenerateAxis);
-        }
+        validate_storage(&[nx, ny])?;
         if !x0.is_finite() || !y0.is_finite() {
             return Err(GridError::NonFinite);
+        }
+        let dx = (x1 - x0) / nx as f64;
+        let dy = (y1 - y0) / ny as f64;
+        let volume = dx * dy;
+        if dx <= 0.0 || dy <= 0.0 || !volume.is_finite() || volume <= 0.0 {
+            return Err(GridError::DegenerateAxis);
         }
         Ok(Self {
             nx,
             ny,
-            dx: dx / nx as f64,
-            dy: dy / ny as f64,
+            dx,
+            dy,
             x0,
             y0,
+        })
+    }
+
+    /// Keep the parent's exact spacing so adjacent bricks compute identical
+    /// shared-face fluxes even when the origin is far from zero.
+    pub(crate) fn padded_brick(&self, [x0, y0]: [f64; 2], side: usize) -> Result<Self, GridError> {
+        validate_storage(&[side; 2])?;
+        if !x0.is_finite() || !y0.is_finite() {
+            return Err(GridError::NonFinite);
+        }
+        Ok(Self {
+            nx: side,
+            ny: side,
+            x0,
+            y0,
+            ..*self
         })
     }
 

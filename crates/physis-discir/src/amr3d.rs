@@ -924,10 +924,33 @@ impl Patch3D {
     /// Advances every brick by `dt` at the coarsest level, subcycling finer
     /// levels by `2^level`.
     pub fn advance(&mut self, flow: &Flow3, dt: f64) {
+        self.advance_with_diffusion(flow, dt, 0.0);
+    }
+
+    /// Advances advection and diffusion with a shared conservative face flux.
+    /// Diffusivity is measured in base cells squared per unit time.
+    pub fn advance_with_diffusion(&mut self, flow: &Flow3, dt: f64, diffusivity: f64) {
         if dt <= 0.0 {
             return;
         }
         let max_level = self.used_max_level();
+        // A level-l step lasts dt * h. Diffusion scales as 1/h², and
+        // centre spacing across a coarse-fine face is at least h/2.
+        // Bound the sum of outgoing weights even at the finest level.
+        let cycles = if diffusivity > 0.0 {
+            let speed = flow.velocity.iter().map(|v| v.abs()).sum::<f64>();
+            let rate =
+                speed + 4.0 * flow.velocity.len() as f64 * diffusivity / cell_size(max_level);
+            (dt * rate).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        for _ in 0..cycles {
+            self.advance_cycle(flow, dt / cycles as f64, diffusivity, max_level);
+        }
+    }
+
+    fn advance_cycle(&mut self, flow: &Flow3, dt: f64, diffusivity: f64, max_level: u8) {
         let substeps = 1u32 << max_level;
         for sub in 0..substeps {
             for level in 0..=max_level {
@@ -935,14 +958,14 @@ impl Patch3D {
                     continue;
                 }
                 let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, flow, step_dt);
+                self.step_level(level, flow, step_dt, diffusivity);
             }
         }
         let pending = self.pending_mass();
         self.stats.peak_pending = self.stats.peak_pending.max(pending);
     }
 
-    fn step_level(&mut self, level: u8, flow: &Flow3, dt: f64) {
+    fn step_level(&mut self, level: u8, flow: &Flow3, dt: f64, diffusivity: f64) {
         let volume = cell_size(level).powi(3);
         let entries: Vec<(CellId3, f64)> = self
             .registers
@@ -989,7 +1012,7 @@ impl Patch3D {
                         let mut delta = 0.0f64;
                         for axis in 0..3usize {
                             let velocity = flow.velocity[axis];
-                            if velocity == 0.0 {
+                            if velocity == 0.0 && diffusivity == 0.0 {
                                 continue;
                             }
                             let (b, c) = match axis {
@@ -1015,11 +1038,16 @@ impl Patch3D {
                                     nb.level <= level
                                         && covers_face(nb, b, c, t0, t0 + h, t1, t1 + h)
                                 });
-                                if let Some(nb) = covered {
+                                let flux = |nb: CellId3| {
                                     let other = view.get(nb).unwrap();
                                     let self_upwind = (velocity > 0.0) == (sign > 0);
                                     let upwind = if self_upwind { value } else { other };
-                                    let transfer = f64::from(sign) * velocity * upwind * h * h * dt;
+                                    let distance = 0.5 * (h + cell_size(nb.level));
+                                    f64::from(sign) * velocity * upwind
+                                        + diffusivity * (value - other) / distance
+                                };
+                                if let Some(nb) = covered {
+                                    let transfer = flux(nb) * h * h * dt;
                                     delta -= transfer / volume;
                                     if nb.level < level {
                                         register.push((nb, transfer));
@@ -1039,11 +1067,7 @@ impl Patch3D {
                                         if nb.level > level {
                                             continue;
                                         }
-                                        let other = view.get(nb).unwrap();
-                                        let self_upwind = (velocity > 0.0) == (sign > 0);
-                                        let upwind = if self_upwind { value } else { other };
-                                        let transfer =
-                                            f64::from(sign) * velocity * upwind * step * step * dt;
+                                        let transfer = flux(nb) * step * step * dt;
                                         delta -= transfer / volume;
                                         if nb.level < level {
                                             register.push((nb, transfer));
@@ -1098,10 +1122,9 @@ pub struct AmrConfig3D {
     pub max_level: u8,
     /// Advection velocity in base cells per unit time.
     pub velocity: [f64; 3],
-    /// Diffusivity in base cells² per unit time, used by the flux-residual
-    /// indicator.
+    /// Diffusivity in base cells² per unit time, used for transport and the flux-residual indicator.
     pub diffusivity: f64,
-    /// Coarse interval; a level-`l` brick steps `dt / 2^l`.
+    /// Coarse interval; levels subcycle by `2^l` with extra cycles for diffusion stability.
     pub dt: f64,
     /// Split a brick whose indicator exceeds this.
     pub refine_threshold: f64,
@@ -1249,7 +1272,8 @@ impl AmrDomain3D {
     /// Advances the patch by one coarse interval.
     pub fn advance(&mut self) {
         let flow = Flow3::new(self.config.velocity);
-        self.patch.advance(&flow, self.config.dt);
+        self.patch
+            .advance_with_diffusion(&flow, self.config.dt, self.config.diffusivity);
     }
 
     /// Runs `intervals` coarse intervals and measures the outcome.

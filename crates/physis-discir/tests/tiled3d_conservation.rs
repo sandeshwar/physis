@@ -76,6 +76,9 @@ fn mixed_buckets_stay_conservative() {
     });
 
     let mut domain = TiledDomain3D::from_field(&field, [2, 2, 2], model).unwrap();
+    // A two-substep interval must accommodate twice the background
+    // gradient (0.01 / 16) within its activity budget.
+    domain.schedule_mut().config_mut().fine_activity = 2e-3;
     domain.schedule_mut().config_mut().dt = dt;
     let report = domain.run(INTERVALS);
     println!("{report}");

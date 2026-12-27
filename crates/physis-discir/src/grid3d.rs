@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use crate::grid::{Bc, GridError};
+use crate::grid::{Bc, GridError, validate_storage};
 
 /// Numerical support of a field: cell centres or the three face families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,29 +143,49 @@ impl Grid3D {
         if nx == 0 || ny == 0 || nz == 0 {
             return Err(GridError::Empty);
         }
-        let (lx, ly, lz) = (x1 - x0, y1 - y0, z1 - z0);
-        if !lx.is_finite()
-            || !ly.is_finite()
-            || !lz.is_finite()
-            || lx <= 0.0
-            || ly <= 0.0
-            || lz <= 0.0
-        {
-            return Err(GridError::DegenerateAxis);
-        }
+        validate_storage(&[nx, ny, nz])?;
         if !x0.is_finite() || !y0.is_finite() || !z0.is_finite() {
             return Err(GridError::NonFinite);
+        }
+        let dx = (x1 - x0) / nx as f64;
+        let dy = (y1 - y0) / ny as f64;
+        let dz = (z1 - z0) / nz as f64;
+        let volume = dx * dy * dz;
+        if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 || !volume.is_finite() || volume <= 0.0 {
+            return Err(GridError::DegenerateAxis);
         }
         Ok(Self {
             nx,
             ny,
             nz,
-            dx: lx / nx as f64,
-            dy: ly / ny as f64,
-            dz: lz / nz as f64,
+            dx,
+            dy,
+            dz,
             x0,
             y0,
             z0,
+        })
+    }
+
+    /// Keep the parent's exact spacing so adjacent bricks compute identical
+    /// shared-face fluxes even when the origin is far from zero.
+    pub(crate) fn padded_brick(
+        &self,
+        [x0, y0, z0]: [f64; 3],
+        side: usize,
+    ) -> Result<Self, GridError> {
+        validate_storage(&[side; 3])?;
+        if !x0.is_finite() || !y0.is_finite() || !z0.is_finite() {
+            return Err(GridError::NonFinite);
+        }
+        Ok(Self {
+            nx: side,
+            ny: side,
+            nz: side,
+            x0,
+            y0,
+            z0,
+            ..*self
         })
     }
 

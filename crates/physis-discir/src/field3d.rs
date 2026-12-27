@@ -163,7 +163,8 @@ impl<const N: usize> Field3D<N> {
         (0..nz).flat_map(move |k| (0..ny).flat_map(move |j| (0..nx).map(move |i| (i, j, k))))
     }
 
-    /// Largest absolute component over the interior.
+    /// Largest absolute component over the interior, or infinity if any
+    /// sample is non-finite. A NaN must not disappear from a CFL reduction.
     pub fn max_abs(&self) -> f64 {
         let mut max: f64 = 0.0;
         let (nx, ny, nz) = self.extents();
@@ -171,6 +172,9 @@ impl<const N: usize> Field3D<N> {
             for j in 0..ny {
                 for i in 0..nx {
                     for value in self.raw(i as isize, j as isize, k as isize) {
+                        if !value.is_finite() {
+                            return f64::INFINITY;
+                        }
                         max = max.max(value.abs());
                     }
                 }

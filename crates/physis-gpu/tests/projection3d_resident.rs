@@ -23,7 +23,10 @@ const STEPS: usize = 3;
 fn device_or_skip(test: &str) -> Option<(Device, std::sync::MutexGuard<'static, ()>)> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match Device::new() {
+    match Device::new().and_then(|device| {
+        PressureProjection3D::check_limits(&device)?;
+        Ok(device)
+    }) {
         Ok(device) => Some((device, guard)),
         Err(err) => {
             eprintln!("skipping {test}: no usable GPU adapter ({err})");

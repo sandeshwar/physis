@@ -22,8 +22,9 @@
 //! silently overwritten frame.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One frame of a collection: a time and a path to a `.vti` file.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +82,7 @@ impl Pvd {
         for frame in &self.frames {
             out.push_str(&format!(
                 "    <DataSet timestep=\"{}\" group=\"\" part=\"0\" file=\"{}\"/>\n",
-                time_text(frame.time),
+                frame.time,
                 xml_escape(&frame.file)
             ));
         }
@@ -110,11 +111,18 @@ impl Pvd {
         if !xml.contains(r#"type="Collection""#) {
             return Err(PvdError::Malformed("not a VTK collection".into()));
         }
+        let (_, body) = xml
+            .split_once("<Collection>")
+            .ok_or_else(|| PvdError::Malformed("missing <Collection>".into()))?;
+        let body = body
+            .trim_end()
+            .strip_suffix("</VTKFile>")
+            .and_then(|text| text.trim_end().strip_suffix("</Collection>"))
+            .ok_or_else(|| PvdError::Malformed("unterminated collection".into()))?;
         let mut pvd = Self::new();
-        for chunk in xml.split("<DataSet").skip(1) {
-            let tag = chunk
-                .split('>')
-                .next()
+        for chunk in body.split("<DataSet").skip(1) {
+            let (tag, _) = chunk
+                .split_once("/>")
                 .ok_or_else(|| PvdError::Malformed("unterminated <DataSet>".into()))?;
             let time = attr(tag, "timestep")?
                 .parse::<f64>()
@@ -146,6 +154,8 @@ impl Pvd {
 pub struct SeriesWriter {
     dir: PathBuf,
     collection: PathBuf,
+    // Path back from the collection's directory to the series directory.
+    frame_prefix: PathBuf,
     pvd: Pvd,
 }
 
@@ -158,12 +168,29 @@ impl SeriesWriter {
     /// Propagates filesystem errors from creating the directory or the initial
     /// collection file.
     pub fn create(dir: impl AsRef<Path>, collection: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
         let collection = dir.join(collection.as_ref());
+        let parent = collection.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "collection needs a file name")
+        })?;
+        fs::create_dir_all(parent)?;
+        let dir = std::path::absolute(dir)?;
+        let parent = std::path::absolute(parent)?;
+        let frame_prefix = match parent.strip_prefix(&dir) {
+            Ok(path)
+                if !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir) =>
+            {
+                path.components().map(|_| "..").collect()
+            }
+            _ => dir.clone(),
+        };
         let writer = Self {
             dir,
             collection,
+            frame_prefix,
             pvd: Pvd::new(),
         };
         writer.write()?;
@@ -185,11 +212,9 @@ impl SeriesWriter {
     pub fn add_frame(&mut self, time: f64, file: impl AsRef<Path>) -> Result<(), PvdError> {
         check_time(time)?;
         let file = file.as_ref();
-        let stored = match file.strip_prefix(&self.dir) {
-            Ok(relative) => relative.to_path_buf(),
-            Err(_) => file.to_path_buf(),
-        };
-        let stored = slash_path(&stored);
+        let absolute = std::path::absolute(file)?;
+        let relative = absolute.strip_prefix(&self.dir).unwrap_or(file);
+        let stored = slash_path(&self.frame_prefix.join(relative));
         self.pvd.push(time, stored)?;
         if let Err(error) = self.write() {
             self.pvd.frames.pop();
@@ -214,7 +239,26 @@ impl SeriesWriter {
     ///
     /// Propagates the filesystem error.
     pub fn write(&self) -> io::Result<()> {
-        self.pvd.write(&self.collection)
+        // Keep the previous index readable until its replacement is complete.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (temp, mut file) = loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temp = self
+                .collection
+                .with_extension(format!("pvd.{}.{sequence}.tmp", std::process::id()));
+            match fs::File::create_new(&temp) {
+                Ok(file) => break (temp, file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
+        let result = file.write_all(self.pvd.to_xml().as_bytes());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temp, &self.collection));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
     }
 }
 
@@ -264,14 +308,6 @@ fn check_time(time: f64) -> Result<(), PvdError> {
         Ok(())
     } else {
         Err(PvdError::NonFiniteTime(time))
-    }
-}
-
-fn time_text(time: f64) -> String {
-    if time == 0.0 {
-        "0".to_string()
-    } else {
-        format!("{time}")
     }
 }
 
@@ -347,6 +383,43 @@ mod tests {
         assert_eq!(back, pvd);
         let times: Vec<f64> = back.frames().iter().map(|frame| frame.time).collect();
         assert_eq!(times, [0.0, 0.5, 1.25]);
+    }
+
+    #[test]
+    fn signed_zeros_remain_distinct_and_truncated_xml_is_rejected() {
+        let mut pvd = Pvd::new();
+        pvd.push(-0.0, "a.vti").unwrap();
+        pvd.push(0.0, "b.vti").unwrap();
+        let xml = pvd.to_xml();
+        let back = Pvd::parse(&xml).unwrap();
+        assert!(back.frames()[0].time.is_sign_negative());
+        assert!(back.frames()[1].time.is_sign_positive());
+        assert!(matches!(
+            Pvd::parse(xml.split_once("/>").unwrap().0),
+            Err(PvdError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn nested_collection_resolves_frames_from_its_own_directory() {
+        let dir = temp_dir("nested");
+        let mut series = SeriesWriter::create(&dir, "indexes/series.pvd").unwrap();
+        series.add_frame(0.0, dir.join("initial.vti")).unwrap();
+        series.add_frame(1.0, "final.vti").unwrap();
+        let parsed = Pvd::read(series.collection_path()).unwrap();
+        assert_eq!(parsed.frames()[0].file, "../initial.vti");
+        assert_eq!(parsed.frames()[1].file, "../final.vti");
+
+        // Force the final rename to fail and check that add_frame rolls back.
+        fs::rename(series.collection_path(), dir.join("saved.pvd")).unwrap();
+        fs::create_dir(series.collection_path()).unwrap();
+        assert!(matches!(
+            series.add_frame(2.0, "later.vti"),
+            Err(PvdError::Io(_))
+        ));
+        assert_eq!(series.frames(), parsed.frames());
+        assert_eq!(fs::read_dir(dir.join("indexes")).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

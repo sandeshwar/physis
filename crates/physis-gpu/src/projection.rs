@@ -44,7 +44,7 @@
 //! `flow::project_velocity` does on the host.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::stencil::Grid;
 use crate::support::{map_buffer, read_back, storage_entry};
 
@@ -491,6 +491,22 @@ pub struct PressureProjection<'a> {
 }
 
 impl<'a> PressureProjection<'a> {
+    // All projection entry points share the same bind group layout.
+    const STORAGE_BUFFERS: u32 = 18;
+
+    /// Checks the storage buffer binding limit before compiling the 2D projection.
+    pub fn check_limits(device: &Device) -> Result<(), GpuError> {
+        let available = device
+            .wgpu_device()
+            .limits()
+            .max_storage_buffers_per_shader_stage;
+        Self::check_storage_buffers(available)
+    }
+
+    fn check_storage_buffers(available: u32) -> Result<(), GpuError> {
+        crate::support::check_storage_buffers("2D projection", Self::STORAGE_BUFFERS, available)
+    }
+
     /// Compiles the projection kernels and allocates the double-single planes.
     ///
     /// `body` is an optional row-major `j * nx + i` cell mask (true on the
@@ -532,6 +548,19 @@ impl<'a> PressureProjection<'a> {
                 body.len()
             )));
         }
+        // Staggered velocity updates use one thread per face and a
+        // one-dimensional dispatch. These are the largest grid buffers.
+        let faces_x = (u64::from(nx) + 1) * u64::from(ny);
+        let faces_y = u64::from(nx) * (u64::from(ny) + 1);
+        let largest_face_count = faces_x.max(faces_y);
+        crate::support::check_workload(
+            &device.wgpu_device().limits(),
+            "2D projection",
+            Self::STORAGE_BUFFERS,
+            largest_face_count * 8,
+            [(largest_face_count as u32).div_ceil(WORKGROUP), 1, 1],
+            [WORKGROUP, 1, 1],
+        )?;
         let groups = level_groups(cells);
         let wrap = [
             config.bounds.left == ProjectionBc::Periodic
@@ -569,7 +598,7 @@ impl<'a> PressureProjection<'a> {
         let wgpu_device = device.wgpu_device();
         let module = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis projection kernel"),
-            source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{PROJECTION_WGSL}").into()),
+            source: shader_source(wgpu_device, PROJECTION_WGSL),
         });
         let layout = make_layout(
             wgpu_device,
@@ -669,8 +698,6 @@ impl<'a> PressureProjection<'a> {
                 mapped_at_creation: false,
             })
         };
-        let faces_x = ((nx as usize + 1) * ny as usize) as u64 * 8;
-        let faces_y = (nx as usize * (ny as usize + 1)) as u64 * 8;
         let velocity_buffer = |label: &str, size: u64| {
             wgpu_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -702,8 +729,8 @@ impl<'a> PressureProjection<'a> {
         let z = pair(cells, "physis projection preconditioned residual");
         let p = pair(cells, "physis projection direction");
         let ap = pair(cells, "physis projection operator");
-        let velocity_x = velocity_buffer("physis projection velocity x", faces_x);
-        let velocity_y = velocity_buffer("physis projection velocity y", faces_y);
+        let velocity_x = velocity_buffer("physis projection velocity x", faces_x * 8);
+        let velocity_y = velocity_buffer("physis projection velocity y", faces_y * 8);
         let partials = partials_buffer("physis projection partials");
         let scalars = scalar_buffer("physis projection scalars");
         let control = control_buffer("physis projection control");
@@ -1637,6 +1664,15 @@ fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
 mod tests {
     use super::PROJECTION_WGSL;
     use crate::float_float::WGSL as DS_WGSL;
+
+    #[test]
+    fn projection_checks_storage_buffer_limit() {
+        assert!(matches!(
+            super::PressureProjection::check_storage_buffers(17),
+            Err(crate::GpuError::LimitExceeded(_))
+        ));
+        super::PressureProjection::check_storage_buffers(18).unwrap();
+    }
 
     #[test]
     fn kernel_parses_and_validates() {

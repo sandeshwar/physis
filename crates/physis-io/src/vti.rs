@@ -174,44 +174,20 @@ impl VtiImage {
     /// Returns [`VtiError::Malformed`] when a required header field is missing
     /// or the appended block does not match the declared extent.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VtiError> {
-        let (head, body) = split_file(bytes)?;
-        if !head.contains(r#"type="Float64""#) {
-            return Err(VtiError::Malformed(
-                "only Float64 arrays are supported".into(),
-            ));
+        let frame = VtiFrame::from_bytes(bytes)?;
+        let [field]: [VtiField; 1] = frame
+            .fields
+            .try_into()
+            .map_err(|_| VtiError::Malformed("expected one scalar array".into()))?;
+        if field.components != 1 {
+            return Err(VtiError::Malformed("expected scalar data".into()));
         }
-        let name = attr(head, "Name")?.to_string();
-        let origin = parse_triple(attr(head, "Origin")?)?;
-        let spacing = parse_triple(attr(head, "Spacing")?)?;
-        let whole = parse_extent(attr(head, "WholeExtent")?)?;
-        let piece = parse_extent(attr(head, "Extent")?)?;
-        if whole != piece {
-            return Err(VtiError::Malformed(
-                "Piece Extent differs from WholeExtent".into(),
-            ));
-        }
-
-        let count = whole[0] * whole[1] * whole[2];
-        if body.len() != count * size_of::<f64>() {
-            return Err(VtiError::Malformed(format!(
-                "block holds {} values, extent needs {count}",
-                body.len() / size_of::<f64>()
-            )));
-        }
-        let values = body
-            .chunks_exact(size_of::<f64>())
-            .map(|chunk| {
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(chunk);
-                f64::from_le_bytes(raw)
-            })
-            .collect();
         Ok(Self {
-            name,
-            extent: whole,
-            origin,
-            spacing,
-            values,
+            name: field.name,
+            extent: frame.extent,
+            origin: frame.origin,
+            spacing: frame.spacing,
+            values: field.values,
         })
     }
 }
@@ -344,7 +320,7 @@ impl VtiFrame {
         }
     }
 
-    /// Number of payload bytes the appended block declares.
+    /// Number of payload bytes across all arrays, excluding the length prefixes.
     pub fn payload_len(&self) -> usize {
         self.fields
             .iter()
@@ -386,7 +362,8 @@ impl VtiFrame {
                 field.components,
                 offset
             );
-            offset += field.values.len() * size_of::<f64>();
+            // Each DataArray offset points at its own UInt64 byte count.
+            offset += size_of::<u64>() + field.values.len() * size_of::<f64>();
         }
         let _ = writeln!(header, "      </PointData>");
         let _ = writeln!(header, "    </Piece>");
@@ -395,8 +372,9 @@ impl VtiFrame {
         header.push_str("   _");
 
         let mut out = header.into_bytes();
-        out.extend_from_slice(&(self.payload_len() as u64).to_le_bytes());
         for field in &self.fields {
+            let bytes = field.values.len() * size_of::<f64>();
+            out.extend_from_slice(&(bytes as u64).to_le_bytes());
             for value in &field.values {
                 out.extend_from_slice(&value.to_le_bytes());
             }
@@ -427,32 +405,52 @@ impl VtiFrame {
         let (head, body) = split_file(bytes)?;
         let origin = parse_triple(attr(head, "Origin")?)?;
         let spacing = parse_triple(attr(head, "Spacing")?)?;
-        let whole = parse_extent(attr(head, "WholeExtent")?)?;
-        let piece = parse_extent(attr(head, "Extent")?)?;
-        if whole != piece {
+        let extent = attr(head, "WholeExtent")?;
+        let whole = parse_extent(extent)?;
+        if extent
+            .split_whitespace()
+            .ne(attr(head, "Extent")?.split_whitespace())
+        {
             return Err(VtiError::Malformed(
                 "Piece Extent differs from WholeExtent".into(),
             ));
         }
-        let count = whole[0] * whole[1] * whole[2];
-        let point_data = head
-            .split("<PointData")
-            .nth(1)
-            .and_then(|rest| rest.split("</PointData>").next())
+        let scalar_bytes = whole
+            .iter()
+            .try_fold(size_of::<f64>(), |bytes, &n| bytes.checked_mul(n))
+            .ok_or_else(|| VtiError::Malformed("extent too large".into()))?;
+        let (active, point_data) = head
+            .split_once("<PointData")
+            .and_then(|(_, rest)| rest.split_once("</PointData>"))
+            .and_then(|(section, _)| section.split_once('>'))
             .ok_or(VtiError::Malformed("missing <PointData>".into()))?;
-        let active = point_data.split('>').next().unwrap_or_default();
         let scalars = active_attr(active, "Scalars");
         let vectors = active_attr(active, "Vectors");
 
+        // The original Physis vector writer packed all arrays under one
+        // length prefix. Accept that exact layout for existing files.
+        let (first_len, first_data) = block_header(body)?;
+        let legacy = point_data.matches("<DataArray").count() > 1
+            && first_data
+                .get(first_len..)
+                .is_some_and(|tail| tail.iter().all(u8::is_ascii_whitespace));
+        let payload = if legacy {
+            &first_data[..first_len]
+        } else {
+            body
+        };
+        let mut cursor = 0usize;
         let mut fields = Vec::new();
         for tag in point_data.split("<DataArray").skip(1) {
-            let tag = tag.split('>').next().unwrap_or_default();
-            if !tag.contains(r#"type="Float64""#) {
+            let (tag, _) = tag
+                .split_once('>')
+                .ok_or_else(|| VtiError::Malformed("unterminated DataArray".into()))?;
+            if attr(tag, "format")? != "appended" || attr(tag, "type")? != "Float64" {
                 return Err(VtiError::Malformed(
                     "only Float64 arrays are supported".into(),
                 ));
             }
-            let name = attr(tag, "Name")?.to_string();
+            let name = unescape(attr(tag, "Name")?);
             let components = attr(tag, "NumberOfComponents")
                 .map_err(|_| VtiError::Malformed("missing NumberOfComponents".into()))?
                 .parse::<usize>()
@@ -460,12 +458,27 @@ impl VtiFrame {
             let offset = attr(tag, "offset")?
                 .parse::<usize>()
                 .map_err(|_| VtiError::Malformed("bad offset".into()))?;
-            let expected = count * components;
-            let start = offset;
-            let end = start + expected * size_of::<f64>();
-            let raw = body.get(start..end).ok_or(VtiError::Malformed(format!(
-                "array \"{name}\" runs past the appended block"
-            )))?;
+            let expected = scalar_bytes
+                .checked_mul(components)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| VtiError::Malformed("invalid array size".into()))?;
+            if offset != cursor {
+                return Err(VtiError::Malformed(format!("invalid offset for {name}")));
+            }
+            let data = if legacy {
+                &payload[cursor..]
+            } else {
+                let (declared, data) = block_header(&payload[cursor..])?;
+                if declared != expected {
+                    return Err(VtiError::Malformed(format!("wrong length for {name}")));
+                }
+                cursor += size_of::<u64>();
+                data
+            };
+            let raw = data.get(..expected).ok_or_else(|| {
+                VtiError::Malformed(format!("array {name} runs past the appended block"))
+            })?;
+            cursor += expected;
             let values = raw
                 .chunks_exact(size_of::<f64>())
                 .map(|chunk| {
@@ -479,6 +492,10 @@ impl VtiFrame {
                 components,
                 values,
             });
+        }
+        if (legacy && cursor != first_len) || !payload[cursor..].iter().all(u8::is_ascii_whitespace)
+        {
+            return Err(VtiError::Malformed("unexpected appended data".into()));
         }
         if fields.is_empty() {
             return Err(VtiError::Malformed("no point arrays".into()));
@@ -591,6 +608,16 @@ fn split_file(bytes: &[u8]) -> Result<(&str, &[u8]), VtiError> {
     let after_tag = &bytes[marker..];
     let tag_end = find_bytes(after_tag, b">")
         .ok_or(VtiError::Malformed("unterminated <AppendedData>".into()))?;
+    let tag = std::str::from_utf8(&after_tag[..tag_end])
+        .map_err(|_| VtiError::Malformed("AppendedData tag is not UTF-8".into()))?;
+    if attr(head, "header_type")? != "UInt64"
+        || attr(head, "compressor").is_ok()
+        || attr(tag, "encoding")? != "raw"
+    {
+        return Err(VtiError::Malformed(
+            "expected uncompressed raw data with UInt64 headers".into(),
+        ));
+    }
     let rest = &after_tag[tag_end + 1..];
     let underscore = rest
         .iter()
@@ -602,17 +629,23 @@ fn split_file(bytes: &[u8]) -> Result<(&str, &[u8]), VtiError> {
         ));
     }
     let payload = &rest[underscore + 1..];
-    let mut len = [0u8; 8];
-    len.copy_from_slice(
-        payload
-            .get(..8)
-            .ok_or(VtiError::Malformed("truncated block length".into()))?,
-    );
-    let declared = u64::from_le_bytes(len);
     let body = payload
-        .get(8..8 + declared as usize)
-        .ok_or(VtiError::Malformed("truncated appended block".into()))?;
+        .trim_ascii_end()
+        .strip_suffix(b"</VTKFile>")
+        .map(<[u8]>::trim_ascii_end)
+        .and_then(|s| s.strip_suffix(b"</AppendedData>"))
+        .ok_or_else(|| VtiError::Malformed("missing appended data terminator".into()))?;
+    // Consume trailing whitespace only after decoding all binary values.
     Ok((head, body))
+}
+
+fn block_header(bytes: &[u8]) -> Result<(usize, &[u8]), VtiError> {
+    let (len, data) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(|| VtiError::Malformed("truncated block length".into()))?;
+    let declared = usize::try_from(u64::from_le_bytes(*len))
+        .map_err(|_| VtiError::Malformed("block length too large".into()))?;
+    Ok((declared, data))
 }
 
 /// Extents, origin and spacing of a 3D field's own sample positions.
@@ -644,7 +677,7 @@ fn magnitude_name(name: &str) -> String {
 
 /// Reads an optional attribute that may be absent, without failing.
 fn active_attr(text: &str, key: &str) -> Option<String> {
-    attr(text, key).ok().map(str::to_string)
+    attr(text, key).ok().map(unescape)
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -717,7 +750,9 @@ fn parse_extent(text: &str) -> Result<[usize; 3], VtiError> {
                 pair[0], pair[1]
             )));
         }
-        counts[axis] = pair[1] - pair[0] + 1;
+        counts[axis] = (pair[1] - pair[0])
+            .checked_add(1)
+            .ok_or_else(|| VtiError::Malformed("extent too large".into()))?;
     }
     Ok(counts)
 }
@@ -736,6 +771,13 @@ fn number(value: f64) -> String {
     } else {
         format!("{value}")
     }
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
 }
 
 fn xml_escape(text: &str) -> String {
@@ -893,19 +935,63 @@ mod tests {
         velocity
     }
 
+    fn appended_start(bytes: &[u8]) -> usize {
+        let marker = super::find_bytes(bytes, b"<AppendedData").unwrap();
+        marker
+            + bytes[marker..]
+                .iter()
+                .position(|byte| *byte == b'_')
+                .unwrap()
+            + 1
+    }
+
+    #[test]
+    fn escaped_field_and_active_array_names_round_trip() {
+        let frame = VtiFrame::from_vector3d(&known_velocity(), r#"a < "b" & c > &amp;"#);
+        assert_eq!(VtiFrame::from_bytes(&frame.to_bytes()).unwrap(), frame);
+    }
+
+    #[test]
+    fn malformed_sizes_are_errors() {
+        let mut image = VtiImage::from_scalar(&known_field(), "s");
+        let mut bytes = image.to_bytes();
+        let start = appended_start(&bytes);
+        bytes[start..start + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            VtiImage::from_bytes(&bytes),
+            Err(VtiError::Malformed(_))
+        ));
+
+        image.extent = [usize::MAX, 2, 1];
+        assert!(matches!(
+            VtiImage::from_bytes(&image.to_bytes()),
+            Err(VtiError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn reads_legacy_vector_frame_with_a_shared_length_prefix() {
+        let frame = VtiFrame::from_vector3d(&known_velocity(), "v");
+        let bytes = frame.to_bytes();
+        let start = appended_start(&bytes);
+        let head = std::str::from_utf8(&bytes[..start]).unwrap();
+        let mut legacy = head
+            .replace(r#"offset="296""#, r#"offset="288""#)
+            .into_bytes();
+        legacy.extend_from_slice(&384_u64.to_le_bytes());
+        legacy.extend_from_slice(&bytes[start + 8..start + 296]);
+        legacy.extend_from_slice(&bytes[start + 304..]);
+        assert_eq!(VtiFrame::from_bytes(&legacy).unwrap(), frame);
+    }
+
     /// Decodes the appended payload straight from the bytes, without using the
     /// crate's reader, so the test can judge the file rather than trust it.
-    fn independent_payload(bytes: &[u8]) -> Vec<f64> {
-        let marker = super::find_bytes(bytes, b"<AppendedData").unwrap();
-        let underscore = bytes[marker..]
-            .iter()
-            .position(|byte| *byte == b'_')
-            .unwrap()
-            + marker;
+    fn independent_payload(bytes: &[u8], offset: usize) -> Vec<f64> {
+        let start = appended_start(bytes) + offset;
         let mut len = [0u8; 8];
-        len.copy_from_slice(&bytes[underscore + 1..underscore + 9]);
+        len.copy_from_slice(&bytes[start..start + 8]);
         let declared = u64::from_le_bytes(len) as usize;
-        let body = &bytes[underscore + 9..underscore + 9 + declared];
+        let body = &bytes[start + 8..start + 8 + declared];
         body.chunks_exact(8)
             .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
             .collect()
@@ -930,9 +1016,12 @@ mod tests {
         assert!(head.contains(r#"Vectors="velocity""#));
         assert!(head.contains(r#"Scalars="velocity_magnitude""#));
 
-        let payload = independent_payload(&bytes);
-        // 12 points: 3 velocity values then 1 magnitude value per point.
-        assert_eq!(payload.len(), 12 * 4);
+        let payload = independent_payload(&bytes, 0);
+        assert_eq!(payload.len(), 12 * 3);
+        // The second offset includes the velocity array's length prefix.
+        assert!(head.contains(r#"NumberOfComponents="1" format="appended" offset="296""#));
+        let magnitude = independent_payload(&bytes, 296);
+        assert_eq!(magnitude.len(), 12);
         for k in 0..2 {
             for j in 0..2 {
                 for i in 0..3 {
@@ -941,9 +1030,8 @@ mod tests {
                     assert_eq!(payload[at], i as f64, "u of point {point}");
                     assert_eq!(payload[at + 1], 10.0 + j as f64, "v of point {point}");
                     assert_eq!(payload[at + 2], 100.0 + k as f64, "w of point {point}");
-                    let magnitude_at = 12 * 3 + point;
                     let expected = (i as f64).hypot(10.0 + j as f64).hypot(100.0 + k as f64);
-                    assert_eq!(payload[magnitude_at].to_bits(), expected.to_bits());
+                    assert_eq!(magnitude[point].to_bits(), expected.to_bits());
                 }
             }
         }
@@ -970,7 +1058,7 @@ mod tests {
         assert_eq!(frame.origin, [0.5, 0.25, 0.0]);
         assert_eq!(frame.spacing, [1.0, 0.5, 1.0]);
 
-        let payload = independent_payload(&frame.to_bytes());
+        let payload = independent_payload(&frame.to_bytes(), 0);
         assert_eq!(&payload[..3], &[1.5, -2.0, 0.0]);
         assert_eq!(&payload[3..6], &[-0.5, 4.0, 0.0]);
         assert_eq!(&payload[6..9], &[0.25, 0.0, 0.0]);

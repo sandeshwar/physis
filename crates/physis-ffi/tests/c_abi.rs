@@ -174,6 +174,8 @@ fn build_ffi_libraries(target: &Path) {
         .arg("build")
         .arg("-p")
         .arg("physis-ffi")
+        .arg("--target-dir")
+        .arg(target.parent().expect("target profile directory"))
         .current_dir(repo_root());
     if is_release_profile(target) {
         build.arg("--release");
@@ -207,7 +209,8 @@ fn ensure_cli_binary() -> PathBuf {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
         let mut build = Command::new(cargo);
         build
-            .args(["build", "-p", "physis-cli"])
+            .args(["build", "-p", "physis-cli", "--target-dir"])
+            .arg(target.parent().expect("target profile directory"))
             .current_dir(repo_root());
         if is_release_profile(&target) {
             build.arg("--release");
@@ -259,15 +262,17 @@ fn run_report(path: &Path) -> Result<String, i32> {
     let path = CString::new(path.to_str().expect("UTF-8 path")).expect("no NUL in path");
     // `elapsed_seconds` is formatted at full precision, so the report can grow
     // between the size query and the call that fills the buffer.
+    let mut needed = 0usize;
+    // SAFETY: a null buffer queries the required size.
+    let status = unsafe { physis_run_file(path.as_ptr(), std::ptr::null_mut(), &mut needed) };
+    if status != PHYSIS_ERROR_BUFFER_TOO_SMALL {
+        return Err(status);
+    }
+    assert!(needed > 0, "the query must report a buffer size");
     for _ in 0..3 {
-        let mut needed = 0usize;
-        // SAFETY: a null buffer queries the required size.
-        let status = unsafe { physis_run_file(path.as_ptr(), std::ptr::null_mut(), &mut needed) };
-        if status != PHYSIS_ERROR_BUFFER_TOO_SMALL {
-            return Err(status);
-        }
-        assert!(needed > 0, "the query must report a buffer size");
-        let mut buffer = vec![0u8; needed];
+        needed += 64;
+        // A nonzero fill makes a missing terminator observable.
+        let mut buffer = vec![0xa5u8; needed];
         // SAFETY: `buffer` holds `needed` writable bytes and `needed` is passed
         // as the capacity.
         let status =
@@ -393,6 +398,16 @@ fn run_file_reports_check_errors_as_a_status() {
     let status = run_report(&broken).expect_err("a broken module must not produce JSON");
     let _ = fs::remove_file(&broken);
     assert_eq!(status, PHYSIS_ERROR_CHECK);
+}
+
+#[test]
+fn run_file_reports_non_utf8_source_as_a_status() {
+    let path =
+        std::env::temp_dir().join(format!("physis-ffi-encoding-{}.phys", std::process::id()));
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    let status = run_report(&path).expect_err("invalid source encoding must not produce JSON");
+    let _ = fs::remove_file(&path);
+    assert_eq!(status, PHYSIS_ERROR_UTF8);
 }
 
 #[test]

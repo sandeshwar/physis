@@ -258,7 +258,7 @@ claims pinned by the docs-snippet tests.
 | I04 | `frame-64³.vti` size | `2097683` | same test | verified |
 | I05 | `series.pvd` (10 frames) size | `839` | same test | verified |
 | I06 | 10-frame series total size | `20977669` | same test | verified |
-| I07 | `velocity-64³.vti` size | `8389282` | same test | verified |
+| I07 | `velocity-64³.vti` size | `8389290` | same test | verified |
 | I08 | Stored-deflate block overhead 0.008% | `0.008` | arithmetic: 5 bytes per 65535-byte block | verified |
 
 ## ADR 0013: Material point method
@@ -345,7 +345,7 @@ claims pinned by the docs-snippet tests.
 | A32 | 3D tissue O2 wall flux | `1.1678493513484398e-7` | `physis run examples/tissue_oxygen_3d.phys --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A33 | Adaptive conduction bricks | `268` | `physis run examples/conduction_2d.phys --amr --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
-| A35 | Adaptive conduction relative energy drift | `1.553410460575873e-15` | same run and test | verified |
+| A35 | Adaptive conduction relative energy drift | `0.0` | same run and test | verified |
 
 ## TVD advection, the validation wave and `--spatial-tau`
 

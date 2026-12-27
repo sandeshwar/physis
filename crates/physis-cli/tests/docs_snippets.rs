@@ -972,14 +972,80 @@ fn documented_run_flags_match_cli() {
     );
 }
 
+// Keep the published Metal snapshot exact. Other adapters may contract
+// floating-point operations differently, so check the same physical observables
+// with tolerances while keeping grid, time, backend and notes exact.
+fn assert_gpu_lines(device: &physis_gpu::Device, actual: &str, expected: &str, context: &str) {
+    let backend = format!("backend: gpu ({})", device.info().backend).to_lowercase();
+    if backend == "backend: gpu (metal)" {
+        return assert_lines_present(actual, expected, context);
+    }
+    for line in expected.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if line == "backend: gpu (metal)" {
+            assert_lines_present(actual, &backend, context);
+            continue;
+        }
+        let (key, reference) = line.split_once(": ").expect("labelled GPU report line");
+        let prefix = format!("{key}: ");
+        let value = actual
+            .lines()
+            .find_map(|s| s.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("{context}: missing {key} in {actual}"));
+        let first = |s: &str| s.split_whitespace().next().unwrap().parse::<f64>().unwrap();
+        match key {
+            "energy drift" => {
+                let relative = value
+                    .split_once("(relative ")
+                    .unwrap()
+                    .1
+                    .trim_end_matches(')')
+                    .parse::<f64>()
+                    .unwrap();
+                assert!(
+                    first(value).is_finite() && relative.abs() < 1e-9,
+                    "{context}: {line}, got {value}"
+                );
+            }
+            "pressure CG iterations per step" => {
+                let (mean, max) = value
+                    .strip_prefix("mean ")
+                    .unwrap()
+                    .split_once(", max ")
+                    .unwrap();
+                assert!(
+                    first(mean) > 0.0 && first(mean) <= first(max) && first(max) <= 24.0,
+                    "{context}: {value}"
+                );
+            }
+            "max |div v| after projection" => {
+                assert!(first(value).abs() < 1e-10, "{context}: {value}")
+            }
+            "max CFL"
+            | "max velocity"
+            | "mean upward velocity above sphere"
+            | "peak upward velocity above sphere"
+            | "return flow at the column edge"
+            | "sphere mean temperature"
+            | "water mean temperature" => {
+                let target = first(reference);
+                assert!(
+                    (first(value) - target).abs() <= 1e-6 * target.abs(),
+                    "{context}: {line}, got {value}"
+                );
+            }
+            _ => assert_lines_present(actual, line, context),
+        }
+    }
+}
+
 /// The GPU coupled run's pinned lines in README, quickstart, examples and
 /// architecture. Adapter-dependent numbers skip cleanly when no adaptor exists.
 #[test]
 fn gpu_coupled_run_outputs_match_cli() {
-    if physis_gpu::Device::new().is_err() {
+    let Ok(device) = physis_gpu::Device::new() else {
         eprintln!("skipping gpu_coupled_run_outputs_match_cli: no GPU adapter");
         return;
-    }
+    };
 
     let root = workspace_root();
     let output = Command::new(EXE)
@@ -1011,7 +1077,7 @@ fn gpu_coupled_run_outputs_match_cli() {
         ("docs/architecture.md", "<!-- architecture-gpu-run-output"),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_gpu_lines(&device, &actual, &expected, path);
     }
 }
 
@@ -1019,10 +1085,10 @@ fn gpu_coupled_run_outputs_match_cli() {
 /// architecture. Adapter-dependent numbers skip cleanly when no adapter exists.
 #[test]
 fn gpu_3d_thermal_run_outputs_match_cli() {
-    if physis_gpu::Device::new().is_err() {
+    let Ok(device) = physis_gpu::Device::new() else {
         eprintln!("skipping gpu_3d_thermal_run_outputs_match_cli: no GPU adapter");
         return;
-    }
+    };
 
     let root = workspace_root();
     let output = Command::new(EXE)
@@ -1046,10 +1112,6 @@ fn gpu_3d_thermal_run_outputs_match_cli() {
         stderr.trim_end(),
         String::from_utf8_lossy(&output.stdout).trim_end()
     );
-    assert!(
-        actual.lines().any(|line| line == "backend: gpu (metal)"),
-        "the 3D GPU run must report the Metal backend:\n{actual}"
-    );
 
     for (path, marker) in [
         ("README.md", "<!-- readme-3d-gpu-run-output"),
@@ -1061,9 +1123,13 @@ fn gpu_3d_thermal_run_outputs_match_cli() {
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_gpu_lines(&device, &actual, &expected, path);
     }
 
+    if let Err(err) = physis_gpu::PressureProjection3D::check_limits(&device) {
+        eprintln!("skipping 3D projection snapshot: {err}");
+        return;
+    }
     let output = Command::new(EXE)
         .args([
             "run",
@@ -1091,7 +1157,12 @@ fn gpu_3d_thermal_run_outputs_match_cli() {
         &root.join("docs/quickstart.md"),
         "<!-- quickstart-3d-coupled-gpu-run-output",
     );
-    assert_lines_present(&actual, &expected, "docs/quickstart.md 3D coupled GPU run");
+    assert_gpu_lines(
+        &device,
+        &actual,
+        &expected,
+        "docs/quickstart.md 3D coupled GPU run",
+    );
 }
 
 /// The tiled conduction run's stable lines, pinned in the quickstart, the

@@ -92,6 +92,8 @@ void physis_diagnostics_free(physis_diagnostics *diagnostics);
  * the size, pass json_out = NULL and *json_len = 0: the call writes the
  * requirement to *json_len and returns PHYSIS_ERROR_BUFFER_TOO_SMALL. A too
  * small buffer is not written and likewise returns PHYSIS_ERROR_BUFFER_TOO_SMALL.
+ * A size query runs the full simulation. Allow extra space on retry because
+ * the length of elapsed_seconds may vary.
  *
  * Notes that `physis run` prints to stderr are not printed; they are part of
  * the JSON `notes` array.

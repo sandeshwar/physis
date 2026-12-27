@@ -219,8 +219,8 @@ fn cpu_step(
             for i in 0..=nx {
                 let speed = velocity[0];
                 let direction = if speed >= 0.0 { -1 } else { 1 };
-                let phi = 1.5 * f_at(i + direction, j) - 0.5 * f_at(i + 2 * direction, j);
                 let upstream = if speed >= 0.0 { i - 1 } else { i };
+                let phi = 1.5 * f_at(upstream, j) - 0.5 * f_at(upstream + direction, j);
                 let advective = phi * speed * cap_at(upstream, j);
                 let gradient = (f_at(i, j) - f_at(i - 1, j)) * inv_dx;
                 let face_k = harmonic(k_at(i - 1, j), k_at(i, j));
@@ -231,8 +231,8 @@ fn cpu_step(
             for i in 0..nx {
                 let speed = velocity[1];
                 let direction = if speed >= 0.0 { -1 } else { 1 };
-                let phi = 1.5 * f_at(i, j + direction) - 0.5 * f_at(i, j + 2 * direction);
                 let upstream = if speed >= 0.0 { j - 1 } else { j };
+                let phi = 1.5 * f_at(i, upstream) - 0.5 * f_at(i, upstream + direction);
                 let advective = phi * speed * cap_at(i, upstream);
                 let gradient = (f_at(i, j) - f_at(i, j - 1)) * inv_dy;
                 let face_k = harmonic(k_at(i, j - 1), k_at(i, j));

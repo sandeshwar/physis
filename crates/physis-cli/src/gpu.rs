@@ -27,7 +27,8 @@ use crate::lower::{
 };
 use crate::simulate::{
     CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink, HostFlow, Outcome,
-    clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d, plume_profile3d,
+    advance_time, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
+    plume_profile3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -189,7 +190,7 @@ pub fn execute_gpu(
     solver.upload_state(&temperature).map_err(lane)?;
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let stable = solver.stable_dt();
     let expected = if stable.is_finite() {
         (horizon / stable).ceil().max(1.0) as usize
@@ -213,7 +214,7 @@ pub fn execute_gpu(
         let remaining = horizon - time;
         let advance = solver.step(remaining).map_err(lane)?;
         max_courant = max_courant.max(advance.max_courant);
-        time = (time + advance.coarse_dt).min(horizon);
+        time = advance_time(time, advance.coarse_dt, horizon)?;
         steps += 1;
         if steps % census == 0 || time >= horizon - tolerance {
             latest = solver.read_f64().map_err(lane)?;
@@ -474,7 +475,7 @@ pub fn execute_gpu_3d(
     solver.upload_state(&temperature).map_err(lane)?;
 
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let stable = solver.stable_dt();
     let expected = if stable.is_finite() {
         (horizon / stable).ceil().max(1.0) as usize
@@ -498,7 +499,7 @@ pub fn execute_gpu_3d(
         let remaining = horizon - time;
         let advance = solver.step(remaining).map_err(lane)?;
         max_courant = max_courant.max(advance.max_courant);
-        time = (time + advance.dt).min(horizon);
+        time = advance_time(time, advance.dt, horizon)?;
         steps += 1;
         if steps % census == 0 || time >= horizon - tolerance {
             latest = solver.read_f64().map_err(lane)?;
@@ -1169,7 +1170,7 @@ fn execute_coupled_3d_held(
         })
         .unwrap_or(0.0);
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut stats = Gpu3DStats::new();
     let mut gpu_energy_in = 0.0;
     let mut gpu_energy_out = 0.0;
@@ -1217,7 +1218,7 @@ fn execute_coupled_3d_held(
         gpu_energy_in += energy_in;
         gpu_energy_out += energy_out;
 
-        stats.time = (stats.time + flow_step.dt).min(horizon);
+        stats.time = advance_time(stats.time, flow_step.dt, horizon)?;
         stats.steps += 1;
         stats.max_courant = stats.max_courant.max(flow_step.courant);
         stats.max_velocity = stats.max_velocity.max(flow_step.max_speed);
@@ -1311,7 +1312,7 @@ fn execute_coupled_3d_free(
         .unwrap_or(0.0);
     let cell = config.grid.dx().min(config.grid.dy()).min(config.grid.dz());
     let horizon = config.duration;
-    let tolerance = 1e-12 * horizon.max(1.0);
+    let tolerance = 1e-12 * horizon;
     let mut stats = Gpu3DStats::new();
     let mut gpu_energy_in = 0.0;
     let mut gpu_energy_out = 0.0;
@@ -1457,7 +1458,7 @@ fn execute_coupled_3d_free(
             diffusion.rebuild(&capacity, &diffusivity)?;
         }
 
-        stats.time = (stats.time + step.flow.dt).min(horizon);
+        stats.time = advance_time(stats.time, step.flow.dt, horizon)?;
         stats.steps += 1;
         stats.max_courant = stats.max_courant.max(step.flow.courant);
         stats.max_velocity = stats.max_velocity.max(step.flow.max_speed);

@@ -7,15 +7,15 @@ use std::time::Instant;
 use physis_space::Key3;
 use physis_space::advect3d::Face3;
 use physis_space::key3d::Cell3;
-use physis_space::schedule::{MAX_BUCKETS, ScheduleConfig, WorkReport};
+use physis_space::schedule::{MAX_BUCKETS, ScheduleConfig};
 use physis_space::schedule3d::{Plan3, Schedule3, max_gradient};
 use physis_space::space3d::{MAX_LEVEL_3D, Space3, SpaceError3, TILE_SIDE_3D, Tile3};
 
-use crate::advection3d::{AdvectionDiffusion3D, FaceFluxes3D, face_fluxes3d};
+use crate::advection3d::{AdvectionDiffusion3D, FaceFluxes3D, coefficient_value3d, face_fluxes3d};
 use crate::field3d::{FaceVector3D, Scalar3D};
 use crate::flux::{AdvectionScheme, StepError};
-use crate::grid::GridError;
-use crate::grid3d::{Bounds3D, Grid3D};
+use crate::grid::{Bc, GridError};
+use crate::grid3d::{Bounds3D, Grid3D, Location3D};
 use crate::kahan::KahanSum;
 use crate::tiled::{Activity, BucketTally};
 
@@ -99,7 +99,7 @@ impl From<SpaceError3> for TiledError3D {
 pub struct TiledInterval3D {
     /// Bricks planned into the fine bucket.
     pub fine: usize,
-    /// Bricks planned into the coarse bucket.
+    /// Bricks planned into any coarser bucket.
     pub coarse: usize,
     /// Bricks inert at plan time.
     pub asleep: usize,
@@ -135,6 +135,15 @@ struct Brick3D {
 }
 
 impl Brick3D {
+    fn touches_wall(&self, grid: &Grid3D, bounds: Bounds3D) -> bool {
+        (self.origin[0] == 0 && matches!(bounds.left, Bc::Dirichlet(_)))
+            || (self.origin[0] + self.side == grid.nx() && matches!(bounds.right, Bc::Dirichlet(_)))
+            || (self.origin[1] == 0 && matches!(bounds.bottom, Bc::Dirichlet(_)))
+            || (self.origin[1] + self.side == grid.ny() && matches!(bounds.top, Bc::Dirichlet(_)))
+            || (self.origin[2] == 0 && matches!(bounds.back, Bc::Dirichlet(_)))
+            || (self.origin[2] + self.side == grid.nz() && matches!(bounds.front, Bc::Dirichlet(_)))
+    }
+
     /// Global key of the x-face at `local` `[face, y, z]`.
     fn x_face(&self, local: [usize; 3]) -> Face3 {
         x_face(self.origin, self.side, local)
@@ -405,7 +414,10 @@ impl TiledDomain3D {
 
     /// Replaces the state's boundary conditions.
     pub fn set_bounds(&mut self, bounds: Bounds3D) {
-        self.state_bounds = bounds;
+        if self.state_bounds != bounds {
+            self.state_bounds = bounds;
+            self.schedule.reset_activity();
+        }
     }
 
     /// Overwrites the brick state from a field on the same grid.
@@ -414,8 +426,13 @@ impl TiledDomain3D {
     ///
     /// Returns [`TiledError3D::GridMismatch`] if `field` has a different shape.
     pub fn set_field(&mut self, field: &Scalar3D) -> Result<(), TiledError3D> {
-        if field.grid() != &self.grid {
+        if field.grid() != &self.grid || field.location() != Location3D::Cell {
             return Err(TiledError3D::GridMismatch);
+        }
+        if !field.max_abs().is_finite() {
+            return Err(TiledError3D::Model(StepError::InvalidProperty(
+                "state must be finite",
+            )));
         }
         for brick in &self.bricks {
             let tile = self
@@ -435,13 +452,13 @@ impl TiledDomain3D {
                 }
             }
         }
+        self.schedule.reset_activity();
         Ok(())
     }
 
     /// Copies the brick state back into a dense field.
     pub fn to_field(&self) -> Scalar3D {
         let mut field = Scalar3D::cell(self.grid.clone());
-        field.set_bounds(self.state_bounds);
         for brick in &self.bricks {
             let Some(tile) = self.space.tile(brick.key) else {
                 continue;
@@ -459,6 +476,7 @@ impl TiledDomain3D {
                 }
             }
         }
+        field.set_bounds(self.state_bounds);
         field
     }
 
@@ -499,17 +517,11 @@ impl TiledDomain3D {
 
         let (scalar_end, energy_end) = self.totals();
         let stats = *self.schedule.stats();
-        let bucket_steps: [u64; MAX_BUCKETS] =
-            std::array::from_fn(|bucket| self.bucket_steps[bucket] - bucket_steps_before[bucket]);
-        let work = WorkReport {
-            bucket_levels: self.schedule.bucket_levels(),
-            bucket_tiles: stats.bucket_tiles,
-            bucket_steps,
-            actual_tile_steps: bucket_steps.iter().sum(),
-            all_finest_tile_steps: stats
-                .all_finest_tile_steps
-                .saturating_sub(stats_before.all_finest_tile_steps),
-        };
+        let work = BucketTally::work(
+            self.schedule.bucket_levels(),
+            stats.bucket_tiles,
+            std::array::from_fn(|bucket| self.bucket_steps[bucket] - bucket_steps_before[bucket]),
+        );
         TiledRunReport3D {
             cells: self.grid.cell_count(),
             bricks: self.bricks.len(),
@@ -547,6 +559,11 @@ impl TiledDomain3D {
             let (space, bricks, index) = (&self.space, &self.bricks, &self.index);
             let activity = self.activity;
             let mut measure = |key: &Key3, tile: &Tile3| {
+                // The gradient inside the store cannot see a prescribed
+                // wall outside it. Keep those bricks responsive to forcing.
+                if bricks[index[key]].touches_wall(&self.grid, self.state_bounds) {
+                    return f64::MAX;
+                }
                 activity_of(activity, space, bricks, index, *key, tile, dt)
             };
             self.schedule.plan_interval(space, &mut measure)
@@ -561,6 +578,7 @@ impl TiledDomain3D {
             .map(|bucket| {
                 plan.bucket(bucket)
                     .iter()
+                    .filter(|_| bucket != 0)
                     .map(|key| (*key, vec![0.0; cells]))
                     .collect()
             })
@@ -568,7 +586,7 @@ impl TiledDomain3D {
 
         for substep in 0..master {
             let built = loop {
-                let candidate = self.build_fluxes(&plan, &woken);
+                let mut candidate = self.build_fluxes(&plan, &woken);
                 let newly: Vec<Key3> = self
                     .schedule
                     .asleep()
@@ -580,6 +598,15 @@ impl TiledDomain3D {
                     })
                     .collect();
                 if newly.is_empty() {
+                    // A sleeping neighbor applies no balance. Do not debit the
+                    // active owner for a sub-threshold transfer either.
+                    if self.schedule.config().wake_flux > 0.0 {
+                        for key in self.schedule.asleep() {
+                            candidate
+                                .exchange
+                                .close(self.bricks[self.index[&key]].border_faces());
+                        }
+                    }
                     break candidate;
                 }
                 for key in newly {
@@ -621,9 +648,7 @@ impl TiledDomain3D {
                 }
                 let steps = plan.bucket(bucket).len() as u64;
                 self.bucket_steps[bucket] += steps;
-                if bucket == 1 {
-                    self.tally.coarse_brick_steps += steps;
-                }
+                self.tally.coarse_brick_steps += steps;
             }
 
             let fine_steps = (plan.fine.len() + woken.len()) as u64;
@@ -634,7 +659,7 @@ impl TiledDomain3D {
 
         TiledInterval3D {
             fine: plan.fine.len(),
-            coarse: plan.coarse.len(),
+            coarse: plan.buckets().skip(1).map(<[_]>::len).sum(),
             asleep: plan.asleep,
             woken: woken.len(),
         }
@@ -644,7 +669,7 @@ impl TiledDomain3D {
     fn build_fluxes(&self, plan: &Plan3, woken: &BTreeSet<Key3>) -> BuiltFluxes3 {
         let side = self.brick_side;
         let mut by_brick = BTreeMap::new();
-        let mut exchange = FaceExchange3::new();
+        let mut exchange = FaceExchange3::new(&self.grid, self.state_bounds);
         for key in plan.buckets().flatten().chain(woken.iter()) {
             let brick = &self.bricks[self.index[key]];
             let padded = self.gather(brick);
@@ -895,18 +920,9 @@ fn build_brick(
     let x0 = origin_xyz[0] + (origin[0] as f64 - HALO as f64) * dx;
     let y0 = origin_xyz[1] + (origin[1] as f64 - HALO as f64) * dy;
     let z0 = origin_xyz[2] + (origin[2] as f64 - HALO as f64) * dz;
-    let padded = Grid3D::new(
-        x0,
-        y0,
-        z0,
-        x0 + padded_side as f64 * dx,
-        y0 + padded_side as f64 * dy,
-        z0 + padded_side as f64 * dz,
-        padded_side,
-        padded_side,
-        padded_side,
-    )
-    .map_err(TiledError3D::Grid)?;
+    let padded = grid
+        .padded_brick([x0, y0, z0], padded_side)
+        .map_err(TiledError3D::Grid)?;
 
     let mut velocity = FaceVector3D::zero(&padded);
     for pz in 0..padded_side {
@@ -961,23 +977,20 @@ fn build_brick(
     for pz in 0..padded_side {
         for py in 0..padded_side {
             for px in 0..padded_side {
-                let global_x =
-                    clamp_cell(origin[0] as isize + px as isize - HALO as isize, grid.nx());
-                let global_y =
-                    clamp_cell(origin[1] as isize + py as isize - HALO as isize, grid.ny());
-                let global_z =
-                    clamp_cell(origin[2] as isize + pz as isize - HALO as isize, grid.nz());
+                let global_x = origin[0] as isize + px as isize - HALO as isize;
+                let global_y = origin[1] as isize + py as isize - HALO as isize;
+                let global_z = origin[2] as isize + pz as isize - HALO as isize;
                 diffusivity.set_value(
                     px,
                     py,
                     pz,
-                    model.diffusivity.value(global_x, global_y, global_z),
+                    coefficient_value3d(&model.diffusivity, global_x, global_y, global_z),
                 );
                 capacity.set_value(
                     px,
                     py,
                     pz,
-                    model.capacity.value(global_x, global_y, global_z),
+                    coefficient_value3d(&model.capacity, global_x, global_y, global_z),
                 );
             }
         }
@@ -1014,30 +1027,20 @@ fn build_brick(
     })
 }
 
-/// Clamps a padded cell coordinate into the parent grid's interior.
-fn clamp_cell(coordinate: isize, cells: usize) -> isize {
-    coordinate.clamp(0, cells as isize - 1)
-}
-
 /// Resolves one axis of a ghost coordinate to a stored cell plus a Dirichlet
 /// wall, mirroring `Field3D::apply_boundary`.
-fn ghost_axis(
-    coordinate: i64,
-    cells: i64,
-    low: crate::grid::Bc,
-    high: crate::grid::Bc,
-) -> (i64, Option<f64>) {
+fn ghost_axis(coordinate: i64, cells: i64, low: Bc, high: Bc) -> (i64, Option<f64>) {
     if coordinate < 0 {
         match low {
-            crate::grid::Bc::Neumann => (0, None),
-            crate::grid::Bc::Periodic => (coordinate.rem_euclid(cells), None),
-            crate::grid::Bc::Dirichlet(wall) => (0, Some(wall)),
+            Bc::Neumann => (0, None),
+            Bc::Periodic => (coordinate.rem_euclid(cells), None),
+            Bc::Dirichlet(wall) => (0, Some(wall)),
         }
     } else if coordinate >= cells {
         match high {
-            crate::grid::Bc::Neumann => (cells - 1, None),
-            crate::grid::Bc::Periodic => (coordinate.rem_euclid(cells), None),
-            crate::grid::Bc::Dirichlet(wall) => (cells - 1, Some(wall)),
+            Bc::Neumann => (cells - 1, None),
+            Bc::Periodic => (coordinate.rem_euclid(cells), None),
+            Bc::Dirichlet(wall) => (cells - 1, Some(wall)),
         }
     } else {
         (coordinate, None)

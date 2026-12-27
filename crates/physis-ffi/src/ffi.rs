@@ -265,7 +265,9 @@ pub unsafe extern "C" fn physis_diagnostics_free(diagnostics: *mut PhysisDiagnos
 /// `*json_len` is the capacity of `json_out` in bytes on entry and the required
 /// size in bytes on return (both including the terminating NUL). Pass a null
 /// `json_out` with `*json_len == 0` to query the size; the call then returns
-/// [`PHYSIS_ERROR_BUFFER_TOO_SMALL`] without writing.
+/// [`PHYSIS_ERROR_BUFFER_TOO_SMALL`] without writing. A size query runs the
+/// solver too. Allow room for changes in the length of `elapsed_seconds` when
+/// retrying a call.
 ///
 /// The host path always runs the reference CPU solver, because this crate does
 /// not link the GPU backend. The report's `backend` field therefore reads
@@ -274,8 +276,10 @@ pub unsafe extern "C" fn physis_diagnostics_free(diagnostics: *mut PhysisDiagnos
 ///
 /// # Safety
 ///
-/// When `json_out` is non-null it must point to at least `*json_len` writable
-/// bytes, and `json_len` must point to a writable `size_t`.
+/// A non-null `path` must point to a readable NUL-terminated string. A non-null
+/// `json_len` must point to an initialised, writable `size_t`. When `json_out` is
+/// non-null it must point to at least `*json_len` writable bytes disjoint from
+/// `json_len`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn physis_run_file(
     path: *const c_char,
@@ -318,7 +322,10 @@ fn render_report(path: &Path) -> Result<String, c_int> {
 /// compiled from these sources.
 fn render_report_within(path: &Path, steps: Option<u32>) -> Result<String, c_int> {
     let started = Instant::now();
-    let source = fs::read_to_string(path).map_err(|_| PHYSIS_ERROR_IO)?;
+    let source = fs::read_to_string(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::InvalidData => PHYSIS_ERROR_UTF8,
+        _ => PHYSIS_ERROR_IO,
+    })?;
     let items = parse(&source).map_err(|_| PHYSIS_ERROR_CHECK)?;
     if check_items(&items)
         .iter()
@@ -390,12 +397,19 @@ mod tests {
         } else {
             "physis"
         };
-        let binary = target_dir().join(name);
+        let target = target_dir();
+        let binary = target.join(name);
         if !binary.is_file() {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(cargo)
-                .args(["build", "-p", "physis-cli"])
-                .current_dir(repo_root())
+            let mut build = Command::new(cargo);
+            build
+                .args(["build", "-p", "physis-cli", "--target-dir"])
+                .arg(target.parent().expect("target profile directory"))
+                .current_dir(repo_root());
+            if target.file_name().is_some_and(|name| name == "release") {
+                build.arg("--release");
+            }
+            let status = build
                 .status()
                 .expect("run cargo to build the physis binary");
             assert!(status.success(), "cargo build -p physis-cli failed");

@@ -9,7 +9,10 @@ use physis_gpu::{Device, Grid, PressureProjection, ProjectionBounds, ProjectionC
 const N: usize = 48;
 
 fn device_or_skip() -> Option<Device> {
-    match Device::new() {
+    match Device::new().and_then(|device| {
+        PressureProjection::check_limits(&device)?;
+        Ok(device)
+    }) {
         Ok(device) => Some(device),
         Err(err) => {
             eprintln!("skipping projection_coarse: no usable GPU adapter ({err})");

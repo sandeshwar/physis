@@ -65,8 +65,8 @@ workspace lints.
 
 - `Schedule::plan_interval` is called once per coarse interval. It evaluates a
   caller-supplied activity function (default `schedule::max_gradient`) per
-  brick: activity at or above `fine_activity` puts the brick in the fine
-  bucket, everything else in the coarse bucket. The partition is recomputed
+  brick. A coarse step costs twice the base activity, so only bricks with
+  activity at or below half of `fine_activity` enter the coarse bucket. The partition is recomputed
   every interval, so bricks may change bucket freely.
 - Fine bricks advance with `dt` twice per interval; coarse bricks advance once
   with `2dt` at the flush.
@@ -100,7 +100,8 @@ the solver is cell-local and the flux buffer is layout-independent.
   woken brick's interior faces participate. The loop repeats until no further
   brick wakes, which handles a front crossing a chain of sleeping bricks.
   Waking before the update is what keeps mass exact: the woken brick consumes
-  the flux its neighbour already applied.
+  the same flux as its neighbour. With a positive `wake_flux`, faces touching
+  a brick that remains asleep carry zero flux on both sides for that substep.
 - On a `64x8` domain with a 4x4 unit-mass block advected into a quiescent
   half, 188 intervals record 172 skipped brick-substeps, 108 sleeps and 108
   wakes, and the total mass is `16.000000000000007` against an initial `16`

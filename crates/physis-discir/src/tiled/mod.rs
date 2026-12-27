@@ -18,7 +18,7 @@
 //! Because the stencil is expanded on a per-brick padded field, the tiled path
 //! is limited to the nearest-neighbour [`AdvectionScheme::Upwind`] reconstruction
 //! (second-order upwind would need a third halo layer). Per-brick activity (max
-//! gradient or local CFL) drives the two-level buckets and the sleep threshold
+//! gradient or local CFL) drives two to four time-step buckets and the sleep threshold
 //! of [`physis_space::Schedule`]; the bookkeeping is reported in
 //! [`TiledRunReport`].
 //!

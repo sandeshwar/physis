@@ -77,7 +77,7 @@ impl Unit {
         }
     }
 
-    /// The product unit, or `None` on exponent overflow.
+    /// The product unit, or `None` on exponent or scale overflow.
     pub fn mul(&self, other: &Unit) -> Option<Unit> {
         let dimension = self.dimension.mul(&other.dimension)?;
         Some(Unit {
@@ -86,12 +86,12 @@ impl Unit {
                 wrap_symbol(&self.symbol),
                 wrap_symbol(&other.symbol)
             ),
-            scale: self.scale * other.scale,
+            scale: checked_scale(self.scale * other.scale)?,
             dimension,
         })
     }
 
-    /// The quotient unit, or `None` on exponent overflow.
+    /// The quotient unit, or `None` on exponent or scale overflow.
     pub fn div(&self, other: &Unit) -> Option<Unit> {
         let dimension = self.dimension.div(&other.dimension)?;
         Some(Unit {
@@ -100,7 +100,7 @@ impl Unit {
                 wrap_symbol(&self.symbol),
                 wrap_symbol(&other.symbol)
             ),
-            scale: self.scale / other.scale,
+            scale: checked_scale(self.scale / other.scale)?,
             dimension,
         })
     }
@@ -110,10 +110,15 @@ impl Unit {
         let dimension = self.dimension.pow(exponent)?;
         Some(Unit {
             symbol: format!("{}{}", wrap_symbol(&self.symbol), exponent_suffix(exponent)),
-            scale: self.scale.powf(exponent.to_f64()),
+            scale: checked_scale(self.scale.powf(exponent.to_f64()))?,
             dimension,
         })
     }
+}
+
+// Every representable unit must permit a non-zero, finite scale conversion to SI.
+fn checked_scale(scale: f64) -> Option<f64> {
+    (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
 impl fmt::Display for Unit {
@@ -526,6 +531,14 @@ impl<'a> Parser<'a> {
                 character,
                 position,
             }),
+            None if !piece.scale.is_finite() => Err(UnitError::NonFiniteScale {
+                text: self.error(),
+                position: piece.start,
+            }),
+            None if piece.scale == 0.0 => Err(UnitError::Overflow {
+                text: self.error(),
+                position: piece.start,
+            }),
             None => Ok(Unit::new(piece.symbol, piece.scale, piece.dimension)),
         }
     }
@@ -668,6 +681,12 @@ impl<'a> Parser<'a> {
                 character: literal.chars().next().unwrap_or('?'),
                 position: start,
             })?;
+        if !scale.is_finite() {
+            return Err(UnitError::NonFiniteScale {
+                text: self.error(),
+                position: start,
+            });
+        }
         Ok(Piece {
             scale,
             dimension: Dimension::dimensionless(),
@@ -830,7 +849,7 @@ impl<'a> Parser<'a> {
 fn combine_product(left: Piece, right: Piece) -> Option<Piece> {
     let dimension = left.dimension.mul(&right.dimension)?;
     Some(Piece {
-        scale: left.scale * right.scale,
+        scale: checked_scale(left.scale * right.scale)?,
         dimension,
         symbol: format!("{}·{}", left.wrapped(), right.wrapped()),
         start: left.start,
@@ -857,7 +876,10 @@ fn combine_quotient(
             position,
         })?;
     Ok(Piece {
-        scale: left.scale / right.scale,
+        scale: checked_scale(left.scale / right.scale).ok_or(UnitError::Overflow {
+            text: text.to_string(),
+            position,
+        })?,
         dimension,
         symbol: format!("{}/{}", left.wrapped(), right.wrapped()),
         start: left.start,
@@ -877,6 +899,12 @@ fn apply_exponent(
     let scale = piece.scale.powf(exponent.to_f64());
     if !scale.is_finite() {
         return Err(UnitError::NonFiniteScale {
+            text: text.to_string(),
+            position,
+        });
+    }
+    if scale == 0.0 {
+        return Err(UnitError::Overflow {
             text: text.to_string(),
             position,
         });
@@ -1110,6 +1138,25 @@ mod tests {
         assert_eq!(parse_unit("1e-3*m").unwrap().scale(), 1e-3);
         assert_eq!(parse_unit("1/s").unwrap().scale(), 1.0);
         assert_eq!(dimension("1000*m"), dimension("m"));
+    }
+
+    #[test]
+    fn rejects_unrepresentable_unit_scales() {
+        for text in [
+            "1e999",
+            "1e-999",
+            "1e308*km",
+            "1e-308/km^10",
+            "mm^200",
+            "km^200",
+        ] {
+            assert!(parse_unit(text).is_err(), "{text}");
+        }
+        let large = parse_unit("1e308").unwrap();
+        let small = parse_unit("1e-308").unwrap();
+        assert!(large.mul(&large).is_none());
+        assert!(large.div(&small).is_none());
+        assert!(small.pow(Rational::integer(2)).is_none());
     }
 
     #[test]

@@ -89,17 +89,9 @@ impl TiledRunReport3D {
     }
 
     /// Share of the brick-substeps routed to each bucket, `[fine, coarse,
-    /// asleep]`, with a coarse interval counted as two substeps.
+    /// asleep]`, weighting each coarser step by its actual period.
     pub fn level_distribution(&self) -> [f64; 3] {
-        let fine = self.steps.fine_brick_steps as f64;
-        let coarse = (self.steps.coarse_brick_steps * 2) as f64;
-        let skipped = self.steps.skipped_brick_steps as f64;
-        let total = fine + coarse + skipped;
-        if total == 0.0 {
-            [0.0; 3]
-        } else {
-            [fine / total, coarse / total, skipped / total]
-        }
+        self.steps.distribution(&self.work)
     }
 
     /// The wall clock spent per brick-step.

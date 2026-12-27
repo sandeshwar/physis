@@ -87,7 +87,7 @@ impl CflControl {
     /// diffusivity (no limit).
     pub fn stable_dt(&self, model: &AdvectionDiffusion) -> Option<f64> {
         let rate = self.local_cfl(model, 1.0).max_abs();
-        if rate > 0.0 && rate.is_finite() {
+        if rate > 0.0 {
             Some(self.max_courant / rate)
         } else {
             None
@@ -98,7 +98,8 @@ impl CflControl {
     ///
     /// # Errors
     ///
-    /// Returns [`StepError`] when `requested` is not a positive finite number.
+    /// Returns [`StepError`] for an invalid request or when no positive
+    /// step can satisfy the stability limit.
     pub fn clamp_dt(&self, requested: f64, model: &AdvectionDiffusion) -> Result<f64, StepError> {
         if !requested.is_finite() {
             return Err(StepError::NonFiniteDt);
@@ -107,6 +108,9 @@ impl CflControl {
             return Err(StepError::NonPositiveDt);
         }
         Ok(match self.stable_dt(model) {
+            Some(limit) if limit <= 0.0 => {
+                return Err(StepError::InvalidProperty("no positive stable time step"));
+            }
             Some(limit) => requested.min(limit),
             None => requested,
         })

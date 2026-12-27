@@ -140,11 +140,25 @@ impl SpatialGrid {
         if self.cells_x == 0 || self.cells_y == 0 {
             return Err(SpatialError::InvalidGrid("at least one cell is required"));
         }
+        if self.cells_x.checked_mul(self.cells_y).is_none()
+            || [self.cells_x, self.cells_y]
+                .into_iter()
+                .any(|n| i64::try_from(n).is_err())
+        {
+            return Err(SpatialError::InvalidGrid(
+                "grid dimensions exceed the cell index range",
+            ));
+        }
         if !(self.spacing.is_finite() && self.spacing > 0.0) {
             return Err(SpatialError::InvalidGrid("spacing must be positive"));
         }
         if !(self.section.is_finite() && self.section > 0.0) {
             return Err(SpatialError::InvalidGrid("section must be positive"));
+        }
+        if !(self.cell_volume().is_finite() && self.cell_volume() > 0.0) {
+            return Err(SpatialError::InvalidGrid(
+                "cell volume must be finite and positive",
+            ));
         }
         let values = match &self.diffusivity {
             Diffusivity::Uniform(d) => std::slice::from_ref(d),
@@ -213,22 +227,19 @@ impl SpatialGrid {
     #[must_use]
     pub fn index_of(&self, cell: Cell) -> Option<usize> {
         self.contains(cell)
-            .then_some(cell.y as usize * self.cells_x + cell.x as usize)
+            .then(|| cell.y as usize * self.cells_x + cell.x as usize)
     }
 
-    /// Per-species hopping rate constant `Dₛ · A / h²`, in `m³/s`.
+    /// Per-species hopping rate constant `Dₛ · A / h`, in `m³/s`.
     ///
     /// Multiplying by a cell concentration gives the `1/s` propensity of one
     /// face; on molecule counts it is `Dₛ · m / h²`.
     pub fn hop_rates(&self, species: usize) -> Result<Vec<f64>, SpatialError> {
         match &self.diffusivity {
-            Diffusivity::Uniform(d) => Ok(vec![
-                *d * self.section / (self.spacing * self.spacing);
-                species
-            ]),
+            Diffusivity::Uniform(d) => Ok(vec![*d * self.section / self.spacing; species]),
             Diffusivity::PerSpecies(values) if values.len() == species => Ok(values
                 .iter()
-                .map(|d| d * self.section / (self.spacing * self.spacing))
+                .map(|d| d * self.section / self.spacing)
                 .collect()),
             Diffusivity::PerSpecies(values) => Err(SpatialError::DiffusivityLength {
                 species,
@@ -286,6 +297,8 @@ pub enum SpatialError {
         /// The rejected cell.
         cell: Cell,
     },
+    /// The initial population does not fit the integer ledger.
+    CountOverflow,
     /// A count vector does not match the species count.
     ShapeMismatch {
         /// Species in the network.
@@ -323,6 +336,7 @@ impl std::fmt::Display for SpatialError {
             Self::CellOutOfRange { cell } => {
                 write!(f, "cell ({}, {}) is outside the domain", cell.x, cell.y)
             }
+            Self::CountOverflow => write!(f, "the initial molecule count exceeds u64"),
             Self::ShapeMismatch { species, found } => {
                 write!(f, "count vector has length {found}, expected {species}")
             }
@@ -746,6 +760,10 @@ impl SpatialSsa {
 
     /// Sets the molecule counts of `cell`, allocating its tile and halo.
     pub fn seed(&mut self, cell: Cell, counts: &[u64]) -> Result<(), SpatialError> {
+        self.seed_cells(&[cell], counts)
+    }
+
+    fn seed_total(&self, counts: &[u64]) -> Result<u64, SpatialError> {
         let species = self.net.species_count();
         if counts.len() != species {
             return Err(SpatialError::ShapeMismatch {
@@ -753,27 +771,34 @@ impl SpatialSsa {
                 found: counts.len(),
             });
         }
-        self.check_cell(cell)?;
+        counts
+            .iter()
+            .try_fold(0u64, |sum, &count| sum.checked_add(count))
+            .ok_or(SpatialError::CountOverflow)
+    }
+
+    fn write_seed(&mut self, cell: Cell, counts: &[u64], total: u64) -> Result<(), SpatialError> {
         let slot = self.ensure_slot(cell)?;
         self.slots[slot].counts.copy_from_slice(counts);
-        self.slots[slot].total = counts.iter().sum();
-        self.sync()
+        self.slots[slot].total = total;
+        Ok(())
     }
 
     /// Sets the same molecule counts in every cell of `cells`, syncing once.
     pub fn seed_cells(&mut self, cells: &[Cell], counts: &[u64]) -> Result<(), SpatialError> {
-        let species = self.net.species_count();
-        if counts.len() != species {
-            return Err(SpatialError::ShapeMismatch {
-                species,
-                found: counts.len(),
-            });
-        }
+        let total = self.seed_total(counts)?;
         for &cell in cells {
             self.check_cell(cell)?;
-            let slot = self.ensure_slot(cell)?;
-            self.slots[slot].counts.copy_from_slice(counts);
-            self.slots[slot].total = counts.iter().sum();
+        }
+        if !crate::spatial::population_fits(
+            self.slots.iter().map(|slot| (slot.cell, slot.total)),
+            cells,
+            total,
+        ) {
+            return Err(SpatialError::CountOverflow);
+        }
+        for &cell in cells {
+            self.write_seed(cell, counts, total)?;
         }
         self.sync()
     }
@@ -979,6 +1004,9 @@ impl SpatialSsa {
         let reactions = self.net.reactions().len();
         let start = self.time;
         let end = start + dt;
+        if !end.is_finite() || end <= start {
+            return Err(SpatialError::InvalidTime(dt));
+        }
         self.expand_frontier()?;
         let region_flips = if self.threshold.is_some() {
             self.reclassify()?
@@ -1107,6 +1135,9 @@ impl SpatialSsa {
     pub fn run(&mut self, t_end: f64, dt: f64) -> Result<SpatialRunReport, SpatialError> {
         if !(t_end.is_finite() && t_end > self.time) {
             return Err(SpatialError::InvalidTime(t_end));
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(SpatialError::InvalidTime(dt));
         }
         let totals_start = self.species_totals();
         let mut steps = Vec::new();
@@ -1550,11 +1581,54 @@ mod tests {
     use crate::rate::MassAction;
 
     #[test]
-    fn hop_propensity_is_diffusivity_area_over_spacing_squared() {
-        // D = 0.5, A = 2, h = 1: D A / h² = 1 per unit concentration, so a cell
-        // holding 10 molecules with volume 2 has 5/s on its single interior face.
+    fn invalid_seeds_leave_the_initial_population_intact() {
+        let net = ReactionNetwork::new(["A", "B"]).unwrap();
+        let grid = SpatialGrid::uniform(2, 1, 1.0, 1.0, 0.0).unwrap();
+        let mut solver = SpatialSsa::new(net, grid, 1).unwrap();
+        let origin = Cell::new(0, 0);
+        solver.seed(origin, &[1, 2]).unwrap();
+        assert!(matches!(
+            solver.seed(origin, &[u64::MAX, 1]),
+            Err(SpatialError::CountOverflow)
+        ));
+        assert!(
+            solver
+                .seed_cells(&[origin, Cell::new(0, -1)], &[3, 4])
+                .is_err()
+        );
+        assert!(matches!(
+            solver.seed(Cell::new(1, 0), &[u64::MAX, 0]),
+            Err(SpatialError::CountOverflow)
+        ));
+        assert_eq!(solver.species_totals(), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_step_must_advance_the_clock() {
         let net = ReactionNetwork::new(["A"]).unwrap();
-        let grid = SpatialGrid::uniform(2, 1, 1.0, 2.0, 0.5).unwrap();
+        let grid = SpatialGrid::uniform(2, 1, 1., 1., 0.).unwrap();
+        let mut solver = SpatialSsa::new(net, grid, 1).unwrap();
+        assert!(solver.run(1., f64::NAN).is_err());
+        solver.step(1.).unwrap();
+        assert!(solver.step(1e-30).is_err());
+
+        assert_eq!(solver.time(), 1.);
+    }
+
+    #[test]
+    fn grid_checks_dimensions_and_ignores_exterior_indices() {
+        assert!(SpatialGrid::uniform(4, usize::MAX / 3, 1.0, 1.0, 0.0).is_err());
+        assert!(SpatialGrid::uniform(1, 1, 1e200, 1e200, 0.0).is_err());
+        let grid = SpatialGrid::uniform(2, 2, 1.0, 1.0, 0.0).unwrap();
+        assert_eq!(grid.index_of(Cell::new(0, -1)), None);
+    }
+
+    #[test]
+    fn hop_propensity_is_diffusivity_over_spacing_squared_per_molecule() {
+        // D = 0.5, A = 2, h = 2: D A / h = 0.5 per unit concentration, so a cell
+        // holding 10 molecules with volume 4 has 1.25/s on its single interior face.
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = SpatialGrid::uniform(2, 1, 2.0, 2.0, 0.5).unwrap();
         let mut solver = SpatialSsa::new(net, grid, 1).unwrap();
         solver.seed(Cell::new(0, 0), &[10]).unwrap();
         let channels = solver.channels_per_slot();
@@ -1562,7 +1636,7 @@ mod tests {
         let directions = &solver.neighbours[slot];
         assert!(directions[0].is_some(), "+x face must exist");
         assert!(directions[1].is_none(), "-x face is outside the domain");
-        assert_eq!(solver.propensities[slot * channels], 5.0);
+        assert_eq!(solver.propensities[slot * channels], 1.25);
         assert_eq!(solver.propensities[slot * channels + 1], 0.0);
         assert_eq!(solver.propensities[slot * channels + 2], 0.0);
     }

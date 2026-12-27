@@ -557,7 +557,7 @@ conduction lowering to `discir::amr3d::AmrDomain3D` via `run_amr` /
 `simulate::execute_amr3d`; `--amr-max-level N` sets the split limit. The
 reference 2D run reports 268 bricks (16×16 base, up to level 1), 4 splits, 1024
 fine cells, zero register residual and a relative energy drift of
-`1.553410460575873e-15`. Its stable lines are:
+`0.0`. Its stable lines are:
 
 <!-- architecture-amr-run-output: docs_snippets.rs checks these lines -->
 
@@ -567,8 +567,8 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 7.450580596923828e-9 (relative 1.546108179736618e-15)
-energy drift: 0.03125 (relative 1.553410460575873e-15)
+temperature integral drift: 0.0 (relative 0.0)
+energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
 amr merges: 0
@@ -576,6 +576,15 @@ amr cells per level: [16128, 1024]
 amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
+
+Adaptive transport uses the grid-mean diffusivity and volumetric heat
+capacity. The diffusion flux through a face is proportional to the
+temperature difference divided by the distance between cell centres. At a
+coarse–fine interface the fine cell computes the transfer and records the
+opposite contribution for its coarse neighbour. The solver subdivides each
+interval further when the refined diffusion stability limit requires it.
+Physical diffusivity is converted to base-cell units by dividing by the
+squared cell width in both dimensions.
 
 Like `--tiles`, `--amr` rejects the coupled and reaction lowerings with exit
 code `2`. The 3D adaptive driver (`discir::amr3d`, `physis-space::refine3d`)
@@ -1118,7 +1127,7 @@ steps one uniform grid.
 | 3D tissue result | 16×8×8 grid, 202 steps, 555 warm-up steps, before 33,068,903,301, inflow 22,326,835,493, consumed 20,665,379,430, after 34,730,359,364 molecules, integer balance exact, diffusion length 1.2221565628142982e-4 m vs 1.2598815766974242e-4 m analytic (2.99%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
 | 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,454,260,274, inflow 61,177,699,066, outflow 39,276,072,246, consumed 20,275,984,722, after 34,079,902,372 (exact); diffusion length 1.1889037853277545e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
 | 3D spatial tau-leaping (slab) | tissue slab: tau mean 231.22, exact SSA mean 230.25, continuum 232.10 (tau error 0.38%, SSA 0.80%) | `physis-reaction` `spatial3d_tau` test |
-| Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 1.553410460575873e-15 | `physis run examples/conduction_2d.phys --amr` |
+| Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 0.0 | `physis run examples/conduction_2d.phys --amr` |
 | 3D MPM material validation | z-bar J2 yields at 1000.001 Pa, residual ε_zz 0.019815; damage peak 198.390 Pa vs f_t 200 Pa, dissipated 6.0535e-3 J vs G_c·A 5.7600e-3 J; wave speed 9.9863 m/s | `physis-mpm` `material_3d` test |
 | 3D refine (octree) | 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× vs flat, 0.0 register residual | `physis-space` `refine3d` test |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |

@@ -154,7 +154,7 @@ water mean temperature: 293.15009736380557 K
 - `physis run examples/conduction_2d.phys --amr` runs the same 128×128 grid on
   the adaptive brick path: 3 steps, 268 bricks (16×16 base, up to level 1), 4
   splits, 1024 fine cells, zero register residual and a relative energy drift
-  of `1.553410460575873e-15`. `--amr-max-level N` raises the split limit.
+  of `0.0`. `--amr-max-level N` raises the split limit.
   Adaptive bricks are a resolvability demonstration, not a speedup; `--amr`
   rejects the coupled and reaction lowerings with exit code `2`.
 - `physis run examples/soft_block_2d.phys` lowers the `SoftBody<Steel>`
@@ -323,6 +323,12 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   `fracture_energy`) or tension grips (`grip_velocity`); the body is filled
   with particles on a background lattice, with no fluid coupling and no
   GPU path.
+
+The thermal solver recognizes the energy equations and temperature
+continuity condition used in the hot-sphere examples. It rejects unsupported
+factors and rearrangements during lowering. Both reaction solvers require
+the vessel to cover the tissue's full minimum-x face. The CLI checks the
+physical domain bounds after unit conversion.
 
 Rigid bodies without a declared `gravity` stay fixed; an MPM soft body moves
 under its declared `gravity`. The CLI's 2D and 3D momentum operators and the

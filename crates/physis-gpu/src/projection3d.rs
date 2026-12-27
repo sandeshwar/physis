@@ -45,7 +45,7 @@
 //! `flow3d`'s `step` does on the host.
 
 use crate::device::{Device, GpuError};
-use crate::float_float::{Ds, WGSL as DS_WGSL};
+use crate::float_float::{Ds, shader_source};
 use crate::grid3d::Grid3D;
 use crate::projection::{ConvergenceSample, ProjectionBc};
 use crate::support::{map_buffer, read_back, storage_entry};
@@ -539,6 +539,22 @@ pub struct PressureProjection3D<'a> {
 }
 
 impl<'a> PressureProjection3D<'a> {
+    // All projection entry points share the same bind group layout.
+    const STORAGE_BUFFERS: u32 = 19;
+
+    /// Checks the storage buffer binding limit before compiling the 3D projection.
+    pub fn check_limits(device: &Device) -> Result<(), GpuError> {
+        let available = device
+            .wgpu_device()
+            .limits()
+            .max_storage_buffers_per_shader_stage;
+        Self::check_storage_buffers(available)
+    }
+
+    fn check_storage_buffers(available: u32) -> Result<(), GpuError> {
+        crate::support::check_storage_buffers("3D projection", Self::STORAGE_BUFFERS, available)
+    }
+
     /// Compiles the projection kernels and allocates the double-single planes.
     ///
     /// `body` is an optional cell mask in `i + nx * (j + ny * k)` order (true
@@ -592,6 +608,18 @@ impl<'a> PressureProjection3D<'a> {
                 body.len()
             )));
         }
+        // Staggered velocity updates use one thread per face and a
+        // one-dimensional dispatch. These are the largest grid buffers.
+        let (faces_x, faces_y, faces_z) = face_counts(grid);
+        let largest_face_count = faces_x.max(faces_y).max(faces_z) as u64;
+        crate::support::check_workload(
+            &device.wgpu_device().limits(),
+            "3D projection",
+            Self::STORAGE_BUFFERS,
+            largest_face_count * 8,
+            [(largest_face_count as u32).div_ceil(WORKGROUP), 1, 1],
+            [WORKGROUP, 1, 1],
+        )?;
         let groups = level_groups(cells);
         let wrap = [
             config.bounds.left == ProjectionBc::Periodic
@@ -636,7 +664,7 @@ impl<'a> PressureProjection3D<'a> {
         let wgpu_device = device.wgpu_device();
         let module = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physis projection3d kernel"),
-            source: wgpu::ShaderSource::Wgsl(format!("{DS_WGSL}\n{PROJECTION3D_WGSL}").into()),
+            source: shader_source(wgpu_device, PROJECTION3D_WGSL),
         });
         let layout = make_layout(
             wgpu_device,
@@ -1829,6 +1857,15 @@ fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
 mod tests {
     use super::PROJECTION3D_WGSL;
     use crate::float_float::WGSL as DS_WGSL;
+
+    #[test]
+    fn projection_checks_storage_buffer_limit() {
+        assert!(matches!(
+            super::PressureProjection3D::check_storage_buffers(18),
+            Err(crate::GpuError::LimitExceeded(_))
+        ));
+        super::PressureProjection3D::check_storage_buffers(19).unwrap();
+    }
 
     #[test]
     fn kernel_parses_and_validates() {

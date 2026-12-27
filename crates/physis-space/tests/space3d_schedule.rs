@@ -51,10 +51,10 @@ fn dense_space() -> Space3 {
 }
 
 #[test]
-fn bucket_assignment_reuses_the_two_level_rule() {
+fn bucket_assignment_respects_the_step_budget() {
     let two = Schedule3::with_buckets(config(1e-2), 2);
     for activity in [0.0, 1e-6, 5e-3, 9.9e-3, 1e-2, 1.0, 1e6] {
-        let expected = usize::from(activity < 1e-2);
+        let expected = usize::from(activity <= 5e-3);
         assert_eq!(
             two.bucket_for_activity(activity),
             expected,
@@ -64,8 +64,10 @@ fn bucket_assignment_reuses_the_two_level_rule() {
 
     let four = Schedule3::with_buckets(config(1e-2), 4);
     assert_eq!(four.bucket_for_activity(1e-2), 0);
-    assert_eq!(four.bucket_for_activity(7e-3), 1);
-    assert_eq!(four.bucket_for_activity(3e-3), 2);
+    assert_eq!(four.bucket_for_activity(7e-3), 0);
+    assert_eq!(four.bucket_for_activity(3e-3), 1);
+    assert_eq!(four.bucket_for_activity(2.5e-3), 2);
+    assert_eq!(four.bucket_for_activity(2.5e-3_f64.next_up()), 1);
     assert_eq!(four.bucket_for_activity(1e-3), 3);
     assert_eq!(four.bucket_for_activity(0.0), 3);
     assert_eq!(four.bucket_for_activity(f64::NEG_INFINITY), 3);
@@ -88,7 +90,7 @@ fn four_bucket_plan_uses_every_level_and_saves_work() {
     fill(&mut space, |cell| {
         (-((cell.x + cell.y + cell.z) as f64) / 12.0).exp()
     });
-    let mut schedule = Schedule3::with_buckets(config(0.05), 4);
+    let mut schedule = Schedule3::with_buckets(config(0.1), 4);
     let mut per_bucket = [0u64; 4];
     let mut widest = 0usize;
     for _ in 0..8 {
