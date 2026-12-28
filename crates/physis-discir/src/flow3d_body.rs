@@ -409,13 +409,10 @@ impl Flow3DBodyStep {
     /// Angular-momentum residual magnitude relative to the largest angular
     /// momentum or impulse involved in the step.
     pub fn angular_residual_relative(&self) -> f64 {
-        if self.angular_scale <= 1.0e-10 {
-            return 0.0;
-        }
         let residual = self.angular_residual[0]
             .hypot(self.angular_residual[1])
             .hypot(self.angular_residual[2]);
-        residual / self.angular_scale
+        residual / self.angular_scale.max(f64::MIN_POSITIVE)
     }
 }
 

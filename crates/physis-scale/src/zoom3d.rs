@@ -198,43 +198,43 @@ impl Patch3 {
                         let d = (u(px + 1, py, pz) - u(px, py, pz)) / self.h;
                         (crate::grid3d::harmonic(here, k(px + 1, py, pz)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[1][pz * side + py]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (walls[1][pz * side + py] - u(px, py, pz)) / self.h;
+                        (here * d, d)
                     };
                     let (west, dx_west) = if px > 0 {
                         let d = (u(px, py, pz) - u(px - 1, py, pz)) / self.h;
                         (crate::grid3d::harmonic(here, k(px - 1, py, pz)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[0][pz * side + py]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (u(px, py, pz) - walls[0][pz * side + py]) / self.h;
+                        (here * d, d)
                     };
                     let (north, dy_north) = if py + 1 < side {
                         let d = (u(px, py + 1, pz) - u(px, py, pz)) / self.h;
                         (crate::grid3d::harmonic(here, k(px, py + 1, pz)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[3][pz * side + px]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (walls[3][pz * side + px] - u(px, py, pz)) / self.h;
+                        (here * d, d)
                     };
                     let (south, dy_south) = if py > 0 {
                         let d = (u(px, py, pz) - u(px, py - 1, pz)) / self.h;
                         (crate::grid3d::harmonic(here, k(px, py - 1, pz)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[2][pz * side + px]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (u(px, py, pz) - walls[2][pz * side + px]) / self.h;
+                        (here * d, d)
                     };
                     let (top, dz_top) = if pz + 1 < side {
                         let d = (u(px, py, pz + 1) - u(px, py, pz)) / self.h;
                         (crate::grid3d::harmonic(here, k(px, py, pz + 1)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[5][py * side + px]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (walls[5][py * side + px] - u(px, py, pz)) / self.h;
+                        (here * d, d)
                     };
                     let (bottom, dz_bottom) = if pz > 0 {
                         let d = (u(px, py, pz) - u(px, py, pz - 1)) / self.h;
                         (crate::grid3d::harmonic(here, k(px, py, pz - 1)) * d, d)
                     } else {
-                        let d = (u(px, py, pz) - walls[4][py * side + px]) / self.h;
-                        (2.0 * here * d, d)
+                        let d = 2.0 * (u(px, py, pz) - walls[4][py * side + px]) / self.h;
+                        (here * d, d)
                     };
                     flux[0] += 0.5 * (east + west);
                     flux[1] += 0.5 * (north + south);
@@ -576,4 +576,69 @@ fn blend3(old: &Tensor3, new: &Tensor3, relaxation: f64) -> Tensor3 {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_response_3d_matches_exact_series_laminate() {
+        let side = 8;
+        let h = 1.0 / side as f64;
+        let mut values = vec![0.0; side * side * side];
+        for k in 0..side {
+            for j in 0..side {
+                for i in 0..side {
+                    values[(k * side + j) * side + i] = if i % 2 == 0 { 100.0 } else { 1.0 };
+                }
+            }
+        }
+        let fine = FineField3D::new(side, side, side, values).unwrap();
+        let mut patch = Patch3::spawn(&fine, 0, 0, 0, side, h).unwrap();
+
+        let total_r: f64 = (0..side)
+            .map(|i| h / if i % 2 == 0 { 100.0 } else { 1.0 })
+            .sum();
+        let flux_exact = 1.0 / total_r;
+        let mut profile = Vec::with_capacity(side);
+        let mut prefix = 0.0;
+        for i in 0..side {
+            let ki = if i % 2 == 0 { 100.0 } else { 1.0 };
+            profile.push(flux_exact * (prefix + 0.5 * h / ki));
+            prefix += h / ki;
+        }
+        let mut face_x = Vec::with_capacity(side * side);
+        for _ in 0..side {
+            face_x.extend_from_slice(&profile);
+        }
+        let walls = [
+            vec![0.0; side * side],
+            vec![1.0; side * side],
+            face_x.clone(),
+            face_x.clone(),
+            face_x.clone(),
+            face_x,
+        ];
+        patch.solve(&walls).unwrap();
+        let (flux, grad) = patch.mean_response(&walls);
+        assert!(
+            (grad[0] - 1.0).abs() < 1e-10,
+            "mean x-gradient {:.12} != 1.0",
+            grad[0]
+        );
+        assert!(
+            (flux[0] - flux_exact).abs() / flux_exact < 1e-10,
+            "mean x-flux {:.12} != {flux_exact:.12}",
+            flux[0]
+        );
+        let fitted = flux[0] / grad[0];
+        let harmonic = 200.0 / 101.0;
+        assert!(
+            (fitted - harmonic).abs() / harmonic < 1e-10,
+            "fitted Kxx {fitted:.12} != {harmonic:.12}"
+        );
+        assert!(flux[1].abs() < 1e-10 && flux[2].abs() < 1e-10);
+        assert!(grad[1].abs() < 1e-10 && grad[2].abs() < 1e-10);
+    }
 }

@@ -284,3 +284,117 @@ fn momentum_equations_must_match_the_projection_solver() {
         }
     }
 }
+
+#[test]
+fn energy_law_rejects_unexpected_equation_and_assign_but_keeps_phase_examples() {
+    rejected(
+        &CONDUCTION.replace("m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)", "m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)\n    T == 300.0<K>"),
+        "unsupported energy equation",
+    );
+    rejected(
+        &CONDUCTION.replace("m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)", "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.rho += 10.0<kg/m³>"),
+        "unsupported energy equation",
+    );
+    rejected(
+        &CONDUCTION.replace("m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)", "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.k = 1.0<W/(m*K)>"),
+        "unsupported energy equation",
+    );
+    for source in [
+        include_str!("../../../examples/thermal_phases_2d.phys"),
+        include_str!("../../../examples/thermal_phases_3d.phys"),
+    ] {
+        let output = invoke("run", source);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn open_channel_validates_momentum_law_and_notes_unused_fields_and_constitutive() {
+    let channel = r#"domain Channel : Volume2D<m> [box: (0..2, 0..1), adaptive: 1cm..5cm, inflow: 0.1<m/s>]
+
+material Water {
+    rho0: 1000.0<kg/m³>, mu: 10.0<Pa*s>
+}
+
+field v : Vector<m/s> @Edge over Channel = (0.1, 0)<m/s>
+field p : Scalar<Pa> @Cell over Channel = 0<Pa>
+
+law ChannelMomentum(m: Water) over Channel conserves momentum {
+    let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
+    m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma
+    ∇ · v == 0<1/s>
+}
+
+solve ChannelFlow for 30.0<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}
+"#;
+    rejected(
+        &channel.replace("m.mu *", "0.0 * m.mu *"),
+        "unsupported momentum equation",
+    );
+    let with_extra = channel
+        .replace(
+            "mu: 10.0<Pa*s>",
+            "mu: 10.0<Pa*s>, constitutive mu = 10.0<Pa*s>",
+        )
+        .replace(
+            "field p : Scalar<Pa> @Cell over Channel = 0<Pa>",
+            "field p : Scalar<Pa> @Cell over Channel = 0<Pa>\nfield Extra : Scalar<K> @Cell over Channel = 300.0<K>",
+        );
+    let output = invoke("run", &with_extra);
+    let notes = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{notes}");
+    assert!(
+        notes.contains("field `Extra` is not used by the open channel momentum solve"),
+        "{notes}"
+    );
+    assert!(notes.contains("constitutive `mu` in material `Water`"), "{notes}");
+}
+
+#[test]
+fn cli_notes_ignored_steps_and_population_gpu_fallback() {
+    let pop = Command::new(env!("CARGO_BIN_EXE_physis"))
+        .args([
+            "run",
+            "../../examples/population_growth.phys",
+            "--backend",
+            "gpu",
+            "--steps",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let pop_stderr = String::from_utf8_lossy(&pop.stderr);
+    assert!(pop.status.success(), "{pop_stderr}");
+    assert!(
+        pop_stderr.contains("no GPU path for stochastic population runs"),
+        "{pop_stderr}"
+    );
+    assert!(
+        pop_stderr.contains("--steps is ignored by stochastic population runs"),
+        "{pop_stderr}"
+    );
+
+    let upscale = Command::new(env!("CARGO_BIN_EXE_physis"))
+        .args([
+            "run",
+            "../../examples/conduction_2d.phys",
+            "--upscale",
+            "8",
+            "--steps",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let upscale_stderr = String::from_utf8_lossy(&upscale.stderr);
+    assert!(upscale.status.success(), "{upscale_stderr}");
+    assert!(
+        upscale_stderr.contains("--steps is ignored by steady --upscale"),
+        "{upscale_stderr}"
+    );
+}

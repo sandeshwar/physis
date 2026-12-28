@@ -65,8 +65,17 @@ pub enum Flow3DError {
     InvalidDensity,
     /// The viscosity was negative or not finite.
     InvalidViscosity,
+    /// The pressure solver tolerance was not positive and finite.
+    InvalidPressureTolerance,
     /// `dt` was zero, negative or not finite.
     InvalidDt,
+    /// `dt` exceeded the anisotropic explicit viscous diffusion CFL bound.
+    CflViolated {
+        /// Requested time step.
+        dt: f64,
+        /// Largest stable time step for explicit diffusion.
+        max_dt: f64,
+    },
     /// The pressure solve did not reach its tolerance.
     PressureFailed {
         /// Iterations taken before giving up.
@@ -85,7 +94,16 @@ impl fmt::Display for Flow3DError {
             Flow3DError::InvalidViscosity => {
                 write!(f, "dynamic viscosity must be non-negative and finite")
             }
+            Flow3DError::InvalidPressureTolerance => {
+                write!(f, "pressure tolerance must be positive and finite")
+            }
             Flow3DError::InvalidDt => write!(f, "time step must be positive and finite"),
+            Flow3DError::CflViolated { dt, max_dt } => {
+                write!(
+                    f,
+                    "explicit viscous CFL violated: dt={dt:e} > max_dt={max_dt:e}"
+                )
+            }
             Flow3DError::PressureFailed {
                 iterations,
                 residual,
@@ -143,6 +161,9 @@ impl Flow3D {
         }
         if !config.dynamic_viscosity.is_finite() || config.dynamic_viscosity < 0.0 {
             return Err(Flow3DError::InvalidViscosity);
+        }
+        if !config.pressure_tolerance.is_finite() || config.pressure_tolerance <= 0.0 {
+            return Err(Flow3DError::InvalidPressureTolerance);
         }
         let cells = grid.cell_count();
         Ok(Self {
@@ -239,29 +260,53 @@ impl Flow3D {
     ///
     /// # Errors
     ///
-    /// Returns [`Flow3DError::InvalidDt`] for a non-positive step, and
-    /// [`Flow3DError::PressureFailed`] if the projection runs out of
-    /// iterations above its tolerance.
+    /// Returns [`Flow3DError::InvalidDt`] for a non-positive step,
+    /// [`Flow3DError::CflViolated`] when `dt` exceeds the anisotropic explicit
+    /// viscous stability limit, and [`Flow3DError::PressureFailed`] if the
+    /// projection fails to reach its tolerance.
     pub fn advance(&mut self, dt: f64) -> Result<Flow3DStep, Flow3DError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(Flow3DError::InvalidDt);
         }
+        let nu = self.kinematic_viscosity();
         if self.config.dynamic_viscosity > 0.0 {
-            let nu = self.kinematic_viscosity();
+            let inv_h2 = 1.0 / (self.grid.dx() * self.grid.dx())
+                + 1.0 / (self.grid.dy() * self.grid.dy())
+                + 1.0 / (self.grid.dz() * self.grid.dz());
+            let cfl = 2.0 * nu * dt * inv_h2;
+            if !cfl.is_finite() || cfl > 1.0 {
+                let max_dt = 1.0 / (2.0 * nu * inv_h2);
+                return Err(Flow3DError::CflViolated { dt, max_dt });
+            }
+        }
+        let saved_u = self.u.clone();
+        let saved_v = self.v.clone();
+        let saved_w = self.w.clone();
+        if self.config.dynamic_viscosity > 0.0 {
             self.diffuse(dt, nu);
         }
-        let projection = self.project(dt)?;
-        self.time += dt;
-        self.steps += 1;
-        let divergence = self.max_divergence();
-        if projection.residual > self.config.pressure_tolerance
-            && projection.iterations >= self.config.pressure_max_iterations
+        let projection = match self.project(dt) {
+            Ok(projection) => projection,
+            Err(err) => {
+                self.u = saved_u;
+                self.v = saved_v;
+                self.w = saved_w;
+                return Err(err);
+            }
+        };
+        if !projection.residual.is_finite() || projection.residual > self.config.pressure_tolerance
         {
+            self.u = saved_u;
+            self.v = saved_v;
+            self.w = saved_w;
             return Err(Flow3DError::PressureFailed {
                 iterations: projection.iterations,
                 residual: projection.residual,
             });
         }
+        self.time += dt;
+        self.steps += 1;
+        let divergence = self.max_divergence();
         Ok(Flow3DStep {
             max_divergence: divergence,
             pressure_iterations: projection.iterations,
@@ -398,10 +443,13 @@ impl Flow3D {
         let mut iterations = 0usize;
         let mut residual = dot(&r, &r).sqrt() / rhs_norm;
         let tolerance = self.config.pressure_tolerance;
-        while residual > tolerance && iterations < self.config.pressure_max_iterations {
+        while residual.is_finite()
+            && residual > tolerance
+            && iterations < self.config.pressure_max_iterations
+        {
             apply(&p, &mut ap);
             let curvature = dot(&p, &ap);
-            if curvature <= 0.0 {
+            if !curvature.is_finite() || curvature <= 0.0 || !rz.is_finite() || rz <= 0.0 {
                 break;
             }
             let alpha = rz / curvature;
@@ -436,6 +484,13 @@ impl Flow3D {
                 p[cell] = z[cell] + beta * p[cell];
             }
             rz = rz_next;
+        }
+
+        if !residual.is_finite() || residual > tolerance {
+            return Err(Flow3DError::PressureFailed {
+                iterations,
+                residual,
+            });
         }
 
         let phi_mean = x.iter().sum::<f64>() / cells as f64;
@@ -602,5 +657,45 @@ mod tests {
             assert!((sampled[1] + 0.2).abs() < 1.0e-14, "{sampled:?}");
             assert!((sampled[2] - 0.9).abs() < 1.0e-14, "{sampled:?}");
         }
+    }
+
+    #[test]
+    fn rejects_invalid_tolerance_cfl_and_unconverged_projection() {
+        use super::Flow3DError;
+
+        let grid = Grid3D::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 4, 8, 4).unwrap();
+        let mut bad_tol = Flow3DConfig::new(1.0);
+        bad_tol.pressure_tolerance = f64::NAN;
+        assert_eq!(
+            Flow3D::new(grid.clone(), bad_tol).err(),
+            Some(Flow3DError::InvalidPressureTolerance)
+        );
+        bad_tol.pressure_tolerance = 0.0;
+        assert_eq!(
+            Flow3D::new(grid.clone(), bad_tol).err(),
+            Some(Flow3DError::InvalidPressureTolerance)
+        );
+
+        let mut flow = Flow3D::new(grid.clone(), Flow3DConfig::new(1000.0)).unwrap();
+        // nu = 1.0, inv_h2 = 16 + 64 + 16 = 96 -> max_dt = 1 / 192.
+        assert!(matches!(
+            flow.advance(1.0 / 191.0),
+            Err(Flow3DError::CflViolated { .. })
+        ));
+        assert_eq!(flow.time(), 0.0);
+        assert_eq!(flow.steps(), 0);
+
+        let mut strict = Flow3DConfig::new(0.0);
+        strict.pressure_max_iterations = 0;
+        let mut stalled = Flow3D::new(grid, strict).unwrap();
+        stalled.add_impulse([0.5, 0.5, 0.5], [1.0e-3, 0.0, 0.0]);
+        let before = stalled.momentum();
+        assert!(matches!(
+            stalled.advance(1.0e-3),
+            Err(Flow3DError::PressureFailed { iterations: 0, .. })
+        ));
+        assert_eq!(stalled.time(), 0.0);
+        assert_eq!(stalled.steps(), 0);
+        assert_eq!(stalled.momentum(), before);
     }
 }

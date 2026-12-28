@@ -61,10 +61,12 @@ where
         );
     }
 
+    let mut iterations = max_iter;
     for iteration in 1..=max_iter {
         apply(&p, &mut ap);
         let pap = dot(&p, &ap);
         if pap <= 0.0 || !pap.is_finite() {
+            iterations = iteration;
             break;
         }
         let alpha = rho / pap;
@@ -83,10 +85,18 @@ where
                 },
             );
         }
+        if !residual.is_finite() {
+            iterations = iteration;
+            break;
+        }
         for i in 0..n {
             z[i] = r[i] / diag[i].max(f64::MIN_POSITIVE);
         }
         let rho_new = dot(&r, &z);
+        if rho == 0.0 || !rho.is_finite() || !rho_new.is_finite() {
+            iterations = iteration;
+            break;
+        }
         let beta = rho_new / rho;
         for i in 0..n {
             p[i] = z[i] + beta * p[i];
@@ -97,7 +107,7 @@ where
     (
         x,
         CgReport {
-            iterations: max_iter,
+            iterations,
             residual,
             converged: false,
         },

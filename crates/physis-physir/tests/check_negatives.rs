@@ -1536,3 +1536,256 @@ law Bad over Tank {
     assert_eq!(line_column(source, span.start), (4, 10));
     assert_eq!(&source[span.start..span.end], "1<K> + 1<s>");
 }
+
+#[test]
+fn zero_identity_check_rejects_nonzero_functions_and_division_by_zero() {
+    for expr in [
+        "exp(0) * 1<K>",
+        "cos(0) * 1<K>",
+        "ln(0) * 1<K>",
+        "log(0) * 1<K>",
+        "1<K> / 0",
+        "1<K> * 0^(-1)",
+    ] {
+        let source = format!(
+            "domain Tank : Volume2D<m>\nlaw Bad over Tank {{ 0 == {expr} }}\n"
+        );
+        assert!(
+            !diagnostics(&source).is_empty(),
+            "{expr} must not pass dimensional check via identity_zero_matches"
+        );
+    }
+}
+
+#[test]
+fn huge_reaction_order_reports_rate_law_error_instead_of_panicking() {
+    let source = r#"
+domain Tank : Volume3D<m>
+species A in Tank { formula: H2 }
+reaction Huge over Tank {
+    3074457345618258604 A -> 3074457345618258604 A
+    rate: mass_action(k: 1.0<1/s>)
+}
+"#;
+    assert!(contains(source, |kind| matches!(
+        kind,
+        DiagnosticKind::RateLaw { detail } if detail.contains("too large") || detail.contains("overflow")
+    )));
+}
+
+#[test]
+fn stoichiometry_overflow_reports_error_instead_of_saturating() {
+    let huge = i128::MAX / 2 + 1;
+    let source = format!(
+        r#"
+domain Tank : Volume3D<m>
+species A in Tank {{ formula: H2 }}
+reaction Overflow over Tank {{
+    {huge} A -> {huge} A
+}}
+"#
+    );
+    assert!(contains(&source, |kind| matches!(
+        kind,
+        DiagnosticKind::Dimensional { detail } if detail.contains("overflow")
+    )));
+}
+
+#[test]
+fn conservation_sign_message_and_multiple_rates_and_product_divergence() {
+    let wrong_sign = r#"
+domain Tank : Volume3D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Bad(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * ∂T/∂t + ∇ · (m.k * ∇T) == 0<W/m³>
+}
+"#;
+    let found = diagnostics(wrong_sign);
+    let sign = found
+        .iter()
+        .find(|d| matches!(&d.kind, DiagnosticKind::ConservationSign { .. }))
+        .expect("ConservationSign expected");
+    assert!(
+        sign.diagnostic.message.contains("∂ρ/∂t = ∇·σ + source"),
+        "{}",
+        sign.diagnostic.message
+    );
+
+    let product_div = r#"
+domain Tank : Volume3D<m>
+field e : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+field f : Scalar<1> @Cell over Tank = 1
+law Bad over Tank conserves energy {
+    ∂e/∂t == f * (∇ · J)
+}
+"#;
+    assert!(contains(product_div, |kind| matches!(
+        kind,
+        DiagnosticKind::ConservationSource { quantity } if quantity == "energy"
+    )));
+
+    let conflicting_rates = r#"
+domain Tank : Volume3D<m>
+field e1 : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+field e2 : Scalar<J/m³> @Cell over Tank = 1<J/m³>
+field J : Flux<W/m²> @Face over Tank = 1<W/m²>
+law Bad over Tank conserves energy {
+    ∂e1/∂t - ∂e2/∂t == ∇ · J
+}
+"#;
+    assert!(contains(conflicting_rates, |kind| matches!(
+        kind,
+        DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
+    )));
+}
+
+#[test]
+fn couple_reports_translation_errors_and_frame_violations_and_sub_negation() {
+    let bad_let = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+couple Bad on S = ∂(A ∩ B) {
+    let broken : Scalar<K> = missing_name
+    T|_S == T_s|_S
+}
+"#;
+    assert!(contains(bad_let, |kind| matches!(
+        kind,
+        DiagnosticKind::UndefinedReference { name } if name == "missing_name"
+    )));
+
+    let bad_eq = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field T : Scalar<K> @Cell over A
+field T_s : Scalar<K> @Cell over B
+couple Bad on S = ∂(A ∩ B) {
+    T|_S == T_s|_S + missing_rhs
+}
+"#;
+    assert!(contains(bad_eq, |kind| matches!(
+        kind,
+        DiagnosticKind::UndefinedReference { name } if name == "missing_rhs"
+    )));
+
+    let sub_flux = r#"
+domain A : Volume3D<m>
+domain B : Volume3D<m>
+field a : Scalar<W/m²> @Cell over A
+field b : Scalar<W/m²> @Cell over B
+couple Ok on S = ∂(A ∩ B) {
+    (-(a - b) * n_out)|_S == ((b - a) * n_out)|_S
+}
+"#;
+    assert!(
+        !contains(sub_flux, |kind| matches!(
+            kind,
+            DiagnosticKind::CoupleFluxSignMismatch { .. }
+        )),
+        "-(a - b) and (b - a) must not be falsely flagged as opposite signs: {:#?}",
+        diagnostics(sub_flux)
+    );
+}
+
+#[test]
+fn function_preserves_frame_and_catches_mixing_and_sequential_let() {
+    let mixed = r#"
+domain Tank : Volume2D<m>
+material Steel { rho: 7850<kg/m³> }
+field T : Scalar<K> @Cell over Tank = 300<K>
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 300<K> }
+function mix(a, b) = a + b
+law Bad over Tank {
+    mix(T, Ball.T_s) == 0<K>
+}
+"#;
+    assert!(contains(mixed, |kind| matches!(
+        kind,
+        DiagnosticKind::FrameViolation { .. }
+    )));
+
+    let forward_let = r#"
+domain Tank : Volume2D<m>
+law Bad over Tank {
+    let a : Scalar<K> = b
+    let b : Scalar<K> = 1<K>
+    a == b
+}
+"#;
+    assert!(contains(forward_let, |kind| matches!(
+        kind,
+        DiagnosticKind::UndefinedReference { name } if name == "b"
+    )));
+}
+
+#[test]
+fn constitutive_units_body_quantity_radius_assignment_and_dotted_refs() {
+    let bad_constitutive = r#"
+material Water {
+    rho: 1000<kg/m³>,
+    constitutive rho = 1<bogusUnit>
+}
+"#;
+    assert!(contains(bad_constitutive, |kind| matches!(
+        kind,
+        DiagnosticKind::UnitNotParseable { unit } if unit == "bogusUnit"
+    )));
+
+    let bad_radius = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Steel { rho: 7850<kg/m³> }
+body Ball : RigidBody<Steel> {
+    shape: Circle2D(radius: 0<cm>),
+    pos: (0.5, 0.5)<m>
+}
+"#;
+    assert!(contains(bad_radius, |kind| matches!(
+        kind,
+        DiagnosticKind::Dimensional { detail } if detail.contains("radius")
+    )));
+
+    let bad_lvalue = r#"
+domain Tank : Volume2D<m>
+field T : Scalar<K> @Cell over Tank = 300<K>
+law Bad over Tank {
+    1<K> = T
+}
+"#;
+    assert!(contains(bad_lvalue, |kind| matches!(
+        kind,
+        DiagnosticKind::Dimensional { detail } if detail.contains("assignment target")
+    )));
+
+    let bad_neg_pressure = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Gel { rho: 1000<kg/m³> }
+body Block : SoftBody<Gel> {
+    shape: Box2D(size: (0.2, 0.2)<m>),
+    pos: (0.5, 0.5)<m>,
+    yield_stress: (-1)<Pa>
+}
+"#;
+    let found = diagnostics(bad_neg_pressure);
+    assert!(
+        !found.iter().any(|d| matches!(
+            &d.kind,
+            DiagnosticKind::BindingDimension { binding, found, .. }
+                if binding == "yield_stress" && *found == physis_core::Dimension::dimensionless()
+        )),
+        "(-1)<Pa> must keep Pa dimension: {found:#?}"
+    );
+
+    let dotted_guard = r#"
+domain Tank : Volume2D<m> [box: (0..1, 0..1)]
+material Water { T_ref: 293.15<K> }
+field T : Scalar<K> @Cell over Tank = 300<K>
+solve Run for 1<s> {
+    refine Tank where T > Water.T_ref
+}
+"#;
+    assert_eq!(diagnostics(dotted_guard), Vec::new());
+}

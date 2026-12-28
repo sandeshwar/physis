@@ -410,6 +410,8 @@ pub enum FlowError3D {
         /// Relative residual reached.
         residual: f64,
     },
+    /// A configuration parameter was invalid or inconsistent.
+    InvalidConfig(&'static str),
 }
 
 impl std::fmt::Display for FlowError3D {
@@ -435,6 +437,9 @@ impl std::fmt::Display for FlowError3D {
                 f,
                 "pressure solve stopped after {iterations} iterations at relative residual {residual:e}"
             ),
+            FlowError3D::InvalidConfig(message) => {
+                write!(f, "invalid 3D flow configuration: {message}")
+            }
         }
     }
 }
@@ -769,6 +774,58 @@ impl IncompressibleFlow3D {
         if !config.density.is_finite() || config.density <= 0.0 {
             return Err(FlowError3D::InvalidDensity);
         }
+        if !config.pressure_tolerance.is_finite() || config.pressure_tolerance <= 0.0 {
+            return Err(FlowError3D::InvalidConfig(
+                "pressure tolerance must be positive and finite",
+            ));
+        }
+        if !config.body_force.iter().all(|v| v.is_finite()) {
+            return Err(FlowError3D::InvalidConfig("body force must be finite"));
+        }
+        if !config.lid_velocity.iter().all(|v| v.is_finite()) {
+            return Err(FlowError3D::InvalidConfig("lid velocity must be finite"));
+        }
+        if !config.inflow_velocity.is_finite() {
+            return Err(FlowError3D::InvalidConfig("inflow velocity must be finite"));
+        }
+        if let Some(buoyancy) = config.buoyancy
+            && (!buoyancy.gravity.iter().all(|v| v.is_finite())
+                || !buoyancy.beta.is_finite()
+                || !buoyancy.t_ref.is_finite())
+        {
+            return Err(FlowError3D::InvalidConfig(
+                "buoyancy parameters must be finite",
+            ));
+        }
+        if let Some(brinkman) = config.brinkman {
+            if !brinkman.penalty_time.is_finite() || brinkman.penalty_time <= 0.0 {
+                return Err(FlowError3D::InvalidConfig(
+                    "Brinkman penalty time must be positive and finite",
+                ));
+            }
+            if !brinkman.solid_velocity.iter().all(|v| v.is_finite())
+                || !brinkman
+                    .solid_angular_velocity
+                    .iter()
+                    .all(|v| v.is_finite())
+                || !brinkman.solid_pivot.iter().all(|v| v.is_finite())
+            {
+                return Err(FlowError3D::InvalidConfig(
+                    "Brinkman solid kinematics must be finite",
+                ));
+            }
+        }
+        if (config.bounds.left == FlowBc3D::Periodic)
+            != (config.bounds.right == FlowBc3D::Periodic)
+            || (config.bounds.bottom == FlowBc3D::Periodic)
+                != (config.bounds.top == FlowBc3D::Periodic)
+            || (config.bounds.back == FlowBc3D::Periodic)
+                != (config.bounds.front == FlowBc3D::Periodic)
+        {
+            return Err(FlowError3D::InvalidConfig(
+                "periodic boundaries must be paired on opposite sides",
+            ));
+        }
         let velocity = FaceVector3D::zero(&grid);
         let mut pressure = Scalar3D::cell(grid.clone());
         pressure.set_bounds(momentum3d::cell_bounds(config.bounds));
@@ -1065,7 +1122,15 @@ impl IncompressibleFlow3D {
         let lap_v = momentum3d::laplacian_v(&v, &grid, walls);
         let lap_w = momentum3d::laplacian_w(&w, &grid, walls);
 
-        let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region));
+        let wrap = [
+            self.config.bounds.left == FlowBc3D::Periodic
+                && self.config.bounds.right == FlowBc3D::Periodic,
+            self.config.bounds.bottom == FlowBc3D::Periodic
+                && self.config.bounds.top == FlowBc3D::Periodic,
+            self.config.bounds.back == FlowBc3D::Periodic
+                && self.config.bounds.front == FlowBc3D::Periodic,
+        ];
+        let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region, wrap));
 
         let mut buoy_u = Scalar3D::x_face(grid.clone());
         let mut buoy_v = Scalar3D::y_face(grid.clone());
@@ -1311,7 +1376,15 @@ impl IncompressibleFlow3D {
             return Err(FlowError3D::MissingTemperature);
         }
         let grid = self.grid.clone();
-        let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region));
+        let wrap = [
+            self.config.bounds.left == FlowBc3D::Periodic
+                && self.config.bounds.right == FlowBc3D::Periodic,
+            self.config.bounds.bottom == FlowBc3D::Periodic
+                && self.config.bounds.top == FlowBc3D::Periodic,
+            self.config.bounds.back == FlowBc3D::Periodic
+                && self.config.bounds.front == FlowBc3D::Periodic,
+        ];
+        let mask = body.map(|region| brinkman3d::FaceMask3D::build(&grid, region, wrap));
         let momentum_before = self.momentum();
         let angular_before = self.angular_momentum();
         let FaceVector3D { x, y, z } = prediction.velocity;
@@ -1396,9 +1469,7 @@ impl IncompressibleFlow3D {
             centre,
             body,
         );
-        if poisson.residual > self.config.pressure_tolerance
-            && poisson.iterations >= self.config.pressure_max_iterations
-        {
+        if !poisson.residual.is_finite() || poisson.residual > self.config.pressure_tolerance {
             return Err(FlowError3D::PressureFailed {
                 iterations: poisson.iterations,
                 residual: poisson.residual,
@@ -1638,10 +1709,20 @@ impl IncompressibleFlow3D {
             } => {
                 let momentum_pred = balance3d::momentum(&predicted, &grid, rho);
                 let momentum_after = balance3d::momentum(&projected, &grid, rho);
-                let angular_pred =
+                let angular_pred_u =
                     balance3d::angular_momentum(&u_pred, &v_pred, &w_pred, &grid, pivot);
-                let angular_after =
+                let angular_pred = [
+                    rho * angular_pred_u[0],
+                    rho * angular_pred_u[1],
+                    rho * angular_pred_u[2],
+                ];
+                let angular_after_u =
                     balance3d::angular_momentum(&u_new, &v_new, &w_new, &grid, pivot);
+                let angular_after = [
+                    rho * angular_after_u[0],
+                    rho * angular_after_u[1],
+                    rho * angular_after_u[2],
+                ];
                 let impulse = FlowImpulse3D {
                     advective: [
                         momentum_pred[0] - momentum_before[0] - drag[0],
@@ -1687,10 +1768,12 @@ impl IncompressibleFlow3D {
             z: w_new.clone(),
         }
         .max_speed();
-        let slip_speed = mask
-            .as_ref()
-            .map(|mask| brinkman3d::slip_speed(&u_new, &v_new, &w_new, &grid, mask))
-            .unwrap_or(0.0);
+        let slip_speed = match (&mask, self.config.brinkman) {
+            (Some(mask), Some(brinkman)) => {
+                brinkman3d::slip_speed(&u_new, &v_new, &w_new, &grid, mask, &brinkman)
+            }
+            _ => 0.0,
+        };
 
         let final_velocity = FaceVector3D {
             x: u_new,
@@ -2375,15 +2458,24 @@ mod brinkman3d {
     }
 
     impl FaceMask3D {
-        /// Marks every face whose adjacent cell is part of the body.
-        pub(super) fn build(grid: &Grid3D, body: &Region3D) -> Self {
+        /// Marks every face whose adjacent cell is part of the body, wrapping
+        /// across periodic seams so duplicate boundary faces stay consistent.
+        pub(super) fn build(grid: &Grid3D, body: &Region3D, wrap: [bool; 3]) -> Self {
             let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
             let mut u = vec![false; (nx + 1) * ny * nz];
             for k in 0..nz {
                 for j in 0..ny {
                     for i in 0..=nx {
-                        let west = i > 0 && body.contains(i - 1, j, k);
-                        let east = i < nx && body.contains(i, j, k);
+                        let west = if i > 0 {
+                            body.contains(i - 1, j, k)
+                        } else {
+                            wrap[0] && body.contains(nx - 1, j, k)
+                        };
+                        let east = if i < nx {
+                            body.contains(i, j, k)
+                        } else {
+                            wrap[0] && body.contains(0, j, k)
+                        };
                         u[i + (nx + 1) * (j + ny * k)] = west || east;
                     }
                 }
@@ -2392,8 +2484,16 @@ mod brinkman3d {
             for k in 0..nz {
                 for j in 0..=ny {
                     for i in 0..nx {
-                        let south = j > 0 && body.contains(i, j - 1, k);
-                        let north = j < ny && body.contains(i, j, k);
+                        let south = if j > 0 {
+                            body.contains(i, j - 1, k)
+                        } else {
+                            wrap[1] && body.contains(i, ny - 1, k)
+                        };
+                        let north = if j < ny {
+                            body.contains(i, j, k)
+                        } else {
+                            wrap[1] && body.contains(i, 0, k)
+                        };
                         v[i + nx * (j + (ny + 1) * k)] = south || north;
                     }
                 }
@@ -2402,8 +2502,16 @@ mod brinkman3d {
             for k in 0..=nz {
                 for j in 0..ny {
                     for i in 0..nx {
-                        let back = k > 0 && body.contains(i, j, k - 1);
-                        let front = k < nz && body.contains(i, j, k);
+                        let back = if k > 0 {
+                            body.contains(i, j, k - 1)
+                        } else {
+                            wrap[2] && body.contains(i, j, nz - 1)
+                        };
+                        let front = if k < nz {
+                            body.contains(i, j, k)
+                        } else {
+                            wrap[2] && body.contains(i, j, 0)
+                        };
                         w[i + nx * (j + ny * k)] = back || front;
                     }
                 }
@@ -2484,39 +2592,57 @@ mod brinkman3d {
         }
     }
 
-    /// Largest speed on a face touching the body: the effective slip velocity.
+    /// Largest slip speed relative to the solid velocity on any face touching
+    /// the body.
     pub(super) fn slip_speed(
         u: &Scalar3D,
         v: &Scalar3D,
         w: &Scalar3D,
         grid: &Grid3D,
         mask: &FaceMask3D,
+        brinkman: &Brinkman3D,
     ) -> f64 {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let [x0, y0, z0] = grid.origin();
         let mut slip: f64 = 0.0;
         for k in 0..nz {
+            let z = z0 + (k as f64 + 0.5) * grid.dz();
             for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
                 for i in 0..=nx {
                     if mask.u_at(grid, i, j, k) {
-                        slip = slip.max(u.value(i as isize, j as isize, k as isize).abs());
+                        let x = x0 + i as f64 * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[0];
+                        slip =
+                            slip.max((u.value(i as isize, j as isize, k as isize) - target).abs());
                     }
                 }
             }
         }
         for k in 0..nz {
+            let z = z0 + (k as f64 + 0.5) * grid.dz();
             for j in 0..=ny {
+                let y = y0 + j as f64 * grid.dy();
                 for i in 0..nx {
                     if mask.v_at(grid, i, j, k) {
-                        slip = slip.max(v.value(i as isize, j as isize, k as isize).abs());
+                        let x = x0 + (i as f64 + 0.5) * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[1];
+                        slip =
+                            slip.max((v.value(i as isize, j as isize, k as isize) - target).abs());
                     }
                 }
             }
         }
         for k in 0..=nz {
+            let z = z0 + k as f64 * grid.dz();
             for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * grid.dy();
                 for i in 0..nx {
                     if mask.w_at(grid, i, j, k) {
-                        slip = slip.max(w.value(i as isize, j as isize, k as isize).abs());
+                        let x = x0 + (i as f64 + 0.5) * grid.dx();
+                        let target = brinkman.solid_velocity_at([x, y, z])[2];
+                        slip =
+                            slip.max((w.value(i as isize, j as isize, k as isize) - target).abs());
                     }
                 }
             }
@@ -2577,16 +2703,16 @@ mod momentum3d {
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => j + ny,
-                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, 0, k),
-                FlowBc3D::Inflow | FlowBc3D::Outflow => return u_at(u, grid, walls, i, 0, k),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -u_at(u, grid, walls, i, 0, k),
+                FlowBc3D::Outflow => return u_at(u, grid, walls, i, 0, k),
             }
         } else if j >= ny {
             match bounds.top {
                 FlowBc3D::Periodic => j - ny,
-                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, ny - 1, k),
-                FlowBc3D::Inflow | FlowBc3D::Outflow => {
-                    return u_at(u, grid, walls, i, ny - 1, k);
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => {
+                    return -u_at(u, grid, walls, i, ny - 1, k);
                 }
+                FlowBc3D::Outflow => return u_at(u, grid, walls, i, ny - 1, k),
             }
         } else {
             j
@@ -2594,8 +2720,8 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
-                FlowBc3D::NoSlip => return -u_at(u, grid, walls, i, j, 0),
-                FlowBc3D::Inflow | FlowBc3D::Outflow => return u_at(u, grid, walls, i, j, 0),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -u_at(u, grid, walls, i, j, 0),
+                FlowBc3D::Outflow => return u_at(u, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
@@ -2603,9 +2729,8 @@ mod momentum3d {
                 FlowBc3D::NoSlip => {
                     return 2.0 * walls.lid_velocity[0] - u_at(u, grid, walls, i, j, nz - 1);
                 }
-                FlowBc3D::Inflow | FlowBc3D::Outflow => {
-                    return u_at(u, grid, walls, i, j, nz - 1);
-                }
+                FlowBc3D::Inflow => return -u_at(u, grid, walls, i, j, nz - 1),
+                FlowBc3D::Outflow => return u_at(u, grid, walls, i, j, nz - 1),
             }
         } else {
             k
@@ -2663,8 +2788,8 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => k + nz,
-                FlowBc3D::NoSlip => return -v_at(v, grid, walls, i, j, 0),
-                FlowBc3D::Inflow | FlowBc3D::Outflow => return v_at(v, grid, walls, i, j, 0),
+                FlowBc3D::NoSlip | FlowBc3D::Inflow => return -v_at(v, grid, walls, i, j, 0),
+                FlowBc3D::Outflow => return v_at(v, grid, walls, i, j, 0),
             }
         } else if k >= nz {
             match bounds.front {
@@ -2672,9 +2797,8 @@ mod momentum3d {
                 FlowBc3D::NoSlip => {
                     return 2.0 * walls.lid_velocity[1] - v_at(v, grid, walls, i, j, nz - 1);
                 }
-                FlowBc3D::Inflow | FlowBc3D::Outflow => {
-                    return v_at(v, grid, walls, i, j, nz - 1);
-                }
+                FlowBc3D::Inflow => return -v_at(v, grid, walls, i, j, nz - 1),
+                FlowBc3D::Outflow => return v_at(v, grid, walls, i, j, nz - 1),
             }
         } else {
             k
@@ -2682,12 +2806,14 @@ mod momentum3d {
         let jj = if j < 0 {
             match bounds.bottom {
                 FlowBc3D::Periodic => ((j % ny) + ny) % ny,
-                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::Inflow => return walls.inflow_velocity,
             }
         } else if j > ny {
             match bounds.top {
                 FlowBc3D::Periodic => j % ny,
-                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::Inflow => return -walls.inflow_velocity,
             }
         } else {
             j
@@ -2745,12 +2871,14 @@ mod momentum3d {
         let kk = if k < 0 {
             match bounds.back {
                 FlowBc3D::Periodic => ((k % nz) + nz) % nz,
-                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::Inflow => return walls.inflow_velocity,
             }
         } else if k > nz {
             match bounds.front {
                 FlowBc3D::Periodic => k % nz,
-                FlowBc3D::NoSlip | FlowBc3D::Inflow | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::NoSlip | FlowBc3D::Outflow => return 0.0,
+                FlowBc3D::Inflow => return -walls.inflow_velocity,
             }
         } else {
             k
@@ -3404,6 +3532,61 @@ mod momentum3d {
         }
     }
 
+    /// Cell value with the boundary wrap (periodic) or clamp (wall) resolved
+    /// without relying on a previously filled ghost layer.
+    fn cell_sample(field: &Scalar3D, grid: &Grid3D, i: isize, j: isize, k: isize) -> f64 {
+        let nx = grid.nx() as isize;
+        let ny = grid.ny() as isize;
+        let nz = grid.nz() as isize;
+        let bounds = field.bounds();
+        let i = if i < 0 {
+            if bounds.left == Bc::Periodic {
+                i.rem_euclid(nx)
+            } else {
+                0
+            }
+        } else if i >= nx {
+            if bounds.right == Bc::Periodic {
+                i.rem_euclid(nx)
+            } else {
+                nx - 1
+            }
+        } else {
+            i
+        };
+        let j = if j < 0 {
+            if bounds.bottom == Bc::Periodic {
+                j.rem_euclid(ny)
+            } else {
+                0
+            }
+        } else if j >= ny {
+            if bounds.top == Bc::Periodic {
+                j.rem_euclid(ny)
+            } else {
+                ny - 1
+            }
+        } else {
+            j
+        };
+        let k = if k < 0 {
+            if bounds.back == Bc::Periodic {
+                k.rem_euclid(nz)
+            } else {
+                0
+            }
+        } else if k >= nz {
+            if bounds.front == Bc::Periodic {
+                k.rem_euclid(nz)
+            } else {
+                nz - 1
+            }
+        } else {
+            k
+        };
+        field.value(i, j, k)
+    }
+
     /// Interpolates a cell-centred tendency to the `x` faces it drives.
     pub(super) fn face_interp_x(cell: &Scalar3D, grid: &Grid3D) -> Scalar3D {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
@@ -3411,9 +3594,8 @@ mod momentum3d {
         for k in 0..nz {
             for j in 0..ny {
                 for i in 0..=nx {
-                    let west = cell.value((i as isize - 1).max(0), j as isize, k as isize);
-                    let east =
-                        cell.value((i as isize).min(nx as isize - 1), j as isize, k as isize);
+                    let west = cell_sample(cell, grid, i as isize - 1, j as isize, k as isize);
+                    let east = cell_sample(cell, grid, i as isize, j as isize, k as isize);
                     out.set(i, j, k, [0.5 * (west + east)]);
                 }
             }
@@ -3428,9 +3610,8 @@ mod momentum3d {
         for k in 0..nz {
             for j in 0..=ny {
                 for i in 0..nx {
-                    let south = cell.value(i as isize, (j as isize - 1).max(0), k as isize);
-                    let north =
-                        cell.value(i as isize, (j as isize).min(ny as isize - 1), k as isize);
+                    let south = cell_sample(cell, grid, i as isize, j as isize - 1, k as isize);
+                    let north = cell_sample(cell, grid, i as isize, j as isize, k as isize);
                     out.set(i, j, k, [0.5 * (south + north)]);
                 }
             }
@@ -3445,9 +3626,8 @@ mod momentum3d {
         for k in 0..=nz {
             for j in 0..ny {
                 for i in 0..nx {
-                    let back = cell.value(i as isize, j as isize, (k as isize - 1).max(0));
-                    let front =
-                        cell.value(i as isize, j as isize, (k as isize).min(nz as isize - 1));
+                    let back = cell_sample(cell, grid, i as isize, j as isize, k as isize - 1);
+                    let front = cell_sample(cell, grid, i as isize, j as isize, k as isize);
                     out.set(i, j, k, [0.5 * (back + front)]);
                 }
             }
@@ -3463,9 +3643,8 @@ mod momentum3d {
         j: isize,
         k: isize,
     ) -> f64 {
-        let nx = grid.nx() as isize;
-        let west = field.value((i - 1).clamp(0, nx - 1), j, k);
-        let east = field.value(i.clamp(0, nx - 1), j, k);
+        let west = cell_sample(field, grid, i - 1, j, k);
+        let east = cell_sample(field, grid, i, j, k);
         0.5 * (west + east)
     }
 
@@ -3477,9 +3656,8 @@ mod momentum3d {
         j: isize,
         k: isize,
     ) -> f64 {
-        let ny = grid.ny() as isize;
-        let south = field.value(i, (j - 1).clamp(0, ny - 1), k);
-        let north = field.value(i, j.clamp(0, ny - 1), k);
+        let south = cell_sample(field, grid, i, j - 1, k);
+        let north = cell_sample(field, grid, i, j, k);
         0.5 * (south + north)
     }
 
@@ -3491,9 +3669,8 @@ mod momentum3d {
         j: isize,
         k: isize,
     ) -> f64 {
-        let nz = grid.nz() as isize;
-        let back = field.value(i, j, (k - 1).clamp(0, nz - 1));
-        let front = field.value(i, j, k.clamp(0, nz - 1));
+        let back = cell_sample(field, grid, i, j, k - 1);
+        let front = cell_sample(field, grid, i, j, k);
         0.5 * (back + front)
     }
 }
@@ -3663,7 +3840,7 @@ mod pressure3d {
 
         fn smooth_forward(&self, x: &mut [f64], b: &[f64]) {
             for idx in 0..self.len() {
-                if !self.fluid[idx] {
+                if !self.fluid[idx] || self.diagonal[idx] == 0.0 {
                     continue;
                 }
                 let mut value = b[idx];
@@ -3678,7 +3855,7 @@ mod pressure3d {
 
         fn smooth_backward(&self, x: &mut [f64], b: &[f64]) {
             for idx in (0..self.len()).rev() {
-                if !self.fluid[idx] {
+                if !self.fluid[idx] || self.diagonal[idx] == 0.0 {
                     continue;
                 }
                 let mut value = b[idx];
@@ -3949,13 +4126,20 @@ mod pressure3d {
         let mut iterations = 0;
         let mut residual = norm(&r) / b_norm;
         let mut since_restart = 0usize;
-        while residual > tolerance && iterations < max_iterations {
+        while residual.is_finite() && residual > tolerance && iterations < max_iterations {
+            if !rz.is_finite() || rz == 0.0 {
+                break;
+            }
             apply(&p, &mut ap);
             let curvature = dot(&p, &ap);
             // Loss of conjugacy shows up as a non-positive curvature; rebuild
             // the exact residual from `b - A x` instead of trusting the
             // recursively updated one.
-            if curvature <= 0.0 || since_restart >= RESTART_INTERVAL {
+            if !curvature.is_finite() || curvature <= 0.0 || since_restart >= RESTART_INTERVAL {
+                let non_positive = !curvature.is_finite() || curvature <= 0.0;
+                if non_positive && since_restart == 0 {
+                    break;
+                }
                 apply(&x, &mut ap);
                 for idx in 0..count {
                     r[idx] = b[idx] - ap[idx];
@@ -3966,6 +4150,9 @@ mod pressure3d {
                 residual = norm(&r) / b_norm;
                 since_restart = 0;
                 iterations += 1;
+                if !curvature.is_finite() || !rz.is_finite() || rz == 0.0 {
+                    break;
+                }
                 continue;
             }
             let alpha = rz / curvature;
@@ -3976,12 +4163,15 @@ mod pressure3d {
             iterations += 1;
             since_restart += 1;
             residual = norm(&r) / b_norm;
+            if !residual.is_finite() {
+                break;
+            }
             if residual <= tolerance {
                 // The recursively updated residual can drift below the true
                 // one; confirm with `b - A x` before accepting the projection.
                 apply(&x, &mut ap);
                 residual = exact_residual(&b, &ap) / b_norm;
-                if residual <= tolerance {
+                if !residual.is_finite() || residual <= tolerance {
                     break;
                 }
                 for idx in 0..count {
@@ -3995,6 +4185,9 @@ mod pressure3d {
             }
             precondition(&r, &mut z);
             let rz_next = dot(&r, &z);
+            if !rz_next.is_finite() || rz_next == 0.0 {
+                break;
+            }
             let beta = rz_next / rz;
             for idx in 0..count {
                 p[idx] = z[idx] + beta * p[idx];
@@ -4051,5 +4244,211 @@ mod pressure3d {
             sum.add(difference * difference);
         }
         sum.value().max(0.0).sqrt()
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+    use crate::grid::Bc;
+    use crate::grid3d::{Bounds3D, Grid3D, Region3D};
+
+    #[test]
+    fn lumped_angular_impulse_scales_with_density() {
+        let grid = Grid3D::cube(0.1, 8).unwrap();
+        let rho = 998.0;
+        let config = FlowConfig3D::new(0.5 / rho)
+            .with_density(rho)
+            .with_brinkman(Brinkman3D::new(1.0e-3))
+            .with_bounds(FlowBounds3D::no_slip())
+            .with_pressure_tolerance(1.0e-10);
+        let body = RigidBody3D::new(
+            [0.05; 3],
+            [0.2, -0.1, 0.05],
+            0.02,
+            2500.0,
+            rho,
+            [0.0, -9.81, 0.0],
+        )
+        .unwrap();
+        let mut coupled = Flow3DBody::new(grid, config, body).unwrap();
+        let mut angular = [0.0; 3];
+        angular[2] = 5.0;
+        coupled.flow_mut().set_body_angular_velocity(angular);
+        coupled.flow_mut().set_velocity_fn(|x, y, _| [-(y - 0.05) * 2.0, (x - 0.05) * 2.0, 0.0]);
+        let step = coupled.step(&CflControl3D::default(), 1.0e-3, None).unwrap();
+        assert!(
+            step.angular_scale > 1.0e-10,
+            "expected non-trivial angular scale, got {}",
+            step.angular_scale
+        );
+        assert!(
+            step.angular_residual_relative() < 1.0e-9,
+            "angular residual {} (scale {})",
+            step.angular_residual_relative(),
+            step.angular_scale
+        );
+    }
+
+    #[test]
+    fn isolated_fluid_cell_poisson3d_does_not_produce_nan() {
+        let grid = Grid3D::cube(1.0, 3).unwrap();
+        let body = Region3D::from_fn(&grid, |[x, y, z]| {
+            let i = (x / grid.dx()).floor() as usize;
+            let j = (y / grid.dy()).floor() as usize;
+            let k = (z / grid.dz()).floor() as usize;
+            !((i == 0 && j == 0 && k == 0) || (i == 2 && j == 2 && k == 2))
+        });
+        let mut rhs = Scalar3D::cell(grid);
+        rhs.set_bounds(Bounds3D::neumann());
+        rhs.set_value(0, 0, 0, 1.0);
+        rhs.set_value(2, 2, 2, -1.0);
+        let sol = pressure3d::solve_with_initial(
+            &rhs,
+            None,
+            1.0e-10,
+            50,
+            Bounds3D::neumann(),
+            Some(&body),
+        );
+        assert!(sol.residual.is_finite());
+        assert!(sol.residual > 1.0e-10);
+        assert!(sol.pressure.value(0, 0, 0).is_finite());
+        assert!(sol.pressure.value(2, 2, 2).is_finite());
+    }
+
+    #[test]
+    fn inflow_on_y_and_z_and_tangential_mirror_match_contract() {
+        let grid = Grid3D::cube(1.0, 4).unwrap();
+        let bounds = FlowBounds3D {
+            left: FlowBc3D::Inflow,
+            right: FlowBc3D::Inflow,
+            bottom: FlowBc3D::Inflow,
+            top: FlowBc3D::Inflow,
+            back: FlowBc3D::Inflow,
+            front: FlowBc3D::Inflow,
+        };
+        let walls = momentum3d::WallMotion3D {
+            bounds,
+            lid_velocity: [1.0, 2.0, 3.0],
+            inflow_velocity: 0.75,
+        };
+        let mut u = Scalar3D::x_face(grid.clone());
+        let mut v = Scalar3D::y_face(grid.clone());
+        let mut w = Scalar3D::z_face(grid.clone());
+        u.set(1, 0, 1, [1.2]);
+        u.set(1, 3, 1, [1.3]);
+        u.set(1, 1, 0, [1.4]);
+        u.set(1, 1, 3, [1.5]);
+        v.set(1, 1, 0, [2.1]);
+        v.set(1, 1, 3, [2.2]);
+        assert_eq!(momentum3d::u_at(&u, &grid, walls, 1, -1, 1), -1.2);
+        assert_eq!(momentum3d::u_at(&u, &grid, walls, 1, 4, 1), -1.3);
+        assert_eq!(momentum3d::u_at(&u, &grid, walls, 1, 1, -1), -1.4);
+        assert_eq!(momentum3d::u_at(&u, &grid, walls, 1, 1, 4), -1.5);
+        assert_eq!(momentum3d::v_at(&v, &grid, walls, 1, -1, 1), 0.75);
+        assert_eq!(momentum3d::v_at(&v, &grid, walls, 1, 5, 1), -0.75);
+        assert_eq!(momentum3d::v_at(&v, &grid, walls, 1, 1, -1), -2.1);
+        assert_eq!(momentum3d::v_at(&v, &grid, walls, 1, 1, 4), -2.2);
+        assert_eq!(momentum3d::w_at(&w, &grid, walls, 1, 1, -1), 0.75);
+        assert_eq!(momentum3d::w_at(&w, &grid, walls, 1, 1, 5), -0.75);
+        let _ = w.set(0, 0, 0, [0.0]);
+    }
+
+    #[test]
+    fn periodic_face_interp_and_cell_mean_wrap() {
+        let grid = Grid3D::cube(1.0, 4).unwrap();
+        let mut cell = Scalar3D::cell(grid.clone());
+        cell.set_bounds(Bounds3D::periodic());
+        cell.set_value(0, 1, 2, 10.0);
+        cell.set_value(3, 1, 2, 2.0);
+        cell.set_value(1, 0, 2, 8.0);
+        cell.set_value(1, 3, 2, 4.0);
+        cell.set_value(1, 2, 0, 6.0);
+        cell.set_value(1, 2, 3, 14.0);
+
+        let fx = momentum3d::face_interp_x(&cell, &grid);
+        let fy = momentum3d::face_interp_y(&cell, &grid);
+        let fz = momentum3d::face_interp_z(&cell, &grid);
+        assert_eq!(fx.value(0, 1, 2), 6.0);
+        assert_eq!(fx.value(4, 1, 2), 6.0);
+        assert_eq!(fy.value(1, 0, 2), 6.0);
+        assert_eq!(fy.value(1, 4, 2), 6.0);
+        assert_eq!(fz.value(1, 2, 0), 10.0);
+        assert_eq!(fz.value(1, 2, 4), 10.0);
+        assert_eq!(momentum3d::cell_mean_x(&cell, &grid, 0, 1, 2), 6.0);
+        assert_eq!(momentum3d::cell_mean_x(&cell, &grid, 4, 1, 2), 6.0);
+        assert_eq!(momentum3d::cell_mean_y(&cell, &grid, 1, 0, 2), 6.0);
+        assert_eq!(momentum3d::cell_mean_y(&cell, &grid, 1, 4, 2), 6.0);
+        assert_eq!(momentum3d::cell_mean_z(&cell, &grid, 1, 2, 0), 10.0);
+        assert_eq!(momentum3d::cell_mean_z(&cell, &grid, 1, 2, 4), 10.0);
+
+        cell.set_bounds(Bounds3D {
+            left: Bc::Neumann,
+            right: Bc::Neumann,
+            bottom: Bc::Periodic,
+            top: Bc::Periodic,
+            back: Bc::Periodic,
+            front: Bc::Periodic,
+        });
+        assert_eq!(momentum3d::cell_mean_x(&cell, &grid, 0, 1, 2), 10.0);
+        assert_eq!(momentum3d::cell_mean_x(&cell, &grid, 4, 1, 2), 2.0);
+    }
+
+    #[test]
+    fn config_validation_and_relative_slip_and_angular_scale() {
+        let grid = Grid3D::cube(1.0, 6).unwrap();
+        assert!(matches!(
+            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_pressure_tolerance(0.0)),
+            Err(FlowError3D::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_brinkman(Brinkman3D::new(0.0))),
+            Err(FlowError3D::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow3D::new(
+                grid.clone(),
+                FlowConfig3D::new(0.1).with_bounds(FlowBounds3D {
+                    left: FlowBc3D::Periodic,
+                    right: FlowBc3D::NoSlip,
+                    ..FlowBounds3D::no_slip()
+                }),
+            ),
+            Err(FlowError3D::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_lid_velocity([f64::NAN, 0.0, 0.0])),
+            Err(FlowError3D::InvalidConfig(_))
+        ));
+
+        let body = Region3D::sphere(&grid, [0.5; 3], 0.2);
+        let config = FlowConfig3D::new(0.01)
+            .with_brinkman(Brinkman3D::moving(1.0e-4, [0.3, -0.2, 0.1]))
+            .with_bounds(FlowBounds3D::periodic());
+        let mut flow = IncompressibleFlow3D::new(grid, config).unwrap();
+        flow.set_velocity_fn(|_, _, _| [0.3, -0.2, 0.1]);
+        let step = flow.step(&CflControl3D::default(), 1.0e-3, None, Some(&body)).unwrap();
+        assert!(step.slip_speed < 1.0e-12, "slip_speed {}", step.slip_speed);
+
+        let body_step = Flow3DBodyStep {
+            flow: step,
+            body: BodyStep3D {
+                force: [0.0; 3],
+                torque: [0.0; 3],
+                displacement: 0.0,
+                travelled: 0.0,
+                velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                centre: [0.5; 3],
+                wall_impulse: [0.0; 3],
+            },
+            region_changed: false,
+            momentum_residual: [0.0; 3],
+            momentum_scale: 1.0,
+            angular_residual: [1.0e-12, 0.0, 0.0],
+            angular_scale: 1.0e-11,
+        };
+        assert!((body_step.angular_residual_relative() - 0.1).abs() < 1.0e-12);
     }
 }

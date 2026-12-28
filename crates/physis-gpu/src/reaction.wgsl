@@ -85,22 +85,24 @@ fn ds_div(a: Ds, b: Ds, one: f32) -> Ds {
     // `ds_add` leaves a cancelled residual in the low word, so renormalise
     // before taking the correction quotient.
     let residual = ds_sub(a, ds_mul_f32(b, q0), one);
-    let normalised = ds_quick_two_sum(residual.hi, residual.lo, one);
+    let normalised = ds_two_sum(residual.hi, residual.lo, one);
     let q1 = normalised.x / b.hi;
-    let pair = ds_quick_two_sum(q0, q1, one);
+    let pair = ds_two_sum(q0, q1, one);
     return Ds(pair.x, pair.y);
 }
 
 fn ds_sqrt(a: Ds, one: f32) -> Ds {
-    if (a.hi + a.lo <= 0.0) {
+    let canonical = ds_two_sum(a.hi, a.lo, one);
+    if (canonical.x <= 0.0) {
         return Ds(0.0, 0.0);
     }
+    let norm = Ds(canonical.x, canonical.y);
     // Metal's fast-math `sqrt` can be only 12-bit accurate, so refine twice:
     // each Newton step squares the relative error, reaching double-single
     // accuracy by the second.
-    var root = Ds(sqrt(a.hi), 0.0);
-    root = ds_mul_f32(ds_add(root, ds_div(a, root, one), one), 0.5);
-    root = ds_mul_f32(ds_add(root, ds_div(a, root, one), one), 0.5);
+    var root = Ds(sqrt(norm.hi), 0.0);
+    root = ds_mul_f32(ds_add(root, ds_div(norm, root, one), one), 0.5);
+    root = ds_mul_f32(ds_add(root, ds_div(norm, root, one), one), 0.5);
     return root;
 }
 
@@ -189,15 +191,17 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             record_wall_exchange(y, exchanged, one);
         } else {
             let permeability = unpack(params.permeability);
-            let face = ds_div(
-                ds_add(ds_mul(conductance, old), ds_mul(permeability, outside), one),
-                ds_add(conductance, permeability, one),
-                one,
-            );
-            let flux = ds_mul(permeability, ds_sub(outside, face, one));
-            let exchanged = ds_mul(flux, unpack(params.wall_time_area));
-            value = ds_add(value, ds_div(exchanged, unpack(params.volume), one), one);
-            record_wall_exchange(y, exchanged, one);
+            if (permeability.hi + permeability.lo > 0.0) {
+                let face = ds_div(
+                    ds_add(ds_mul(conductance, old), ds_mul(permeability, outside), one),
+                    ds_add(conductance, permeability, one),
+                    one,
+                );
+                let flux = ds_mul(permeability, ds_sub(outside, face, one));
+                let exchanged = ds_mul(flux, unpack(params.wall_time_area));
+                value = ds_add(value, ds_div(exchanged, unpack(params.volume), one), one);
+                record_wall_exchange(y, exchanged, one);
+            }
         }
     }
 

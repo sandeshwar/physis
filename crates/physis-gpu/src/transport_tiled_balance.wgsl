@@ -75,12 +75,12 @@ fn balance() {
             paired(first_x[slot(last_x, ty)], second_x[slot(last_x, ty)], one),
             params.geom.y,
         );
-        if (left.hi >= 0.0) {
+        if (left.hi + left.lo >= 0.0) {
             outflow = ds_add(outflow, left, one);
         } else {
             inflow = ds_add(inflow, ds_neg(left), one);
         }
-        if (right.hi >= 0.0) {
+        if (right.hi + right.lo >= 0.0) {
             outflow = ds_add(outflow, right, one);
         } else {
             inflow = ds_add(inflow, ds_neg(right), one);
@@ -96,12 +96,12 @@ fn balance() {
             paired(first_y[slot(tx, last_y)], second_y[slot(tx, last_y)], one),
             params.geom.x,
         );
-        if (bottom.hi >= 0.0) {
+        if (bottom.hi + bottom.lo >= 0.0) {
             outflow = ds_add(outflow, bottom, one);
         } else {
             inflow = ds_add(inflow, ds_neg(bottom), one);
         }
-        if (top.hi >= 0.0) {
+        if (top.hi + top.lo >= 0.0) {
             outflow = ds_add(outflow, top, one);
         } else {
             inflow = ds_add(inflow, ds_neg(top), one);

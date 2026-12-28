@@ -302,8 +302,14 @@ fn classify(expr: &Expr) -> Result<TypedValue, ValueError> {
                 }
                 ExprKind::Number(_) => Ok(TypedValue::Scalar(dimension)),
                 _ => scalar_dimension(value).map(|found| match found {
-                    Some(dimension) => TypedValue::Scalar(dimension),
-                    None => TypedValue::Unknown,
+                    Some(inner) if inner == Dimension::dimensionless() => {
+                        TypedValue::Scalar(dimension)
+                    }
+                    Some(inner) => match inner.mul(&dimension) {
+                        Some(combined) => TypedValue::Scalar(combined),
+                        None => TypedValue::Unknown,
+                    },
+                    None => TypedValue::Scalar(dimension),
                 }),
             }
         }

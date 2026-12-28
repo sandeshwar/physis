@@ -295,9 +295,32 @@ impl Piece {
     }
 }
 
+fn is_fully_parenthesized(symbol: &str) -> bool {
+    if !symbol.starts_with('(') || !symbol.ends_with(')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let last = symbol.len() - 1;
+    for (index, ch) in symbol.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 && index != last {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
 fn wrap_symbol(symbol: &str) -> String {
-    let parenthesized = symbol.starts_with('(') && symbol.ends_with(')');
-    if parenthesized || !(symbol.contains('·') || symbol.contains('/')) {
+    if is_fully_parenthesized(symbol) || !(symbol.contains('·') || symbol.contains('/')) {
         symbol.to_string()
     } else {
         format!("({symbol})")
@@ -1296,5 +1319,12 @@ mod tests {
         assert_eq!(parse_unit("kPa").unwrap().dimension(), &dimension("Pa"));
         assert_eq!(parse_unit("mN").unwrap().scale(), 1e-3);
         assert_eq!(parse_unit("GW").unwrap().scale(), 1e9);
+    }
+
+    #[test]
+    fn wrap_symbol_checks_matching_outer_parentheses() {
+        assert_eq!(super::wrap_symbol("(m)/(s)"), "((m)/(s))");
+        assert_eq!(super::wrap_symbol("(m·s)"), "(m·s)");
+        assert_eq!(super::wrap_symbol("((m)/(s))"), "((m)/(s))");
     }
 }

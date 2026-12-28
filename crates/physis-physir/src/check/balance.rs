@@ -8,8 +8,8 @@ use physis_syntax::ast::{
 };
 
 use crate::calculus::{
-    Equation, FieldFormError, Form, Frame, Scope, Statics, Term, check_equation, check_forms,
-    check_frames, divergence_form, field_form, simplify,
+    Equation, FieldFormError, Form, Frame, Scope, Statics, Term, TermKind, check_equation,
+    check_forms, check_frames, divergence_form, field_form, simplify,
 };
 use crate::check::conservation::check_conservation;
 use crate::check::geometry::{
@@ -18,7 +18,7 @@ use crate::check::geometry::{
 };
 use crate::check::world::{
     World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
-    statics_from_type_ref, warning,
+    statics_from_type_ref, value_references, warning,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -49,7 +49,7 @@ pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnosti
         .filter(|attribute| attribute.name != "boundary")
         .map(|attribute| attribute.value.clone())
         .collect();
-    for name in expressions_identifiers(attribute_values.iter()) {
+    for name in value_references(&world.scope, attribute_values.iter()) {
         if !is_known_parameter(world, &name) && !is_builtin_name(&name) {
             diagnostics.push(error(
                 &domain.name,
@@ -306,6 +306,19 @@ pub(crate) fn check_body_geometry(world: &World, body: &Body) -> Vec<CheckDiagno
             ));
             return diagnostics;
         };
+        if radius <= 0.0 {
+            diagnostics.push(anchored(
+                error(
+                    &body.name,
+                    DiagnosticKind::Dimensional {
+                        detail: format!("`radius` of body `{}` must be positive", body.name),
+                    },
+                    format!("`radius` of body `{}` must be positive", body.name),
+                ),
+                radius_expr.span,
+            ));
+            return diagnostics;
+        }
         Region::Sphere { radius }
     };
     let Some(pos) = body_property(body, "pos") else {
@@ -745,7 +758,7 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                 }
             },
             Stmt::Assign { target, value, .. } => {
-                diagnostics.extend(check_assignment(&law.name, &scope, target, value));
+                diagnostics.extend(check_assignment(&law.name, &scope, target, value, false));
             }
         }
         for diagnostic in &mut diagnostics[before..] {
@@ -1038,16 +1051,34 @@ fn check_value_type(
     }
 }
 
-/// Checks an assignment statement: the target must resolve to a declared field
-/// or a member of a declared material or body, and both sides must share one
-/// dimension.
+/// Checks an assignment statement: the target must be an assignable lvalue
+/// resolving to a declared field, member or indexed element, and both sides
+/// must share one dimension, compatible topological form, and valid frame.
 pub(crate) fn check_assignment(
     declaration: &str,
     scope: &Scope,
     target: &Expr,
     value: &Expr,
+    allow_frame_mix: bool,
 ) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
+    if !matches!(
+        &target.kind,
+        ExprKind::Ident(_) | ExprKind::Member { .. } | ExprKind::Index { .. }
+    ) {
+        diagnostics.push(anchored(
+            error(
+                declaration,
+                DiagnosticKind::Dimensional {
+                    detail: "assignment target must be a field, member or indexed element"
+                        .to_string(),
+                },
+                "assignment target must be a field, member or indexed element",
+            ),
+            target.span,
+        ));
+        return diagnostics;
+    }
     let target_term = match scope.translate(target) {
         Ok(term) => term,
         Err(found) => {
@@ -1062,8 +1093,8 @@ pub(crate) fn check_assignment(
             return diagnostics;
         }
     };
+    let target_name = dotted_name(target).unwrap_or_else(|| target_term.to_string());
     if target_term.dimension() != value_term.dimension() {
-        let target_name = dotted_name(target).unwrap_or_else(|| target_term.to_string());
         diagnostics.push(error(
             declaration,
             DiagnosticKind::DimensionMismatch {
@@ -1077,6 +1108,49 @@ pub(crate) fn check_assignment(
             ),
         ));
     }
+    // `integral_shape` always collapses surface integrals to `Form::Point`, so
+    // skip the form check for integral RHS values such as `ext_force += ∫_S traction dA`.
+    if target_term.form() != value_term.form()
+        && !matches!(value_term.kind(), TermKind::Integral { .. })
+        && !value_term.is_zero()
+    {
+        let detail = format!(
+            "assignment to `{target_name}` expects a {} but the value is a {}",
+            target_term.form(),
+            value_term.form()
+        );
+        diagnostics.push(error(
+            declaration,
+            DiagnosticKind::TopologicalForm {
+                detail: detail.clone(),
+            },
+            detail,
+        ));
+    }
+    if allow_frame_mix {
+        for found in check_frames(&value_term) {
+            if !found.message.contains("mixes Eulerian and Lagrangian") {
+                diagnostics.push(error(
+                    declaration,
+                    DiagnosticKind::FrameViolation {
+                        detail: found.message,
+                    },
+                    "frame error in an assignment",
+                ));
+            }
+        }
+    } else {
+        for found in check_equation(&target_term, &value_term) {
+            diagnostics.push(error(
+                declaration,
+                DiagnosticKind::FrameViolation {
+                    detail: found.message,
+                },
+                "frame error in an assignment",
+            ));
+        }
+    }
+    push_form_errors(declaration, &value_term, "assignment value", &mut diagnostics);
     diagnostics
 }
 

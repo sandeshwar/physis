@@ -126,3 +126,23 @@ fn the_bound_check_reports_a_bug_and_not_a_medium() {
     let [low, high] = eigenvalues(&shifted);
     assert!(low < bounds.harmonic || high > bounds.arithmetic);
 }
+
+#[test]
+fn non_power_of_two_laminates_remain_exact() {
+    let rel = |a: f64, b: f64| (a - b).abs() / b;
+    for &(layers, repeats, other) in &[(3usize, 2usize, 10usize), (3, 1, 6)] {
+        let kx = FineField::layered_x(&[1.0, 4.0, 10.0][..layers], repeats, other).unwrap();
+        let up_x = upscale(&kx).unwrap();
+        assert!(rel(up_x.tensor[0][0], kx.harmonic_mean()) <= EXACT);
+        assert!(rel(up_x.tensor[1][1], kx.arithmetic_mean()) <= EXACT);
+        assert!(up_x.asymmetry < EXACT);
+        assert!(up_x.flux_residual() < EXACT);
+
+        let ky = FineField::layered_y(&[1.0, 4.0, 10.0][..layers], repeats, other).unwrap();
+        let up_y = upscale(&ky).unwrap();
+        assert!(rel(up_y.tensor[0][0], ky.arithmetic_mean()) <= EXACT);
+        assert!(rel(up_y.tensor[1][1], ky.harmonic_mean()) <= EXACT);
+        assert!(up_y.asymmetry < EXACT);
+        assert!(up_y.flux_residual() < EXACT);
+    }
+}

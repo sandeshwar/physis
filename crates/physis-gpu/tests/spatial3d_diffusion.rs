@@ -191,3 +191,65 @@ fn device_diffusion_matches_the_gather_reference() {
         }
     }
 }
+
+#[test]
+fn multi_face_outflow_budget_preserves_total_molecules() {
+    let Some((device, _guard)) =
+        device_or_skip("multi_face_outflow_budget_preserves_total_molecules")
+    else {
+        return;
+    };
+    let graph = Graph::cube(3, 3, 3, 1, 1.0, 1.0);
+    let slots = graph.slots();
+    let centre = (1 * 3 + 1) * 3 + 1;
+    let mut counts = vec![0_u64; slots];
+    counts[centre] = 1;
+    // Set carried residuals so all 6 incident faces try to pull 1 molecule out
+    // of the single centre cell simultaneously.
+    let mut residuals = vec![0.0_f64; slots * 3];
+    for axis in 0..3 {
+        residuals[centre * 3 + axis] = 0.95;
+        let neg = graph.neighbours[centre * 6 + axis * 2 + 1] as usize;
+        residuals[neg * 3 + axis] = -0.95;
+    }
+    let dt = 0.1;
+    let mut solver = SpatialDiffusion3D::new(
+        &device,
+        slots,
+        1,
+        graph.spacing,
+        &graph.neighbours,
+        &graph.flags,
+        &graph.diffusivities,
+    )
+    .expect("solver");
+    solver.upload_state(&counts, &residuals).expect("upload");
+    solver.step(dt).expect("step");
+    let (next_counts, next_residuals) = solver.read_state().expect("readback");
+    let total: u64 = next_counts.iter().sum();
+    assert_eq!(total, 1, "phantom molecules invented: counts={next_counts:?}");
+    let residual_before: f64 = residuals.iter().map(|r| r.abs()).sum();
+    let residual_after: f64 = next_residuals.iter().map(|r| r.abs()).sum();
+    assert!(
+        residual_after > 0.0 && residual_before > 0.0,
+        "trimmed outflows must be carried back into face residuals"
+    );
+}
+
+#[test]
+fn rejects_out_of_range_neighbour_slot() {
+    let Some((device, _guard)) = device_or_skip("rejects_out_of_range_neighbour_slot") else {
+        return;
+    };
+    let neighbours = vec![2, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT];
+    let result = SpatialDiffusion3D::new(
+        &device,
+        2,
+        1,
+        1.0,
+        &neighbours,
+        &[0, 0],
+        &[1.0],
+    );
+    assert!(result.is_err(), "expected out-of-range neighbour rejection");
+}

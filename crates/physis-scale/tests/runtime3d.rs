@@ -389,3 +389,49 @@ fn cost_accounting_patch_solves_against_the_fine_reference() {
         "the worked patch cells must stay below a fully fine solve"
     );
 }
+
+#[test]
+fn warm_started_fine_reference_converges_at_tight_tolerance() {
+    let k = FineField3D::constant(8, 8, 8, 1.0).unwrap();
+    let initial = hot_sphere(8);
+    // Tight tolerance with tiny dt (warm start close to the solution) fails if
+    // CG normalizes against ||r_0|| instead of ||b||.
+    let fine = fine_reference3d(&k, &initial, 1e-7, 4, 1e-12).unwrap();
+    assert_eq!(fine.solves, 4);
+    assert!(fine.values.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn runtime3_validates_config_initial_and_patch_bounds() {
+    let k = FineField3D::constant(8, 8, 8, 1.0).unwrap();
+    let valid_initial = vec![1.0; 512];
+    for cfg in [
+        RuntimeConfig3 {
+            create_tol: -1.0,
+            ..RuntimeConfig3::default()
+        },
+        RuntimeConfig3 {
+            create_tol: f64::NAN,
+            ..RuntimeConfig3::default()
+        },
+        RuntimeConfig3 {
+            retire_tol: -0.1,
+            ..RuntimeConfig3::default()
+        },
+        RuntimeConfig3 {
+            retire_tol: f64::INFINITY,
+            create_tol: f64::INFINITY,
+            ..RuntimeConfig3::default()
+        },
+    ] {
+        assert!(Runtime3::new(k.clone(), valid_initial.clone(), cfg).is_err());
+    }
+    let mut bad_initial = valid_initial.clone();
+    bad_initial[0] = f64::INFINITY;
+    assert!(Runtime3::new(k.clone(), bad_initial, RuntimeConfig3::default()).is_err());
+
+    let runtime = Runtime3::new(k, valid_initial, RuntimeConfig3::coarse_only3(8)).unwrap();
+    assert_eq!(runtime.patch_values((1, 0, 0)), None);
+    assert_eq!(runtime.patch_values((0, 1, 0)), None);
+    assert_eq!(runtime.patch_values((0, 0, 1)), None);
+}

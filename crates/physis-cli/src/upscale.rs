@@ -923,6 +923,7 @@ pub fn upscale_to_json(outcome: &UpscaleOutcome, config: &ThermalConfig) -> Stri
         _ => {
             out.push_str("  \"l2_error_zoomed\": null,\n");
             out.push_str("  \"zoom\": {\n");
+            out.push_str("    \"threshold\": null,\n");
             out.push_str("    \"cells\": 0,\n");
             out.push_str("    \"rounds\": 0,\n");
             out.push_str("    \"steps\": 0,\n");
@@ -1036,6 +1037,7 @@ pub fn upscale_3d_to_json(outcome: &Upscale3DOutcome, config: &Thermal3DConfig) 
         _ => {
             out.push_str("  \"l2_error_zoomed\": null,\n");
             out.push_str("  \"zoom\": {\n");
+            out.push_str("    \"threshold\": null,\n");
             out.push_str("    \"cells\": 0,\n");
             out.push_str("    \"rounds\": 0,\n");
             out.push_str("    \"steps\": 0,\n");

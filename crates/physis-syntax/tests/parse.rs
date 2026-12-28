@@ -816,3 +816,64 @@ law Conversions over Tank {
     assert_eq!(reparsed, items);
     assert_eq!(format(&reparsed), formatted);
 }
+
+#[test]
+fn field_partial_eq_includes_frame() {
+    let eulerian = parse_module("field T : Scalar<K> [frame: eulerian]");
+    let lagrangian = parse_module("field T : Scalar<K> [frame: lagrangian]");
+    assert_ne!(eulerian, lagrangian);
+}
+
+#[test]
+fn formatter_round_trips_expression_quantities_measureless_integrals_and_single_tuples() {
+    use physis_syntax::Span;
+    use physis_syntax::ast::{Expr, ExprKind, Item, Stmt};
+
+    let source = "\
+domain Tank : Volume2D<m>
+law RoundTrip over Tank {
+    (x)<m> == (f(x))<m>
+    (a.b)<m> == (a[0])<m>
+    (u|_S)<m> == (1, )<m>
+    (∫_S f) + g == 0<1>
+}
+";
+    let items = parse_module(source);
+    let formatted = format(&items);
+    let reparsed = parse_module(&formatted);
+    assert_eq!(reparsed, items, "formatted:\n{formatted}");
+
+    let single = Expr::new(
+        ExprKind::Tuple(vec![Expr::new(
+            ExprKind::Number("1".to_string()),
+            Span::new(0, 1),
+        )]),
+        Span::new(0, 1),
+    );
+    let mut synthetic = parse_module("law L over Tank { 0 == 0 }");
+    let Item::Law(law) = &mut synthetic[0] else {
+        panic!("expected law");
+    };
+    let Stmt::Equation { lhs, .. } = &mut law.body[0] else {
+        panic!("expected equation");
+    };
+    *lhs = single;
+    let formatted = format(&synthetic);
+    assert!(formatted.contains("(1,)"), "{formatted}");
+    assert_eq!(parse_module(&formatted), synthetic);
+}
+
+#[test]
+fn parser_rejects_excessive_nesting_depth() {
+    let depth = 200;
+    let mut source = String::from("law Deep over Tank { ");
+    source.extend(std::iter::repeat_n('(', depth));
+    source.push('1');
+    source.extend(std::iter::repeat_n(')', depth));
+    source.push_str(" == 1 }\n");
+    let errors = parse(&source).expect_err("deep nesting must fail cleanly");
+    assert!(
+        errors.iter().any(|err| err.message.contains("depth")),
+        "{errors:#?}"
+    );
+}

@@ -38,6 +38,30 @@ impl Scalar {
     }
 }
 
+/// Hoists leading negation and negative constant factors out of products and
+/// quotients so Fourier-signed fluxes such as `2 * (-k)` or `(-k) / 2` keep a
+/// positive magnitude on the face and flip the outer scale instead.
+fn extract_sign(scalar: Scalar) -> (Scalar, bool) {
+    match scalar {
+        Scalar::Const(x) if x < 0.0 => (Scalar::Const(-x), true),
+        Scalar::Neg(inner) => {
+            let (magnitude, flipped) = extract_sign(*inner);
+            (magnitude, !flipped)
+        }
+        Scalar::Mul(a, b) => {
+            let (a, flip_a) = extract_sign(*a);
+            let (b, flip_b) = extract_sign(*b);
+            (a.times(b), flip_a ^ flip_b)
+        }
+        Scalar::Div(a, b) => {
+            let (a, flip_a) = extract_sign(*a);
+            let (b, flip_b) = extract_sign(*b);
+            (a.over(b), flip_a ^ flip_b)
+        }
+        other => (other, false),
+    }
+}
+
 struct Balance<'a, 'src> {
     ctx: &'a Context<'src>,
     fields: &'a [String],
@@ -279,13 +303,12 @@ impl Balance<'_, '_> {
             E::Grad(expr) => {
                 let field = self.field(expr)?;
                 let coefficient = coefficient.fold(e.span)?;
-                // A leading minus on the conductivity represents the orientation
-                // of Fourier's flux. Keep its magnitude on the face.
-                let (coefficient, scale) = match coefficient {
-                    Scalar::Const(x) if x < 0.0 => (Scalar::Const(-x), scale.neg()),
-                    Scalar::Neg(a) => (*a, scale.neg()),
-                    c => (c, scale),
-                };
+                // A leading minus on the conductivity (including inside a
+                // product or quotient such as `2 * (-k)` or `(-k) / 2`)
+                // represents the orientation of Fourier's flux. Keep its
+                // magnitude on the face.
+                let (coefficient, flipped) = extract_sign(coefficient);
+                let scale = if flipped { scale.neg() } else { scale };
                 self.terms.push(Term::Diffusion {
                     scale,
                     coefficient,

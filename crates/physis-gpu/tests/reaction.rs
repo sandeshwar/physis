@@ -393,3 +393,34 @@ fn wall_exchange_and_uptake_conserve_oxygen() {
         "ledger drift {drift:e} (before {before:e}, in {inflow:e}, out {outflow:e}, consumed {consumed:e}, after {integral:e})"
     );
 }
+
+#[test]
+fn sealed_zero_diffusivity_wall_stays_finite() {
+    let Some((device, _guard)) = device_or_skip("sealed_zero_diffusivity_wall_stays_finite") else {
+        return;
+    };
+    let grid = Grid::new(8, 8).expect("grid");
+    let model = Model {
+        dx: 0.01,
+        dy: 0.01,
+        diffusivity: 0.0,
+        wall_value: 0.01,
+        permeability: 0.0,
+        km: 0.1,
+        vmax: 0.0,
+        stoichiometry: 1.0,
+        product_deltas: Vec::new(),
+    };
+    let initial = vec![0.02; grid.len()];
+    let mut solver =
+        ReactionSolver::new(&device, grid, model.gpu(grid), Vec::new()).expect("solver");
+    solver.upload_state(&initial, &[]).expect("upload");
+    solver.step(0.01).expect("step");
+    let (substrate, _) = solver.read_state().expect("read");
+    assert!(
+        substrate
+            .iter()
+            .all(|v| v.is_finite() && (*v - 0.02).abs() < 1e-14),
+        "zero diffusivity + zero permeability poisoned substrate: {substrate:?}"
+    );
+}

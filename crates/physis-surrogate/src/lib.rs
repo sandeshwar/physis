@@ -105,7 +105,8 @@ pub use field3d::Field3D;
 pub use fourier::FourierBasis;
 pub use fourier3d::FourierBasis3D;
 pub use nonuniform3d::{
-    CoupledRow, CoupledTerm, NonUniformOperator3D, NonUniformTrainConfig, train_nonuniform_3d,
+    CoupledRow, CoupledTerm, NonUniformOperator3D, NonUniformTrainConfig, NonUniformTrainError,
+    train_nonuniform_3d, try_train_nonuniform_3d,
 };
 pub use regime::{Regime, RegimeError, Truncation};
 pub use regime3d::{Regime3D, RegimeError3D, Truncation3D};

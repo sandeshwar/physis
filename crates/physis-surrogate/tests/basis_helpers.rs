@@ -49,10 +49,54 @@ fn fourier_bases_reject_empty_non_power_of_two_and_wide_bands() {
         Some(BasisError::OddLength)
     );
     assert_eq!(
+        SpectralBasis::new(6, 8, 1).err(),
+        Some(BasisError::NotPowerOfTwo)
+    );
+    assert_eq!(
         SpectralBasis::new(16, 16, 8).err(),
         Some(BasisError::BandTooWide)
     );
     assert!(SpectralBasis::new(16, 16, 7).is_ok());
+}
+
+#[test]
+fn non_finite_multipliers_are_zeroed() {
+    use physis_surrogate::advection::AdvectionOperator;
+    use physis_surrogate::advection3d::AdvectionOperator3D;
+    use physis_surrogate::regime::Regime;
+    use physis_surrogate::regime3d::Regime3D;
+    use physis_surrogate::spectral::SpectralOperator;
+
+    let sb = SpectralBasis::new(8, 8, 1).unwrap();
+    let sr = Regime::standard(8, 8, 1);
+    let op = SpectralOperator::from_multipliers(sb, sr, &[f64::NAN, f64::INFINITY, -f64::INFINITY]);
+    assert_eq!(op.multiplier(0, 0), Some(0.0));
+    assert_eq!(op.multiplier(0, 1), Some(0.0));
+    assert_eq!(op.multiplier(1, 0), Some(0.0));
+
+    let fb = FourierBasis::new(8, 8, 1).unwrap();
+    let fr = Regime::advection(8, 8, 1, 1.0);
+    let aop = AdvectionOperator::from_multipliers(
+        fb,
+        fr,
+        [0.0, 0.0],
+        &[Complex::new(f64::NAN, 0.5), Complex::new(1.0e200, 1.0e200)],
+    )
+    .unwrap();
+    assert_eq!(aop.params()[0], Complex::ZERO);
+    assert!(aop.params()[1].re.is_finite() && aop.params()[1].im.is_finite());
+
+    let fb3 = FourierBasis3D::new(8, 8, 8, 1).unwrap();
+    let fr3 = Regime3D::periodic(8, 8, 8, 1, 1.0);
+    let aop3 = AdvectionOperator3D::from_multipliers(
+        fb3,
+        fr3,
+        [0.0, 0.0, 0.0],
+        &[Complex::new(f64::INFINITY, 0.0), Complex::new(1.0e200, 1.0e200)],
+    )
+    .unwrap();
+    assert_eq!(aop3.params()[0], Complex::ZERO);
+    assert!(aop3.params()[1].re.is_finite() && aop3.params()[1].im.is_finite());
 }
 
 #[test]

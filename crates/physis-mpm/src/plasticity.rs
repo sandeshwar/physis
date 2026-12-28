@@ -241,10 +241,20 @@ impl J2Plasticity {
         }
         let direction = trial_deviator.scale(1.5 / trial_equivalent);
         let tangent = 3.0 * self.elastic.mu() + yield_scale * self.hardening;
+        if !tangent.is_finite() || tangent <= 0.0 {
+            return None;
+        }
         let mut delta_gamma = (trial_equivalent - trial_yield) / tangent;
+        if !delta_gamma.is_finite() || delta_gamma < 0.0 {
+            return None;
+        }
+        let mut low = 0.0_f64;
+        let mut high: Option<f64> = None;
         let mut elastic = trial_elastic;
         let mut stress = trial_stress;
-        for _ in 0..MAX_RETURN_ITERATIONS {
+        let mut converged = false;
+        let max_iterations = MAX_RETURN_ITERATIONS.max(64);
+        for _ in 0..max_iterations {
             let relaxation = matrix_exp(direction.scale(-2.0 * delta_gamma));
             let product = relaxation * trial_left;
             let left = (product + product.transpose()).scale(0.5);
@@ -255,16 +265,29 @@ impl J2Plasticity {
             let yield_stress =
                 yield_scale * (self.yield_stress + self.hardening * (start_alpha + delta_gamma));
             let residual = equivalent - yield_stress;
-            if residual.abs() <= YIELD_TOLERANCE * yield_stress.max(1.0) {
-                break;
-            }
-            delta_gamma += residual / tangent;
-            if !delta_gamma.is_finite() {
+            if !residual.is_finite() || !yield_stress.is_finite() {
                 return None;
             }
-            delta_gamma = delta_gamma.max(0.0);
+            if residual.abs() <= YIELD_TOLERANCE * yield_stress.max(1.0) {
+                converged = true;
+                break;
+            }
+            if residual > 0.0 {
+                low = low.max(delta_gamma);
+            } else {
+                high = Some(high.map_or(delta_gamma, |h| h.min(delta_gamma)));
+            }
+            let candidate = delta_gamma + residual / tangent;
+            delta_gamma = match high {
+                Some(hi) if !candidate.is_finite() || candidate <= low || candidate >= hi => {
+                    0.5 * (low + hi)
+                }
+                Some(_) => candidate,
+                None if candidate.is_finite() && candidate > low => candidate,
+                None => return None,
+            };
         }
-        if !delta_gamma.is_finite() {
+        if !converged || !delta_gamma.is_finite() {
             return None;
         }
         let plastic = elastic.inverse()? * *deformation;

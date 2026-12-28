@@ -222,6 +222,9 @@ impl Wall {
                 permeability,
             } => {
                 let p = permeability[species];
+                if p == 0.0 {
+                    return 0.0;
+                }
                 if p.is_infinite() {
                     return cell_conductance * (outside[species] - inside);
                 }
@@ -497,6 +500,11 @@ impl ContinuumBridge {
 
     /// Advances to `t_end` in steps no larger than `dt`.
     pub fn integrate(&mut self, t_end: f64, dt: f64) -> Result<(), BridgeError> {
+        if !(t_end.is_finite() && t_end >= 0.0) {
+            return Err(BridgeError::InvalidGrid(
+                "t_end must be finite and non-negative",
+            ));
+        }
         self.check_dt(dt)?;
         let mut time = 0.0;
         while time < t_end {
@@ -639,14 +647,19 @@ impl HybridBridge {
                 return Ok(());
             }
             remaining -= wait;
+            let Some(last_positive) = propensities.iter().rposition(|a| *a > 0.0) else {
+                return Ok(());
+            };
             let mut threshold = self.rng.next_f64() * total;
-            let mut choice = propensities.len() - 1;
+            let mut choice = last_positive;
             for (index, a) in propensities.iter().enumerate() {
-                if threshold < *a {
-                    choice = index;
-                    break;
+                if *a > 0.0 {
+                    if threshold < *a {
+                        choice = index;
+                        break;
+                    }
+                    threshold -= *a;
                 }
-                threshold -= *a;
             }
             let mut updated = self.counts[cell].clone();
             self.net.apply_event(&mut updated, choice)?;
@@ -690,49 +703,87 @@ impl HybridBridge {
     }
 
     fn diffuse(&mut self, dt: f64) {
+        let cells = self.grid.cells;
         let species = self.net.species_count();
         let volume = self.grid.cell_volume();
-        let hop_probability =
-            1.0 - (-self.grid.diffusivity * dt / (self.grid.dx * self.grid.dx)).exp();
-        let mut transfers = vec![0_i64; (self.grid.cells) * species];
-        for cell in 0..self.grid.cells.saturating_sub(1) {
-            let stochastic_edge = self.is_stochastic(cell) && self.is_stochastic(cell + 1);
+        let r = self.grid.diffusivity * dt / (self.grid.dx * self.grid.dx);
+        let p_exit_1 = -(-r).exp_m1();
+        let p_exit_2 = -(-2.0 * r).exp_m1();
+        let mut remaining = self.counts.clone();
+        let mut transfers = vec![0_i128; cells * species];
+
+        // Allocate stochastic hops per cell so a single molecule cannot leave
+        // through both faces in the same step and total outflow never exceeds
+        // the cell's inventory.
+        for cell in 0..cells {
+            if !self.is_stochastic(cell) {
+                continue;
+            }
+            let left_stoch = cell > 0 && self.is_stochastic(cell - 1);
+            let right_stoch = cell + 1 < cells && self.is_stochastic(cell + 1);
+            if !left_stoch && !right_stoch {
+                continue;
+            }
             for s in 0..species {
-                if stochastic_edge {
-                    let forwards = binomial(&mut self.rng, self.counts[cell][s], hop_probability);
-                    let backwards =
-                        binomial(&mut self.rng, self.counts[cell + 1][s], hop_probability);
-                    transfers[cell * species + s] -= forwards as i64;
-                    transfers[(cell + 1) * species + s] += forwards as i64;
-                    transfers[(cell + 1) * species + s] -= backwards as i64;
-                    transfers[cell * species + s] += backwards as i64;
-                } else {
-                    let c_left = self.counts[cell][s] as f64 / volume;
-                    let c_right = self.counts[cell + 1][s] as f64 / volume;
-                    let flux = self.grid.diffusivity * (c_left - c_right) / self.grid.dx;
-                    let expected = flux * self.grid.area * dt;
-                    let residual = &mut self.edge_residual[cell][s];
-                    *residual += expected;
-                    let mut moved = residual.trunc() as i64;
-                    if moved > 0 {
-                        moved = moved.min(self.counts[cell][s] as i64);
-                    } else if moved < 0 {
-                        moved = moved.max(-(self.counts[cell + 1][s] as i64));
+                let avail = remaining[cell][s];
+                if avail == 0 {
+                    continue;
+                }
+                let (go_left, go_right) = match (left_stoch, right_stoch) {
+                    (true, true) => {
+                        let exiting = binomial(&mut self.rng, avail, p_exit_2);
+                        let left = binomial(&mut self.rng, exiting, 0.5);
+                        (left, exiting - left)
                     }
-                    *residual -= moved as f64;
-                    transfers[cell * species + s] -= moved;
-                    transfers[(cell + 1) * species + s] += moved;
+                    (true, false) => (binomial(&mut self.rng, avail, p_exit_1), 0),
+                    (false, true) => (0, binomial(&mut self.rng, avail, p_exit_1)),
+                    (false, false) => (0, 0),
+                };
+                let outgoing = go_left + go_right;
+                remaining[cell][s] -= outgoing;
+                transfers[cell * species + s] -= i128::from(outgoing);
+                if go_left > 0 {
+                    transfers[(cell - 1) * species + s] += i128::from(go_left);
+                }
+                if go_right > 0 {
+                    transfers[(cell + 1) * species + s] += i128::from(go_right);
                 }
             }
         }
-        for cell in 0..self.grid.cells {
+
+        // Continuum and mixed edges draw from the remaining unallocated counts
+        // so coupled stochastic/continuum transfers remain strictly conservative.
+        for cell in 0..cells.saturating_sub(1) {
+            if self.is_stochastic(cell) && self.is_stochastic(cell + 1) {
+                continue;
+            }
+            for s in 0..species {
+                let c_left = self.counts[cell][s] as f64 / volume;
+                let c_right = self.counts[cell + 1][s] as f64 / volume;
+                let flux = self.grid.diffusivity * (c_left - c_right) / self.grid.dx;
+                let expected = flux * self.grid.area * dt;
+                let residual = &mut self.edge_residual[cell][s];
+                *residual += expected;
+                let mut moved = residual.trunc() as i64;
+                if moved > 0 {
+                    moved = moved.min(remaining[cell][s] as i64);
+                    remaining[cell][s] -= moved as u64;
+                } else if moved < 0 {
+                    moved = moved.max(-(remaining[cell + 1][s] as i64));
+                    remaining[cell + 1][s] -= moved.unsigned_abs();
+                }
+                *residual -= moved as f64;
+                transfers[cell * species + s] -= i128::from(moved);
+                transfers[(cell + 1) * species + s] += i128::from(moved);
+            }
+        }
+
+        for cell in 0..cells {
             for s in 0..species {
                 let delta = transfers[cell * species + s];
-                if delta >= 0 {
-                    self.counts[cell][s] += delta as u64;
-                } else {
-                    self.counts[cell][s] -= delta.unsigned_abs().min(self.counts[cell][s]);
-                }
+                let updated = i128::from(self.counts[cell][s]) + delta;
+                debug_assert!(updated >= 0, "diffusion must never drive counts negative");
+                self.counts[cell][s] = updated as u64;
             }
         }
     }
@@ -981,6 +1032,51 @@ mod tests {
         assert!(matches!(
             bridge.step(too_big),
             Err(BridgeError::CflViolated { .. })
+        ));
+    }
+
+    #[test]
+    fn hybrid_adjacent_stochastic_cells_never_create_molecules() {
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = Grid1D::new(3, 1.0, 1.0, 1.0).unwrap();
+        let mut bridge =
+            HybridBridge::new(net, grid, &[vec![0], vec![1], vec![0]], 100, 12345).unwrap();
+        let dt = grid.max_stable_dt();
+        for step in 0..200 {
+            let report = bridge.step(dt).unwrap();
+            assert_eq!(report.total_before, 1, "step {step} before");
+            assert_eq!(report.total_after, 1, "step {step} after");
+            assert_eq!(bridge.total_molecules(), 1, "step {step} total");
+            // Reset to the middle cell so both outgoing edges compete every step.
+            bridge.counts = vec![vec![0], vec![1], vec![0]];
+        }
+    }
+
+    #[test]
+    fn sealed_zero_diffusivity_wall_face_flux_is_zero_not_nan() {
+        let wall = Wall::permeable(1, 0.0, 1.0);
+        assert_eq!(wall.face_flux(0, 0.5, 0.0), 0.0);
+    }
+
+    #[test]
+    fn continuum_integrate_rejects_negative_and_nan_t_end() {
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = Grid1D::new(2, 1.0, 1.0, 1.0).unwrap();
+        let mut bridge = ContinuumBridge::new(
+            net,
+            grid,
+            &[vec![1.0], vec![1.0]],
+            Wall::Sealed,
+            Wall::Sealed,
+        )
+        .unwrap();
+        assert!(matches!(
+            bridge.integrate(-1.0, 0.1),
+            Err(BridgeError::InvalidGrid(_))
+        ));
+        assert!(matches!(
+            bridge.integrate(f64::NAN, 0.1),
+            Err(BridgeError::InvalidGrid(_))
         ));
     }
 }

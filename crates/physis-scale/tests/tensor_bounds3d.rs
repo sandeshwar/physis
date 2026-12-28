@@ -210,3 +210,100 @@ fn model3_zoom_rejects_bad_config_ratios_and_out_of_range_cells() {
         })
     );
 }
+
+#[test]
+fn bounds_reject_non_finite_tensors() {
+    use physis_scale::tensor::Bounds;
+
+    let bounds2 = Bounds {
+        arithmetic: 2.0,
+        harmonic: 1.0,
+    };
+    assert!(bounds2.check(&[[f64::NAN, 0.0], [0.0, 1.5]], 0.0).is_err());
+    assert!(
+        bounds2
+            .check(&[[f64::INFINITY, 0.0], [0.0, 1.5]], 0.0)
+            .is_err()
+    );
+
+    let bounds3 = Bounds3 {
+        arithmetic: 2.0,
+        harmonic: 1.0,
+    };
+    assert!(bounds3.check(&isotropic3(f64::NAN), 0.0).is_err());
+    assert!(bounds3.check(&isotropic3(f64::INFINITY), 0.0).is_err());
+}
+
+#[test]
+fn harmonic_helpers_avoid_overflow_and_underflow() {
+    let fns = [
+        physis_scale::cell::harmonic_pair,
+        physis_scale::grid::harmonic,
+        physis_scale::grid3d::harmonic,
+    ];
+    for h in fns {
+        assert_eq!(h(0.0, 0.0), 0.0);
+        assert_eq!(h(0.0, 10.0), 0.0);
+        assert!((h(1.0, 4.0) - 1.6).abs() < 1e-15);
+        assert_eq!(h(f64::MAX, f64::MAX), f64::MAX);
+        assert!((h(1e-300, 1e300) - 2e-300).abs() < 1e-314);
+    }
+}
+
+#[test]
+fn single_cell_axis_gradients_return_zero() {
+    use physis_scale::grid::{Edge, Sides, Steady};
+    use physis_scale::grid3d::{Sides3, Steady3};
+    use physis_scale::tensor::isotropic;
+
+    let k2 = [isotropic(1.0)];
+    let sol2 = Steady::new(
+        1,
+        1,
+        1.0,
+        &k2,
+        Sides {
+            west: Edge::Dirichlet(1.0),
+            east: Edge::Dirichlet(1.0),
+            south: Edge::Neumann,
+            north: Edge::Neumann,
+        },
+    )
+    .solve()
+    .unwrap();
+    assert_eq!(sol2.gradient(0, 0), [0.0, 0.0]);
+
+    let k3 = [isotropic3(1.0)];
+    let sol3 = Steady3::new(
+        1,
+        1,
+        1,
+        1.0,
+        &k3,
+        Sides3 {
+            west: Edge::Dirichlet(1.0),
+            east: Edge::Dirichlet(1.0),
+            south: Edge::Neumann,
+            north: Edge::Neumann,
+            bottom: Edge::Neumann,
+            top: Edge::Neumann,
+        },
+    )
+    .solve()
+    .unwrap();
+    assert_eq!(sol3.gradient(0, 0, 0), [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn cg_reports_actual_iteration_on_early_break() {
+    let (_, report) = physis_scale::linalg::cg(
+        1,
+        |_x, y| y[0] = -1.0,
+        &[1.0],
+        &[1.0],
+        1e-12,
+        10,
+    );
+    assert!(!report.converged);
+    assert_eq!(report.iterations, 1);
+}

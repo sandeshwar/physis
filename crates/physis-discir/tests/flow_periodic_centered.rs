@@ -155,7 +155,6 @@ fn unsupported_conditions_and_failed_projections_leave_state_unchanged() {
         periodic(0.0).with_bounds(FlowBounds::channel()),
         periodic(0.0).with_brinkman(Brinkman::new(0.1)),
         periodic(0.0).with_buoyancy(Buoyancy::new([0.0, -9.81], 0.1, 300.0)),
-        periodic(0.0).with_body_force([f64::NAN, 0.0]),
     ] {
         let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
         assert_eq!(
@@ -164,6 +163,10 @@ fn unsupported_conditions_and_failed_projections_leave_state_unchanged() {
         );
         assert_eq!(flow.time(), 0.0);
     }
+    assert!(matches!(
+        IncompressibleFlow::new(grid.clone(), periodic(0.0).with_body_force([f64::NAN, 0.0])),
+        Err(FlowError::InvalidConfig(_))
+    ));
     let mut config = periodic(0.0).with_pressure_tolerance(1e-30);
     config.pressure_max_iterations = 0;
     let mut flow = IncompressibleFlow::new(grid, config).unwrap();

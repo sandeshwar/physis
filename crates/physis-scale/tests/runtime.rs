@@ -363,3 +363,37 @@ fn cost_accounting_patch_solves_against_the_fine_reference() {
         "the worked patch cells must stay below a fully fine solve"
     );
 }
+
+#[test]
+fn runtime_validates_config_initial_and_patch_bounds() {
+    let k = FineField::constant(8, 8, 1.0).unwrap();
+    let valid_initial = vec![1.0; 64];
+    for cfg in [
+        RuntimeConfig {
+            create_tol: -1.0,
+            ..RuntimeConfig::default()
+        },
+        RuntimeConfig {
+            create_tol: f64::NAN,
+            ..RuntimeConfig::default()
+        },
+        RuntimeConfig {
+            retire_tol: -0.1,
+            ..RuntimeConfig::default()
+        },
+        RuntimeConfig {
+            retire_tol: f64::INFINITY,
+            create_tol: f64::INFINITY,
+            ..RuntimeConfig::default()
+        },
+    ] {
+        assert!(Runtime::new(k.clone(), valid_initial.clone(), cfg).is_err());
+    }
+    let mut bad_initial = valid_initial.clone();
+    bad_initial[0] = f64::NAN;
+    assert!(Runtime::new(k.clone(), bad_initial, RuntimeConfig::default()).is_err());
+
+    let runtime = Runtime::new(k, valid_initial, RuntimeConfig::coarse_only(8)).unwrap();
+    assert_eq!(runtime.patch_values((1, 0)), None);
+    assert_eq!(runtime.patch_values((0, 1)), None);
+}

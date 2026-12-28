@@ -32,7 +32,13 @@ pub struct AdvectionOperator3D {
 
 /// Clips a complex multiplier to modulus `MULTIPLIER_LIMIT`.
 fn contractive(multiplier: Complex) -> Complex {
-    let magnitude = multiplier.norm_sqr().sqrt();
+    if !multiplier.re.is_finite() || !multiplier.im.is_finite() {
+        return Complex::ZERO;
+    }
+    let magnitude = multiplier.re.hypot(multiplier.im);
+    if !magnitude.is_finite() {
+        return Complex::ZERO;
+    }
     if magnitude > MULTIPLIER_LIMIT {
         multiplier.scale(MULTIPLIER_LIMIT / magnitude)
     } else {

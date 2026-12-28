@@ -130,12 +130,24 @@ fn evaluate_equation(
     let Some(at_reference) = evaluated(reference) else {
         return ConstitutiveEvaluation::Unsupported;
     };
+    if !at_reference.is_finite() {
+        return ConstitutiveEvaluation::Unsupported;
+    }
+    if reference < 1.0 {
+        return ConstitutiveEvaluation::TemperatureDependent { at_reference };
+    }
     let (Some(forward), Some(backward)) = (evaluated(reference + 1.0), evaluated(reference - 1.0))
     else {
         return ConstitutiveEvaluation::TemperatureDependent { at_reference };
     };
+    if !(forward.is_finite() && backward.is_finite()) {
+        return ConstitutiveEvaluation::TemperatureDependent { at_reference };
+    }
     let forward = forward - at_reference;
     let backward = at_reference - backward;
+    if !(forward.is_finite() && backward.is_finite()) {
+        return ConstitutiveEvaluation::TemperatureDependent { at_reference };
+    }
     let scale = forward
         .abs()
         .max(backward.abs())
@@ -223,6 +235,15 @@ mod tests {
             })
             .expect("the test module declares a material");
         let evaluated = evaluate_material(&material, Some("T"), Some(293.15));
+        (material, evaluated)
+    }
+
+    fn lower_source_at(
+        source: &str,
+        reference: f64,
+    ) -> (Material, Vec<(String, ConstitutiveEvaluation)>) {
+        let (material, _) = lower_source(source);
+        let evaluated = evaluate_material(&material, Some("T"), Some(reference));
         (material, evaluated)
     }
 
@@ -342,6 +363,57 @@ material Steel {
         );
         assert_eq!(
             evaluated,
+            vec![("k".to_string(), ConstitutiveEvaluation::Unsupported)]
+        );
+    }
+
+    #[test]
+    fn sub_kelvin_reference_and_non_finite_probes_stay_safe() {
+        let (_, sub_kelvin) = lower_source_at(
+            r#"
+material Helium {
+    k: 1.0<W/(m*K)>, k0: 1.0<W/(m*K)>, T_ref: 0.5<K>,
+    constitutive k = k0 * (T / 1.0<K>)
+}
+"#,
+            0.5,
+        );
+        assert_eq!(
+            sub_kelvin,
+            vec![(
+                "k".to_string(),
+                ConstitutiveEvaluation::TemperatureDependent { at_reference: 0.5 }
+            )]
+        );
+
+        let (_, pole_backward) = lower_source_at(
+            r#"
+material Singular {
+    k: 1.0<W/(m*K)>, k0: 1.0<W/(m*K)>, T_ref: 2.0<K>,
+    constitutive k = k0 * (1.0<K> / (T - 1.0<K>))
+}
+"#,
+            2.0,
+        );
+        assert_eq!(
+            pole_backward,
+            vec![(
+                "k".to_string(),
+                ConstitutiveEvaluation::TemperatureDependent { at_reference: 1.0 }
+            )]
+        );
+
+        let (_, pole_at_ref) = lower_source_at(
+            r#"
+material Singular {
+    k: 1.0<W/(m*K)>, k0: 1.0<W/(m*K)>, T_ref: 2.0<K>,
+    constitutive k = k0 * (1.0<K> / (T - 2.0<K>))
+}
+"#,
+            2.0,
+        );
+        assert_eq!(
+            pole_at_ref,
             vec![("k".to_string(), ConstitutiveEvaluation::Unsupported)]
         );
     }

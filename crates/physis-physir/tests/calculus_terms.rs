@@ -301,3 +301,101 @@ fn modulo_rejects_dimensioned_operands() {
         .expect_err("modulo of a dimensioned quantity must fail");
     assert!(error.message.contains("dimensionless"), "{}", error.message);
 }
+
+#[test]
+fn simplify_does_not_zero_collapse_nonzero_functions_or_invalid_divisions_and_powers() {
+    let scope = Scope::from_items(&[scalar_field("T", "K")]);
+    for source in [
+        "law L over Tank { cos(0) == 0 }",
+        "law L over Tank { exp(0) == 0 }",
+        "law L over Tank { ln(0) == 0 }",
+        "law L over Tank { log(0) == 0 }",
+        "law L over Tank { (1<K> / 0) == 0<K> }",
+        "law L over Tank { (0 / 0) == 0 }",
+        "law L over Tank { 0^(-1) == 0 }",
+    ] {
+        let term = scope.translate(&law_expr(source)).expect(source);
+        assert!(!simplify(&term).is_zero(), "{source} must not collapse to zero");
+    }
+    for source in [
+        "law L over Tank { sin(0) == 0 }",
+        "law L over Tank { tanh(0) == 0 }",
+        "law L over Tank { atan(0) == 0 }",
+        "law L over Tank { erf(0) == 0 }",
+        "law L over Tank { (0<K> / T) == 0 }",
+        "law L over Tank { 0^2 == 0 }",
+    ] {
+        let term = scope.translate(&law_expr(source)).expect(source);
+        assert!(simplify(&term).is_zero(), "{source} must collapse to zero");
+    }
+}
+
+#[test]
+fn partial_spatial_derivatives_divide_by_length() {
+    let scope = Scope::from_items(&[scalar_field("T", "K")]);
+    for var in ["x", "y", "z"] {
+        let term = scope
+            .translate(&law_expr(&format!("law L over Tank {{ ∂T/∂{var} == 0<K/m> }}")))
+            .expect("spatial partial");
+        assert_eq!(term.dimension(), dimension("K/m"), "∂T/∂{var}");
+    }
+    let dt = scope
+        .translate(&law_expr("law L over Tank { ∂T/∂t == 0<K/s> }"))
+        .expect("time partial");
+    assert_eq!(dt.dimension(), dimension("K/s"));
+}
+
+#[test]
+fn translate_function_preserves_argument_frame() {
+    let items = parse(
+        r#"
+domain Tank : Volume2D<m>
+body Ball : RigidBody<Steel> { field T_s : Scalar<K> @Cell over self = 300<K> }
+function id_typed(a: Scalar<K>) = a
+function id_untyped(a) = a
+"#,
+    )
+    .expect("parse");
+    let scope = Scope::from_items(&items);
+    let typed = scope
+        .translate(&law_expr("law L over Tank { id_typed(Ball.T_s) == 0<K> }"))
+        .expect("typed call");
+    assert_eq!(typed.frame(), Some(Frame::Lagrangian));
+    let untyped = scope
+        .translate(&law_expr("law L over Tank { id_untyped(Ball.T_s) == 0<K> }"))
+        .expect("untyped call");
+    assert_eq!(untyped.frame(), Some(Frame::Lagrangian));
+}
+
+#[test]
+fn ratio_kinds_are_not_erased_by_dimensionless_checks() {
+    let scope = Scope::from_items(&[field("v", "m/s", "Edge")]);
+    let angle_one = Term::constant(physis_core::Quantity::new(
+        1.0,
+        physis_core::parse_unit("rad").unwrap(),
+    ));
+    assert_eq!(
+        simplify(&angle_one.clone().mul(Term::number(2.0)).unwrap()).dimension(),
+        *physis_core::parse_unit("rad").unwrap().dimension()
+    );
+    assert!(
+        scope
+            .translate(&law_expr("law L over Tank { 1<rad> % 1<rad> == 0 }"))
+            .is_err()
+    );
+    assert!(
+        scope
+            .translate(&law_expr("law L over Tank { v[0<rad>] == 0<m/s> }"))
+            .is_err()
+    );
+    assert!(
+        scope
+            .translate(&law_expr("law L over Tank { sin(1<rad>) == 0 }"))
+            .is_ok()
+    );
+    assert!(
+        scope
+            .translate(&law_expr("law L over Tank { exp(1<rad>) == 0 }"))
+            .is_err()
+    );
+}

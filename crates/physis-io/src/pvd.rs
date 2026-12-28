@@ -154,8 +154,7 @@ impl Pvd {
 pub struct SeriesWriter {
     dir: PathBuf,
     collection: PathBuf,
-    // Path back from the collection's directory to the series directory.
-    frame_prefix: PathBuf,
+    collection_dir: PathBuf,
     pvd: Pvd,
 }
 
@@ -175,22 +174,12 @@ impl SeriesWriter {
             io::Error::new(io::ErrorKind::InvalidInput, "collection needs a file name")
         })?;
         fs::create_dir_all(parent)?;
-        let dir = std::path::absolute(dir)?;
-        let parent = std::path::absolute(parent)?;
-        let frame_prefix = match parent.strip_prefix(&dir) {
-            Ok(path)
-                if !path
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir) =>
-            {
-                path.components().map(|_| "..").collect()
-            }
-            _ => dir.clone(),
-        };
+        let dir = normalize_path(&std::path::absolute(dir)?);
+        let collection_dir = normalize_path(&std::path::absolute(parent)?);
         let writer = Self {
             dir,
             collection,
-            frame_prefix,
+            collection_dir,
             pvd: Pvd::new(),
         };
         writer.write()?;
@@ -212,9 +201,20 @@ impl SeriesWriter {
     pub fn add_frame(&mut self, time: f64, file: impl AsRef<Path>) -> Result<(), PvdError> {
         check_time(time)?;
         let file = file.as_ref();
-        let absolute = std::path::absolute(file)?;
-        let relative = absolute.strip_prefix(&self.dir).unwrap_or(file);
-        let stored = slash_path(&self.frame_prefix.join(relative));
+        let target = if file.is_absolute() {
+            normalize_path(file)
+        } else {
+            let from_cwd = normalize_path(&std::path::absolute(file)?);
+            if from_cwd.starts_with(&self.dir) || file.exists() {
+                from_cwd
+            } else {
+                normalize_path(&self.dir.join(file))
+            }
+        };
+        let stored = match relative_path(&self.collection_dir, &target) {
+            Some(rel) => slash_path(&rel),
+            None => slash_path(&target),
+        };
         self.pvd.push(time, stored)?;
         if let Err(error) = self.write() {
             self.pvd.frames.pop();
@@ -311,20 +311,75 @@ fn check_time(time: f64) -> Result<(), PvdError> {
     }
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(out.components().next_back(), Some(Component::RootDir)) {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let from_parts: Vec<Component<'_>> = from.components().collect();
+    let to_parts: Vec<Component<'_>> = to.components().collect();
+    if from_parts.first() != to_parts.first() {
+        return None;
+    }
+    let common = from_parts
+        .iter()
+        .zip(to_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for part in &from_parts[common..] {
+        if matches!(part, Component::Normal(_)) {
+            rel.push("..");
+        }
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
 fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
 fn attr<'a>(text: &'a str, key: &str) -> Result<&'a str, PvdError> {
-    let needle = format!("{key}=\"");
-    let start = text
-        .find(&needle)
-        .ok_or_else(|| PvdError::Malformed(format!("missing {key}")))?;
-    let rest = &text[start + needle.len()..];
-    let end = rest
-        .find('"')
-        .ok_or_else(|| PvdError::Malformed(format!("unterminated {key}")))?;
-    Ok(&rest[..end])
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(key) {
+        let start = from + offset;
+        let bounded = start == 0 || text.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = &text[start + key.len()..];
+        if !bounded {
+            from = start + key.len();
+            continue;
+        }
+        if let Some(rest) = after.strip_prefix("=\"") {
+            let end = rest
+                .find('"')
+                .ok_or_else(|| PvdError::Malformed(format!("unterminated {key}")))?;
+            return Ok(&rest[..end]);
+        }
+        from = start + key.len();
+    }
+    Err(PvdError::Malformed(format!("missing {key}")))
 }
 
 fn xml_escape(text: &str) -> String {
@@ -465,5 +520,67 @@ mod tests {
             pvd.push(f64::NAN, "a.vti"),
             Err(PvdError::NonFiniteTime(_))
         ));
+    }
+
+    #[test]
+    fn attr_requires_whitespace_word_boundary() {
+        let xml = r#"<?xml version="1.0"?>
+<VTKFile type="Collection" version="0.1" byte_order="LittleEndian">
+  <Collection>
+    <DataSet mytimestep="99" timestep="0.5" group="" part="0" profile="wrong.vti" file="right.vti"/>
+  </Collection>
+</VTKFile>
+"#;
+        let parsed = Pvd::parse(xml).unwrap();
+        assert_eq!(parsed.frames().len(), 1);
+        assert_eq!(parsed.frames()[0].time, 0.5);
+        assert_eq!(parsed.frames()[0].file, "right.vti");
+
+        let missing = r#"<?xml version="1.0"?>
+<VTKFile type="Collection" version="0.1" byte_order="LittleEndian">
+  <Collection>
+    <DataSet mytimestep="99" file="right.vti"/>
+  </Collection>
+</VTKFile>
+"#;
+        assert!(matches!(Pvd::parse(missing), Err(PvdError::Malformed(_))));
+    }
+
+    #[test]
+    fn series_writer_normalizes_parent_dirs_and_external_paths() {
+        let root = temp_dir("paths");
+        let dir = root.join("series");
+        let sibling = root.join("outside");
+        fs::create_dir_all(&sibling).unwrap();
+        let outside_frame = sibling.join("frame.vti");
+        fs::write(&outside_frame, b"placeholder").unwrap();
+
+        let mut series = SeriesWriter::create(&dir, "indexes/series.pvd").unwrap();
+        series.add_frame(0.0, dir.join("sub/../local.vti")).unwrap();
+        series.add_frame(1.0, "sub/../rel.vti").unwrap();
+        series
+            .add_frame(2.0, dir.join("../outside/frame.vti"))
+            .unwrap();
+
+        let parsed = Pvd::read(series.collection_path()).unwrap();
+        assert_eq!(parsed.frames()[0].file, "../local.vti");
+        assert_eq!(parsed.frames()[1].file, "../rel.vti");
+        assert_eq!(parsed.frames()[2].file, "../../outside/frame.vti");
+        let resolved = super::normalize_path(
+            &series
+                .collection_path()
+                .parent()
+                .unwrap()
+                .join(&parsed.frames()[2].file),
+        );
+        assert_eq!(resolved, super::normalize_path(&outside_frame));
+
+        let rel = super::relative_path(
+            &PathBuf::from("/a/b/indexes"),
+            &PathBuf::from("/a/other/out.vti"),
+        )
+        .unwrap();
+        assert_eq!(super::slash_path(&rel), "../../other/out.vti");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

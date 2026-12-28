@@ -105,14 +105,15 @@ pub(crate) fn u_at(u: &Scalar2D, grid: &Grid2D, walls: WallMotion, i: isize, j: 
     let jj = if j < 0 {
         match bounds.bottom {
             FlowBc::Periodic => j + ny,
-            FlowBc::NoSlip => return -u_at(u, grid, walls, i, 0),
-            FlowBc::Inflow | FlowBc::Outflow => return u_at(u, grid, walls, i, 0),
+            FlowBc::NoSlip | FlowBc::Inflow => return -u_at(u, grid, walls, i, 0),
+            FlowBc::Outflow => return u_at(u, grid, walls, i, 0),
         }
     } else if j >= ny {
         match bounds.top {
             FlowBc::Periodic => j - ny,
             FlowBc::NoSlip => return 2.0 * walls.lid_velocity - u_at(u, grid, walls, i, ny - 1),
-            FlowBc::Inflow | FlowBc::Outflow => return u_at(u, grid, walls, i, ny - 1),
+            FlowBc::Inflow => return -u_at(u, grid, walls, i, ny - 1),
+            FlowBc::Outflow => return u_at(u, grid, walls, i, ny - 1),
         }
     } else {
         j
@@ -324,9 +325,19 @@ pub(crate) fn enforce_projected_bounds(
             v.set(i, 0, [0.0]);
         }
     }
+    if bounds.bottom == FlowBc::Inflow {
+        for i in 0..nx {
+            v.set(i, 0, [inflow_v(grid, walls, i as isize)]);
+        }
+    }
     if bounds.top == FlowBc::NoSlip {
         for i in 0..nx {
             v.set(i, ny, [0.0]);
+        }
+    }
+    if bounds.top == FlowBc::Inflow {
+        for i in 0..nx {
+            v.set(i, ny, [-inflow_v(grid, walls, i as isize)]);
         }
     }
     if bounds.bottom == FlowBc::Periodic && bounds.top == FlowBc::Periodic {

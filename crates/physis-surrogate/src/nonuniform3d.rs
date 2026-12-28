@@ -28,6 +28,53 @@ use crate::train::TrainingReport;
 /// Largest mode difference retained in one row of the operator.
 pub const COUPLING_RADIUS_3D: usize = 1;
 
+/// Why training a [`NonUniformOperator3D`] failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NonUniformTrainError {
+    /// Training needs at least one sample.
+    EmptySamples,
+    /// The ridge parameter was not finite and strictly positive.
+    InvalidRidge(f64),
+    /// Cholesky factorisation hit a zero, negative, or non-finite pivot.
+    NonPositivePivot {
+        /// Canonical output row index being solved.
+        row: usize,
+        /// Diagonal pivot index inside the row's normal equations.
+        index: usize,
+        /// Pivot value encountered.
+        pivot: f64,
+    },
+    /// The solved row weights contained a non-finite value.
+    NonFiniteWeights {
+        /// Canonical output row index being solved.
+        row: usize,
+    },
+}
+
+impl std::fmt::Display for NonUniformTrainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NonUniformTrainError::EmptySamples => {
+                write!(f, "training needs at least one sample")
+            }
+            NonUniformTrainError::InvalidRidge(ridge) => {
+                write!(f, "ridge parameter {ridge} must be finite and positive")
+            }
+            NonUniformTrainError::NonPositivePivot { row, index, pivot } => {
+                write!(
+                    f,
+                    "Cholesky factorisation failed for row {row} at pivot {index} ({pivot})"
+                )
+            }
+            NonUniformTrainError::NonFiniteWeights { row } => {
+                write!(f, "solved weights for row {row} contain a non-finite value")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NonUniformTrainError {}
+
 /// Ridge-regularised least-squares settings for the non-uniform operator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NonUniformTrainConfig {
@@ -93,7 +140,18 @@ impl NonUniformOperator3D {
             regime.matches(&basis),
             "regime and 3D Fourier basis disagree on the lattice"
         );
-        let grid = Grid3D::cube(1.0, basis.nx()).expect("valid operator lattice");
+        let grid = Grid3D::new(
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            basis.nx(),
+            basis.ny(),
+            basis.nz(),
+        )
+        .expect("valid operator lattice");
         let max_speed = velocity.face_velocity(&grid).max_speed();
         regime.check_speed(max_speed)?;
         let rows = (0..basis.independent_count())
@@ -251,12 +309,37 @@ fn canonical_spectrum(basis: &FourierBasis3D, field: &Field3D) -> Vec<Complex> {
 
 /// Trains `operator` on `samples` by solving one ridge-regularised least-squares
 /// problem per output mode.
+///
+/// # Panics
+///
+/// Panics if [`try_train_nonuniform_3d`] returns an error.
 pub fn train_nonuniform_3d(
     operator: &mut NonUniformOperator3D,
     samples: &[Sample3D],
     config: &NonUniformTrainConfig,
 ) -> TrainingReport {
-    assert!(!samples.is_empty(), "training needs at least one sample");
+    try_train_nonuniform_3d(operator, samples, config).expect("non-uniform 3D training failed")
+}
+
+/// Fallible version of [`train_nonuniform_3d`] that rejects invalid ridge
+/// values, empty sample sets, and singular or non-finite normal equations.
+///
+/// # Errors
+///
+/// Returns [`NonUniformTrainError`] without mutating the operator when
+/// validation fails or a row's Cholesky factorisation hits a non-positive or
+/// non-finite pivot.
+pub fn try_train_nonuniform_3d(
+    operator: &mut NonUniformOperator3D,
+    samples: &[Sample3D],
+    config: &NonUniformTrainConfig,
+) -> Result<TrainingReport, NonUniformTrainError> {
+    if samples.is_empty() {
+        return Err(NonUniformTrainError::EmptySamples);
+    }
+    if !(config.ridge.is_finite() && config.ridge > 0.0) {
+        return Err(NonUniformTrainError::InvalidRidge(config.ridge));
+    }
     let initial_loss = operator.loss(samples);
     let inputs: Vec<Vec<Complex>> = samples
         .iter()
@@ -266,7 +349,8 @@ pub fn train_nonuniform_3d(
         .iter()
         .map(|sample| canonical_spectrum(&operator.basis, &sample.output))
         .collect();
-    for row in operator.rows.iter_mut().skip(1) {
+    let mut solved_rows = Vec::with_capacity(operator.rows.len().saturating_sub(1));
+    for (row_offset, row) in operator.rows.iter().skip(1).enumerate() {
         let count = row.terms.len();
         let mut gram = vec![Complex::ZERO; count * count];
         let mut rhs = vec![Complex::ZERO; count];
@@ -291,23 +375,39 @@ pub fn train_nonuniform_3d(
         for index in 0..count {
             gram[index * count + index].re += config.ridge;
         }
-        let weights = solve_hermitian(&gram, &rhs, count);
+        let weights = solve_hermitian(row_offset + 1, &gram, &rhs, count)?;
+        if weights
+            .iter()
+            .any(|weight| !weight.re.is_finite() || !weight.im.is_finite())
+        {
+            return Err(NonUniformTrainError::NonFiniteWeights {
+                row: row_offset + 1,
+            });
+        }
+        solved_rows.push(weights);
+    }
+    for (row, weights) in operator.rows.iter_mut().skip(1).zip(solved_rows) {
         for (term, weight) in row.terms.iter_mut().zip(weights) {
             term.weight = weight;
         }
     }
     let final_loss = operator.loss(samples);
-    TrainingReport {
+    Ok(TrainingReport {
         iterations: 1,
         initial_loss,
         final_loss,
         loss_history: vec![initial_loss, final_loss],
         final_gradient_norm: 0.0,
-    }
+    })
 }
 
 /// Solves the Hermitian positive-definite system `gram * x = rhs` by Cholesky.
-fn solve_hermitian(gram: &[Complex], rhs: &[Complex], n: usize) -> Vec<Complex> {
+fn solve_hermitian(
+    row: usize,
+    gram: &[Complex],
+    rhs: &[Complex],
+    n: usize,
+) -> Result<Vec<Complex>, NonUniformTrainError> {
     let mut lower = vec![Complex::ZERO; n * n];
     for i in 0..n {
         for j in 0..=i {
@@ -316,9 +416,32 @@ fn solve_hermitian(gram: &[Complex], rhs: &[Complex], n: usize) -> Vec<Complex> 
                 sum = sum - lower[i * n + k] * lower[j * n + k].conj();
             }
             if i == j {
-                lower[i * n + i] = Complex::new(sum.re.max(0.0).sqrt(), 0.0);
+                if !sum.re.is_finite() || sum.re <= 0.0 {
+                    return Err(NonUniformTrainError::NonPositivePivot {
+                        row,
+                        index: i,
+                        pivot: sum.re,
+                    });
+                }
+                let diag = sum.re.sqrt();
+                if !diag.is_finite() || diag == 0.0 {
+                    return Err(NonUniformTrainError::NonPositivePivot {
+                        row,
+                        index: i,
+                        pivot: sum.re,
+                    });
+                }
+                lower[i * n + i] = Complex::new(diag, 0.0);
             } else {
-                lower[i * n + j] = sum.scale(1.0 / lower[j * n + j].re);
+                let denom = lower[j * n + j].re;
+                if !denom.is_finite() || denom == 0.0 {
+                    return Err(NonUniformTrainError::NonPositivePivot {
+                        row,
+                        index: j,
+                        pivot: denom,
+                    });
+                }
+                lower[i * n + j] = sum.scale(1.0 / denom);
             }
         }
     }
@@ -328,7 +451,15 @@ fn solve_hermitian(gram: &[Complex], rhs: &[Complex], n: usize) -> Vec<Complex> 
         for k in 0..i {
             sum = sum - lower[i * n + k] * y[k];
         }
-        y[i] = sum.scale(1.0 / lower[i * n + i].re);
+        let denom = lower[i * n + i].re;
+        if !denom.is_finite() || denom == 0.0 {
+            return Err(NonUniformTrainError::NonPositivePivot {
+                row,
+                index: i,
+                pivot: denom,
+            });
+        }
+        y[i] = sum.scale(1.0 / denom);
     }
     let mut solution = vec![Complex::ZERO; n];
     for i in (0..n).rev() {
@@ -336,9 +467,17 @@ fn solve_hermitian(gram: &[Complex], rhs: &[Complex], n: usize) -> Vec<Complex> 
         for k in (i + 1)..n {
             sum = sum - lower[k * n + i].conj() * solution[k];
         }
-        solution[i] = sum.scale(1.0 / lower[i * n + i].re);
+        let denom = lower[i * n + i].re;
+        if !denom.is_finite() || denom == 0.0 {
+            return Err(NonUniformTrainError::NonPositivePivot {
+                row,
+                index: i,
+                pivot: denom,
+            });
+        }
+        solution[i] = sum.scale(1.0 / denom);
     }
-    solution
+    Ok(solution)
 }
 
 impl Surrogate3D for NonUniformOperator3D {

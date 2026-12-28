@@ -88,7 +88,7 @@ impl Bounds {
         let [low, high] = eigenvalues(tensor);
         let floor = self.harmonic * (1.0 - tolerance);
         let ceiling = self.arithmetic * (1.0 + tolerance);
-        if low < floor || high > ceiling {
+        if !low.is_finite() || !high.is_finite() || low < floor || high > ceiling {
             return Err(BoundsViolation {
                 harmonic: self.harmonic,
                 arithmetic: self.arithmetic,

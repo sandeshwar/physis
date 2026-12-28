@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::key3d::{Cell3, Key3};
+use crate::key3d::{Cell3, Key3, MAX_COORD};
 use crate::space::TILE_SIDE;
 
 /// Cells per brick side at level 0 in 3D.
@@ -29,6 +29,8 @@ pub enum SpaceError3 {
     LevelOutOfRange { level: u8, levels: u8 },
     /// The cell lies outside the addressable (non-negative) domain.
     CellOutOfRange { cell: Cell3 },
+    /// The tile coordinate exceeds [`MAX_COORD`].
+    TileOutOfRange { tile: [u32; 3] },
     /// The new brick intersects a brick that is already allocated.
     TileOverlap { existing: Key3 },
 }
@@ -45,8 +47,13 @@ impl fmt::Display for SpaceError3 {
             }
             Self::CellOutOfRange { cell } => write!(
                 f,
-                "cell ({}, {}, {}) is outside the non-negative domain",
+                "cell ({}, {}, {}) is outside the addressable domain",
                 cell.x, cell.y, cell.z
+            ),
+            Self::TileOutOfRange { tile } => write!(
+                f,
+                "tile ({}, {}, {}) exceeds MAX_COORD ({MAX_COORD})",
+                tile[0], tile[1], tile[2]
             ),
             Self::TileOverlap { existing } => {
                 write!(f, "brick overlaps allocated brick {existing:?}")
@@ -231,6 +238,9 @@ impl Space3 {
             u32::try_from(cell.y / side).map_err(|_| SpaceError3::CellOutOfRange { cell })?,
             u32::try_from(cell.z / side).map_err(|_| SpaceError3::CellOutOfRange { cell })?,
         ];
+        if tile.iter().any(|&coord| coord > MAX_COORD) {
+            return Err(SpaceError3::CellOutOfRange { cell });
+        }
         Ok(Key3::new(level, tile))
     }
 
@@ -250,6 +260,9 @@ impl Space3 {
     /// Allocates (or reuses) the zeroed brick at `tile` coordinates on `level`.
     pub fn alloc(&mut self, level: u8, tile: [u32; 3]) -> Result<Key3, SpaceError3> {
         let side = self.side(level)?;
+        if tile.iter().any(|&coord| coord > MAX_COORD) {
+            return Err(SpaceError3::TileOutOfRange { tile });
+        }
         let key = Key3::new(level, tile);
         if self.tiles.contains_key(&key) {
             return Ok(key);
@@ -338,6 +351,9 @@ impl Space3 {
                 u32::try_from(cell.y / side).ok()?,
                 u32::try_from(cell.z / side).ok()?,
             ];
+            if tile.iter().any(|&coord| coord > MAX_COORD) {
+                return None;
+            }
             let key = Key3::new(level, tile);
             if self.tiles.contains_key(&key) {
                 return Some((
@@ -439,6 +455,9 @@ impl Space3 {
             else {
                 continue;
             };
+            if tx > MAX_COORD || ty > MAX_COORD || tz > MAX_COORD {
+                continue;
+            }
             let neighbour = Key3::new(key.level(), [tx, ty, tz]);
             if self.tiles.contains_key(&neighbour) {
                 out.push(neighbour);

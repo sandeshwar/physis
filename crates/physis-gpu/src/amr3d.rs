@@ -125,6 +125,7 @@ impl<'a> DsAmrTransport3D<'a> {
         }
         let mut used_level = 0u8;
         let mut base_extent = [0u32; 3];
+        let mut boxes: Vec<([u32; 3], [u32; 3])> = Vec::with_capacity(bricks.len());
         for (index, brick) in bricks.iter().enumerate() {
             if brick.values.len() != BRICK_CELLS {
                 return Err(GpuError::InvalidConfig(format!(
@@ -138,10 +139,45 @@ impl<'a> DsAmrTransport3D<'a> {
                     brick.level
                 )));
             }
+            let refine = 1u32 << brick.level;
+            if !(BRICK_SIDE as u32).is_multiple_of(refine) {
+                return Err(GpuError::InvalidConfig(format!(
+                    "brick {index} at level {} is not aligned to base cells",
+                    brick.level
+                )));
+            }
+            let cell_span = BRICK_SIDE as u32 / refine;
+            let mut lo = [0u32; 3];
+            let mut hi = [0u32; 3];
             used_level = used_level.max(brick.level);
             for (axis, extent) in base_extent.iter_mut().enumerate() {
-                let end = ((brick.tile[axis] + 1) * BRICK_SIDE as u32) >> brick.level;
+                let start = brick.tile[axis].checked_mul(cell_span).ok_or_else(|| {
+                    GpuError::LimitExceeded("brick extent overflows u32".to_owned())
+                })?;
+                let end = brick.tile[axis]
+                    .checked_add(1)
+                    .and_then(|t| t.checked_mul(cell_span))
+                    .ok_or_else(|| {
+                        GpuError::LimitExceeded("brick extent overflows u32".to_owned())
+                    })?;
+                lo[axis] = start;
+                hi[axis] = end;
                 *extent = (*extent).max(end);
+            }
+            boxes.push((lo, hi));
+        }
+        boxes.sort_unstable_by_key(|(lo, _)| lo[0]);
+        for (i, &(lo_a, hi_a)) in boxes.iter().enumerate() {
+            for &(lo_b, hi_b) in &boxes[i + 1..] {
+                if lo_b[0] >= hi_a[0] {
+                    break;
+                }
+                if lo_a[1] < hi_b[1] && lo_b[1] < hi_a[1] && lo_a[2] < hi_b[2] && lo_b[2] < hi_a[2]
+                {
+                    return Err(GpuError::InvalidConfig(
+                        "adaptive brick patch contains overlapping bricks".to_owned(),
+                    ));
+                }
             }
         }
         if base_extent.contains(&0) {
@@ -160,20 +196,28 @@ impl<'a> DsAmrTransport3D<'a> {
         let mut total_cells = 0u32;
         for level in 0..=used_level {
             let scale = 1u32 << level;
-            let dims = [
-                base_extent[0] * scale,
-                base_extent[1] * scale,
-                base_extent[2] * scale,
-            ];
+            let dx = base_extent[0]
+                .checked_mul(scale)
+                .ok_or_else(|| GpuError::LimitExceeded("dense level views overflow".to_owned()))?;
+            let dy = base_extent[1]
+                .checked_mul(scale)
+                .ok_or_else(|| GpuError::LimitExceeded("dense level views overflow".to_owned()))?;
+            let dz = base_extent[2]
+                .checked_mul(scale)
+                .ok_or_else(|| GpuError::LimitExceeded("dense level views overflow".to_owned()))?;
+            let dense = dx
+                .checked_mul(dy)
+                .and_then(|v| v.checked_mul(dz))
+                .ok_or_else(|| GpuError::LimitExceeded("dense level views overflow".to_owned()))?;
             levels[level as usize] = LevelView {
-                dims,
+                dims: [dx, dy, dz],
                 offset: total_cells,
-                dense: dims[0] * dims[1] * dims[2],
+                dense,
                 occupied: 0,
                 cell_offset: 0,
             };
             total_cells = total_cells
-                .checked_add(dims[0] * dims[1] * dims[2])
+                .checked_add(dense)
                 .ok_or_else(|| GpuError::LimitExceeded("dense level views overflow".to_owned()))?;
         }
 
@@ -189,10 +233,38 @@ impl<'a> DsAmrTransport3D<'a> {
             for k in 0..BRICK_SIDE {
                 for j in 0..BRICK_SIDE {
                     for i in 0..BRICK_SIDE {
-                        let gx = brick.tile[0] * BRICK_SIDE as u32 + i as u32;
-                        let gy = brick.tile[1] * BRICK_SIDE as u32 + j as u32;
-                        let gz = brick.tile[2] * BRICK_SIDE as u32 + k as u32;
-                        let slot = view.offset + (gz * view.dims[1] + gy) * view.dims[0] + gx;
+                        let gx = brick.tile[0]
+                            .checked_mul(BRICK_SIDE as u32)
+                            .and_then(|v| v.checked_add(i as u32))
+                            .ok_or_else(|| {
+                                GpuError::LimitExceeded("brick cell index overflows u32".to_owned())
+                            })?;
+                        let gy = brick.tile[1]
+                            .checked_mul(BRICK_SIDE as u32)
+                            .and_then(|v| v.checked_add(j as u32))
+                            .ok_or_else(|| {
+                                GpuError::LimitExceeded("brick cell index overflows u32".to_owned())
+                            })?;
+                        let gz = brick.tile[2]
+                            .checked_mul(BRICK_SIDE as u32)
+                            .and_then(|v| v.checked_add(k as u32))
+                            .ok_or_else(|| {
+                                GpuError::LimitExceeded("brick cell index overflows u32".to_owned())
+                            })?;
+                        let slot = gz
+                            .checked_mul(view.dims[1])
+                            .and_then(|v| v.checked_add(gy))
+                            .and_then(|v| v.checked_mul(view.dims[0]))
+                            .and_then(|v| v.checked_add(gx))
+                            .and_then(|v| v.checked_add(view.offset))
+                            .ok_or_else(|| {
+                                GpuError::LimitExceeded("brick cell slot overflows u32".to_owned())
+                            })?;
+                        if occupancy_host[slot as usize] != 0 {
+                            return Err(GpuError::InvalidConfig(
+                                "adaptive brick patch contains overlapping bricks".to_owned(),
+                            ));
+                        }
                         values_host[slot as usize] =
                             brick.values[(k * BRICK_SIDE + j) * BRICK_SIDE + i];
                         occupancy_host[slot as usize] = 1;
@@ -871,4 +943,27 @@ fn read_bytes(device: &Device, source: &wgpu::Buffer, byte_len: u64) -> Result<V
         device.queue().submit(Some(encoder.finish()));
     }
     map_buffer(device, &staging, byte_len.max(4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DRAIN_WGSL, STEP_WGSL};
+    use crate::float_float::WGSL as DS_WGSL;
+
+    #[test]
+    fn kernels_parse_and_validate() {
+        for (name, body) in [("step", STEP_WGSL), ("drain", DRAIN_WGSL)] {
+            let source = format!("{DS_WGSL}\n{body}");
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| {
+                panic!("amr3d {name} parses: {}", error.emit_to_string(&source))
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("amr3d {name} validates: {error}"));
+        }
+    }
 }

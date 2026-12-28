@@ -142,3 +142,46 @@ fn check_patch(device: &Device, mut cpu: Patch, velocity: [f64; 2], diffusivity:
         registers = gpu_registers;
     }
 }
+
+#[test]
+fn rejects_overlapping_and_overflowing_bricks() {
+    let Some((device, _guard)) = device_or_skip("rejects_overlapping_and_overflowing_bricks")
+    else {
+        return;
+    };
+    let zeros = vec![0.0_f64; 8 * 8];
+    let same_level = [
+        AmrBrick2D {
+            level: 0,
+            tile: [0, 0],
+            values: &zeros,
+        },
+        AmrBrick2D {
+            level: 0,
+            tile: [0, 0],
+            values: &zeros,
+        },
+    ];
+    assert!(DsAmrTransport2D::new(&device, 1, &same_level, &[]).is_err());
+
+    let mixed_level = [
+        AmrBrick2D {
+            level: 0,
+            tile: [0, 0],
+            values: &zeros,
+        },
+        AmrBrick2D {
+            level: 1,
+            tile: [1, 1],
+            values: &zeros,
+        },
+    ];
+    assert!(DsAmrTransport2D::new(&device, 1, &mixed_level, &[]).is_err());
+
+    let overflow = [AmrBrick2D {
+        level: 0,
+        tile: [u32::MAX, 0],
+        values: &zeros,
+    }];
+    assert!(DsAmrTransport2D::new(&device, 0, &overflow, &[]).is_err());
+}

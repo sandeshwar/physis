@@ -260,7 +260,7 @@ impl SpatialGrid {
         }
     }
 
-    /// Largest step stable for the explicit continuum flux, `h² / (2·max D)`.
+    /// Largest step stable for the explicit continuum flux, `h² / (4·max D)`.
     #[must_use]
     pub fn max_stable_dt(&self) -> f64 {
         let values = match &self.diffusivity {
@@ -269,7 +269,7 @@ impl SpatialGrid {
         };
         let max = values.iter().copied().fold(0.0_f64, f64::max);
         if max > 0.0 {
-            self.spacing * self.spacing / (2.0 * max)
+            self.spacing * self.spacing / (4.0 * max)
         } else {
             f64::INFINITY
         }
@@ -995,6 +995,16 @@ impl SpatialSsa {
         self.integrated = 0.0;
     }
 
+    fn continuum_max_dt(&self) -> f64 {
+        let diff_dt = self.grid.max_stable_dt();
+        let wall_dt = self.wall_max_dt();
+        if diff_dt.is_finite() && wall_dt.is_finite() {
+            1.0 / (1.0 / diff_dt + 1.0 / wall_dt)
+        } else {
+            diff_dt.min(wall_dt)
+        }
+    }
+
     /// Advances one step of size `dt` and reports what happened.
     pub fn step(&mut self, dt: f64) -> Result<SpatialStep, SpatialError> {
         if !(dt.is_finite() && dt > 0.0) {
@@ -1006,6 +1016,17 @@ impl SpatialSsa {
         let end = start + dt;
         if !end.is_finite() || end <= start {
             return Err(SpatialError::InvalidTime(dt));
+        }
+        let has_continuum = self
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(slot, state)| state.total > 0 && !self.stochastic[slot]);
+        if has_continuum {
+            let max_dt = self.continuum_max_dt();
+            if dt > max_dt {
+                return Err(SpatialError::CflViolated { dt, max_dt });
+            }
         }
         self.expand_frontier()?;
         let region_flips = if self.threshold.is_some() {
@@ -1035,7 +1056,7 @@ impl SpatialSsa {
         }
 
         if continuum_cells > 0 {
-            let max_dt = self.grid.max_stable_dt().min(self.wall_max_dt());
+            let max_dt = self.continuum_max_dt();
             if dt > max_dt {
                 return Err(SpatialError::CflViolated { dt, max_dt });
             }
@@ -1096,6 +1117,10 @@ impl SpatialSsa {
                 let wall = offset - (reactions + 4 * species);
                 let kind = wall % species;
                 let inward = wall < species;
+                if self.propensities[channel] <= 0.0 || !self.propensities[channel].is_finite() {
+                    continue;
+                }
+                self.flush_slot(slot, next);
                 let state = &mut self.slots[slot];
                 if inward {
                     state.counts[kind] += 1;
@@ -1247,9 +1272,10 @@ impl SpatialSsa {
         self.tree = Fenwick::from_slice(&values);
         self.propensities = values;
         self.scratch = scratch;
-        self.reaction_residual = vec![0.0; slots * self.net.reactions().len()];
-        self.edge_residual = vec![0.0; slots * 4 * species];
-        self.wall_residual = vec![0.0; slots * species];
+        self.reaction_residual
+            .resize(slots * self.net.reactions().len(), 0.0);
+        self.edge_residual.resize(slots * 4 * species, 0.0);
+        self.wall_residual.resize(slots * species, 0.0);
         Ok(())
     }
 
@@ -1762,5 +1788,24 @@ mod tests {
             (a - analytic).abs() / analytic < 0.01,
             "continuum A={a} analytic={analytic}"
         );
+    }
+
+    #[test]
+    fn cfl_uses_2d_bound_and_sync_preserves_residuals() {
+        let net = ReactionNetwork::new(["A"]).unwrap();
+        let grid = SpatialGrid::uniform(4, 4, 1.0, 1.0, 2.0).unwrap();
+        assert!((grid.max_stable_dt() - 1.0 / 8.0).abs() < 1e-15);
+
+        let mut solver = SpatialSsa::with_threshold(net, grid, 1, 1).unwrap();
+        solver.seed(Cell::new(0, 0), &[10]).unwrap();
+        let slot = solver.index[&Cell::new(0, 0)];
+        let edge_idx = slot * 4;
+        solver.edge_residual[edge_idx] = 0.75;
+        solver.wall_residual[slot] = 0.25;
+        // Allocating a new cell calls sync(), which must retain existing residuals.
+        solver.ensure_slot(Cell::new(3, 3)).unwrap();
+        solver.sync().unwrap();
+        assert_eq!(solver.edge_residual[edge_idx], 0.75);
+        assert_eq!(solver.wall_residual[slot], 0.25);
     }
 }

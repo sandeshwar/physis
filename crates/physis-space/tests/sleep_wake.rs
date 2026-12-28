@@ -171,3 +171,93 @@ fn a_flux_below_the_wake_threshold_cannot_drain_an_awake_tile() {
     assert!(schedule.is_asleep(Key::new(0, [1, 0])));
     assert!(report.mass_drift() < 1e-14, "{report:?}");
 }
+
+#[test]
+fn mid_interval_woken_brick_refreshes_fluxes_and_accounts_work() {
+    let mut woken_space = Space::new(2).unwrap();
+    woken_space.alloc_rect(0, [0, 0], [1, 0]).unwrap();
+    // Keep brick 0 awake with a pulse well left of the boundary so brick 1 sleeps.
+    woken_space.set(Cell::new(2, 3), 1.0);
+    let cfg = ScheduleConfig {
+        dt: 0.25,
+        fine_activity: 0.5,
+        sleep_activity: 1e-9,
+        sleep_after: 1,
+        wake_flux: 0.0,
+    };
+    let mut schedule = Schedule::with_buckets(cfg, 4);
+    run(
+        &mut woken_space,
+        &mut schedule,
+        &Advection::new([0.0, 0.0], 1.0),
+        1,
+    );
+    assert!(schedule.is_asleep(Key::new(0, [1, 0])));
+    assert!(!schedule.is_asleep(Key::new(0, [0, 0])));
+
+    // Put mass at (6, 3) (one cell left of the shared face) so brick 1 wakes
+    // mid-interval on substep 1 (not substep 0) and must advect past its entry
+    // cell (x = 8) inside that same 8-substep interval.
+    woken_space.set(Cell::new(6, 3), 1.0);
+    let report = run(
+        &mut woken_space,
+        &mut schedule,
+        &Advection::new([1.0, 0.0], 1.0),
+        1,
+    );
+    assert!(!schedule.is_asleep(Key::new(0, [1, 0])));
+    let past_entry = woken_space.get(Cell::new(9, 3)).unwrap();
+    assert!(
+        past_entry > 1e-6,
+        "woken brick froze interior fluxes: cell (9, 3) = {past_entry}"
+    );
+    assert!(
+        report.stats.total_tile_steps() <= report.stats.all_finest_tile_steps,
+        "actual steps {} exceeded all_finest {}",
+        report.stats.total_tile_steps(),
+        report.stats.all_finest_tile_steps
+    );
+    assert!(report.mass_drift() < 1e-12, "drift {}", report.mass_drift());
+}
+
+#[test]
+#[should_panic(expected = "cell size dx must be finite and positive")]
+fn step_interval_rejects_non_positive_dx() {
+    let mut space = Space::new(1).unwrap();
+    space.alloc(0, [0, 0]).unwrap();
+    let mut schedule = Schedule::new(config());
+    let _ = physis_space::advect::step_interval(
+        &mut space,
+        &mut schedule,
+        &Advection::new([1.0, 0.0], 0.0),
+    );
+}
+
+#[test]
+#[should_panic(expected = "advection velocity must be finite")]
+fn step_interval_rejects_nan_velocity() {
+    let mut space = Space::new(1).unwrap();
+    space.alloc(0, [0, 0]).unwrap();
+    let mut schedule = Schedule::new(config());
+    let _ = physis_space::advect::step_interval(
+        &mut space,
+        &mut schedule,
+        &Advection::new([f64::NAN, 0.0], 1.0),
+    );
+}
+
+#[test]
+#[should_panic(expected = "time step dt must be finite and non-negative")]
+fn step_interval_rejects_negative_dt() {
+    let mut space = Space::new(1).unwrap();
+    space.alloc(0, [0, 0]).unwrap();
+    let mut schedule = Schedule::new(ScheduleConfig {
+        dt: -0.1,
+        ..config()
+    });
+    let _ = physis_space::advect::step_interval(
+        &mut space,
+        &mut schedule,
+        &Advection::new([1.0, 0.0], 1.0),
+    );
+}

@@ -225,6 +225,7 @@ impl PartialEq for Field {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.ty == other.ty
+            && self.frame == other.frame
             && self.over == other.over
             && self.init == other.init
     }

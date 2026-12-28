@@ -417,9 +417,9 @@ fn run_file_returns_the_cli_json() {
         "\"energy_drift_relative\": 0.0,",
         "\"sphere_mean_temperature\": 598.9964179535083,",
         "\"water_mean_temperature\": 293.1517366517634,",
-        "\"max_velocity\": 0.0019750133915201347,",
-        "\"mean_upward_velocity_above_sphere\": 0.00015408439202784852,",
-        "\"max_divergence\": 6.29502858531545e-15,",
+        "\"max_velocity\": 0.0019750133915201174,",
+        "\"mean_upward_velocity_above_sphere\": 0.00015408439202782337,",
+        "\"max_divergence\": 1.7252231544404029e-15,",
         "\"plume_cells\": 48,",
         "\"body_net_force\": [0.0, 0.0],",
         "\"body_traction\": null,",
@@ -576,7 +576,7 @@ fn python_demo_prints_drift_numbers() {
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("max velocity: 0.0019750133915201347 m/s"),
+        stdout.contains("max velocity: 0.0019750133915201174 m/s"),
         "stdout: {stdout}"
     );
     assert!(stdout.contains("plume cells: 48"), "stdout: {stdout}");

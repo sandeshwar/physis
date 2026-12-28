@@ -94,8 +94,8 @@ momentum law.
 <!-- json-report-keys: thermal -->
 | Field | Units | When | Meaning |
 | --- | --- | --- | --- |
-| `mass_drift` | K·m² | always | Drift of the scalar volume integral `∫ T dA`; the 2D grid is per unit depth. |
-| `mass_drift_relative` | 1 | always | `mass_drift` relative to the initial integral (or the net boundary amount, whichever is larger). |
+| `mass_drift` | kg | always | Drift of the constant material mass; thermal transport moves no mass, so this path reports `0.0`. |
+| `mass_drift_relative` | 1 | always | `mass_drift` relative to the initial material mass (`0.0`). |
 | `energy_drift` | J/m | always | Drift of the capacity-weighted thermal energy per unit depth. |
 | `energy_drift_relative` | 1 | always | `energy_drift` relative to the initial energy (or the net boundary amount, whichever is larger). |
 | `sphere_mean_temperature` | K | always | Mean temperature over the body region. |
@@ -112,8 +112,8 @@ flow and body figures.
 <!-- json-report-keys: flow -->
 | Field | Units | When | Meaning |
 | --- | --- | --- | --- |
-| `mass_drift` | K·m² | always | Drift of the scalar volume integral `∫ T dA`. |
-| `mass_drift_relative` | 1 | always | Relative scalar drift. |
+| `mass_drift` | kg | always | Drift of the constant material mass; thermal transport moves no mass, so this path reports `0.0`. |
+| `mass_drift_relative` | 1 | always | Relative material-mass drift (`0.0`). |
 | `energy_drift` | J/m | always | Thermal energy drift per unit depth. |
 | `energy_drift_relative` | 1 | always | Relative energy drift. |
 | `sphere_mean_temperature` | K | always | Mean temperature over the body region. |
@@ -170,8 +170,8 @@ The 3D conduction-only path (`Config::Thermal3D`).
 <!-- json-report-keys: thermal3d -->
 | Field | Units | When | Meaning |
 | --- | --- | --- | --- |
-| `mass_drift` | K·m³ | always | Scalar volume integral drift; this path reports `0.0` because it does not track a scalar mass. |
-| `mass_drift_relative` | 1 | always | Relative scalar drift. |
+| `mass_drift` | kg | always | Drift of the constant material mass; this path reports `0.0`. |
+| `mass_drift_relative` | 1 | always | Relative material-mass drift (`0.0`). |
 | `energy_drift` | J | always | Thermal energy drift. |
 | `energy_drift_relative` | 1 | always | Relative energy drift. |
 | `sphere_mean_temperature` | K | always | Mean temperature over the body region. |
@@ -187,8 +187,8 @@ The 3D coupled incompressible-flow and thermal path (`Config::Flow3D`). Run
 <!-- json-report-keys: flow3d -->
 | Field | Units | When | Meaning |
 | --- | --- | --- | --- |
-| `mass_drift` | K·m³ | always | Scalar volume integral drift; this path reports `0.0`. |
-| `mass_drift_relative` | 1 | always | Relative scalar drift. |
+| `mass_drift` | kg | always | Drift of the constant material mass; this path reports `0.0`. |
+| `mass_drift_relative` | 1 | always | Relative material-mass drift (`0.0`). |
 | `energy_drift` | J | always | Thermal energy drift. |
 | `energy_drift_relative` | 1 | always | Relative energy drift. |
 | `sphere_mean_temperature` | K | always | Mean temperature over the body region. |
@@ -471,16 +471,25 @@ species declarations (for example `"O2_tissue"`).
 `--tiles`, `--amr`, `--upscale` and `--zoom-runtime` replace the per-kind
 report above with a mode-specific JSON object:
 
-- `--tiles` reports the common counters, drift fields
-  (`mass_drift`, `mass_drift_relative`, `temperature_integral_drift`,
-  `temperature_integral_drift_relative`, `energy_drift`,
-  `energy_drift_relative`), `grid`, a nested `tiling` object, and on the 2D GPU
-  path the `sphere_mean_temperature` and `water_mean_temperature` means.
+- `--tiles` reports `backend`, `steps`, `simulated_seconds`, `elapsed_seconds`,
+  drift fields (`mass_drift`, `mass_drift_relative`,
+  `temperature_integral_drift`, `temperature_integral_drift_relative`,
+  `energy_drift`, `energy_drift_relative`), `grid`, a nested `tiling` object,
+  and on the 2D GPU path the `sphere_mean_temperature` and
+  `water_mean_temperature` means. On the 3D GPU path (`tiled3d_gpu_to_json`),
+  it emits `thermal_integral_note`, `sphere_mean_temperature`,
+  `water_mean_temperature`, `grid` (`nx`, `ny`, `nz`, `dx`), and `tiling`
+  (`bricks`, `bricks_xyz`, `brick_extents`, `steps`, `dt`,
+  `dispatches_per_step`, `elapsed_seconds`, `note`); it does not emit
+  `max_courant` or sleeping/skipped-brick counters because every brick advances
+  together on the device.
 - `--amr` reports the common counters, the same drift fields, `grid` and a
   nested `amr` object.
 - `--upscale` reports `backend`, `grid`, `upscale_ratio`, `coarse_grid`,
   `cells_checked`, `bounds_check`, `l2_error_coarse`, `l2_error_zoomed`, a
-  nested `zoom` object and `elapsed_seconds`.
+  nested `zoom` object (with `threshold` set to `null` when no cells are zoomed,
+  plus `cells`, `rounds`, `steps`, `retired`, `converged` and
+  `flux_continuity`) and `elapsed_seconds`.
 - `--upscale --zoom-runtime` reports `backend`, `grid`, `upscale_ratio`,
   `coarse_grid`, a nested `zoom` object (with `threshold`, `dt`, `steps`,
   `rounds`, `created`, `retired`, `peak_live`, `patch_solves`, `energy_drift`

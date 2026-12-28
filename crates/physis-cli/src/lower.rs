@@ -908,10 +908,31 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     let fluid_material =
         build_material(&materials, &fluid_material_name, MaterialRole::Flow, None)?;
     let velocity = velocity_field(&fields, &domain.name)?;
+    let velocity_name = fields
+        .iter()
+        .find(|field| field.ty.name == "Vector")
+        .map(|field| field.name.as_str());
+    check_momentum_law(momentum_law, &fluid_material_name, velocity_name, "", &fields)?;
     let grid = choose_channel_grid(domain, &geometry, cells)?;
     let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &domain.name, None)?;
 
     let mut notes = solve_notes;
+    append_constitutive_notes(
+        &mut notes,
+        &materials,
+        &fluid_material_name,
+        "",
+        fluid_material.reference_temperature(),
+        None,
+    )?;
+    for field in &fields {
+        if field.ty.name == "Scalar" && !law_mentions_ident(momentum_law, &field.name) {
+            notes.push(format!(
+                "field `{}` is not used by the open channel momentum solve",
+                field.name
+            ));
+        }
+    }
     if let Some(clause) = &surrogate {
         notes.push(format!(
             "surrogate `{}`: the learned operator covers 32x32 Neumann conduction only; \
@@ -4958,6 +4979,30 @@ fn ident(expr: &Expr, expected: &str) -> bool {
     matches!(&expr.kind, ExprKind::Ident(name) if name == expected)
 }
 
+fn law_mentions_ident(law: &Law, target: &str) -> bool {
+    let mut found = false;
+    for stmt in &law.body {
+        visit_stmt(stmt, &mut |expr| {
+            if ident(expr, target) {
+                found = true;
+            }
+        });
+    }
+    found
+}
+
+fn constant_scalar(expr: &Expr) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse::<f64>().ok().filter(|v| v.is_finite()),
+        ExprKind::Quantity { value, .. } => constant_scalar(value),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => constant_scalar(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
 fn property_of(expr: &Expr, owner: &str, key: &str) -> bool {
     matches!(&expr.kind, ExprKind::Member { base, name } if name == key && (ident(base, owner)
         || matches!(&base.kind, ExprKind::Member {base: material, ..} if ident(material, owner))))
@@ -5126,24 +5171,48 @@ fn check_energy_law<'a>(
             "the thermal law must use the body's material",
         ));
     }
-    // Phase-aware laws may include local bindings and algebraic checks.
-    // Only the conservation equation supplies the heat flux.
-    let mut equations = law.body.iter().filter_map(|stmt| match stmt {
-        Stmt::Equation {
-            lhs,
-            rhs:
-                Expr {
-                    kind: ExprKind::Divergence(flux),
-                    ..
-                },
-            ..
-        } => Some((lhs, flux)),
-        _ => None,
-    });
-    let Some((lhs, flux)) = equations.next() else {
-        return Err(unsupported());
-    };
-    if equations.next().is_some() {
+    let mut local_bindings = std::collections::BTreeSet::new();
+    for stmt in &law.body {
+        if let Stmt::Let { name, .. } = stmt {
+            local_bindings.insert(name.as_str());
+        }
+    }
+    let mut conservation = None;
+    for stmt in &law.body {
+        match stmt {
+            Stmt::Let { .. } => {}
+            Stmt::Equation {
+                lhs,
+                rhs:
+                    Expr {
+                        kind: ExprKind::Divergence(flux),
+                        ..
+                    },
+                ..
+            } => {
+                if conservation.replace((lhs, flux)).is_some() {
+                    return Err(unsupported());
+                }
+            }
+            Stmt::Equation { lhs, rhs, .. } => {
+                let is_local_check = matches!(&lhs.kind, ExprKind::Ident(name) if local_bindings.contains(name.as_str()))
+                    && constant_scalar(rhs).is_some();
+                if !is_local_check {
+                    return Err(unsupported());
+                }
+            }
+            Stmt::Assign { op, value, .. } => {
+                let is_noop_delta = matches!(
+                    op,
+                    physis_syntax::ast::AssignOp::Add | physis_syntax::ast::AssignOp::Sub
+                ) && constant_scalar(value) == Some(0.0);
+                if !is_noop_delta {
+                    return Err(unsupported());
+                }
+            }
+        }
+    }
+    let Some((lhs, flux)) = conservation else {
         return Err(unsupported());
     };
     let property = |expr: &Expr, key: &str| property_of(expr, &material.name, key);

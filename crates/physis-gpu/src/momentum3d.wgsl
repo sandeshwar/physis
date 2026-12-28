@@ -336,38 +336,26 @@ fn is_body(i: i32, j: i32, k: i32) -> bool {
 
 fn mask_u(i: i32, j: i32, k: i32) -> bool {
     let nx = dims_nx();
-    var masked = false;
-    if (i > 0) {
-        masked = is_body(i - 1, j, k);
-    }
-    if (i < nx) {
-        masked = masked || is_body(i, j, k);
-    }
-    return masked;
+    let wrap_x = params.bounds_a.x == BC_PERIODIC && params.bounds_a.y == BC_PERIODIC;
+    let west = select(i > 0 && is_body(i - 1, j, k), is_body(nx - 1, j, k), i == 0 && wrap_x);
+    let east = select(i < nx && is_body(i, j, k), is_body(0, j, k), i == nx && wrap_x);
+    return west || east;
 }
 
 fn mask_v(i: i32, j: i32, k: i32) -> bool {
     let ny = dims_ny();
-    var masked = false;
-    if (j > 0) {
-        masked = is_body(i, j - 1, k);
-    }
-    if (j < ny) {
-        masked = masked || is_body(i, j, k);
-    }
-    return masked;
+    let wrap_y = params.bounds_a.z == BC_PERIODIC && params.bounds_a.w == BC_PERIODIC;
+    let south = select(j > 0 && is_body(i, j - 1, k), is_body(i, ny - 1, k), j == 0 && wrap_y);
+    let north = select(j < ny && is_body(i, j, k), is_body(i, 0, k), j == ny && wrap_y);
+    return south || north;
 }
 
 fn mask_w(i: i32, j: i32, k: i32) -> bool {
     let nz = dims_nz();
-    var masked = false;
-    if (k > 0) {
-        masked = is_body(i, j, k - 1);
-    }
-    if (k < nz) {
-        masked = masked || is_body(i, j, k);
-    }
-    return masked;
+    let wrap_z = params.bounds_b.x == BC_PERIODIC && params.bounds_b.y == BC_PERIODIC;
+    let back = select(k > 0 && is_body(i, j, k - 1), is_body(i, j, nz - 1), k == 0 && wrap_z);
+    let front = select(k < nz && is_body(i, j, k), is_body(i, j, 0), k == nz && wrap_z);
+    return back || front;
 }
 
 // Enforced `x` face velocity, applying `enforce_velocity_bounds` to the raw
@@ -487,7 +475,7 @@ fn u_at(i: i32, j: i32, k: i32) -> Ds {
         let bc = params.bounds_b.x;
         if (bc == BC_PERIODIC) {
             kk = wrap_index(k, nz);
-        } else if (bc == BC_NOSLIP) {
+        } else if (bc == BC_NOSLIP || bc == BC_INFLOW) {
             kk = 0;
             k_neg = true;
         } else {
@@ -500,6 +488,9 @@ fn u_at(i: i32, j: i32, k: i32) -> Ds {
         } else if (bc == BC_NOSLIP) {
             kk = nz - 1;
             k_lid = true;
+        } else if (bc == BC_INFLOW) {
+            kk = nz - 1;
+            k_neg = true;
         } else {
             kk = nz - 1;
         }
@@ -510,7 +501,7 @@ fn u_at(i: i32, j: i32, k: i32) -> Ds {
         let bc = params.bounds_a.z;
         if (bc == BC_PERIODIC) {
             jj = wrap_index(j, ny);
-        } else if (bc == BC_NOSLIP) {
+        } else if (bc == BC_NOSLIP || bc == BC_INFLOW) {
             jj = 0;
             j_neg = true;
         } else {
@@ -520,7 +511,7 @@ fn u_at(i: i32, j: i32, k: i32) -> Ds {
         let bc = params.bounds_a.w;
         if (bc == BC_PERIODIC) {
             jj = wrap_index(j, ny);
-        } else if (bc == BC_NOSLIP) {
+        } else if (bc == BC_NOSLIP || bc == BC_INFLOW) {
             jj = ny - 1;
             j_neg = true;
         } else {
@@ -582,7 +573,7 @@ fn v_at(i: i32, j: i32, k: i32) -> Ds {
         let bc = params.bounds_b.x;
         if (bc == BC_PERIODIC) {
             kk = wrap_index(k, nz);
-        } else if (bc == BC_NOSLIP) {
+        } else if (bc == BC_NOSLIP || bc == BC_INFLOW) {
             kk = 0;
             k_neg = true;
         } else {
@@ -595,6 +586,9 @@ fn v_at(i: i32, j: i32, k: i32) -> Ds {
         } else if (bc == BC_NOSLIP) {
             kk = nz - 1;
             k_lid = true;
+        } else if (bc == BC_INFLOW) {
+            kk = nz - 1;
+            k_neg = true;
         } else {
             kk = nz - 1;
         }
@@ -624,12 +618,18 @@ fn v_at(i: i32, j: i32, k: i32) -> Ds {
     }
     var base = Ds(0.0, 0.0);
     if (j < 0) {
-        if (params.bounds_a.z == BC_PERIODIC) {
+        let bc = params.bounds_a.z;
+        if (bc == BC_PERIODIC) {
             base = raw_v(ii, wrap_index(j, ny), kk);
+        } else if (bc == BC_INFLOW) {
+            base = to_ds(params.inflow_velocity);
         }
     } else if (j > ny) {
-        if (params.bounds_a.w == BC_PERIODIC) {
+        let bc = params.bounds_a.w;
+        if (bc == BC_PERIODIC) {
             base = raw_v(ii, wrap_index(j, ny), kk);
+        } else if (bc == BC_INFLOW) {
+            base = ds_neg(to_ds(params.inflow_velocity));
         }
     } else {
         base = v_base(ii, j, kk);
@@ -704,12 +704,18 @@ fn w_at(i: i32, j: i32, k: i32) -> Ds {
     }
     var base = Ds(0.0, 0.0);
     if (k < 0) {
-        if (params.bounds_b.x == BC_PERIODIC) {
+        let bc = params.bounds_b.x;
+        if (bc == BC_PERIODIC) {
             base = raw_w(ii, jj, wrap_index(k, nz));
+        } else if (bc == BC_INFLOW) {
+            base = to_ds(params.inflow_velocity);
         }
     } else if (k > nz) {
-        if (params.bounds_b.y == BC_PERIODIC) {
+        let bc = params.bounds_b.y;
+        if (bc == BC_PERIODIC) {
             base = raw_w(ii, jj, wrap_index(k, nz));
+        } else if (bc == BC_INFLOW) {
+            base = ds_neg(to_ds(params.inflow_velocity));
         }
     } else {
         base = w_base(ii, jj, k);

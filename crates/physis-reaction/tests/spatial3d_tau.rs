@@ -202,7 +202,7 @@ fn tau_limit_bounds_relative_change_and_diffusion_stability() {
     diffusive.seed(Cell3::new(0, 0, 0), &[1000, 0]).unwrap();
     let bound = diffusive.tau_limit(1.0).unwrap();
     assert!(bound > 0.0 && bound < reaction_bound);
-    assert!(bound <= 0.5, "explicit diffusion stability h²/(2D) = 0.5");
+    assert!(bound <= 1.0 / 6.0, "explicit 3D diffusion stability h²/(6D) = 1/6, got {bound}");
     assert!(diffusive.tau_limit(0.001).unwrap() <= 0.001);
 }
 

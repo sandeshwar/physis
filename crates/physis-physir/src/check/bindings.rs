@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use physis_core::{Base, Dimension, parse_unit};
+use physis_core::{Base, Dimension, Rational, parse_unit};
 use physis_syntax::Span;
 use physis_syntax::ast::{
     Argument, BinOp, Binding, Constitutive, Domain, Expr, ExprKind, Material, Reaction, Species,
@@ -439,7 +439,13 @@ fn check_rate_law(
         return;
     }
     let order = reaction_order(reaction);
-    let expected = rate_constant_dimension(order);
+    let Some(expected) = rate_constant_dimension(order) else {
+        diagnostics.push(rate_law_error(
+            reaction,
+            &format!("reaction order {order} is too large to compute a rate-constant dimension"),
+        ));
+        return;
+    };
     let expected_unit = rate_constant_unit(order);
     match expression_dimension_with(value, dimensions) {
         Ok(Some(found)) if found != expected => {
@@ -500,7 +506,13 @@ fn check_arrhenius(
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     let order = reaction_order(reaction);
-    let expected = rate_constant_dimension(order);
+    let Some(expected) = rate_constant_dimension(order) else {
+        diagnostics.push(rate_law_error(
+            reaction,
+            &format!("reaction order {order} is too large to compute a rate-constant dimension"),
+        ));
+        return;
+    };
     let expected_unit = rate_constant_unit(order);
     let energy = *parse_unit("J/mol")
         .expect("the activation-energy unit is valid")
@@ -603,7 +615,13 @@ fn check_mass_action(
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     let order = reaction_order(reaction);
-    let expected = rate_constant_dimension(order);
+    let Some(expected) = rate_constant_dimension(order) else {
+        diagnostics.push(rate_law_error(
+            reaction,
+            &format!("reaction order {order} is too large to compute a rate-constant dimension"),
+        ));
+        return;
+    };
     let expected_unit = rate_constant_unit(order);
     let mut has_k = false;
     for argument in args {
@@ -800,10 +818,16 @@ fn reaction_order(reaction: &Reaction) -> i64 {
         .max(1)
 }
 
-fn rate_constant_dimension(order: i64) -> Dimension {
-    *parse_unit(&rate_constant_unit(order))
-        .expect("generated rate-law units are valid")
-        .dimension()
+fn rate_constant_dimension(order: i64) -> Option<Dimension> {
+    let per_second = Dimension::dimensionless().div(&Dimension::base(Base::Time))?;
+    if order <= 1 {
+        return Some(per_second);
+    }
+    let volume_per_mole = Dimension::base(Base::Length)
+        .pow(Rational::integer(3))?
+        .div(&Dimension::base(Base::Amount))?;
+    let factor = volume_per_mole.pow(Rational::integer(order.checked_sub(1)?))?;
+    factor.mul(&per_second)
 }
 
 fn rate_constant_unit(order: i64) -> String {

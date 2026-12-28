@@ -502,6 +502,7 @@ struct Pipelines3D {
     gauge_finalize: wgpu::ComputePipeline,
     gauge_subtract: wgpu::ComputePipeline,
     smooth_x: wgpu::ComputePipeline,
+    smooth_commit: wgpu::ComputePipeline,
     restrict_residual: wgpu::ComputePipeline,
     prolongate_add: wgpu::ComputePipeline,
     clear_x: wgpu::ComputePipeline,
@@ -720,6 +721,7 @@ impl<'a> PressureProjection3D<'a> {
             gauge_finalize: pipeline("gauge_finalize"),
             gauge_subtract: pipeline("gauge_subtract"),
             smooth_x: pipeline("smooth_x"),
+            smooth_commit: pipeline("smooth_commit"),
             restrict_residual: pipeline("restrict_residual"),
             prolongate_add: pipeline("prolongate_add"),
             clear_x: pipeline("clear_x"),
@@ -1012,6 +1014,18 @@ impl<'a> PressureProjection3D<'a> {
                 rhs.len()
             )));
         }
+        if self.fluid_count == 0 {
+            return Ok(PressureSolution3D {
+                pressure: vec![0.0; self.cells],
+                iterations: 0,
+                residual: 0.0,
+                host_syncs: 0,
+                convergence: vec![ConvergenceSample {
+                    iterations: 0,
+                    residual: 0.0,
+                }],
+            });
+        }
         self.write_params(1.0);
         self.device
             .queue()
@@ -1132,6 +1146,34 @@ impl<'a> PressureProjection3D<'a> {
         let mut vy = velocity_y.to_vec();
         let mut vz = velocity_z.to_vec();
         self.enforce_velocity_bounds(&mut vx, &mut vy, &mut vz);
+
+        if self.fluid_count == 0 {
+            let zero = vec![0.0; self.cells];
+            self.device
+                .queue()
+                .write_buffer(self.buffers.velocity.x_buffer(), 0, &interleave(&vx));
+            self.device
+                .queue()
+                .write_buffer(self.buffers.velocity.y_buffer(), 0, &interleave(&vy));
+            self.device
+                .queue()
+                .write_buffer(self.buffers.velocity.z_buffer(), 0, &interleave(&vz));
+            self.device
+                .queue()
+                .write_buffer(&self.buffers.x, 0, &interleave(&zero));
+            self.device
+                .queue()
+                .write_buffer(&self.buffers.xc, 0, &interleave(&zero));
+            return Ok(CgOutcome {
+                iterations: 0,
+                residual: 0.0,
+                host_syncs: 0,
+                convergence: vec![ConvergenceSample {
+                    iterations: 0,
+                    residual: 0.0,
+                }],
+            });
+        }
 
         self.write_params(dt);
         self.device
@@ -1493,6 +1535,7 @@ impl<'a> PressureProjection3D<'a> {
         let groups = self.level_groups(level);
         for _ in 0..V_SMOOTH_SWEEPS {
             self.pass_level(encoder, &self.pipelines.smooth_x, level, groups);
+            self.pass_level(encoder, &self.pipelines.smooth_commit, level, groups);
         }
         let coarse_groups = self.level_groups(level + 1);
         self.pass_level(
@@ -1506,6 +1549,7 @@ impl<'a> PressureProjection3D<'a> {
         self.pass_level(encoder, &self.pipelines.prolongate_add, level, groups);
         for _ in 0..V_SMOOTH_SWEEPS {
             self.pass_level(encoder, &self.pipelines.smooth_x, level, groups);
+            self.pass_level(encoder, &self.pipelines.smooth_commit, level, groups);
         }
     }
 
@@ -1664,6 +1708,10 @@ impl<'a> PressureProjection3D<'a> {
                     let restart = self.submit_and_read(encoder, &mut syncs)?;
                     since_restart = 0;
                     if restart.done {
+                        convergence.push(ConvergenceSample {
+                            iterations,
+                            residual: restart.residual,
+                        });
                         break;
                     }
                 }

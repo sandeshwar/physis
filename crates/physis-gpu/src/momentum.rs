@@ -334,8 +334,25 @@ impl<'a> MomentumPredictor<'a> {
     /// # Errors
     ///
     /// Rejects an invalid config or a grid too large for the adapter's limits.
+    // All momentum entry points share the same bind group layout.
+    const STORAGE_BUFFERS: u32 = 16;
+
+    /// Checks the storage buffer binding limit before compiling the 2D momentum predictor.
+    pub fn check_limits(device: &Device) -> Result<(), GpuError> {
+        let available = device
+            .wgpu_device()
+            .limits()
+            .max_storage_buffers_per_shader_stage;
+        Self::check_storage_buffers(available)
+    }
+
+    fn check_storage_buffers(available: u32) -> Result<(), GpuError> {
+        crate::support::check_storage_buffers("2D momentum", Self::STORAGE_BUFFERS, available)
+    }
+
     pub fn new(device: &'a Device, grid: Grid, config: &MomentumConfig) -> Result<Self, GpuError> {
         validate_config(config)?;
+        Self::check_limits(device)?;
         if grid.width() < 2 || grid.height() < 2 {
             return Err(GpuError::InvalidConfig(
                 "momentum prediction needs at least a 2x2 grid".to_owned(),
@@ -853,5 +870,11 @@ mod tests {
                 error.emit_to_string(&source)
             ),
         }
+    }
+
+    #[test]
+    fn storage_buffer_limit_check() {
+        assert!(super::MomentumPredictor::check_storage_buffers(15).is_err());
+        super::MomentumPredictor::check_storage_buffers(16).unwrap();
     }
 }

@@ -94,8 +94,8 @@ fn to_ds(value: vec2<f32>) -> Ds {
 fn ds_div(a: Ds, b: Ds, one: f32) -> Ds {
     let q0 = a.hi / b.hi;
     let residual = ds_sub(a, ds_mul_f32(b, q0), one);
-    let q1 = residual.hi / b.hi;
-    let pair = ds_quick_two_sum(q0, q1, one);
+    let q1 = (residual.hi + residual.lo) / b.hi;
+    let pair = ds_two_sum(q0, q1, one);
     return Ds(pair.x, pair.y);
 }
 

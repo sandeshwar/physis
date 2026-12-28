@@ -543,6 +543,12 @@ fn relative(drift: f64, initial: f64) -> f64 {
 fn flux_residuals(patch: &Patch, config: &AmrConfig) -> BTreeMap<Key, f64> {
     let side = BRICK_SIDE;
     let padded = side + 2;
+    let extent = patch.base_extent();
+    if extent[0] <= 0 || extent[1] <= 0 {
+        return BTreeMap::new();
+    }
+    let extent_x = extent[0] as f64;
+    let extent_y = extent[1] as f64;
     let view = CellView::of(patch);
     let mut out = BTreeMap::new();
     for (key, _) in patch.bricks() {
@@ -564,10 +570,12 @@ fn flux_residuals(patch: &Patch, config: &AmrConfig) -> BTreeMap<Key, f64> {
             continue;
         };
         let mut state = Scalar2D::cell(grid.clone());
+        let max_x = (extent_x - 0.5 * h).max(0.5 * h);
+        let max_y = (extent_y - 0.5 * h).max(0.5 * h);
         for py in 0..padded {
             for px in 0..padded {
-                let x = (base_x + px as i64 - 1) as f64 * h + 0.5 * h;
-                let y = (base_y + py as i64 - 1) as f64 * h + 0.5 * h;
+                let x = ((base_x + px as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_x);
+                let y = ((base_y + py as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_y);
                 state.set_value(px, py, view.sample(x, y));
             }
         }
@@ -637,5 +645,30 @@ impl CellView {
             }
         }
         0.0
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    #[test]
+    fn flux_residual_is_zero_on_constant_field() {
+        let cfg = AmrConfig {
+            bricks: [2, 2],
+            indicator: Indicator::FluxResidual,
+            velocity: [1.0, -0.5],
+            diffusivity: 0.1,
+            ..AmrConfig::default()
+        };
+        let domain = AmrDomain::adaptive(cfg, |_, _| 5.0).unwrap();
+        let indicators = domain.indicators();
+        assert!(!indicators.is_empty());
+        for (key, value) in indicators {
+            assert!(
+                value.abs() < 1.0e-12,
+                "brick {key:?} had spurious residual {value:e}"
+            );
+        }
     }
 }

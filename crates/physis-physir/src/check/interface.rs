@@ -9,13 +9,13 @@ use physis_syntax::ast::{
 };
 use std::collections::BTreeSet;
 
-use crate::calculus::{Form, Scope, Statics, Term};
+use crate::calculus::{Form, Scope, Statics, Term, check_forms, check_frames};
 use crate::check::balance::{check_assignment, check_domain_set, classify_translation};
 use crate::check::bindings::si_magnitude;
 use crate::check::conservation::{ConservedFlux, conserved_fluxes, term_symbols};
 use crate::check::world::{
     World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
-    restricted_variables, statics_from_type_ref,
+    restricted_variables, statics_from_type_ref, value_references,
 };
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -42,20 +42,55 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
         match stmt {
             Stmt::Let {
                 name, ty, value, ..
-            } => {
-                if let Ok(term) = scope.translate(value) {
+            } => match scope.translate(value) {
+                Ok(term) => {
                     if let Some(ty) = ty {
                         check_couple_annotation(&couple.name, name, ty, &term, &mut diagnostics);
                     }
+                    for found in check_frames(&term) {
+                        diagnostics.push(error(
+                            &couple.name,
+                            DiagnosticKind::FrameViolation {
+                                detail: found.message,
+                            },
+                            "frame error in a `let` binding",
+                        ));
+                    }
+                    for found in check_forms(&term) {
+                        diagnostics.push(error(
+                            &couple.name,
+                            DiagnosticKind::TopologicalForm {
+                                detail: found.message,
+                            },
+                            "inconsistent operator form in a `let` binding",
+                        ));
+                    }
                     scope.define_local(name.clone(), term.statics());
                 }
-            }
+                Err(found) => diagnostics.push(classify_translation(&couple.name, found)),
+            },
             Stmt::Equation { lhs, rhs, .. } => {
                 for base in restricted_variables([lhs, rhs]) {
                     check_boundary_variable(&scope, &couple.name, base, &mut diagnostics);
                 }
                 let left = scope.translate(lhs);
                 let right = scope.translate(rhs);
+                // Per ADR 0005 §5, opaque `flux(...)` interface equations leave
+                // `flux(...)` calls and undeclared parameters (e.g. `permeability`
+                // in `capillary_o2.phys`) to later stages; still report all other
+                // translation errors and non-flux equation errors.
+                let opaque_flux = contains_flux_call(lhs) || contains_flux_call(rhs);
+                for result in [&left, &right] {
+                    if let Err(found) = result {
+                        let classified = classify_translation(&couple.name, found.clone());
+                        let skip = opaque_flux
+                            && (matches!(classified.kind, DiagnosticKind::UndefinedReference { .. })
+                                || found.message.contains("unsupported function `flux`"));
+                        if !skip {
+                            diagnostics.push(classified);
+                        }
+                    }
+                }
                 if let (Ok(left), Ok(right)) = (&left, &right)
                     && left.dimension() != right.dimension()
                 {
@@ -71,6 +106,33 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                             right.dimension()
                         ),
                     ));
+                }
+                for (term, context) in [
+                    (left.as_ref().ok(), "boundary condition left side"),
+                    (right.as_ref().ok(), "boundary condition right side"),
+                ] {
+                    if let Some(term) = term {
+                        for found in check_frames(term) {
+                            if !found.message.contains("mixes Eulerian and Lagrangian") {
+                                diagnostics.push(error(
+                                    &couple.name,
+                                    DiagnosticKind::FrameViolation {
+                                        detail: found.message,
+                                    },
+                                    format!("frame error on the {context}"),
+                                ));
+                            }
+                        }
+                        for found in check_forms(term) {
+                            diagnostics.push(error(
+                                &couple.name,
+                                DiagnosticKind::TopologicalForm {
+                                    detail: found.message,
+                                },
+                                format!("inconsistent operator form on the {context}"),
+                            ));
+                        }
+                    }
                 }
                 check_flux_continuity(
                     &couple.name,
@@ -99,7 +161,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                 }
             }
             Stmt::Assign { target, value, .. } => {
-                diagnostics.extend(check_assignment(&couple.name, &scope, target, value));
+                diagnostics.extend(check_assignment(&couple.name, &scope, target, value, true));
             }
         }
         for diagnostic in &mut diagnostics[before..] {
@@ -592,6 +654,45 @@ fn display_symbols(symbols: &BTreeSet<String>) -> String {
     symbols.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
+fn contains_flux_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            matches!(&callee.kind, ExprKind::Ident(name) if name == "flux")
+                || contains_flux_call(callee)
+                || args.iter().any(|arg| match arg {
+                    Argument::Positional(expr) | Argument::Named { value: expr, .. } => {
+                        contains_flux_call(expr)
+                    }
+                })
+        }
+        ExprKind::Member { base, .. }
+        | ExprKind::Unary { expr: base, .. }
+        | ExprKind::Grad(base)
+        | ExprKind::Divergence(base)
+        | ExprKind::Curl(base)
+        | ExprKind::MaterialDerivative(base)
+        | ExprKind::FrameConversion { expr: base, .. }
+        | ExprKind::Abs(base)
+        | ExprKind::Where(base)
+        | ExprKind::Restrict { base, .. }
+        | ExprKind::Partial { expr: base, .. }
+        | ExprKind::Quantity { value: base, .. } => contains_flux_call(base),
+        ExprKind::Index { base, index } => contains_flux_call(base) || contains_flux_call(index),
+        ExprKind::Binary { lhs, rhs, .. } => contains_flux_call(lhs) || contains_flux_call(rhs),
+        ExprKind::Tuple(items) => items.iter().any(contains_flux_call),
+        ExprKind::Integral { integrand, .. } => contains_flux_call(integrand),
+        ExprKind::InterpolatedString(parts) => parts.iter().any(|part| match part {
+            StringPart::Expr(expr) => contains_flux_call(expr),
+            StringPart::Literal(_) => false,
+        }),
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::GradOp => false,
+    }
+}
+
 /// Whether an expression is written as a flux: a `flux(…)` call or a normal
 /// component `… · n_out`.
 fn contains_flux_marker(expr: &Expr) -> bool {
@@ -651,12 +752,21 @@ fn explicit_negation(expr: &Expr) -> Option<bool> {
             rhs,
         } => Some(explicit_negation(lhs)? ^ explicit_negation(rhs)?),
         ExprKind::Binary {
-            op: BinOp::Add | BinOp::Sub,
+            op: BinOp::Add,
             lhs,
             rhs,
         } => {
             let left = explicit_negation(lhs)?;
             let right = explicit_negation(rhs)?;
+            (left == right).then_some(left)
+        }
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            let left = explicit_negation(lhs)?;
+            let right = !explicit_negation(rhs)?;
             (left == right).then_some(left)
         }
         ExprKind::Binary { lhs, rhs, .. } => {
@@ -1350,7 +1460,7 @@ fn check_guard_parameters(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    for name in expressions_identifiers([value]) {
+    for name in value_references(&world.scope, [value]) {
         if world.scope.symbol(&name).is_some() || is_builtin_name(&name) {
             continue;
         }

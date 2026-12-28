@@ -89,6 +89,8 @@ pub enum RefineError {
     LevelOutOfRange { level: u8, max_level: u8 },
     /// The patch must cover at least one base brick.
     EmptyDomain,
+    /// The scaled brick extent overflows addressable coordinates.
+    DomainOverflow,
     /// No brick exists at this key.
     MissingBrick { key: Key },
     /// A brick already exists at this key.
@@ -108,6 +110,7 @@ impl fmt::Display for RefineError {
                 write!(f, "level {level} is outside 0..={max_level} for this patch")
             }
             Self::EmptyDomain => write!(f, "a patch needs at least one brick"),
+            Self::DomainOverflow => write!(f, "patch brick extent overflows u32"),
             Self::MissingBrick { key } => write!(f, "no brick at {key:?}"),
             Self::Occupied { key } => write!(f, "a brick already exists at {key:?}"),
             Self::AtFinestLevel { key } => {
@@ -247,6 +250,12 @@ impl Patch {
             return Err(RefineError::EmptyDomain);
         }
         let scale = 1u32 << level;
+        let nx = bricks[0]
+            .checked_mul(scale)
+            .ok_or(RefineError::DomainOverflow)?;
+        let ny = bricks[1]
+            .checked_mul(scale)
+            .ok_or(RefineError::DomainOverflow)?;
         let mut patch = Self {
             max_level,
             bricks: BTreeMap::new(),
@@ -254,8 +263,8 @@ impl Patch {
             registers: BTreeMap::new(),
             stats: RefineStats::default(),
         };
-        for ty in 0..bricks[1] * scale {
-            for tx in 0..bricks[0] * scale {
+        for ty in 0..ny {
+            for tx in 0..nx {
                 let brick = Brick::filled(level, [tx, ty], &f);
                 patch.bricks.insert(Key::new(level, [tx, ty]), brick);
             }
@@ -580,6 +589,16 @@ impl Patch {
         let tile = key.tile();
         let side = BRICK_SIDE as i64;
         let mut children = [Key::new(level + 1, [0, 0]); 4];
+        for qy in 0..2u32 {
+            for qx in 0..2u32 {
+                let child_key = Key::new(level + 1, [tile[0] * 2 + qx, tile[1] * 2 + qy]);
+                if self.bricks.contains_key(&child_key) {
+                    return Err(RefineError::Occupied { key: child_key });
+                }
+                children[(qx + 2 * qy) as usize] = child_key;
+            }
+        }
+        let parent_values = parent.values().to_vec();
         let mut pending: BTreeMap<(usize, usize), f64> = BTreeMap::new();
         let mut reflux = 0.0;
         for pj in 0..BRICK_SIDE {
@@ -595,28 +614,22 @@ impl Patch {
                 }
             }
         }
-        let parent_values = parent.values().to_vec();
         let parent_area = cell_size(level).powi(2);
         let mut built = Vec::with_capacity(4);
-        for qy in 0..2u32 {
-            for qx in 0..2u32 {
-                let child_key = Key::new(level + 1, [tile[0] * 2 + qx, tile[1] * 2 + qy]);
-                if self.bricks.contains_key(&child_key) {
-                    return Err(RefineError::Occupied { key: child_key });
+        for (slot, &child_key) in children.iter().enumerate() {
+            let qx = slot % 2;
+            let qy = slot / 2;
+            let mut values = vec![0.0f64; BRICK_SIDE * BRICK_SIDE];
+            for lj in 0..BRICK_SIDE {
+                for li in 0..BRICK_SIDE {
+                    let pi = qx * 4 + li / 2;
+                    let pj = qy * 4 + lj / 2;
+                    let value = parent_values[pj * BRICK_SIDE + pi];
+                    let mass = pending.get(&(pi, pj)).copied().unwrap_or(0.0);
+                    values[lj * BRICK_SIDE + li] = value + mass / parent_area;
                 }
-                let mut values = vec![0.0f64; BRICK_SIDE * BRICK_SIDE];
-                for lj in 0..BRICK_SIDE {
-                    for li in 0..BRICK_SIDE {
-                        let pi = qx as usize * 4 + li / 2;
-                        let pj = qy as usize * 4 + lj / 2;
-                        let value = parent_values[pj * BRICK_SIDE + pi];
-                        let mass = pending.get(&(pi, pj)).copied().unwrap_or(0.0);
-                        values[lj * BRICK_SIDE + li] = value + mass / parent_area;
-                    }
-                }
-                children[(qx + 2 * qy) as usize] = child_key;
-                built.push((child_key, values));
             }
+            built.push((child_key, values));
         }
         self.retained.insert(key, parent_values);
         self.bricks.remove(&key);
@@ -781,6 +794,16 @@ impl Patch {
     /// Advances advection and diffusion with a shared conservative face flux.
     /// Diffusivity is measured in base cells squared per unit time.
     pub fn advance_with_diffusion(&mut self, flow: &Flow, dt: f64, diffusivity: f64) {
+        assert!(
+            diffusivity.is_finite() && diffusivity >= 0.0,
+            "diffusivity must be finite and non-negative, got {diffusivity}"
+        );
+        assert!(dt.is_finite(), "time step must be finite, got {dt}");
+        assert!(
+            flow.velocity.iter().all(|v| v.is_finite()),
+            "advection velocity must be finite, got {:?}",
+            flow.velocity
+        );
         if dt <= 0.0 {
             return;
         }
@@ -935,5 +958,30 @@ impl Patch {
     /// Keys of every brick, in level-major Morton order.
     pub fn keys(&self) -> BTreeSet<Key> {
         self.bricks.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_occupied_error_preserves_pending_registers() {
+        let mut patch = Patch::uniform(1, 0, [1, 1], |_, _| 1.0).unwrap();
+        let parent = Key::new(0, [0, 0]);
+        let child = Key::new(1, [0, 0]);
+        patch.bricks.insert(
+            child,
+            Brick {
+                level: 1,
+                tile: [0, 0],
+                values: vec![0.0; BRICK_SIDE * BRICK_SIDE],
+            },
+        );
+        patch.replace_registers(&[(0, [0, 0], 1.25)]);
+
+        let err = patch.split(parent).unwrap_err();
+        assert_eq!(err, RefineError::Occupied { key: child });
+        assert_eq!(patch.register_entries(), vec![(0, [0, 0], 1.25)]);
     }
 }

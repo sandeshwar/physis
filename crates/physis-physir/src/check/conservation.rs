@@ -32,8 +32,8 @@ impl Sign {
 /// What one equation contributes to a conservation claim.
 #[derive(Debug, Default)]
 struct Balance {
-    /// The sign of the time derivative of the conserved density, if any.
-    rate: Option<Sign>,
+    /// The signs of time derivatives of the conserved density, if any.
+    rates: Vec<Sign>,
     /// The signs of the divergences that carry the claimed flux.
     matching: Vec<Sign>,
     /// Symbols referenced by matching flux divergences.
@@ -243,14 +243,14 @@ pub(crate) fn check_conservation(
                     quantity: quantity.clone(),
                 },
                 format!(
-                    "`conserves {quantity}` has the flux divergence with the same sign as the conserved-density time derivative; write the balance as ∂ρ/∂t + ∇·J = source"
+                    "`conserves {quantity}` has the flux divergence with the same sign as the conserved-density time derivative; write the balance as ∂ρ/∂t = ∇·σ + source (or ∂ρ/∂t - ∇·σ = source, e.g. with σ = -J)"
                 ),
             ));
         }
 
         if balances
             .iter()
-            .any(|balance| balance.rate.is_some() && balance.matching.is_empty() && balance.source)
+            .any(|balance| !balance.rates.is_empty() && balance.matching.is_empty() && balance.source)
         {
             diagnostics.push(error(
                 &law.name,
@@ -264,7 +264,7 @@ pub(crate) fn check_conservation(
         }
         if balances
             .iter()
-            .any(|balance| balance.rate.is_some() || !balance.matching.is_empty())
+            .any(|balance| !balance.rates.is_empty() || !balance.matching.is_empty())
         {
             continue;
         }
@@ -304,10 +304,13 @@ fn has_matching_sign(balance: &Balance) -> bool {
     if balance.matching.is_empty() {
         return false;
     }
-    match balance.rate {
-        Some(rate) => balance.matching.iter().any(|sign| *sign != rate),
-        None => true,
+    let Some(rate) = balance.rates.first() else {
+        return true;
+    };
+    if balance.rates.iter().any(|other| other != rate) {
+        return false;
     }
+    balance.matching.iter().any(|sign| *sign != *rate)
 }
 
 /// Collects the density-rate, matching-divergence and source information of one
@@ -319,8 +322,10 @@ fn balance(equation: &Equation, density_rate: Dimension, flux: Dimension) -> Bal
     let mut balance = Balance::default();
     for (term, sign) in terms {
         let derivative = time_derivative_sign(term, sign);
-        if derivative.is_some() && term.dimension() == density_rate {
-            balance.rate = derivative;
+        if let Some(derivative) = derivative
+            && term.dimension() == density_rate
+        {
+            balance.rates.push(derivative);
         }
         let mut divergences = Vec::new();
         signed_divergences(term, sign, &mut divergences);
@@ -431,6 +436,7 @@ fn signed_divergences<'a>(term: &'a Term, sign: Sign, out: &mut Vec<(&'a Term, S
             out.push((term, sign));
             signed_divergences(inner, sign, out);
         }
+        TermKind::Product(_) | TermKind::Quotient(..) => {}
         _ => {
             for child in term.kind().children() {
                 signed_divergences(child, sign, out);

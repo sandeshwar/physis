@@ -362,7 +362,19 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
         if zoom_runtime {
             return run_zoom_runtime(&config, ratio, zoom_threshold, steps, json, backend);
         }
+        if steps.is_some() {
+            eprintln!(
+                "note: --steps is ignored by steady --upscale; pass --zoom-runtime to run \
+                 unsteady steps"
+            );
+        }
         return run_upscale(&config, ratio, zoom_threshold, json, backend);
+    }
+    if steps.is_some() && matches!(config, lower::Config::Population(_)) {
+        eprintln!(
+            "note: --steps is ignored by stochastic population runs; the run simulates all \
+             declared replicates over the declared horizon"
+        );
     }
     if let Some(tiles) = tiles.as_deref() {
         return run_tiled(&config, tiles, steps, json, backend, started);
@@ -478,6 +490,13 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
                 return 3;
             }
             (lower::Config::Equations(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Population(_), BackendRequest::Gpu) => {
+                eprintln!(
+                    "note: there is no GPU path for stochastic population runs; \
+                     the simulation runs on the CPU backend"
+                );
+                Resolution::Cpu { note: None }
+            }
             (lower::Config::Population(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Channel(_), BackendRequest::Gpu) => {
                 eprintln!(
@@ -1055,6 +1074,11 @@ fn run_upscale(
             0
         }
         lower::Config::Thermal3D(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --upscale runs the steady FVM reference; the declared surrogate is not used"
+                );
+            }
             let outcome = match upscale::execute_3d(thermal, options) {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -1138,6 +1162,12 @@ fn run_zoom_runtime(
             0
         }
         lower::Config::Thermal3D(thermal) => {
+            if thermal.surrogate.is_some() {
+                eprintln!(
+                    "note: --zoom-runtime runs the unsteady FVM reference; \
+                     the declared surrogate is not used"
+                );
+            }
             let outcome = match upscale::execute_runtime_3d(thermal, options) {
                 Ok(outcome) => outcome,
                 Err(error) => {

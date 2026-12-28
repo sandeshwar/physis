@@ -149,6 +149,13 @@ impl Device {
         }))
         .map_err(|err| GpuError::DeviceRequest(err.to_string()))?;
 
+        device.on_uncaptured_error(Arc::new(|error| {
+            eprintln!("physis-gpu uncaptured wgpu error: {error}");
+        }));
+        device.set_device_lost_callback(|reason, message| {
+            eprintln!("physis-gpu device lost ({reason:?}): {message}");
+        });
+
         let limits = LimitsSnapshot {
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,

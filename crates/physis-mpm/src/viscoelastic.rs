@@ -253,7 +253,7 @@ impl ViscoelasticState {
         let gain = if dt == 0.0 {
             1.0
         } else {
-            material.relaxation_time / dt * (1.0 - decay)
+            material.relaxation_time / dt * -(-dt / material.relaxation_time).exp_m1()
         };
         self.overstress =
             self.overstress.scale(decay) + (target - self.previous_target).scale(gain);
@@ -651,5 +651,18 @@ mod tests {
             material.stress(&state, &deformation),
             instantaneous.kirchhoff_stress(&deformation)
         );
+    }
+
+    #[test]
+    fn tiny_step_avoids_exp_cancellation_in_overstress_gain() {
+        let instantaneous = crate::material::NeoHookean::from_youngs(2.0e5, 0.3, 1000.0).unwrap();
+        let material = Viscoelastic::new(instantaneous, 0.5, 1.0).unwrap();
+        let deformation = Mat3::diag([1.01, 0.995, 0.995]);
+        let target = material.maxwell_target(&deformation).unwrap();
+        let mut state = ViscoelasticState::at_rest();
+        let dt = 1.0e-18;
+        state.advance(&material, &deformation, dt).unwrap();
+        let ratio = state.overstress().rows[0][0] / target.rows[0][0];
+        assert!((ratio - 1.0).abs() < 1.0e-12, "gain ratio={ratio}");
     }
 }

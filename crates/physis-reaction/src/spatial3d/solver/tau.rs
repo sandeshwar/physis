@@ -240,18 +240,36 @@ impl SpatialSsa3 {
                         }
                         for &(kind, delta) in spec.net() {
                             if delta < 0 {
-                                removed[kind] += delta.unsigned_abs() * fired;
+                                let Some(term) = delta.unsigned_abs().checked_mul(fired) else {
+                                    valid = false;
+                                    break 'validate;
+                                };
+                                let Some(sum) = removed[kind].checked_add(term) else {
+                                    valid = false;
+                                    break 'validate;
+                                };
+                                removed[kind] = sum;
                             }
                         }
                     }
                     for dir in 0..6 {
                         for kind in 0..species {
-                            removed[kind] += firings[base + reactions + dir * species + kind];
+                            let fired = firings[base + reactions + dir * species + kind];
+                            let Some(sum) = removed[kind].checked_add(fired) else {
+                                valid = false;
+                                break 'validate;
+                            };
+                            removed[kind] = sum;
                         }
                     }
                     if channels > wall_base {
                         for kind in 0..species {
-                            removed[kind] += firings[base + wall_base + species + kind];
+                            let fired = firings[base + wall_base + species + kind];
+                            let Some(sum) = removed[kind].checked_add(fired) else {
+                                valid = false;
+                                break 'validate;
+                            };
+                            removed[kind] = sum;
                         }
                     }
                     if (0..species).any(|kind| removed[kind] > state.counts[kind]) {
@@ -269,19 +287,20 @@ impl SpatialSsa3 {
                     continue;
                 }
 
-                let next = if self.time + tau >= end {
+                let prev_time = self.time;
+                let next = if prev_time + tau >= end {
                     end
                 } else {
-                    self.time + tau
+                    prev_time + tau
                 };
-                if next <= self.time {
+                if next <= prev_time {
                     return Err(SpatialError3::LeapRejected {
-                        time: self.time,
+                        time: prev_time,
                         tau,
                     });
                 }
+                let step_dt = next - prev_time;
                 self.flush_all(next);
-                self.time = next;
                 changed.fill(false);
                 for slot in 0..self.slots.len() {
                     if !self.stochastic[slot] {
@@ -347,7 +366,7 @@ impl SpatialSsa3 {
                 }
                 if any_continuum {
                     self.advance_continuum(
-                        tau,
+                        step_dt,
                         &mut continuum_by_reaction,
                         &mut wall_inflow,
                         &mut wall_outflow,
@@ -355,6 +374,7 @@ impl SpatialSsa3 {
                         None::<&mut dyn EdgeDiffuser>,
                     )?;
                 }
+                self.time = next;
                 accepted = true;
                 break;
             }

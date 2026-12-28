@@ -216,3 +216,44 @@ fn adaptively_split_run_conserves_mass_and_beats_the_flat_grid() {
     );
     assert!(error_adaptive < error_flat, "refinement did not help");
 }
+
+#[test]
+fn coordinates_above_max_coord_are_rejected_without_aliasing() {
+    use physis_space::key3d::MAX_COORD;
+    use physis_space::refine3d::RefineError3;
+    use physis_space::{Cell3, Space3, SpaceError3};
+
+    let mut space = Space3::new(1).unwrap();
+    space.alloc(0, [0, 0, 0]).unwrap();
+    let wrap = MAX_COORD + 1;
+    assert_eq!(
+        space.alloc(0, [wrap, 0, 0]),
+        Err(SpaceError3::TileOutOfRange {
+            tile: [wrap, 0, 0]
+        })
+    );
+    assert_eq!(
+        space.key_of(0, Cell3::new(i64::from(wrap) * 8, 0, 0)),
+        Err(SpaceError3::CellOutOfRange {
+            cell: Cell3::new(i64::from(wrap) * 8, 0, 0)
+        })
+    );
+    assert_eq!(space.get(Cell3::new(i64::from(wrap) * 8, 0, 0)), None);
+
+    assert_eq!(
+        Patch3::uniform(1, 1, [u32::MAX, 1, 1], |_, _, _| 0.0).unwrap_err(),
+        RefineError3::DomainOverflow
+    );
+    assert_eq!(
+        Patch3::new(0, [MAX_COORD + 2, 1, 1]).unwrap_err(),
+        RefineError3::TileOutOfRange {
+            tile: [MAX_COORD + 1, 0, 0]
+        }
+    );
+    let patch = Patch3::new(1, [1, 1, 1]).unwrap();
+    assert_eq!(patch.children_of(Key3::new(0, [MAX_COORD, 0, 0])), None);
+    assert_eq!(
+        patch.cell_value(0, i64::from(MAX_COORD + 1) * 8, 0, 0),
+        None
+    );
+}

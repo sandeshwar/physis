@@ -319,7 +319,7 @@ fn u_at(i: i32, j: i32) -> Ds {
         let bc = params.bounds.z;
         if (bc == BC_PERIODIC) {
             jj = j + ny;
-        } else if (bc == BC_NOSLIP) {
+        } else if (bc == BC_NOSLIP || bc == BC_INFLOW) {
             jj = 0;
             flip = true;
         } else {
@@ -333,6 +333,9 @@ fn u_at(i: i32, j: i32) -> Ds {
             jj = ny - 1;
             flip = true;
             add_lid = true;
+        } else if (bc == BC_INFLOW) {
+            jj = ny - 1;
+            flip = true;
         } else {
             jj = ny - 1;
         }
@@ -499,26 +502,18 @@ fn is_body(i: i32, j: i32) -> bool {
 
 fn mask_u(i: i32, j: i32) -> bool {
     let nx = dims_nx();
-    var masked = false;
-    if (i > 0) {
-        masked = is_body(i - 1, j);
-    }
-    if (i < nx) {
-        masked = masked || is_body(i, j);
-    }
-    return masked;
+    let wrap_x = params.bounds.x == BC_PERIODIC && params.bounds.y == BC_PERIODIC;
+    let west = select(i > 0 && is_body(i - 1, j), is_body(nx - 1, j), i == 0 && wrap_x);
+    let east = select(i < nx && is_body(i, j), is_body(0, j), i == nx && wrap_x);
+    return west || east;
 }
 
 fn mask_v(i: i32, j: i32) -> bool {
     let ny = dims_ny();
-    var masked = false;
-    if (j > 0) {
-        masked = is_body(i, j - 1);
-    }
-    if (j < ny) {
-        masked = masked || is_body(i, j);
-    }
-    return masked;
+    let wrap_y = params.bounds.z == BC_PERIODIC && params.bounds.w == BC_PERIODIC;
+    let south = select(j > 0 && is_body(i, j - 1), is_body(i, ny - 1), j == 0 && wrap_y);
+    let north = select(j < ny && is_body(i, j), is_body(i, 0), j == ny && wrap_y);
+    return south || north;
 }
 
 fn u_len() -> u32 {

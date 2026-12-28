@@ -967,7 +967,12 @@ impl Patch3D {
     /// Advances advection and diffusion with a shared conservative face flux.
     /// Diffusivity is measured in base cells squared per unit time.
     pub fn advance_with_diffusion(&mut self, flow: &Flow3, dt: f64, diffusivity: f64) {
-        if dt <= 0.0 {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !diffusivity.is_finite()
+            || diffusivity < 0.0
+            || !flow.velocity.iter().all(|v| v.is_finite())
+        {
             return;
         }
         let max_level = self.used_max_level();
@@ -978,7 +983,11 @@ impl Patch3D {
             let speed = flow.velocity.iter().map(|v| v.abs()).sum::<f64>();
             let rate =
                 speed + 4.0 * flow.velocity.len() as f64 * diffusivity / cell_size(max_level);
-            (dt * rate).ceil().max(1.0) as usize
+            let total = dt * rate;
+            if !rate.is_finite() || !total.is_finite() {
+                return;
+            }
+            total.ceil().max(1.0) as usize
         } else {
             1
         };
@@ -1600,6 +1609,13 @@ fn relative(drift: f64, initial: f64) -> f64 {
 fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> {
     let side = BRICK_SIDE;
     let padded = side + 2;
+    let extent = patch.base_extent();
+    if extent[0] <= 0 || extent[1] <= 0 || extent[2] <= 0 {
+        return BTreeMap::new();
+    }
+    let extent_x = extent[0] as f64;
+    let extent_y = extent[1] as f64;
+    let extent_z = extent[2] as f64;
     let view = DenseView::of(patch);
     let mut out = BTreeMap::new();
     for (key, _) in patch.bricks() {
@@ -1626,12 +1642,15 @@ fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> 
             continue;
         };
         let mut state = Scalar3D::cell(grid.clone());
+        let max_x = (extent_x - 0.5 * h).max(0.5 * h);
+        let max_y = (extent_y - 0.5 * h).max(0.5 * h);
+        let max_z = (extent_z - 0.5 * h).max(0.5 * h);
         for pz in 0..padded {
             for py in 0..padded {
                 for px in 0..padded {
-                    let x = (base_x + px as i64 - 1) as f64 * h + 0.5 * h;
-                    let y = (base_y + py as i64 - 1) as f64 * h + 0.5 * h;
-                    let z = (base_z + pz as i64 - 1) as f64 * h + 0.5 * h;
+                    let x = ((base_x + px as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_x);
+                    let y = ((base_y + py as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_y);
+                    let z = ((base_z + pz as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_z);
                     let value = view
                         .lookup([x, y, z])
                         .and_then(|id| view.get(id))
@@ -1670,4 +1689,44 @@ fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> 
         out.insert(*key, peak);
     }
     out
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    #[test]
+    fn flux_residual_is_zero_on_constant_field_and_advance_rejects_invalid_inputs() {
+        let cfg = AmrConfig3D {
+            bricks: [2, 2, 1],
+            indicator: Indicator::FluxResidual,
+            velocity: [1.0, -0.5, 0.25],
+            diffusivity: 0.1,
+            ..AmrConfig3D::default()
+        };
+        let mut domain = AmrDomain3D::adaptive(cfg, |_, _, _| 5.0).unwrap();
+        let indicators = domain.indicators();
+        assert!(!indicators.is_empty());
+        for (key, value) in indicators {
+            assert!(
+                value.abs() < 1.0e-12,
+                "brick {key:?} had spurious residual {value:e}"
+            );
+        }
+
+        let mass_before = domain.mass();
+        domain
+            .patch
+            .advance_with_diffusion(&Flow3::new([1.0, 0.0, 0.0]), f64::NAN, 0.1);
+        domain
+            .patch
+            .advance_with_diffusion(&Flow3::new([1.0, 0.0, 0.0]), 0.1, -1.0);
+        domain
+            .patch
+            .advance_with_diffusion(&Flow3::new([1.0, 0.0, 0.0]), 0.1, f64::INFINITY);
+        domain
+            .patch
+            .advance_with_diffusion(&Flow3::new([f64::NAN, 0.0, 0.0]), 0.1, 0.0);
+        assert_eq!(domain.mass(), mass_before);
+    }
 }

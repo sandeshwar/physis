@@ -51,10 +51,16 @@ pub fn poisson(rng: &mut Rng, lambda: f64) -> u64 {
     sample.round().max(0.0) as u64
 }
 
+/// Threshold on `min(np, n(1-p))` above which the binomial normal
+/// approximation is used.
+const BINOMIAL_NORMAL_MIN_MEAN: f64 = 25.0;
+
 /// Binomial deviate: number of successes in `trials` Bernoulli(`p`) trials.
 ///
-/// Exact for `trials ≤ 64`; otherwise the rounded normal approximation
-/// `N(np, np(1−p))` clamped to `[0, trials]` is used.
+/// Exact for `trials ≤ 64` (Bernoulli sums) and when
+/// `min(np, n(1−p)) < 25` (exact geometric waiting-time skips); otherwise the
+/// rounded normal approximation `N(np, np(1−p))` clamped to `[0, trials]` is
+/// used.
 #[must_use]
 pub fn binomial(rng: &mut Rng, trials: u64, p: f64) -> u64 {
     if trials == 0 || !(p.is_finite() && p > 0.0) {
@@ -67,9 +73,34 @@ pub fn binomial(rng: &mut Rng, trials: u64, p: f64) -> u64 {
         return (0..trials).filter(|_| rng.next_f64() < p).count() as u64;
     }
     let mean = trials as f64 * p;
-    let sd = (trials as f64 * p * (1.0 - p)).sqrt();
-    let sample = mean + sd * rng.next_normal();
-    (sample.round().clamp(0.0, trials as f64)) as u64
+    let q_mean = trials as f64 * (1.0 - p);
+    if mean.min(q_mean) >= BINOMIAL_NORMAL_MIN_MEAN {
+        let sd = (mean * (1.0 - p)).sqrt();
+        let sample = mean + sd * rng.next_normal();
+        return (sample.round().clamp(0.0, trials as f64)) as u64;
+    }
+    // Exact geometric skip sampling in O(min(np, n(1-p))) draws for rare events.
+    let (small_p, flip) = if p <= 0.5 { (p, false) } else { (1.0 - p, true) };
+    let log_q = (-small_p).ln_1p();
+    let mut pos = 0_u64;
+    let mut count = 0_u64;
+    loop {
+        let u = 1.0 - rng.next_f64();
+        let ratio = u.ln() / log_q;
+        if !ratio.is_finite() || ratio >= trials as f64 {
+            break;
+        }
+        let skip = ratio.floor() as u64;
+        let Some(next_pos) = pos.checked_add(skip).and_then(|v| v.checked_add(1)) else {
+            break;
+        };
+        if next_pos > trials {
+            break;
+        }
+        pos = next_pos;
+        count += 1;
+    }
+    if flip { trials - count } else { count }
 }
 
 #[cfg(test)]
@@ -119,6 +150,21 @@ mod tests {
         }
         assert_eq!(binomial(&mut Rng::from_seed(1), 10, 0.0), 0);
         assert_eq!(binomial(&mut Rng::from_seed(1), 10, 1.0), 10);
+
+        // Rare-event regime (trials > 64, min(np, n(1-p)) < 25) uses exact geometric skips.
+        for (trials, p) in [(1_000_u64, 0.002), (10_000, 0.9995)] {
+            let expected_mean = trials as f64 * p;
+            let expected_var = expected_mean * (1.0 - p);
+            let (mean, var) = moments(|r| binomial(r, trials, p) as f64, 50_000);
+            assert!(
+                (mean - expected_mean).abs() < 0.05 * expected_mean.max(1.0),
+                "trials={trials} p={p}: mean={mean} expected={expected_mean}"
+            );
+            assert!(
+                (var - expected_var).abs() < 0.08 * expected_var.max(1.0),
+                "trials={trials} p={p}: variance={var} expected={expected_var}"
+            );
+        }
     }
 
     #[test]

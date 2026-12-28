@@ -282,7 +282,9 @@ fn stencil_at(i: i32, j: i32, from_x: bool) -> Ds {
 }
 
 // One damped-Jacobi smoothing sweep of the V-cycle:
-// `x <- x + omega * D^-1 (b - A x)`, keeping the Kahan compensation.
+// `x_next <- x + omega * D^-1 (b - A x)`, keeping the Kahan compensation.
+// Writes into `r`/`z` (unused on non-coarsest V-cycle levels) so `x`/`xc` stay
+// read-only during the sweep; `smooth_commit` copies them back afterwards.
 @compute @workgroup_size(256)
 fn smooth_x(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -306,8 +308,24 @@ fn smooth_x(
         let xv = ds_norm(ds_add(old_x, delta, one), one);
         let lost = ds_add(ds_sub(old_x, xv, one), delta, one);
         let xcv = ds_add(to_ds(xc[k]), lost, one);
-        x[k] = from_ds(xv);
-        xc[k] = from_ds(xcv);
+        r[k] = from_ds(xv);
+        z[k] = from_ds(xcv);
+    }
+}
+
+@compute @workgroup_size(256)
+fn smooth_commit(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let total = params.dims.z;
+    let stride = nwg.x * WG;
+    for (var k = gid.x; k < total; k = k + stride) {
+        if (fluid[k] == 0u) {
+            continue;
+        }
+        x[k] = r[k];
+        xc[k] = z[k];
     }
 }
 
@@ -459,8 +477,12 @@ fn mean_finalize(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     let sums = workgroup_reduce(lid.x, sum, Ds(0.0, 0.0));
     if (lid.x == 0u) {
-        let count = Ds(f32(params.flags2.z), 0.0);
-        store_scalar(5u, ds_div(to_ds(sums.a), count, one));
+        if (params.flags2.z == 0u) {
+            store_scalar(5u, Ds(0.0, 0.0));
+        } else {
+            let count = Ds(f32(params.flags2.z), 0.0);
+            store_scalar(5u, ds_div(to_ds(sums.a), count, one));
+        }
     }
 }
 
@@ -665,7 +687,7 @@ fn apply_finalize(@builtin(local_invocation_id) lid: vec3<u32>) {
         let rr = to_ds(sums.b);
         let done = control[0];
         var alpha = Ds(0.0, 0.0);
-        if (done == 0u && p_ap.hi > 0.0) {
+        if (done == 0u && p_ap.hi + p_ap.lo > 0.0) {
             alpha = ds_div(scalar(0u), p_ap, one);
         }
         store_scalar(2u, alpha);
@@ -742,7 +764,7 @@ fn update_finalize(@builtin(local_invocation_id) lid: vec3<u32>) {
         let rz_old = scalar(0u);
         let done = control[0];
         var beta = Ds(0.0, 0.0);
-        if (done == 0u && rz_old.hi > 0.0) {
+        if (done == 0u && rz_old.hi + rz_old.lo > 0.0) {
             beta = ds_div(rz_new, rz_old, one);
         }
         store_scalar(0u, rz_new);
@@ -805,8 +827,12 @@ fn gauge_finalize(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     let sums = workgroup_reduce(lid.x, sum, Ds(0.0, 0.0));
     if (lid.x == 0u) {
-        let count = Ds(f32(params.flags2.z), 0.0);
-        store_scalar(5u, ds_div(to_ds(sums.a), count, one));
+        if (params.flags2.z == 0u) {
+            store_scalar(5u, Ds(0.0, 0.0));
+        } else {
+            let count = Ds(f32(params.flags2.z), 0.0);
+            store_scalar(5u, ds_div(to_ds(sums.a), count, one));
+        }
     }
 }
 
@@ -841,8 +867,16 @@ fn update_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = gid.x; k < faces; k = k + stride) {
         let i = k % (nx + 1u);
         let j = k / (nx + 1u);
-        let west_solid = i > 0u && fluid[j * nx + (i - 1u)] == 0u;
-        let east_solid = i < nx && fluid[j * nx + i] == 0u;
+        let west_solid = select(
+            i > 0u && fluid[j * nx + (i - 1u)] == 0u,
+            fluid[j * nx + (nx - 1u)] == 0u,
+            i == 0u && params.flags.x != 0u,
+        );
+        let east_solid = select(
+            i < nx && fluid[j * nx + i] == 0u,
+            fluid[j * nx] == 0u,
+            i == nx && params.flags.x != 0u,
+        );
         if (west_solid || east_solid) {
             continue;
         }
@@ -899,8 +933,16 @@ fn update_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = gid.x; k < faces; k = k + stride) {
         let i = k % nx;
         let j = k / nx;
-        let south_solid = j > 0u && fluid[(j - 1u) * nx + i] == 0u;
-        let north_solid = j < ny && fluid[j * nx + i] == 0u;
+        let south_solid = select(
+            j > 0u && fluid[(j - 1u) * nx + i] == 0u,
+            fluid[(ny - 1u) * nx + i] == 0u,
+            j == 0u && params.flags.y != 0u,
+        );
+        let north_solid = select(
+            j < ny && fluid[j * nx + i] == 0u,
+            fluid[i] == 0u,
+            j == ny && params.flags.y != 0u,
+        );
         if (south_solid || north_solid) {
             continue;
         }

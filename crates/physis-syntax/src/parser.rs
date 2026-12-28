@@ -22,6 +22,7 @@ const P_ADD: u8 = 5;
 const P_MUL: u8 = 6;
 const P_UNARY: u8 = 7;
 const P_POW: u8 = 8;
+const MAX_DEPTH: usize = 128;
 
 /// Parses a complete Physis module.
 ///
@@ -57,6 +58,7 @@ struct Parser<'a> {
     prev_end: usize,
     last_span: Span,
     errors: Vec<ParseError>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -68,7 +70,21 @@ impl<'a> Parser<'a> {
             prev_end: 0,
             last_span: Span::new(0, 0),
             errors: Vec::new(),
+            depth: 0,
         }
+    }
+
+    fn enter_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error_here("expression nesting exceeds maximum depth"));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     // ----- token helpers -------------------------------------------------
@@ -922,17 +938,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_domain_atom(&mut self) -> Result<DomainSet, ParseError> {
-        if self.eat(&TokenKind::Partial) {
-            let inner = self.parse_domain_atom()?;
-            return Ok(DomainSet::Boundary(Box::new(inner)));
-        }
-        if self.eat(&TokenKind::LParen) {
-            let inner = self.parse_domain_set()?;
-            self.expect(&TokenKind::RParen, "`)`")?;
-            return Ok(inner);
-        }
-        let name = self.expect_ident("a domain name")?;
-        Ok(DomainSet::Name(name))
+        self.enter_depth(|parser| {
+            if parser.eat(&TokenKind::Partial) {
+                let inner = parser.parse_domain_atom()?;
+                return Ok(DomainSet::Boundary(Box::new(inner)));
+            }
+            if parser.eat(&TokenKind::LParen) {
+                let inner = parser.parse_domain_set()?;
+                parser.expect(&TokenKind::RParen, "`)`")?;
+                return Ok(inner);
+            }
+            let name = parser.expect_ident("a domain name")?;
+            Ok(DomainSet::Name(name))
+        })
     }
 
     // ----- dimensions ----------------------------------------------------
@@ -984,6 +1002,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
+        self.enter_depth(|parser| parser.parse_expr_bp_inner(min_bp))
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
         loop {
             if P_MUL >= min_bp
@@ -1450,6 +1472,7 @@ impl<'a> Parser<'a> {
             return Err(error);
         }
         let mut parser = Parser::new(self.source, tokens);
+        parser.depth = self.depth;
         let expr = parser.parse_expr()?;
         if !parser.check(&TokenKind::Eof) {
             return Err(parser.error_here("expected the end of the interpolated expression"));

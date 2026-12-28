@@ -1396,8 +1396,8 @@ fn coupled3d_gpu_throughput_on(device: &Device) -> Result<f64, physis_gpu::GpuEr
             solver.update_velocity(&velocity.x, &velocity.y, &velocity.z)?;
             solver.step(dt)?;
         }
-        best = best.min(started.elapsed().as_secs_f64());
         solver.read_f64()?;
+        best = best.min(started.elapsed().as_secs_f64());
     }
     Ok(cells * f64::from(COUPLED3D_STEPS) / best.max(f64::MIN_POSITIVE))
 }

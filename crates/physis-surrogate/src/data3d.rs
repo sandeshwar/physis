@@ -180,13 +180,15 @@ impl Dataset3D {
         seed: u64,
     ) -> Result<Self, RegimeError3D> {
         regime.check_speed(solver.max_speed())?;
-        let basis = FourierBasis3D::new(solver.n(), solver.n(), solver.n(), regime.k_band())
+        let grid = solver.grid();
+        let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let basis = FourierBasis3D::new(nx, ny, nz, regime.k_band())
             .expect("regime was built for this lattice");
         let make = |count: usize, stream: u64| -> Result<Vec<Sample3D>, RegimeError3D> {
             let mut stream_rng = Rng::new(seed ^ stream);
             (0..count)
                 .map(|_| {
-                    let input = periodic_field_3d(solver.n(), modes, &mut stream_rng);
+                    let input = periodic_field_3d_shape(nx, ny, nz, modes, &mut stream_rng);
                     regime.check(&input, &basis)?;
                     let output = solver.step(&input);
                     Ok(Sample3D { input, output })
@@ -212,8 +214,18 @@ impl Dataset3D {
 /// orthonormal transform the operator uses, rescaled so the extreme deviation
 /// from the mean is `0.45`, then centred on `1`.
 pub fn periodic_field_3d(n: usize, modes: usize, rng: &mut Rng) -> Field3D {
-    let basis = FourierBasis3D::new(n, n, n, modes).expect("valid field generator lattice");
-    let mut coefs = vec![Complex::ZERO; n * n * n];
+    periodic_field_3d_shape(n, n, n, modes, rng)
+}
+
+fn periodic_field_3d_shape(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    modes: usize,
+    rng: &mut Rng,
+) -> Field3D {
+    let basis = FourierBasis3D::new(nx, ny, nz, modes).expect("valid field generator lattice");
+    let mut coefs = vec![Complex::ZERO; nx * ny * nz];
     let extent = modes as isize;
     for p in -extent..=extent {
         for q in -extent..=extent {

@@ -106,7 +106,12 @@ pub struct NodeGrid {
 impl NodeGrid {
     /// An empty node lattice matching `geometry`.
     pub fn new(geometry: Grid3D) -> Self {
-        let nodes = (geometry.nx() + 1) * (geometry.ny() + 1) * (geometry.nz() + 1);
+        let nodes = geometry
+            .nx()
+            .checked_add(1)
+            .and_then(|nx| geometry.ny().checked_add(1).and_then(|ny| nx.checked_mul(ny)))
+            .and_then(|nxy| geometry.nz().checked_add(1).and_then(|nz| nxy.checked_mul(nz)))
+            .expect("node count overflows usize");
         Self {
             geometry,
             nodes,

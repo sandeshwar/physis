@@ -342,15 +342,6 @@ impl Scope {
                 .aliases
                 .insert(param.name.clone(), param.ty.name.clone());
         }
-        for stmt in &law.body {
-            if let Stmt::Let {
-                name, ty: Some(ty), ..
-            } = stmt
-                && let Ok(statics) = statics_from_type_ref(ty)
-            {
-                scope.define_local(name.clone(), statics);
-            }
-        }
         scope
     }
 
@@ -608,9 +599,9 @@ impl Scope {
                             expected.form
                         )));
                     }
-                    expected
+                    Statics::new(expected.dimension, expected.form, arg.frame())
                 }
-                None => Statics::new(arg.dimension(), arg.form(), None),
+                None => Statics::new(arg.dimension(), arg.form(), arg.frame()),
             };
             scope.define_local(param.name.clone(), statics);
         }

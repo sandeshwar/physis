@@ -137,11 +137,14 @@ impl Solution3 {
     pub fn gradient(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
         let at = |ii: usize, jj: usize, kk: usize| self.values[(kk * self.ny + jj) * self.nx + ii];
         let axis = |along: usize| {
-            let (coord, last) = match along {
-                0 => (i, self.nx - 1),
-                1 => (j, self.ny - 1),
-                _ => (k, self.nz - 1),
+            let (coord, len) = match along {
+                0 => (i, self.nx),
+                1 => (j, self.ny),
+                _ => (k, self.nz),
             };
+            if len <= 1 {
+                return 0.0;
+            }
             if coord == 0 {
                 let next = match along {
                     0 => at(i + 1, j, k),
@@ -149,7 +152,7 @@ impl Solution3 {
                     _ => at(i, j, k + 1),
                 };
                 (next - at(i, j, k)) / self.h
-            } else if coord == last {
+            } else if coord + 1 == len {
                 let prev = match along {
                     0 => at(i - 1, j, k),
                     1 => at(i, j - 1, k),
@@ -368,7 +371,12 @@ fn wall_value(edge: &Edge, index: usize) -> Option<f64> {
 
 /// Harmonic mean of two positive conductivities.
 pub fn harmonic(a: f64, b: f64) -> f64 {
-    2.0 * a * b / (a + b)
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if hi == 0.0 {
+        0.0
+    } else {
+        lo * (2.0 / (1.0 + lo / hi))
+    }
 }
 
 /// Convenience: an isotropic 3D steady problem from a fine field.

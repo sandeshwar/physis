@@ -279,7 +279,7 @@ fn builtin_species() -> BTreeMap<String, SpeciesInfo> {
 
 /// Parses a chemical formula such as `C6H12O6` into element counts.
 pub(crate) fn parse_formula(text: &str) -> Option<BTreeMap<String, i128>> {
-    let mut counts = BTreeMap::new();
+    let mut counts: BTreeMap<String, i128> = BTreeMap::new();
     let mut chars = text.chars().peekable();
     while let Some(first) = chars.next() {
         if !first.is_ascii_uppercase() {
@@ -306,7 +306,8 @@ pub(crate) fn parse_formula(text: &str) -> Option<BTreeMap<String, i128>> {
         } else {
             digits.parse::<i128>().ok()?
         };
-        *counts.entry(element).or_insert(0) += count;
+        let entry = counts.entry(element).or_insert(0_i128);
+        *entry = entry.checked_add(count)?;
     }
     if counts.is_empty() {
         None
@@ -416,6 +417,89 @@ fn collect_removed(set: &DomainSet, names: &mut BTreeSet<String>) {
             collect_removed(rhs, names);
         }
         DomainSet::Boundary(inner) => collect_removed(inner, names),
+    }
+}
+
+/// Collects identifier and dotted member references in value expressions,
+/// keeping resolved dotted member paths (such as `Water.T_ref`) intact instead
+/// of also inserting their owner prefix (`Water`).
+pub(crate) fn value_references<'a>(
+    scope: &crate::calculus::Scope,
+    expressions: impl IntoIterator<Item = &'a Expr>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for expr in expressions {
+        collect_value_references(scope, expr, &mut names);
+    }
+    names
+}
+
+fn collect_value_references(scope: &crate::calculus::Scope, expr: &Expr, names: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
+            names.insert(name.clone());
+        }
+        ExprKind::Member { .. } => {
+            if let Some(dotted) = dotted_name(expr) {
+                if scope.translate(expr).is_err() {
+                    names.insert(dotted);
+                }
+            } else if let ExprKind::Member { base, .. } = &expr.kind {
+                collect_value_references(scope, base, names);
+            }
+        }
+        ExprKind::Number(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::GradOp => {}
+        ExprKind::InterpolatedString(parts) => {
+            for part in parts {
+                if let StringPart::Expr(expr) = part {
+                    collect_value_references(scope, expr, names);
+                }
+            }
+        }
+        ExprKind::Tuple(items) => {
+            for item in items {
+                collect_value_references(scope, item, names);
+            }
+        }
+        ExprKind::Quantity { value, .. } => collect_value_references(scope, value, names),
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Grad(expr)
+        | ExprKind::Divergence(expr)
+        | ExprKind::Curl(expr)
+        | ExprKind::MaterialDerivative(expr)
+        | ExprKind::FrameConversion { expr, .. }
+        | ExprKind::Abs(expr)
+        | ExprKind::Where(expr) => collect_value_references(scope, expr, names),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_value_references(scope, lhs, names);
+            collect_value_references(scope, rhs, names);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_value_references(scope, callee, names);
+            for arg in args {
+                match arg {
+                    physis_syntax::ast::Argument::Positional(expr)
+                    | physis_syntax::ast::Argument::Named { value: expr, .. } => {
+                        collect_value_references(scope, expr, names);
+                    }
+                }
+            }
+        }
+        ExprKind::Restrict { base, .. } | ExprKind::Partial { expr: base, .. } => {
+            collect_value_references(scope, base, names);
+        }
+        ExprKind::Index { base, index } => {
+            collect_value_references(scope, base, names);
+            collect_value_references(scope, index, names);
+        }
+        ExprKind::Integral {
+            integrand, measure, ..
+        } => {
+            collect_value_references(scope, integrand, names);
+            if let Some(measure) = measure {
+                names.insert(measure.clone());
+            }
+        }
     }
 }
 
@@ -639,4 +723,15 @@ pub(crate) fn warning(
     detail: impl Into<String>,
 ) -> CheckDiagnostic {
     CheckDiagnostic::warning(declaration, kind, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_formula;
+
+    #[test]
+    fn parse_formula_returns_none_on_overflow() {
+        let huge = format!("H{}", i128::MAX);
+        assert!(parse_formula(&format!("{huge}H1")).is_none());
+    }
 }

@@ -80,14 +80,17 @@ impl SpectralBasis {
     ///
     /// # Errors
     ///
-    /// Returns [`BasisError`] when an axis is empty or odd, or when
-    /// `k_band >= min(nx, ny) / 2`.
+    /// Returns [`BasisError`] when an axis is empty, odd, or not a power of
+    /// two, or when `k_band >= min(nx, ny) / 2`.
     pub fn new(nx: usize, ny: usize, k_band: usize) -> Result<Self, BasisError> {
         if nx == 0 || ny == 0 {
             return Err(BasisError::Empty);
         }
         if nx % 2 == 1 || ny % 2 == 1 {
             return Err(BasisError::OddLength);
+        }
+        if !nx.is_power_of_two() || !ny.is_power_of_two() {
+            return Err(BasisError::NotPowerOfTwo);
         }
         if k_band >= nx.min(ny) / 2 {
             return Err(BasisError::BandTooWide);
@@ -246,6 +249,14 @@ pub struct SpectralOperator {
 /// numerically comfortable.
 pub const MULTIPLIER_LIMIT: f64 = 1.0 - 1.0 / 1_048_576.0;
 
+fn clamp_multiplier(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(-MULTIPLIER_LIMIT, MULTIPLIER_LIMIT)
+    } else {
+        0.0
+    }
+}
+
 impl SpectralOperator {
     /// An operator whose multipliers start at one: the untrained map is the
     /// identity.
@@ -265,7 +276,7 @@ impl SpectralOperator {
         );
         let mut params = vec![MULTIPLIER_LIMIT; basis.mode_count()];
         for (param, &value) in params.iter_mut().zip(multipliers) {
-            *param = value.clamp(-MULTIPLIER_LIMIT, MULTIPLIER_LIMIT);
+            *param = clamp_multiplier(value);
         }
         Self {
             basis,
@@ -296,10 +307,7 @@ impl SpectralOperator {
             self.basis.mode_count(),
             "wrong parameter count"
         );
-        self.params = params
-            .into_iter()
-            .map(|value| value.clamp(-MULTIPLIER_LIMIT, MULTIPLIER_LIMIT))
-            .collect();
+        self.params = params.into_iter().map(clamp_multiplier).collect();
     }
 
     /// Multiplier of retained mode `(p, q)`, or `None` outside the band.
@@ -310,7 +318,7 @@ impl SpectralOperator {
     }
 
     fn param_at(&self, index: usize) -> f64 {
-        self.params[index].clamp(-MULTIPLIER_LIMIT, MULTIPLIER_LIMIT)
+        clamp_multiplier(self.params[index])
     }
 
     /// Applies the operator to a field without any conservation fix-up.

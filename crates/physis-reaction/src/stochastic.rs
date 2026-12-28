@@ -286,12 +286,15 @@ pub fn tau_leap(
     let mut times = vec![0.0];
     let mut states = vec![counts.clone()];
     let mut time = 0.0_f64;
-    let mut step = tau;
+    let step = tau;
 
     while time < t_end {
+        let mut dt = step.min(t_end - time);
+        if !(dt > 0.0) || time + dt <= time {
+            return Err(StochasticError::StepRejected { time, tau: dt });
+        }
         let mut accepted = None;
         for _attempt in 0..32 {
-            let dt = step.min(t_end - time);
             let saved = rng.clone();
             let propensities = net.propensities(&counts, volume)?;
             let mut trial = counts.clone();
@@ -322,18 +325,22 @@ pub fn tau_leap(
                 }
             }
             if valid {
-                accepted = Some(trial);
+                accepted = Some((trial, dt));
                 break;
             }
-            // Redraw with a smaller step from the same RNG state.
+            // Redraw with a smaller step from the same RNG state without
+            // permanently shrinking the nominal step size.
             *rng = saved;
-            step *= 0.5;
+            dt *= 0.5;
+            if !(dt > 0.0) || time + dt <= time {
+                break;
+            }
         }
-        let Some(trial) = accepted else {
-            return Err(StochasticError::StepRejected { time, tau: step });
+        let Some((trial, used_dt)) = accepted else {
+            return Err(StochasticError::StepRejected { time, tau: dt });
         };
         counts = trial;
-        time += step.min(t_end - time);
+        time += used_dt;
         times.push(time);
         states.push(counts.clone());
     }
@@ -460,5 +467,29 @@ mod tests {
         let mut rng = Rng::from_seed(1);
         let result = gillespie_direct(&net, &[10, 10], 1.0, 100.0, 5, &mut rng);
         assert!(matches!(result, Err(StochasticError::EventLimit { .. })));
+    }
+
+    #[test]
+    fn tau_leap_does_not_permanently_shrink_step() {
+        let mut net = ReactionNetwork::new(["A", "B"]).unwrap();
+        net.add_reaction(
+            ReactionSpec::new("decay", [("A", 1.0)], [("B", 1.0)]).with_law(MassAction::new(1.0)),
+        )
+        .unwrap();
+        let mut rng = Rng::from_seed(7);
+        // Nominal tau = 1.0 overshoots early, then succeeds again on later steps
+        // without staying stuck at a tiny halved step size.
+        let run = tau_leap(&net, &[100, 0], 1.0, 10.0, 1.0, &mut rng).unwrap();
+        assert!(run.counts.iter().all(|c| c[0] + c[1] == 100));
+        assert!(run.times.last().copied().unwrap() >= 10.0);
+        let max_used_dt = run
+            .times
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_used_dt > 0.5,
+            "step stayed permanently shrunk: max_used_dt={max_used_dt}"
+        );
     }
 }

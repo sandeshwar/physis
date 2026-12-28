@@ -188,18 +188,22 @@ impl Trajectory {
     }
 }
 
-fn rk4_step(state: &[f64], dt: f64, derivative: impl Fn(&[f64]) -> Vec<f64>) -> Vec<f64> {
+fn rk4_step(
+    state: &[f64],
+    dt: f64,
+    derivative: impl Fn(&[f64]) -> Result<Vec<f64>, NetworkError>,
+) -> Result<Vec<f64>, NetworkError> {
     let n = state.len();
-    let k1 = derivative(state);
+    let k1 = derivative(state)?;
     let stage = |base: &[f64], k: &[f64], factor: f64| -> Vec<f64> {
         (0..n).map(|i| base[i] + factor * dt * k[i]).collect()
     };
-    let k2 = derivative(&stage(state, &k1, 0.5));
-    let k3 = derivative(&stage(state, &k2, 0.5));
-    let k4 = derivative(&stage(state, &k3, 1.0));
-    (0..n)
+    let k2 = derivative(&stage(state, &k1, 0.5))?;
+    let k3 = derivative(&stage(state, &k2, 0.5))?;
+    let k4 = derivative(&stage(state, &k3, 1.0))?;
+    Ok((0..n)
         .map(|i| state[i] + dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]))
-        .collect()
+        .collect())
 }
 
 /// One RK4 step of size `dt`, without error control.
@@ -209,9 +213,9 @@ pub fn rk4_step_plain(
     dt: f64,
 ) -> Result<Vec<f64>, DeterministicError> {
     net.check_state(state)?;
-    Ok(rk4_step(state, dt, |s| {
-        net.derivatives(s).expect("state length already checked")
-    }))
+    let next = rk4_step(state, dt, |s| net.derivatives(s))?;
+    net.check_state(&next)?;
+    Ok(next)
 }
 
 /// One step with the step-doubling estimate and Richardson extrapolation.
@@ -222,10 +226,10 @@ pub fn step_doubling(
     dt: f64,
 ) -> Result<StepReport, DeterministicError> {
     net.check_state(state)?;
-    let derivative = |s: &[f64]| net.derivatives(s).expect("state length already checked");
-    let full = rk4_step(state, dt, derivative);
-    let half = rk4_step(state, dt / 2.0, derivative);
-    let half = rk4_step(&half, dt / 2.0, derivative);
+    let derivative = |s: &[f64]| net.derivatives(s);
+    let full = rk4_step(state, dt, derivative)?;
+    let half = rk4_step(state, dt / 2.0, derivative)?;
+    let half = rk4_step(&half, dt / 2.0, derivative)?;
     let mut extrapolated = Vec::with_capacity(state.len());
     let mut error = Vec::with_capacity(state.len());
     for (fine, coarse) in half.iter().zip(&full) {
@@ -282,9 +286,33 @@ pub fn integrate(
         attempts += 1;
         dt = dt.min(t_end - time).min(cfg.max_dt);
 
-        let mut report = step_doubling(net, time, &state, dt)?;
-        let norm = error_norm(&state, &report.error, cfg);
-        if norm <= 1.0 {
+        let report = match step_doubling(net, time, &state, dt) {
+            Ok(report) => report,
+            Err(DeterministicError::Network(NetworkError::NonPhysicalInput(_))) => {
+                trajectory.steps.push(StepReport {
+                    time,
+                    dt,
+                    accepted: false,
+                    state: state.clone(),
+                    error: vec![f64::INFINITY; state.len()],
+                });
+                if dt <= cfg.min_dt {
+                    return Err(DeterministicError::StepUnderflow { time, dt });
+                }
+                dt = (dt * 0.5).max(cfg.min_dt);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let state_valid = net.check_state(&report.state).is_ok();
+        let error_valid = report.error.iter().all(|e| e.is_finite());
+        let norm = if state_valid && error_valid {
+            error_norm(&state, &report.error, cfg)
+        } else {
+            f64::INFINITY
+        };
+        let mut report = report;
+        if norm.is_finite() && norm <= 1.0 {
             let growth = if norm > 0.0 {
                 (0.9 * norm.powf(-0.2)).clamp(0.2, 5.0)
             } else {
@@ -303,7 +331,11 @@ pub fn integrate(
             if dt <= cfg.min_dt {
                 return Err(DeterministicError::StepUnderflow { time, dt });
             }
-            let shrink = (0.9 * norm.powf(-0.25)).clamp(0.2, 1.0);
+            let shrink = if norm.is_finite() {
+                (0.9 * norm.powf(-0.25)).clamp(0.2, 1.0)
+            } else {
+                0.5
+            };
             dt = (dt * shrink).max(cfg.min_dt);
         }
     }
@@ -511,5 +543,34 @@ mod tests {
                 NetworkError::VectorLength { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn shrinks_step_on_negative_intermediate_stage_and_fixed_step_errors() {
+        let net = decay(10.0);
+        // With k = 10 and dt = 0.5, intermediate RK4 stages go negative.
+        assert!(matches!(
+            rk4_step_plain(&net, &[1.0, 0.0], 0.5),
+            Err(DeterministicError::Network(NetworkError::NonPhysicalInput(
+                "concentrations"
+            )))
+        ));
+        assert!(matches!(
+            integrate_fixed(&net, &[1.0, 0.0], 0.5, 1),
+            Err(DeterministicError::Network(NetworkError::NonPhysicalInput(
+                "concentrations"
+            )))
+        ));
+
+        let cfg = Rk4Config {
+            initial_dt: 0.5,
+            min_dt: 1e-12,
+            max_dt: 0.5,
+            ..Rk4Config::with_tolerance(1e-8, 1e-8)
+        };
+        let trajectory = integrate(&net, &[1.0, 0.0], 1.0, &cfg).unwrap();
+        assert!(trajectory.rejected_steps() >= 1);
+        let analytic = (-10.0_f64).exp();
+        assert!((trajectory.final_state()[0] - analytic).abs() < 1e-6);
     }
 }

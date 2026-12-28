@@ -105,13 +105,28 @@ fn side(
             complete = false;
             continue;
         };
-        accumulate_species(
+        if !accumulate_species(
             species,
             coefficient,
             &mut atoms,
             &mut molar_mass,
             &mut charge,
-        );
+        ) {
+            diagnostics.push(error(
+                &reaction.name,
+                DiagnosticKind::Dimensional {
+                    detail: format!(
+                        "stoichiometric balance overflowed for species `{}`",
+                        term.species
+                    ),
+                },
+                format!(
+                    "stoichiometric balance overflowed for species `{}`",
+                    term.species
+                ),
+            ));
+            complete = false;
+        }
     }
     if complete {
         Some(Side {
@@ -130,11 +145,16 @@ fn accumulate_species(
     atoms: &mut BTreeMap<String, i128>,
     molar_mass: &mut Option<i128>,
     charge: &mut i128,
-) {
+) -> bool {
     for (element, count) in &species.atoms {
-        let total = coefficient.checked_mul(*count).unwrap_or(i128::MAX);
+        let Some(total) = coefficient.checked_mul(*count) else {
+            return false;
+        };
         let entry = atoms.entry(element.clone()).or_insert(0);
-        *entry = entry.saturating_add(total);
+        let Some(sum) = entry.checked_add(total) else {
+            return false;
+        };
+        *entry = sum;
     }
     match (species.molar_mass, *molar_mass) {
         (Some(mass), Some(total)) => {
@@ -144,7 +164,14 @@ fn accumulate_species(
         }
         _ => *molar_mass = None,
     }
-    *charge = charge.saturating_add(coefficient.saturating_mul(species.charge));
+    let Some(scaled_charge) = coefficient.checked_mul(species.charge) else {
+        return false;
+    };
+    let Some(total_charge) = charge.checked_add(scaled_charge) else {
+        return false;
+    };
+    *charge = total_charge;
+    true
 }
 
 fn coefficient(

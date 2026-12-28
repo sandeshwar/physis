@@ -156,15 +156,18 @@ impl Solution {
     pub fn gradient(&self, i: usize, j: usize) -> [f64; 2] {
         let value = |ii: usize, jj: usize| self.values[jj * self.nx + ii];
         let axis = |i: usize, j: usize, along_x: bool| {
-            let (last, step) = if along_x {
-                (self.nx - 1, 1usize)
+            let (coord, len, step) = if along_x {
+                (i, self.nx, 1usize)
             } else {
-                (self.ny - 1, self.nx)
+                (j, self.ny, self.nx)
             };
+            if len <= 1 {
+                return 0.0;
+            }
             let flat = j * self.nx + i;
-            if i == 0 && along_x || j == 0 && !along_x {
+            if coord == 0 {
                 (self.values[flat + step] - self.values[flat]) / self.h
-            } else if i == last && along_x || j == last && !along_x {
+            } else if coord + 1 == len {
                 (self.values[flat] - self.values[flat - step]) / self.h
             } else if along_x {
                 (value(i + 1, j) - value(i - 1, j)) / (2.0 * self.h)
@@ -337,7 +340,12 @@ fn wall_value(edge: &Edge, index: usize) -> Option<f64> {
 /// Harmonic mean of two positive conductivities, the face rule everywhere in
 /// this crate (it is what makes laminates exact).
 pub fn harmonic(a: f64, b: f64) -> f64 {
-    2.0 * a * b / (a + b)
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if hi == 0.0 {
+        0.0
+    } else {
+        lo * (2.0 / (1.0 + lo / hi))
+    }
 }
 
 /// Convenience: an isotropic steady problem over the unit square from a fine

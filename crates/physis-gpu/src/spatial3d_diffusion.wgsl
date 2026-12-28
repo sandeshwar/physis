@@ -7,11 +7,14 @@
 // `D * (c_left - c_right) * dt / h²` in a residual and materialises whole
 // molecules, so the molecule ledger stays integer and conservative.
 //
-// Two dispatches run per step so no atomics are needed:
+// Three dispatches run per step so no atomics are needed:
 //
 //   1. `edge_flux` computes every positive-axis face from the old counts,
 //      writes the carried residual and the integer move for the face.
-//   2. `apply_counts` gathers each slot's six incident moves and updates its
+//   2. `budget_outflows` caps each unpinned slot's combined outgoing moves to
+//      its pre-step count and returns any trimmed amount to the face residual.
+//      Because each face has at most one sender, slots never race.
+//   3. `apply_counts` gathers each slot's six incident moves and updates its
 //      counts. Pinned slots never change.
 //
 // The host precomputes `alpha[k] = D_k * dt / h²` in double-single, so the
@@ -62,18 +65,23 @@ struct Truncated {
     frac: Ds,
 };
 
+fn ds_norm(value: Ds, one: f32) -> Ds {
+    let pair = ds_two_sum(value.hi, value.lo, one);
+    return Ds(pair.x, pair.y);
+}
+
 // Splits `value` into `trunc(value)` and the leftover in (-1, 1). The whole
 // part is kept as a double-single pair because the molecule counts run well
 // past f32's exact-integer range.
 fn ds_trunc_split(value: Ds, one: f32) -> Truncated {
-    let canonical = ds_quick_two_sum(value.hi, value.lo, one);
+    let canonical = ds_two_sum(value.hi, value.lo, one);
     let base = trunc(canonical.x);
     let remainder_pair = ds_two_sum(ds_opaque_sub(canonical.x, base, one), canonical.y, one);
     let remainder = Ds(remainder_pair.x, remainder_pair.y);
     let extra = trunc(remainder.hi + remainder.lo);
-    let whole_pair = ds_quick_two_sum(base, extra, one);
+    let whole_pair = ds_two_sum(base, extra, one);
     let whole = Ds(whole_pair.x, whole_pair.y);
-    let frac = ds_add(remainder, Ds(-extra, 0.0), one);
+    let frac = ds_norm(ds_add(remainder, Ds(-extra, 0.0), one), one);
     return Truncated(whole, frac);
 }
 
@@ -118,8 +126,83 @@ fn edge_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else if (total(whole) < 0.0 && total(whole) < -there_total) {
             whole = ds_neg(there);
         }
-        residuals[face] = pack(ds_sub(carried, whole, one));
-        moved[face] = pack(whole);
+        residuals[face] = pack(ds_norm(ds_sub(carried, whole, one), one));
+        moved[face] = pack(ds_norm(whole, one));
+    }
+}
+
+@compute @workgroup_size(64)
+fn budget_outflows(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= params.slots * params.species) {
+        return;
+    }
+    let slot = index / params.species;
+    let kind = index % params.species;
+    if ((flags[slot] & PINNED) != 0u) {
+        return;
+    }
+    let one = params.one;
+    let here = ds_norm(unpack(counts[index]), one);
+    var outflow = Ds(0.0, 0.0);
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let pos_nb = neighbours[slot * 6u + axis * 2u];
+        if (pos_nb != NO_SLOT) {
+            let face = (slot * 3u + axis) * params.species + kind;
+            let m = ds_norm(unpack(moved[face]), one);
+            if (total(m) > 0.0) {
+                outflow = ds_norm(ds_add(outflow, m, one), one);
+            }
+        }
+        let neg_nb = neighbours[slot * 6u + axis * 2u + 1u];
+        if (neg_nb != NO_SLOT) {
+            let face = (neg_nb * 3u + axis) * params.species + kind;
+            let m = ds_norm(unpack(moved[face]), one);
+            if (total(m) < 0.0) {
+                outflow = ds_norm(ds_add(outflow, ds_neg(m), one), one);
+            }
+        }
+    }
+    var excess = ds_norm(ds_sub(outflow, here, one), one);
+    if (total(excess) <= 0.0) {
+        return;
+    }
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        if (total(excess) <= 0.0) {
+            break;
+        }
+        let pos_nb = neighbours[slot * 6u + axis * 2u];
+        if (pos_nb != NO_SLOT) {
+            let face = (slot * 3u + axis) * params.species + kind;
+            let m = ds_norm(unpack(moved[face]), one);
+            if (total(m) > 0.0) {
+                var cut = excess;
+                if (total(ds_sub(excess, m, one)) >= 0.0) {
+                    cut = m;
+                }
+                moved[face] = pack(ds_norm(ds_sub(m, cut, one), one));
+                residuals[face] = pack(ds_norm(ds_add(unpack(residuals[face]), cut, one), one));
+                excess = ds_norm(ds_sub(excess, cut, one), one);
+            }
+        }
+        if (total(excess) <= 0.0) {
+            break;
+        }
+        let neg_nb = neighbours[slot * 6u + axis * 2u + 1u];
+        if (neg_nb != NO_SLOT) {
+            let face = (neg_nb * 3u + axis) * params.species + kind;
+            let m = ds_norm(unpack(moved[face]), one);
+            if (total(m) < 0.0) {
+                let mag = ds_neg(m);
+                var cut = excess;
+                if (total(ds_sub(excess, mag, one)) >= 0.0) {
+                    cut = mag;
+                }
+                moved[face] = pack(ds_norm(ds_add(m, cut, one), one));
+                residuals[face] = pack(ds_norm(ds_sub(unpack(residuals[face]), cut, one), one));
+                excess = ds_norm(ds_sub(excess, cut, one), one);
+            }
+        }
     }
 }
 

@@ -379,3 +379,37 @@ fn periodic_projection_matches_the_cpu_solver() {
         "periodic 24^3",
     );
 }
+
+#[test]
+fn all_solid_projection3d_returns_zero_without_nan() {
+    let Some((device, _guard)) = device_or_skip("all_solid_projection3d_returns_zero_without_nan")
+    else {
+        return;
+    };
+    let (nx, ny, nz) = (4_u32, 4_u32, 4_u32);
+    let cells = (nx * ny * nz) as usize;
+    let body = vec![true; cells];
+    let mut gpu = PressureProjection3D::new(
+        &device,
+        GpuGrid3D::new(nx, ny, nz).unwrap(),
+        ProjectionConfig3D::new(0.25, 0.25, 0.25),
+        Some(&body),
+    )
+    .unwrap();
+    assert_eq!(gpu.fluid_cells(), 0);
+    let solved = gpu.solve(&vec![1.0; cells], None).unwrap();
+    assert_eq!(solved.iterations, 0);
+    assert_eq!(solved.residual, 0.0);
+    assert!(solved.pressure.iter().all(|&p| p == 0.0));
+
+    let vx = vec![0.5; (nx as usize + 1) * ny as usize * nz as usize];
+    let vy = vec![-0.25; nx as usize * (ny as usize + 1) * nz as usize];
+    let vz = vec![0.1; nx as usize * ny as usize * (nz as usize + 1)];
+    let projected = gpu.project(&vx, &vy, &vz, 0.1, None).unwrap();
+    assert_eq!(projected.iterations, 0);
+    assert_eq!(projected.residual, 0.0);
+    assert!(projected.pressure.iter().all(|&p| p == 0.0));
+    assert!(projected.velocity_x.iter().all(|v| v.is_finite()));
+    assert!(projected.velocity_y.iter().all(|v| v.is_finite()));
+    assert!(projected.velocity_z.iter().all(|v| v.is_finite()));
+}

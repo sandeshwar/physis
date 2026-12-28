@@ -146,6 +146,11 @@ pub struct LocalAdvance {
 impl Scalar2D {
     /// Advances the field with two-level local time stepping.
     ///
+    /// When `fine_cells > 0`, the split update takes explicit forward-Euler
+    /// substeps and ignores `model.time` (including
+    /// [`crate::flux::TimeScheme::Heun`]). When all cells are coarse, it
+    /// delegates to [`Scalar2D::advance`] and honours `model.time`.
+    ///
     /// # Errors
     ///
     /// Returns [`StepError`] for invalid `dt_requested` or a model that does

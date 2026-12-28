@@ -87,3 +87,13 @@ fn two_hundred_runtime_steps_keep_drift_at_zero() {
         "field re-sum drift after 200 steps: {drift:e}"
     );
 }
+
+#[test]
+fn uniform_field_shift_percent_is_zero() {
+    let before = Field::from_values(4, 4, vec![1.0; 16]).unwrap();
+    let mut predicted = Field::from_values(4, 4, vec![2.0; 16]).unwrap();
+    let mut guard = ConservationGuard::new();
+    let correction = guard.correct(&before, &mut predicted);
+    assert_eq!(correction.shift_percent_of_range, 0.0);
+    assert_eq!(correction.drift, 0.0);
+}

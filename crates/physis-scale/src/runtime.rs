@@ -304,10 +304,12 @@ where
         .collect();
     let mut p = z.clone();
     let mut rho = dot_zip(&r, &z);
+    let mut iterations = max_iterations;
     for iteration in 1..=max_iterations {
         apply(&p, &mut ap);
         let pap = dot_zip(&p, &ap);
         if pap <= 0.0 || !pap.is_finite() {
+            iterations = iteration;
             break;
         }
         let alpha = rho / pap;
@@ -326,10 +328,18 @@ where
                 },
             );
         }
+        if !residual.is_finite() {
+            iterations = iteration;
+            break;
+        }
         for i in 0..n {
             z[i] = r[i] / diag[i].max(f64::MIN_POSITIVE);
         }
         let rho_new = dot_zip(&r, &z);
+        if rho == 0.0 || !rho.is_finite() || !rho_new.is_finite() {
+            iterations = iteration;
+            break;
+        }
         let beta = rho_new / rho;
         for i in 0..n {
             p[i] = z[i] + beta * p[i];
@@ -339,7 +349,7 @@ where
     (
         x,
         CgOutcome {
-            iterations: max_iterations,
+            iterations,
             residual,
             converged: false,
         },
@@ -654,6 +664,18 @@ impl Runtime {
         if cfg.max_picard == 0 {
             return Err(RuntimeError::BadConfig("max_picard must be at least one"));
         }
+        // `f64::INFINITY` is used by `RuntimeConfig::coarse_only` to disable
+        // patch creation, so reject only NaN and negative values here.
+        if cfg.create_tol.is_nan() || cfg.create_tol < 0.0 {
+            return Err(RuntimeError::BadConfig(
+                "create_tol must be non-negative and not NaN",
+            ));
+        }
+        if !(cfg.retire_tol.is_finite() && cfg.retire_tol >= 0.0) {
+            return Err(RuntimeError::BadConfig(
+                "retire_tol must be finite and non-negative",
+            ));
+        }
         if cfg.retire_tol >= cfg.create_tol {
             return Err(RuntimeError::BadConfig(
                 "retire_tol must sit below create_tol, or patches chatter",
@@ -676,6 +698,11 @@ impl Runtime {
                 supplied: initial.len(),
                 required: nx * ny,
             });
+        }
+        if initial.iter().any(|v| !v.is_finite()) {
+            return Err(RuntimeError::BadConfig(
+                "initial temperature values must be finite",
+            ));
         }
         let coarse = (nx / ratio, ny / ratio);
         let mut base = Vec::with_capacity(coarse.0 * coarse.1);
@@ -781,6 +808,9 @@ impl Runtime {
 
     /// Fine field of a live patch, `None` when the cell is not zoomed.
     pub fn patch_values(&self, cell: (usize, usize)) -> Option<(usize, Vec<f64>)> {
+        if cell.0 >= self.coarse.0 || cell.1 >= self.coarse.1 {
+            return None;
+        }
         let index = cell.1 * self.coarse.0 + cell.0;
         self.patches
             .get(&index)
@@ -902,14 +932,18 @@ impl Runtime {
         let i = index % nx;
         let j = index / nx;
         let at = |ii: usize, jj: usize| self.u[jj * nx + ii];
-        let x = if i == 0 {
+        let x = if nx <= 1 {
+            0.0
+        } else if i == 0 {
             (at(1, j) - at(0, j)) / self.h
         } else if i + 1 == nx {
             (at(nx - 1, j) - at(nx - 2, j)) / self.h
         } else {
             (at(i + 1, j) - at(i - 1, j)) / (2.0 * self.h)
         };
-        let y = if j == 0 {
+        let y = if ny <= 1 {
+            0.0
+        } else if j == 0 {
             (at(i, 1) - at(i, 0)) / self.h
         } else if j + 1 == ny {
             (at(i, ny - 1) - at(i, ny - 2)) / self.h

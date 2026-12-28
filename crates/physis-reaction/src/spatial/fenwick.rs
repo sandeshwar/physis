@@ -71,7 +71,7 @@ impl Fenwick {
             return None;
         }
         let mut index = 0;
-        let mut bit = self.len.next_power_of_two() >> 1;
+        let mut bit = 1_usize << (usize::BITS - 1 - self.len.leading_zeros());
         let mut remaining = target;
         while bit > 0 {
             let next = index + bit;
@@ -127,5 +127,22 @@ mod tests {
         let tree = Fenwick::new(0);
         assert_eq!(tree.total(), 0.0);
         assert_eq!(tree.locate(0.0), None);
+    }
+
+    #[test]
+    fn locate_handles_power_of_two_lengths() {
+        let zero = Fenwick::from_slice(&[0.0]);
+        assert_eq!(zero.locate(0.0), None);
+
+        let two = Fenwick::from_slice(&[2.0, 3.0]);
+        assert_eq!(two.locate(0.0), Some(0));
+        assert_eq!(two.locate(2.0), Some(1));
+        assert_eq!(two.locate(5.0), None);
+        assert_eq!(two.locate(10.0), None);
+
+        let values = [0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0];
+        let eight = Fenwick::from_slice(&values);
+        assert_eq!(eight.locate(3.0), Some(7));
+        assert_eq!(eight.locate(7.0), None);
     }
 }

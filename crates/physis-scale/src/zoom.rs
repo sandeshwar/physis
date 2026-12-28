@@ -241,29 +241,29 @@ impl Patch {
                     let d = (u(px + 1, py) - u(px, py)) / self.h;
                     (crate::grid::harmonic(k(px, py), k(px + 1, py)) * d, d)
                 } else {
-                    let d = (u(px, py) - walls[1][py]) / self.h;
-                    (2.0 * k(px, py) * d, d)
+                    let d = 2.0 * (walls[1][py] - u(px, py)) / self.h;
+                    (k(px, py) * d, d)
                 };
                 let (west, dx_west) = if px > 0 {
                     let d = (u(px, py) - u(px - 1, py)) / self.h;
                     (crate::grid::harmonic(k(px, py), k(px - 1, py)) * d, d)
                 } else {
-                    let d = (u(px, py) - walls[0][py]) / self.h;
-                    (2.0 * k(px, py) * d, d)
+                    let d = 2.0 * (u(px, py) - walls[0][py]) / self.h;
+                    (k(px, py) * d, d)
                 };
                 let (north, dy_north) = if py + 1 < side {
                     let d = (u(px, py + 1) - u(px, py)) / self.h;
                     (crate::grid::harmonic(k(px, py), k(px, py + 1)) * d, d)
                 } else {
-                    let d = (u(px, py) - walls[3][px]) / self.h;
-                    (2.0 * k(px, py) * d, d)
+                    let d = 2.0 * (walls[3][px] - u(px, py)) / self.h;
+                    (k(px, py) * d, d)
                 };
                 let (south, dy_south) = if py > 0 {
                     let d = (u(px, py) - u(px, py - 1)) / self.h;
                     (crate::grid::harmonic(k(px, py), k(px, py - 1)) * d, d)
                 } else {
-                    let d = (u(px, py) - walls[2][px]) / self.h;
-                    (2.0 * k(px, py) * d, d)
+                    let d = 2.0 * (u(px, py) - walls[2][px]) / self.h;
+                    (k(px, py) * d, d)
                 };
                 flux[0] += 0.5 * (east + west);
                 flux[1] += 0.5 * (north + south);
@@ -713,4 +713,55 @@ pub fn relative_l2(coarse: &Solution, fine: &Solution, ratio: usize) -> f64 {
         }
     }
     (num / den).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_response_matches_exact_series_laminate() {
+        let side = 8;
+        let h = 1.0 / side as f64;
+        let mut values = vec![0.0; side * side];
+        for j in 0..side {
+            for i in 0..side {
+                values[j * side + i] = if i % 2 == 0 { 100.0 } else { 1.0 };
+            }
+        }
+        let fine = FineField::new(side, side, values).unwrap();
+        let mut patch = Patch::spawn(&fine, 0, 0, side, h).unwrap();
+
+        let total_r: f64 = (0..side)
+            .map(|i| h / if i % 2 == 0 { 100.0 } else { 1.0 })
+            .sum();
+        let flux_exact = 1.0 / total_r;
+        let mut profile = Vec::with_capacity(side);
+        let mut prefix = 0.0;
+        for i in 0..side {
+            let ki = if i % 2 == 0 { 100.0 } else { 1.0 };
+            profile.push(flux_exact * (prefix + 0.5 * h / ki));
+            prefix += h / ki;
+        }
+        let walls = [vec![0.0; side], vec![1.0; side], profile.clone(), profile];
+        patch.solve(&walls).unwrap();
+        let (flux, grad) = patch.mean_response(&walls);
+        assert!(
+            (grad[0] - 1.0).abs() < 1e-10,
+            "mean x-gradient {:.12} != 1.0",
+            grad[0]
+        );
+        assert!(
+            (flux[0] - flux_exact).abs() / flux_exact < 1e-10,
+            "mean x-flux {:.12} != {flux_exact:.12}",
+            flux[0]
+        );
+        let fitted = flux[0] / grad[0];
+        let harmonic = 200.0 / 101.0;
+        assert!(
+            (fitted - harmonic).abs() / harmonic < 1e-10,
+            "fitted Kxx {fitted:.12} != {harmonic:.12}"
+        );
+        assert!(flux[1].abs() < 1e-10 && grad[1].abs() < 1e-10);
+    }
 }

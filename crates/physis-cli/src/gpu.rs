@@ -18,7 +18,7 @@ use physis_discir::flow3d::{
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
     FaceVector2D, FaceVector3D, Grid2D, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region,
-    Region3D, Scalar2D, Scalar3D, TimeScheme,
+    Region3D, Scalar2D, Scalar3D, TaylorGreen3D, TimeScheme,
 };
 use physis_gpu::{
     AmrBrick2D, AmrBrick3D, CoupledModel, CoupledModel3D, Device, DsAmrTransport2D,
@@ -34,7 +34,7 @@ use physis_reaction::spatial3d::{EdgeDiffuser, EdgeDiffusion, SpatialError3};
 
 use crate::lower::{
     FlowThermal3DConfig, FlowThermalConfig, ReactionConfig, ReactionSpatial3DConfig,
-    Thermal3DConfig, ThermalConfig,
+    Thermal3DConfig, ThermalConfig, VelocityProfile3D,
 };
 use crate::simulate::{
     Amr3dOutcome, AmrOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink,
@@ -117,6 +117,10 @@ pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
         .filter(|field| field.diffusivity > 0.0)
         .count();
     config.network.reactions().len() == 1
+        && matches!(
+            config.network.reactions()[0].law(),
+            physis_reaction::rate::RateLaw::MichaelisMenten(_)
+        )
         && mobile_species == 1
         && config.grid.nx() * config.grid.ny() >= device_diffusion_min_cells()
 }
@@ -131,9 +135,18 @@ pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
         .iter()
         .filter(|field| field.diffusivity > 0.0)
         .count();
+    let michaelis_menten = config.network.reactions().len() == 1
+        && matches!(
+            config.network.reactions()[0].law(),
+            physis_reaction::rate::RateLaw::MichaelisMenten(_)
+        );
     if config.network.reactions().len() > 1 || mobile_species > 1 {
         "multiple reactions or diffusing species keep the reaction diffusion step on the CPU \
          backend; the device kernel transports a single diffusing species"
+            .to_owned()
+    } else if !michaelis_menten {
+        "the device reaction kernel only implements Michaelis–Menten uptake; this reaction keeps \
+         the step on the CPU backend"
             .to_owned()
     } else if cells >= threshold {
         let wall = if config.permeability.is_finite() {
@@ -220,6 +233,11 @@ pub struct Spatial3DDiffuser<'a> {
     device: &'a Device,
     solver: Option<SpatialDiffusion3D<'a>>,
     slots: usize,
+    species: usize,
+    spacing: f64,
+    neighbours: Vec<u32>,
+    flags: Vec<u32>,
+    diffusivities: Vec<f64>,
 }
 
 impl<'a> Spatial3DDiffuser<'a> {
@@ -229,25 +247,41 @@ impl<'a> Spatial3DDiffuser<'a> {
             device,
             solver: None,
             slots: 0,
+            species: 0,
+            spacing: 0.0,
+            neighbours: Vec::new(),
+            flags: Vec::new(),
+            diffusivities: Vec::new(),
         }
     }
 }
 
+fn spatial3d_flags(view: &EdgeDiffusion<'_>) -> Vec<u32> {
+    (0..view.slots)
+        .map(|slot| {
+            let mut flag = 0_u32;
+            if view.stochastic[slot] {
+                flag |= 1;
+            }
+            if view.pinned[slot] {
+                flag |= 2;
+            }
+            flag
+        })
+        .collect()
+}
+
 impl EdgeDiffuser for Spatial3DDiffuser<'_> {
     fn diffuse(&mut self, view: &mut EdgeDiffusion<'_>) -> Result<(), SpatialError3> {
-        if self.solver.is_none() || self.slots != view.slots {
-            let flags: Vec<u32> = (0..view.slots)
-                .map(|slot| {
-                    let mut flag = 0_u32;
-                    if view.stochastic[slot] {
-                        flag |= 1;
-                    }
-                    if view.pinned[slot] {
-                        flag |= 2;
-                    }
-                    flag
-                })
-                .collect();
+        let flags = spatial3d_flags(view);
+        let graph_changed = self.solver.is_none()
+            || self.slots != view.slots
+            || self.species != view.species
+            || self.spacing.to_bits() != view.spacing.to_bits()
+            || self.neighbours.as_slice() != view.neighbours
+            || self.flags != flags
+            || self.diffusivities.as_slice() != view.diffusivities;
+        if graph_changed {
             let solver = SpatialDiffusion3D::new(
                 self.device,
                 view.slots,
@@ -259,6 +293,11 @@ impl EdgeDiffuser for Spatial3DDiffuser<'_> {
             )
             .map_err(|error| SpatialError3::DiffusionBackend(error.to_string()))?;
             self.slots = view.slots;
+            self.species = view.species;
+            self.spacing = view.spacing;
+            self.neighbours = view.neighbours.to_vec();
+            self.flags = flags;
+            self.diffusivities = view.diffusivities.to_vec();
             self.solver = Some(solver);
         }
         let solver = self
@@ -1531,7 +1570,7 @@ fn flow_config_3d_gpu(config: &FlowThermal3DConfig) -> FlowConfig3D {
         .with_brinkman(config.brinkman)
         .with_bounds(FlowBounds3D::no_slip())
         .with_advection(AdvectionScheme::LimitedSecondOrderUpwind)
-        .with_pressure_tolerance(f64::INFINITY);
+        .with_pressure_tolerance(1.0e-11);
     flow_config.pressure_max_iterations = 0;
     if let Some(buoyancy) = config.buoyancy {
         flow_config = flow_config.with_buoyancy(buoyancy);
@@ -1827,7 +1866,10 @@ fn execute_coupled_3d_held(
 ) -> Result<Outcome, String> {
     let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d_gpu(config))
         .map_err(|error| format!("the flow solver could not be built: {error}"))?;
-    if config.velocity != [0.0, 0.0, 0.0] {
+    if let Some(VelocityProfile3D::TaylorGreen { amplitude }) = config.velocity_profile {
+        let vortex = TaylorGreen3D::new(amplitude);
+        flow.set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
+    } else if config.velocity != [0.0, 0.0, 0.0] {
         let velocity = config.velocity;
         flow.set_velocity_fn(|_, _, _| velocity);
     }
@@ -1972,7 +2014,12 @@ fn execute_coupled_3d_free(
     }
     let mut coupled = Flow3DBody::new(config.grid.clone(), flow_config_3d_gpu(config), body)
         .map_err(|error| format!("the coupled 3D flow could not be built: {error}"))?;
-    if config.velocity != [0.0, 0.0, 0.0] {
+    if let Some(VelocityProfile3D::TaylorGreen { amplitude }) = config.velocity_profile {
+        let vortex = TaylorGreen3D::new(amplitude);
+        coupled
+            .flow_mut()
+            .set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
+    } else if config.velocity != [0.0, 0.0, 0.0] {
         let velocity = config.velocity;
         coupled.flow_mut().set_velocity_fn(|_, _, _| velocity);
     }
@@ -3104,4 +3151,101 @@ fn haloed_field(field: &Scalar2D, grid: GpuGrid) -> Vec<f64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reaction_note, reaction_uses_device, spatial3d_flags};
+    use crate::lower::{ReactionConfig, SpeciesField};
+    use physis_discir::{CflControl, Grid2D, Location, Region, Scalar2D};
+    use physis_reaction::spatial3d::EdgeDiffusion;
+    use physis_reaction::{MassAction, ReactionNetwork, ReactionSpec};
+
+    #[test]
+    fn reaction_uses_device_rejects_single_mass_action() {
+        let mut network = ReactionNetwork::new(["A", "B"]).unwrap();
+        network
+            .add_reaction(
+                ReactionSpec::new("decay", [("A", 1.0)], [("B", 1.0)])
+                    .with_law(MassAction::new(1.0)),
+            )
+            .unwrap();
+        let grid = Grid2D::square(1.0, 256).unwrap();
+        let config = ReactionConfig {
+            region: Region::disk(&grid, [0.5, 0.5], 0.25),
+            species_fields: vec![
+                SpeciesField {
+                    initial: Scalar2D::constant(grid.clone(), Location::Cell, 1.0),
+                    diffusivity: 1.0e-5,
+                },
+                SpeciesField {
+                    initial: Scalar2D::constant(grid.clone(), Location::Cell, 0.0),
+                    diffusivity: 0.0,
+                },
+            ],
+            grid,
+            diffusivity: 1.0e-5,
+            wall_value: 1.0,
+            permeability: f64::INFINITY,
+            network,
+            reaction_index: 0,
+            substrate: 0,
+            substrate_delta: -1,
+            vmax: 0.0,
+            km: 0.0,
+            analytic_depth: None,
+            formulas: Vec::new(),
+            duration: 1.0,
+            cfl: CflControl::new(0.5),
+            notes: Vec::new(),
+        };
+        assert!(!reaction_uses_device(&config));
+        assert!(reaction_note(&config).contains("Michaelis–Menten"));
+    }
+
+    #[test]
+    fn spatial3d_flags_reflect_reclassification() {
+        let mut counts = [1_u64, 0];
+        let mut residuals = [0.0_f64; 6];
+        let mut touched = Vec::new();
+        let neighbours = [u32::MAX; 12];
+        let diffusivities = [1.0e-6];
+        let before_flags = {
+            let before = EdgeDiffusion {
+                slots: 2,
+                species: 1,
+                spacing: 1.0,
+                area: 1.0,
+                dt: 0.1,
+                counts: &mut counts,
+                residuals: &mut residuals,
+                pinned: &[false, true],
+                stochastic: &[false, false],
+                neighbours: &neighbours,
+                diffusivities: &diffusivities,
+                touched: &mut touched,
+            };
+            spatial3d_flags(&before)
+        };
+        let after_flags = {
+            let after = EdgeDiffusion {
+                slots: 2,
+                species: 1,
+                spacing: 1.0,
+                area: 1.0,
+                dt: 0.1,
+                counts: &mut counts,
+                residuals: &mut residuals,
+                pinned: &[false, true],
+                stochastic: &[true, false],
+                neighbours: &neighbours,
+                diffusivities: &diffusivities,
+                touched: &mut touched,
+            };
+            spatial3d_flags(&after)
+        };
+        assert_eq!(before_flags, vec![0, 2]);
+        assert_eq!(after_flags, vec![1, 2]);
+        assert_ne!(before_flags, after_flags);
+    }
 }

@@ -1306,8 +1306,9 @@ cover.
 - **Conservation proofs beyond the check heuristic.** `conserves X` checks the
   canonical density and flux dimensions of `X`: an equation must contain a
   divergence of a flux with those dimensions whose sign balances the
-  conserved-density time derivative (`∂ρ/∂t + ∇·J = source`), or a zero-flux
-  density rate (`∂ρ/∂t == 0`). A claim whose density rate is balanced only by a
+  conserved-density time derivative (`∂ρ/∂t - ∇·σ = source`, equivalently
+  `∂ρ/∂t = ∇·σ + source`, so an outward flux `J` enters as `σ = -J`), or a
+  zero-flux density rate (`∂ρ/∂t == 0`). A claim whose density rate is balanced only by a
   source or sink is rejected. A source written alongside a divergence is
   accepted as a balance with sources rather than a strict conservation law.
   Non-zero boundary terms (surface integrals and surface traces) in a law that

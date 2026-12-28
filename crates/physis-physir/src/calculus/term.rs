@@ -584,14 +584,20 @@ impl Term {
         })
     }
 
-    /// `∂self/∂var`. Time derivatives divide the dimension by time and keep
-    /// the frame, so that [`super::check_frames`] can reject a Eulerian
+    /// `∂self/∂var`. Spatial coordinate derivatives (`x`, `y`, `z`) divide the
+    /// dimension by length and time derivatives divide by time; all keep the
+    /// frame, so that [`super::check_frames`] can reject an Eulerian
     /// derivative of a Lagrangian quantity.
     pub fn partial(self, var: impl Into<String>) -> Term {
-        let statics = Statics::new(per_time(self.dimension()), self.form(), self.frame());
+        let var = var.into();
+        let dimension = match var.as_str() {
+            "x" | "y" | "z" => per_length(self.dimension()),
+            _ => per_time(self.dimension()),
+        };
+        let statics = Statics::new(dimension, self.form(), self.frame());
         Term {
             kind: TermKind::Partial {
-                var: var.into(),
+                var,
                 expr: Box::new(self),
             },
             statics,
@@ -949,7 +955,7 @@ pub(crate) fn modulo_shape(lhs: Shape, rhs: Shape) -> Result<Shape, Diagnostic> 
             lhs.form, rhs.form
         )));
     }
-    if !lhs.dimension.is_dimensionless() || !rhs.dimension.is_dimensionless() {
+    if lhs.dimension != Dimension::dimensionless() || rhs.dimension != Dimension::dimensionless() {
         return Err(diagnostic(format!(
             "modulo needs dimensionless operands, found `{}` and `{}`",
             lhs.dimension, rhs.dimension
@@ -983,7 +989,7 @@ pub(crate) fn index_shape(base: Shape, index: Shape) -> Result<Shape, Diagnostic
             index.form
         )));
     }
-    if !index.dimension.is_dimensionless() {
+    if index.dimension != Dimension::dimensionless() {
         return Err(diagnostic(format!(
             "an index must be dimensionless, found `{}`",
             index.dimension
@@ -1189,7 +1195,13 @@ fn apply_shape(function: &str, args: &[Term]) -> Result<Shape, Diagnostic> {
                 )));
             }
             let statics = args[0].statics();
-            if !statics.dimension.is_dimensionless() || statics.form != Form::Point {
+            let valid_dim = if matches!(function, "sin" | "cos") {
+                statics.dimension == Dimension::dimensionless()
+                    || statics.dimension == Dimension::ratio(physis_core::RatioKind::Angle)
+            } else {
+                statics.dimension == Dimension::dimensionless()
+            };
+            if !valid_dim || statics.form != Form::Point {
                 return Err(diagnostic(format!(
                     "`{function}` needs a dimensionless scalar, found `{}`",
                     statics

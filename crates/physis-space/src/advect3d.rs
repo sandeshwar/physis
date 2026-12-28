@@ -264,13 +264,27 @@ pub fn run3(
 /// Plans one master interval and subcycles every bucket, flushing each bucket
 /// at its own boundary. Mirrors [`crate::advect::step_interval`] in 3D.
 pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Advection3) -> Plan3 {
+    assert!(
+        scheme.dx.is_finite() && scheme.dx > 0.0,
+        "cell size dx must be finite and positive, got {}",
+        scheme.dx
+    );
+    let dt = schedule.config().dt;
+    assert!(
+        dt.is_finite() && dt >= 0.0,
+        "time step dt must be finite and non-negative, got {dt}"
+    );
+    assert!(
+        scheme.velocity.iter().all(|v| v.is_finite()),
+        "advection velocity must be finite, got {:?}",
+        scheme.velocity
+    );
     let plan = {
         let space_ref: &Space3 = space;
         schedule.plan_interval(space_ref, &mut |key, tile| {
             max_gradient(space_ref, *key, tile)
         })
     };
-    let dt = schedule.config().dt;
     let dx = scheme.dx;
     let levels = usize::from(schedule.bucket_levels());
     let master = schedule.master_substeps();
@@ -303,6 +317,11 @@ pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Adv
             for key in plan.bucket(bucket) {
                 carried.add_tile_tracked(space, *key, scheme.velocity, &mut changed);
             }
+            if bucket == 0 {
+                for &key in &woken {
+                    carried.add_tile_tracked(space, key, scheme.velocity, &mut changed);
+                }
+            }
         }
         loop {
             let newly: Vec<Key3> = schedule
@@ -326,6 +345,7 @@ pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Adv
             }
             for key in newly {
                 schedule.wake(key);
+                schedule.record_woken_steps(master - substep);
                 woken.insert(key);
                 // A woken brick starts a fresh window: it receives nothing
                 // from the substeps it slept through.

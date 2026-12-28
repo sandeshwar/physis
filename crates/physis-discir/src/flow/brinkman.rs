@@ -81,22 +81,39 @@ pub(crate) struct FaceMask {
 }
 
 impl FaceMask {
-    /// Marks every face whose adjacent cell is part of the body.
-    pub fn build(grid: &Grid2D, body: &Region) -> Self {
+    /// Marks every face whose adjacent cell is part of the body, wrapping
+    /// across periodic seams so duplicate boundary faces stay consistent.
+    pub fn build(grid: &Grid2D, body: &Region, wrap: [bool; 2]) -> Self {
         let (nx, ny) = (grid.nx(), grid.ny());
         let mut u = vec![false; (nx + 1) * ny];
         for j in 0..ny {
             for i in 0..=nx {
-                let west = i > 0 && body.contains(i - 1, j);
-                let east = i < nx && body.contains(i, j);
+                let west = if i > 0 {
+                    body.contains(i - 1, j)
+                } else {
+                    wrap[0] && body.contains(nx - 1, j)
+                };
+                let east = if i < nx {
+                    body.contains(i, j)
+                } else {
+                    wrap[0] && body.contains(0, j)
+                };
                 u[i + j * (nx + 1)] = west || east;
             }
         }
         let mut v = vec![false; nx * (ny + 1)];
         for j in 0..=ny {
             for i in 0..nx {
-                let south = j > 0 && body.contains(i, j - 1);
-                let north = j < ny && body.contains(i, j);
+                let south = if j > 0 {
+                    body.contains(i, j - 1)
+                } else {
+                    wrap[1] && body.contains(i, ny - 1)
+                };
+                let north = if j < ny {
+                    body.contains(i, j)
+                } else {
+                    wrap[1] && body.contains(i, 0)
+                };
                 v[i + j * nx] = south || north;
             }
         }
@@ -159,21 +176,32 @@ pub(crate) fn penalize(
     )
 }
 
-/// Largest speed on a face touching the body: the effective slip velocity.
-pub(crate) fn slip_speed(u: &Scalar2D, v: &Scalar2D, grid: &Grid2D, mask: &FaceMask) -> f64 {
+/// Largest slip speed relative to the solid velocity on any face touching the body.
+pub(crate) fn slip_speed(
+    u: &Scalar2D,
+    v: &Scalar2D,
+    grid: &Grid2D,
+    mask: &FaceMask,
+    brinkman: &Brinkman,
+) -> f64 {
     let (nx, ny) = (grid.nx(), grid.ny());
+    let [x0, y0] = grid.origin();
     let mut slip: f64 = 0.0;
     for j in 0..ny {
         for i in 0..=nx {
             if mask.u_at(grid, i, j) {
-                slip = slip.max(u.value(i as isize, j as isize).abs());
+                let point = [x0 + i as f64 * grid.dx(), y0 + (j as f64 + 0.5) * grid.dy()];
+                let target = brinkman.solid_velocity_at(point)[0];
+                slip = slip.max((u.value(i as isize, j as isize) - target).abs());
             }
         }
     }
     for j in 0..=ny {
         for i in 0..nx {
             if mask.v_at(grid, i, j) {
-                slip = slip.max(v.value(i as isize, j as isize).abs());
+                let point = [x0 + (i as f64 + 0.5) * grid.dx(), y0 + j as f64 * grid.dy()];
+                let target = brinkman.solid_velocity_at(point)[1];
+                slip = slip.max((v.value(i as isize, j as isize) - target).abs());
             }
         }
     }

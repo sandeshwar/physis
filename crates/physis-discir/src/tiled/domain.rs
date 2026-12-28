@@ -234,7 +234,9 @@ impl TiledDomain {
     ///
     /// The model must be sampled on the same grid and must use
     /// [`AdvectionScheme::Upwind`]; its velocity, diffusivity and capacity are
-    /// sliced into one padded model per brick.
+    /// sliced into one padded model per brick. The tiled stepper always takes
+    /// explicit forward-Euler substeps and ignores `model.time` (including
+    /// [`crate::flux::TimeScheme::Heun`]).
     ///
     /// # Errors
     ///

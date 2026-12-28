@@ -187,14 +187,27 @@ impl ConservationGuard {
             predicted.len(),
             "conservation compares fields with different cell counts"
         );
+        assert!(
+            before.iter().all(|value| value.is_finite()),
+            "conservation reference field contains a non-finite value"
+        );
+        assert!(
+            predicted.iter().all(|value| value.is_finite()),
+            "conservation predicted field contains a non-finite value"
+        );
         let target = ExactSum::of_values(before);
         let current = ExactSum::of_values(predicted);
         let defect = current.difference(&target);
         let cells = predicted.len() as f64;
 
         let shift = -defect.value() / cells;
+        assert!(shift.is_finite(), "conservation shift is non-finite");
         for value in predicted.iter_mut() {
             *value += shift;
+            assert!(
+                value.is_finite(),
+                "conservation shift produced a non-finite value"
+            );
         }
 
         let corrected = ExactSum::of_values(predicted);
@@ -216,11 +229,16 @@ impl ConservationGuard {
             min = min.min(value);
             max = max.max(value);
         }
-        let range = (max - min).max(f64::MIN_POSITIVE);
+        let range = max - min;
+        let shift_percent_of_range = if range > 0.0 && range.is_finite() {
+            100.0 * shift.abs() / range
+        } else {
+            0.0
+        };
         Correction {
             defect: defect.value(),
             shift,
-            shift_percent_of_range: 100.0 * shift.abs() / range,
+            shift_percent_of_range,
             field_residual: residual.value(),
             drift,
         }

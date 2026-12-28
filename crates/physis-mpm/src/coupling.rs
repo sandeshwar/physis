@@ -542,6 +542,7 @@ impl Coupling<PlasticBody> {
     ) -> Result<Self, CouplingError> {
         let (effective_gravity, drag_coefficient, relaxation_time) =
             coupling_setup(&particles, &config)?;
+        plastic.dt = config.dt;
         plastic.gravity = [0.0; 3];
         plastic.scheme = TransferScheme::Apic;
         plastic.walls = Walls::open();
@@ -585,6 +586,7 @@ impl Coupling<FractureBody> {
     ) -> Result<Self, CouplingError> {
         let (effective_gravity, drag_coefficient, relaxation_time) =
             coupling_setup(&particles, &config)?;
+        fracture.dt = config.dt;
         fracture.gravity = [0.0; 3];
         fracture.scheme = TransferScheme::Apic;
         fracture.walls = Walls::open();
@@ -627,6 +629,7 @@ impl Coupling<PlasticDamageBody> {
     ) -> Result<Self, CouplingError> {
         let (effective_gravity, drag_coefficient, relaxation_time) =
             coupling_setup(&particles, &coupling)?;
+        config.dt = coupling.dt;
         config.gravity = [0.0; 3];
         config.scheme = TransferScheme::Apic;
         config.walls = Walls::open();
@@ -976,5 +979,51 @@ mod tests {
         assert_eq!(step.body.step, 1);
         assert_eq!(coupling.damage_body().report().step, 1);
         assert!((coupling.effective_gravity()[2] + 4.905).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn coupled_body_constructors_sync_dt_to_coupling_config() {
+        let density = 2000.0;
+        let geometry = Grid3D::cube(1.0, 8).unwrap();
+        let elastic = NeoHookean::from_youngs(1.0e6, 0.3, density).unwrap();
+        let particles = block([0.48, 0.48, 0.48], [0.52, 0.52, 0.52], 0.01, density).unwrap();
+        let config = CouplingConfig::new(2.0e-3, 1000.0, 0.5, 1.0e-3)
+            .with_gravity([0.0, 0.0, -9.81])
+            .with_drag(DragModel::Stokes);
+
+        let plastic = Coupling::plastic(
+            geometry.clone(),
+            J2Plasticity::new(elastic.clone(), 1.0e5, 0.0).unwrap(),
+            particles.clone(),
+            PlasticConfig::new(9.0e-3),
+            config,
+        )
+        .unwrap();
+        assert_eq!(plastic.plastic_body().dt(), 2.0e-3);
+
+        let damage = Coupling::damage(
+            geometry.clone(),
+            elastic.clone(),
+            particles.clone(),
+            FractureParams::new(200.0, 1.6, 0.01, 1.0e6).unwrap(),
+            FractureConfig::new(9.0e-3),
+            config,
+        )
+        .unwrap();
+        assert_eq!(damage.damage_body().config().dt, 2.0e-3);
+
+        let pd_mat = crate::PlasticDamage::new(
+            J2Plasticity::new(elastic, 1.0e5, 0.0).unwrap(),
+            FractureParams::new(200.0, 1.6, 0.01, 1.0e6).unwrap(),
+        );
+        let pd = Coupling::plastic_damage(
+            geometry,
+            pd_mat,
+            particles,
+            crate::PlasticDamageConfig::new(9.0e-3),
+            config,
+        )
+        .unwrap();
+        assert_eq!(pd.plastic_damage_body().config().dt, 2.0e-3);
     }
 }

@@ -189,3 +189,23 @@ fn diffusion_scheme_in_source_matches_the_rust_api() {
     assert_eq!(actual.values, expected.values);
     invalid(&with_scheme("unlimited"), "diffusion_scheme");
 }
+
+#[test]
+fn fourier_signed_flux_factors_hoist_out_of_mul_and_div() {
+    let source = r#"
+        domain Rod : Volume2D<m> [box: (0..1, 0..1)]
+        field u : Scalar<K> @Cell over Rod = 300<K> + 10<K> * cos(x[0] / 1<m>)
+        field k : Scalar<m²/s> @Cell over Rod = 0.01<m²/s>
+        law HeatMul() over Rod {
+            let j = -k * grad(u)
+            d/dt(u) + div(2 * j) == 0<K/s>
+        }
+        solve Run for 0.1<s> { timestep: fixed(dt: 0.01<s>) }
+    "#;
+    let result_mul = simulate(&program(source, 6));
+    assert!(result_mul.values[0].iter().all(|v| v.is_finite()));
+
+    let source_div = source.replace("div(2 * j)", "div(j / 2)");
+    let result_div = simulate(&program(&source_div, 6));
+    assert!(result_div.values[0].iter().all(|v| v.is_finite()));
+}

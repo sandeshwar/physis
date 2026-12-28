@@ -183,7 +183,10 @@ impl Quantity {
                 right: Box::new(*other.unit.dimension()),
             });
         }
-        Ok(other.value * other.unit.scale() / self.unit.scale())
+        if other.unit.scale() == self.unit.scale() {
+            return Ok(other.value);
+        }
+        Ok(other.value * (other.unit.scale() / self.unit.scale()))
     }
 }
 
@@ -351,5 +354,16 @@ mod tests {
     fn display_uses_angle_bracket_syntax() {
         assert_eq!(quantity(101325.0, "Pa").to_string(), "101325<Pa>");
         assert_eq!(quantity(0.6, "W/(m*K)").to_string(), "0.6<W/(m·K)>");
+    }
+
+    #[test]
+    fn converted_value_avoids_scale_overflow_and_underflow() {
+        let large = quantity(1e307, "km");
+        let sum = large.add(&large).unwrap();
+        assert_eq!(sum.value(), 2e307);
+        assert!(sum.value().is_finite());
+
+        let tiny = quantity(1e-315, "mm");
+        assert_eq!(tiny.add(&tiny).unwrap().value(), 1e-315_f64 + 1e-315_f64);
     }
 }

@@ -210,6 +210,7 @@ impl Rates {
             let mut upper = 0.0_f64;
             let mut norm = 0.0_f64;
             let mut lower = f64::INFINITY;
+            let mut underflowed = false;
             for (i, row) in rows.iter().enumerate() {
                 let sum = row
                     .sources
@@ -217,8 +218,12 @@ impl Rates {
                     .chain(row.transport.iter().flatten())
                     .map(|&(j, rate)| rate * weights[j])
                     .sum::<f64>();
-                if !sum.is_finite() || (weights[i] == 0.0 && sum > 0.0) {
+                if !sum.is_finite() {
                     return Err("non-finite stability rate".to_owned());
+                }
+                if weights[i] == 0.0 && sum > 0.0 {
+                    underflowed = true;
+                    break;
                 }
                 if weights[i] > 0.0 {
                     let rate = sum / weights[i];
@@ -227,6 +232,9 @@ impl Rates {
                 }
                 next[i] = weights[i].sqrt() * sum.sqrt();
                 norm = norm.max(next[i]);
+            }
+            if underflowed {
+                break;
             }
             bound = bound.min(upper);
             if norm == 0.0 || upper <= lower * (1.0 + 1e-9) {
@@ -1087,5 +1095,23 @@ mod tests {
         assert!(error(&p).contains("non-finite"));
         p.fields[0].initial = Scalar::Exp(Box::new(Const(1e10)));
         assert!(error(&p).contains("initial u"));
+    }
+
+    #[test]
+    fn rates_bound_survives_weight_underflow_on_finite_coupled_system() {
+        let rows = vec![
+            Rates {
+                sources: vec![(0, 1e-300), (1, 1e-300)],
+                transport: Vec::new(),
+            },
+            Rates {
+                sources: vec![(0, 1e300), (1, 1.0)],
+                transport: Vec::new(),
+            },
+        ];
+        let mut weights = vec![0.0; 2];
+        let mut next = vec![0.0; 2];
+        let bound = Rates::bound(&rows, &mut weights, &mut next).expect("finite bound");
+        assert!(bound.is_finite() && bound > 0.0, "{bound}");
     }
 }

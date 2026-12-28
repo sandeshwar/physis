@@ -103,7 +103,7 @@ fn lo_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let residual = dst_lo[index] + params.alpha.x * lap_lo + centre_lo;
     // ...renormalised against the high part so `|lo| <= ulp(hi) / 2` and the pair
     // keeps its full ~48 bits instead of staying a few ulps wide.
-    let renorm = ds_quick_two_sum(dst_hi[index], residual, params.alpha.y);
+    let renorm = ds_two_sum(dst_hi[index], residual, params.alpha.y);
     dst_hi[index] = renorm.x;
     dst_lo[index] = renorm.y;
 }

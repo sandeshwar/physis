@@ -198,3 +198,36 @@ fn adaptively_split_run_conserves_mass_and_beats_the_flat_grid() {
     );
     assert!(error_adaptive < error_flat, "refinement did not help");
 }
+
+#[test]
+fn patch_build_rejects_domain_overflow() {
+    assert_eq!(
+        Patch::uniform(1, 1, [u32::MAX, 1], |_, _| 0.0).unwrap_err(),
+        physis_space::refine::RefineError::DomainOverflow
+    );
+}
+
+#[test]
+#[should_panic(expected = "diffusivity must be finite and non-negative")]
+fn advance_with_diffusion_rejects_negative_diffusivity() {
+    let mut patch = Patch::uniform(1, 0, [1, 1], |_, _| 1.0).unwrap();
+    patch.advance_with_diffusion(&physis_space::refine::Flow::new([0.0, 0.0]), 0.1, -1.0);
+}
+
+#[test]
+#[should_panic(expected = "time step must be finite")]
+fn advance_with_diffusion_rejects_nan_dt() {
+    let mut patch = Patch::uniform(1, 0, [1, 1], |_, _| 1.0).unwrap();
+    patch.advance_with_diffusion(&physis_space::refine::Flow::new([0.0, 0.0]), f64::NAN, 0.0);
+}
+
+#[test]
+#[should_panic(expected = "advection velocity must be finite")]
+fn advance_with_diffusion_rejects_inf_velocity() {
+    let mut patch = Patch::uniform(1, 0, [1, 1], |_, _| 1.0).unwrap();
+    patch.advance_with_diffusion(
+        &physis_space::refine::Flow::new([f64::INFINITY, 0.0]),
+        0.1,
+        0.0,
+    );
+}

@@ -192,9 +192,50 @@ fn taylor_green_regime_rejects_out_of_band_inputs() {
     // maximum.
     assert!(regime.check_speed(MAX_SPEED_3D).is_ok());
     assert!(regime.check_speed(MAX_SPEED_3D * 1.01).is_err());
+    assert!(regime.check_speed(-0.01).is_err());
 
     // A face velocity with the same peak speed is accepted.
     let mut face = FaceVector3D::uniform(&Grid3D::cube(1.0, LATTICE_3D).unwrap(), [0.01, 0.0, 0.0]);
     face.set_bounds(Bounds3D::periodic());
     assert!(regime.check_speed(face.max_speed()).is_ok());
+}
+
+#[test]
+fn nonuniform_training_validates_ridge_and_supports_non_cubic_basis() {
+    use physis_surrogate::FourierBasis3D;
+    use physis_surrogate::nonuniform3d::{
+        NonUniformOperator3D, NonUniformTrainError, try_train_nonuniform_3d,
+    };
+
+    let basis = FourierBasis3D::new(8, 16, 8, 1).unwrap();
+    let regime = Regime3D::periodic(8, 16, 8, 1, 1.0);
+    let velocity = TaylorGreen3D::new(0.01);
+    let mut op = NonUniformOperator3D::new(basis, regime, velocity).unwrap();
+
+    let empty = try_train_nonuniform_3d(&mut op, &[], &NonUniformTrainConfig::default());
+    assert_eq!(empty.err(), Some(NonUniformTrainError::EmptySamples));
+
+    let sample = physis_surrogate::data3d::Sample3D {
+        input: Field3D::from_values(8, 16, 8, vec![1.0; 8 * 16 * 8]).unwrap(),
+        output: Field3D::from_values(8, 16, 8, vec![1.0; 8 * 16 * 8]).unwrap(),
+    };
+    for ridge in [0.0, -1.0e-9, f64::INFINITY] {
+        let err = try_train_nonuniform_3d(
+            &mut op,
+            std::slice::from_ref(&sample),
+            &NonUniformTrainConfig { ridge },
+        )
+        .err();
+        assert_eq!(err, Some(NonUniformTrainError::InvalidRidge(ridge)));
+    }
+    let nan_err = try_train_nonuniform_3d(
+        &mut op,
+        std::slice::from_ref(&sample),
+        &NonUniformTrainConfig { ridge: f64::NAN },
+    )
+    .err();
+    assert!(matches!(
+        nan_err,
+        Some(NonUniformTrainError::InvalidRidge(v)) if v.is_nan()
+    ));
 }

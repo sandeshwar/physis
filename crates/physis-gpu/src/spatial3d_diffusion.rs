@@ -40,6 +40,7 @@ pub struct SpatialDiffusion3D<'a> {
     spacing: f64,
     diffusivities: Vec<f64>,
     pipeline_flux: wgpu::ComputePipeline,
+    pipeline_budget: wgpu::ComputePipeline,
     pipeline_apply: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     counts: wgpu::Buffer,
@@ -78,11 +79,27 @@ impl<'a> SpatialDiffusion3D<'a> {
                 "species count {species} is outside the u32 range"
             )));
         }
-        if neighbours.len() != slots * 6 {
+        let neighbour_len = slots
+            .checked_mul(6)
+            .ok_or_else(|| GpuError::LimitExceeded("neighbour table length overflows".to_owned()))?;
+        if u32::try_from(neighbour_len).is_err() {
+            return Err(GpuError::LimitExceeded(
+                "neighbour table length exceeds u32 indexing".to_owned(),
+            ));
+        }
+        if neighbours.len() != neighbour_len {
             return Err(GpuError::InvalidConfig(format!(
-                "neighbour table needs {} entries, got {}",
-                slots * 6,
+                "neighbour table needs {neighbour_len} entries, got {}",
                 neighbours.len()
+            )));
+        }
+        if let Some((index, &neighbour)) = neighbours
+            .iter()
+            .enumerate()
+            .find(|&(_, &n)| n != u32::MAX && n as usize >= slots)
+        {
+            return Err(GpuError::InvalidConfig(format!(
+                "neighbour entry {index} references slot {neighbour}, outside 0..{slots}"
             )));
         }
         if flags.len() != slots {
@@ -113,7 +130,23 @@ impl<'a> SpatialDiffusion3D<'a> {
 
         let slots_u32 = slots as u32;
         let species_u32 = species as u32;
-        let faces = slots * 3 * species;
+        let slot_species = slots
+            .checked_mul(species)
+            .ok_or_else(|| GpuError::LimitExceeded("slots * species overflows".to_owned()))?;
+        if u32::try_from(slot_species).is_err() {
+            return Err(GpuError::LimitExceeded(
+                "slots * species exceeds u32 indexing".to_owned(),
+            ));
+        }
+        let faces = slots
+            .checked_mul(3)
+            .and_then(|v| v.checked_mul(species))
+            .ok_or_else(|| GpuError::LimitExceeded("edge residual count overflows".to_owned()))?;
+        if u32::try_from(faces).is_err() {
+            return Err(GpuError::LimitExceeded(
+                "edge residual count exceeds u32 indexing".to_owned(),
+            ));
+        }
         let check = |bytes: u64, label: &str| -> Result<(), GpuError> {
             let limits = device.limits();
             if bytes > limits.max_storage_buffer_binding_size {
@@ -130,10 +163,19 @@ impl<'a> SpatialDiffusion3D<'a> {
             }
             Ok(())
         };
-        check((slots * species) as u64 * 8, "counts")?;
-        check(faces as u64 * 8, "edge residuals")?;
-        check(slots as u64 * 6 * 4, "neighbour table")?;
-        let groups = (slots * species).div_ceil(WORKGROUP as usize) as u32;
+        let counts_bytes = (slot_species as u64)
+            .checked_mul(8)
+            .ok_or_else(|| GpuError::LimitExceeded("counts buffer size overflows".to_owned()))?;
+        let faces_bytes = (faces as u64)
+            .checked_mul(8)
+            .ok_or_else(|| GpuError::LimitExceeded("edge residual buffer size overflows".to_owned()))?;
+        let neighbours_bytes = (neighbour_len as u64)
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::LimitExceeded("neighbour buffer size overflows".to_owned()))?;
+        check(counts_bytes, "counts")?;
+        check(faces_bytes, "edge residuals")?;
+        check(neighbours_bytes, "neighbour table")?;
+        let groups = slot_species.div_ceil(WORKGROUP as usize) as u32;
         if groups > device.limits().max_compute_workgroups_per_dimension {
             return Err(GpuError::LimitExceeded(format!(
                 "diffusion dispatch needs {groups} workgroups, limit is {}",
@@ -180,6 +222,15 @@ impl<'a> SpatialDiffusion3D<'a> {
             compilation_options: Default::default(),
             cache: None,
         });
+        let pipeline_budget =
+            wgpu_device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("physis spatial 3D diffusion budget"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("budget_outflows"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let pipeline_apply =
             wgpu_device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("physis spatial 3D diffusion counts"),
@@ -229,6 +280,7 @@ impl<'a> SpatialDiffusion3D<'a> {
             spacing,
             diffusivities: diffusivities.to_vec(),
             pipeline_flux,
+            pipeline_budget,
             pipeline_apply,
             group,
             counts,
@@ -302,6 +354,15 @@ impl<'a> SpatialDiffusion3D<'a> {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline_flux);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physis spatial 3D diffusion outflow budget"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline_budget);
             pass.set_bind_group(0, &self.group, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
         }

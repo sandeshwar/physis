@@ -10,7 +10,7 @@
 //! The pass never fails: a rewrite that cannot be typed (for example a sum of
 //! incompatible dimensions during folding) is simply left unfolded.
 
-use physis_core::{Quantity, Rational};
+use physis_core::{Dimension, Quantity, Rational};
 
 use crate::Diagnostic;
 use crate::calculus::diagnostic;
@@ -224,7 +224,11 @@ fn simplify_at(term: &Term, depth: usize) -> Term {
                 .iter()
                 .map(|arg| simplify_at(arg, inner))
                 .collect::<Vec<_>>();
-            if args.iter().all(Term::is_zero) {
+            if matches!(
+                function.as_str(),
+                "sin" | "tanh" | "atan" | "erf" | "min" | "max"
+            ) && args.iter().all(Term::is_zero)
+            {
                 return Term::zero(term.dimension(), term.form(), term.frame());
             }
             let folded = Term::apply(function, args.clone())
@@ -349,7 +353,7 @@ fn simplify_product(factors: Vec<Term>, statics: Statics, depth: usize) -> Term 
     let mut rest = Vec::with_capacity(flat.len());
     for factor in flat {
         if let TermKind::Constant(quantity) = &factor.kind {
-            if quantity.is_dimensionless() && quantity.value() == 1.0 {
+            if *quantity.dimension() == Dimension::dimensionless() && quantity.value() == 1.0 {
                 continue;
             }
             constant = Some(match constant.take() {
@@ -429,12 +433,18 @@ fn distribute(sum: Term, base: &Term) -> Result<Term, Diagnostic> {
 }
 
 fn simplify_quotient(lhs: Term, rhs: Term, term: &Term, depth: usize) -> Term {
+    if rhs.is_zero() {
+        return Term::from_parts(
+            TermKind::Quotient(Box::new(lhs), Box::new(rhs)),
+            term.statics(),
+        );
+    }
     if let (TermKind::Constant(a), TermKind::Constant(b)) = (&lhs.kind, &rhs.kind)
         && let Ok(quotient) = a.div(b)
     {
         return Term::constant(quotient);
     }
-    if lhs.is_zero() || rhs.is_zero() {
+    if lhs.is_zero() {
         return Term::zero(term.dimension(), term.form(), term.frame());
     }
     if rhs.form() == Form::Point
@@ -461,7 +471,7 @@ fn simplify_power(base: Term, exponent: Rational, term: &Term, depth: usize) -> 
     {
         return Term::constant(powered);
     }
-    if base.is_zero() {
+    if base.is_zero() && exponent > Rational::zero() {
         return Term::zero(term.dimension(), term.form(), term.frame());
     }
     let nested = match &base.kind {

@@ -85,8 +85,24 @@ fn check_domain(domain: &Domain, diagnostics: &mut Vec<CheckDiagnostic>) {
 
 fn check_material(material: &Material, diagnostics: &mut Vec<CheckDiagnostic>) {
     check_bindings(&material.name, &material.entries, diagnostics);
+    for equation in &material.constitutive {
+        check_expr(
+            &material.name,
+            &format!("constitutive `{}`", equation.target),
+            &equation.value,
+            diagnostics,
+        );
+    }
     for phase in &material.phases {
         check_bindings(&material.name, &phase.entries, diagnostics);
+        for equation in &phase.constitutive {
+            check_expr(
+                &material.name,
+                &format!("constitutive `{}` in phase `{}`", equation.target, phase.name),
+                &equation.value,
+                diagnostics,
+            );
+        }
     }
 }
 

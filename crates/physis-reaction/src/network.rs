@@ -444,12 +444,12 @@ impl ReactionNetwork {
             .reactions
             .iter()
             .map(|reaction| {
-                let substrates: Vec<u64> = reaction
-                    .expanded
-                    .iter()
-                    .map(|index| counts[*index])
-                    .collect();
-                reaction.law.propensity(&substrates, volume)
+                reaction.law.propensity_for_stoichiometry(
+                    counts,
+                    &reaction.substrates,
+                    &reaction.expanded,
+                    volume,
+                )
             })
             .collect())
     }
@@ -624,5 +624,27 @@ mod tests {
         let half = binding.propensities(&[10, 5, 0], 0.5).unwrap()[0];
         assert!((full - 20.0).abs() < 1e-12);
         assert!((half - 40.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn propensities_apply_combinatorics_and_availability_guards() {
+        let mut net = ReactionNetwork::new(["A", "B", "C"]).unwrap();
+        net.add_reaction(
+            ReactionSpec::new("dimer", [("A", 2.0)], [("B", 1.0)]).with_law(MassAction::new(0.5)),
+        )
+        .unwrap();
+        net.add_reaction(
+            ReactionSpec::new("mm_pair", [("A", 1.0), ("B", 1.0)], [("C", 1.0)])
+                .with_law(crate::rate::MichaelisMenten::new(2.0, 1.0).with_substrate(1)),
+        )
+        .unwrap();
+        assert_eq!(net.propensities(&[0, 5, 0], 1.0).unwrap()[0], 0.0);
+        assert_eq!(net.propensities(&[1, 5, 0], 1.0).unwrap()[0], 0.0);
+        // 2 A -> B: k * n_A * (n_A - 1) / V
+        assert!((net.propensities(&[2, 5, 0], 1.0).unwrap()[0] - 1.0).abs() < 1e-12);
+        assert!((net.propensities(&[3, 5, 0], 2.0).unwrap()[0] - 1.5).abs() < 1e-12);
+        // Michaelis-Menten on B must not fire when co-reactant A is depleted.
+        assert_eq!(net.propensities(&[0, 5, 0], 1.0).unwrap()[1], 0.0);
+        assert!((net.propensities(&[1, 1, 0], 1.0).unwrap()[1] - 1.0).abs() < 1e-12);
     }
 }

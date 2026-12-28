@@ -527,9 +527,9 @@ impl FractureBody {
     pub fn step(&mut self) -> Result<DamageReport, FractureError> {
         self.prime()?;
         self.scatter()?;
-        self.update_damage()?;
         self.update_grid();
         self.gather()?;
+        self.update_damage()?;
         self.time += self.config.dt;
         self.steps += 1;
         let stored = self.elastic_energy();
@@ -609,7 +609,7 @@ impl FractureBody {
         for node in 0..self.grid.node_count() {
             *self.grid.force_mut(node) = [0.0; 3];
         }
-        for (particle, damage) in self.particles.iter().zip(&self.damage) {
+        for (index, (particle, damage)) in self.particles.iter().zip(&self.damage).enumerate() {
             let weight = (1.0 - damage).max(0.0);
             if weight == 0.0 {
                 continue;
@@ -617,7 +617,7 @@ impl FractureBody {
             let undamaged = self
                 .material
                 .kirchhoff_stress(&particle.deformation)
-                .ok_or(FractureError::InvertedParticle(0))?;
+                .ok_or(FractureError::InvertedParticle(index))?;
             let stress = undamaged.scale(weight);
             let stencil = transfer::stencil(&self.grid, particle.position);
             for slot in 0..crate::transfer::STENCIL {
@@ -694,9 +694,12 @@ impl FractureBody {
             let Some(target) = target else {
                 continue;
             };
-            // The constraint overrides the natural velocity `v_nat` with
-            // `target`; the impulse changes this node's kinetic energy by
-            // `½ m (target² − v_nat²)`, which is exactly the external work.
+            // The constraint replaces the natural velocity `v_nat` with
+            // `target` using impulse `J = m (target − v_nat)`; this records
+            // the impulse work `J · target = m (target − v_nat) target` at the
+            // constrained velocity (differing from the kinetic-energy change
+            // `½ m (target² − v_nat²)` by the override dissipation
+            // `½ m (target − v_nat)²`).
             let natural = self.grid.velocity(node)[axis];
             let mass = self.grid.mass(node);
             work.add(mass * (target - natural) * target);
@@ -856,5 +859,23 @@ mod tests {
             FractureParams::new(1.0, 1.0, f64::NAN, 1.0),
             Err(FractureError::InvalidParameters)
         );
+    }
+
+    #[test]
+    fn scatter_reports_actual_inverted_particle_index() {
+        let grid = physis_discir::Grid3D::cube(1.0, 4).unwrap();
+        let material = crate::NeoHookean::from_youngs(1.0e4, 0.3, 1000.0).unwrap();
+        let params = FractureParams::new(1.0e3, 1.0, 0.1, 1.0).unwrap();
+        let p0 = crate::Particle::at_rest([0.4, 0.4, 0.4], 10.0, 0.01);
+        let mut p1 = crate::Particle::at_rest([0.6, 0.6, 0.6], 10.0, 0.01);
+        p1.deformation = Mat3::diag([-1.0, 1.0, 1.0]);
+        let mut body = super::FractureBody::new(
+            grid,
+            material,
+            vec![p0, p1],
+            params,
+            super::FractureConfig::new(1.0e-3),
+        );
+        assert_eq!(body.scatter().err(), Some(FractureError::InvertedParticle(1)));
     }
 }

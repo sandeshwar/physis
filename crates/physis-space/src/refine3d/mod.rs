@@ -60,7 +60,7 @@ pub mod front;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use crate::key3d::Key3;
+use crate::key3d::{Key3, MAX_COORD};
 
 /// Cells per brick side, at every refinement level.
 pub const BRICK_SIDE: usize = 8;
@@ -97,6 +97,10 @@ pub enum RefineError3 {
     LevelOutOfRange { level: u8, max_level: u8 },
     /// The patch must cover at least one base brick.
     EmptyDomain,
+    /// The scaled brick extent overflows addressable coordinates.
+    DomainOverflow,
+    /// A tile coordinate exceeds [`MAX_COORD`].
+    TileOutOfRange { tile: [u32; 3] },
     /// No brick exists at this key.
     MissingBrick { key: Key3 },
     /// A brick already exists at this key.
@@ -116,6 +120,12 @@ impl fmt::Display for RefineError3 {
                 write!(f, "level {level} is outside 0..={max_level} for this patch")
             }
             Self::EmptyDomain => write!(f, "a patch needs at least one brick"),
+            Self::DomainOverflow => write!(f, "patch brick extent overflows u32"),
+            Self::TileOutOfRange { tile } => write!(
+                f,
+                "tile ({}, {}, {}) exceeds MAX_COORD ({MAX_COORD})",
+                tile[0], tile[1], tile[2]
+            ),
             Self::MissingBrick { key } => write!(f, "no brick at {key:?}"),
             Self::Occupied { key } => write!(f, "a brick already exists at {key:?}"),
             Self::AtFinestLevel { key } => {
@@ -274,6 +284,24 @@ impl Patch3 {
             return Err(RefineError3::EmptyDomain);
         }
         let scale = 1u32 << level;
+        let nx = bricks[0]
+            .checked_mul(scale)
+            .ok_or(RefineError3::DomainOverflow)?;
+        let ny = bricks[1]
+            .checked_mul(scale)
+            .ok_or(RefineError3::DomainOverflow)?;
+        let nz = bricks[2]
+            .checked_mul(scale)
+            .ok_or(RefineError3::DomainOverflow)?;
+        if nx > MAX_COORD + 1 || ny > MAX_COORD + 1 || nz > MAX_COORD + 1 {
+            return Err(RefineError3::TileOutOfRange {
+                tile: [
+                    nx.saturating_sub(1),
+                    ny.saturating_sub(1),
+                    nz.saturating_sub(1),
+                ],
+            });
+        }
         let mut patch = Self {
             max_level,
             bricks: BTreeMap::new(),
@@ -282,9 +310,9 @@ impl Patch3 {
             registers: BTreeMap::new(),
             stats: RefineStats3::default(),
         };
-        for tz in 0..bricks[2] * scale {
-            for ty in 0..bricks[1] * scale {
-                for tx in 0..bricks[0] * scale {
+        for tz in 0..nz {
+            for ty in 0..ny {
+                for tx in 0..nx {
                     let brick = Brick3::filled(level, [tx, ty, tz], &f);
                     patch.insert_brick(level, [tx, ty, tz], brick.values);
                 }
@@ -494,10 +522,13 @@ impl Patch3 {
         }
         let side = BRICK_SIDE as i64;
         let tile = [
-            (id.x / side) as u32,
-            (id.y / side) as u32,
-            (id.z / side) as u32,
+            u32::try_from(id.x / side).ok()?,
+            u32::try_from(id.y / side).ok()?,
+            u32::try_from(id.z / side).ok()?,
         ];
+        if tile.iter().any(|&coord| coord > MAX_COORD) {
+            return None;
+        }
         let key = *self.index.get(&TileSlot {
             level: id.level,
             tile,
@@ -613,7 +644,22 @@ impl Patch3 {
         for qz in 0..2u32 {
             for qy in 0..2u32 {
                 for qx in 0..2u32 {
-                    let child_tile = [tile[0] * 2 + qx, tile[1] * 2 + qy, tile[2] * 2 + qz];
+                    let cx = tile[0]
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_add(qx))
+                        .ok_or(RefineError3::DomainOverflow)?;
+                    let cy = tile[1]
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_add(qy))
+                        .ok_or(RefineError3::DomainOverflow)?;
+                    let cz = tile[2]
+                        .checked_mul(2)
+                        .and_then(|v| v.checked_add(qz))
+                        .ok_or(RefineError3::DomainOverflow)?;
+                    let child_tile = [cx, cy, cz];
+                    if child_tile.iter().any(|&coord| coord > MAX_COORD) {
+                        return Err(RefineError3::TileOutOfRange { tile: child_tile });
+                    }
                     let child_key = Key3::new(level + 1, child_tile);
                     if self.index.contains_key(&TileSlot {
                         level: level + 1,
@@ -701,10 +747,16 @@ impl Patch3 {
         for qz in 0..2u32 {
             for qy in 0..2u32 {
                 for qx in 0..2u32 {
-                    children[(qx + 2 * qy + 4 * qz) as usize] = Key3::new(
-                        key.level() + 1,
-                        [tile[0] * 2 + qx, tile[1] * 2 + qy, tile[2] * 2 + qz],
-                    );
+                    let child_tile = [
+                        tile[0].checked_mul(2)?.checked_add(qx)?,
+                        tile[1].checked_mul(2)?.checked_add(qy)?,
+                        tile[2].checked_mul(2)?.checked_add(qz)?,
+                    ];
+                    if child_tile.iter().any(|&coord| coord > MAX_COORD) {
+                        return None;
+                    }
+                    children[(qx + 2 * qy + 4 * qz) as usize] =
+                        Key3::new(key.level() + 1, child_tile);
                 }
             }
         }

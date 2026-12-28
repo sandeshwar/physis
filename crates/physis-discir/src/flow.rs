@@ -309,6 +309,8 @@ pub enum FlowError {
         /// Relative residual reached.
         residual: f64,
     },
+    /// A configuration parameter was invalid or inconsistent.
+    InvalidConfig(&'static str),
 }
 
 impl std::fmt::Display for FlowError {
@@ -339,6 +341,7 @@ impl std::fmt::Display for FlowError {
                 f,
                 "pressure solve stopped after {iterations} iterations at relative residual {residual:e}"
             ),
+            FlowError::InvalidConfig(message) => write!(f, "invalid flow configuration: {message}"),
         }
     }
 }
@@ -496,6 +499,52 @@ impl IncompressibleFlow {
         }
         if !config.density.is_finite() || config.density <= 0.0 {
             return Err(FlowError::InvalidDensity);
+        }
+        if !config.pressure_tolerance.is_finite() || config.pressure_tolerance <= 0.0 {
+            return Err(FlowError::InvalidConfig(
+                "pressure tolerance must be positive and finite",
+            ));
+        }
+        if !config.body_force.iter().all(|v| v.is_finite()) {
+            return Err(FlowError::InvalidConfig("body force must be finite"));
+        }
+        if !config.lid_velocity.is_finite() {
+            return Err(FlowError::InvalidConfig("lid velocity must be finite"));
+        }
+        if !config.inflow_velocity.is_finite() {
+            return Err(FlowError::InvalidConfig("inflow velocity must be finite"));
+        }
+        if let Some(buoyancy) = config.buoyancy
+            && (!buoyancy.gravity.iter().all(|v| v.is_finite())
+                || !buoyancy.beta.is_finite()
+                || !buoyancy.t_ref.is_finite())
+        {
+            return Err(FlowError::InvalidConfig(
+                "buoyancy parameters must be finite",
+            ));
+        }
+        if let Some(brinkman) = config.brinkman {
+            if !brinkman.penalty_time.is_finite() || brinkman.penalty_time <= 0.0 {
+                return Err(FlowError::InvalidConfig(
+                    "Brinkman penalty time must be positive and finite",
+                ));
+            }
+            if !brinkman.solid_velocity.iter().all(|v| v.is_finite())
+                || !brinkman.solid_angular_velocity.is_finite()
+                || !brinkman.solid_pivot.iter().all(|v| v.is_finite())
+            {
+                return Err(FlowError::InvalidConfig(
+                    "Brinkman solid kinematics must be finite",
+                ));
+            }
+        }
+        if (config.bounds.left == FlowBc::Periodic) != (config.bounds.right == FlowBc::Periodic)
+            || (config.bounds.bottom == FlowBc::Periodic)
+                != (config.bounds.top == FlowBc::Periodic)
+        {
+            return Err(FlowError::InvalidConfig(
+                "periodic boundaries must be paired on opposite sides",
+            ));
         }
         let velocity = FaceVector2D::zero(&grid);
         let mut pressure = Scalar2D::cell(grid.clone());
@@ -748,7 +797,13 @@ impl IncompressibleFlow {
         let lap_u = momentum::laplacian_u(&u, &grid, walls);
         let lap_v = momentum::laplacian_v(&v, &grid, walls);
 
-        let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
+        let wrap = [
+            self.config.bounds.left == FlowBc::Periodic
+                && self.config.bounds.right == FlowBc::Periodic,
+            self.config.bounds.bottom == FlowBc::Periodic
+                && self.config.bounds.top == FlowBc::Periodic,
+        ];
+        let mask = body.map(|region| brinkman::FaceMask::build(&grid, region, wrap));
 
         let mut buoy_u = Scalar2D::x_face(grid.clone());
         let mut buoy_v = Scalar2D::y_face(grid.clone());
@@ -913,9 +968,7 @@ impl IncompressibleFlow {
             pressure_bc,
             body,
         );
-        if poisson.residual > self.config.pressure_tolerance
-            && poisson.iterations >= self.config.pressure_max_iterations
-        {
+        if !poisson.residual.is_finite() || poisson.residual > self.config.pressure_tolerance {
             return Err(FlowError::PressureFailed {
                 iterations: poisson.iterations,
                 residual: poisson.residual,
@@ -1083,10 +1136,12 @@ impl IncompressibleFlow {
             y: v_new.clone(),
         }
         .max_speed();
-        let slip_speed = mask
-            .as_ref()
-            .map(|mask| brinkman::slip_speed(&u_new, &v_new, &grid, mask))
-            .unwrap_or(0.0);
+        let slip_speed = match (&mask, self.config.brinkman) {
+            (Some(mask), Some(brinkman)) => {
+                brinkman::slip_speed(&u_new, &v_new, &grid, mask, &brinkman)
+            }
+            _ => 0.0,
+        };
 
         let final_velocity = FaceVector2D { x: u_new, y: v_new };
         self.velocity = final_velocity;
@@ -1263,7 +1318,11 @@ pub fn project_velocity(
         body,
     );
     let gradient = poisson.pressure.gradient();
-    let mask = body.map(|region| brinkman::FaceMask::build(&grid, region));
+    let wrap = [
+        bounds.left == FlowBc::Periodic && bounds.right == FlowBc::Periodic,
+        bounds.bottom == FlowBc::Periodic && bounds.top == FlowBc::Periodic,
+    ];
+    let mask = body.map(|region| brinkman::FaceMask::build(&grid, region, wrap));
     let mut u_new = u_pred.clone();
     let mut v_new = v_pred.clone();
     for j in 0..ny {
@@ -1448,5 +1507,131 @@ mod angular_ledger_tests {
             a.inflow,
             a.outflow
         );
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+    use crate::grid::{Bounds, Grid2D, Region};
+
+    #[test]
+    fn isolated_fluid_cell_poisson_does_not_produce_inf_or_nan() {
+        let grid = Grid2D::square(1.0, 3).unwrap();
+        // Keep only (0, 0) isolated and (2, 2) isolated inside a solid frame.
+        let body = Region::from_fn(&grid, |x, y| {
+            let i = (x / grid.dx()).floor() as usize;
+            let j = (y / grid.dy()).floor() as usize;
+            !((i == 0 && j == 0) || (i == 2 && j == 2))
+        });
+        let mut rhs = Scalar2D::cell(grid);
+        rhs.set_bounds(Bounds::neumann());
+        rhs.set_value(0, 0, 1.0);
+        rhs.set_value(2, 2, -1.0);
+        let sol = pressure::solve_with_initial(&rhs, None, 1.0e-10, 100, Bounds::neumann(), Some(&body));
+        assert!(sol.residual.is_finite());
+        assert!(sol.residual > 1.0e-10);
+        assert!(sol.pressure.value(0, 0).is_finite());
+        assert!(sol.pressure.value(2, 2).is_finite());
+    }
+
+    #[test]
+    fn ic0_backward_solve_recovers_symmetric_operator_action() {
+        let grid = Grid2D::new(0.0, 0.0, 4.0, 1.0, 8, 8).unwrap();
+        let mut rhs = Scalar2D::cell(grid.clone());
+        rhs.set_bounds(Bounds::neumann());
+        for (i, j) in grid.iter_cells() {
+            let x = (i as f64 + 0.5) / 8.0;
+            let y = (j as f64 + 0.5) / 8.0;
+            rhs.set_value(i, j, (std::f64::consts::PI * x).cos() * (std::f64::consts::PI * y).cos());
+        }
+        let sol = pressure::solve_with_initial(&rhs, None, 1.0e-12, 200, Bounds::neumann(), None);
+        assert!(sol.residual <= 1.0e-12, "residual {}", sol.residual);
+        assert!(sol.iterations < 25, "expected fast IC(0) convergence, got {} iters", sol.iterations);
+    }
+
+    #[test]
+    fn config_validation_rejects_bad_parameters() {
+        let grid = Grid2D::square(1.0, 4).unwrap();
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_pressure_tolerance(0.0)),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_pressure_tolerance(f64::NAN)),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_brinkman(Brinkman::new(-1.0))),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_body_force([f64::INFINITY, 0.0])),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_lid_velocity(f64::NAN)),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_inflow_velocity(f64::NAN)),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_buoyancy(Buoyancy::new([0.0, f64::NAN], 1.0, 300.0)),
+            ),
+            Err(FlowError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            IncompressibleFlow::new(
+                grid,
+                FlowConfig::new(0.1).with_bounds(FlowBounds {
+                    left: FlowBc::Periodic,
+                    right: FlowBc::NoSlip,
+                    bottom: FlowBc::NoSlip,
+                    top: FlowBc::NoSlip,
+                }),
+            ),
+            Err(FlowError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn slip_speed_is_relative_to_solid_velocity_and_bottom_top_inflow_pin() {
+        let grid = Grid2D::square(1.0, 8).unwrap();
+        let body = Region::disk(&grid, [0.5, 0.5], 0.2);
+        let config = FlowConfig::new(0.01)
+            .with_brinkman(Brinkman::moving(1.0e-4, [0.3, -0.2]))
+            .with_bounds(FlowBounds::periodic());
+        let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+        flow.set_velocity_fn(|_, _| [0.3, -0.2]);
+        let step = flow.step(&CflControl::default(), 1.0e-3, None, Some(&body)).unwrap();
+        assert!(step.slip_speed < 1.0e-12, "slip_speed {}", step.slip_speed);
+
+        let bounds = FlowBounds {
+            left: FlowBc::NoSlip,
+            right: FlowBc::NoSlip,
+            bottom: FlowBc::Inflow,
+            top: FlowBc::Inflow,
+        };
+        let walls = momentum::WallMotion {
+            bounds,
+            lid_velocity: 0.0,
+            inflow_velocity: 0.4,
+            inflow_profile: InflowProfile::Uniform,
+        };
+        let mut u = Scalar2D::x_face(grid.clone());
+        let mut v = Scalar2D::y_face(grid.clone());
+        u.set(2, 0, [1.5]);
+        u.set(2, grid.ny() - 1, [2.5]);
+        assert_eq!(momentum::u_at(&u, &grid, walls, 2, -1), -1.5);
+        assert_eq!(momentum::u_at(&u, &grid, walls, 2, grid.ny() as isize), -2.5);
+        v.set(2, 0, [9.0]);
+        v.set(2, grid.ny(), [9.0]);
+        momentum::enforce_projected_bounds(&mut u, &mut v, &grid, walls);
+        assert_eq!(v.value(2, 0), 0.4);
+        assert_eq!(v.value(2, grid.ny() as isize), -0.4);
     }
 }

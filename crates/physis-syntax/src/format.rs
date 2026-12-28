@@ -512,10 +512,19 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
                 }
                 write_expr(out, item, 0);
             }
+            if items.len() == 1 {
+                out.push(',');
+            }
             out.push(')');
         }
         ExprKind::Quantity { value, unit } => {
-            write_expr(out, value, P_POSTFIX);
+            if matches!(&value.kind, ExprKind::Number(_) | ExprKind::Tuple(_)) {
+                write_expr(out, value, 0);
+            } else {
+                out.push('(');
+                write_expr(out, value, 0);
+                out.push(')');
+            }
             write_dimension(out, unit);
         }
         ExprKind::Unary { op, expr } => {
@@ -664,7 +673,7 @@ fn write_string_body(out: &mut String, value: &str) {
 
 fn expr_prec(expr: &Expr) -> u8 {
     match &expr.kind {
-        ExprKind::Where(_) => 0,
+        ExprKind::Where(_) | ExprKind::Integral { measure: None, .. } => 0,
         ExprKind::Binary { op, .. } => bin_prec(*op),
         ExprKind::Unary { .. }
         | ExprKind::Grad(_)
@@ -673,7 +682,9 @@ fn expr_prec(expr: &Expr) -> u8 {
         | ExprKind::Partial { .. }
         | ExprKind::MaterialDerivative(_)
         | ExprKind::FrameConversion { .. }
-        | ExprKind::Integral { .. }
+        | ExprKind::Integral {
+            measure: Some(_), ..
+        }
         | ExprKind::Abs(_) => P_UNARY,
         ExprKind::Call { .. }
         | ExprKind::Member { .. }

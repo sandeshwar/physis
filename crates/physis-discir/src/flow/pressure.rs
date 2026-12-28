@@ -11,7 +11,7 @@
 //!
 //! leaves `div u = 0`. We solve the symmetric positive-definite system
 //! `A φ = b` with `A = -L` using conjugate gradients preconditioned by the
-//! incomplete Cholesky factorisation `M = L Lᵀ` of the five-point stencil
+//! incomplete Cholesky factorisation `M = L D⁻¹ Lᵀ` of the five-point stencil
 //! (IC(0)), which keeps the iteration count near `sqrt(n)` instead of `n` and
 //! lets the residual reach the `1e-12` range the divergence audit needs.
 //! Closed and periodic domains give `A` a constant null space, so the
@@ -213,11 +213,14 @@ pub(crate) fn solve_with_initial(
 
     // IC(0) factor of the masked five-point stencil: the pivots use only the
     // west and south links, which are already computed in row-major order.
-    let mut factor = vec![1.0; count];
+    let mut factor = vec![0.0; count];
     for idx in 0..count {
+        if diagonal[idx] == 0.0 {
+            continue;
+        }
         let mut pivot = diagonal[idx];
         for &(neighbour, weight) in &links[idx] {
-            if weight != 0.0 && neighbour < idx {
+            if weight != 0.0 && neighbour < idx && factor[neighbour] > 0.0 {
                 pivot -= weight * weight / factor[neighbour];
             }
         }
@@ -226,6 +229,10 @@ pub(crate) fn solve_with_initial(
     let mut work = vec![0.0; count];
     let precondition = |r: &[f64], out: &mut [f64], work: &mut [f64]| {
         for idx in 0..count {
+            if factor[idx] == 0.0 {
+                work[idx] = 0.0;
+                continue;
+            }
             let mut value = r[idx];
             for &(neighbour, weight) in &links[idx] {
                 if weight != 0.0 && neighbour < idx {
@@ -235,7 +242,11 @@ pub(crate) fn solve_with_initial(
             work[idx] = value / factor[idx];
         }
         for idx in (0..count).rev() {
-            let mut value = work[idx];
+            if factor[idx] == 0.0 {
+                out[idx] = 0.0;
+                continue;
+            }
+            let mut value = factor[idx] * work[idx];
             for &(neighbour, weight) in &links[idx] {
                 if weight != 0.0 && neighbour > idx {
                     value += weight * out[neighbour];
@@ -257,13 +268,20 @@ pub(crate) fn solve_with_initial(
     let mut iterations = 0;
     let mut residual = norm(&r) / b_norm;
     let mut since_restart = 0usize;
-    while residual > tolerance && iterations < max_iterations {
+    while residual.is_finite() && residual > tolerance && iterations < max_iterations {
+        if !rz.is_finite() || rz == 0.0 {
+            break;
+        }
         apply(&p, &mut ap);
         let curvature = dot(&p, &ap);
         // Loss of conjugacy shows up as a non-positive curvature; rebuild the
         // exact residual from `b - A x` instead of trusting the recursively
         // updated one, which is what limits plain CG below about `1e-10`.
-        if curvature <= 0.0 || since_restart >= RESTART_INTERVAL {
+        if !curvature.is_finite() || curvature <= 0.0 || since_restart >= RESTART_INTERVAL {
+            let non_positive = !curvature.is_finite() || curvature <= 0.0;
+            if non_positive && since_restart == 0 {
+                break;
+            }
             apply(&x, &mut ap);
             for k in 0..count {
                 r[k] = b[k] - ap[k];
@@ -274,6 +292,9 @@ pub(crate) fn solve_with_initial(
             residual = norm(&r) / b_norm;
             since_restart = 0;
             iterations += 1;
+            if !curvature.is_finite() || !rz.is_finite() || rz == 0.0 {
+                break;
+            }
             continue;
         }
         let alpha = rz / curvature;
@@ -284,12 +305,15 @@ pub(crate) fn solve_with_initial(
         iterations += 1;
         since_restart += 1;
         residual = norm(&r) / b_norm;
+        if !residual.is_finite() {
+            break;
+        }
         if residual <= tolerance {
             // The recursively updated residual can drift below the true one;
             // confirm with `b - A x` before accepting the projection.
             apply(&x, &mut ap);
             residual = exact_residual(&b, &ap) / b_norm;
-            if residual <= tolerance {
+            if !residual.is_finite() || residual <= tolerance {
                 break;
             }
             for k in 0..count {
@@ -303,6 +327,9 @@ pub(crate) fn solve_with_initial(
         }
         precondition(&r, &mut z, &mut work);
         let rz_next = dot(&r, &z);
+        if !rz_next.is_finite() || rz_next == 0.0 {
+            break;
+        }
         let beta = rz_next / rz;
         for k in 0..count {
             p[k] = z[k] + beta * p[k];

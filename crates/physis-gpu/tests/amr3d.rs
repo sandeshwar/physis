@@ -174,3 +174,46 @@ fn mixed_level_diffusion_matches_cpu_with_and_without_advection() {
         assert!((stepper.register_traffic() - cpu.stats().register_traffic).abs() < 1e-10);
     }
 }
+
+#[test]
+fn rejects_overlapping_and_overflowing_bricks() {
+    let Some((device, _guard)) = device_or_skip("rejects_overlapping_and_overflowing_bricks")
+    else {
+        return;
+    };
+    let zeros = vec![0.0_f64; 8 * 8 * 8];
+    let same_level = [
+        AmrBrick3D {
+            level: 0,
+            tile: [0, 0, 0],
+            values: &zeros,
+        },
+        AmrBrick3D {
+            level: 0,
+            tile: [0, 0, 0],
+            values: &zeros,
+        },
+    ];
+    assert!(DsAmrTransport3D::new(&device, 1, &same_level, &[]).is_err());
+
+    let mixed_level = [
+        AmrBrick3D {
+            level: 0,
+            tile: [0, 0, 0],
+            values: &zeros,
+        },
+        AmrBrick3D {
+            level: 1,
+            tile: [1, 1, 1],
+            values: &zeros,
+        },
+    ];
+    assert!(DsAmrTransport3D::new(&device, 1, &mixed_level, &[]).is_err());
+
+    let overflow = [AmrBrick3D {
+        level: 0,
+        tile: [u32::MAX, 0, 0],
+        values: &zeros,
+    }];
+    assert!(DsAmrTransport3D::new(&device, 0, &overflow, &[]).is_err());
+}

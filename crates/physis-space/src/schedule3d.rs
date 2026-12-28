@@ -238,6 +238,10 @@ impl Schedule3 {
         self.stats.work()
     }
 
+    pub(crate) fn record_woken_steps(&mut self, remaining_substeps: u32) {
+        self.stats.all_finest_tile_steps += u64::from(remaining_substeps);
+    }
+
     pub(crate) fn record_bucket_steps(&mut self, bucket: usize, bricks: usize) {
         if bucket >= MAX_BUCKETS {
             return;

@@ -260,7 +260,7 @@ where
     let mut ap = vec![0.0; n];
     apply(&x, &mut ap);
     let mut r: Vec<f64> = b.iter().zip(&ap).map(|(bi, ai)| bi - ai).collect();
-    let rhs = dot(&r).sqrt().max(f64::MIN_POSITIVE);
+    let rhs = dot(b).sqrt().max(f64::MIN_POSITIVE);
     let mut residual = dot(&r).sqrt() / rhs;
     if residual <= tolerance {
         return (
@@ -279,10 +279,12 @@ where
         .collect();
     let mut p = z.clone();
     let mut rho = dot_zip(&r, &z);
+    let mut iterations = max_iterations;
     for iteration in 1..=max_iterations {
         apply(&p, &mut ap);
         let pap = dot_zip(&p, &ap);
         if pap <= 0.0 || !pap.is_finite() {
+            iterations = iteration;
             break;
         }
         let alpha = rho / pap;
@@ -301,10 +303,18 @@ where
                 },
             );
         }
+        if !residual.is_finite() {
+            iterations = iteration;
+            break;
+        }
         for i in 0..n {
             z[i] = r[i] / diag[i].max(f64::MIN_POSITIVE);
         }
         let rho_new = dot_zip(&r, &z);
+        if rho == 0.0 || !rho.is_finite() || !rho_new.is_finite() {
+            iterations = iteration;
+            break;
+        }
         let beta = rho_new / rho;
         for i in 0..n {
             p[i] = z[i] + beta * p[i];
@@ -314,7 +324,7 @@ where
     (
         x,
         CgOutcome {
-            iterations: max_iterations,
+            iterations,
             residual,
             converged: false,
         },
@@ -670,6 +680,18 @@ impl Runtime3 {
         if cfg.max_picard == 0 {
             return Err(RuntimeError3::BadConfig("max_picard must be at least one"));
         }
+        // `f64::INFINITY` is used by `RuntimeConfig3::coarse_only3` to disable
+        // patch creation, so reject only NaN and negative values here.
+        if cfg.create_tol.is_nan() || cfg.create_tol < 0.0 {
+            return Err(RuntimeError3::BadConfig(
+                "create_tol must be non-negative and not NaN",
+            ));
+        }
+        if !(cfg.retire_tol.is_finite() && cfg.retire_tol >= 0.0) {
+            return Err(RuntimeError3::BadConfig(
+                "retire_tol must be finite and non-negative",
+            ));
+        }
         if cfg.retire_tol >= cfg.create_tol {
             return Err(RuntimeError3::BadConfig(
                 "retire_tol must sit below create_tol, or patches chatter",
@@ -690,6 +712,11 @@ impl Runtime3 {
                 supplied: initial.len(),
                 required,
             });
+        }
+        if initial.iter().any(|v| !v.is_finite()) {
+            return Err(RuntimeError3::BadConfig(
+                "initial temperature values must be finite",
+            ));
         }
         let c = shape.0 / ratio;
         let coarse = (c, c, c);
@@ -795,6 +822,9 @@ impl Runtime3 {
 
     /// Fine field of a live patch, `None` when the cell is not zoomed.
     pub fn patch_values(&self, cell: (usize, usize, usize)) -> Option<(usize, Vec<f64>)> {
+        if cell.0 >= self.coarse.0 || cell.1 >= self.coarse.1 || cell.2 >= self.coarse.2 {
+            return None;
+        }
         let index = self.index_of(cell);
         self.patches
             .get(&index)
@@ -926,21 +956,27 @@ impl Runtime3 {
         let j = (index / nx) % ny;
         let k = index / (nx * ny);
         let at = |ii: usize, jj: usize, kk: usize| self.u[(kk * ny + jj) * nx + ii];
-        let x = if i == 0 {
+        let x = if nx <= 1 {
+            0.0
+        } else if i == 0 {
             (at(1, j, k) - at(0, j, k)) / self.h
         } else if i + 1 == nx {
             (at(nx - 1, j, k) - at(nx - 2, j, k)) / self.h
         } else {
             (at(i + 1, j, k) - at(i - 1, j, k)) / (2.0 * self.h)
         };
-        let y = if j == 0 {
+        let y = if ny <= 1 {
+            0.0
+        } else if j == 0 {
             (at(i, 1, k) - at(i, 0, k)) / self.h
         } else if j + 1 == ny {
             (at(i, ny - 1, k) - at(i, ny - 2, k)) / self.h
         } else {
             (at(i, j + 1, k) - at(i, j - 1, k)) / (2.0 * self.h)
         };
-        let z = if k == 0 {
+        let z = if nz <= 1 {
+            0.0
+        } else if k == 0 {
             (at(i, j, 1) - at(i, j, 0)) / self.h
         } else if k + 1 == nz {
             (at(i, j, nz - 1) - at(i, j, nz - 2)) / self.h

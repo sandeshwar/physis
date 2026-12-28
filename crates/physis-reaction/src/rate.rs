@@ -308,13 +308,67 @@ impl RateLaw {
 
     /// Event rate in `1/s` for a well-mixed volume holding `counts` molecules.
     ///
-    /// The law is evaluated at `counts / volume` and scaled by the volume, which
-    /// is exact for the extensive mass-action and power laws and is the
-    /// extensive reading of the Michaelis–Menten and Arrhenius laws.
+    /// The law is evaluated at `counts / volume` and scaled by the volume.
+    /// Because `counts` carries one entry per substrate slot without species
+    /// identity, callers evaluating reactions with repeated reactant species
+    /// (such as `2 A -> B`) should prefer [`crate::network::ReactionNetwork::propensities`],
+    /// which applies falling-factorial combinatorics and reactant availability
+    /// checks.
     #[must_use]
     pub fn propensity(&self, counts: &[u64], volume: f64) -> f64 {
         let concentrations: Vec<f64> = counts.iter().map(|n| *n as f64 / volume).collect();
         volume * self.rate(&concentrations)
+    }
+
+    /// Exact stochastic propensity for a reaction with known stoichiometry.
+    ///
+    /// Returns `0.0` whenever any reactant has fewer molecules than its
+    /// stoichiometric coefficient, and uses falling-factorial combinatorics
+    /// (`n_i (n_i - 1) ...`) for repeated reactants in `MassAction` and
+    /// `Arrhenius` laws (matching the macroscopic constant convention).
+    pub(crate) fn propensity_for_stoichiometry(
+        &self,
+        counts: &[u64],
+        substrates: &[(usize, u32)],
+        expanded: &[usize],
+        volume: f64,
+    ) -> f64 {
+        if substrates
+            .iter()
+            .any(|&(species, coeff)| counts[species] < u64::from(coeff))
+        {
+            return 0.0;
+        }
+        match self {
+            Self::MassAction(law) => {
+                let mut result = volume * law.rate_constant;
+                for (index, &species) in expanded.iter().enumerate() {
+                    let seen = expanded[..index]
+                        .iter()
+                        .filter(|&&prior| prior == species)
+                        .count() as u64;
+                    result *= (counts[species] - seen) as f64 / volume;
+                }
+                result
+            }
+            Self::Arrhenius(law) => {
+                let mut result = volume * law.rate_constant();
+                let active = &expanded[..law.order];
+                for (index, &species) in active.iter().enumerate() {
+                    let seen = active[..index]
+                        .iter()
+                        .filter(|&&prior| prior == species)
+                        .count() as u64;
+                    result *= (counts[species] - seen) as f64 / volume;
+                }
+                result
+            }
+            Self::MichaelisMenten(_) | Self::PowerLaw(_) => {
+                let substrate_counts: Vec<u64> =
+                    expanded.iter().map(|&species| counts[species]).collect();
+                self.propensity(&substrate_counts, volume)
+            }
+        }
     }
 
     /// Checks the law against a reaction with `substrates` substrates.

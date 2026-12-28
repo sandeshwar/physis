@@ -98,10 +98,10 @@ fn face_conductance(k: &FineField) -> (Vec<f64>, Vec<f64>) {
     let mut ky = vec![0.0; nx * ny];
     for j in 0..ny {
         for i in 0..nx {
-            let left = k.at(i.wrapping_sub(1), j);
+            let left = k.at(i + nx - 1, j);
             let right = k.at(i, j);
             kx[j * nx + i] = harmonic_pair(left, right);
-            let below = k.at(i, j.wrapping_sub(1));
+            let below = k.at(i, j + ny - 1);
             let above = k.at(i, j);
             ky[j * nx + i] = harmonic_pair(below, above);
         }
@@ -111,7 +111,12 @@ fn face_conductance(k: &FineField) -> (Vec<f64>, Vec<f64>) {
 
 /// Harmonic mean of two positive conductivities, expressed without overflow.
 pub fn harmonic_pair(a: f64, b: f64) -> f64 {
-    2.0 * a * b / (a + b)
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if hi == 0.0 {
+        0.0
+    } else {
+        lo * (2.0 / (1.0 + lo / hi))
+    }
 }
 
 /// Solves one periodic cell problem for a unit gradient along `axis`.
@@ -159,9 +164,9 @@ fn cell_problem(
                 let [e, w, nn, s] = weights(p);
                 y[p] = (e + w + nn + s) * x[p]
                     - e * at(x, i + 1, j)
-                    - w * at(x, i.wrapping_sub(1), j)
+                    - w * at(x, i + nx - 1, j)
                     - nn * at(x, i, j + 1)
-                    - s * at(x, i, j.wrapping_sub(1));
+                    - s * at(x, i, j + ny - 1);
             }
         }
     };
@@ -232,9 +237,9 @@ pub fn upscale_with_tolerance(
                 let south = ky[p];
                 let chi_p = chi[p];
                 let chi_e = at(&chi, i + 1, j);
-                let chi_w = at(&chi, i.wrapping_sub(1), j);
+                let chi_w = at(&chi, i + nx - 1, j);
                 let chi_n = at(&chi, i, j + 1);
-                let chi_s = at(&chi, i, j.wrapping_sub(1));
+                let chi_s = at(&chi, i, j + ny - 1);
                 let d_xe = chi_e - chi_p + g[0];
                 let d_xw = chi_p - chi_w + g[0];
                 let d_yn = chi_n - chi_p + g[1];

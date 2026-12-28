@@ -198,7 +198,13 @@ impl Regime3D {
     /// Returns [`RegimeError3D::OutOfVelocity`] when the speed is non-finite
     /// or exceeds [`Regime3D::max_speed`].
     pub fn check_speed(&self, speed: f64) -> Result<(), RegimeError3D> {
-        self.check_velocity([speed, 0.0, 0.0])
+        if !speed.is_finite() || speed < 0.0 || speed > self.max_speed {
+            return Err(RegimeError3D::OutOfVelocity {
+                velocity: [speed, 0.0, 0.0],
+                limit: self.max_speed,
+            });
+        }
+        Ok(())
     }
 
     /// Checks a state against the regime.
