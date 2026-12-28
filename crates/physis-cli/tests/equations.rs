@@ -290,3 +290,56 @@ fn compiled_gpu_diffusion_matches_cpu_with_clipped_step_and_exports() {
         }
     }
 }
+
+#[test]
+fn gpu_mixture_advances_coupled_components_and_exports_selected_series() {
+    let dir = Directory::new();
+    let path = example("gpu_mixture.phys");
+    assert!(success(invoke("compile", &path, &[])).contains("optional backend: GPU"));
+    for field in ["hot", "cold", "drift[1]"] {
+        let series = |backend: &str| dir.0.join(format!("{field}-{backend}"));
+        let output = |backend: &str| {
+            invoke(
+                "run",
+                &path,
+                &[
+                    "--grid",
+                    "27",
+                    "--backend",
+                    backend,
+                    "--field",
+                    field,
+                    "--pvd",
+                    series(backend).to_str().unwrap(),
+                    "--pvd-every",
+                    "7",
+                    "--json",
+                ],
+            )
+        };
+        let gpu = output("gpu");
+        if gpu.status.code() == Some(3) {
+            assert!(String::from_utf8_lossy(&gpu.stderr).contains("no usable GPU adapter"));
+            return;
+        }
+        let report = success(gpu);
+        assert!(report.contains(&format!("\"output_field\": \"{field}\"")));
+        for component in ["hot", "cold", "drift[0]", "drift[1]"] {
+            assert!(report.contains(&format!("\"{component}\": {{")));
+        }
+        success(output("cpu"));
+        let g = Pvd::read(series("gpu").join("series.pvd")).unwrap();
+        let c = Pvd::read(series("cpu").join("series.pvd")).unwrap();
+        assert_eq!(g.frames().len(), c.frames().len());
+        assert!(g.frames().len() > 4);
+        for (a, b) in g.frames().iter().zip(c.frames()) {
+            assert!((a.time - b.time).abs() < 1e-13);
+            let v = read_vti(series("gpu").join(&a.file)).unwrap();
+            assert_eq!(v.name, field);
+            let reference = read_vti(series("cpu").join(&b.file)).unwrap();
+            for (&x, &y) in v.values.iter().zip(&reference.values) {
+                assert!((x - y).abs() < 1e-8, "{field}: {x} vs {y}");
+            }
+        }
+    }
+}

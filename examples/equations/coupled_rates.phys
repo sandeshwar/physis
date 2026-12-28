@@ -1,0 +1,14 @@
+domain Plate : Volume2D<m> [box: (0..1, 0..1)]
+
+field a : Scalar<K> @Cell over Plate = 300<K>
+
+field b : Scalar<K> @Cell over Plate = 300<K>
+
+law SharedCapacity() over Plate {
+    2 * ∂a/∂t + ∂b/∂t == 5<K/s>
+    ∂a/∂t + 3 * ∂b/∂t == 5<K/s>
+}
+
+solve Warm for 1<s> {
+    max_dt : 10<ms>
+}

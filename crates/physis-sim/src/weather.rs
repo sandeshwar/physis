@@ -17,7 +17,7 @@
 //! with a hydrostatic pressure profile used only for saturation. This is a
 //! local cloud experiment. Optional ice tracks freezing, melting, cloud ice
 //! and snow with instantaneous phase equilibrium and latent heat of fusion.
-//! It omits ice nucleation kinetics, longwave radiation,
+//! It omits ice nucleation kinetics,
 //! rotation, terrain and large-scale forcing. Smoke has no chemistry.
 //!
 //! ```
@@ -35,6 +35,7 @@ mod dynamics;
 mod frozen;
 pub use frozen::Frozen;
 mod mixing;
+mod profile;
 mod radiation;
 mod transport;
 
@@ -184,6 +185,10 @@ pub struct AtmosphereConfig {
     pub surface_heat: f64,
     /// Downward solar flux at the top in W/m². Zero disables sunlight.
     pub sunlight: f64,
+    /// Downwelling thermal radiation as a black-body sky temperature, K.
+    /// None disables longwave exchange. The bottom air layer represents
+    /// the radiating surface, with no separate soil heat reservoir.
+    pub sky_temperature: Option<f64>,
     /// Fraction of incident sunlight reflected by the ground, 0 to 1.
     pub albedo: f64,
     /// Upward latent heat flux at the ground (W/m²). Supplies water vapour
@@ -224,6 +229,7 @@ impl AtmosphereConfig {
             lapse_rate: 0.007,
             surface_heat: 0.0,
             sunlight: 0.,
+            sky_temperature: None,
             albedo: 0.2,
             surface_latent: 0.0,
             warm_rain: false,
@@ -248,6 +254,12 @@ impl AtmosphereConfig {
         }
         if !(0.0..=1.0).contains(&self.humidity) || !(-0.01..=0.015).contains(&self.lapse_rate) {
             return Err("humidity must be in 0–1 and lapse rate in −0.01 to 0.015 K/m".into());
+        }
+        if self
+            .sky_temperature
+            .is_some_and(|t| !(0.0..=330.).contains(&t))
+        {
+            return Err("sky temperature must be within 0 to 330 K".into());
         }
         if !(0.0..=1.).contains(&self.albedo) || !self.sunlight.is_finite() || self.sunlight < 0. {
             return Err("expected nonnegative finite sunlight and albedo in 0..=1".into());
@@ -326,11 +338,13 @@ pub type Atmosphere3D = Convection<IncompressibleFlow3D>;
 pub struct Convection<F: Wind> {
     cfg: AtmosphereConfig,
     cells: Vec<Air>,
+    pressures: Vec<f64>,
     flow: F,
     fallout: KahanSum,
     snowfall: KahanSum,
     frozen: Option<Vec<Frozen>>,
     solar: KahanSum,
+    thermal: KahanSum,
     reflected: KahanSum,
 }
 
@@ -349,11 +363,13 @@ impl<F: Wind> Convection<F> {
         Ok(Self {
             cfg,
             cells,
+            pressures: (0..cfg.n).map(|j| cfg.pressure(cfg.height(j))).collect(),
             flow: F::build(&cfg)?,
             fallout: KahanSum::new(),
             snowfall: KahanSum::new(),
             frozen: cfg.ice.then(|| vec![Frozen::default(); count]),
             solar: KahanSum::new(),
+            thermal: KahanSum::new(),
             reflected: KahanSum::new(),
         })
     }
@@ -511,6 +527,9 @@ impl<F: Wind> Convection<F> {
             }
             let dt = trial.advance_wind((end - trial.time()).min(self.cfg.max_dt))?;
             trial.sunlight(dt)?;
+            if let Some(sky) = trial.cfg.sky_temperature {
+                trial.longwave(dt, sky)?;
+            }
             trial.transport(dt, &mut budget)?;
             steps += 1;
         }

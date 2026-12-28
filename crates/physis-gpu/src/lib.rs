@@ -87,7 +87,7 @@ mod amr3d;
 mod audit;
 mod device;
 mod diffusion;
-pub use diffusion::DiffusionStepper;
+pub use diffusion::{DiffusionRow, DiffusionStepper};
 mod ds_stencil;
 mod em;
 pub mod float_float;

@@ -152,9 +152,10 @@ across runs. The default two-stage explicit integrator evaluates all
 equations from the same stage state and shares conservative fluxes between
 adjacent cells. The IMEX path performs directional line solves for
 self-diffusion. Vector components share stage data with the scalar fields.
+The compiler resolves constant mass matrices before timestepping.
 Two programs can synchronize at specified times and exchange heat with
-`HeatExchange`. The CLI can dispatch eligible explicit uniform diffusion
-plans to `physis-gpu`, leaving the core compiler independent of graphics APIs.
+`HeatExchange` or a precomputed `OverlapExchange` for different grids.
+The CLI can dispatch eligible explicit linear reaction–diffusion systems to `physis-gpu`, leaving the core compiler independent of graphics APIs.
 See the [equation compiler guide](equations.md) for the supported forms.
 
 The specialized paths use separate lowerings for soft bodies, populations,

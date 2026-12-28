@@ -29,6 +29,15 @@ pub(super) struct Options {
     /// Coupling and output intervals
     #[arg(long,default_value_t=40,value_parser=clap::value_parser!(u32).range(1..=10000))]
     frames: u32,
+    /// Exchange heat across the geometric intersection of different grids
+    #[arg(long)]
+    overlap: bool,
+    /// First module resolution when no common override is given
+    #[arg(long,requires="overlap",value_parser=clap::value_parser!(u32).range(1..=16384))]
+    left_grid: Option<u32>,
+    /// Second module resolution when no common override is given
+    #[arg(long,requires="overlap",value_parser=clap::value_parser!(u32).range(1..=16384))]
+    right_grid: Option<u32>,
     /// Override resolution of both equation modules
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=16384))]
     grid: Option<u32>,
@@ -46,8 +55,8 @@ fn load(path: &Path, grid: Option<u32>) -> Result<(Program, usize), String> {
 }
 impl Options {
     pub(super) fn run(&self, out: &mut Recorder) -> Result<String, String> {
-        let (left, i) = load(&self.left, self.grid)?;
-        let (right, j) = load(&self.right, self.grid)?;
+        let (left, i) = load(&self.left, self.grid.or(self.left_grid))?;
+        let (right, j) = load(&self.right, self.grid.or(self.right_grid))?;
         if !(self.duration > 0. && self.duration <= left.duration().min(right.duration())) {
             return Err("exchange duration must be positive and within both solve horizons".into());
         }
@@ -56,19 +65,51 @@ impl Options {
             right_capacity: self.right_capacity,
             conductance: self.conductance,
         };
+        let overlap = self
+            .overlap
+            .then(|| link.overlap(&left, &right))
+            .transpose()?;
         let mut a = Evolution::new(&left)?;
         let mut b = Evolution::new(&right)?;
         let grid = left.grid();
         let [nx, ny, _] = grid.shape;
         let unit = if grid.dim == 2 { "J/m" } else { "J" };
         let mut transfer = physis_discir::KahanSum::new();
-        out.row(format_args!("time_s,x_m,y_m,z_m,left_K,right_K"))?;
+        if overlap.is_some() {
+            out.row(format_args!("time_s,side,x_m,y_m,z_m,temperature_K"))?;
+        } else {
+            out.row(format_args!("time_s,x_m,y_m,z_m,left_K,right_K"))?;
+        }
         for frame in 0..=self.frames {
             let t = self.duration * (f64::from(frame) / f64::from(self.frames));
             if frame > 0 {
-                transfer.add(link.advance_to(&mut a, "temp", &mut b, "temp", t)?);
+                transfer.add(if let Some(plan) = &overlap {
+                    plan.advance_to(&mut a, "temp", &mut b, "temp", t)?
+                } else {
+                    link.advance_to(&mut a, "temp", &mut b, "temp", t)?
+                });
             }
-            if out.enabled() {
+            if out.enabled() && overlap.is_some() {
+                for (side, s, field) in [(0, &a, i), (1, &b, j)] {
+                    let grid = s.program().grid();
+                    let [nx, ny, _] = grid.shape;
+                    for (k, temp) in s.solution().values[field].iter().enumerate() {
+                        let pos = |a: usize, i: usize| {
+                            grid.origin[a] + (i as f64 + 0.5) * grid.spacing[a]
+                        };
+                        let z = if grid.dim == 2 {
+                            0.
+                        } else {
+                            pos(2, k / (nx * ny))
+                        };
+                        out.row(format_args!(
+                            "{t},{side},{},{},{z},{temp}",
+                            pos(0, k % nx),
+                            pos(1, k / nx % ny)
+                        ))?;
+                    }
+                }
+            } else if out.enabled() {
                 let pos = |k: usize, c: usize| grid.origin[k] + (c as f64 + 0.5) * grid.spacing[k];
                 for (k, (l, r)) in a.solution().values[i]
                     .iter()
@@ -90,8 +131,16 @@ impl Options {
         }
         let mean =
             |v: &[f64]| physis_discir::KahanSum::sum_of(v.iter().map(|x| x / v.len() as f64));
+        let mapping = overlap.map_or_else(String::new, |map| {
+            let unit = if grid.dim == 2 { "m²" } else { "m³" };
+            format!(
+                " | overlap {:.8e} {unit} over {} cell pairs",
+                map.volume(),
+                map.intersections()
+            )
+        });
         Ok(format!(
-            "exchange | {} coupling intervals | {:.8e} s\nleft mean {:.9} K | right mean {:.9} K | net heat left to right {:.9e} {unit}",
+            "exchange | {} coupling intervals | {:.8e} s\nleft mean {:.9} K | right mean {:.9} K | net heat left to right {:.9e} {unit}{mapping}",
             self.frames,
             self.duration,
             mean(&a.solution().values[i]),

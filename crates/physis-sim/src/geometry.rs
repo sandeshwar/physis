@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 mod import;
 mod search;
+mod split;
 
 type Point = [f64; 3];
 type Face = [usize; 3];

@@ -37,7 +37,8 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
     Some(match (model, name) {
         ("mesh", "file") | ("collide" | "optics", "mesh") => Path,
         ("exchange", "left" | "right") => Path,
-        ("exchange", "grid") => Integer(1, 16384),
+        ("exchange", "overlap") => Boolean,
+        ("exchange", "grid" | "left_grid" | "right_grid") => Integer(1, 16384),
         ("exchange", "frames") => Integer(1, 10000),
         ("exchange", "duration") => Scalar("s"),
         ("exchange", "left_capacity" | "right_capacity") => Scalar("J/(m³*K)"),
@@ -54,6 +55,7 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("mesh", "scale") => Scalar("1"),
         ("collide", "sphere") => Vector(&["m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
         ("collide", "box") => Vector(&["m", "m", "m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
+        ("collide", "fracture") => Vector(&["1", "1", "1", "1", "m", "N*s"]),
         ("collide", "link") => Vector(&["1", "1", "m", "N*s"]),
         ("collide", "auto_inertia") => Boolean,
         ("collide", "mesh_mass") => Scalar("kg"),
@@ -65,12 +67,17 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("splash", "air_density") => Scalar("kg/m³"),
         ("splash", "surface_tension") => Scalar("N/m"),
         ("splash", "contact_angle") => Scalar("rad"),
+        ("weather", "profile") => Path,
         ("weather", "ice") => Boolean,
         ("weather", "temperature") => Scalar("K"),
         ("weather", "snow_speed") => Scalar("m/s"),
+        ("weather", "sky_temperature") => Scalar("K"),
         ("weather", "sunlight") => Scalar("W/m²"),
         ("weather", "albedo") => Scalar("1"),
         ("blast", "conductivity") => Scalar("W/(m*K)"),
+        ("blast", "intermediate_time") => Scalar("s"),
+        ("blast", "separated") => Boolean,
+        ("blast", "species_diffusion") => Scalar("m²/s"),
         ("blast", "absorption") => Scalar("1/m"),
         ("blast", "background") => Scalar("K"),
         ("collide", "mesh_spin") => Vector(&["rad/s"; 3]),
@@ -198,12 +205,14 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 "contact_angle" if !(0.0..=std::f64::consts::PI).contains(&x) => {
                     Some("must be between 0 and π radians")
                 }
+                "sky_temperature" if !(0.0..=330.).contains(&x) => Some("must be in 0..=330 K"),
                 "temperature" if model == "weather" && !(255.0..=310.).contains(&x) => {
                     Some("must be in 255..=310 K")
                 }
                 "conductivity" if model == "electrothermal" && x <= 0. => Some("must be positive"),
-                "scale" | "left_capacity" | "right_capacity" | "speed" | "gap" | "duration"
-                | "permittivity" | "ambient" | "temperature" | "capacity" | "length"
+                "intermediate_time" | "scale" | "left_capacity" | "right_capacity" | "speed"
+                | "gap" | "duration" | "permittivity" | "ambient" | "temperature" | "capacity"
+                | "length"
                     if x <= 0. =>
                 {
                     Some("must be positive")
@@ -211,7 +220,8 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 "conductance" | "mesh_mass" | "mesh_inertia" | "rain_evaporation" | "viscosity"
                 | "friction" | "gravity" | "thermal" | "conductivity" | "hotspot"
                 | "background" | "surface_tension" | "air_density" | "snow_speed" | "sunlight"
-                | "absorption" | "surface_latent" | "mixing" | "mixing_length"
+                | "species_diffusion" | "absorption" | "surface_latent" | "mixing"
+                | "mixing_length"
                     if x < 0. =>
                 {
                     Some("cannot be negative")
@@ -266,6 +276,14 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 if x.min(y).min(z) <= 0. || x > y + z || y > x + z || z > x + y {
                     return Err("mesh inertia needs positive diagonal moments satisfying the triangle inequalities".into());
                 }
+            }
+            if name == "fracture"
+                && (values[0] < 0.
+                    || values[0].fract() != 0.
+                    || values[1..4].iter().all(|&x| x == 0.)
+                    || values[5] <= 0.)
+            {
+                return Err("expected integer body ID, nonzero plane normal, signed distance and positive break impulse".into());
             }
             if name == "mesh_orientation"
                 && (values.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 1e-12
@@ -330,6 +348,9 @@ impl Plan {
                 .count()
         };
         if self.model == "exchange" {
+            if !self.enabled("overlap") && (count("left_grid") + count("right_grid") > 0) {
+                return Err("per-side grids require overlap: true".into());
+            }
             for name in [
                 "left",
                 "right",
@@ -364,14 +385,37 @@ impl Plan {
         {
             return Err("3D acoustics requires grid <= 128".into());
         }
+        if self.model == "weather"
+            && count("profile") > 0
+            && (self.enabled("dry")
+                || ["temperature", "lapse_rate", "humidity"]
+                    .iter()
+                    .any(|key| count(key) > 0))
+        {
+            return Err("a weather profile replaces temperature, lapse_rate and humidity and cannot combine with dry".into());
+        }
         if self.enabled("dry") && number("surface_latent").unwrap_or(0.) > 0. {
             return Err("dry weather cannot supply water through surface_latent".into());
+        }
+        if count("intermediate_time") > 0 && !self.enabled("finite_rate") {
+            return Err("intermediate_time requires finite_rate".into());
+        }
+        if self.enabled("separated") && !self.enabled("finite_rate") {
+            return Err("separated requires finite_rate".into());
+        }
+        if number("species_diffusion").unwrap_or(0.) > 0.
+            && !self.enabled("combustion")
+            && !self.enabled("finite_rate")
+        {
+            return Err("species diffusion requires reacting gas".into());
         }
         if self.enabled("finite_rate") {
             if self.enabled("combustion") {
                 return Err("select only one of finite_rate and combustion".into());
             }
-            if number("fuel").unwrap_or(0.4) + number("oxidizer").unwrap_or(0.4) > 1. {
+            if !self.enabled("separated")
+                && number("fuel").unwrap_or(0.4) + number("oxidizer").unwrap_or(0.4) > 1.
+            {
                 return Err("fuel and oxidizer mass fractions must sum to at most 1".into());
             }
         } else if count("fuel") + count("oxidizer") > 0 {
@@ -428,6 +472,25 @@ impl Plan {
                 return Err(
                     "automatic inertia requires a positive mesh mass and no manual inertia".into(),
                 );
+            }
+            for (key, value) in &self.parameters {
+                if key == "fracture"
+                    && let Value::Tuple(p) = value
+                {
+                    let first_mesh = bodies - count("mesh");
+                    let id = p[0] as usize;
+                    if !auto || id < first_mesh || mass.get(id - first_mesh) != Some(&true) {
+                        return Err(
+                            "fracture requires a positive-mass mesh body ID and auto_inertia"
+                                .into(),
+                        );
+                    }
+                    if self.parameters.iter().any(|(k, v)| {
+                        k == "link" && matches!(v, Value::Tuple(xs) if xs[..2].contains(&p[0]))
+                    }) {
+                        return Err("fracture target cannot have an attached link".into());
+                    }
+                }
             }
             let spin = flags("mesh_spin");
             let velocity = flags("mesh_velocity");

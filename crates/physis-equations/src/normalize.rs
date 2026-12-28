@@ -1,4 +1,4 @@
-//! Isolate a single scalar time derivative. Collect signed terms on both
+//! Collect and isolate first-order time derivatives. Collect signed terms on both
 //! sides, keeping cell multipliers outside divergence and face coefficients
 //! inside. Thus C * u_t = div(k grad u) is distinct from u_t = div(k/C grad u).
 use physis_syntax::{
@@ -6,6 +6,15 @@ use physis_syntax::{
     ast::{BinOp, Expr, ExprKind as E, UnaryOp},
 };
 use std::collections::HashSet;
+mod mass;
+pub(crate) use mass::isolate;
+
+pub(crate) struct Row {
+    span: Span,
+    derivative: Vec<(usize, Scalar)>,
+    source: Scalar,
+    terms: Vec<Term>,
+}
 
 use crate::{Equation, Error, Scalar, Term, expr::Context};
 
@@ -66,7 +75,7 @@ fn extract_sign(scalar: Scalar) -> (Scalar, bool) {
 struct Balance<'a, 'src> {
     ctx: &'a Context<'src>,
     axis: Option<usize>,
-    derivative: Option<(usize, Scalar)>,
+    derivative: Vec<(usize, Scalar)>,
     source: Scalar,
     terms: Vec<Term>,
 }
@@ -126,7 +135,7 @@ pub(crate) fn normalize(
     lhs: &Expr,
     rhs: &Expr,
     span: Span,
-) -> Result<Vec<Equation>, Error> {
+) -> Result<Vec<Row>, Error> {
     let width = match derivative(lhs).or_else(|| derivative(rhs)) {
         None => 1,
         Some(e) => ctx.width(e)?,
@@ -142,26 +151,42 @@ fn normalize_component(
     lhs: &Expr,
     rhs: &Expr,
     span: Span,
-) -> Result<Equation, Error> {
+) -> Result<Row, Error> {
     let mut balance = Balance {
         ctx,
         axis,
-        derivative: None,
+        derivative: Vec::new(),
         source: Scalar::Const(0.),
         terms: Vec::new(),
     };
     balance.collect(lhs, Scalar::Const(-1.))?;
     balance.collect(rhs, Scalar::Const(1.))?;
-    let (field, mass) = balance.derivative.ok_or_else(|| {
-        Error::new(
+    if balance.derivative.is_empty() {
+        return Err(Error::new(
             span,
-            "expected one first-order time derivative of a scalar field",
-        )
-    })?;
-    let mass = mass.fold(span)?;
-    if mass == Scalar::Const(0.) {
+            "expected a first-order time derivative of a field",
+        ));
+    }
+    let mut derivative = Vec::new();
+    for (field, mass) in balance.derivative {
+        let mass = mass.fold(span)?;
+        if mass != Scalar::Const(0.) {
+            derivative.push((field, mass));
+        }
+    }
+    if derivative.is_empty() {
         return Err(Error::new(span, "time derivative has a zero coefficient"));
     }
+    Ok(Row {
+        span,
+        derivative,
+        source: balance.source,
+        terms: balance.terms,
+    })
+}
+
+fn finish(mut balance: Row, field: usize, mass: Scalar) -> Result<Equation, Error> {
+    let span = balance.span;
     // A pure transport equation already checks the denominator in its
     // face terms. Do not invent a source 0 / capacity for this case.
     let source = if balance.source == Scalar::Const(0.) && !balance.terms.is_empty() {
@@ -261,17 +286,13 @@ impl Balance<'_, '_> {
         match &e.kind {
             E::Partial { var, expr } if var == "t" => {
                 let (field, weight) = density(self.ctx.component(expr, self.axis)?, expr.span)?;
-                let mut mass = factor.neg().times(weight);
-                if let Some((previous, previous_mass)) = self.derivative.take() {
-                    if field != previous {
-                        return Err(Error::new(
-                            e.span,
-                            "coupled derivatives in one equation require a mass matrix; isolate one field per equation",
-                        ));
-                    }
-                    mass = previous_mass.plus(mass);
+                let mass = factor.neg().times(weight);
+                if let Some((_, previous)) = self.derivative.iter_mut().find(|(id, _)| *id == field)
+                {
+                    *previous = std::mem::replace(previous, Scalar::Const(0.)).plus(mass);
+                } else {
+                    self.derivative.push((field, mass));
                 }
-                self.derivative = Some((field, mass));
             }
             E::Divergence(flux) => self.flux(flux, factor, Scalar::Const(1.))?,
             E::Unary {

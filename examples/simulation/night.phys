@@ -1,0 +1,10 @@
+experiment weather {
+    volume: true,
+    grid: 12,
+    temperature: 290<K>,
+    sky_temperature: 255<K>,
+    humidity: 0.8,
+    wind: 1<m/s>,
+    duration: 120<s>,
+    frames: 12
+}

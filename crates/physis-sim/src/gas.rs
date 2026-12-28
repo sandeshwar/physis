@@ -7,7 +7,8 @@
 //! This is a first-order Euler solver for pressure waves, including the
 //! expansion after an energy release. Optional [Combustion] or [FiniteRate]
 //! kinetics convert stored chemical energy into heat. Reactants and products
-//! move with the gas. Mixing occurs through numerical diffusion only, so
+//! move with the gas. Optional [Gas::with_species_diffusion] adds physical
+//! mixing of mass fractions. Numerical diffusion is still present, so
 //! a predicted reaction front can depend on resolution. [HeatTransfer]
 //! adds optional thermal conduction and grey optically thin radiation.
 //! The model omits detailed chemistry, viscosity and debris. A one-cell
@@ -157,6 +158,7 @@ pub struct Gas {
     state: Vec<State>,
     reaction: Option<Reaction>,
     heat: Option<HeatTransfer>,
+    species_diffusivity: f64,
     radiated: KahanSum,
     time: f64,
 }
@@ -211,6 +213,7 @@ impl Gas {
             state,
             reaction: None,
             heat: None,
+            species_diffusivity: 0.,
             radiated: KahanSum::new(),
             time: 0.,
         })
@@ -298,6 +301,20 @@ impl Gas {
         intervals: u32,
         observe: &mut dyn FnMut(&Gas) -> Result<(), String>,
     ) -> Result<usize, String> {
+        // Avoid allocating or updating a fourth species in one-step models.
+        if self.intermediate_density().is_some() {
+            self.integrate::<4>(dt, intervals, observe)
+        } else {
+            self.integrate::<3>(dt, intervals, observe)
+        }
+    }
+
+    fn integrate<const N: usize>(
+        &mut self,
+        dt: f64,
+        intervals: u32,
+        observe: &mut dyn FnMut(&Gas) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let end = self.time + dt;
         if !end.is_finite() || end <= self.time {
             return Err("gas duration must be positive, finite and advance time".into());
@@ -315,8 +332,18 @@ impl Gas {
         let mut radiated = self.radiated;
         let radiation = self.heat.filter(|heat| heat.absorption > 0.);
         let conduction = self.heat.filter(|heat| heat.conductivity > 0.);
+        // Harmonic face density is at most twice the local density.
+        // Bound all outgoing contributions independently of density contrast.
+        let mixing_rate = if self.species_diffusivity > 0. {
+            (0..3)
+                .filter(|&a| self.shape[a] > 1)
+                .map(|a| 4. * self.species_diffusivity / self.spacing[a] / self.spacing[a])
+                .sum()
+        } else {
+            0.
+        };
         let mut transport = if reaction.is_some() {
-            vec![[0.; 3]; state.len()]
+            vec![[0.; N]; state.len()]
         } else {
             Vec::new()
         };
@@ -355,6 +382,7 @@ impl Gas {
                 .filter(|&a| self.shape[a] > 1)
                 .map(|a| fastest[a] / self.spacing[a])
                 .sum::<f64>();
+            rate += mixing_rate;
             if let Some(heat) = conduction {
                 rate += heat.conduction_rate(self, minimum_density);
             }
@@ -377,7 +405,7 @@ impl Gas {
                     return Err("cannot resolve a positive gas state".into());
                 }
                 rhs.fill([0.; 5]);
-                transport.fill([0.; 3]);
+                transport.fill([0.; N]);
                 if let Some(r) = &mut reaction {
                     r.burn(&mut state, self.gamma, h * 0.5)?;
                     for (p, u) in prim.iter_mut().zip(&state) {
@@ -433,8 +461,24 @@ impl Gas {
                         if let Some(r) = &reaction {
                             // Use the same mass crossing this face for the reactant.
                             let up = if flux[0] >= 0. { i } else { j };
-                            let species = r.flux(up, prim[up].density, flux[0] / self.spacing[a]);
-                            for (k, flow) in species.into_iter().enumerate() {
+                            let mut species =
+                                r.flux(up, prim[up].density, flux[0] / self.spacing[a]);
+                            if self.species_diffusivity > 0. {
+                                let l = prim[i].density;
+                                let r_density = prim[j].density;
+                                let lo = l.min(r_density);
+                                let face = lo / (0.5 + 0.5 * lo / l.max(r_density));
+                                let factor = face
+                                    * (self.species_diffusivity
+                                        / self.spacing[a]
+                                        / self.spacing[a]);
+                                let left = r.flux(i, l, 1.);
+                                let right = r.flux(j, r_density, 1.);
+                                for k in 0..N {
+                                    species[k] += factor * (left[k] - right[k]);
+                                }
+                            }
+                            for (k, flow) in species.into_iter().take(N).enumerate() {
                                 transport[i][k] -= flow;
                                 transport[j][k] += flow;
                             }

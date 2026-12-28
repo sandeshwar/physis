@@ -25,7 +25,7 @@ mod expr;
 mod normalize;
 mod runtime;
 mod uniform;
-pub use uniform::UniformDiffusion;
+pub use uniform::{UniformComponent, UniformDiffusion, UniformSystem};
 
 pub use compile::compile;
 use physis_syntax::Span;

@@ -120,6 +120,9 @@ pub(super) struct ContactOptions {
     /// Initial mesh orientation as a unit quaternion (default 1,0,0,0)
     #[arg(long,requires="mesh",value_name="W,X,Y,Z",allow_hyphen_values=true,value_parser=components::<4>)]
     mesh_orientation: Vec<[f64; 4]>,
+    /// Split one unlinked mesh on impact. Body-frame plane offset in m, impulse in N s
+    #[arg(long,requires="auto_inertia",value_name="ID,NX,NY,NZ,OFFSET,IMPULSE",value_parser=components::<6>)]
+    fracture: Option<[f64; 6]>,
     /// Connect two body centres. IDs start at zero. Use 0 N s for an unbreakable link
     #[arg(long,value_name="ID1,ID2,LENGTH,BREAK_IMPULSE",value_parser=components::<4>)]
     link: Vec<[f64; 4]>,
@@ -141,6 +144,72 @@ pub(super) struct ContactOptions {
     /// Output intervals. Decrease the interval for a more precise impact time
     #[arg(long,default_value_t=120,value_parser=clap::value_parser!(u32).range(1..=100000))]
     frames: u32,
+}
+
+struct Cut {
+    target: usize,
+    normal: [f64; 3],
+    offset: f64,
+    threshold: f64,
+    event: Option<Separation>,
+}
+
+struct Separation {
+    ids: [usize; 2],
+    time: f64,
+    impulse: f64,
+}
+
+impl Cut {
+    fn new(world: &World, [id, x, y, z, offset, threshold]: [f64; 6]) -> Result<Self, String> {
+        if id < 0. || id.fract() != 0. || id >= world.bodies().len() as f64 || threshold <= 0. {
+            return Err("fracture needs a valid body ID and positive impulse".into());
+        }
+        let target = id as usize;
+        if world.links().iter().any(|l| l.bodies.contains(&target)) {
+            return Err("fracture target cannot have an attached link".into());
+        }
+        let normal = [x, y, z];
+        // Validate the plane and solid even when the threshold is never reached.
+        world.bodies()[target].fracture(normal, offset)?;
+        Ok(Self {
+            target,
+            normal,
+            offset,
+            threshold,
+            event: None,
+        })
+    }
+
+    fn advance(&mut self, world: &mut World, dt: f64) -> Result<usize, String> {
+        let before = world.bodies()[self.target].velocity;
+        let step = world.step(dt)?;
+        if self.event.is_none() && step.contacts > 0 {
+            let body = &world.bodies()[self.target];
+            // Net contact impulse over the interval. Remove the free-flight
+            // contribution and suppress noise from accumulated substeps.
+            let mut jump = 0_f64;
+            let mut scale = 0_f64;
+            for ((v, u), g) in body.velocity.into_iter().zip(before).zip(world.gravity) {
+                jump = jump.hypot((v - u) - g * dt);
+                scale = scale.hypot(u.abs() + v.abs() + (g * dt).abs());
+            }
+            let impulse = body.mass * jump;
+            if !impulse.is_finite() {
+                return Err("fracture impulse outside numerical range".into());
+            }
+            if impulse >= self.threshold && jump > 16. * f64::EPSILON * step.substeps as f64 * scale
+            {
+                let ids = world.fracture(self.target, self.normal, self.offset)?;
+                self.event = Some(Separation {
+                    ids,
+                    time: world.time(),
+                    impulse,
+                });
+            }
+        }
+        Ok(step.contacts)
+    }
 }
 
 impl ContactOptions {
@@ -231,30 +300,57 @@ impl ContactOptions {
                 (impulse != 0.).then_some(impulse),
             )?;
         }
+        let mut cut = self
+            .fracture
+            .map(|args| Cut::new(&world, args))
+            .transpose()?;
         let rotating = world
             .bodies()
             .iter()
             .any(|body| body.mesh_rotation_enabled() || body.orientation != [1., 0., 0., 0.]);
         let extra = if rotating { ",qw,qx,qy,qz" } else { "" };
+        let fragment_columns = if cut.is_some() {
+            ",mass_kg,fragment_of,fracture_impulse_Ns"
+        } else {
+            ""
+        };
         let mut contacts = 0;
         out.row(format_args!(
-            "time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,wx_rad_s,wy_rad_s,wz_rad_s{extra}"
+            "time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,wx_rad_s,wy_rad_s,wz_rad_s{extra}{fragment_columns}"
         ))?;
         for frame in 0..=self.frames {
             if frame > 0 {
-                contacts += world.step(self.duration / f64::from(self.frames))?.contacts
+                let dt = self.duration / f64::from(self.frames);
+                contacts += match &mut cut {
+                    Some(c) => c.advance(&mut world, dt)?,
+                    None => world.step(dt)?.contacts,
+                };
             }
             if out.enabled() {
                 for (id, body) in world.bodies().iter().enumerate() {
                     let [x, y, z] = body.position;
                     let [u, v, w] = body.velocity;
                     let [a, b, c] = body.angular_velocity;
-                    let extra = if rotating {
+                    let mut extra = if rotating {
                         let [qw, qx, qy, qz] = body.orientation;
                         format!(",{qw},{qx},{qy},{qz}")
                     } else {
                         String::new()
                     };
+                    if let Some(c) = &cut {
+                        let (parent, impulse) = match &c.event {
+                            Some(e) if e.ids.contains(&id) => (
+                                c.target as i64,
+                                if e.time == world.time() {
+                                    e.impulse
+                                } else {
+                                    0.
+                                },
+                            ),
+                            _ => (-1, 0.),
+                        };
+                        extra.push_str(&format!(",{},{parent},{impulse}", body.mass));
+                    }
                     out.row(format_args!(
                         "{},{id},{x},{y},{z},{u},{v},{w},{a},{b},{c}{extra}",
                         world.time()
@@ -267,6 +363,15 @@ impl ContactOptions {
             world.bodies().len(),
             world.time()
         );
+        if let Some(c) = cut {
+            match c.event {
+                Some(e) => report.push_str(&format!(
+                    "\nfracture | body {} -> bodies {} and {} | {:.9e} s | {:.9e} N s",
+                    c.target, e.ids[0], e.ids[1], e.time, e.impulse
+                )),
+                None => report.push_str(&format!("\nfracture | body {} intact", c.target)),
+            }
+        }
         if !self.link.is_empty() {
             let broken = world.links().iter().filter(|l| l.broken).count();
             report.push_str(&format!("\n{} links | {broken} broken", self.link.len()));

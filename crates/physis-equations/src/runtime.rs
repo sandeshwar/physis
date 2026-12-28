@@ -250,6 +250,23 @@ impl Rates {
     }
 }
 
+/// Reuse the CPU comparison-matrix bound on packed evolving components.
+/// Prescribed fields have zero rows and no feedback in this subset.
+pub(super) fn uniform_bound(
+    components: &[crate::UniformComponent],
+    flux_rates: &[f64],
+) -> Result<f64, String> {
+    let rows = components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Rates {
+            sources: c.reactions.iter().map(|&(j, a)| (j, a.abs())).collect(),
+            transport: vec![vec![(i, flux_rates[i])]],
+        })
+        .collect::<Vec<_>>();
+    Rates::bound(&rows, &mut vec![0.; rows.len()], &mut vec![0.; rows.len()])
+}
+
 // Scale the harmonic face mean by the smaller coefficient. Its sensitivity
 // follows from dH/dp = 2 (q/(p+q))², with both inputs nonnegative.
 fn harmonic(p: f64, q: f64) -> f64 {

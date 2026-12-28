@@ -524,7 +524,7 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
             }
             (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Equations(config), BackendRequest::Gpu) => {
-                if let Err(message) = config.program.uniform_diffusion() {
+                if let Err(message) = config.program.uniform_system() {
                     eprintln!("error: {message}");
                     return 3;
                 }

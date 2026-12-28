@@ -1,7 +1,7 @@
 //! Graphics-dependent execution stays separate from the CPU-only FFI.
 use crate::lower::EquationConfig;
 use crate::simulate::{FrameSink, Outcome, equations};
-use physis_gpu::{Device, DiffusionStepper};
+use physis_gpu::{Device, DiffusionRow, DiffusionStepper};
 
 pub(crate) fn execute(
     config: &EquationConfig,
@@ -10,7 +10,7 @@ pub(crate) fn execute(
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
     let p = &config.program;
-    let plan = p.uniform_diffusion()?;
+    let plan = p.uniform_system()?;
     let grid = p.grid();
     let mut result = physis_equations::run(p, Some(0), |_, _, _| Ok(()))?;
     let duration = p.duration();
@@ -18,14 +18,23 @@ pub(crate) fn execute(
     if cap.is_none() && duration / plan.step > u32::MAX as f64 {
         return Err("GPU diffusion requires a shorter interval or an explicit step cap".into());
     }
-    let mut solver = DiffusionStepper::new(
-        device,
-        grid.shape,
-        grid.periodic,
-        &result.values[plan.field],
-        plan.source * duration.min(plan.step * limit as f64),
-    )
-    .map_err(|e| e.to_string())?;
+    let horizon = duration.min(plan.step * limit as f64);
+    let inputs = plan
+        .components
+        .iter()
+        .map(|row| (result.values[row.field].as_slice(), row.source * horizon))
+        .collect::<Vec<_>>();
+    let rows = plan
+        .components
+        .iter()
+        .map(|row| DiffusionRow {
+            rates: row.rates,
+            source: row.source,
+            reactions: &row.reactions,
+        })
+        .collect::<Vec<_>>();
+    let mut solver = DiffusionStepper::new_many(device, grid.shape, grid.periodic, &inputs)
+        .map_err(|e| e.to_string())?;
     let mut pending = 0;
     let mut clock_error = 0.;
     while result.time < duration && result.steps < limit {
@@ -42,11 +51,7 @@ pub(crate) fn execute(
         clock_error = (time - result.time) - (dt - clock_error);
         let mut advance = |interval, steps| {
             solver
-                .advance(
-                    plan.rates.map(|rate| rate * interval),
-                    plan.source * interval,
-                    steps,
-                )
+                .advance_many(&rows, interval, steps)
                 .map_err(|e| e.to_string())
         };
         if dt != plan.step && pending > 0 {
@@ -62,7 +67,10 @@ pub(crate) fn execute(
         if done || record {
             advance(dt, pending)?;
             pending = 0;
-            result.values[plan.field] = solver.read().map_err(|e| e.to_string())?;
+            let values = solver.read_many().map_err(|e| e.to_string())?;
+            for (row, v) in plan.components.iter().zip(values) {
+                result.values[row.field] = v;
+            }
             if record {
                 sink.record(
                     result.steps,

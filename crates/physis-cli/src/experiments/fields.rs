@@ -242,6 +242,9 @@ pub(super) struct Weather {
     /// Evaporation time of rain in dry air in seconds (0 disables evaporation)
     #[arg(long, default_value_t = 0.)]
     rain_evaporation: f64,
+    /// CSV profile of height_m,temperature_K,humidity_fraction. Replaces the smoke plume
+    #[arg(long, conflicts_with_all = ["temperature","humidity","lapse_rate","dry"])]
+    profile: Option<PathBuf>,
     /// Ambient vapour mixing ratio as a fraction of saturation (0–1)
     #[arg(long, default_value_t = 0.90)]
     humidity: f64,
@@ -254,6 +257,9 @@ pub(super) struct Weather {
     /// Incident vertical sunlight in W/m²
     #[arg(long, default_value_t = 0.)]
     sunlight: f64,
+    /// Enable infrared exchange with a sky at this effective temperature in K
+    #[arg(long)]
+    sky_temperature: Option<f64>,
     /// Fraction of sunlight reflected at the ground
     #[arg(long, default_value_t = 0.2)]
     albedo: f64,
@@ -300,6 +306,7 @@ impl Weather {
         cfg.lapse_rate = self.lapse_rate;
         cfg.surface_heat = self.surface_heat;
         cfg.sunlight = self.sunlight;
+        cfg.sky_temperature = self.sky_temperature;
         cfg.albedo = self.albedo;
         cfg.surface_latent = self.surface_latent;
         cfg.mixing = self.mixing;
@@ -308,7 +315,22 @@ impl Weather {
         cfg.ice = self.ice;
         cfg.temperature = self.temperature;
         cfg.snow_speed = self.snow_speed;
-        if self.volume {
+        if let Some(path) = &self.profile {
+            let src =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let context = |e: String| format!("{}: {e}", path.display());
+            if self.volume {
+                self.record(
+                    Atmosphere3D::from_profile_csv(cfg, &src).map_err(context)?,
+                    out,
+                )
+            } else {
+                self.record(
+                    Atmosphere::from_profile_csv(cfg, &src).map_err(context)?,
+                    out,
+                )
+            }
+        } else if self.volume {
             self.record(Atmosphere3D::plume_with(cfg, self.dry)?, out)
         } else {
             self.record(Atmosphere::plume_with(cfg, self.dry)?, out)
@@ -376,17 +398,25 @@ impl Weather {
             }
         }
         let smoke = air.cells().iter().map(|c| c.smoke).sum::<f64>();
-        let height = air
-            .cells()
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.smoke * (0.5 + (i / layer) as f64) * dx)
-            .sum::<f64>()
-            / smoke;
+        let smoke_report = if smoke > 0. {
+            let height = air
+                .cells()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c.smoke * (0.5 + (i / layer) as f64) * dx)
+                .sum::<f64>()
+                / smoke;
+            format!("mean smoke height {height:.3} m")
+        } else {
+            "no smoke".to_owned()
+        };
         let joules = if self.volume { "J" } else { "J/m" };
         let water_error = air.water() + air.fallout() - water - air.surface_water();
-        let energy_error =
-            air.moist_static_energy() - energy - air.surface_energy() - air.solar_energy();
+        let energy_error = air.moist_static_energy()
+            - energy
+            - air.surface_energy()
+            - air.solar_energy()
+            - air.longwave_energy();
         let snow = if self.ice {
             format!(
                 "\npeak snow {highest_snow:.6e} kg/kg | snow on ground {:.6e} {units}",
@@ -397,8 +427,9 @@ impl Weather {
         };
         let solar = air.solar_energy();
         let reflected = air.reflected_energy();
+        let infrared = air.longwave_energy();
         Ok(format!(
-            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | surface vapour {:.6e} {units} | water balance error {water_error:.3e} {units}\nsurface energy {:.6e} {joules} | sunlight absorbed {solar:.6e} {joules} | reflected {reflected:.6e} {joules} | moist static energy balance error {energy_error:.3e} {joules}{snow}",
+            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\n{smoke_report} | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | surface vapour {:.6e} {units} | water balance error {water_error:.3e} {units}\nsurface energy {:.6e} {joules} | sunlight absorbed {solar:.6e} {joules} | reflected {reflected:.6e} {joules} | net infrared {infrared:.6e} {joules} | moist static energy balance error {energy_error:.3e} {joules}{snow}",
             air.time(),
             air.fallout(),
             air.surface_water(),

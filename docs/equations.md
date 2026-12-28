@@ -50,8 +50,7 @@ resolution to check convergence of the spatial profile.
 Use one `Volume2D` or `Volume3D` box, initialized Eulerian fields, one or more
 laws covering the whole domain, and one `solve` block with a positive duration.
 The compiler accepts both `∂u/∂t` and `d/dt(u)`. Terms may appear on either
-side of `==`. Each equation must isolate a single first-order time derivative.
-Each evolving field needs one equation. A vector equation advances all
+side of `==`. Each evolving field needs one independent first-order equation. A vector equation advances all
 components together. The compiler lowers it to one scalar update per axis.
 For example, [thermal drift](../examples/equations/thermal_drift_2d.phys)
 uses temperature to accelerate a velocity field. The updated velocity
@@ -91,6 +90,22 @@ chain rule term.
   before the compiler identifies the spatial operators.
 - `boundary: no_flux` is the default. It closes exterior faces for both
   diffusion and transport. `boundary: periodic` wraps every axis.
+
+### Shared rates of change
+
+[Shared capacity](../examples/equations/coupled_rates.phys) starts two
+temperatures at 300 K. The first equation says twice the rate of change
+of A plus the rate of B is 5 K/s. The second says the rate of A plus
+three times the rate of B is also 5 K/s. The unique rates are 2 K/s and
+1 K/s. Run `physis run examples/equations/coupled_rates.phys` to check
+the final temperatures of 302 K and 301 K.
+
+The compiler isolates rates once by eliminating the constant mass matrix
+of each connected set of equations after conversion to SI. Terms on the
+right can still contain nonlinear sources or spatial operators. Each
+connected block must be square and numerically invertible and contain
+at most 32 scalar components. Write separate derivatives for each field.
+A single-field equation can still have a spatially varying capacity.
 
 ## Discretization and stability
 
@@ -132,7 +147,7 @@ step to reach the requested time. `--steps N` can end a run early.
 The estimate is a safeguard. It cannot guarantee accuracy or stability for
 arbitrary nonlinear systems. Repeat a calculation with smaller steps and
 finer grids, particularly for stiff reactions or rapidly changing forcing.
-Mixed time derivatives, general algebraic constraints, fully implicit
+Variable matrices of coupled derivatives, general algebraic constraints, fully implicit
 coupled solves and irregular geometry remain outside this compiler's scope. Models with bodies, populations, reaction networks or
 interfaces use the existing specialized paths.
 
@@ -163,6 +178,11 @@ takes the path of an older CLI. The explicit case uses the default method.
 ```sh
 physis run examples/simulation/layers.phys --csv layers.csv
 ```
+
+For different cell sizes, offsets or partially overlapping domains, see
+[overlap.phys](../examples/simulation/overlap.phys) and the
+[grid exchange guide](grid-exchange.md). The solver computes the volume
+shared by each pair of cells and conserves the heat exchanged.
 
 [Layers](../examples/simulation/layers.phys) names two equation files relative
 to its own path. Each evolves `temp` in temperature units on the same grid.
@@ -223,6 +243,7 @@ within each array.
 ```sh
 physis compile examples/equations/gpu_heat.phys --grid 64
 physis run examples/equations/gpu_heat.phys --grid 64 --backend gpu --json
+physis run examples/equations/gpu_mixture.phys --backend gpu --field 'drift[1]' --vti drift.vti
 ```
 
 The [example](../examples/equations/gpu_heat.phys) starts at a mean
@@ -230,18 +251,28 @@ temperature of 300 K. Uniform heating at 2 K/s for 0.1 s raises the mean to
 300.2 K while diffusion smooths the temperature differences. Repeat with
 `--backend cpu` to compare the results.
 
-The compiler lists GPU eligibility for one evolving scalar on a 2D or 3D
-grid with periodic or zero-flux walls, constant self-diffusion and an
-optional constant source. Use explicit SSP-RK2 and the default second-order
-spatial scheme. Other fields may supply initial values. Coefficients and
-forcing must reduce to constants at compile time. Requesting `--backend gpu`
+The [mixture](../examples/equations/gpu_mixture.phys) has two temperatures
+that exchange heat and a decaying velocity vector. All four components
+advance together in both stages. At 0.25 s the exact temperature means
+are 300 ± 20 exp(−0.5) K and the y velocity is 2 exp(−0.125) m/s.
+
+The compiler lists GPU eligibility for scalar and vector evolution systems
+on a common 2D or 3D grid with periodic or zero-flux walls. Use explicit
+SSP-RK2 with the default second-order spatial scheme. At least one
+component must have a self-diffusion term. Each component can have its own
+constant diffusion rate, constant forcing, and a linear combination of
+evolving components with constant multipliers. Nonlinear sources, advection,
+spatially varying coefficients and cross-diffusion require the CPU.
+Requesting `--backend gpu`
 fails if the program is unsupported or no usable adapter is available.
 Compiled equations otherwise use the CPU by default.
 
-The CPU evaluates the initial conditions and determines the stable step.
-The GPU keeps two arrays resident, advances up to 128 steps per batch and
-returns data at requested output frames and the end. Larger grids and longer
+The CPU evaluates the initial conditions and determines a common step from
+diffusion rates and reaction sensitivities. The GPU packs all components
+into two resident arrays. Each step takes two dispatches regardless of the
+component count. It advances up to 128 steps per batch and returns data at
+requested output frames and the end. Larger grids and longer
 runs help amortize setup and transfer costs. Each cell uses a pair of
 single-precision values for extra precision, so small differences from CPU
-double precision are expected. The GPU path supports up to 16,777,216 cells,
-subject to adapter limits. Use the CPU for extreme dynamic ranges.
+double precision are expected. The GPU path supports up to 16,777,216
+scalar values across all fields, subject to adapter limits. Use the CPU for extreme dynamic ranges.

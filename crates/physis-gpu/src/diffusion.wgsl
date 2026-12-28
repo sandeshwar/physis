@@ -3,17 +3,29 @@
 struct Params {
     shape: vec3<u32>,
     periodic: u32,
-    hi: vec4<f32>,
-    lo: vec4<f32>,
     one: f32,
+    cells: u32,
+    // Three vectors per field (high and low diffusion and source parts,
+    // then reaction range), followed by sparse reaction entries.
+    rows: array<vec4<u32>>,
 }
-@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(0) var<storage, read> p: Params;
 @group(0) @binding(1) var<storage, read> field: array<Ds>;
 @group(0) @binding(2) var<storage, read_write> output: array<Ds>;
 
 fn euler(i:u32) -> Ds {
     let center=field[i];
-    var change=Ds(p.hi.w,p.lo.w);
+    let base=3u*(i/p.cells);
+    let hi=bitcast<vec4<f32>>(p.rows[base]);
+    let lo=bitcast<vec4<f32>>(p.rows[base+1u]);
+    let edges=p.rows[base+2u];
+    var change=Ds(hi.w,lo.w);
+    for(var j=edges.x;j<edges.y;j++){
+        let edge=p.rows[j];
+        let coefficient=Ds(bitcast<f32>(edge.y),bitcast<f32>(edge.z));
+        let incoming=field[edge.x*p.cells+i%p.cells];
+        change=ds_add(change,ds_mul(coefficient,incoming),p.one);
+    }
     var stride=1u;
     for (var axis=0u;axis<3u;axis++){
         let n=p.shape[axis];
@@ -24,7 +36,7 @@ fn euler(i:u32) -> Ds {
             if j>0u {l-=stride;} else if p.periodic!=0u {l+=(n-1u)*stride;}
             if j+1u<n {r+=stride;} else if p.periodic!=0u {r-=(n-1u)*stride;}
             let jump=ds_add(ds_sub(field[l],center,p.one),ds_sub(field[r],center,p.one),p.one);
-            change=ds_add(change,ds_mul(jump,Ds(p.hi[axis],p.lo[axis])),p.one);
+            change=ds_add(change,ds_mul(jump,Ds(hi[axis],lo[axis])),p.one);
             stride*=n;
         }
     }

@@ -53,3 +53,55 @@ impl<F: Wind> Convection<F> {
         Ok(())
     }
 }
+
+impl<F: Wind> Convection<F> {
+    /// Net infrared input at the top boundary (J, or J/m in a slice).
+    /// A negative value means the column cooled by radiation.
+    pub fn longwave_energy(&self) -> f64 {
+        self.thermal.value()
+    }
+
+    // Two vertical streams. Emissivity equals absorptivity in every layer.
+    // Keep an unmodified temperature for both sweeps. At the ground all
+    // incident flux is absorbed and the adjacent air supplies the emission.
+    pub(super) fn longwave(&mut self, dt: f64, sky: f64) -> Result<(), String> {
+        let n = self.cfg.n;
+        let layer = self.cells.len() / n;
+        let dx = self.cfg.dx();
+        let area = dx.powi(F::DIM as i32 - 1);
+        let gain = dt / (CP * DENSITY * dx);
+        let emission = |t: f64| 5.670374419e-8 * t.powi(4);
+        let incoming = emission(sky);
+        // One short, reusable column of [absorptivity, emission, net flux].
+        let mut column = vec![[0.; 3]; n];
+        for i in 0..layer {
+            let mut down = incoming;
+            for (j, level) in column.iter_mut().enumerate().rev() {
+                let k = i + j * layer;
+                let cell = &self.cells[k];
+                let ice = self.frozen.as_ref().map_or(0., |f| f[k].ice);
+                // Illustrative grey mass absorption coefficients in m²/kg.
+                let depth = DENSITY * dx * (0.05 * cell.vapor + 80. * cell.cloud + 40. * ice);
+                let a = -(-depth).exp_m1();
+                let b = emission(cell.temperature);
+                let net = a * (down - b);
+                down -= net;
+                *level = [a, b, net];
+            }
+            let mut up = column[0][1];
+            column[0][2] += down - up;
+            for (j, [a, b, net]) in column.iter().copied().enumerate() {
+                let absorbed = a * (up - b);
+                up -= absorbed;
+                let cell = &mut self.cells[i + j * layer];
+                cell.temperature += gain * (net + absorbed);
+                cell.validate()?;
+            }
+            self.thermal.add(area * dt * (incoming - up));
+        }
+        if !self.thermal.value().is_finite() {
+            return Err("infrared energy exceeds numerical range".into());
+        }
+        Ok(())
+    }
+}

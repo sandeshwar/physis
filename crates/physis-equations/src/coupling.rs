@@ -1,5 +1,6 @@
 //! Advance independent equation programs on an absolute clock and exchange
-//! heat across coincident cells. Each program retains its own solver and
+//! heat across coincident cells or overlapping grids via [HeatExchange::overlap].
+//! Each program retains its own solver and
 //! stable internal step. The caller chooses exchange times and must refine
 //! the exchange interval to assess splitting error.
 //!
@@ -24,6 +25,9 @@ use crate::{
     runtime::{self, Workspace},
 };
 use physis_core::parse_unit;
+
+mod overlap;
+pub use overlap::OverlapExchange;
 
 /// An independent execution with reusable spatial and integrator buffers.
 pub struct Evolution<'a> {
@@ -114,7 +118,8 @@ impl<'a> Evolution<'a> {
 
 /// Local two-temperature transfer law between overlapping continua.
 /// The caller specifies *constant* capacities matching the two models.
-/// No heat is transported between distinct cells by the exchange itself.
+/// [Self::advance_to] requires matching cells. Use [Self::overlap] to
+/// couple grids with different origins or resolutions.
 #[derive(Clone, Copy, Debug)]
 pub struct HeatExchange {
     /// Left heat capacity per volume in J/(m³ K).
@@ -126,6 +131,24 @@ pub struct HeatExchange {
 }
 
 impl HeatExchange {
+    fn parameters(&self) -> Result<(f64, f64), String> {
+        let (cl, cr, g) = (self.left_capacity, self.right_capacity, self.conductance);
+        if ![cl, cr].iter().all(|c| c.is_normal() && *c > 0.) || !g.is_finite() || g < 0. {
+            return Err(
+                "expected positive finite heat capacities and nonnegative finite conductance"
+                    .into(),
+            );
+        }
+        // The temperature gap decays at rate G (1/Cl + 1/Cr). Avoid
+        // forming Cl*Cr directly and retain small transfers with exp_m1.
+        let capacity = cl.min(cr) / (1. + cl.min(cr) / cl.max(cr));
+        let rate = g / capacity;
+        if !capacity.is_normal() || !rate.is_finite() || (g > 0. && rate == 0.) {
+            return Err("exchange rate outside numerical range".into());
+        }
+        Ok((capacity, rate))
+    }
+
     /// Advance two programs from the same time to one later absolute time.
     /// Apply half an exact exchange, both independent evolutions and another
     /// half exchange. The exchange alone conserves thermal energy, even
@@ -158,19 +181,10 @@ impl HeatExchange {
         }
         let i = left.temperature(left_field)?;
         let j = right.temperature(right_field)?;
-        let (cl, cr, g) = (self.left_capacity, self.right_capacity, self.conductance);
-        if ![cl, cr].iter().all(|c| c.is_normal() && *c > 0.) || !g.is_finite() || g < 0. {
-            return Err(
-                "expected positive finite heat capacities and nonnegative finite conductance"
-                    .into(),
-            );
-        }
-        // The temperature gap decays at rate G (1/Cl + 1/Cr). Avoid
-        // forming Cl*Cr directly and retain small transfers with exp_m1.
-        let capacity = cl.min(cr) / (1. + cl.min(cr) / cl.max(cr));
-        let rate = g / capacity;
+        let (cl, cr) = (self.left_capacity, self.right_capacity);
+        let (capacity, rate) = self.parameters()?;
         let factor = capacity * -(-0.5 * rate * (end - left.solution.time)).exp_m1();
-        if !capacity.is_normal() || !rate.is_finite() || (g > 0. && !factor.is_normal()) {
+        if self.conductance > 0. && !factor.is_normal() {
             return Err("exchange rate outside numerical range".into());
         }
         let volume = a.spacing.iter().product::<f64>();

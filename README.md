@@ -10,7 +10,9 @@ describes that target.
 
 Physis compiles coupled scalar and vector equations into finite-volume solvers
 on 2D and 3D boxes. The CPU solver supports explicit and implicit diffusion.
-Uniform scalar diffusion can also run on a GPU. Write your own laws for diffusion, advection, local kinetics
+The compiler can separate [mixed rates of change](examples/equations/coupled_rates.phys).
+Uniform diffusion with [linear reactions](examples/equations/gpu_mixture.phys)
+can run on a GPU. Write your own laws for diffusion, advection, local kinetics
 or a combination of these. The [equation compiler guide](docs/equations.md)
 walks through a model with an analytic solution.
 
@@ -21,7 +23,8 @@ cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --j
 
 Run the [simulation experiments](docs/simulations.md) with
 `physis simulate` or save the settings in a standalone `.phys` file.
-Collide rotating concave OBJ or STL solids, splash water into a pool,
+Collide rotating concave OBJ or STL solids, [fracture a bar](docs/fracture.md),
+splash water into a pool,
 follow reacting gas, rain or snow, calculate electric heating,
 propagate sound or trace light through glass. Try the
 [3D editor and coupled examples](docs/simulations.md#edit-and-replay-collisions).
@@ -434,9 +437,9 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 The equation compiler advances first-order scalar and vector evolution
 systems on a Cartesian grid with periodic or closed boundaries. CPU
 integration supports explicit, line-implicit and automatic modes.
-An explicit scalar equation with constant self-diffusion and optional
-constant heating can also run on the GPU. Two equation programs on
-coincident grids can exchange heat. Physis also supports nine specialized
+Explicit scalar and vector systems with constant self-diffusion and
+linear sources can also run on the GPU. Two equation programs on
+[overlapping grids](docs/grid-exchange.md) can exchange heat. Physis also supports nine specialized
 configurations.
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`

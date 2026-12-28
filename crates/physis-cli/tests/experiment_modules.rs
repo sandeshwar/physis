@@ -467,3 +467,38 @@ fn slit_waves_match_cpu_for_all_saved_cells_and_partial_last_batch() {
         }
     }
 }
+
+#[test]
+fn different_resolutions_exchange_heat_without_losing_cells() {
+    let (report, rows) = samples("overlap", &[], ",side,x_m,y_m,z_m,temperature_K");
+    assert!(report.contains("900 cell pairs"));
+    assert_eq!(rows.len(), 21 * (144 + 361));
+    for frame in rows.chunks_exact(144 + 361) {
+        let mean = |s: &[Vec<f64>]| s.iter().map(|row| row[5]).sum::<f64>() / s.len() as f64;
+        let (left, right) = frame.split_at(144);
+        assert!(left.iter().all(|row| row[1] == 0.) && right.iter().all(|row| row[1] == 1.));
+        assert!((mean(left) + 2. * mean(right) - 900.).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn thermal_emission_and_delayed_combustion_from_modules() {
+    for model in ["overlap", "night", "mixing", "two_stage"] {
+        ok("fmt", &example(model), &["--check"]);
+        ok("check", &example(model), &[]);
+    }
+    let night = ok("run", &example("night"), &["--grid", "6"]);
+    assert!(night.contains("net infrared -"));
+    let (report, rows) = samples(
+        "two_stage",
+        &["--grid", "8"],
+        ",temperature_K,intermediate_kg_m3",
+    );
+    assert!(report.contains("intermediate "));
+    assert!(rows.iter().any(|r| r[13] > 0. && r[11] > 0.));
+    for r in rows {
+        assert!((r[9] + 0.5 * (r[11] + r[13]) - 0.4 * r[4]).abs() < 1e-10);
+    }
+    let (_, rows) = samples("mixing", &["--grid", "8"], ",temperature_K");
+    assert!(rows.iter().take(512).all(|r| r[9] * r[10] == 0.));
+}

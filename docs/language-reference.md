@@ -20,8 +20,9 @@ The short version of the current state:
   on a Cartesian box. Coordinates `x[i]` have length units and `t` has time
   units. The CPU solver supports prescribed or evolving velocities, explicit
   or line-implicit diffusion, upwind transport and nonlinear sources.
-  Explicit scalar diffusion with constant coefficients and optional
-  constant forcing also supports GPU execution.
+  The compiler can isolate mixed rates with constant coefficients.
+  Explicit scalar and vector diffusion with constant coefficients and
+  linear sources also supports GPU execution.
 - For specialized models, `physis run` lowers the supported subset onto the numerical solvers in
   `physis-discir`, `physis-mpm`, `physis-sim`, `physis-reaction` and `physis-surrogate` and
   prints a run report: a coupled incompressible-flow and thermal path when a

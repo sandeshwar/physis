@@ -45,6 +45,7 @@ uniform temperature uses the analytic solution.
 
 The [layers experiment](equations.md#exchanging-heat-between-two-modules)
 runs two separate equation files and exchanges heat across matching cells.
+Use [overlap](grid-exchange.md) to link boxes with different resolutions.
 Try doubling the heat capacity on one side and observe which side changes
 temperature more slowly.
 
@@ -238,8 +239,8 @@ Each `link` contains two zero-based body IDs, the initial centre distance
 in metres and a break impulse in N s. Zero means unbreakable. IDs follow
 spheres, boxes, optional floor and meshes in that order. Planes cannot
 be endpoints. Under a sustained load the impulse depends on the duration
-of an internal step. This models a joint breaking under impact. It does
-not split the mesh itself.
+of an internal step. For an impact that splits a solid into two pieces,
+see [mesh fracture](fracture.md) and [fracture.phys](../examples/simulation/fracture.phys).
 
 ## Splash, gas and weather
 
@@ -283,7 +284,13 @@ physis run examples/simulation/cloud.phys --csv cloud.csv
   to isolate smoke and heat. [Snow](../examples/simulation/snow.phys)
   activates cloud ice, falling snow, freezing, melting and sublimation.
   Direct vertical sunlight warms cloud and surface air. Albedo sets
-  the fraction reflected by the ground. This shallow model omits terrain,
+  the fraction reflected by the ground. [Night](../examples/simulation/night.phys)
+  sets `sky_temperature` to enable two vertical streams of infrared radiation.
+  Cloud, vapour and ice absorb and emit radiation using approximate grey
+  coefficients. The bottom air layer supplies the ground emission. Net
+  infrared energy is negative for cooling. The [weather profile](weather-profile.md)
+  option imports temperature and humidity at specified heights.
+  This shallow model omits terrain,
   detailed ice growth, multiple scattering and regional forcing.
   It cannot forecast weather.
 
@@ -301,8 +308,21 @@ and release 500 kJ per kg of fuel consumed. If either runs out, heating
 stops locally. The energy balance includes the reserve in all remaining fuel.
 Use [`Gas::with_finite_rate`](../crates/physis-sim/src/gas/chemistry.rs)
 for a custom rate law's constants and spatially varying initial fractions.
-This one-step model has no separate species heat capacities or molecular
-diffusion. It cannot predict real ignition or flame speeds.
+[Mixing](../examples/simulation/mixing.phys) puts fuel in the left cells
+and oxidizer in the right cells with `separated: true`. Each initial
+fraction applies only to its own side. The `species_diffusion` setting in
+m²/s adds diffusion of species mass fractions, with a common coefficient.
+Numerical mixing can dominate this effect on a coarse grid.
+
+[Two-stage heating](../examples/simulation/two_stage.phys) adds
+`intermediate_time` in seconds. Half of the energy is released when fuel
+and oxidizer form an intermediate. Conversion of the intermediate to
+stable products follows exponential decay and releases the remaining heat.
+The CSV reports the intermediate separately. Include it when adding
+species masses. Rust programs can set the delayed heat fraction using
+`Gas::with_intermediate`. These illustrative reaction models assume all
+species have the same heat capacity and cannot predict real ignition or
+flame speeds.
 
 All CLI gas modes use `Gas::averaged_blast` to average the initial pressure
 over cells crossing the sphere. This keeps the same starting energy as the

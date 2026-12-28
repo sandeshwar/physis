@@ -54,9 +54,6 @@ impl<F: Wind> Convection<F> {
             .checked_sub(count)
             .ok_or("atmospheric transport step budget exhausted")?;
         let delta = dt / count as f64;
-        let pressures: Vec<_> = (0..self.cfg.n)
-            .map(|k| self.cfg.pressure(self.cfg.height(k)))
-            .collect();
         let mut start = vec![[0.0; N]; self.cells.len()];
         let mut stage = start.clone();
         let mut end = start.clone();
@@ -97,9 +94,9 @@ impl<F: Wind> Convection<F> {
                     phase.ice = q(ICE);
                     phase.snow = q(SNOW);
                     phase.validate()?;
-                    phase.adjust(air, pressures[index / layer], &self.cfg, delta)?;
+                    phase.adjust(air, self.pressures[index / layer], &self.cfg, delta)?;
                 } else {
-                    air.adjust(pressures[index / layer], &self.cfg, delta)?;
+                    air.adjust(self.pressures[index / layer], &self.cfg, delta)?;
                 }
             }
         }

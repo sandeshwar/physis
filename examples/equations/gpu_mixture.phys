@@ -1,0 +1,18 @@
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+
+field hot : Scalar<K> @Cell over Sheet = 320<K> + 4<K> * cos(6.283185307179586 * x[0] / 1<m>)
+
+field cold : Scalar<K> @Cell over Sheet = 280<K>
+
+field drift : Vector<m/s> @Edge over Sheet = (1, 2)
+
+law Relax() over Sheet {
+    let transfer = (hot - cold) / 1<s>
+    ∂hot/∂t == ∇ · (0.02<m²/s> * ∇hot) - transfer
+    ∂cold/∂t == ∇ · (0.01<m²/s> * ∇cold) + transfer
+    ∂drift/∂t == ∇ · (0.05<m²/s> * ∇drift) - drift / 2<s>
+}
+
+solve Run for 0.25<s> {
+    max_dt : 10<ms>
+}

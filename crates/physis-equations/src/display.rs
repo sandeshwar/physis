@@ -50,7 +50,7 @@ impl Display for Program {
             "solver: compiled finite volume (CPU, {})",
             self.integrator
         )?;
-        if self.uniform_diffusion().is_ok() {
+        if self.uniform_system().is_ok() {
             writeln!(f, "optional backend: GPU (uniform diffusion)")?;
         }
         if self.diffusion_scheme == crate::DiffusionScheme::LimitedFourthOrder {

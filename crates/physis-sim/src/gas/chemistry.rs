@@ -1,5 +1,6 @@
-//! A single global reaction. This model deliberately has no species-specific
-//! heat capacities, molecular diffusion, radiation or detailed chemistry.
+//! A global reaction with optional intermediate conversion. This model deliberately has no species-specific
+//! heat capacities or detailed chemistry. Gas transport may separately
+//! include species diffusion and radiation.
 
 use super::{Cell, Combustion, Gas, State};
 use physis_discir::KahanSum;
@@ -146,10 +147,21 @@ enum Chemistry {
 }
 
 #[derive(Debug, Clone)]
+struct Conversion {
+    density: Vec<f64>,
+    time: f64,
+    // Heat per kg of intermediate converted to stable products.
+    heat: f64,
+    fraction: f64,
+    converted: KahanSum,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct Reaction {
     chemistry: Chemistry,
     unburned: Vec<f64>,
     burned_density: KahanSum,
+    conversion: Option<Conversion>,
 }
 
 impl Reaction {
@@ -172,6 +184,10 @@ impl Reaction {
             Chemistry::Premixed(law) => self.unburned[i] * law.heat,
             Chemistry::Finite { law, other } => {
                 self.unburned[i].min(other[i][0] / law.oxidizer_ratio) * law.heat
+                    + self
+                        .conversion
+                        .as_ref()
+                        .map_or(0., |c| c.density[i] * c.heat)
             }
         }
     }
@@ -180,26 +196,40 @@ impl Reaction {
         match &self.chemistry {
             Chemistry::Premixed(law) => 0.05 * law.burn_time,
             // Continuous kinetics subcycle locally for thermal feedback.
-            Chemistry::Finite { .. } => f64::INFINITY,
+            Chemistry::Finite { .. } => self
+                .conversion
+                .as_ref()
+                .map_or(f64::INFINITY, |c| 0.25 * c.time),
         }
     }
 
-    fn values(&self, i: usize) -> [f64; 3] {
+    fn values(&self, i: usize) -> [f64; 4] {
         let [oxygen, products] = match &self.chemistry {
             Chemistry::Premixed(_) => [0.; 2],
             Chemistry::Finite { other, .. } => other[i],
         };
-        [self.unburned[i], oxygen, products]
+        [
+            self.unburned[i],
+            oxygen,
+            products,
+            self.conversion.as_ref().map_or(0., |c| c.density[i]),
+        ]
     }
 
     // Every species follows the same upwind mass flux, including products.
-    pub(super) fn flux(&self, i: usize, density: f64, mass_flux: f64) -> [f64; 3] {
+    pub(super) fn flux(&self, i: usize, density: f64, mass_flux: f64) -> [f64; 4] {
         self.values(i).map(|mass| mass_flux * (mass / density))
     }
 
-    pub(super) fn advect(&mut self, i: usize, density: f64, flux: [f64; 3], dt: f64) -> bool {
+    pub(super) fn advect<const N: usize>(
+        &mut self,
+        i: usize,
+        density: f64,
+        flux: [f64; N],
+        dt: f64,
+    ) -> bool {
         let old = self.values(i);
-        let mut next: [f64; 3] = std::array::from_fn(|a| old[a] + flux[a] * dt);
+        let mut next: [f64; N] = std::array::from_fn(|a| old[a] + flux[a] * dt);
         let tol = 128. * f64::EPSILON * density;
         if next.iter().any(|m| !m.is_finite() || *m < -tol) {
             return false;
@@ -213,6 +243,9 @@ impl Reaction {
             // Fraction sums may exceed unity only by roundoff.
             next = next.map(|m| m * (density / sum));
         }
+        if let Some(c) = &mut self.conversion {
+            c.density[i] = next[3];
+        }
         self.unburned[i] = next[0];
         if let Chemistry::Finite { other, .. } = &mut self.chemistry {
             other[i] = [next[1], next[2]];
@@ -221,7 +254,10 @@ impl Reaction {
     }
 
     pub(super) fn burn(&mut self, state: &mut [State], gamma: f64, dt: f64) -> Result<(), String> {
-        for (i, (fuel, u)) in self.unburned.iter_mut().zip(state).enumerate() {
+        // Symmetric splitting brackets reactant consumption with exact
+        // first-order intermediate conversion, including fuel-depleted cells.
+        self.convert(state, dt * 0.5)?;
+        for (i, (fuel, u)) in self.unburned.iter_mut().zip(state.iter_mut()).enumerate() {
             if *fuel == 0. {
                 continue;
             }
@@ -235,11 +271,19 @@ impl Reaction {
                 }
                 Chemistry::Finite { law, other } => {
                     let [oxidizer, products] = &mut other[i];
-                    let burnt = law.consumed(*fuel, *oxidizer, cell, gamma, dt)?;
+                    let mut primary = *law;
+                    if let Some(c) = &self.conversion {
+                        primary.heat *= 1. - c.fraction;
+                    }
+                    let burnt = primary.consumed(*fuel, *oxidizer, cell, gamma, dt)?;
                     let oxygen = (burnt * law.oxidizer_ratio).min(*oxidizer);
                     *oxidizer -= oxygen;
-                    *products += burnt + oxygen;
-                    (burnt, law.heat)
+                    if let Some(c) = &mut self.conversion {
+                        c.density[i] += burnt + oxygen;
+                    } else {
+                        *products += burnt + oxygen;
+                    }
+                    (burnt, primary.heat)
                 }
             };
             *fuel -= burnt;
@@ -249,11 +293,94 @@ impl Reaction {
                 return Err("heat release exceeds numerical range".into());
             }
         }
+        self.convert(state, dt * 0.5)
+    }
+
+    fn convert(&mut self, state: &mut [State], dt: f64) -> Result<(), String> {
+        if let (Some(c), Chemistry::Finite { other, .. }) =
+            (&mut self.conversion, &mut self.chemistry)
+        {
+            let fraction = -(-dt / c.time).exp_m1();
+            for ((mass, cell), species) in c.density.iter_mut().zip(state).zip(other) {
+                let converted = *mass * fraction;
+                *mass -= converted;
+                species[1] += converted;
+                cell[4] += converted * c.heat;
+                c.converted.add(converted);
+                if !cell[4].is_finite() {
+                    return Err("secondary heat release exceeds numerical range".into());
+                }
+            }
+        }
         Ok(())
     }
 }
 
 impl Gas {
+    /// Split finite-rate heating between fuel consumption and a subsequent
+    /// irreversible first-order conversion of intermediate into final products.
+    /// Set a positive lifetime in seconds and a delayed energy fraction in
+    /// (0,1]. Any initially supplied products are stable.
+    pub fn with_intermediate(mut self, time: f64, fraction: f64) -> Result<Self, String> {
+        let r = self
+            .reaction
+            .as_mut()
+            .ok_or("intermediate requires finite-rate chemistry")?;
+        let Chemistry::Finite { law, .. } = &r.chemistry else {
+            return Err("intermediate requires finite-rate chemistry".into());
+        };
+        let heat = law.heat * fraction / (1. + law.oxidizer_ratio);
+        if self.time != 0.
+            || r.conversion.is_some()
+            || !time.is_normal()
+            || time <= 0.
+            || !(0. < fraction && fraction <= 1.)
+            || !heat.is_normal()
+        {
+            return Err("expected an initial finite-rate gas, positive lifetime and delayed heat fraction in (0,1]".into());
+        }
+        r.conversion = Some(Conversion {
+            density: vec![0.; self.state.len()],
+            time,
+            heat,
+            fraction,
+            converted: KahanSum::new(),
+        });
+        Ok(self)
+    }
+
+    /// Intermediate mass densities, kg/m³ in x-fastest order.
+    pub fn intermediate_density(&self) -> Option<&[f64]> {
+        Some(&self.reaction.as_ref()?.conversion.as_ref()?.density)
+    }
+
+    /// Integrated mass awaiting conversion to stable products, kg.
+    pub fn intermediate_mass(&self) -> Option<f64> {
+        Some(
+            KahanSum::sum_of(self.intermediate_density()?.iter().copied())
+                * self.spacing.iter().product::<f64>(),
+        )
+    }
+
+    /// Equal Fick diffusivity in m²/s for every species, including inert gas.
+    /// Set after attaching the reaction. Diffusion moves mass fractions
+    /// down their gradients. The total diffusive mass flux vanishes and
+    /// equal specific heats imply zero net sensible enthalpy flux.
+    /// Outer non-periodic boundaries are insulating for this process.
+    pub fn with_species_diffusion(mut self, diffusivity: f64) -> Result<Self, String> {
+        if self.reaction.is_none()
+            || self.time != 0.
+            || !diffusivity.is_finite()
+            || diffusivity < 0.
+        {
+            return Err(
+                "set a finite nonnegative species diffusivity on an initial reacting gas".into(),
+            );
+        }
+        self.species_diffusivity = diffusivity;
+        Ok(self)
+    }
+
     /// Attach a reaction to an initial state. The callback gives an
     /// unburned mass fraction between zero and one at each cell index.
     pub fn with_combustion(
@@ -345,6 +472,7 @@ impl Gas {
             chemistry,
             unburned,
             burned_density: KahanSum::new(),
+            conversion: None,
         };
         let heat = reaction.heat();
         if self
@@ -414,11 +542,16 @@ impl Gas {
     /// boundaries can also change the reserve but does not count as burning.
     pub fn heat_released(&self) -> f64 {
         self.reaction.as_ref().map_or(0., |r| {
-            r.burned_density.value() * self.spacing.iter().product::<f64>() * r.heat()
+            let primary =
+                r.burned_density.value() * self.spacing.iter().product::<f64>() * r.heat();
+            r.conversion.as_ref().map_or(primary, |c| {
+                primary * (1. - c.fraction)
+                    + c.converted.value() * self.spacing.iter().product::<f64>() * c.heat
+            })
         })
     }
 
-    /// Chemical energy stored in all remaining fuel, in joules. This
+    /// Chemical energy stored in fuel and intermediate, in joules. This
     /// includes excess fuel that cannot burn until more oxidizer arrives.
     pub fn chemical_energy(&self) -> f64 {
         self.reaction.as_ref().map_or(0., |r| {
@@ -427,6 +560,11 @@ impl Gas {
                 sum.add(mass);
             }
             sum.value() * self.spacing.iter().product::<f64>() * r.heat()
+                + r.conversion.as_ref().map_or(0., |c| {
+                    KahanSum::sum_of(c.density.iter().copied())
+                        * self.spacing.iter().product::<f64>()
+                        * c.heat
+                })
         })
     }
 }

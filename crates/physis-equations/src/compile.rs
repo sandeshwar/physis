@@ -209,7 +209,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         }
     }
     let mut equations = Vec::new();
-    let mut evolved = HashSet::new();
+
     for law in laws {
         if !matches!(&law.over, Some(DomainSet::Name(name)) if name == &domain.name) {
             return Err(Error::new(
@@ -242,15 +242,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                 normalize(&ctx, &ctx.expand(lhs)?, &ctx.expand(rhs)?, *span).map_err(|error| {
                     Error::new(error.span, format!("{}: {}", law.name, error.message))
                 })?;
-            for eq in components {
-                if !evolved.insert(eq.field) {
-                    return Err(Error::new(
-                        *span,
-                        format!("multiple evolution equations for '{}'", names[eq.field]),
-                    ));
-                }
-                equations.push(eq);
-            }
+            equations.extend(components);
         }
         if equations.len() == start {
             return Err(Error::new(
@@ -265,6 +257,8 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
             "expected a law with a first-order time derivative",
         ));
     }
+    let equations = crate::normalize::isolate(equations, &names)?;
+    let evolved: HashSet<_> = equations.iter().map(|e| e.field).collect();
     for (id, name) in names.iter().enumerate() {
         if name.contains('[') && !evolved.contains(&id) {
             return Err(Error::new(

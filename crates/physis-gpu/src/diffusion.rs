@@ -1,21 +1,32 @@
-//! Double-single SSP-RK2 for uniform scalar diffusion and constant forcing.
+//! Double-single SSP-RK2 for uniform diffusion with sparse linear reactions.
 use crate::float_float::{Ds, shader_source};
-use crate::support::{check_workload, read_back, storage_entry, uniform_entry};
+use crate::support::{check_workload, read_back, storage_entry};
 use crate::{Device, GpuError};
 use wgpu::util::DeviceExt;
 
-/// A uniform scalar field resident on the device with one predictor buffer.
+/// Coefficients per second for one component of a reaction–diffusion system.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffusionRow<'a> {
+    /// D / dx² for each coordinate axis.
+    pub rates: [f64; 3],
+    /// Spatially constant source.
+    pub source: f64,
+    /// Pairs of field index and linear source multiplier in the input units.
+    pub reactions: &'a [(usize, f64)],
+}
+
+/// A field bank resident on the device with one shared predictor buffer.
 /// Grids use cell-centred values in x-fastest order. Inactive axes have
 /// extent one and must receive zero diffusion number.
 pub struct DiffusionStepper<'a> {
     device: &'a Device,
     field: wgpu::Buffer,
-    uniform: wgpu::Buffer,
+    params: wgpu::Buffer,
     bindings: [wgpu::BindGroup; 2],
     stages: [wgpu::ComputePipeline; 2],
     shape: [u32; 3],
     periodic: bool,
-    scale: f64,
+    scales: Vec<f64>,
     groups: [u32; 3],
     failed: bool,
 }
@@ -41,34 +52,65 @@ impl<'a> DiffusionStepper<'a> {
         values: &[f64],
         source_scale: f64,
     ) -> Result<Self, GpuError> {
-        let count = shape
+        Self::new_many(device, shape, periodic, &[(values, source_scale)])
+    }
+
+    /// Upload a set of components once in field-major order. Each component
+    /// has its own magnitude scale to preserve precision across different units.
+    pub fn new_many(
+        device: &'a Device,
+        shape: [usize; 3],
+        periodic: bool,
+        fields: &[(&[f64], f64)],
+    ) -> Result<Self, GpuError> {
+        let n = fields.len();
+        let cells = shape
             .iter()
             .try_fold(1usize, |a, &n| a.checked_mul(n))
-            .filter(|&n| (1..=16_777_216).contains(&n) && values.len() == n)
-            .ok_or_else(|| invalid("invalid diffusion grid or field length"))?;
-        if !source_scale.is_finite() || !values.iter().all(|v| v.is_finite()) {
-            return Err(invalid("initial field and forcing must be finite"));
-        }
-        let mut scale = values
-            .iter()
-            .fold(source_scale.abs(), |s, v| s.max(v.abs()));
-        if scale == 0. {
-            scale = 1.;
+            .filter(|&m| m > 0 && (1..=256).contains(&n) && m <= 16_777_216 / n)
+            .ok_or_else(|| invalid("invalid diffusion grid or component count"))?;
+        let count = cells * n;
+        let mut scales = Vec::with_capacity(n);
+        for &(values, source_scale) in fields {
+            if values.len() != cells
+                || !source_scale.is_finite()
+                || !values.iter().all(|v| v.is_finite())
+            {
+                return Err(invalid(
+                    "expected finite initial fields and forcing on a common grid",
+                ));
+            }
+            let scale = values
+                .iter()
+                .fold(source_scale.abs(), |s, v| s.max(v.abs()));
+            scales.push(if scale == 0. { 1. } else { scale });
         }
         let threads = (count as u32).div_ceil(128);
         // The WGSL index uses a fixed width of 8192 × 128 for large fields.
         let groups = [threads.min(8192), threads.div_ceil(8192), 1];
         let gpu = device.wgpu_device();
         let size = count as u64 * 8;
-        check_workload(&gpu.limits(), "diffusion", 2, size, groups, [128, 1, 1])?;
+        // Two header vectors, three vectors per row and at most n reaction
+        // entries per row. Only the populated prefix is sent on each batch.
+        let params_size = ((2 + 3 * n + n * n) * 16) as u64;
+        check_workload(
+            &gpu.limits(),
+            "diffusion",
+            3,
+            size.max(params_size),
+            groups,
+            [128, 1, 1],
+        )?;
         let mut data = Vec::with_capacity(size as usize);
-        for &value in values {
-            let d = encode(value / scale)?;
-            if value != 0. && d.hi == 0. {
-                return Err(invalid("initial field underflows double-single range"));
+        for (&(values, _), &scale) in fields.iter().zip(&scales) {
+            for &value in values {
+                let d = encode(value / scale)?;
+                if value != 0. && d.hi == 0. {
+                    return Err(invalid("initial field underflows double-single range"));
+                }
+                data.extend_from_slice(&d.hi.to_le_bytes());
+                data.extend_from_slice(&d.lo.to_le_bytes());
             }
-            data.extend_from_slice(&d.hi.to_le_bytes());
-            data.extend_from_slice(&d.lo.to_le_bytes());
         }
         let scope = gpu.push_error_scope(wgpu::ErrorFilter::Validation);
         let field = gpu.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -82,23 +124,16 @@ impl<'a> DiffusionStepper<'a> {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let uniform = gpu.create_buffer(&wgpu::BufferDescriptor {
+        let params = gpu.create_buffer(&wgpu::BufferDescriptor {
             label: Some("diffusion constants"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            size: params_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("diffusion layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(64),
-                    },
-                    ..uniform_entry(0)
-                },
+                storage_entry(0, true),
                 storage_entry(1, true),
                 storage_entry(2, false),
             ],
@@ -107,7 +142,7 @@ impl<'a> DiffusionStepper<'a> {
             gpu.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("diffusion fields"),
                 layout: &layout,
-                entries: &[(0, &uniform), (1, input), (2, output)].map(|(binding, b)| {
+                entries: &[(0, &params), (1, input), (2, output)].map(|(binding, b)| {
                     wgpu::BindGroupEntry {
                         binding,
                         resource: b.as_entire_binding(),
@@ -140,12 +175,12 @@ impl<'a> DiffusionStepper<'a> {
         Ok(Self {
             device,
             field,
-            uniform,
+            params,
             bindings,
             stages,
             shape: shape.map(|v| v as u32),
             periodic,
-            scale,
+            scales,
             groups,
             failed: false,
         })
@@ -157,40 +192,81 @@ impl<'a> DiffusionStepper<'a> {
         &mut self,
         numbers: [f64; 3],
         increment: f64,
+        steps: u32,
+    ) -> Result<(), GpuError> {
+        self.advance_many(
+            &[DiffusionRow {
+                rates: numbers,
+                source: increment,
+                reactions: &[],
+            }],
+            1.,
+            steps,
+        )
+    }
+
+    /// Advance all components synchronously. The caller must choose a step
+    /// stable for its reactions. The diffusion CFL is checked for each row.
+    pub fn advance_many(
+        &mut self,
+        rows: &[DiffusionRow<'_>],
+        dt: f64,
         mut steps: u32,
     ) -> Result<(), GpuError> {
         self.check_state()?;
-        let mut outflow = 0.;
-        let mut words = [0u32; 16];
+        let n = self.scales.len();
+        if rows.len() != n || !dt.is_finite() || dt <= 0. {
+            return Err(invalid(
+                "expected one row per component and positive finite timestep",
+            ));
+        }
+        let mut words = vec![0u32; 8 + 12 * n];
         words[..3].copy_from_slice(&self.shape);
         words[3] = u32::from(self.periodic);
-        for (axis, &number) in numbers.iter().enumerate() {
-            let n = self.shape[axis];
-            if number < 0. || (n == 1 && number != 0.) {
-                return Err(invalid("invalid diffusion number"));
+        words[4] = 1_f32.to_bits();
+        words[5] = self.shape.iter().product();
+        for (j, row) in rows.iter().enumerate() {
+            let offset = 8 + 12 * j;
+            let mut outflow = 0.;
+            for (axis, &rate) in row.rates.iter().enumerate() {
+                let number = rate * dt;
+                let width = self.shape[axis];
+                if rate < 0. || (width == 1 && rate != 0.) || (number == 0. && rate != 0.) {
+                    return Err(invalid("invalid diffusion number"));
+                }
+                outflow += number * if width == 2 && !self.periodic { 1. } else { 2. };
+                let d = encode(number)?;
+                words[offset + axis] = d.hi.to_bits();
+                words[offset + axis + 4] = d.lo.to_bits();
             }
-            outflow += number * if n == 2 && !self.periodic { 1. } else { 2. };
-        }
-        if outflow > 1. + 16. * f64::EPSILON {
-            return Err(invalid("diffusion step exceeds CFL limit"));
-        }
-        for (i, value) in numbers
-            .into_iter()
-            .chain([increment / self.scale])
-            .enumerate()
-        {
-            let d = encode(value)?;
-            if i == 3 && increment != 0. && value == 0. {
+            if outflow > 1. + 16. * f64::EPSILON {
+                return Err(invalid("diffusion step exceeds CFL limit"));
+            }
+            let force = encode((row.source * dt) / self.scales[j])?;
+            if row.source != 0. && force.hi == 0. {
                 return Err(invalid("forcing underflows double-single range"));
             }
-            words[4 + i] = d.hi.to_bits();
-            words[8 + i] = d.lo.to_bits();
+            words[offset + 3] = force.hi.to_bits();
+            words[offset + 7] = force.lo.to_bits();
+            if row.reactions.len() > n {
+                return Err(invalid("reaction row exceeds component count"));
+            }
+            words[offset + 8] = ((words.len() - 8) / 4) as u32;
+            for &(i, c) in row.reactions {
+                if i >= n {
+                    return Err(invalid("reaction field index out of range"));
+                }
+                let a = encode((c * dt) * (self.scales[i] / self.scales[j]))?;
+                if c != 0. && a.hi == 0. {
+                    return Err(invalid("reaction underflows double-single range"));
+                }
+                words.extend_from_slice(&[i as u32, a.hi.to_bits(), a.lo.to_bits(), 0]);
+            }
+            words[offset + 9] = ((words.len() - 8) / 4) as u32;
         }
-        words[12] = 1_f32.to_bits();
         self.failed = true;
-        self.device
-            .queue()
-            .write_buffer(&self.uniform, 0, &words.map(u32::to_le_bytes).concat());
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        self.device.queue().write_buffer(&self.params, 0, &bytes);
         while steps > 0 {
             let batch = steps.min(128);
             let mut encoder =
@@ -229,18 +305,32 @@ impl<'a> DiffusionStepper<'a> {
         Ok(())
     }
 
-    /// Copy the current full step to the host.
+    /// Copy the current full step to the host for a single field.
     pub fn read(&self) -> Result<Vec<f64>, GpuError> {
+        if self.scales.len() != 1 {
+            return Err(invalid("use read_many for multiple fields"));
+        }
+        Ok(self.read_many()?.pop().unwrap())
+    }
+
+    /// Read all components with one transfer after a complete step.
+    pub fn read_many(&self) -> Result<Vec<Vec<f64>>, GpuError> {
         self.check_state()?;
         let data = read_back(self.device, &self.field, self.field.size())?;
-        data.chunks_exact(2)
-            .map(|p| {
-                let x = Ds { hi: p[0], lo: p[1] }.to_f64() * self.scale;
-                if x.is_finite() {
-                    Ok(x)
-                } else {
-                    Err(GpuError::Readback("non-finite diffusion result".into()))
-                }
+        data.chunks_exact(data.len() / self.scales.len())
+            .zip(&self.scales)
+            .map(|(values, scale)| {
+                values
+                    .chunks_exact(2)
+                    .map(|p| {
+                        let x = Ds { hi: p[0], lo: p[1] }.to_f64() * scale;
+                        if x.is_finite() {
+                            Ok(x)
+                        } else {
+                            Err(GpuError::Readback("non-finite diffusion result".into()))
+                        }
+                    })
+                    .collect()
             })
             .collect()
     }

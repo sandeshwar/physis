@@ -1,0 +1,8 @@
+experiment weather {
+    profile: "sounding.csv",
+    grid: 16,
+    wind: 1<m/s>,
+    surface_heat: 120<W/m²>,
+    duration: 120<s>,
+    frames: 12
+}

@@ -136,10 +136,15 @@ fn invalid_or_ambiguous_models_are_never_partially_solved() {
         invalid(&model(law), msg);
     }
     invalid(
-        &OSCILLATOR.replace(
-            "∂displacement/∂t == speed",
-            "∂displacement/∂t + 1<s> * ∂speed/∂t == speed",
-        ),
+        &OSCILLATOR
+            .replace(
+                "∂displacement/∂t == speed",
+                "∂displacement/∂t + 1<s> * ∂speed/∂t == speed",
+            )
+            .replace(
+                "∂speed/∂t == -displacement",
+                "∂displacement/∂t / 1<s> + ∂speed/∂t == -displacement",
+            ),
         "coupled derivatives",
     );
     let source = model("d/dt(u) == 0<1/s>");

@@ -40,6 +40,7 @@ use crate::geometry::Mesh;
 use std::sync::Arc;
 
 mod convex;
+mod fracture;
 mod inertia;
 mod link;
 mod solver;

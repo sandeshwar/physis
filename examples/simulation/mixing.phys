@@ -1,0 +1,12 @@
+experiment blast {
+    grid: 16,
+    ratio: 3,
+    finite_rate: true,
+    separated: true,
+    species_diffusion: 0.00002<m²/s>,
+    conductivity: 0.035<W/(m*K)>,
+    fuel: 0.6,
+    oxidizer: 0.7,
+    duration: 0.6<ms>,
+    frames: 12
+}

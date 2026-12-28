@@ -45,7 +45,7 @@ enum Model {
     /// Inspect OBJ or STL triangles and optionally convert a solid to grid cells
     Mesh(mechanics::MeshOptions),
     /// Simulate spheres, boxes and rotating meshes in three dimensions
-    Collide(mechanics::ContactOptions),
+    Collide(Box<mechanics::ContactOptions>),
     /// Drop liquid into a tank using 3D free-surface particles
     Splash(mechanics::SplashOptions),
     /// Expand a hot sphere of gas in a sealed 1 m cube
@@ -79,6 +79,15 @@ struct Blast {
     /// Initial oxidizer mass fraction (default 0.4 in finite-rate mode)
     #[arg(long, requires = "finite_rate")]
     oxidizer: Option<f64>,
+    /// Lifetime in seconds of an intermediate that releases half the heat
+    #[arg(long, requires = "finite_rate")]
+    intermediate_time: Option<f64>,
+    /// Common species diffusivity in m²/s. Requires a reaction
+    #[arg(long, default_value_t = 0.)]
+    species_diffusion: f64,
+    /// Separate fuel and oxidizer on opposite sides of the midplane
+    #[arg(long, requires = "finite_rate")]
+    separated: bool,
     /// Gas thermal conductivity in W/(m K)
     #[arg(long, default_value_t = 0.)]
     conductivity: f64,
@@ -293,6 +302,9 @@ impl Blast {
             finite_rate,
             fuel,
             oxidizer,
+            species_diffusion,
+            intermediate_time,
+            separated,
             conductivity,
             absorption,
             background,
@@ -308,7 +320,21 @@ impl Blast {
                 oxidizer: oxidizer.unwrap_or(0.4),
                 products: 0.,
             };
-            gas = gas.with_finite_rate(law, |_| mixture)?;
+            gas = gas.with_finite_rate(law, |[i, _, _]| {
+                if !separated {
+                    mixture
+                } else if i < n / 2 {
+                    Species {
+                        oxidizer: 0.,
+                        ..mixture
+                    }
+                } else {
+                    Species {
+                        fuel: 0.,
+                        ..mixture
+                    }
+                }
+            })?;
         } else if combustion {
             // Illustrative parameters for a generic gas, with a finite energy
             // reserve. They do not represent a calibrated fuel.
@@ -322,6 +348,12 @@ impl Blast {
                 |_| 1.,
             )?;
         }
+        if let Some(time) = intermediate_time {
+            gas = gas.with_intermediate(time, 0.5)?;
+        }
+        if species_diffusion != 0. {
+            gas = gas.with_species_diffusion(species_diffusion)?;
+        }
         let exchange = conductivity != 0. || absorption != 0.;
         if exchange || background != 290. {
             gas = gas.with_heat_transfer(physis_sim::gas::HeatTransfer {
@@ -333,7 +365,9 @@ impl Blast {
         }
         let initial = gas.totals();
         let reserve = gas.chemical_energy();
-        let extra = if finite_rate {
+        let extra = if intermediate_time.is_some() {
+            ",fuel_kg_m3,oxidizer_kg_m3,products_kg_m3,temperature_K,intermediate_kg_m3"
+        } else if finite_rate {
             ",fuel_kg_m3,oxidizer_kg_m3,products_kg_m3,temperature_K"
         } else if combustion {
             ",unburned_kg_m3"
@@ -350,10 +384,15 @@ impl Blast {
                 let [u, v, w] = cell.velocity;
                 let chemistry = if let Some(species) = gas.species_density(i) {
                     let temperature = cell.pressure / (cell.density * law.gas_constant);
-                    format!(
+                    let mut composition = format!(
                         ",{},{},{},{temperature}",
                         species.fuel, species.oxidizer, species.products
-                    )
+                    );
+                    if let Some(c) = gas.intermediate_density() {
+                        use std::fmt::Write;
+                        write!(composition, ",{}", c[i]).unwrap();
+                    }
+                    composition
                 } else {
                     gas.unburned_density()
                         .map(|r| format!(",{}", r[i]))
@@ -378,9 +417,12 @@ impl Blast {
         } else {
             String::new()
         };
+        let pending = gas
+            .intermediate_mass()
+            .map_or_else(String::new, |mass| format!(" | intermediate {mass:.6e} kg"));
         let release = if let Some(mass) = gas.species_masses() {
             format!(
-                "\nfinite-rate combustion | heat released {:.6e} J | fuel {:.6e} kg | oxidizer {:.6e} kg | products {:.6e} kg",
+                "\nfinite-rate combustion | heat released {:.6e} J | fuel {:.6e} kg | oxidizer {:.6e} kg | products {:.6e} kg{pending}",
                 gas.heat_released(),
                 mass.fuel,
                 mass.oxidizer,
