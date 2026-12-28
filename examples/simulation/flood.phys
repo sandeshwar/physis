@@ -1,0 +1,8 @@
+experiment flood {
+    grid: 100,
+    upstream: 1<m>,
+    downstream: 0<m>,
+    island: 0.45<m>,
+    duration: 0.9<s>,
+    frames: 30
+}

@@ -26,6 +26,7 @@ pub struct DiffusionStepper<'a> {
     stages: [wgpu::ComputePipeline; 2],
     shape: [u32; 3],
     periodic: bool,
+    mask_offset: u32,
     scales: Vec<f64>,
     groups: [u32; 3],
     failed: bool,
@@ -40,6 +41,44 @@ fn encode(value: f64) -> Result<Ds, GpuError> {
         return Err(invalid("diffusion value outside double-single range"));
     }
     Ok(Ds::from_f64(value))
+}
+
+// Pack a cell's six open faces and its own activity into one byte.
+// The two SSP-RK2 kernels share these bytes across all components.
+// A vec4<u32> stores 16 cells in the tail of the parameter buffer.
+fn pack_region(shape: [usize; 3], periodic: bool, mask: &[bool]) -> Vec<u8> {
+    let mut packed = vec![0_u8; mask.len().next_multiple_of(16)];
+    for (i, &on) in mask.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        let mut bits = 64;
+        let mut stride = 1;
+        for (axis, n) in shape.into_iter().enumerate() {
+            if n > 1 {
+                let j = i / stride % n;
+                let l = if j > 0 {
+                    Some(i - stride)
+                } else {
+                    periodic.then(|| i + (n - 1) * stride)
+                };
+                let r = if j + 1 < n {
+                    Some(i + stride)
+                } else {
+                    periodic.then(|| i - (n - 1) * stride)
+                };
+                if l.is_some_and(|k| mask[k]) {
+                    bits |= 1 << (axis * 2);
+                }
+                if r.is_some_and(|k| mask[k]) {
+                    bits |= 2 << (axis * 2);
+                }
+            }
+            stride *= n;
+        }
+        packed[i] = bits;
+    }
+    packed
 }
 
 impl<'a> DiffusionStepper<'a> {
@@ -63,12 +102,32 @@ impl<'a> DiffusionStepper<'a> {
         periodic: bool,
         fields: &[(&[f64], f64)],
     ) -> Result<Self, GpuError> {
+        Self::new_many_with_mask(device, shape, periodic, fields, None)
+    }
+
+    /// Upload a shared, static region along with the fields. A false cell
+    /// has a zero placeholder and exchanges no flux, even across periodic
+    /// seams. The precomputed six-face connectivity remains resident on
+    /// the device until the solver is dropped.
+    pub fn new_many_with_mask(
+        device: &'a Device,
+        shape: [usize; 3],
+        periodic: bool,
+        fields: &[(&[f64], f64)],
+        mask: Option<&[bool]>,
+    ) -> Result<Self, GpuError> {
         let n = fields.len();
         let cells = shape
             .iter()
             .try_fold(1usize, |a, &n| a.checked_mul(n))
             .filter(|&m| m > 0 && (1..=256).contains(&n) && m <= 16_777_216 / n)
             .ok_or_else(|| invalid("invalid diffusion grid or component count"))?;
+        if mask.is_some_and(|m| m.len() != cells || !m.contains(&true)) {
+            return Err(invalid(
+                "expected a nonempty active region covering the grid",
+            ));
+        }
+        let mask = mask.filter(|m| m.contains(&false));
         let count = cells * n;
         let mut scales = Vec::with_capacity(n);
         for &(values, source_scale) in fields {
@@ -82,7 +141,9 @@ impl<'a> DiffusionStepper<'a> {
             }
             let scale = values
                 .iter()
-                .fold(source_scale.abs(), |s, v| s.max(v.abs()));
+                .enumerate()
+                .filter(|(i, _)| mask.is_none_or(|m| m[*i]))
+                .fold(source_scale.abs(), |s, (_, v)| s.max(v.abs()));
             scales.push(if scale == 0. { 1. } else { scale });
         }
         let threads = (count as u32).div_ceil(128);
@@ -92,7 +153,8 @@ impl<'a> DiffusionStepper<'a> {
         let size = count as u64 * 8;
         // Two header vectors, three vectors per row and at most n reaction
         // entries per row. Only the populated prefix is sent on each batch.
-        let params_size = ((2 + 3 * n + n * n) * 16) as u64;
+        let prefix_size = ((2 + 3 * n + n * n) * 16) as u64;
+        let params_size = prefix_size + mask.map_or(0, |m| m.len().next_multiple_of(16) as u64);
         check_workload(
             &gpu.limits(),
             "diffusion",
@@ -103,7 +165,12 @@ impl<'a> DiffusionStepper<'a> {
         )?;
         let mut data = Vec::with_capacity(size as usize);
         for (&(values, _), &scale) in fields.iter().zip(&scales) {
-            for &value in values {
+            for (i, &value) in values.iter().enumerate() {
+                let value = if mask.is_some_and(|m| !m[i]) {
+                    0.
+                } else {
+                    value
+                };
                 let d = encode(value / scale)?;
                 if value != 0. && d.hi == 0. {
                     return Err(invalid("initial field underflows double-single range"));
@@ -130,6 +197,14 @@ impl<'a> DiffusionStepper<'a> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mask_offset = if let Some(active) = mask {
+            let packed = pack_region(shape, periodic, active);
+            device.queue().write_buffer(&params, prefix_size, &packed);
+            // Relative to the runtime-sized array after the two header vectors.
+            (prefix_size / 16 - 2) as u32
+        } else {
+            0
+        };
         let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("diffusion layout"),
             entries: &[
@@ -180,6 +255,7 @@ impl<'a> DiffusionStepper<'a> {
             stages,
             shape: shape.map(|v| v as u32),
             periodic,
+            mask_offset,
             scales,
             groups,
             failed: false,
@@ -225,6 +301,7 @@ impl<'a> DiffusionStepper<'a> {
         words[3] = u32::from(self.periodic);
         words[4] = 1_f32.to_bits();
         words[5] = self.shape.iter().product();
+        words[6] = self.mask_offset;
         for (j, row) in rows.iter().enumerate() {
             let offset = 8 + 12 * j;
             let mut outflow = 0.;

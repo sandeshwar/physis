@@ -57,6 +57,7 @@ impl World {
         link.check(&self.bodies)?;
         let index = self.links.len();
         self.links.push(link);
+        self.cache.clear();
         Ok(index)
     }
 
@@ -177,6 +178,7 @@ impl DistanceLink {
 /// bisection probe, keeping permanent breakage for the accepted step only.
 pub(super) fn flight(
     links: &mut [DistanceLink],
+    sliders: &[super::Slider],
     current: &[Body],
     next: &mut [Body],
     h: f64,
@@ -215,9 +217,15 @@ pub(super) fn flight(
             b.velocity = sub(b.velocity, db);
             changed = true;
         }
+        for slider in sliders {
+            changed |= slider.project(next)?;
+        }
         if !changed {
             break;
         }
+    }
+    for slider in sliders {
+        slider.check(next)?;
     }
     for link in links {
         if !link.saturated() {

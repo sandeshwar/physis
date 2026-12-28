@@ -4,15 +4,21 @@
 use crate::{DiffusionScheme, Grid, Integrator, Program, Scalar, Solution, Term};
 
 mod implicit;
+mod newton;
 
 #[derive(Clone, Copy)]
 struct State<'a> {
     grid: &'a Grid,
+    mask: Option<&'a [bool]>,
     time: f64,
     fields: &'a [Vec<f64>],
 }
 
 impl State<'_> {
+    fn active(self, cell: usize) -> bool {
+        self.mask.is_none_or(|m| m[cell])
+    }
+
     /// Evaluate a scalar and, for a source term, its directional derivative
     /// with respect to one dependent field (forward-mode differentiation).
     fn eval(self, expr: &Scalar, cell: usize, wrt: Option<usize>) -> Result<(f64, f64), String> {
@@ -111,8 +117,27 @@ impl State<'_> {
     }
 
     fn value(self, expr: &Scalar, cell: usize) -> Result<f64, String> {
+        if !self.active(cell) {
+            return Ok(0.);
+        }
         self.eval(expr, cell, None).map(|(v, _)| v)
     }
+}
+
+/// Rasterize the static region before allocating time-stepping buffers.
+pub(super) fn sample_region(grid: &Grid, expr: &Scalar) -> Result<Vec<bool>, String> {
+    if dependencies(expr, &mut Vec::new()) {
+        return Err("region must be independent of time".into());
+    }
+    let state = State {
+        grid,
+        mask: None,
+        fields: &[],
+        time: 0.,
+    };
+    (0..grid.shape.iter().product())
+        .map(|i| state.value(expr, i).map(|x| x > 0.))
+        .collect()
 }
 
 /// Return the set of dependencies and whether the expression reads time.
@@ -288,7 +313,15 @@ fn harmonic_sensitivity(p: f64, q: f64, dp: f64, dq: f64) -> f64 {
 /// The difference of adjacent corrected jumps gives the five-point
 /// fourth-order second derivative along an axis. Extend by reflection at
 /// closed walls (zero exterior jump), or wrap within the same grid line.
-fn limited_jump(u: &[f64], l: usize, r: usize, stride: usize, width: usize, periodic: bool) -> f64 {
+fn limited_jump(
+    u: &[f64],
+    l: usize,
+    r: usize,
+    stride: usize,
+    width: usize,
+    periodic: bool,
+    mask: Option<&[bool]>,
+) -> f64 {
     let before = if l % width >= stride {
         l - stride
     } else if periodic {
@@ -302,6 +335,18 @@ fn limited_jump(u: &[f64], l: usize, r: usize, stride: usize, width: usize, peri
         r + stride - width
     } else {
         r
+    };
+    // The same reflection closes an interior wall without reaching through
+    // the excluded neighbour for the fourth-order correction.
+    let before = if mask.is_some_and(|m| !m[before]) {
+        l
+    } else {
+        before
+    };
+    let after = if mask.is_some_and(|m| !m[after]) {
+        r
+    } else {
+        after
     };
     let jump = u[r] - u[l];
     let corrected = jump + ((jump - (u[l] - u[before])) + (jump - (u[after] - u[r]))) / 12.0;
@@ -398,6 +443,9 @@ impl Faces {
                 } else {
                     continue;
                 };
+                if !state.active(l) || !state.active(r) {
+                    continue;
+                }
                 let (a, b) = (self.scale[l], self.scale[r]);
                 let (p, q) = (self.coefficient[l], self.coefficient[r]);
                 // A changing coefficient can feed back on the evolved field
@@ -462,7 +510,7 @@ impl Faces {
                             // Account for the largest allowed face coefficient
                             // even if the current jump is small or zero.
                             (
-                                limited_jump(u, l, r, stride, width, grid.periodic),
+                                limited_jump(u, l, r, stride, width, grid.periodic, state.mask),
                                 rate * (4.0 / 3.0),
                             )
                         } else {
@@ -518,6 +566,7 @@ impl Faces {
 
 struct Operator {
     imex: bool,
+    implicit_sources: bool,
     rows: Vec<Rates>,
     faces: Faces,
     weights: Vec<f64>,
@@ -537,6 +586,7 @@ impl Operator {
         }
         let state = State {
             grid: &p.grid,
+            mask: p.active_mask(),
             time,
             fields: values,
         };
@@ -546,11 +596,24 @@ impl Operator {
             for (_, rate) in &mut row.sources {
                 *rate = 0.0;
             }
-            if let Scalar::Const(x) = eq.source {
+            if self.implicit_sources {
+                rhs.fill(0.);
+            } else if let Scalar::Const(x) = eq.source {
                 rhs.fill(x);
+                if x != 0.
+                    && let Some(mask) = state.mask
+                {
+                    for (value, &active) in rhs.iter_mut().zip(mask) {
+                        if !active {
+                            *value = 0.;
+                        }
+                    }
+                }
             } else {
                 for (i, value) in rhs.iter_mut().enumerate() {
-                    if row.sources.is_empty() {
+                    if !state.active(i) {
+                        *value = 0.;
+                    } else if row.sources.is_empty() {
                         *value = state
                             .value(&eq.source, i)
                             .map_err(|e| format!("{name}: {e}"))?;
@@ -603,9 +666,18 @@ pub(super) fn initialize(
     if !volume.is_finite() || volume <= 0.0 {
         return Err("invalid cell volume".to_owned());
     }
-    let values = if let Some(data) = imported {
+    let values = if let Some(mut data) = imported {
         if data.len() != program.fields.len() || data.iter().any(|v| v.len() != cells) {
             return Err("imported state must provide one complete cell array per field".into());
+        }
+        if let Some(mask) = program.active_mask() {
+            for field in &mut data {
+                for (v, &active) in field.iter_mut().zip(mask) {
+                    if !active {
+                        *v = 0.;
+                    }
+                }
+            }
         }
         data
     } else {
@@ -613,6 +685,7 @@ pub(super) fn initialize(
         for field in &program.fields {
             let state = State {
                 grid: &program.grid,
+                mask: program.active_mask(),
                 time,
                 fields: &values,
             };
@@ -703,16 +776,19 @@ pub(super) struct Workspace {
     first: Vec<Vec<f64>>,
     second: Vec<Vec<f64>>,
     line: implicit::Line,
+    newton: Option<newton::Solver>,
     ceiling: f64,
 }
 impl Workspace {
     pub(super) fn new(program: &Program, result: &Solution) -> Self {
         let cells = program.grid.shape.iter().product();
         let (rows, time_resolution) = Rates::new(program);
-        let imex = result.integrator == Integrator::Imex;
+        let implicit_sources = result.integrator == Integrator::Newton;
+        let imex = result.integrator == Integrator::Imex || implicit_sources;
+        let newton = implicit_sources.then(|| newton::Solver::new(program));
         let only_implicit = imex
             && program.equations.iter().all(|eq| {
-                eq.source == Scalar::Const(0.0)
+                (implicit_sources || eq.source == Scalar::Const(0.0))
                     && eq
                         .terms
                         .iter()
@@ -721,8 +797,13 @@ impl Workspace {
         let line = implicit::Line::default();
         let operator = Operator {
             imex,
+            implicit_sources,
             rows,
-            faces: Faces::new(cells),
+            faces: Faces::new(if program.equations.iter().any(|e| !e.terms.is_empty()) {
+                cells
+            } else {
+                0
+            }),
             weights: vec![1.0; program.fields.len()],
             next: vec![0.0; program.fields.len()],
         };
@@ -748,6 +829,7 @@ impl Workspace {
             first,
             second,
             line,
+            newton,
             ceiling,
         }
     }
@@ -770,6 +852,7 @@ where
         first,
         second,
         line,
+        newton,
         ceiling,
     } = work;
     let imex = operator.imex;
@@ -847,6 +930,7 @@ where
             if imex {
                 let state = State {
                     grid: &program.grid,
+                    mask: program.active_mask(),
                     time: result.time,
                     fields: &result.values,
                 };
@@ -856,6 +940,9 @@ where
             if out.iter().any(|v| !v.is_finite()) {
                 return Err(format!("non-finite state for {}", program.fields[id].name));
             }
+        }
+        if let Some(solver) = newton {
+            solver.advance(program, predicted, next_time, dt)?;
         }
         std::mem::swap(&mut result.values, predicted);
         result.max_courant = result.max_courant.max(courant);
@@ -880,6 +967,7 @@ mod tests {
 
     fn plan(shape: [usize; 3], initial: Scalar) -> Program {
         Program {
+            mask: None,
             grid: Grid {
                 dim: if shape[2] == 1 { 2 } else { 3 },
                 shape,

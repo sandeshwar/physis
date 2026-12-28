@@ -69,6 +69,22 @@ its continuum diffusion step reaches the device at 65,536 cells or more, while
 the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
 `SoftVolume3D` example (`capillary_o2.phys`) checks without being lowered.
 
+## Solver and experiment guides
+
+| Task | Entry point |
+| --- | --- |
+| Restrict fields to an irregular region or OBJ/STL solid, or solve stiff nonlinear sources | [Equation compiler](docs/equations.md) |
+| Compare collisions and sliding guides, inspect solver work | [Contact constraints](docs/contact-solver.md) |
+| Load a bridge and measure yielding, fatigue and fracture | [Truss finite elements](docs/truss.md) |
+| Model a moving shoreline or compressible gas with viscous stresses | [Flooding and gas flow](docs/fluids.md) |
+| Divide a diffusion grid among threads or worker processes | [Parallel diffusion](docs/parallel.md) |
+| Edit and replay a 3D scene | [Collision studio](docs/studio.md) |
+| Measure runtime, memory and accuracy against independent references | [Profiling and benchmarks](docs/performance.md) |
+
+Build `cargo build --release --locked -p physis-cli` and run
+`python3 examples/simulation/gallery.py --engineering --output engineering.html`
+to create a standalone replay of the bridge, dam break and pressure wave.
+
 ## Status
 
 - `physis check` accepts all sixteen reference examples, including

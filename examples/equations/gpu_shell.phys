@@ -1,0 +1,15 @@
+domain Shell : Volume3D<m> [box: (0..1, 0..1, 0..1), region: solid]
+
+function r2(a: Scalar<m>, b: Scalar<m>, c: Scalar<m>) = (a - 0.5<m>)^2 + (b - 0.5<m>)^2 + (c - 0.5<m>)^2
+
+field solid : Scalar<m²> @Cell over Shell = min(0.2025<m²> - r2(x[0], x[1], x[2]), r2(x[0], x[1], x[2]) - 0.04<m²>)
+
+field temp : Scalar<K> @Cell over Shell = 300<K> + 10<K/m> * (x[2] - 0.5<m>)
+
+law Heat() over Shell {
+    ∂temp/∂t == ∇ · (0.02<m²/s> * ∇temp) + 2<K/s>
+}
+
+solve Warm for 0.1<s> {
+    max_dt : 10<ms>
+}

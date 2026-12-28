@@ -1,0 +1,8 @@
+experiment collide {
+    sphere: (0<m>, 0<m>, 1<m>, 0.1<m>, 0<kg>, 0<m/s>, 0<m/s>, 0<m/s>),
+    sphere: (1<m>, 0<m>, 1<m>, 0.1<m>, 1<kg>, 0<m/s>, 0<m/s>, 0<m/s>),
+    slider: (0, 1, 0, 0, 1, -0.5<m>, 0.25<m>),
+    gravity: 9.81<m/s²>,
+    duration: 0.6<s>,
+    frames: 60
+}

@@ -96,6 +96,9 @@ pub enum Integrator {
     /// backward Euler line solves for self-diffusion. This splitting is
     /// first order in time and requires the second-order spatial stencil.
     Imex,
+    /// As IMEX, with a coupled backward Euler solve for local sources
+    /// after transport and diffusion. Uses a damped Newton iteration.
+    Newton,
     /// Choose IMEX when self-diffusion limits the initial target step.
     /// Keep the explicit method for the limited fourth-order stencil.
     Auto,
@@ -105,6 +108,7 @@ pub enum Integrator {
 #[derive(Debug, Clone)]
 pub struct Program {
     grid: Grid,
+    mask: Option<std::sync::Arc<[bool]>>,
     fields: Vec<Field>,
     equations: Vec<Equation>,
     duration: f64,
@@ -139,6 +143,35 @@ impl Program {
 
     pub fn grid(&self) -> &Grid {
         &self.grid
+    }
+    /// Restrict this program to an arbitrary set of whole cells. Supply
+    /// one flag per cell in x-fastest order. Faces between active and
+    /// inactive cells are insulated, including across periodic seams.
+    /// A mask replaces the previous restriction, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a mismatched length or an empty active region.
+    pub fn with_active_mask(mut self, mask: Vec<bool>) -> Result<Self, String> {
+        if mask.len() != self.grid.shape.iter().product::<usize>() {
+            return Err("region mask must have one entry per grid cell".into());
+        }
+        if !mask.contains(&true) {
+            return Err("region contains no active cells at this resolution".into());
+        }
+        self.mask = mask.contains(&false).then(|| mask.into());
+        Ok(self)
+    }
+    /// Active cells in x-fastest order. A full box has no stored mask.
+    pub fn active_mask(&self) -> Option<&[bool]> {
+        self.mask.as_deref()
+    }
+    /// Cell count for spatial means and total physical volume.
+    pub fn active_cells(&self) -> usize {
+        self.active_mask().map_or_else(
+            || self.grid.shape.iter().product(),
+            |m| m.iter().filter(|&&on| on).count(),
+        )
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -179,6 +212,7 @@ impl Program {
 }
 
 /// Values are indexed by field and then by cell with x varying fastest.
+/// Inactive cells retain a zero placeholder in the full rectangular array.
 #[derive(Debug, Clone)]
 pub struct Solution {
     /// The method actually selected for execution.

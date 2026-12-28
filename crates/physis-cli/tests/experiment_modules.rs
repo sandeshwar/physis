@@ -502,3 +502,68 @@ fn thermal_emission_and_delayed_combustion_from_modules() {
     let (_, rows) = samples("mixing", &["--grid", "8"], ",temperature_K");
     assert!(rows.iter().take(512).all(|r| r[9] * r[10] == 0.));
 }
+
+#[test]
+fn slider_module_limits_vertical_travel_and_checks_constraints() {
+    let file = example("slider");
+    ok("fmt", &file, &["--check"]);
+    let csv = temp("csv");
+    ok("run", &file, &["--csv", csv.to_str().unwrap()]);
+    let data = fs::read_to_string(&csv).unwrap();
+    fs::remove_file(csv).unwrap();
+    let last = data.lines().last().unwrap().split(',').collect::<Vec<_>>();
+    assert_eq!(last[1], "1");
+    assert_eq!(last[4].parse::<f64>().unwrap(), 0.5);
+    assert_eq!(last[7].parse::<f64>().unwrap(), 0.);
+    for (old, new) in [
+        ("0, 1, 0, 0, 1", "0, 1, 0, 0, 0"),
+        ("-0.5<m>", "0.1<m>"),
+        ("0, 1, 0, 0, 1", "0, 4, 0, 0, 1"),
+    ] {
+        let bad = temp("phys");
+        let source = fs::read_to_string(&file).unwrap();
+        fs::write(&bad, source.replace(old, new)).unwrap();
+        let out = invoke("check", &bad, &[]);
+        fs::remove_file(&bad).unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("slider"));
+    }
+}
+
+#[test]
+fn truss_bridge_failure_and_input_checks() {
+    let file = example("truss");
+    ok("fmt", &file, &["--check"]);
+    let csv = temp("csv");
+    let summary = ok("run", &file, &["--csv", csv.to_str().unwrap()]);
+    assert!(
+        summary.contains("33 nodes | 63 bars | 6000 steps | 2 broken | first break 0.2957"),
+        "{summary}"
+    );
+    let data = fs::read_to_string(&csv).unwrap();
+    fs::remove_file(csv).unwrap();
+    let mut count = 0;
+    for row in data.lines().rev().take(63) {
+        let values: Vec<_> = row.split(',').collect();
+        assert_eq!(values.len(), 16);
+        if values[15] == "1" {
+            count += 1;
+            assert_eq!(values[13], "1");
+        }
+    }
+    assert_eq!(count, 2);
+    let source = fs::read_to_string(&file).unwrap();
+    for (from, to) in [
+        ("bar: (0, 1,", "bar: (0, 100,"),
+        ("0.006<m²>", "0.006<m>"),
+        ("0.35<s>", "0.15<s>"),
+        ("plastic: (250000000", "plastic: (-1"),
+    ] {
+        let bad = temp("phys");
+        assert!(source.contains(from));
+        fs::write(&bad, source.replace(from, to)).unwrap();
+        let result = invoke("check", &bad, &[]);
+        fs::remove_file(&bad).unwrap();
+        assert!(!result.status.success());
+    }
+}

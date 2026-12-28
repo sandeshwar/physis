@@ -1,0 +1,11 @@
+domain Block : Volume3D<m> [box: (-0.8..0.8, -0.8..0.8, -0.8..0.8), boundary: no_flux]
+
+field temp : Scalar<K> @Cell over Block = 300<K> + 20<K/m> * x[0]
+
+law Heat() over Block {
+    ∂temp/∂t == ∇ · (0.02<m²/s> * ∇temp) + 2<K/s>
+}
+
+solve Warm for 0.1<s> {
+    max_dt : 10<ms>
+}

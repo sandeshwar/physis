@@ -9,6 +9,12 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(super) struct Pairs(HashMap<(usize, usize), Pair>);
 
+impl std::fmt::Debug for Pairs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Pairs").field(&self.0.len()).finish()
+    }
+}
+
 pub(super) struct Pair {
     slabs: Vec<Slab>,
     pub(super) solids: Option<[Arc<Solid>; 2]>,

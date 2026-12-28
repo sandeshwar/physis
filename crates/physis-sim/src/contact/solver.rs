@@ -1,11 +1,62 @@
-//! Broad phase along x followed by exact primitive overlap tests and a
+//! Adaptive three-axis broad phase followed by exact primitive overlap tests and a
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
 use super::{
-    Body, DistanceLink, Shape, V, add, advance_orientation,
+    Body, DistanceLink, Shape, Slider, V, add, advance_orientation,
     convex::{Pair, Pairs},
     cross, dot, norm, rotate, scale, sub, surface, unrotate,
 };
+
+/// Work counters for the most recent step, including the initial contact
+/// pass and trial passes which were shortened to land on an impact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SolverStats {
+    /// Pairs whose intervals intersected on the sweep axis.
+    pub sweep_pairs: usize,
+    /// Unfixed pairs surviving the remaining two axes and tested exactly.
+    pub candidate_pairs: usize,
+    /// Cached support impulses reused to seed the velocity solver.
+    pub warm_starts: usize,
+    /// Total projected Gauss–Seidel sweeps on velocities.
+    pub velocity_sweeps: usize,
+    /// Total overlap and joint projection sweeps on positions.
+    pub position_sweeps: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Support {
+    normal: V,
+    impulse: f64,
+    tangent: V,
+    duration: f64,
+}
+
+pub(super) type Cache = std::collections::HashMap<(usize, usize), Support>;
+
+pub(super) struct State<'a> {
+    links: &'a mut [DistanceLink],
+    sliders: &'a [Slider],
+    stops: Vec<f64>,
+    bounds: Vec<super::broad::Bounds>,
+    pub cache: Cache,
+    pub stats: SolverStats,
+}
+
+impl<'a> State<'a> {
+    pub fn new(links: &'a mut [DistanceLink], sliders: &'a [Slider], cache: Cache) -> Self {
+        Self {
+            links,
+            sliders,
+            stops: vec![0.; sliders.len()],
+            bounds: Vec::new(),
+            cache,
+            stats: SolverStats::default(),
+        }
+    }
+    pub fn linked(&self) -> bool {
+        !self.sliders.is_empty() || self.links.iter().any(|l| !l.broken)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Overlap {
@@ -248,6 +299,8 @@ struct Contact<'p> {
     i: usize,
     j: usize,
     leader: bool,
+    support: bool,
+    position_impulse: f64,
     normal: V,
     target: f64,
     first: Lever,
@@ -258,6 +311,41 @@ struct Contact<'p> {
 }
 
 impl Contact<'_> {
+    // Warm-start only persistent, single-feature primitive contacts.
+    // Reproject tangential impulses onto the current Coulomb disk and scale
+    // by substep duration, as gravity delivers an impulse proportional to h.
+    fn warm_start(&mut self, old: Support, h: f64, bodies: &mut [Body]) -> bool {
+        let ratio = h / old.duration;
+        if !(0.5..=2.).contains(&ratio) || dot(old.normal, self.normal) < 1. - 1e-8 {
+            return false;
+        }
+        let [a, b] = bodies
+            .get_disjoint_mut([self.i, self.j])
+            .expect("distinct contacts");
+        let normal = old.impulse * ratio;
+        let mut tangent = scale(
+            sub(
+                old.tangent,
+                scale(self.normal, dot(old.tangent, self.normal)),
+            ),
+            ratio,
+        );
+        let limit = a.friction.sqrt() * b.friction.sqrt() * normal;
+        let mag = norm(tangent);
+        if !normal.is_finite() || !mag.is_finite() || !limit.is_finite() {
+            return false;
+        }
+        if mag > limit {
+            tangent = scale(tangent, limit / mag);
+        }
+        self.normal_impulse = normal;
+        self.tangent_impulse = tangent;
+        let j = add(scale(self.normal, normal), tangent);
+        self.first.impulse(a, j);
+        self.second.impulse(b, scale(j, -1.));
+        true
+    }
+
     fn solve(&mut self, a: &mut Body, b: &mut Body) -> Result<bool, String> {
         let n = self.normal;
         let (first, second) = (self.first, self.second);
@@ -324,29 +412,49 @@ fn bounds_x(body: &Body) -> Result<(f64, f64), String> {
     Ok(bounds)
 }
 
-fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contact<'p>>, String> {
-    let mut intervals = Vec::with_capacity(bodies.len());
-    for (i, body) in bodies.iter().enumerate() {
-        body.check()?;
-        let (min, max) = bounds_x(body)?;
-        intervals.push((min, max, i));
-    }
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+// Floating-point subtraction can leave a one-ulp gap between nominally
+// touching layers. Restrict the allowance to slow primitive supports, and
+// scale it to the smaller body so it cannot span a real gap on tiny objects.
+fn support_slop(a: &Body, b: &Body) -> f64 {
+    let size = |body: &Body| match body.shape {
+        Shape::Sphere { radius } => radius,
+        Shape::Cuboid {
+            half_extents: [x, y, z],
+        } => x.min(y).min(z),
+        Shape::Plane { .. } => f64::INFINITY,
+        Shape::Mesh(_) => 0.,
+    };
+    1e-10 * size(a).min(size(b))
+}
+
+fn candidates<'p>(
+    bodies: &[Body],
+    dv: V,
+    pairs: &'p Pairs,
+    state: &mut State<'_>,
+) -> Result<Vec<Contact<'p>>, String> {
+    let axis = super::broad::sweep(bodies, &mut state.bounds)?;
+    let intervals = &state.bounds;
     let mut contacts = Vec::new();
-    for (index, &(_, end, i)) in intervals.iter().enumerate() {
-        for &(start, _, j) in &intervals[index + 1..] {
-            if start > end {
+    for (index, x) in intervals.iter().enumerate() {
+        for y in &intervals[index + 1..] {
+            if y.lo[axis] > x.hi[axis] {
                 break;
             }
-            let (i, j) = (i.min(j), i.max(j));
+            state.stats.sweep_pairs += 1;
+            let (i, j) = (x.index.min(y.index), x.index.max(y.index));
             let (a, b) = (&bodies[i], &bodies[j]);
-            let pair = pairs.get(i, j);
-            if a.mass == 0. && b.mass == 0. {
+            if (a.mass == 0. && b.mass == 0.) || !x.overlaps(y) {
                 continue;
             }
+            state.stats.candidate_pairs += 1;
+            let pair = pairs.get(i, j);
             let mut points = Vec::new();
             let Overlap { normal, depth } = detect(a, b, pair, &mut points)?;
-            if depth < 0. {
+            if depth < 0.
+                && (depth < -support_slop(a, b)
+                    || dot(sub(a.velocity, b.velocity), normal).abs() > 1.5 * norm(dv))
+            {
                 continue;
             }
             let num = points.len().max(1);
@@ -374,11 +482,17 @@ fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contac
                     i,
                     j,
                     leader: index == 0,
+                    support: target == 0.
+                        && dv != [0.; 3]
+                        && closing.abs() <= 1.5 * norm(dv)
+                        && !matches!(a.shape, Shape::Mesh(_))
+                        && !matches!(b.shape, Shape::Mesh(_)),
                     normal,
                     target,
                     first,
                     second,
                     pair,
+                    position_impulse: 0.,
                     normal_impulse: 0.,
                     tangent_impulse: [0.; 3],
                 });
@@ -391,10 +505,10 @@ fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contac
 pub(super) fn initial_contacts(
     bodies: &mut [Body],
     pairs: &Pairs,
-    links: &mut [DistanceLink],
+    state: &mut State<'_>,
 ) -> Result<usize, String> {
-    let contacts = candidates(bodies, [0.; 3], pairs)?;
-    resolve(bodies, contacts, links)
+    let contacts = candidates(bodies, [0.; 3], pairs, state)?;
+    resolve(bodies, contacts, state, 0.)
 }
 
 fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) -> Result<(), String> {
@@ -425,21 +539,21 @@ pub(super) fn advance(
     gravity: V,
     h: f64,
     pairs: &Pairs,
-    links: &mut [DistanceLink],
+    state: &mut State<'_>,
 ) -> Result<(f64, usize), String> {
-    let linked = links.iter().any(|l| !l.broken);
-    let mut predict_all = |out: &mut [Body], t: f64| -> Result<(), String> {
+    let linked = state.linked();
+    let predict_all = |out: &mut [Body], t: f64, state: &mut State<'_>| -> Result<(), String> {
         for (b, next) in current.iter().zip(out.iter_mut()) {
             predict(b, next, gravity, t)?;
         }
         if linked {
-            super::link::flight(links, current, out, t)?;
+            super::link::flight(state.links, state.sliders, current, out, t)?;
         }
         Ok(())
     };
-    predict_all(predicted, h)?;
+    predict_all(predicted, h, state)?;
     let dv = scale(gravity, h);
-    let mut contacts = candidates(predicted, dv, pairs)?;
+    let mut contacts = candidates(predicted, dv, pairs, state)?;
     let mut elapsed = h;
     for pair in contacts.iter().filter(|p| p.leader) {
         let (a, b) = (&current[pair.i], &current[pair.j]);
@@ -448,7 +562,7 @@ pub(super) fn advance(
         let (mut x, mut y) = (a.clone(), b.clone());
         let mut probe = |t: f64| -> Result<bool, String> {
             if linked {
-                predict_all(predicted, t)?;
+                predict_all(predicted, t, state)?;
                 Ok(overlap(&predicted[pair.i], &predicted[pair.j], pair.pair)?.depth >= 0.)
             } else {
                 predict(a, &mut x, gravity, t)?;
@@ -456,7 +570,8 @@ pub(super) fn advance(
                 Ok(overlap(&x, &y, pair.pair)?.depth >= 0.)
             }
         };
-        if overlap(a, b, pair.pair)?.depth >= 0. {
+        let slop = if pair.support { support_slop(a, b) } else { 0. };
+        if overlap(a, b, pair.pair)?.depth >= -slop {
             if pair.pair.is_none_or(|p| p.solids.is_none()) {
                 continue;
             }
@@ -483,18 +598,39 @@ pub(super) fn advance(
         }
     }
     if elapsed < h || (linked && !contacts.is_empty()) {
-        predict_all(predicted, elapsed)?;
-        contacts = candidates(predicted, scale(gravity, elapsed), pairs)?;
+        predict_all(predicted, elapsed, state)?;
+        contacts = candidates(predicted, scale(gravity, elapsed), pairs, state)?;
     }
-    Ok((elapsed, resolve(predicted, contacts, links)?))
+    Ok((elapsed, resolve(predicted, contacts, state, elapsed)?))
 }
 
 fn resolve(
     bodies: &mut [Body],
     mut contacts: Vec<Contact<'_>>,
-    links: &mut [DistanceLink],
+    state: &mut State<'_>,
+    duration: f64,
 ) -> Result<usize, String> {
-    let linked = links.iter().any(|l| !l.broken);
+    let linked = state.linked();
+    if duration > 0. {
+        for c in &mut contacts {
+            if c.support
+                && let Some(&prior) = state.cache.get(&(c.i, c.j))
+                && c.warm_start(prior, duration, bodies)
+            {
+                state.stats.warm_starts += 1;
+                if !linked {
+                    // Gravity displaces a resting body by h² g/2 while its
+                    // velocity changes by h g. Seed the matching normal
+                    // displacement using the prior support impulse. Later
+                    // projection sweeps can remove the entire prediction.
+                    c.position_impulse = 0.5 * duration * c.normal_impulse;
+                }
+            }
+        }
+        state.cache.clear();
+    }
+    let links = &mut *state.links;
+    state.stops.fill(0.);
     if contacts.is_empty() && !linked {
         return Ok(0);
     }
@@ -520,7 +656,8 @@ fn resolve(
                 velocity_sweeps.max((64. * rotation / inv).clamp(512., 32768.) as usize);
         }
     }
-    for _ in 0..velocity_sweeps {
+    for iteration in 0..velocity_sweeps {
+        state.stats.velocity_sweeps += 1;
         let mut changed = false;
         for contact in &mut contacts {
             let [a, b] = bodies
@@ -531,8 +668,32 @@ fn resolve(
         for link in links.iter_mut() {
             changed |= link.velocity(bodies)?;
         }
+        for (slider, stop) in state.sliders.iter().zip(&mut state.stops) {
+            changed |= slider.velocity(bodies, stop)?;
+        }
         if !changed {
             break;
+        }
+        // Only use the position predictor for unchanged support loads.
+        // A fresh impact or the first iterations of a settling stack can
+        // otherwise over-correct before the position solver converges.
+        if iteration == 0 {
+            for c in &mut contacts {
+                c.position_impulse = 0.;
+            }
+        }
+    }
+    for c in &contacts {
+        if c.support && c.normal_impulse > 0. {
+            state.cache.insert(
+                (c.i, c.j),
+                Support {
+                    normal: c.normal,
+                    impulse: c.normal_impulse,
+                    tangent: c.tangent_impulse,
+                    duration,
+                },
+            );
         }
     }
     for link in links.iter_mut() {
@@ -540,24 +701,55 @@ fn resolve(
     }
     // Only positions change here. A bias added to the normal impulse would
     // create kinetic energy when bodies are initially placed in overlap.
+    for c in contacts.iter().filter(|c| c.position_impulse > 0.) {
+        let [a, b] = bodies
+            .get_disjoint_mut([c.i, c.j])
+            .expect("distinct contacts");
+        let j = scale(c.normal, c.position_impulse);
+        a.position = add(a.position, scale(j, a.inverse_mass()));
+        b.position = sub(b.position, scale(j, b.inverse_mass()));
+    }
     let mut unconverged = false;
     for _ in 0..sweeps {
+        state.stats.position_sweeps += 1;
         let mut changed = false;
-        for contact in contacts.iter().filter(|p| p.leader) {
+        for contact in contacts.iter_mut().filter(|p| p.leader) {
             let [a, b] = bodies
                 .get_disjoint_mut([contact.i, contact.j])
                 .expect("distinct contacts");
             let Overlap { normal, depth } = overlap(a, b, contact.pair)?;
-            if depth > 0. {
+            if depth > 0. || contact.position_impulse > 0. {
                 let (wa, wb) = (a.inverse_mass(), b.inverse_mass());
-                let correction = scale(normal, depth);
+                let mut change = depth;
+                let mut direction = normal;
+                if contact.position_impulse > 0. {
+                    // The seed acts in the trial normal only. If a feature
+                    // changed (e.g. the corner of a box), retract that seed
+                    // and let subsequent sweeps use the new separation axis.
+                    direction = contact.normal;
+                    let limit = -contact.position_impulse * (wa + wb);
+                    change = if dot(direction, normal) > 1. - 1e-8 {
+                        depth.max(limit)
+                    } else {
+                        limit
+                    };
+                    contact.position_impulse = if change == limit {
+                        0.
+                    } else {
+                        contact.position_impulse + change / (wa + wb)
+                    };
+                }
+                let correction = scale(direction, change);
                 a.position = add(a.position, scale(correction, wa / (wa + wb)));
                 b.position = sub(b.position, scale(correction, wb / (wa + wb)));
-                changed |= depth > 1e-12;
+                changed |= change.abs() > 1e-12;
             }
         }
         for link in links.iter() {
             changed |= link.project(bodies)?;
+        }
+        for slider in state.sliders {
+            changed |= slider.project(bodies)?;
         }
         unconverged = changed;
         if !changed {
@@ -567,11 +759,22 @@ fn resolve(
     for link in links.iter() {
         link.check(bodies)?;
     }
+    for slider in state.sliders {
+        slider.check(bodies)?;
+    }
     // Alternating projections can keep returning a rod to its rest
     // length while forcing the endpoints through an obstacle. Reject
     // this incompatible configuration instead of silently accepting it.
     if linked && unconverged {
         for c in contacts.iter().filter(|p| p.leader) {
+            if state
+                .sliders
+                .iter()
+                .any(|s| s.bodies.contains(&c.i) || s.bodies.contains(&c.j))
+                && overlap(&bodies[c.i], &bodies[c.j], c.pair)?.depth > 1e-9
+            {
+                return Err("slider and contact constraints did not converge".into());
+            }
             let Some(link) = links
                 .iter()
                 .find(|l| !l.broken && (l.bodies.contains(&c.i) || l.bodies.contains(&c.j)))

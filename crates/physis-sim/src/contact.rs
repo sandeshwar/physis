@@ -39,15 +39,19 @@
 use crate::geometry::Mesh;
 use std::sync::Arc;
 
+mod broad;
 mod convex;
 mod fracture;
 mod inertia;
 mod link;
+mod slider;
 mod solver;
 mod surface;
 
 pub use inertia::InertiaTensor;
 pub use link::DistanceLink;
+pub use slider::Slider;
+pub use solver::SolverStats;
 
 type V = [f64; 3];
 
@@ -240,6 +244,10 @@ pub struct World {
     pub gravity: [f64; 3],
     bodies: Vec<Body>,
     links: Vec<DistanceLink>,
+    sliders: Vec<Slider>,
+    cache: solver::Cache,
+    stats: SolverStats,
+    pair_data: Option<(Arc<convex::Pairs>, f64)>,
     time: f64,
 }
 
@@ -249,6 +257,10 @@ impl World {
             gravity,
             bodies: Vec::new(),
             links: Vec::new(),
+            sliders: Vec::new(),
+            cache: solver::Cache::default(),
+            stats: SolverStats::default(),
+            pair_data: None,
             time: 0.,
         }
     }
@@ -256,13 +268,22 @@ impl World {
     pub fn add(&mut self, body: Body) -> usize {
         let index = self.bodies.len();
         self.bodies.push(body);
+        self.pair_data = None;
+        self.cache.clear();
         index
     }
     pub fn bodies(&self) -> &[Body] {
         &self.bodies
     }
     pub fn body_mut(&mut self, index: usize) -> Option<&mut Body> {
-        self.bodies.get_mut(index)
+        let body = self.bodies.get_mut(index)?;
+        self.pair_data = None;
+        self.cache.clear();
+        Some(body)
+    }
+    /// Work performed by the most recent successful [World::step].
+    pub fn solver_stats(&self) -> SolverStats {
+        self.stats
     }
     pub fn time(&self) -> f64 {
         self.time
@@ -311,8 +332,24 @@ impl World {
                 size = size.min(link.length * 0.25);
             }
         }
-        let pairs = convex::Pairs::new(&self.bodies, &mut size)?;
+        for slider in &self.sliders {
+            slider.check(&self.bodies)?;
+        }
+        // The fixed-orientation SAT slabs and rotating meshes' local geometry
+        // are immutable until an explicit body edit or a new insertion.
+        let (pairs, pair_feature) = if let Some(data) = &self.pair_data {
+            data.clone()
+        } else {
+            let mut feature = f64::INFINITY;
+            (
+                Arc::new(convex::Pairs::new(&self.bodies, &mut feature)?),
+                feature,
+            )
+        };
+        size = size.min(pair_feature);
         if size.is_infinite() {
+            self.stats = SolverStats::default();
+            self.cache.clear();
             self.time = time;
             return Ok(Step {
                 substeps: 1,
@@ -322,8 +359,9 @@ impl World {
 
         let mut bodies = self.bodies.clone();
         let mut links = self.links.clone();
+        let mut state = solver::State::new(&mut links, &self.sliders, self.cache.clone());
         let mut report = Step {
-            contacts: solver::initial_contacts(&mut bodies, &pairs, &mut links)?,
+            contacts: solver::initial_contacts(&mut bodies, &pairs, &mut state)?,
             substeps: 0,
         };
         let mut predicted = bodies.clone();
@@ -360,7 +398,7 @@ impl World {
             } else {
                 remaining.min((size * 0.25) / limit)
             };
-            if g > 0. || links.iter().any(|l| !l.broken) {
+            if g > 0. || state.linked() {
                 h = h.min(1. / 240.);
             }
             if bodies.len() == 1 {
@@ -373,7 +411,7 @@ impl World {
                 return Err("contact time step too large, reduce dt".into());
             }
             let (elapsed, contacts) =
-                solver::advance(&bodies, &mut predicted, self.gravity, h, &pairs, &mut links)?;
+                solver::advance(&bodies, &mut predicted, self.gravity, h, &pairs, &mut state)?;
             if remaining - elapsed >= remaining {
                 return Err("contact event time too small, reduce dt".into());
             }
@@ -382,6 +420,9 @@ impl World {
             report.substeps += 1;
             remaining -= elapsed;
         }
+        self.pair_data = Some((pairs, pair_feature));
+        self.stats = state.stats;
+        self.cache = state.cache;
         self.bodies = bodies;
         self.links = links;
         self.time = time;

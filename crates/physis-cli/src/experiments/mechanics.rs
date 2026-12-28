@@ -126,6 +126,9 @@ pub(super) struct ContactOptions {
     /// Connect two body centres. IDs start at zero. Use 0 N s for an unbreakable link
     #[arg(long,value_name="ID1,ID2,LENGTH,BREAK_IMPULSE",value_parser=components::<4>)]
     link: Vec<[f64; 4]>,
+    /// Guide relative travel along a world-space axis. Limits in metres include zero.
+    #[arg(long,value_name="ID1,ID2,X,Y,Z,LOW,HIGH",value_parser=components::<7>)]
+    slider: Vec<[f64; 7]>,
     /// Add a horizontal floor at this height in metres
     #[arg(long, allow_negative_numbers = true)]
     floor: Option<f64>,
@@ -166,6 +169,9 @@ impl Cut {
             return Err("fracture needs a valid body ID and positive impulse".into());
         }
         let target = id as usize;
+        if world.sliders().iter().any(|s| s.bodies.contains(&target)) {
+            return Err("fracture target cannot have an attached slider".into());
+        }
         if world.links().iter().any(|l| l.bodies.contains(&target)) {
             return Err("fracture target cannot have an attached link".into());
         }
@@ -300,6 +306,15 @@ impl ContactOptions {
                 (impulse != 0.).then_some(impulse),
             )?;
         }
+        for &[a, b, x, y, z, low, high] in &self.slider {
+            if [a, b]
+                .iter()
+                .any(|&id| id.fract() != 0. || id < 0. || id >= world.bodies().len() as f64)
+            {
+                return Err("sliders need valid integer body indices".into());
+            }
+            world.add_slider(a as usize, b as usize, [x, y, z], Some([low, high]))?;
+        }
         let mut cut = self
             .fracture
             .map(|args| Cut::new(&world, args))
@@ -315,6 +330,7 @@ impl ContactOptions {
             ""
         };
         let mut contacts = 0;
+        let mut breaks = vec![None; world.links().len()];
         out.row(format_args!(
             "time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,wx_rad_s,wy_rad_s,wz_rad_s{extra}{fragment_columns}"
         ))?;
@@ -325,6 +341,13 @@ impl ContactOptions {
                     Some(c) => c.advance(&mut world, dt)?,
                     None => world.step(dt)?.contacts,
                 };
+                // Record the first sample showing each broken rod. The
+                // physical event may lie anywhere in the preceding interval.
+                for (event, link) in breaks.iter_mut().zip(world.links()) {
+                    if link.broken && event.is_none() {
+                        *event = Some(frame);
+                    }
+                }
             }
             if out.enabled() {
                 for (id, body) in world.bodies().iter().enumerate() {
@@ -375,6 +398,11 @@ impl ContactOptions {
         if !self.link.is_empty() {
             let broken = world.links().iter().filter(|l| l.broken).count();
             report.push_str(&format!("\n{} links | {broken} broken", self.link.len()));
+            for (id, frame) in breaks.iter().enumerate() {
+                if let Some(frame) = frame {
+                    report.push_str(&format!("\nlink {id} broken by frame {frame}"));
+                }
+            }
         }
         for (i, b) in world
             .bodies()

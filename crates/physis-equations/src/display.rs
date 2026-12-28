@@ -36,6 +36,7 @@ impl Display for Integrator {
         f.write_str(match self {
             Self::Explicit => "SSP-RK2",
             Self::Imex => "IMEX (SSP-RK2 + line-implicit diffusion)",
+            Self::Newton => "Newton (line-implicit diffusion + implicit local sources)",
             Self::Auto => "automatic SSP-RK2 or IMEX",
         })
     }
@@ -50,6 +51,13 @@ impl Display for Program {
             "solver: compiled finite volume (CPU, {})",
             self.integrator
         )?;
+        if self.active_mask().is_some() {
+            writeln!(
+                f,
+                "region: {} active cells, insulated internal walls",
+                self.active_cells()
+            )?;
+        }
         if self.uniform_system().is_ok() {
             writeln!(f, "optional backend: GPU (uniform diffusion)")?;
         }

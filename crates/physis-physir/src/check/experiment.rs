@@ -56,6 +56,7 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "sphere") => Vector(&["m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
         ("collide", "box") => Vector(&["m", "m", "m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
         ("collide", "fracture") => Vector(&["1", "1", "1", "1", "m", "N*s"]),
+        ("collide", "slider") => Vector(&["1", "1", "1", "1", "1", "m", "m"]),
         ("collide", "link") => Vector(&["1", "1", "m", "N*s"]),
         ("collide", "auto_inertia") => Boolean,
         ("collide", "mesh_mass") => Scalar("kg"),
@@ -64,6 +65,21 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "mesh_velocity") => Vector(&["m/s"; 3]),
         ("collide", "mesh_orientation") => Vector(&["1"; 4]),
         ("collide", "mesh_tensor") => Vector(&["kg*m²"; 6]),
+        ("truss", "node") => Vector(&["m", "m", "m", "1", "1", "1", "kg"]),
+        ("truss", "bar") => Vector(&["1", "1", "m²"]),
+        ("truss", "pulse") => Vector(&["1", "N", "N", "N", "s", "s"]),
+        ("truss", "density") => Scalar("kg/m³"),
+        ("truss", "young") => Scalar("Pa"),
+        ("truss", "gravity") => Scalar("m/s²"),
+        ("truss", "plastic") => Vector(&["Pa", "Pa"]),
+        ("truss", "softening") => Vector(&["1", "m"]),
+        ("truss", "fatigue") => Vector(&["Pa", "1", "1"]),
+        ("truss", "duration" | "max_dt") => Scalar("s"),
+        ("truss", "frames") => Integer(1, 10000),
+        ("flood", "grid") => Integer(8, 1024),
+        ("flood", "upstream" | "downstream" | "island") => Scalar("m"),
+        ("flood", "duration") => Scalar("s"),
+        ("flood", "frames") => Integer(1, 10000),
         ("splash", "air_density") => Scalar("kg/m³"),
         ("splash", "surface_tension") => Scalar("N/m"),
         ("splash", "contact_angle") => Scalar("rad"),
@@ -84,7 +100,8 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "floor") => Scalar("m"),
         ("collide", "restitution" | "friction") => Scalar("1"),
         ("collide" | "splash", "gravity") => Scalar("m/s²"),
-        ("splash", "viscosity") => Scalar("m²/s"),
+        ("blast", "smagorinsky") => Scalar("1"),
+        ("splash" | "blast", "viscosity") => Scalar("m²/s"),
         ("collide" | "splash" | "blast" | "weather" | "electrothermal", "duration") => Scalar("s"),
         ("collide", "frames") => Integer(1, 100000),
         ("splash" | "weather" | "blast" | "electrothermal", "frames") => Integer(1, 10000),
@@ -99,7 +116,7 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("weather", "rain_evaporation") => Scalar("s"),
         ("blast", "grid") => Integer(8, 128),
         ("blast", "ratio" | "fuel" | "oxidizer") => Scalar("1"),
-        ("blast", "combustion" | "finite_rate") => Boolean,
+        ("blast", "combustion" | "finite_rate" | "muscl") => Boolean,
         ("plates", "grid") => Integer(3, 97),
         ("plates" | "electrothermal", "volts") => Scalar("V"),
         ("plates", "gap") => Scalar("m"),
@@ -210,9 +227,9 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                     Some("must be in 255..=310 K")
                 }
                 "conductivity" if model == "electrothermal" && x <= 0. => Some("must be positive"),
-                "intermediate_time" | "scale" | "left_capacity" | "right_capacity" | "speed"
-                | "gap" | "duration" | "permittivity" | "ambient" | "temperature" | "capacity"
-                | "length"
+                "density" | "young" | "max_dt" | "intermediate_time" | "scale"
+                | "left_capacity" | "right_capacity" | "speed" | "gap" | "duration"
+                | "permittivity" | "ambient" | "temperature" | "capacity" | "length"
                     if x <= 0. =>
                 {
                     Some("must be positive")
@@ -221,7 +238,7 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 | "friction" | "gravity" | "thermal" | "conductivity" | "hotspot"
                 | "background" | "surface_tension" | "air_density" | "snow_speed" | "sunlight"
                 | "species_diffusion" | "absorption" | "surface_latent" | "mixing"
-                | "mixing_length"
+                | "mixing_length" | "upstream" | "downstream" | "island"
                     if x < 0. =>
                 {
                     Some("cannot be negative")
@@ -229,7 +246,7 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 "lapse_rate" if !(-0.01..=0.015).contains(&x) => {
                     Some("must be in -0.01..=0.015 K/m")
                 }
-                "restitution" | "albedo" | "fuel" | "oxidizer" | "humidity"
+                "restitution" | "albedo" | "smagorinsky" | "fuel" | "oxidizer" | "humidity"
                     if !(0.0..=1.).contains(&x) =>
                 {
                     Some("must be between 0 and 1")
@@ -271,6 +288,25 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 }
                 values.push(value);
             }
+            if model == "truss" {
+                let v = &values;
+                let bad = match name {
+                    "node" => v[3..6].iter().any(|&x| x != 0. && x != 1.) || v[6] < 0.,
+                    "bar" => {
+                        v[..2].iter().any(|&x| x < 0. || x.fract() != 0.)
+                            || v[0] == v[1]
+                            || v[2] <= 0.
+                    }
+                    "pulse" => v[0] < 0. || v[0].fract() != 0. || v[4] < 0. || v[5] <= v[4],
+                    "plastic" => v[0] <= 0. || v[1] < 0.,
+                    "softening" => v[0] < 0. || v[1] <= 0.,
+                    "fatigue" => v.iter().any(|x| *x <= 0.),
+                    _ => false,
+                };
+                if bad {
+                    return Err(format!("invalid {name} values for truss"));
+                }
+            }
             if name == "mesh_tensor" && values.iter().any(|v| *v != 0.) {
                 let [x, y, z] = [values[0], values[1], values[2]];
                 if x.min(y).min(z) <= 0. || x > y + z || y > x + z || z > x + y {
@@ -289,6 +325,16 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 && (values.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 1e-12
             {
                 return Err("expected a unit quaternion in w,x,y,z order".into());
+            }
+            if name == "slider"
+                && (values[0] == values[1]
+                    || values[..2].iter().any(|x| x.fract() != 0. || *x < 0.)
+                    || values[2..5].iter().all(|&x| x == 0.)
+                    || values[5] > 0.
+                    || values[6] < 0.
+                    || values[5] >= values[6])
+            {
+                return Err("expected distinct integer body IDs, a nonzero axis and increasing travel limits containing zero".into());
             }
             if name == "link"
                 && (values[0] == values[1]
@@ -364,6 +410,27 @@ impl Plan {
                 }
             }
         }
+        if self.model == "truss" {
+            let n = count("node");
+            if n < 2 || count("bar") == 0 {
+                return Err("truss requires at least two nodes and one bar".into());
+            }
+            if count("softening") > 0 && count("plastic") == 0 {
+                return Err("softening requires plastic".into());
+            }
+            for (name, value) in &self.parameters {
+                if let Value::Tuple(ids) = value {
+                    let end = match name.as_str() {
+                        "bar" => 2,
+                        "pulse" => 1,
+                        _ => continue,
+                    };
+                    if ids[..end].iter().any(|&i| i >= n as f64) {
+                        return Err(format!("{name} refers to a node outside this truss"));
+                    }
+                }
+            }
+        }
         if self.model == "mesh" && count("file") == 0 {
             return Err("mesh requires a file".into());
         }
@@ -433,11 +500,11 @@ impl Plan {
         if self.model == "collide" {
             let bodies = count("box") + count("sphere") + count("mesh") + count("floor");
             for (k, v) in &self.parameters {
-                if k == "link"
+                if matches!(k.as_str(), "slider" | "link")
                     && let Value::Tuple(p) = v
                     && p[..2].iter().any(|&x| x >= bodies as f64)
                 {
-                    return Err("link refers to a body outside this scene".into());
+                    return Err(format!("{k} refers to a body outside this scene"));
                 }
             }
             for k in [
@@ -486,9 +553,10 @@ impl Plan {
                         );
                     }
                     if self.parameters.iter().any(|(k, v)| {
-                        k == "link" && matches!(v, Value::Tuple(xs) if xs[..2].contains(&p[0]))
+                        matches!(k.as_str(), "link" | "slider")
+                            && matches!(v, Value::Tuple(xs) if xs[..2].contains(&p[0]))
                     }) {
-                        return Err("fracture target cannot have an attached link".into());
+                        return Err("fracture target cannot have an attached link or slider".into());
                     }
                 }
             }
@@ -539,6 +607,8 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
         "mesh"
             | "collide"
             | "splash"
+            | "flood"
+            | "truss"
             | "weather"
             | "blast"
             | "wave"
@@ -565,11 +635,15 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
             errors.push(error(entry.span, format!("unknown parameter `{name}`")));
             continue;
         };
-        if !seen.insert(name)
-            && !(model == "collide"
-                && (matches!(name, "box" | "sphere" | "mesh" | "link")
-                    || name.starts_with("mesh_")))
-        {
+        let repeatable = match model.as_str() {
+            "truss" => matches!(name, "node" | "bar" | "pulse"),
+            "collide" => {
+                matches!(name, "box" | "sphere" | "mesh" | "link" | "slider")
+                    || name.starts_with("mesh_")
+            }
+            _ => false,
+        };
+        if !repeatable && !seen.insert(name) {
             errors.push(error(entry.span, format!("duplicate parameter `{name}`")));
             continue;
         }

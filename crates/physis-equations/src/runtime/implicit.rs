@@ -10,8 +10,8 @@ pub(super) fn self_diffusion(term: &Term, output: usize) -> bool {
 
 pub(super) fn select(p: &Program, values: &[Vec<f64>], time: f64) -> Result<Integrator, String> {
     if p.diffusion_scheme == DiffusionScheme::LimitedFourthOrder {
-        if p.integrator == Integrator::Imex {
-            return Err("IMEX requires second_order diffusion".to_owned());
+        if matches!(p.integrator, Integrator::Imex | Integrator::Newton) {
+            return Err("IMEX and Newton require second_order diffusion".to_owned());
         }
         return Ok(Integrator::Explicit);
     }
@@ -23,6 +23,7 @@ pub(super) fn select(p: &Program, values: &[Vec<f64>], time: f64) -> Result<Inte
     // Constant diffusion admits a tighter estimate, exact on a uniform box.
     let state = State {
         grid: &p.grid,
+        mask: p.active_mask(),
         time,
         fields: values,
     };
@@ -171,7 +172,11 @@ impl Line {
             if *field != equation.field {
                 continue;
             }
-            let constant = if let (Scalar::Const(s), Scalar::Const(k)) = (scale, coefficient) {
+            // A zero harmonic coefficient on every masked cell splits each
+            // line into insulated intervals, even at a periodic seam.
+            let constant = if let (Scalar::Const(s), Scalar::Const(k)) = (scale, coefficient)
+                && state.mask.is_none()
+            {
                 if *s < 0. || *k < 0. {
                     return Err("negative diffusion".to_owned());
                 }

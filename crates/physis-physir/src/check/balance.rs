@@ -58,6 +58,34 @@ pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnosti
             ));
         }
     }
+    for (index, attr) in domain
+        .attributes
+        .iter()
+        .filter(|a| a.name == "region")
+        .enumerate()
+    {
+        let valid = matches!(&attr.value.kind, ExprKind::Ident(id)
+            if world.fields.get(id).and_then(|f| f.domain.as_ref()) == Some(&domain.name)
+                && world.scope.symbol(id).is_some_and(|s| s.statics.form == Form::Point));
+        if index > 0 || !valid {
+            let detail = if index > 0 {
+                "can only be set once"
+            } else {
+                "must name a scalar field on this domain"
+            };
+            diagnostics.push(anchored(
+                error(
+                    &domain.name,
+                    DiagnosticKind::DomainAttribute {
+                        attribute: attr.name.clone(),
+                        detail: detail.into(),
+                    },
+                    format!("`region` {detail}"),
+                ),
+                attr.value.span,
+            ));
+        }
+    }
     diagnostics.extend(crate::check::bindings::check_domain_attributes(domain));
     check_domain_geometry(&domain.name, domain, &mut diagnostics);
     diagnostics

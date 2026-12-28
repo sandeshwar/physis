@@ -1,7 +1,7 @@
 # Compiling equations into a solver
 
-Physis can assemble a solver from scalar and vector evolution laws on a rectangular
-2D or 3D domain. Field names, material names and the number of equations come
+Physis can assemble a solver from scalar and vector evolution laws on a 2D or
+3D Cartesian grid. A static region can select an irregular set of cells. Field names, material names and the number of equations come
 from the source file. A model can combine local ODEs, diffusion, advection and
 nonlinear coupling. You can inspect its discrete operators before running it.
 
@@ -91,6 +91,68 @@ chain rule term.
 - `boundary: no_flux` is the default. It closes exterior faces for both
   diffusion and transport. `boundary: periodic` wraps every axis.
 
+### Irregular domains
+
+Use a prescribed scalar field to select cells inside a boundary. For example,
+this disk has radius 0.4 m and centre (0.5 m, 0.5 m).
+
+```phys
+domain Disk : Volume2D<m> [box: (0..1, 0..1), region: inside]
+field inside : Scalar<m²> @Cell over Disk = 0.16<m²> - (x[0] - 0.5<m>)^2 - (x[1] - 0.5<m>)^2
+field temp : Scalar<K> @Cell over Disk = 300<K>
+law Heat() over Disk { d/dt(temp) == div(0.02<m²/s> * grad(temp)) + 2<K/s> }
+solve Warm for 0.1<s> { max_dt: 10<ms> }
+```
+
+The compiler includes a cell when the region field is **positive at its
+centre**. A value of zero excludes the cell. Use `min` for intersection
+and `max` for union. The field must have a time-independent initializer
+and no evolution equation. A grid with no selected cells fails compilation.
+A region spanning the full box uses the regular unmasked path.
+
+Diffusion and advection cannot cross a face next to an excluded cell, even
+across a periodic seam. The outer box still follows its declared boundary.
+A curved wall becomes a staircase of whole cells. Refine the grid to check
+geometry error and resolve thin features. The compiler does not reconstruct
+fractional cell volumes or track a moving boundary.
+
+Run [the heated shell](../examples/equations/gpu_shell.phys) with
+`physis run examples/equations/gpu_shell.phys --grid 13 --json`. At this
+resolution 766 cells are active and the mean reaches 300.2 K. Masked reports
+give `active_cells`, and summaries count only active cells. The full arrays
+used by the observer and VTI exports use zero outside the material. Export
+the region field itself to identify the shape. In Rust, use
+`program.with_active_mask(flags)?` to replace the region with one Boolean
+per grid cell, x varying fastest. `active_mask()` returns `None` for a full box.
+
+### Importing a 3D solid
+
+Pass `--region-mesh` to `compile` or `run` to use an OBJ or STL mesh with
+a compiled 3D equation model. Try this non-convex cross made from seven
+0.4 m cubes.
+
+```sh
+physis compile examples/equations/mesh_heat.phys --grid 16 \
+    --region-mesh examples/simulation/cross.obj
+physis run examples/equations/mesh_heat.phys --grid 16 \
+    --region-mesh examples/simulation/cross.obj --json --vti cross.vti
+```
+
+The [model](../examples/equations/mesh_heat.phys) specifies the surrounding
+box in metres. At this resolution the [solid](../examples/simulation/cross.obj)
+occupies 448 of the 4,096 cells, matching its 0.448 m³ volume exactly. The
+mean temperature rises from 300 K to 300.2 K. Add `--backend gpu` to run
+the same problem on a compatible device.
+
+Mesh coordinates are in metres in the model's coordinate system. The
+compiler samples the solid once and includes cell centres on the surface.
+It clips the solid to the box and any declared `region`. Use a closed,
+consistently wound surface without self-intersections. The importer
+checks topology but cannot detect all intersections. Nested shells use
+even-odd filling. An open mesh or empty intersection fails before any
+output files are opened. Refine the grid to check the volume and to
+resolve narrow gaps and thin walls.
+
 ### Shared rates of change
 
 [Shared capacity](../examples/equations/coupled_rates.phys) starts two
@@ -147,8 +209,9 @@ step to reach the requested time. `--steps N` can end a run early.
 The estimate is a safeguard. It cannot guarantee accuracy or stability for
 arbitrary nonlinear systems. Repeat a calculation with smaller steps and
 finer grids, particularly for stiff reactions or rapidly changing forcing.
-Variable matrices of coupled derivatives, general algebraic constraints, fully implicit
-coupled solves and irregular geometry remain outside this compiler's scope. Models with bodies, populations, reaction networks or
+Variable matrices of coupled derivatives, general algebraic constraints,
+globally implicit spatial systems and unstructured meshes remain outside
+this compiler's scope. Models with bodies, populations, reaction networks or
 interfaces use the existing specialized paths.
 
 ### Choosing a time integrator
@@ -166,6 +229,31 @@ diffusion rates, Courant target and requested step (or duration / 100).
 It retains explicit stepping for limited fourth order. Selection targets
 stability and does not estimate the solution error. Reduce `max_dt` until
 the values of interest settle.
+
+For stiff local reactions, use `integrator: newton`. The CPU advances
+advection and cross-diffusion explicitly, applies the same line solves as
+IMEX to self-diffusion, then solves all local sources together in each
+active cell. Given the spatial result `w`, it solves
+`u = w + dt * source(u, t + dt)` by damped Newton iterations. The compiler's
+expression derivatives provide the Jacobian. Field order has no effect on
+which state the source reads. This split has first-order time accuracy.
+The reported Courant estimate covers the explicit terms.
+
+Run [conversion inside a ring](../examples/equations/annulus.phys) with
+`physis run examples/equations/annulus.phys --grid 28 --json`. The initial
+integral of A is 296/784 and the final integrals of A and B should add
+up to that value to roundoff. The conversion rate is proportional to A
+squared. Halve `max_dt` to assess the time error in each species.
+
+Each local solve reuses its workspace, differentiates only field dependencies
+and uses dense elimination with row scaling and partial pivoting. Cost grows
+cubically with the number of source equations in the worst case. The solver
+accepts residuals up to `1e-14 + 1e-12 * max(abs(w), abs(u))` per component
+in SI. It tries up to 32 corrections and halves a correction when the trial
+fails to reduce the residual or leaves the expression domain. A failed solve
+reports the cell and time before publishing the step. Reduce `max_dt` or the
+fixed step when convergence fails or multiple nonlinear roots are possible.
+Both `newton` and `imex` require second-order spatial diffusion.
 
 Try [two exchanging fields](../examples/equations/stiff_exchange.phys).
 Run `python3 scripts/benchmark-equations.py` after building the release CLI.
@@ -266,6 +354,14 @@ spatially varying coefficients and cross-diffusion require the CPU.
 Requesting `--backend gpu`
 fails if the program is unsupported or no usable adapter is available.
 Compiled equations otherwise use the CPU by default.
+
+For [masked diffusion](../examples/equations/gpu_shell.phys), add
+`--backend gpu`. The GPU stores one byte of face connectivity per grid cell
+shared by all components. The map is uploaded once and reused across
+batches. The device's stability check uses the full box as a safe upper
+bound, so a sparse mask can result in smaller steps than the CPU chooses.
+Choose a common fixed step within that bound to compare solutions at the
+same intermediate times. Newton sources and IMEX remain CPU-only.
 
 The CPU evaluates the initial conditions and determines a common step from
 diffusion rates and reaction sensitivities. The GPU packs all components

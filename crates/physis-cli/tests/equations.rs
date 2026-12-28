@@ -206,6 +206,9 @@ fn shipped_equation_examples_format_and_execute() {
         "scroll_wave_3d.phys",
         "gpu_heat.phys",
         "stiff_exchange.phys",
+        "annulus.phys",
+        "gpu_shell.phys",
+        "mesh_heat.phys",
     ] {
         let path = example(name);
         let formatted = success(invoke("fmt", &path, &[]));
@@ -222,12 +225,18 @@ fn shipped_equation_examples_format_and_execute() {
 #[test]
 fn compiled_gpu_diffusion_matches_cpu_with_clipped_step_and_exports() {
     let dir = Directory::new();
-    for (case, grid, steps) in [("periodic", "11", "100"), ("no_flux", "8", "4")] {
+    for (case, grid, steps) in [
+        ("periodic", "11", "100"),
+        ("no_flux", "8", "4"),
+        ("shell", "13", "100"),
+    ] {
         let path = dir.0.join(format!("{case}.phys"));
         let source = fs::read_to_string(example("gpu_heat.phys"))
             .unwrap()
             .replace("periodic", case);
-        let source = if case == "no_flux" {
+        let source = if case == "shell" {
+            fs::read_to_string(example("gpu_shell.phys")).unwrap()
+        } else if case == "no_flux" {
             source
                 .replace("Volume3D", "Volume2D")
                 .replace("(0..1, 0..1, 0..1)", "(0..1, 0..1)")
@@ -341,5 +350,135 @@ fn gpu_mixture_advances_coupled_components_and_exports_selected_series() {
                 assert!((x - y).abs() < 1e-8, "{field}: {x} vs {y}");
             }
         }
+    }
+}
+
+#[test]
+fn region_summary_omits_inactive_cells_and_the_gpu_rejects_newton() {
+    let path = example("gpu_shell.phys");
+    let cpu = success(invoke("run", &path, &["--grid", "10", "--json"]));
+    let read = |name: &str| {
+        cpu.split_once(name)
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let n = read("\"active_cells\": ");
+    assert!(n > 300. && n < 400.);
+    let temp = cpu.split_once("\"temp\": {").unwrap().1;
+    let value = |name: &str| {
+        temp.split_once(name)
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(value("\"min_si\": ") > 295.);
+    assert!((value("\"mean_si\": ") - 300.2).abs() < 1e-12);
+    assert!((value("\"integral_si\": ") - 300.2 * n / 1000.).abs() < 1e-12);
+    let unsupported = invoke("run", &example("annulus.phys"), &["--backend", "gpu"]);
+    assert_eq!(unsupported.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr).contains("GPU equations require explicit")
+    );
+}
+
+#[test]
+fn region_mesh_runs_on_nonconvex_obj_and_intersects_a_declared_region() {
+    let dir = Directory::new();
+    let src = example("mesh_heat.phys");
+    let mesh = example("../simulation/cross.obj");
+    let flags = ["--grid", "16", "--region-mesh", mesh.to_str().unwrap()];
+    let plan = success(invoke("compile", &src, &flags));
+    assert!(plan.contains("448 active cells"), "{plan}");
+    let vti = dir.0.join("cross.vti");
+    let mut args = flags.to_vec();
+    args.extend(["--json", "--vti", vti.to_str().unwrap()]);
+    let report = success(invoke("run", &src, &args));
+    assert!(report.contains("\"active_cells\": 448"), "{report}");
+    let data = read_vti(vti).unwrap();
+    let mut sum = 0.;
+    for (i, t) in data.values.iter().enumerate() {
+        let indices = [i % 16, i / 16 % 16, i / 256];
+        let inside = indices.iter().all(|v| (2..14).contains(v))
+            && indices.iter().filter(|&v| (6..10).contains(v)).count() >= 2;
+        if inside {
+            assert!((289.0..312.).contains(t));
+            sum += t;
+        } else {
+            assert_eq!(*t, 0.);
+        }
+    }
+    assert!((sum / 448. - 300.2).abs() < 1e-11);
+    let clipped = dir.0.join("clipped.phys");
+    let text = fs::read_to_string(src)
+        .unwrap()
+        .replace("boundary: no_flux", "region: right")
+        .replace(
+            "field temp",
+            "field right : Scalar<m> @Cell over Block = x[0]\nfield temp",
+        );
+    fs::write(&clipped, text).unwrap();
+    let plan = success(invoke("compile", &clipped, &flags));
+    assert!(plan.contains("224 active cells"), "{plan}");
+}
+
+#[test]
+fn region_mesh_reads_stl_and_rejects_empty_open_and_inapplicable_inputs() {
+    let dir = Directory::new();
+    let src = example("mesh_heat.phys");
+    let stl = dir.0.join("tetra.stl");
+    let points = ["0 0 0", "0.8 0 0", "0 0.8 0", "0 0 0.8"];
+    let mut text = String::from("solid tetra\n");
+    for face in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+        text.push_str("facet normal 0 0 0\nouter loop\n");
+        for i in face {
+            text.push_str(&format!("vertex {}\n", points[i]));
+        }
+        text.push_str("endloop\nendfacet\n");
+    }
+    text.push_str("endsolid tetra\n");
+    fs::write(&stl, text).unwrap();
+    let flags = ["--grid", "8", "--region-mesh", stl.to_str().unwrap()];
+    let report = success(invoke("run", &src, &flags));
+    assert!(report.contains("active cells: 10"), "{report}");
+    let outside = dir.0.join("outside.phys");
+    fs::write(
+        &outside,
+        fs::read_to_string(&src)
+            .unwrap()
+            .replace("-0.8..0.8", "2..3"),
+    )
+    .unwrap();
+    let open = dir.0.join("open.obj");
+    fs::write(&open, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let output = dir.0.join("should-not-exist.vti");
+    for (case, mesh) in [
+        (&src, &open),
+        (&outside, &stl),
+        (&example("annulus.phys"), &stl),
+        (&example("../simulation/fracture.phys"), &stl),
+        (&example("../hot_sphere_3d.phys"), &stl),
+    ] {
+        let out = invoke(
+            "run",
+            case,
+            &[
+                "--region-mesh",
+                mesh.to_str().unwrap(),
+                "--vti",
+                output.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2), "{case:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--region-mesh"));
+        assert!(out.stdout.is_empty() && !output.exists());
     }
 }

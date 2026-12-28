@@ -1,22 +1,26 @@
-//! Compressible, inviscid ideal gas on a Cartesian grid. The conservative
+//! Compressible ideal gas on a Cartesian grid. The conservative
 //! variables are mass, momentum and total energy per unit volume. A shared
 //! HLLC flux per face captures shocks and contact discontinuities. Very strong
 //! expansions can invalidate the HLLC intermediate state. Such faces use
 //! the more diffusive local Lax–Friedrichs flux.
 //!
-//! This is a first-order Euler solver for pressure waves, including the
+//! [Gas::with_muscl] upgrades the default piecewise constant flux to limited
+//! linear reconstruction. The model simulates pressure waves, including the
 //! expansion after an energy release. Optional [Combustion] or [FiniteRate]
 //! kinetics convert stored chemical energy into heat. Reactants and products
 //! move with the gas. Optional [Gas::with_species_diffusion] adds physical
 //! mixing of mass fractions. Numerical diffusion is still present, so
 //! a predicted reaction front can depend on resolution. [HeatTransfer]
 //! adds optional thermal conduction and grey optically thin radiation.
-//! The model omits detailed chemistry, viscosity and debris. A one-cell
+//! [Gas::with_viscosity] enables molecular and
+//! subgrid stresses. The model omits detailed chemistry and debris. A one-cell
 //! axis is homogeneous and has no faces.
 
 mod averaged;
 mod chemistry;
 mod heat;
+mod reconstruction;
+mod viscosity;
 use chemistry::Reaction;
 pub use chemistry::{FiniteRate, Species};
 pub use heat::HeatTransfer;
@@ -158,6 +162,8 @@ pub struct Gas {
     state: Vec<State>,
     reaction: Option<Reaction>,
     heat: Option<HeatTransfer>,
+    viscosity: Option<viscosity::Viscosity>,
+    muscl: bool,
     species_diffusivity: f64,
     radiated: KahanSum,
     time: f64,
@@ -213,6 +219,8 @@ impl Gas {
             state,
             reaction: None,
             heat: None,
+            viscosity: None,
+            muscl: false,
             species_diffusivity: 0.,
             radiated: KahanSum::new(),
             time: 0.,
@@ -349,6 +357,15 @@ impl Gas {
         };
         let mut rhs = vec![[0.; 5]; state.len()];
         let mut prim = Vec::with_capacity(state.len());
+        let mut stresses = self
+            .viscosity
+            .map(|m| (m, viscosity::Stress::new(state.len())));
+        let mut predictor = self.muscl.then(|| {
+            (
+                vec![Cell::still(0., 0.); state.len()],
+                vec![[Cell::still(0., 0.); 2]; state.len()],
+            )
+        });
         let mut time = self.time;
         let mut steps = 0;
         let strides = [1, self.shape[0], self.shape[0] * self.shape[1]];
@@ -383,6 +400,9 @@ impl Gas {
                 .map(|a| fastest[a] / self.spacing[a])
                 .sum::<f64>();
             rate += mixing_rate;
+            if let Some((model, stress)) = &mut stresses {
+                rate += stress.prepare(self, &prim, strides, *model)?;
+            }
             if let Some(heat) = conduction {
                 rate += heat.conduction_rate(self, minimum_density);
             }
@@ -404,7 +424,13 @@ impl Gas {
                 if time + h <= time || retries > 16 {
                     return Err("cannot resolve a positive gas state".into());
                 }
-                rhs.fill([0.; 5]);
+                if let Some((_, stress)) = &stresses {
+                    for (du, &[x, y, z, e]) in rhs.iter_mut().zip(&stress.rhs) {
+                        *du = [0., x, y, z, e];
+                    }
+                } else {
+                    rhs.fill([0.; 5]);
+                }
                 transport.fill([0.; N]);
                 if let Some(r) = &mut reaction {
                     r.burn(&mut state, self.gamma, h * 0.5)?;
@@ -412,17 +438,27 @@ impl Gas {
                         *p = Cell::recover(*u, self.gamma).ok_or("invalid heated gas")?;
                     }
                 }
+                // If the high-order step failed, retry with the more
+                // diffusive flux in every cell to preserve conservation.
+                let mut linear = predictor.as_mut().filter(|_| retries == 0);
+                if let Some((mid, _)) = &mut linear {
+                    self.predict(&prim, strides, h, mid);
+                }
                 for (a, &stride) in strides.iter().enumerate() {
                     let n = self.shape[a];
                     if n == 1 {
                         continue;
                     }
+                    let faces = linear.as_mut().map(|(mid, faces)| {
+                        self.reconstruct(&prim, mid, a, stride, faces);
+                        faces.as_slice()
+                    });
                     let conductance = conduction
                         .map(|heat| heat.conductivity / heat.gas_constant / self.spacing[a]);
                     for i in 0..state.len() {
                         let pos = i / stride % n;
                         if pos == 0 && self.boundary[a] != Boundary::Periodic {
-                            let f = self.outer_flux(prim[i], a, true);
+                            let f = self.outer_flux(faces.map_or(prim[i], |f| f[i][0]), a, true);
                             if let Some(r) = &reaction {
                                 let species = r.flux(i, prim[i].density, f[0] / self.spacing[a]);
                                 for (change, flow) in transport[i].iter_mut().zip(species) {
@@ -438,7 +474,7 @@ impl Gas {
                         } else if self.boundary[a] == Boundary::Periodic {
                             i - (n - 1) * stride
                         } else {
-                            let f = self.outer_flux(prim[i], a, false);
+                            let f = self.outer_flux(faces.map_or(prim[i], |f| f[i][1]), a, false);
                             if let Some(r) = &reaction {
                                 let species = r.flux(i, prim[i].density, f[0] / self.spacing[a]);
                                 for (change, flow) in transport[i].iter_mut().zip(species) {
@@ -450,7 +486,8 @@ impl Gas {
                             }
                             continue;
                         };
-                        let mut flux = hllc(prim[i], prim[j], a, self.gamma);
+                        let (l, r) = faces.map_or((prim[i], prim[j]), |f| (f[i][1], f[j][0]));
+                        let mut flux = hllc(l, r, a, self.gamma);
                         if let Some(k) = conductance {
                             // Fourier flux from i to j. Pressure divided by
                             // density is R T, with R in the conductance.

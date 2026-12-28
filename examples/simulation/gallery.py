@@ -50,20 +50,28 @@ FIELDS = {
     "sound": (["sound.phys"], 12 * 32**3, [4, 5]),
     "diffraction": (["diffraction.phys"], 39 * 120**2, [4, 5]),
 }
-SLICES = {"blast": 28, "reaction": 24, "sound": 32, "electrothermal": 12}
+ENGINEERING = {
+    # Extra truss samples capture failure times between regular frames.
+    "truss": (["truss.phys"], None, [0, 4, 6, 7, 9, 11, 13, 15]),
+    "flood": (["flood.phys"], 31 * 100 * 50, [3, 4, 5, 6]),
+    "viscous": (["viscous.phys"], 13 * 20**3, [5, 6, 7]),
+}
+SLICES = {"viscous": 20, "blast": 28, "reaction": 24, "sound": 32, "electrothermal": 12}
 
 
-def pack(directory, executable, extended=False, gpu_wave=False, realism=False, fields=False):
+def pack(directory, executable, extended=False, gpu_wave=False, realism=False, fields=False, engineering=False):
     data = {}
     runs = RUNS | EXTENDED if extended else RUNS
     if realism or fields:
         runs = REALISM if realism else FIELDS
+    if engineering:
+        runs = ENGINEERING
     for name, (options, count, columns) in runs.items():
         path = directory / (name + ".csv")
         if executable:
             if name == "cross":
                 command = ["simulate", "mesh", *options]
-            elif name in EXTENDED or name in REALISM or name in FIELDS:
+            elif name in EXTENDED or name in REALISM or name in FIELDS or name in ENGINEERING:
                 command = ["run", str(HERE / options[0]), "--backend", "cpu"]
             elif name == "wave" and gpu_wave:
                 command = ["run", str(HERE / "wave.phys"), "--backend", "gpu"]
@@ -83,7 +91,11 @@ def pack(directory, executable, extended=False, gpu_wave=False, realism=False, f
                 for j in columns:
                     item = row[j]
                     samples.append(float(item == "true") if item in ("true", "false") else float(item))
-        if n != count or not all(map(math.isfinite, samples)):
+        if name == "truss":
+            times = samples[::63*len(columns)]
+            if n % 63 or not 301 <= len(times) <= 364 or any(b <= a for a, b in zip(times, times[1:])):
+                raise ValueError(f"invalid truss history in {path}")
+        if (count is not None and n != count) or not all(map(math.isfinite, samples)):
             raise ValueError(f"unexpected data in {path}")
         if sys.byteorder != "little":
             samples.byteswap()
@@ -97,23 +109,26 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=Path("physis-gallery.html"))
     parser.add_argument("--samples", type=Path, help="reuse CSV files from these exact runs")
     views = parser.add_mutually_exclusive_group()
+    views.add_argument("--engineering", action="store_true", help="play truss failure, flooding and a gas pressure wave")
     views.add_argument("--realism", action="store_true", help="play rotating crosses, warm rain and reacting gas")
     views.add_argument("--fields", action="store_true", help="play heat exchange, current, snow, sound and diffraction")
     views.add_argument("--extended", action="store_true", help="add moving prisms, 3D weather and combustion")
     parser.add_argument("--gpu-wave", action="store_true", help="run the electromagnetic wave on a GPU backend")
     args = parser.parse_args()
-    if args.gpu_wave and (args.samples or args.realism or args.fields):
+    if args.gpu_wave and (args.samples or args.realism or args.fields or args.engineering):
         parser.error("--gpu-wave requires a fresh run that includes the wave")
     with tempfile.TemporaryDirectory() as temp:
         measurements = pack(args.samples or Path(temp), None if args.samples else args.binary,
-                            args.extended, args.gpu_wave, args.realism, args.fields)
+                            args.extended, args.gpu_wave, args.realism, args.fields, args.engineering)
     template = (HERE / "gallery.html.in").read_text(encoding="utf-8")
     backend = "GPU wave, CPU for other models" if args.gpu_wave else "CPU simulations"
     if args.samples:
         backend = "Saved samples"
     template = template.replace("/*BACKEND*/", backend)
-    if args.realism or args.fields:
+    if args.realism or args.fields or args.engineering:
         title = "Heat, snow and waves" if args.fields else "Spinning solids, clouds and combustion"
+        if args.engineering:
+            title = "Structures and flow"
         template = template.replace("Eight experiments", title)
         template = template.replace("The mesh, ray and voltage views explore static results.", "")
     with args.output.open("x", encoding="utf-8") as out:

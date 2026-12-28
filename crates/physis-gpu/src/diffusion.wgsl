@@ -5,6 +5,7 @@ struct Params {
     periodic: u32,
     one: f32,
     cells: u32,
+    mask_offset: u32,
     // Three vectors per field (high and low diffusion and source parts,
     // then reaction range), followed by sparse reaction entries.
     rows: array<vec4<u32>>,
@@ -14,6 +15,13 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> output: array<Ds>;
 
 fn euler(i:u32) -> Ds {
+    var faces = 63u;
+    if p.mask_offset != 0u {
+        let cell = i % p.cells;
+        let words = p.rows[p.mask_offset + cell / 16u];
+        faces = (words[(cell / 4u) % 4u] >> (8u * (cell % 4u))) & 255u;
+        if faces == 0u { return Ds(0.0, 0.0); }
+    }
     let center=field[i];
     let base=3u*(i/p.cells);
     let hi=bitcast<vec4<f32>>(p.rows[base]);
@@ -35,6 +43,9 @@ fn euler(i:u32) -> Ds {
             var r=i;
             if j>0u {l-=stride;} else if p.periodic!=0u {l+=(n-1u)*stride;}
             if j+1u<n {r+=stride;} else if p.periodic!=0u {r-=(n-1u)*stride;}
+            // Closed faces mirror the centre, giving zero normal flux.
+            if (faces & (1u << (2u * axis))) == 0u { l=i; }
+            if (faces & (2u << (2u * axis))) == 0u { r=i; }
             let jump=ds_add(ds_sub(field[l],center,p.one),ds_sub(field[r],center,p.one),p.one);
             change=ds_add(change,ds_mul(jump,Ds(hi[axis],lo[axis])),p.one);
             stride*=n;

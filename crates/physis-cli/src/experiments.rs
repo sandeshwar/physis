@@ -11,7 +11,9 @@ use std::path::PathBuf;
 mod electrothermal;
 mod exchange;
 mod fields;
+mod flood;
 mod mechanics;
+mod truss;
 mod waves;
 
 #[derive(Debug, Args)]
@@ -48,6 +50,10 @@ enum Model {
     Collide(Box<mechanics::ContactOptions>),
     /// Drop liquid into a tank using 3D free-surface particles
     Splash(mechanics::SplashOptions),
+    /// Release water into a basin with an optional island and moving shoreline
+    Flood(flood::Flood),
+    /// Integrate a pin-jointed structure with optional plasticity and damage
+    Truss(Box<truss::Options>),
     /// Expand a hot sphere of gas in a sealed 1 m cube
     Blast(Blast),
 }
@@ -85,6 +91,15 @@ struct Blast {
     /// Common species diffusivity in m²/s. Requires a reaction
     #[arg(long, default_value_t = 0.)]
     species_diffusion: f64,
+    /// Kinematic molecular viscosity in m²/s
+    #[arg(long, default_value_t = 0.)]
+    viscosity: f64,
+    /// Smagorinsky subgrid coefficient (0 disables turbulent viscosity)
+    #[arg(long, default_value_t = 0.)]
+    smagorinsky: f64,
+    /// Use limited linear MUSCL-Hancock reconstruction for pressure waves
+    #[arg(long)]
+    muscl: bool,
     /// Separate fuel and oxidizer on opposite sides of the midplane
     #[arg(long, requires = "finite_rate")]
     separated: bool,
@@ -286,6 +301,8 @@ impl Simulation {
             Model::Mesh(opt) => opt.run(out),
             Model::Collide(opt) => opt.run(out),
             Model::Splash(opt) => opt.run(out),
+            Model::Flood(opt) => opt.run(out),
+            Model::Truss(opt) => opt.run(out),
             Model::Blast(opt) => opt.run(out),
         }
     }
@@ -303,6 +320,9 @@ impl Blast {
             fuel,
             oxidizer,
             species_diffusion,
+            viscosity,
+            smagorinsky,
+            muscl,
             intermediate_time,
             separated,
             conductivity,
@@ -313,7 +333,10 @@ impl Blast {
         let law = FiniteRate::default();
         // Use the same sphere volume and initial energy in every mode so
         // switching off a reactant isolates the effect of chemistry.
-        let mut gas = Gas::averaged_blast(n, ratio)?;
+        let mut gas = Gas::averaged_blast(n, ratio)?.with_viscosity(viscosity, smagorinsky)?;
+        if muscl {
+            gas = gas.with_muscl()?;
+        }
         if finite_rate {
             let mixture = Species {
                 fuel: fuel.unwrap_or(0.4),

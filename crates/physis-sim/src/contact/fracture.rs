@@ -88,6 +88,9 @@ impl World {
         {
             return Err("cannot cut a body with an active distance link".into());
         }
+        if self.sliders.iter().any(|s| s.bodies.contains(&index)) {
+            return Err("cannot cut a body connected to a slider".into());
+        }
         let [a, b] = parent.fracture(normal, offset)?;
         self.bodies[index] = a;
         Ok([index, self.add(b)])

@@ -11,4 +11,6 @@ pub mod gas;
 pub mod geometry;
 pub mod liquid;
 pub mod optics;
+pub mod shallow;
+pub mod truss;
 pub mod weather;

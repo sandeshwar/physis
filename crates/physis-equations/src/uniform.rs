@@ -34,6 +34,8 @@ pub struct UniformComponent {
 /// Components share a timestep and both SSP-RK2 stage snapshots.
 #[derive(Clone, Debug)]
 pub struct UniformSystem {
+    /// Optional x-fastest cell mask shared by all components.
+    pub mask: Option<std::sync::Arc<[bool]>>,
     /// One row per evolving field, including vector components.
     pub components: Vec<UniformComponent>,
     /// Bound from the same comparison matrix as CPU execution.
@@ -94,6 +96,9 @@ fn affine(
 impl Program {
     /// Preserve the single-field contract for existing scalar-only callers.
     pub fn uniform_diffusion(&self) -> Result<UniformDiffusion, String> {
+        if self.mask.is_some() {
+            return Err("use uniform_system to retain the active region".into());
+        }
         let plan = self.uniform_system()?;
         let [row] = plan.components.as_slice() else {
             return Err("expected a single uniform diffusion equation".into());
@@ -155,6 +160,9 @@ impl Program {
                     }
                 }
             }
+            // Count the complete box even when a region masks some faces.
+            // This safe upper bound matches the device's CFL check and
+            // avoids a full mask traversal per component at compile time.
             let outflow = row
                 .rates
                 .iter()
@@ -194,6 +202,7 @@ impl Program {
             return Err("uniform diffusion timestep underflow".into());
         }
         Ok(UniformSystem {
+            mask: self.mask.clone(),
             components,
             outflow,
             step,

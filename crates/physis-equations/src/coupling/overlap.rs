@@ -11,6 +11,7 @@ pub struct OverlapExchange {
     left: Grid,
     right: Grid,
     axes: [Vec<Span>; 3],
+    masks: [Option<std::sync::Arc<[bool]>>; 2],
     count: usize,
     volume: f64,
     reduced_capacity: f64,
@@ -120,7 +121,8 @@ impl HeatExchange {
         {
             return Err("exchange geometry or heat capacity outside numerical range".into());
         }
-        Ok(OverlapExchange {
+        let mut plan = OverlapExchange {
+            masks: [left.mask.clone(), right.mask.clone()],
             law: *self,
             left: a.clone(),
             right: b.clone(),
@@ -130,7 +132,23 @@ impl HeatExchange {
             reduced_capacity,
             rate,
             cell_capacity,
-        })
+        };
+        if plan.masks.iter().any(Option::is_some) {
+            let (mut count, mut volume, mut correction) = (0, 0., 0.);
+            plan.visit(|_, _, measure| {
+                count += 1;
+                let delta = measure - correction;
+                let sum = volume + delta;
+                correction = (sum - volume) - delta;
+                volume = sum;
+            });
+            if count == 0 {
+                return Err("no overlap between active regions".into());
+            }
+            plan.count = count;
+            plan.volume = volume;
+        }
+        Ok(plan)
     }
 }
 
@@ -201,6 +219,27 @@ impl OverlapExchange {
         self.count
     }
 
+    fn visit(&self, mut action: impl FnMut(usize, usize, f64)) {
+        let [nx, ny, _] = self.left.shape;
+        let [mx, my, _] = self.right.shape;
+        for k in &self.axes[2] {
+            for j in &self.axes[1] {
+                let l = (k.left * ny + j.left) * nx;
+                let r = (k.right * my + j.right) * mx;
+                let c = k.width * j.width;
+                for i in &self.axes[0] {
+                    let (u, v) = (l + i.left, r + i.right);
+                    if self.masks[0].as_ref().is_some_and(|m| !m[u])
+                        || self.masks[1].as_ref().is_some_and(|m| !m[v])
+                    {
+                        continue;
+                    }
+                    action(u, v, c * i.width);
+                }
+            }
+        }
+    }
+
     fn mix(
         &self,
         x: &mut [f64],
@@ -215,8 +254,6 @@ impl OverlapExchange {
         if !z.is_normal() {
             return Err("exchange interval outside numerical range".into());
         }
-        let [nx, ny, _] = self.left.shape;
-        let [mx, my, _] = self.right.shape;
         a.reset(x);
         b.reset(y);
         let (mut total, mut correction) = (0., 0.);
@@ -235,24 +272,15 @@ impl OverlapExchange {
                         "stiff overlap exceeded 16384 sweeps, reduce the exchange interval".into(),
                     );
                 }
-                for k in &self.axes[2] {
-                    for j in &self.axes[1] {
-                        let l = (k.left * ny + j.left) * nx;
-                        let r = (k.right * my + j.right) * mx;
-                        let c = k.width * j.width;
-                        for i in &self.axes[0] {
-                            let (u, v) = (l + i.left, r + i.right);
-                            let q =
-                                (a.temp[u] - b.temp[v]) * (self.reduced_capacity * (c * i.width));
-                            a.heat[u] -= q;
-                            b.heat[v] += q;
-                            let increment = weight * q - correction;
-                            let sum = total + increment;
-                            correction = (sum - total) - increment;
-                            total = sum;
-                        }
-                    }
-                }
+                self.visit(|u, v, measure| {
+                    let q = (a.temp[u] - b.temp[v]) * (self.reduced_capacity * measure);
+                    a.heat[u] -= q;
+                    b.heat[v] += q;
+                    let increment = weight * q - correction;
+                    let sum = total + increment;
+                    correction = (sum - total) - increment;
+                    total = sum;
+                });
                 let moved_a = a.update(x, weight)?;
                 let moved_b = b.update(y, weight)?;
                 if !total.is_finite() {
@@ -286,7 +314,10 @@ impl OverlapExchange {
         right_field: &str,
         end: f64,
     ) -> Result<f64, String> {
-        if !matches(&self.left, left.program.grid()) || !matches(&self.right, right.program.grid())
+        if !matches(&self.left, left.program.grid())
+            || !matches(&self.right, right.program.grid())
+            || self.masks[0] != left.program.mask
+            || self.masks[1] != right.program.mask
         {
             return Err("exchange plan was built for different grids".into());
         }

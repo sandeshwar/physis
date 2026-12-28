@@ -1,0 +1,9 @@
+experiment blast {
+    grid: 20,
+    ratio: 4,
+    muscl: true,
+    viscosity: 0.000015<m²/s>,
+    smagorinsky: 0.16,
+    duration: 0.4<ms>,
+    frames: 12
+}

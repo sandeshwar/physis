@@ -94,6 +94,9 @@ impl Options {
                     let grid = s.program().grid();
                     let [nx, ny, _] = grid.shape;
                     for (k, temp) in s.solution().values[field].iter().enumerate() {
+                        if s.program().active_mask().is_some_and(|m| !m[k]) {
+                            continue;
+                        }
                         let pos = |a: usize, i: usize| {
                             grid.origin[a] + (i as f64 + 0.5) * grid.spacing[a]
                         };
@@ -116,6 +119,11 @@ impl Options {
                     .zip(&b.solution().values[j])
                     .enumerate()
                 {
+                    if left.active_mask().is_some_and(|m| !m[k])
+                        || right.active_mask().is_some_and(|m| !m[k])
+                    {
+                        continue;
+                    }
                     let z = if grid.dim == 2 {
                         0.
                     } else {
@@ -129,8 +137,10 @@ impl Options {
                 }
             }
         }
-        let mean =
-            |v: &[f64]| physis_discir::KahanSum::sum_of(v.iter().map(|x| x / v.len() as f64));
+        let mean = |s: &Evolution<'_>, field: usize| {
+            let count = s.program().active_cells() as f64;
+            physis_discir::KahanSum::sum_of(s.solution().values[field].iter().map(|x| x / count))
+        };
         let mapping = overlap.map_or_else(String::new, |map| {
             let unit = if grid.dim == 2 { "m²" } else { "m³" };
             format!(
@@ -143,8 +153,8 @@ impl Options {
             "exchange | {} coupling intervals | {:.8e} s\nleft mean {:.9} K | right mean {:.9} K | net heat left to right {:.9e} {unit}{mapping}",
             self.frames,
             self.duration,
-            mean(&a.solution().values[i]),
-            mean(&b.solution().values[j]),
+            mean(&a, i),
+            mean(&b, j),
             transfer.value()
         ))
     }

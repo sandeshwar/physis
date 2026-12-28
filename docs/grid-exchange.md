@@ -3,7 +3,12 @@
 Two pieces of material can use different grid spacings. For example, a
 thin heater might need small cells to resolve a hot spot while a larger
 layer beneath it changes more slowly. The two equation programs can keep
-their own grids and time steps. Heat flows only where their boxes overlap.
+their own grids and time steps. Heat flows only where active cells overlap.
+Either domain can use a static [region](equations.md#irregular-domains).
+The overlap plan counts intersections between active cells and rejects
+empty intersections. Each mean uses that side's active cells. With
+`--overlap`, CSV output lists the active cells of each domain. For matching
+grids without that flag the CSV lists pairs active on both sides.
 
 ## Run a comparison
 

@@ -1,0 +1,20 @@
+domain Plate : Volume2D<m> [box: (0..1, 0..1), region: ring]
+
+function radius2(x0: Scalar<m>, x1: Scalar<m>) = (x0 - 0.5<m>)^2 + (x1 - 0.5<m>)^2
+
+field ring : Scalar<m²> @Cell over Plate = min(0.16<m²> - radius2(x[0], x[1]), radius2(x[0], x[1]) - 0.04<m²>)
+
+field a : Scalar<1> @Cell over Plate = 1 + 0.2 * sin(6.283185307179586 * x[0] / 1<m>)
+
+field b : Scalar<1> @Cell over Plate = 0
+
+law Convert() over Plate {
+    let rate = a * a / 0.001<s>
+    ∂a/∂t == ∇ · (0.01<m²/s> * ∇a) - rate
+    ∂b/∂t == ∇ · (0.01<m²/s> * ∇b) + rate
+}
+
+solve React for 0.1<s> {
+    integrator : newton
+    max_dt : 1<ms>
+}

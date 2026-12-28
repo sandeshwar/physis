@@ -25,7 +25,22 @@ embedded replay, run `python3 examples/simulation/studio.py --offline studio.htm
 After editing offline, save the scene, run
 `physis run scene.phys --csv motion.csv` and load the matching CSV.
 The local Python server only accepts numeric settings for these two
-shapes. Use a module for meshes and links.
+shapes and their distance links. Use a module for meshes. The
+[studio guide](studio.md) covers breakable rods, example scenes and
+performance telemetry.
+
+## Explore structural failure and fluid flow
+
+```sh
+python3 examples/simulation/gallery.py --engineering --output engineering.html
+```
+
+Open the generated file offline. The bridge view colours bars according
+to tension or compression and shows the instant each bar fails. The
+shallow-water view tracks a wave crossing a dry basin. The gas view shows
+pressure and velocity through a slice of a three-dimensional box. These
+views use the fixed sample modules. See [truss inputs](truss.md) and
+[flow settings](fluids.md) for custom simulations.
 
 ## Couple heat and electricity
 

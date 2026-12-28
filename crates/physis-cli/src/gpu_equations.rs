@@ -33,8 +33,14 @@ pub(crate) fn execute(
             reactions: &row.reactions,
         })
         .collect::<Vec<_>>();
-    let mut solver = DiffusionStepper::new_many(device, grid.shape, grid.periodic, &inputs)
-        .map_err(|e| e.to_string())?;
+    let mut solver = DiffusionStepper::new_many_with_mask(
+        device,
+        grid.shape,
+        grid.periodic,
+        &inputs,
+        plan.mask.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut pending = 0;
     let mut clock_error = 0.;
     while result.time < duration && result.steps < limit {

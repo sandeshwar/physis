@@ -743,6 +743,12 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
     }
     for item in items {
         match item {
+            Item::Domain(d) if d.attributes.iter().any(|a| a.name == "region") => {
+                return Err(LowerError::new(
+                    &d.name,
+                    "the region attribute requires a scalar equation system",
+                ));
+            }
             Item::Domain(d) if d.attributes.iter().any(|a| a.name == "boundary") => {
                 return Err(LowerError::new(
                     &d.name,

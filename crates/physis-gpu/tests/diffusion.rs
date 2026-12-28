@@ -105,3 +105,108 @@ fn component_bank_validates_rows_and_keeps_coupling_synchronous() {
         assert!(field.iter().all(|v| (v - expected).abs() < tolerance));
     }
 }
+
+#[test]
+fn resident_region_preserves_holes_periodic_seams_and_forcing_across_batches() {
+    use physis_gpu::DiffusionRow;
+    let d = match Device::new() {
+        Ok(d) => d,
+        Err(GpuError::NoAdapter(_)) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let shape = [5, 7, 3];
+    let n = shape.iter().product::<usize>();
+    let mask = (0..n)
+        .map(|i| i % 4 != 2 && i % 17 != 1)
+        .collect::<Vec<_>>();
+    let hot = (0..n)
+        .map(|i| {
+            if mask[i] {
+                (i as f64 * 0.23).sin()
+            } else {
+                1e100
+            }
+        })
+        .collect::<Vec<_>>();
+    let cold = vec![0.; n];
+    let fields = [(&hot[..], 1.), (&cold[..], 1.)];
+    for invalid in [&mask[..n - 1], &vec![false; n]] {
+        assert!(
+            DiffusionStepper::new_many_with_mask(&d, shape, true, &fields, Some(invalid)).is_err()
+        );
+    }
+    let rows = [
+        DiffusionRow {
+            rates: [0.1, 0.2, 0.3],
+            source: 0.07,
+            reactions: &[(0, -0.25), (1, 0.25)],
+        },
+        DiffusionRow {
+            rates: [0.2, 0.12, 0.18],
+            source: 0.,
+            reactions: &[(0, 0.25), (1, -0.25)],
+        },
+    ];
+    for periodic in [false, true] {
+        let mut solver =
+            DiffusionStepper::new_many_with_mask(&d, shape, periodic, &fields, Some(&mask))
+                .unwrap();
+        let mut reference = [hot.clone(), cold.clone()];
+        for (x, &on) in reference[0].iter_mut().zip(&mask) {
+            if !on {
+                *x = 0.;
+            }
+        }
+        let stage = |old: &[Vec<f64>; 2], dt: f64| {
+            let mut out = old.clone();
+            for (i, &on) in mask.iter().enumerate() {
+                if !on {
+                    continue;
+                }
+                for c in 0..2 {
+                    let mut rate = rows[c].source + 0.25 * (old[1 - c][i] - old[c][i]);
+                    let mut stride = 1;
+                    for (axis, width) in shape.into_iter().enumerate() {
+                        let coord = i / stride % width;
+                        for dir in [-1, 1] {
+                            let other = coord as isize + dir;
+                            if !periodic && !(0..width as isize).contains(&other) {
+                                continue;
+                            }
+                            let j = i - coord * stride
+                                + other.rem_euclid(width as isize) as usize * stride;
+                            if mask[j] {
+                                rate += rows[c].rates[axis] * (old[c][j] - old[c][i]);
+                            }
+                        }
+                        stride *= width;
+                    }
+                    out[c][i] += dt * rate;
+                }
+            }
+            out
+        };
+        for (steps, dt) in [(129, 0.1), (2, 0.03)] {
+            solver.advance_many(&rows, dt, steps).unwrap();
+            for _ in 0..steps {
+                let predicted = stage(&reference, dt);
+                let twice = stage(&predicted, dt);
+                for (x, y) in reference.iter_mut().flatten().zip(twice.iter().flatten()) {
+                    *x = 0.5 * (*x + y);
+                }
+            }
+            let actual = solver.read_many().unwrap();
+            for (i, (&x, &y)) in actual
+                .iter()
+                .flatten()
+                .zip(reference.iter().flatten())
+                .enumerate()
+            {
+                assert!((x - y).abs() < 1e-9, "field index {i}: {x} vs {y}");
+                if !mask[i % n] {
+                    assert_eq!(x, 0.);
+                }
+            }
+        }
+    }
+}

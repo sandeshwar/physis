@@ -18,6 +18,8 @@ mod export;
 mod gpu;
 mod gpu_equations;
 mod lower;
+mod profile;
+mod region;
 mod simulate;
 mod upscale;
 
@@ -28,6 +30,9 @@ mod upscale;
     about = "Compiler and runtime for the Physis language"
 )]
 struct Cli {
+    /// Write timing and available process resource measurements to stderr as JSON
+    #[arg(long, global = true)]
+    profile_run: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -51,6 +56,9 @@ enum Command {
         /// Override the number of cells along each axis
         #[arg(long)]
         grid: Option<usize>,
+        /// Restrict a 3D equation system to a closed OBJ or STL solid in metres
+        #[arg(long, value_name = "PATH")]
+        region_mesh: Option<PathBuf>,
     },
     /// Reformat a Physis module
     Fmt {
@@ -77,6 +85,9 @@ enum Command {
         /// overriding the grid chosen from the adaptive range
         #[arg(long)]
         grid: Option<usize>,
+        /// Restrict a 3D equation system to a closed OBJ or STL solid in metres
+        #[arg(long, value_name = "PATH")]
+        region_mesh: Option<PathBuf>,
         /// Decompose the 2D or 3D conduction thermal grid into bricks and step
         /// it with the tiled schedule (two counts for 2D, three for 3D)
         #[arg(long, num_args = 2..=3, value_names = ["BX", "BY", "BZ"], conflicts_with = "amr")]
@@ -145,10 +156,15 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let _profile = cli.profile_run.then(profile::Profile::start);
     let status = match &cli.command {
         Command::Simulate(simulation) => simulation.run(),
         Command::Check { file, json } => check(file, *json),
-        Command::Compile { file, grid } => compile(file, *grid),
+        Command::Compile {
+            file,
+            grid,
+            region_mesh,
+        } => compile(file, *grid, region_mesh.as_deref()),
         Command::Fmt { file, check } => fmt(file, *check),
         Command::Run {
             file,
@@ -156,6 +172,7 @@ fn main() -> ExitCode {
             json,
             backend,
             grid,
+            region_mesh,
             tiles,
             amr,
             amr_max_level,
@@ -199,6 +216,7 @@ fn main() -> ExitCode {
                     field: field.as_deref(),
                     csv: csv.clone(),
                     grid: *grid,
+                    region_mesh: region_mesh.as_deref(),
                     tiles: tiles.clone(),
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
                     upscale: *upscale,
@@ -239,6 +257,7 @@ struct RunOptions<'a> {
     json: bool,
     backend: BackendRequest,
     grid: Option<usize>,
+    region_mesh: Option<&'a Path>,
     tiles: Option<Vec<usize>>,
     amr_max_level: Option<u8>,
     upscale: Option<usize>,
@@ -255,7 +274,12 @@ enum Program {
     Solver(Box<lower::Config>),
 }
 
-fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<Program, u8> {
+fn checked_config(
+    path: &Path,
+    grid: Option<usize>,
+    mpm: bool,
+    region_mesh: Option<&Path>,
+) -> Result<Program, u8> {
     let source = read_source(path)?;
     let items = match parse(&source) {
         Ok(items) => items,
@@ -288,6 +312,10 @@ fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<Program
     }
 
     if let [physis_syntax::Item::Experiment(model)] = items.as_slice() {
+        if region_mesh.is_some() {
+            eprintln!("error: --region-mesh requires a compiled 3D equation system");
+            return Err(2);
+        }
         let mut plan = physis_physir::check::experiment::compile(model).map_err(|_| 1u8)?;
         if let Some(n) = grid {
             plan.override_count("grid", n).map_err(|e| {
@@ -297,21 +325,26 @@ fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<Program
         }
         return Ok(Program::Experiment(plan));
     }
-    lower::lower_with_grid(&items, grid)
-        .map(|config| Program::Solver(Box::new(config)))
-        .map_err(|error| {
-            if let Some(span) = error.span {
-                let (line, col) = line_column(&source, span.start);
-                eprintln!("{}:{line}:{col}: error: {error}", path.display());
-            } else {
-                eprintln!("error: {error}");
-            }
-            2
-        })
+    let mut config = lower::lower_with_grid(&items, grid).map_err(|error| {
+        if let Some(span) = error.span {
+            let (line, col) = line_column(&source, span.start);
+            eprintln!("{}:{line}:{col}: error: {error}", path.display());
+        } else {
+            eprintln!("error: {error}");
+        }
+        2u8
+    })?;
+    if let Some(mesh) = region_mesh {
+        config = region::restrict(config, mesh).map_err(|e| {
+            eprintln!("error: --region-mesh {}: {e}", mesh.display());
+            2u8
+        })?;
+    }
+    Ok(Program::Solver(Box::new(config)))
 }
 
-fn compile(path: &Path, grid: Option<usize>) -> u8 {
-    let config = match checked_config(path, grid, false) {
+fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>) -> u8 {
+    let config = match checked_config(path, grid, false, region_mesh) {
         Ok(Program::Experiment(plan)) => {
             print!("{plan}");
             return 0;
@@ -332,7 +365,7 @@ fn compile(path: &Path, grid: Option<usize>) -> u8 {
 }
 
 fn run(path: &Path, options: RunOptions<'_>) -> u8 {
-    let mut config = match checked_config(path, options.grid, options.mpm) {
+    let mut config = match checked_config(path, options.grid, options.mpm, options.region_mesh) {
         Ok(Program::Experiment(plan)) => return experiments::run_module(path, plan, options),
         Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
@@ -348,6 +381,7 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
         json,
         backend,
         grid: _,
+        region_mesh: _,
         tiles,
         amr_max_level,
         upscale,

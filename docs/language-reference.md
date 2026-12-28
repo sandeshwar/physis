@@ -648,7 +648,10 @@ checks the known attributes: `box` needs one increasing length range per axis
 in the domain's coordinate unit, `adaptive` needs a positive, increasing length
 range, and `inflow` needs a positive velocity. The equation solver accepts
 `boundary: periodic` or `boundary: no_flux` (the default) and requires a single
-`Volume2D` or `Volume3D` box. Its `adaptive` range is optional. Each specialized
+`Volume2D` or `Volume3D` box. The optional [region](equations.md#irregular-domains)
+attribute names a prescribed scalar field. Positive values at cell centres
+select active cells with zero flux across the resulting internal walls.
+Its `adaptive` range is optional. Each specialized
 solver validates the domain attributes it can implement.
 
 ### `material`
@@ -1253,7 +1256,10 @@ with adaptive stepping. These require positive durations. Equation
 models can choose `diffusion_scheme: limited_fourth_order` for constant
 self-diffusion or keep the default `second_order` scheme.
 The [time integrator](equations.md#choosing-a-time-integrator) accepts
-`integrator: explicit` (default), `integrator: imex` or `integrator: auto`.
+`integrator: explicit` (default), `integrator: imex`, `integrator: newton`
+or `integrator: auto`. Newton adds an implicit solve of the coupled local
+source terms to the split diffusion scheme. Automatic selection chooses
+between explicit stepping and IMEX.
 Implicit self-diffusion requires the second-order spatial scheme. The checker
 rejects unknown timestep methods. Specialized runs accept a horizon and
 `timestep: local_cfl(max_courant: …)`, report `refine`, `sleep` and `target` as

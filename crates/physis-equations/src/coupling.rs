@@ -191,7 +191,12 @@ impl HeatExchange {
         let mut total = 0.;
         let mut error = 0.;
         let mut exchange = |x: &mut Solution, y: &mut Solution| -> Result<(), String> {
-            for (l, r) in x.values[i].iter_mut().zip(&mut y.values[j]) {
+            for (cell, (l, r)) in x.values[i].iter_mut().zip(&mut y.values[j]).enumerate() {
+                if left.program.active_mask().is_some_and(|m| !m[cell])
+                    || right.program.active_mask().is_some_and(|m| !m[cell])
+                {
+                    continue;
+                }
                 let q = factor * (*l - *r);
                 *l -= q / cl;
                 *r += q / cr;

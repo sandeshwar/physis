@@ -59,6 +59,7 @@ pub mod grid;
 pub mod grid3d;
 pub mod kahan;
 pub mod material;
+pub mod parallel;
 pub mod taylor_green;
 pub mod tiled;
 pub mod tiled3d;

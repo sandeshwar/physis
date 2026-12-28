@@ -67,16 +67,20 @@ pub(crate) fn summarize(
 ) -> Result<Outcome, String> {
     let volume = config.program.grid().spacing.iter().product::<f64>();
     let mut summaries = Vec::new();
+    let active = config.program.active_cells();
     for (values, &initial_integral) in result.values.iter().zip(&result.initial_integrals) {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut total = KahanSum::new();
         let mut mean = KahanSum::new();
-        for &v in values {
+        for (i, &v) in values.iter().enumerate() {
+            if config.program.active_mask().is_some_and(|m| !m[i]) {
+                continue;
+            }
             min = min.min(v);
             max = max.max(v);
             total.add(v * volume);
-            mean.add(v / values.len() as f64);
+            mean.add(v / active as f64);
         }
         let integral = total.value();
         let mean = mean.value();
@@ -135,6 +139,9 @@ pub(super) fn report(
             .collect::<Vec<_>>()
             .join(" x ")
     )?;
+    if p.active_mask().is_some() {
+        writeln!(f, "active cells: {}", p.active_cells())?;
+    }
     writeln!(f, "steps: {}", outcome.steps)?;
     writeln!(f, "simulated seconds: {}", outcome.simulated_seconds)?;
     writeln!(f, "max CFL: {}", outcome.max_courant)?;
@@ -171,6 +178,9 @@ pub(super) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome)
         json_string(&p.fields()[config.output].name)
     )
     .unwrap();
+    if p.active_mask().is_some() {
+        writeln!(out, "  \"active_cells\": {},", p.active_cells()).unwrap();
+    }
     out.push_str("  \"grid\": {");
     for (i, axis) in ["x", "y", "z"].into_iter().take(g.dim).enumerate() {
         if i > 0 {

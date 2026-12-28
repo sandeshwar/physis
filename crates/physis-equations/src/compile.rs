@@ -269,6 +269,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     }
     let mut program = Program {
         grid,
+        mask: None,
         fields,
         equations,
         duration: positive(&solve.horizon, "s", None)?,
@@ -278,6 +279,27 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         diffusion_scheme: DiffusionScheme::default(),
         integrator: crate::Integrator::default(),
     };
+    if let Some(region) = domain.attributes.iter().find(|a| a.name == "region") {
+        let span = region.value.span;
+        let ExprKind::Ident(name) = &region.value.kind else {
+            return Err(Error::new(
+                span,
+                "region requires a prescribed scalar field name",
+            ));
+        };
+        let field = program
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(i, f)| &f.name == name && !evolved.contains(i))
+            .ok_or_else(|| Error::new(span, "region requires a prescribed scalar field"))?
+            .1;
+        let mask = crate::runtime::sample_region(&program.grid, &field.initial)
+            .map_err(|e| Error::new(span, format!("region '{name}': {e}")))?;
+        program = program
+            .with_active_mask(mask)
+            .map_err(|e| Error::new(span, e))?;
+    }
     settings(solve, &mut program)?;
     Ok(program)
 }
@@ -356,7 +378,7 @@ fn grid(d: &Domain, cells: Option<usize>) -> Result<Grid, Error> {
         let v = &attr.value;
         unique(&mut seen, &attr.name, v.span)?;
         match attr.name.as_str() {
-            "box" => {}
+            "box" | "region" => {}
             "adaptive" => {
                 let ExprKind::Binary {
                     op: BinOp::Range,
@@ -429,11 +451,12 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
                 program.integrator = match &value.kind {
                     ExprKind::Ident(id) if id == "explicit" => crate::Integrator::Explicit,
                     ExprKind::Ident(id) if id == "imex" => crate::Integrator::Imex,
+                    ExprKind::Ident(id) if id == "newton" => crate::Integrator::Newton,
                     ExprKind::Ident(id) if id == "auto" => crate::Integrator::Auto,
                     _ => {
                         return Err(Error::new(
                             value.span,
-                            "expected explicit, imex or auto for integrator",
+                            "expected explicit, imex, newton or auto for integrator",
                         ));
                     }
                 };
@@ -491,12 +514,14 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
             }
         }
     }
-    if program.integrator == crate::Integrator::Imex
-        && program.diffusion_scheme == DiffusionScheme::LimitedFourthOrder
+    if matches!(
+        program.integrator,
+        crate::Integrator::Imex | crate::Integrator::Newton
+    ) && program.diffusion_scheme == DiffusionScheme::LimitedFourthOrder
     {
         return Err(Error::new(
             solve.span,
-            "imex requires second_order diffusion",
+            "imex or newton requires second_order diffusion",
         ));
     }
     if program.fixed_dt && seen.contains("max_dt") {
