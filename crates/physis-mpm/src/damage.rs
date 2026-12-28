@@ -876,6 +876,9 @@ mod tests {
             params,
             super::FractureConfig::new(1.0e-3),
         );
-        assert_eq!(body.scatter().err(), Some(FractureError::InvertedParticle(1)));
+        assert_eq!(
+            body.scatter().err(),
+            Some(FractureError::InvertedParticle(1))
+        );
     }
 }

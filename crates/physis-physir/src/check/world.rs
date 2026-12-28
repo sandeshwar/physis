@@ -434,7 +434,11 @@ pub(crate) fn value_references<'a>(
     names
 }
 
-fn collect_value_references(scope: &crate::calculus::Scope, expr: &Expr, names: &mut BTreeSet<String>) {
+fn collect_value_references(
+    scope: &crate::calculus::Scope,
+    expr: &Expr,
+    names: &mut BTreeSet<String>,
+) {
     match &expr.kind {
         ExprKind::Ident(name) => {
             names.insert(name.clone());

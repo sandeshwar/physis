@@ -84,8 +84,10 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     if let Err(found) = result {
                         let classified = classify_translation(&couple.name, found.clone());
                         let skip = opaque_flux
-                            && (matches!(classified.kind, DiagnosticKind::UndefinedReference { .. })
-                                || found.message.contains("unsupported function `flux`"));
+                            && (matches!(
+                                classified.kind,
+                                DiagnosticKind::UndefinedReference { .. }
+                            ) || found.message.contains("unsupported function `flux`"));
                         if !skip {
                             diagnostics.push(classified);
                         }

@@ -80,7 +80,11 @@ pub fn binomial(rng: &mut Rng, trials: u64, p: f64) -> u64 {
         return (sample.round().clamp(0.0, trials as f64)) as u64;
     }
     // Exact geometric skip sampling in O(min(np, n(1-p))) draws for rare events.
-    let (small_p, flip) = if p <= 0.5 { (p, false) } else { (1.0 - p, true) };
+    let (small_p, flip) = if p <= 0.5 {
+        (p, false)
+    } else {
+        (1.0 - p, true)
+    };
     let log_q = (-small_p).ln_1p();
     let mut pos = 0_u64;
     let mut count = 0_u64;

@@ -248,10 +248,9 @@ pub(crate) fn check_conservation(
             ));
         }
 
-        if balances
-            .iter()
-            .any(|balance| !balance.rates.is_empty() && balance.matching.is_empty() && balance.source)
-        {
+        if balances.iter().any(|balance| {
+            !balance.rates.is_empty() && balance.matching.is_empty() && balance.source
+        }) {
             diagnostics.push(error(
                 &law.name,
                 DiagnosticKind::ConservationSource {

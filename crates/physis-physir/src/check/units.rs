@@ -100,7 +100,10 @@ fn check_material(material: &Material, diagnostics: &mut Vec<CheckDiagnostic>) {
         for equation in &phase.constitutive {
             check_expr(
                 &material.name,
-                &format!("constitutive `{}` in phase `{}`", equation.target, phase.name),
+                &format!(
+                    "constitutive `{}` in phase `{}`",
+                    equation.target, phase.name
+                ),
                 &equation.value,
                 diagnostics,
             );

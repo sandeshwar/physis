@@ -1150,7 +1150,12 @@ pub(crate) fn check_assignment(
             ));
         }
     }
-    push_form_errors(declaration, &value_term, "assignment value", &mut diagnostics);
+    push_form_errors(
+        declaration,
+        &value_term,
+        "assignment value",
+        &mut diagnostics,
+    );
     diagnostics
 }
 

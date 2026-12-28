@@ -815,8 +815,7 @@ impl IncompressibleFlow3D {
                 ));
             }
         }
-        if (config.bounds.left == FlowBc3D::Periodic)
-            != (config.bounds.right == FlowBc3D::Periodic)
+        if (config.bounds.left == FlowBc3D::Periodic) != (config.bounds.right == FlowBc3D::Periodic)
             || (config.bounds.bottom == FlowBc3D::Periodic)
                 != (config.bounds.top == FlowBc3D::Periodic)
             || (config.bounds.back == FlowBc3D::Periodic)
@@ -4346,8 +4345,12 @@ mod review_fix_tests {
         let mut angular = [0.0; 3];
         angular[2] = 5.0;
         coupled.flow_mut().set_body_angular_velocity(angular);
-        coupled.flow_mut().set_velocity_fn(|x, y, _| [-(y - 0.05) * 2.0, (x - 0.05) * 2.0, 0.0]);
-        let step = coupled.step(&CflControl3D::default(), 1.0e-3, None).unwrap();
+        coupled
+            .flow_mut()
+            .set_velocity_fn(|x, y, _| [-(y - 0.05) * 2.0, (x - 0.05) * 2.0, 0.0]);
+        let step = coupled
+            .step(&CflControl3D::default(), 1.0e-3, None)
+            .unwrap();
         assert!(
             step.angular_scale > 1.0e-10,
             "expected non-trivial angular scale, got {}",
@@ -4470,11 +4473,17 @@ mod review_fix_tests {
     fn config_validation_and_relative_slip_and_angular_scale() {
         let grid = Grid3D::cube(1.0, 6).unwrap();
         assert!(matches!(
-            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_pressure_tolerance(0.0)),
+            IncompressibleFlow3D::new(
+                grid.clone(),
+                FlowConfig3D::new(0.1).with_pressure_tolerance(0.0)
+            ),
             Err(FlowError3D::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_brinkman(Brinkman3D::new(0.0))),
+            IncompressibleFlow3D::new(
+                grid.clone(),
+                FlowConfig3D::new(0.1).with_brinkman(Brinkman3D::new(0.0))
+            ),
             Err(FlowError3D::InvalidConfig(_))
         ));
         assert!(matches!(
@@ -4489,7 +4498,10 @@ mod review_fix_tests {
             Err(FlowError3D::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow3D::new(grid.clone(), FlowConfig3D::new(0.1).with_lid_velocity([f64::NAN, 0.0, 0.0])),
+            IncompressibleFlow3D::new(
+                grid.clone(),
+                FlowConfig3D::new(0.1).with_lid_velocity([f64::NAN, 0.0, 0.0])
+            ),
             Err(FlowError3D::InvalidConfig(_))
         ));
 
@@ -4499,7 +4511,9 @@ mod review_fix_tests {
             .with_bounds(FlowBounds3D::periodic());
         let mut flow = IncompressibleFlow3D::new(grid, config).unwrap();
         flow.set_velocity_fn(|_, _, _| [0.3, -0.2, 0.1]);
-        let step = flow.step(&CflControl3D::default(), 1.0e-3, None, Some(&body)).unwrap();
+        let step = flow
+            .step(&CflControl3D::default(), 1.0e-3, None, Some(&body))
+            .unwrap();
         assert!(step.slip_speed < 1.0e-12, "slip_speed {}", step.slip_speed);
 
         let body_step = Flow3DBodyStep {

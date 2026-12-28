@@ -296,14 +296,7 @@ fn single_cell_axis_gradients_return_zero() {
 
 #[test]
 fn cg_reports_actual_iteration_on_early_break() {
-    let (_, report) = physis_scale::linalg::cg(
-        1,
-        |_x, y| y[0] = -1.0,
-        &[1.0],
-        &[1.0],
-        1e-12,
-        10,
-    );
+    let (_, report) = physis_scale::linalg::cg(1, |_x, y| y[0] = -1.0, &[1.0], &[1.0], 1e-12, 10);
     assert!(!report.converged);
     assert_eq!(report.iterations, 1);
 }

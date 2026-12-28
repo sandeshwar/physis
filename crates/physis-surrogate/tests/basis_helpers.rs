@@ -92,7 +92,10 @@ fn non_finite_multipliers_are_zeroed() {
         fb3,
         fr3,
         [0.0, 0.0, 0.0],
-        &[Complex::new(f64::INFINITY, 0.0), Complex::new(1.0e200, 1.0e200)],
+        &[
+            Complex::new(f64::INFINITY, 0.0),
+            Complex::new(1.0e200, 1.0e200),
+        ],
     )
     .unwrap();
     assert_eq!(aop3.params()[0], Complex::ZERO);

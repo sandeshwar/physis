@@ -315,7 +315,10 @@ fn simplify_does_not_zero_collapse_nonzero_functions_or_invalid_divisions_and_po
         "law L over Tank { 0^(-1) == 0 }",
     ] {
         let term = scope.translate(&law_expr(source)).expect(source);
-        assert!(!simplify(&term).is_zero(), "{source} must not collapse to zero");
+        assert!(
+            !simplify(&term).is_zero(),
+            "{source} must not collapse to zero"
+        );
     }
     for source in [
         "law L over Tank { sin(0) == 0 }",
@@ -335,7 +338,9 @@ fn partial_spatial_derivatives_divide_by_length() {
     let scope = Scope::from_items(&[scalar_field("T", "K")]);
     for var in ["x", "y", "z"] {
         let term = scope
-            .translate(&law_expr(&format!("law L over Tank {{ ∂T/∂{var} == 0<K/m> }}")))
+            .translate(&law_expr(&format!(
+                "law L over Tank {{ ∂T/∂{var} == 0<K/m> }}"
+            )))
             .expect("spatial partial");
         assert_eq!(term.dimension(), dimension("K/m"), "∂T/∂{var}");
     }
@@ -362,7 +367,9 @@ function id_untyped(a) = a
         .expect("typed call");
     assert_eq!(typed.frame(), Some(Frame::Lagrangian));
     let untyped = scope
-        .translate(&law_expr("law L over Tank { id_untyped(Ball.T_s) == 0<K> }"))
+        .translate(&law_expr(
+            "law L over Tank { id_untyped(Ball.T_s) == 0<K> }",
+        ))
         .expect("untyped call");
     assert_eq!(untyped.frame(), Some(Frame::Lagrangian));
 }

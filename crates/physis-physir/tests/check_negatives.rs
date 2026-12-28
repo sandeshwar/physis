@@ -1547,9 +1547,7 @@ fn zero_identity_check_rejects_nonzero_functions_and_division_by_zero() {
         "1<K> / 0",
         "1<K> * 0^(-1)",
     ] {
-        let source = format!(
-            "domain Tank : Volume2D<m>\nlaw Bad over Tank {{ 0 == {expr} }}\n"
-        );
+        let source = format!("domain Tank : Volume2D<m>\nlaw Bad over Tank {{ 0 == {expr} }}\n");
         assert!(
             !diagnostics(&source).is_empty(),
             "{expr} must not pass dimensional check via identity_zero_matches"

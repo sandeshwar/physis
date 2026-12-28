@@ -288,15 +288,24 @@ fn momentum_equations_must_match_the_projection_solver() {
 #[test]
 fn energy_law_rejects_unexpected_equation_and_assign_but_keeps_phase_examples() {
     rejected(
-        &CONDUCTION.replace("m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)", "m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)\n    T == 300.0<K>"),
+        &CONDUCTION.replace(
+            "m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)",
+            "m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)\n    T == 300.0<K>",
+        ),
         "unsupported energy equation",
     );
     rejected(
-        &CONDUCTION.replace("m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)", "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.rho += 10.0<kg/m³>"),
+        &CONDUCTION.replace(
+            "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)",
+            "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.rho += 10.0<kg/m³>",
+        ),
         "unsupported energy equation",
     );
     rejected(
-        &CONDUCTION.replace("m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)", "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.k = 1.0<W/(m*K)>"),
+        &CONDUCTION.replace(
+            "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)",
+            "m.rho * m.cp * (DT_s/Dt) == ∇ · (m.k * ∇T_s)\n    m.k = 1.0<W/(m*K)>",
+        ),
         "unsupported energy equation",
     );
     for source in [
@@ -353,7 +362,10 @@ solve ChannelFlow for 30.0<s> {
         notes.contains("field `Extra` is not used by the open channel momentum solve"),
         "{notes}"
     );
-    assert!(notes.contains("constitutive `mu` in material `Water`"), "{notes}");
+    assert!(
+        notes.contains("constitutive `mu` in material `Water`"),
+        "{notes}"
+    );
 }
 
 #[test]

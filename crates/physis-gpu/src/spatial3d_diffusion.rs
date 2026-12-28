@@ -79,9 +79,9 @@ impl<'a> SpatialDiffusion3D<'a> {
                 "species count {species} is outside the u32 range"
             )));
         }
-        let neighbour_len = slots
-            .checked_mul(6)
-            .ok_or_else(|| GpuError::LimitExceeded("neighbour table length overflows".to_owned()))?;
+        let neighbour_len = slots.checked_mul(6).ok_or_else(|| {
+            GpuError::LimitExceeded("neighbour table length overflows".to_owned())
+        })?;
         if u32::try_from(neighbour_len).is_err() {
             return Err(GpuError::LimitExceeded(
                 "neighbour table length exceeds u32 indexing".to_owned(),
@@ -166,9 +166,9 @@ impl<'a> SpatialDiffusion3D<'a> {
         let counts_bytes = (slot_species as u64)
             .checked_mul(8)
             .ok_or_else(|| GpuError::LimitExceeded("counts buffer size overflows".to_owned()))?;
-        let faces_bytes = (faces as u64)
-            .checked_mul(8)
-            .ok_or_else(|| GpuError::LimitExceeded("edge residual buffer size overflows".to_owned()))?;
+        let faces_bytes = (faces as u64).checked_mul(8).ok_or_else(|| {
+            GpuError::LimitExceeded("edge residual buffer size overflows".to_owned())
+        })?;
         let neighbours_bytes = (neighbour_len as u64)
             .checked_mul(4)
             .ok_or_else(|| GpuError::LimitExceeded("neighbour buffer size overflows".to_owned()))?;

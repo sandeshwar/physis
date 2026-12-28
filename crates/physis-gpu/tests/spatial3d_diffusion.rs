@@ -227,7 +227,10 @@ fn multi_face_outflow_budget_preserves_total_molecules() {
     solver.step(dt).expect("step");
     let (next_counts, next_residuals) = solver.read_state().expect("readback");
     let total: u64 = next_counts.iter().sum();
-    assert_eq!(total, 1, "phantom molecules invented: counts={next_counts:?}");
+    assert_eq!(
+        total, 1,
+        "phantom molecules invented: counts={next_counts:?}"
+    );
     let residual_before: f64 = residuals.iter().map(|r| r.abs()).sum();
     let residual_after: f64 = next_residuals.iter().map(|r| r.abs()).sum();
     assert!(
@@ -241,15 +244,10 @@ fn rejects_out_of_range_neighbour_slot() {
     let Some((device, _guard)) = device_or_skip("rejects_out_of_range_neighbour_slot") else {
         return;
     };
-    let neighbours = vec![2, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT];
-    let result = SpatialDiffusion3D::new(
-        &device,
-        2,
-        1,
-        1.0,
-        &neighbours,
-        &[0, 0],
-        &[1.0],
-    );
+    let neighbours = vec![
+        2, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT, NO_SLOT,
+        NO_SLOT, NO_SLOT,
+    ];
+    let result = SpatialDiffusion3D::new(&device, 2, 1, 1.0, &neighbours, &[0, 0], &[1.0]);
     assert!(result.is_err(), "expected out-of-range neighbour rejection");
 }

@@ -3289,14 +3289,13 @@ fn run_surrogate_thermal3d(
     plan: &SurrogatePlan3D,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, SurrogateFailure> {
-    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default()).map_err(
-        |error| {
+    let setup =
+        standard3d_setup(plan.velocity, &AdvectionTrainConfig::default()).map_err(|error| {
             SurrogateFailure::Rejected(format!(
                 "surrogate `{}`: training failed: {error}",
                 plan.target
             ))
-        },
-    )?;
+        })?;
     run_surrogate_operator_3d(config, plan, setup.operator, &setup.solver, sink)
 }
 
@@ -3453,10 +3452,9 @@ fn run_surrogate_flow3d(
     plan: &SurrogatePlan3D,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, SurrogateFailure> {
-    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config))
-        .map_err(|error| {
-            SurrogateFailure::Rejected(format!("the flow solver could not be built: {error}"))
-        })?;
+    let mut flow = IncompressibleFlow3D::new(config.grid.clone(), flow_config_3d(config)).map_err(
+        |error| SurrogateFailure::Rejected(format!("the flow solver could not be built: {error}")),
+    )?;
     if let Some(amplitude) = plan.taylor_green {
         let vortex = TaylorGreen3D::new(amplitude);
         flow.set_velocity_fn(|x, y, z| vortex.velocity_at(x, y, z));
@@ -3487,14 +3485,13 @@ fn run_surrogate_flow3d(
             sink,
         );
     }
-    let setup = standard3d_setup(plan.velocity, &AdvectionTrainConfig::default()).map_err(
-        |error| {
+    let setup =
+        standard3d_setup(plan.velocity, &AdvectionTrainConfig::default()).map_err(|error| {
             SurrogateFailure::Rejected(format!(
                 "surrogate `{}`: training failed: {error}",
                 plan.target
             ))
-        },
-    )?;
+        })?;
     run_surrogate_flow3d_operator(
         config,
         plan,
@@ -9467,11 +9464,8 @@ mod surrogate_tests {
         )
         .unwrap();
         let sphere = physis_discir::Region::disk(&grid, [0.5, 0.35], 0.15);
-        let mut temperature = physis_discir::Scalar2D::constant(
-            grid.clone(),
-            physis_discir::Location::Cell,
-            293.15,
-        );
+        let mut temperature =
+            physis_discir::Scalar2D::constant(grid.clone(), physis_discir::Location::Cell, 293.15);
         for (i, j) in sphere.cells() {
             temperature.set_value(i, j, 600.0);
         }

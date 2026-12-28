@@ -228,9 +228,7 @@ fn coordinates_above_max_coord_are_rejected_without_aliasing() {
     let wrap = MAX_COORD + 1;
     assert_eq!(
         space.alloc(0, [wrap, 0, 0]),
-        Err(SpaceError3::TileOutOfRange {
-            tile: [wrap, 0, 0]
-        })
+        Err(SpaceError3::TileOutOfRange { tile: [wrap, 0, 0] })
     );
     assert_eq!(
         space.key_of(0, Cell3::new(i64::from(wrap) * 8, 0, 0)),

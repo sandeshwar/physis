@@ -539,8 +539,7 @@ impl IncompressibleFlow {
             }
         }
         if (config.bounds.left == FlowBc::Periodic) != (config.bounds.right == FlowBc::Periodic)
-            || (config.bounds.bottom == FlowBc::Periodic)
-                != (config.bounds.top == FlowBc::Periodic)
+            || (config.bounds.bottom == FlowBc::Periodic) != (config.bounds.top == FlowBc::Periodic)
         {
             return Err(FlowError::InvalidConfig(
                 "periodic boundaries must be paired on opposite sides",
@@ -1528,7 +1527,8 @@ mod review_fix_tests {
         rhs.set_bounds(Bounds::neumann());
         rhs.set_value(0, 0, 1.0);
         rhs.set_value(2, 2, -1.0);
-        let sol = pressure::solve_with_initial(&rhs, None, 1.0e-10, 100, Bounds::neumann(), Some(&body));
+        let sol =
+            pressure::solve_with_initial(&rhs, None, 1.0e-10, 100, Bounds::neumann(), Some(&body));
         assert!(sol.residual.is_finite());
         assert!(sol.residual > 1.0e-10);
         assert!(sol.pressure.value(0, 0).is_finite());
@@ -1543,38 +1543,64 @@ mod review_fix_tests {
         for (i, j) in grid.iter_cells() {
             let x = (i as f64 + 0.5) / 8.0;
             let y = (j as f64 + 0.5) / 8.0;
-            rhs.set_value(i, j, (std::f64::consts::PI * x).cos() * (std::f64::consts::PI * y).cos());
+            rhs.set_value(
+                i,
+                j,
+                (std::f64::consts::PI * x).cos() * (std::f64::consts::PI * y).cos(),
+            );
         }
         let sol = pressure::solve_with_initial(&rhs, None, 1.0e-12, 200, Bounds::neumann(), None);
         assert!(sol.residual <= 1.0e-12, "residual {}", sol.residual);
-        assert!(sol.iterations < 25, "expected fast IC(0) convergence, got {} iters", sol.iterations);
+        assert!(
+            sol.iterations < 25,
+            "expected fast IC(0) convergence, got {} iters",
+            sol.iterations
+        );
     }
 
     #[test]
     fn config_validation_rejects_bad_parameters() {
         let grid = Grid2D::square(1.0, 4).unwrap();
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_pressure_tolerance(0.0)),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_pressure_tolerance(0.0)
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_pressure_tolerance(f64::NAN)),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_pressure_tolerance(f64::NAN)
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_brinkman(Brinkman::new(-1.0))),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_brinkman(Brinkman::new(-1.0))
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_body_force([f64::INFINITY, 0.0])),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_body_force([f64::INFINITY, 0.0])
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_lid_velocity(f64::NAN)),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_lid_velocity(f64::NAN)
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
-            IncompressibleFlow::new(grid.clone(), FlowConfig::new(0.1).with_inflow_velocity(f64::NAN)),
+            IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(0.1).with_inflow_velocity(f64::NAN)
+            ),
             Err(FlowError::InvalidConfig(_))
         ));
         assert!(matches!(
@@ -1607,7 +1633,9 @@ mod review_fix_tests {
             .with_bounds(FlowBounds::periodic());
         let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
         flow.set_velocity_fn(|_, _| [0.3, -0.2]);
-        let step = flow.step(&CflControl::default(), 1.0e-3, None, Some(&body)).unwrap();
+        let step = flow
+            .step(&CflControl::default(), 1.0e-3, None, Some(&body))
+            .unwrap();
         assert!(step.slip_speed < 1.0e-12, "slip_speed {}", step.slip_speed);
 
         let bounds = FlowBounds {
@@ -1627,7 +1655,10 @@ mod review_fix_tests {
         u.set(2, 0, [1.5]);
         u.set(2, grid.ny() - 1, [2.5]);
         assert_eq!(momentum::u_at(&u, &grid, walls, 2, -1), -1.5);
-        assert_eq!(momentum::u_at(&u, &grid, walls, 2, grid.ny() as isize), -2.5);
+        assert_eq!(
+            momentum::u_at(&u, &grid, walls, 2, grid.ny() as isize),
+            -2.5
+        );
         v.set(2, 0, [9.0]);
         v.set(2, grid.ny(), [9.0]);
         momentum::enforce_projected_bounds(&mut u, &mut v, &grid, walls);
