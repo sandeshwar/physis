@@ -17,6 +17,8 @@
 //!   cell-centred tendency `-div(u ⊗ u)` is interpolated back to the faces it
 //!   drives, and the same limiter keeps the advected temperature inside the
 //!   range of the known field across the immersed-body jump.
+//!   Smooth periodic flows can instead use the centered staggered fluxes and
+//!   three-stage integration of [`IncompressibleFlow::step_periodic_centered`].
 //! - **Diffusion** is an explicit three-point stencil with the no-slip mirror
 //!   ghost in the transverse direction.
 //! - **Pressure** is a matrix-free preconditioned conjugate-gradient Poisson
@@ -56,6 +58,7 @@ mod balance;
 mod body;
 mod brinkman;
 mod buoyancy;
+mod centered;
 mod momentum;
 mod pressure;
 
@@ -295,6 +298,10 @@ pub enum FlowError {
     MissingTemperature,
     /// The solid body was built for a different grid.
     SolidGridMismatch,
+    /// Centered integration requires periodic bounds and no coupled sources.
+    UnsupportedCenteredFlow,
+    /// A velocity, pressure or time became non-finite.
+    NonFiniteState,
     /// The pressure solve did not reach the requested tolerance.
     PressureFailed {
         /// Iterations taken before giving up.
@@ -320,6 +327,11 @@ impl std::fmt::Display for FlowError {
                 )
             }
             FlowError::SolidGridMismatch => write!(f, "solid region belongs to another grid"),
+            FlowError::NonFiniteState => write!(f, "flow state became non-finite"),
+            FlowError::UnsupportedCenteredFlow => write!(
+                f,
+                "centered flow requires periodic boundaries, finite uniform forcing, and no buoyancy or Brinkman penalty"
+            ),
             FlowError::PressureFailed {
                 iterations,
                 residual,

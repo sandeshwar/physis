@@ -26,6 +26,9 @@ use crate::field::Scalar2D;
 use crate::grid::{Bc, Bounds, Region};
 use crate::kahan::KahanSum;
 
+mod periodic;
+pub(super) use periodic::solve_periodic;
+
 /// Iterations between exact-residual restarts of the conjugate-gradient loop.
 const RESTART_INTERVAL: usize = 256;
 

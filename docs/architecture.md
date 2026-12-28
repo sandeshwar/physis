@@ -372,6 +372,17 @@ the projected velocity retained a uniform divergence equal to the net flux
 imbalance. Buoyancy is `−β (T − T_ref) g`; the immersed body is a
 Brinkman drag over the `Region` mask.
 
+For a smooth 2D periodic flow, the Rust method
+`IncompressibleFlow::step_periodic_centered(&cfl, dt)` advances the face
+velocities with centered momentum fluxes, viscosity and a three-stage
+Runge–Kutta method. Every stage projects its velocity using the periodic
+five-point Laplacian. A real Fourier transform diagonalizes this operator.
+The solver checks the residual and can refine with conjugate gradients.
+The centered flux avoids artificial damping of resolved vortices but has
+no upwind limiter. This method requires `FlowBounds::periodic()` and
+supports uniform acceleration. Use `step` for walls, buoyancy or immersed
+bodies.
+
 `execute_flow` applies the operator split the report names: momentum
 prediction (advection, viscosity, buoyancy), Brinkman penalization, pressure
 projection, then energy advection–diffusion with the projected velocity. The
