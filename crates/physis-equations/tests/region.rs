@@ -112,6 +112,7 @@ solve HeatCase for 0.001<s> {max_dt: 0.001<s>}
         Integrator::Explicit,
         Integrator::Imex,
         Integrator::Newton,
+        Integrator::GlobalNewton,
         Integrator::Auto,
     ] {
         let p = model(text, 4).with_integrator(mode);
@@ -142,6 +143,7 @@ solve Example for 0.1<s> {{max_dt: 0.005<s>}}
             (Integrator::Explicit, DiffusionScheme::SecondOrder),
             (Integrator::Explicit, DiffusionScheme::LimitedFourthOrder),
             (Integrator::Imex, DiffusionScheme::SecondOrder),
+            (Integrator::GlobalNewton, DiffusionScheme::SecondOrder),
         ] {
             let s = run(
                 &p.clone()
@@ -183,7 +185,11 @@ solve Example for 0.3<s> {max_dt: 0.005<s>}
     let p = model(text, 4)
         .with_active_mask([true, true, false, true].repeat(4))
         .unwrap();
-    for mode in [Integrator::Explicit, Integrator::Newton] {
+    for mode in [
+        Integrator::Explicit,
+        Integrator::Newton,
+        Integrator::GlobalNewton,
+    ] {
         let s = run(&p.clone().with_integrator(mode), None, |_, _, _| Ok(())).unwrap();
         for row in s.values[0].chunks_exact(4) {
             assert!(row[0] < row[1]);

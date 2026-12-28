@@ -3,8 +3,11 @@
 
 use crate::{DiffusionScheme, Grid, Integrator, Program, Scalar, Solution, Term};
 
+mod global;
 mod implicit;
 mod newton;
+mod tetra;
+pub use tetra::{TetSolution, run_tetrahedral};
 
 #[derive(Clone, Copy)]
 struct State<'a> {
@@ -564,9 +567,22 @@ impl Faces {
     }
 }
 
+impl Integrator {
+    fn implicit_sources(self) -> bool {
+        matches!(self, Self::Newton | Self::GlobalNewton)
+    }
+
+    fn implicit_term(self, term: &Term, field: usize) -> bool {
+        match self {
+            Self::Newton | Self::Imex => implicit::self_diffusion(term, field),
+            Self::GlobalNewton => matches!(term, Term::Diffusion { .. }),
+            Self::Explicit | Self::Auto => false,
+        }
+    }
+}
+
 struct Operator {
-    imex: bool,
-    implicit_sources: bool,
+    integrator: Integrator,
     rows: Vec<Rates>,
     faces: Faces,
     weights: Vec<f64>,
@@ -596,7 +612,7 @@ impl Operator {
             for (_, rate) in &mut row.sources {
                 *rate = 0.0;
             }
-            if self.implicit_sources {
+            if self.integrator.implicit_sources() {
                 rhs.fill(0.);
             } else if let Scalar::Const(x) = eq.source {
                 rhs.fill(x);
@@ -629,7 +645,7 @@ impl Operator {
                 }
             }
             for (term, rates) in eq.terms.iter().zip(&mut row.transport) {
-                if self.imex && implicit::self_diffusion(term, eq.field) {
+                if self.integrator.implicit_term(term, eq.field) {
                     continue;
                 }
                 for (i, (id, rate)) in rates.iter_mut().enumerate() {
@@ -777,27 +793,29 @@ pub(super) struct Workspace {
     second: Vec<Vec<f64>>,
     line: implicit::Line,
     newton: Option<newton::Solver>,
+    global: Option<Box<global::Solver>>,
     ceiling: f64,
 }
 impl Workspace {
     pub(super) fn new(program: &Program, result: &Solution) -> Self {
         let cells = program.grid.shape.iter().product();
         let (rows, time_resolution) = Rates::new(program);
-        let implicit_sources = result.integrator == Integrator::Newton;
-        let imex = result.integrator == Integrator::Imex || implicit_sources;
-        let newton = implicit_sources.then(|| newton::Solver::new(program));
+        let integrator = result.integrator;
+        let imex = integrator != Integrator::Explicit;
+        let newton = (integrator == Integrator::Newton).then(|| newton::Solver::new(program));
+        let global = (integrator == Integrator::GlobalNewton)
+            .then(|| Box::new(global::Solver::new(program)));
         let only_implicit = imex
             && program.equations.iter().all(|eq| {
-                (implicit_sources || eq.source == Scalar::Const(0.0))
+                (integrator.implicit_sources() || eq.source == Scalar::Const(0.0))
                     && eq
                         .terms
                         .iter()
-                        .all(|t| implicit::self_diffusion(t, eq.field))
+                        .all(|t| integrator.implicit_term(t, eq.field))
             });
         let line = implicit::Line::default();
         let operator = Operator {
-            imex,
-            implicit_sources,
+            integrator,
             rows,
             faces: Faces::new(if program.equations.iter().any(|e| !e.terms.is_empty()) {
                 cells
@@ -830,6 +848,7 @@ impl Workspace {
             second,
             line,
             newton,
+            global,
             ceiling,
         }
     }
@@ -853,10 +872,11 @@ where
         second,
         line,
         newton,
+        global,
         ceiling,
     } = work;
-    let imex = operator.imex;
-    let only_implicit = imex && first.is_empty();
+    let line_implicit = matches!(operator.integrator, Integrator::Imex | Integrator::Newton);
+    let only_implicit = first.is_empty();
     let limit = if program.fixed_dt {
         1.0
     } else {
@@ -927,7 +947,7 @@ where
                     *v = u + dt * (0.5 * da + 0.5 * db);
                 }
             }
-            if imex {
+            if line_implicit {
                 let state = State {
                     grid: &program.grid,
                     mask: program.active_mask(),
@@ -943,6 +963,13 @@ where
         }
         if let Some(solver) = newton {
             solver.advance(program, predicted, next_time, dt)?;
+        }
+        if let Some(solver) = global {
+            solver
+                .advance(program, &mut operator.faces, predicted, next_time, dt)
+                .map_err(|e| {
+                    format!("global Newton at t={next_time}: {e}; try a smaller timestep")
+                })?;
         }
         std::mem::swap(&mut result.values, predicted);
         result.max_courant = result.max_courant.max(courant);

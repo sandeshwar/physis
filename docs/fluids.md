@@ -81,3 +81,56 @@ The [water tests](../crates/physis-sim/tests/shallow.rs) compare a wetting
 front against Ritter's analytic dam-break solution before reflection,
 check a stationary sloping lake with dry cells and test diagonal flood
 symmetry and volume conservation.
+
+## Three-dimensional dam release
+
+```sh
+target/release/physis run examples/simulation/flood3d.phys --csv water3d.csv
+target/release/physis simulate flood --volume --grid 80 --island 0.5 --duration 1.1 --frames 11 --profile-run
+cargo test --release -p physis-sim -p physis-cli --test flood3d -- --nocapture
+```
+
+Set `volume: true` in a flood experiment to resolve vertical motion,
+overturning and separation. The [3D example](../examples/simulation/flood3d.phys)
+releases a 1 m reservoir around a Gaussian island. The 10 × 5 m tank has
+cubic cells with spacing `10 / grid` metres, requiring an even grid. Its
+closed ceiling lies at twice the larger starting water level rounded up
+to a cell boundary, with at least four cells in the vertical direction.
+The gate, water levels and terrain are sampled at cell centres. Choose
+a multiple of 10 for the example so the grid resolves the initial gate
+and reservoir exactly. Check that crest heights stay clear of the lid.
+The solver rejects more than 2,000,000 cells including a one-cell halo,
+more than 2,000,000 markers, and unresolved or empty reservoirs.
+
+The [3D solver](../crates/physis-sim/src/flood3d.rs) starts eight markers in
+each water cell at a density of 1,000 kg/m³. Trilinear interpolation
+transfers momentum onto a staggered velocity grid. After gravity, a
+matrix-free conjugate gradient solve removes divergence from occupied
+cells. Solid faces block flow and air faces have zero gauge pressure.
+Markers move with the projected velocity, with each displacement
+component limited by adaptive stepping to half a cell. Their velocity
+blend uses 95% FLIP (transfer the change in grid velocity) and 5% PIC
+(transfer grid velocity directly) for numerical damping.
+
+The CSV has one row per marker per frame with time, persistent marker
+number, x, y, z and all three velocity components in SI units. The CLI
+reports total marker mass and maximum absolute grid divergence after
+projection. Marker mass stays constant. The volume of cells touched by
+markers can change as water spreads into thin sheets. For custom
+reservoirs, barriers and velocity distributions, use
+`physis_sim::flood3d::Tank::from_fn`. The Rust API also exposes the pressure
+from the last projection before advection, in pascals. A completely
+water-filled compartment has pressure determined only up to a constant.
+
+The [reference checks](../crates/physis-sim/tests/flood3d.rs) include a
+stepped lake at rest, free fall, flow around a solid pier, and the exact
+instantaneous pressure field after opening a gate. For that last test,
+the mean absolute pressure error expressed as equivalent water height
+in the upper three quarters of the reservoir falls from 0.725 to 0.178
+to 0.044 mm at 8, 16 and 32 cells per metre. This measures the pressure
+solve at release. It does not quantify later wave height or impact load
+errors. The evolving interface has whole-cell resolution and advection
+is first order in time. Refine space and time for the quantity of
+interest. This single-phase model omits viscosity, air entrainment and
+surface tension. The particle `splash` solver includes optional surface
+forces and viscosity.

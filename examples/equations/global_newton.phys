@@ -1,0 +1,15 @@
+domain Sheet : Volume2D<m> [box: (0..1, 0..1)]
+
+field a : Scalar<1> @Cell over Sheet = 1 + 0.5 * cos(3.141592653589793 * x[0] / 1<m>)
+field b : Scalar<1> @Cell over Sheet = 0
+
+law Convert() over Sheet {
+    let rate = (a * a - b) / 0.005<s>
+    d/dt(a) == div((0.1<m²/s> * (1 + b)) * grad(a)) - rate
+    d/dt(b) == div(0.02<m²/s> * grad(b)) + rate
+}
+
+solve ConvertOnSheet for 0.1<s> {
+    integrator: global_newton
+    timestep: fixed(dt: 5<ms>)
+}

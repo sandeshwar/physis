@@ -21,6 +21,19 @@ cargo run -p physis-cli -- compile examples/equations/exchange_2d.phys --grid 32
 cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --json
 ```
 
+Try the [coastal environment and orbital replay](docs/environment.md).
+A single run samples weather, flight, earthquake response, trees, colliding
+boulders and marine life. The setup accepts local terrain elevations and
+recorded ground acceleration. The [global Newton solver](docs/equations.md)
+advances nonlinear reaction and diffusion together. For a boundary-fitted
+solid, the [tetrahedral heat solver](docs/solid.md) accepts Gmsh volumes
+and star-shaped OBJ or STL surfaces.
+
+```sh
+cargo run --release -p physis-cli -- environment --seconds 16 --profile-run
+cargo run --release -p physis-cli -- solid examples/equations/mesh_heat.phys examples/simulation/wedge.msh --refine 2
+```
+
 Run the [simulation experiments](docs/simulations.md) with
 `physis simulate` or save the settings in a standalone `.phys` file.
 Collide rotating concave OBJ or STL solids, [fracture a bar](docs/fracture.md),

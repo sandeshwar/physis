@@ -143,3 +143,38 @@ of overhead and measure again before choosing a worker count.
 All six configurations reported a maximum error of 9.42e−9 and zero
 measurable integral drift. Four threads were fastest here. Four processes
 were slower than two because process coordination has a cost.
+
+## Validating a deployment
+
+The optional multi-host check requires a trusted installation of
+`physis-diffusion` from the same build on each host's non-interactive PATH.
+Use two or more distinct SSH aliases for machines you administer. Confirm
+the aliases resolve to separate machines and their host keys are known.
+No connection is attempted unless you explicitly request this mode.
+
+```sh
+cargo build --release --locked -p physis-discir --bin physis-diffusion
+target/release/physis-diffusion --hosts compute-a,compute-b
+```
+
+The command requests batch-mode SSH, strict host key checks and no port
+forwarding. It advances 32 periodic Heun steps over a 257 × 257 domain
+and compares every cell with a serial reference. It fails on a worker
+error, a 120 s timeout, integral drift or maximum absolute difference
+above 1e−12. The measured time includes startup and exchange. Hostnames are
+operator-supplied. Distinct aliases alone cannot establish physical placement.
+Local tests use a replacement transport and exercise three worker processes.
+
+Use the following command on a machine with a GPU to check the 3D diffusion
+kernel against a known discrete Fourier mode over 128 steps.
+
+```sh
+cargo run --release --locked -p physis-gpu --example validate_device
+```
+
+By default the check rejects adapters other than discrete and integrated
+GPUs. Append `-- --allow-software` to permit a software or virtual device
+for functional testing. Output includes the reported device type, wall
+time including final readback, maximum error and mean drift. The acceptance
+limits are 1e−9 and 1e−10 respectively. The test exercises one kernel and
+does not establish performance for other models.

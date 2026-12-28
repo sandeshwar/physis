@@ -65,11 +65,16 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "mesh_velocity") => Vector(&["m/s"; 3]),
         ("collide", "mesh_orientation") => Vector(&["1"; 4]),
         ("collide", "mesh_tensor") => Vector(&["kg*m²"; 6]),
+        ("frame", "node") => Vector(&["m", "m", "m", "1", "1", "1", "1", "1", "1"]),
+        ("frame", "beam") => Vector(&["1", "1", "m²", "m⁴", "m⁴", "m⁴", "1", "1", "1"]),
+        ("frame", "load") => Vector(&["1", "N", "N", "N", "N*m", "N*m", "N*m"]),
+        ("frame", "shear") => Scalar("Pa"),
+        ("frame", "max_factor") => Scalar("1"),
         ("truss", "node") => Vector(&["m", "m", "m", "1", "1", "1", "kg"]),
         ("truss", "bar") => Vector(&["1", "1", "m²"]),
         ("truss", "pulse") => Vector(&["1", "N", "N", "N", "s", "s"]),
         ("truss", "density") => Scalar("kg/m³"),
-        ("truss", "young") => Scalar("Pa"),
+        ("truss" | "frame", "young") => Scalar("Pa"),
         ("truss", "gravity") => Scalar("m/s²"),
         ("truss", "plastic") => Vector(&["Pa", "Pa"]),
         ("truss", "softening") => Vector(&["1", "m"]),
@@ -77,6 +82,7 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("truss", "duration" | "max_dt") => Scalar("s"),
         ("truss", "frames") => Integer(1, 10000),
         ("flood", "grid") => Integer(8, 1024),
+        ("flood", "volume") => Boolean,
         ("flood", "upstream" | "downstream" | "island") => Scalar("m"),
         ("flood", "duration") => Scalar("s"),
         ("flood", "frames") => Integer(1, 10000),
@@ -227,8 +233,8 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                     Some("must be in 255..=310 K")
                 }
                 "conductivity" if model == "electrothermal" && x <= 0. => Some("must be positive"),
-                "density" | "young" | "max_dt" | "intermediate_time" | "scale"
-                | "left_capacity" | "right_capacity" | "speed" | "gap" | "duration"
+                "density" | "young" | "shear" | "max_factor" | "max_dt" | "intermediate_time"
+                | "scale" | "left_capacity" | "right_capacity" | "speed" | "gap" | "duration"
                 | "permittivity" | "ambient" | "temperature" | "capacity" | "length"
                     if x <= 0. =>
                 {
@@ -287,6 +293,25 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                     return Err("non-finite vector component".into());
                 }
                 values.push(value);
+            }
+            if model == "frame" {
+                let id = |v: f64| v >= 0. && v.fract() == 0.;
+                let v = &values;
+                let bad = match name {
+                    "node" => v[3..].iter().any(|&x| x != 0. && x != 1.),
+                    "beam" => {
+                        !id(v[0])
+                            || !id(v[1])
+                            || v[0] == v[1]
+                            || v[2..6].iter().any(|&x| x <= 0.)
+                            || v[6..].iter().all(|&x| x == 0.)
+                    }
+                    "load" => !id(v[0]),
+                    _ => false,
+                };
+                if bad {
+                    return Err(format!("invalid {name} values for frame"));
+                }
             }
             if model == "truss" {
                 let v = &values;
@@ -407,6 +432,24 @@ impl Plan {
             ] {
                 if count(name) == 0 {
                     return Err(format!("exchange requires {name}"));
+                }
+            }
+        }
+        if self.model == "frame" {
+            let n = count("node");
+            if n < 2 || count("beam") == 0 || count("load") == 0 {
+                return Err("frame requires at least two nodes, one beam and one load".into());
+            }
+            for (name, value) in &self.parameters {
+                if let Value::Tuple(ids) = value {
+                    let end = match name.as_str() {
+                        "beam" => 2,
+                        "load" => 1,
+                        _ => continue,
+                    };
+                    if ids[..end].iter().any(|&i| i >= n as f64) {
+                        return Err(format!("{name} refers to a node outside this frame"));
+                    }
                 }
             }
         }
@@ -609,6 +652,7 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
             | "splash"
             | "flood"
             | "truss"
+            | "frame"
             | "weather"
             | "blast"
             | "wave"
@@ -636,6 +680,7 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
             continue;
         };
         let repeatable = match model.as_str() {
+            "frame" => matches!(name, "node" | "beam" | "load"),
             "truss" => matches!(name, "node" | "bar" | "pulse"),
             "collide" => {
                 matches!(name, "box" | "sphere" | "mesh" | "link" | "slider")

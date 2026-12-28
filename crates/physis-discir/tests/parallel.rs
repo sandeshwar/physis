@@ -258,3 +258,68 @@ fn reject_banner_contaminating_a_remote_binary_stream() {
     let err = cfg.run(&state, 10, 1, backend).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData);
 }
+
+#[test]
+fn remote_verification_rejects_ambiguous_or_unsafe_destinations() {
+    for hosts in [
+        "",
+        "a",
+        "a,",
+        "A,a",
+        "a,-invalid",
+        "a,host name",
+        "a,b;date",
+        "a,user@host",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_physis-diffusion"))
+            .args(["--hosts", hosts])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("distinct trusted SSH"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn distributed_check_compares_to_serial_with_a_local_transport() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let dir = std::env::temp_dir().join(format!("physis-launch-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("ssh");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "-T" ] && shift
+while [ "$1" = "-o" ]; do shift 2; done
+case "$1" in
+  east|west|north) ;;
+  *) exit 3 ;;
+esac
+[ "$2" = "physis-diffusion" ] || exit 4
+shift 2
+exec "$WORKER" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = env!("CARGO_BIN_EXE_physis-diffusion");
+    let out = Command::new(worker)
+        .args(["--hosts", "east,west,north"])
+        .env("PATH", &dir)
+        .env("WORKER", worker)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = String::from_utf8(out.stdout).unwrap();
+    let values = csv.lines().nth(1).unwrap().split(',').collect::<Vec<_>>();
+    assert_eq!(values[..2], ["3", "32"]);
+    assert_eq!(values[3].parse::<f64>().unwrap(), 0.);
+}

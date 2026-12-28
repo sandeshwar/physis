@@ -12,6 +12,7 @@ mod electrothermal;
 mod exchange;
 mod fields;
 mod flood;
+mod frame;
 mod mechanics;
 mod truss;
 mod waves;
@@ -52,6 +53,8 @@ enum Model {
     Splash(mechanics::SplashOptions),
     /// Release water into a basin with an optional island and moving shoreline
     Flood(flood::Flood),
+    /// Solve 3D beam bending, twist and the first elastic buckling mode
+    Frame(frame::Options),
     /// Integrate a pin-jointed structure with optional plasticity and damage
     Truss(Box<truss::Options>),
     /// Expand a hot sphere of gas in a sealed 1 m cube
@@ -302,6 +305,7 @@ impl Simulation {
             Model::Collide(opt) => opt.run(out),
             Model::Splash(opt) => opt.run(out),
             Model::Flood(opt) => opt.run(out),
+            Model::Frame(opt) => opt.run(out),
             Model::Truss(opt) => opt.run(out),
             Model::Blast(opt) => opt.run(out),
         }

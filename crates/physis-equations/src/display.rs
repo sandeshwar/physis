@@ -37,6 +37,7 @@ impl Display for Integrator {
             Self::Explicit => "SSP-RK2",
             Self::Imex => "IMEX (SSP-RK2 + line-implicit diffusion)",
             Self::Newton => "Newton (line-implicit diffusion + implicit local sources)",
+            Self::GlobalNewton => "Global Newton (coupled implicit reactions and diffusion)",
             Self::Auto => "automatic SSP-RK2 or IMEX",
         })
     }

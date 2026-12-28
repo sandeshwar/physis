@@ -155,7 +155,7 @@ impl Mesh {
     }
 
     /// Number of connected shells after checking solid topology.
-    pub(crate) fn shell_count(&self) -> Result<usize, String> {
+    pub fn shell_count(&self) -> Result<usize, String> {
         self.solid.clone()
     }
 

@@ -29,7 +29,7 @@ pub use uniform::{UniformComponent, UniformDiffusion, UniformSystem};
 
 pub use compile::compile;
 use physis_syntax::Span;
-pub use runtime::run;
+pub use runtime::{TetSolution, run, run_tetrahedral};
 
 /// A compilation failure anchored to an expression or declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +99,9 @@ pub enum Integrator {
     /// As IMEX, with a coupled backward Euler solve for local sources
     /// after transport and diffusion. Uses a damped Newton iteration.
     Newton,
+    /// Solve sources, self-diffusion and cross-diffusion together at the
+    /// new time with a sparse Newton method. Advection remains explicit.
+    GlobalNewton,
     /// Choose IMEX when self-diffusion limits the initial target step.
     /// Keep the explicit method for the limited fourth-order stencil.
     Auto,

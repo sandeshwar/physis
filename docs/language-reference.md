@@ -1256,9 +1256,11 @@ with adaptive stepping. These require positive durations. Equation
 models can choose `diffusion_scheme: limited_fourth_order` for constant
 self-diffusion or keep the default `second_order` scheme.
 The [time integrator](equations.md#choosing-a-time-integrator) accepts
-`integrator: explicit` (default), `integrator: imex`, `integrator: newton`
-or `integrator: auto`. Newton adds an implicit solve of the coupled local
-source terms to the split diffusion scheme. Automatic selection chooses
+`integrator: explicit` (default), `integrator: imex`, `integrator: newton`,
+`integrator: global_newton` or `integrator: auto`. Newton adds an implicit
+solve of the coupled local source terms to the split diffusion scheme.
+Global Newton solves all sources and diffusion terms together across the
+grid. Advection stays explicit in both methods. Automatic selection chooses
 between explicit stepping and IMEX.
 Implicit self-diffusion requires the second-order spatial scheme. The checker
 rejects unknown timestep methods. Specialized runs accept a horizon and

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Physis • Coast and orbit</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#08141e;color:#e4f1f5;font:16px system-ui,sans-serif}
+main{width:min(1140px,95%);margin:0 auto;padding:30px 0}
+header,nav,.bar,.stats{display:flex;align-items:center;gap:10px}header{justify-content:space-between}
+.brand,small{font:600 12px ui-monospace,monospace;letter-spacing:.14em;color:#77dec4}
+h1{font-size:clamp(26px,4vw,44px);font-weight:530;letter-spacing:-.04em;margin:7px 0 22px}
+button{background:#152938;border:1px solid #294455;color:#d3e5eb;border-radius:7px;font:inherit;padding:10px 16px;cursor:pointer}
+button:hover{border-color:#77dec4}button[aria-selected=true],#play{background:#89efd2;color:#09252b;border-color:transparent;font-weight:600}
+nav{flex-wrap:wrap;margin-bottom:14px}canvas{display:block;width:100%;background:#102534;border-radius:12px}
+.bar{margin:14px 0;gap:16px}input{flex:1;min-width:35px;accent-color:#7ee4ca}#time{font:16px monospace;white-space:nowrap}
+.stats{margin:18px 0;align-items:stretch}.stats>div{border-left:2px solid #345365;padding:3px 14px;flex:1;color:#96b7c7;font-size:14px}
+b{display:block;font-size:clamp(17px,2.1vw,24px);font-weight:520;color:white;margin-top:3px;font-variant-numeric:tabular-nums}
+p{color:#adc9d3;line-height:1.55;margin:10px 0;max-width:94ch}#play{min-width:95px}
+@media(max-width:620px){main{padding:18px 0}.stats{display:grid;grid-template-columns:1fr 1fr}.bar{gap:7px}button{padding:8px 9px;font-size:14px}small{display:none}nav{gap:6px}#play{min-width:65px}}
+</style></head>
+<body><main><header><div class="brand">PHYSIS &nbsp; / &nbsp; FIELD NOTES</div><small>RECORDED SOLVER OUTPUT</small></header>
+<h1>From the coast to the Moon</h1>
+<nav aria-label="Select experiment"><button>Coast</button><button>Earthquake</button><button>Marine life</button><button>Rockfall</button><button>Orbit</button></nav>
+<canvas id="scene" width="1200" height="500" role="img" aria-label="Recorded simulation"></canvas>
+<div class="bar"><button id="play">Play</button><button id="reset">Reset</button><input id="seek" aria-label="Time" type="range" min="0" value="0"><output id="time"></output></div>
+<section class="stats"></section><p id="note"></p>
+</main>
+<script>
+'use strict';
+const [data,ridge,orbit]=/*RECORDING*/;
+const el=s=>document.querySelector(s), buttons=[...document.querySelectorAll('nav button')], ctx=el('canvas').getContext('2d');
+const seek=el('#seek'),play=el('#play'),mint='#81f4cf',gold='#ffbd6a',white='#ecf6ff',muted='#96bfce';
+let tab=0,t=0,playing=false,last=0;
+function line(points,color,width=2,fill=''){
+ ctx.beginPath();points.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));
+ if(fill){ctx.closePath();ctx.fillStyle=fill;ctx.fill()}
+ if(width){ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()}
+}
+function circle(x,y,r,color){ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill()}
+function label(s,x,y,color=white,size=19){ctx.fillStyle=color;ctx.font='500 '+size+'px system-ui';ctx.fillText(s,x,y)}
+function gradient(top,bottom){let g=ctx.createLinearGradient(0,0,0,500);g.addColorStop(0,top);g.addColorStop(1,bottom);ctx.fillStyle=g;ctx.fillRect(0,0,1200,500)}
+function stats(...pairs){el('.stats').innerHTML=pairs.map(([name,v])=>'<div>'+name+'<b>'+v+'</b></div>').join('')}
+function grid(left,top,w,h,n,m){
+ for(let j=0;j<=m;j++)line([[left,top+h*j/m],[left+w,top+h*j/m]],'#95c8d523',1);
+ for(let j=0;j<=n;j++)line([[left+w*j/n,top],[left+w*j/n,top+h]],'#95c8d523',1)
+}
+function coast(s,i){
+ gradient('#0b203a','#427992');
+ const X=x=>x*.75,Y=z=>443-z*.36;
+ for(let a of (s.cloud||[])){
+  let x=X(a[0]),y=Y(a[2]),g=ctx.createRadialGradient(x,y,0,x,y,120);
+  g.addColorStop(0,'rgba(241,249,250,'+Math.min(.46,390*a[6])+')');g.addColorStop(1,'#f1f9fa00');
+  ctx.fillStyle=g;ctx.fillRect(x-120,y-120,240,240);
+ }
+ for(let h of [0,500,1000]){line([[0,Y(h)],[1200,Y(h)]],'#daf4ff35',1);label(h+' m',20,Y(h)-8,white,17)}
+ ctx.fillStyle='#146785';ctx.fillRect(0,443,1200,57);
+ line([[0,500],...ridge.map(a=>[X(a[0]),Y(a[2])]),[1200,500]],'#73bda2',2,'#163e42');
+ for(let a of s.tree){const x=X(a[0]),y=Y(a[2]-10);line([[x-6,y],[x,y-16],[x+6,y]],'',0,'#90dab3')}
+ const bx=X(s.base[0][0]),by=Y(s.base[0][2]);ctx.fillStyle='#cfdee2';ctx.fillRect(bx-9,by-29,18,29);
+ s.rock.forEach(a=>circle(X(a[0]),Y(a[2]),4.3,gold));
+ const p=s.aircraft[0],x=X(p[0]),y=Y(p[2]);
+ line(data.slice(0,i+1).map(f=>[X(f.aircraft[0][0]),Y(f.aircraft[0][2])]),mint,2);
+ line([[x-17,y-10],[x-10,y-10],[x-4,y-3],[x+13,y-3],[x+21,y+2],[x+15,y+4],[x-14,y+4]],'',0,mint);
+ label('Flight',x-25,y-18,mint);label('Rockfall',X(s.rock[0][0])-40,329,gold);
+ label('Coastal shelf',48,478,white);label('Town',bx-24,391,white);label('Ridge',818,315,white);
+ label('Cloud water',525,76,white);label('EAST  →',1080,474,muted,17);
+ stats(['Aircraft altitude',p[2].toFixed(1)+' m'],['Ground speed',Math.hypot(p[3],p[4]).toFixed(1)+' m/s'],['Solar irradiance',p[6].toFixed(1)+' W/m²'],['Boulders',s.rock.length]);
+}
+function quake(s,i){
+ gradient('#0c2231','#122c3d');
+ const shift=f=>(f.floor[7][0]-545)*1000;
+ const magnify=Math.min(1000,145/Math.max(.001,...data.map(f=>Math.abs(f.floor[7][0]-545))));
+ const base=230, pts=[[base,441],...s.floor.map((a,k)=>[base+magnify*(a[0]-545),441-43*(k+1)])];
+ label('Eight-storey building',48,49);line([[base,80],[base,444]],'#4b7183',1);
+ for(let k=1;k<pts.length;k++){
+  const [x,y]=pts[k],prev=pts[k-1][0];
+  line([[prev-54,y+43],[x-54,y],[x+54,y],[prev+54,y+43]],mint,3);
+  line([[prev-54,y+43],[x+54,y]],'#528684',1);line([[prev+54,y+43],[x-54,y]],'#528684',1)
+ }
+ line([[60,443],[400,443]],gold,4);label('Ground',61,476,gold,17);
+ function plot(title,fn,top,c,limit){
+  label(title,477,top-15,c);grid(480,top,665,145,8,4);
+  const X=j=>480+665*j/(data.length-1),Y=value=>top+72.5-68*value/limit;
+  const path=data.map((r,j)=>[X(j),Y(fn(r))]);
+  line(path,'#496474',1.5);line(path.slice(0,i+1),c,3);circle(X(i),Y(fn(s)),5,c);
+  line([[X(i),top],[X(i),top+145]],'#ffffff88',1);
+ }
+ const peak=fn=>Math.max(0.001,...data.map(r=>Math.abs(fn(r))));
+ const accel=f=>f.base[0][6];
+ plot('Ground acceleration  /  m/s²',accel,77,gold,peak(accel));
+ plot('Roof movement relative to ground  /  mm',shift,301,mint,peak(shift));
+ label('0 s',478,477,muted,16);label(data.at(-1).time+' s',1102,477,muted,16);
+ stats(['Acceleration',accel(s).toFixed(2)+' m/s²'],['Roof movement',shift(s).toFixed(1)+' mm'],['Peak sampled motion',peak(shift).toFixed(1)+' mm'],['Crown movement',((s.tree[0][0]-450)*1000).toFixed(1)+' mm']);
+}
+function shoal(s,i){
+ gradient('#104760','#071f32');grid(60,60,1080,380,18,6);
+ const all=data.flatMap(f=>f.fish),lo=Math.min(...all.map(a=>a[0])),hi=Math.max(...all.map(a=>a[0]));
+ const y0=all.reduce((n,a)=>n+a[1],0)/all.length;
+ const scale=Math.min(1020/(hi-lo+1),170/Math.max(1,...all.map(a=>Math.abs(a[1]-y0))));
+ const point=a=>[600+scale*(a[0]-(lo+hi)/2),250-scale*(a[1]-y0)];
+ for(let [n,a] of s.fish.entries()){
+  line(data.slice(Math.max(0,i-14),i+1).map(f=>point(f.fish[n])),'#8eddcc48',2);
+  const [x,y]=point(a);ctx.save();ctx.translate(x,y);ctx.rotate(Math.atan2(-a[4],a[3]));
+  line([[-6,0],[-12,5],[-12,-5]],'',0,'#63afbb');
+  ctx.beginPath();ctx.ellipse(0,0,9,3.7,0,0,Math.PI*2);ctx.fillStyle=n===0?gold:mint;ctx.fill();circle(5,0,1.5,'#081e2e');ctx.restore();
+ }
+ label('Overhead view   /   offshore shelf',60,39,white);
+ line([[65,465],[65+scale,465]],white,3);label('1 m',75+scale,471,white,16);
+ const f=s.fish[0];
+ stats(['School size',s.fish.length+' fish'],['Tracked fish depth',(-f[2]).toFixed(2)+' m'],['Speed',Math.hypot(f[3],f[4],f[5]).toFixed(2)+' m/s'],['Eastward travel',(f[0]-data[0].fish[0][0]).toFixed(1)+' m']);
+}
+function space(o,i){
+ gradient('#081428','#101e35');
+ for(let n=0;n<160;n++)circle((n*863)%1200,(n*n*73)%500,0.9,'#aecbe28c');
+ const left=a=>[300+185*a[1]/1.496e11,260-185*a[2]/1.496e11];
+ const right=a=>[900+185*a[3]/3.844e8,260-185*a[4]/3.844e8];
+ line([[600,50],[600,454]],'#315067',1);label('Earth around the Sun',37,42);label('Moon around Earth',632,42);
+ line(orbit.map(left),'#3b5874',2);line(orbit.slice(0,i+1).map(left),mint,2);
+ line(orbit.slice(Math.max(i-110,0),i+1).map(right),white,2);
+ circle(300,260,30,'#ffbd6a23');circle(300,260,21,gold);circle(...left(o),9,mint);
+ circle(900,260,19,'#559be0');circle(...right(o),7,white);
+ stats(['Sun surface',o[6].toFixed(0)+' K'],['Solar irradiance',o[5].toFixed(1)+' W/m²'],['Earth orbit radius',(Math.hypot(o[1],o[2])/1e9).toFixed(2)+' million km'],['Moon track','Projected in 2D']);
+}
+function rocks(s,i){
+ gradient('#0c202a','#23383a');
+ const mean=q=>s.rock.reduce((a,r)=>a+r[q],0)/s.rock.length;
+ const cx=mean(0),cy=mean(1);
+ const scale=Math.min(18,...s.rock.map(p=>Math.min(478/(2+Math.abs(p[0]-cx)),174/(2+Math.abs(p[1]-cy)))));
+ const project=p=>[600+scale*(p[0]-cx),250-scale*(p[1]-cy)];
+ ctx.save();ctx.beginPath();ctx.rect(40,60,1120,380);ctx.clip();
+ const interval=scale<3?50:10;
+ for(let j=-120;j<121;j++){
+   const x=600+(j*interval-cx)*scale,y=250-(j*interval-cy)*scale;
+   line([[x,60],[x,440]],'#c6e5dc20',1);line([[40,y],[1160,y]],'#c6e5dc20',1)
+ }
+ s.rock.forEach((p,n)=>{
+  const [x,y]=project(p),r=2*scale;
+  line(data.slice(Math.max(i-15,0),i+1).map(f=>project(f.rock[n])),n===0?mint:'#c89e66',2);
+  circle(x,y,r,'#091928');circle(x,y,r*.95,n===0?mint:gold);
+  if(r>12)label(String(n+1),x-5,y+6,'#112632',16);
+ });
+ ctx.restore();
+ const p=s.rock[0],a=data[0].rock[0];
+ label('Overhead view   /   moving with the rockfall',43,40);label('NORTH  ↑',1040,40,muted,17);
+ line([[55,467],[55+scale*interval,467]],white,3);label(interval+' m',70+scale*interval,473,white,16);
+ stats(['Tracked rock mass',(p[6]/1000).toFixed(1)+' tonnes'],['Speed',Math.hypot(...p.slice(3,6)).toFixed(1)+' m/s'],['Horizontal travel',Math.hypot(p[0]-a[0],p[1]-a[1]).toFixed(1)+' m'],['Elevation loss',(a[2]-p[2]).toFixed(1)+' m']);
+}
+const views=[coast,quake,shoal,rocks,space];
+const notes=[
+ 'A side view of the 1.6 km coastal experiment. The weather model uses a flat lower boundary. The flight model checks for mountain strikes. The rocks collide with the terrain and each other. Symbols are enlarged and the vertical scale is compressed.',
+ 'The input acceleration shakes the ground under the tower and trees. The building drawing magnifies sideways movement. The graph uses 10 samples per second. The solver checks peaks at 100 samples per second.',
+ 'A simulated school swims through a wave and a wind-driven current. The gold fish is tracked throughout. Lines show recent paths. Depth is measured below mean sea level. Symbols are enlarged for visibility.',
+ 'Twelve 4 m diameter boulders descend the ridge. The camera follows the group and adjusts its scale. The green boulder is tracked. Paths show the last 1.5 seconds. Objects at different heights can overlap in this overhead view.',
+ 'A separate year-long gravity simulation, sampled every six hours. Both circles use different distance scales and enlarged body symbols. The positions start from idealized orbits, independent of any calendar date.'
+];
+function paint(){
+ const i=Math.round(t),list=tab===4?orbit:data;
+ seek.value=i;
+ el('#time').textContent=tab===4?list[i][0].toFixed(2)+' days':list[i].time.toFixed(1)+' s';
+ views[tab](list[i],i);
+}
+function toggle(flag){playing=flag;play.textContent=flag?'Pause':'Play';last=performance.now()}
+function select(i){
+ tab=i;t=0;toggle(false);seek.max=(tab===4?orbit:data).length-1;
+ buttons.forEach((b,j)=>b.setAttribute('aria-selected',j===tab));
+ el('#note').textContent=notes[tab];el('canvas').setAttribute('aria-label',buttons[i].textContent+' simulation');paint()
+}
+buttons.forEach((b,i)=>b.onclick=()=>select(i));
+play.onclick=()=>{if(t>=+seek.max)t=0;toggle(!playing);paint()};
+el('#reset').onclick=()=>select(tab);
+seek.oninput=()=>{toggle(false);t=+seek.value;paint()};
+function tick(now){
+ if(playing){let old=Math.round(t);t=Math.min(+seek.max,t+Math.max(0,now-last)*(tab===4?.09:.01));last=now;if(Math.round(t)!==old)paint();if(t>=+seek.max)toggle(false)}
+ requestAnimationFrame(tick)
+}
+select(0);requestAnimationFrame(tick)
+</script></body></html>

@@ -209,10 +209,10 @@ step to reach the requested time. `--steps N` can end a run early.
 The estimate is a safeguard. It cannot guarantee accuracy or stability for
 arbitrary nonlinear systems. Repeat a calculation with smaller steps and
 finer grids, particularly for stiff reactions or rapidly changing forcing.
-Variable matrices of coupled derivatives, general algebraic constraints,
-globally implicit spatial systems and unstructured meshes remain outside
-this compiler's scope. Models with bodies, populations, reaction networks or
-interfaces use the existing specialized paths.
+Variable matrices of coupled time derivatives, general algebraic constraints
+and implicit advection remain outside this compiler's scope. Models with
+bodies, populations, reaction networks or interfaces use the existing
+specialized paths.
 
 ### Choosing a time integrator
 
@@ -253,7 +253,48 @@ in SI. It tries up to 32 corrections and halves a correction when the trial
 fails to reduce the residual or leaves the expression domain. A failed solve
 reports the cell and time before publishing the step. Reduce `max_dt` or the
 fixed step when convergence fails or multiple nonlinear roots are possible.
-Both `newton` and `imex` require second-order spatial diffusion.
+All implicit integrators require second-order spatial diffusion.
+
+#### Coupled reaction and diffusion
+
+Choose `integrator: global_newton` to solve reactions and diffusion together
+on a 2D or 3D Cartesian grid. After any explicit SSP-RK2 advection produces
+a state `w`, the CPU solves
+
+```text
+u = w + dt * (source(u, t + dt) + diffusion(u, t + dt))
+```
+
+This backward Euler equation covers each evolving field in each active
+cell. The new values determine self-diffusion, cross-diffusion, local scale
+factors and harmonic face conductivities together. Closed and masked faces
+have zero flux. Periodic faces connect only active cells. The Courant check
+covers advection. The method is first order in time. It does not establish
+that a chosen cross-diffusion law is physically stable.
+
+Try [two reacting species with changing conductivity](../examples/equations/global_newton.phys).
+
+```sh
+physis run examples/equations/global_newton.phys --grid 20 --json
+```
+
+The combined integral stays at 1 to roundoff in this example. After 20 steps
+the individual integrals are approximately 0.60802 and 0.39198. Repeat with
+half the timestep to assess accuracy. The two species can change even when
+their total stays fixed.
+
+Damped Newton iterations use the same per-component residual tolerance
+and 32-correction cap as the local solver. The analytic sparse Jacobian
+includes derivatives of the face coefficients. At a face where both
+conductivities vanish, the solver uses a zero conductivity derivative.
+Each correction uses row and column scaling and restarted GMRES with
+up to 20 basis vectors and 50 cycles. The inner solve checks a relative
+residual of `1e-8` on the scaled system. The final acceptance check uses
+the full physical residual. Memory for the linear solve grows with active
+unknowns and their stencil connections. Each Newton correction can require
+many sparse matrix products. For stiff, ill-conditioned systems, reduce the
+timestep if the linear solve stalls or a damped correction fails. A failed
+step returns an error before publishing any trial values.
 
 Try [two exchanging fields](../examples/equations/stiff_exchange.phys).
 Run `python3 scripts/benchmark-equations.py` after building the release CLI.
@@ -361,7 +402,7 @@ shared by all components. The map is uploaded once and reused across
 batches. The device's stability check uses the full box as a safe upper
 bound, so a sparse mask can result in smaller steps than the CPU chooses.
 Choose a common fixed step within that bound to compare solutions at the
-same intermediate times. Newton sources and IMEX remain CPU-only.
+same intermediate times. Both Newton methods and IMEX remain CPU-only.
 
 The CPU evaluates the initial conditions and determines a common step from
 diffusion rates and reaction sensitivities. The GPU packs all components

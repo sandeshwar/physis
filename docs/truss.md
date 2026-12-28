@@ -1,4 +1,8 @@
-# Axial truss finite elements
+# Truss and frame finite elements
+
+Choose `experiment truss` for transient pin-jointed bars with plasticity,
+fatigue and breakage. Use [`experiment frame`](#frame-bending-and-buckling)
+for static 3D bending, torsion and elastic buckling of rigid-jointed beams.
 
 ## Define a structure in a Physis file
 
@@ -117,3 +121,89 @@ wave against the analytic wave speed √(E/ρ), energy and momentum of a free
 bar, rigid rotation, unloading and reverse yield, post-peak work at three
 lengths, half-cycle damage at three resolutions, gravity, boundary reactions,
 failure isolation and invalid inputs.
+
+## Frame bending and buckling
+
+The [frame example](../examples/simulation/frame.phys) divides a 4 m
+cantilever into eight beams. Its free end carries 100 kN of compression
+and a 1 kN transverse force. The first-order transverse displacement is
+6.667 mm. Compression amplifies that deflection. The first buckling
+factor is about 4.935, corresponding to 493.5 kN of compression for this
+ideal elastic geometry and proportional load pattern.
+
+```sh
+cargo run --release -p physis-cli -- run examples/simulation/frame.phys --csv frame.csv
+cargo test -p physis-sim -p physis-cli --test frame
+```
+
+* Each `node` gives world position in metres followed by six restraint
+  flags in order x, y, z, rotation about x, y, z. One fixes the component
+  at zero. Zero leaves it free. Connected beam ends share all six degrees
+  of freedom. Rigid body motions, including free twist, require restraints.
+* Each `beam` gives two node IDs starting at zero, area A (m²), principal
+  second moments Iy and Iz (m⁴), the Saint-Venant torsion constant J (m⁴)
+  and a dimensionless three-component direction. Local x runs from the
+  first to the second end. The direction projected perpendicular to x
+  defines local y. Local z is x cross y. Choose a direction well away from
+  the member axis. Bending in the x-y plane uses Iz.
+* The CLI uses common `young` and `shear` moduli in Pa, defaulting to
+  200 GPa and 80 GPa. The Rust API also allows per-element moduli.
+* Each `load` adds a world force vector in N and moment vector in N m to
+  one node ID. Gravity has no implicit contribution. All loads scale
+  together in the stability analysis. The positive `max_factor` limits
+  that search, defaulting to one million.
+
+CSV has one row per beam end. Shared nodes repeat their world displacements,
+rotations and support actions on each incident beam. Count each support
+only once. Each row also gives the local force and moment applied by
+that node to its beam. These actions and reactions use first-order
+displacements. The second end's local x force is positive in tension.
+The final six columns include the effect of axial force on bending
+stiffness at the reference load. Blank values indicate lost stability.
+The mode columns give a relative shape with arbitrary sign and amplitude
+and the critical factor that produced it. They are blank if the search
+finds no instability within the chosen range.
+
+### Algorithm and checks
+
+Construct `physis_sim::frame::Frame::new(&nodes, &beams)` once. Call
+`analyze(&loads, max_factor)` for each load case. The solver reuses the
+Cholesky factor of the reduced elastic stiffness K. Cubic Hermite
+interpolation describes the two bending planes. Extension and twist
+vary linearly. The first solve K u = F determines member axial forces N.
+For each beam the geometric stiffness G adds the integral of N times
+the products of transverse slope functions, retaining both tension and
+compression contributions.
+
+At the reference load, the solver computes a tangent displacement from
+(K + G) v = F when that matrix is positive definite. It holds the initial
+axial forces fixed. For buckling, the solver brackets and bisects the
+first loss of positive definiteness of K + λ G, then uses shifted inverse
+iteration and checks the mode residual against the elastic force norm.
+A factor λ ≤ 1 indicates the reference pattern reaches or exceeds the
+linearized elastic instability. A factor above 1 cannot establish safety.
+
+To keep the band narrow, number adjacent nodes consecutively. With n free
+components and band width b, storage is O(n b) and each factorization costs
+O(n b²). The solver rejects models with n b above four million or n b²
+above one hundred million. Poorly restrained and numerically ill-conditioned
+models can also be rejected.
+
+[Reference tests](../crates/physis-sim/tests/frame.rs) check static response
+to forces and moments, rotated members, reactions, beam-column displacement
+under compression and tension and the Euler load π² E I / (k L)². Relative
+errors in that load for the 4 m test column are shown below.
+
+| End restraints | k | 4 beams | 8 beams | 16 beams |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed and free | 2 | 3.28e-5 | 2.06e-6 | 1.29e-7 |
+| Two pins | 1 | 5.12e-4 | 3.28e-5 | 2.06e-6 |
+| Two clamps | 0.5 | 7.52e-3 | 5.12e-4 | 3.28e-5 |
+
+Refine each physical member into multiple elements and check convergence
+of displacements, reactions and the critical factor. A single beam between
+clamps can prohibit all lateral deflection. Use this model for small
+deformations of slender elastic beams. It omits transverse shear deformation,
+joint compliance, local plate buckling, torsional warping, imperfections,
+yielding, large rotations, post-buckling and dynamic failure. A structure
+can fail at a lower load than the ideal Euler prediction.

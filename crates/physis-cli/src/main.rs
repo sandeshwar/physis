@@ -13,6 +13,7 @@ use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
 mod constitutive;
+mod environment;
 mod experiments;
 mod export;
 mod gpu;
@@ -21,6 +22,7 @@ mod lower;
 mod profile;
 mod region;
 mod simulate;
+mod solid;
 mod upscale;
 
 #[derive(Debug, Parser)]
@@ -40,6 +42,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Run a coupled coastal mountain, atmosphere, flight, seismic and marine scenario
+    Environment(environment::Args),
+    /// Solve a scalar heat law on a boundary-conforming tetrahedral mesh
+    Solid(solid::Args),
     /// Run a physical simulation or inspect a mesh
     Simulate(experiments::Simulation),
     /// Type-check a Physis module
@@ -158,6 +164,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let _profile = cli.profile_run.then(profile::Profile::start);
     let status = match &cli.command {
+        Command::Environment(args) => args.run(),
+        Command::Solid(args) => args.run(),
         Command::Simulate(simulation) => simulation.run(),
         Command::Check { file, json } => check(file, *json),
         Command::Compile {

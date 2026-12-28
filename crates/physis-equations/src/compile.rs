@@ -452,11 +452,12 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
                     ExprKind::Ident(id) if id == "explicit" => crate::Integrator::Explicit,
                     ExprKind::Ident(id) if id == "imex" => crate::Integrator::Imex,
                     ExprKind::Ident(id) if id == "newton" => crate::Integrator::Newton,
+                    ExprKind::Ident(id) if id == "global_newton" => crate::Integrator::GlobalNewton,
                     ExprKind::Ident(id) if id == "auto" => crate::Integrator::Auto,
                     _ => {
                         return Err(Error::new(
                             value.span,
-                            "expected explicit, imex, newton or auto for integrator",
+                            "expected explicit, imex, newton, global_newton or auto for integrator",
                         ));
                     }
                 };
@@ -516,12 +517,12 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
     }
     if matches!(
         program.integrator,
-        crate::Integrator::Imex | crate::Integrator::Newton
+        crate::Integrator::Imex | crate::Integrator::Newton | crate::Integrator::GlobalNewton
     ) && program.diffusion_scheme == DiffusionScheme::LimitedFourthOrder
     {
         return Err(Error::new(
             solve.span,
-            "imex or newton requires second_order diffusion",
+            "imex, newton or global_newton requires second_order diffusion",
         ));
     }
     if program.fixed_dt && seen.contains("max_dt") {

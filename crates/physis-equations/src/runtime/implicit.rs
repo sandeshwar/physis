@@ -10,8 +10,11 @@ pub(super) fn self_diffusion(term: &Term, output: usize) -> bool {
 
 pub(super) fn select(p: &Program, values: &[Vec<f64>], time: f64) -> Result<Integrator, String> {
     if p.diffusion_scheme == DiffusionScheme::LimitedFourthOrder {
-        if matches!(p.integrator, Integrator::Imex | Integrator::Newton) {
-            return Err("IMEX and Newton require second_order diffusion".to_owned());
+        if matches!(
+            p.integrator,
+            Integrator::Imex | Integrator::Newton | Integrator::GlobalNewton
+        ) {
+            return Err("IMEX and both Newton methods require second_order diffusion".to_owned());
         }
         return Ok(Integrator::Explicit);
     }

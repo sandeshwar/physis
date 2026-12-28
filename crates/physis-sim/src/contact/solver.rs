@@ -570,8 +570,21 @@ pub(super) fn advance(
                 Ok(overlap(&x, &y, pair.pair)?.depth >= 0.)
             }
         };
-        let slop = if pair.support { support_slop(a, b) } else { 0. };
-        if overlap(a, b, pair.pair)?.depth >= -slop {
+        // On a faceted slope, a sphere rolling under gravity can sit one
+        // ulp above the triangle after projection. Bisecting that gap
+        // repeatedly creates vanishing steps. Treat a slow, near-tangent
+        // gap as sustained contact without warm-starting a changing normal.
+        let initial = overlap(a, b, pair.pair)?;
+        // Use the initial normal. Rolling over an edge can rotate the end
+        // normal enough to classify tangential travel as a new impact.
+        let slow = dot(sub(a.velocity, b.velocity), initial.normal).abs() <= 1.5 * norm(dv);
+        let slop = match (&a.shape, &b.shape) {
+            (Shape::Sphere { radius }, Shape::Mesh(_)) if b.mass == 0. && slow => 1e-10 * radius,
+            (Shape::Mesh(_), Shape::Sphere { radius }) if a.mass == 0. && slow => 1e-10 * radius,
+            _ if pair.support || slow => support_slop(a, b),
+            _ => 0.,
+        };
+        if initial.depth >= -slop {
             if pair.pair.is_none_or(|p| p.solids.is_none()) {
                 continue;
             }

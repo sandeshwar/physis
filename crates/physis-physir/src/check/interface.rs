@@ -859,7 +859,7 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                 match name.as_str() {
                     "timestep" => check_timestep(world, &solve.name, value, &mut diagnostics),
                     "max_dt" => check_step(world, &solve.name, "max_dt", value, &mut diagnostics),
-                    "integrator" if !matches!(&value.kind, ExprKind::Ident(id) if matches!(id.as_str(), "auto" | "imex" | "newton" | "explicit")) =>
+                    "integrator" if !matches!(&value.kind, ExprKind::Ident(id) if matches!(id.as_str(), "auto" | "imex" | "newton" | "global_newton" | "explicit")) =>
                     {
                         diagnostics.push(anchored(
                             error(
@@ -867,7 +867,7 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                                 DiagnosticKind::InvalidSolveSetting {
                                     setting: name.clone(),
                                 },
-                                "`integrator` expects `explicit`, `imex`, `newton` or `auto`",
+                                "`integrator` expects `explicit`, `imex`, `newton`, `global_newton` or `auto`",
                             ),
                             value.span,
                         ));
