@@ -1,7 +1,7 @@
 //! Agreement tests for the adaptive 2D device stepper.
 //!
 //! The host keeps the quadtree and the split/merge decisions; the device runs
-//! the same level-by-level upwind sweep and reports the coarse–fine register.
+//! the same transport sweep and reports the coarse–fine register.
 //! These tests step a mixed-level patch on both sides and compare the brick
 //! values and the register after each advance.
 
@@ -54,9 +54,36 @@ fn device_amr_step_matches_the_cpu_patch_and_carries_the_register() {
     let Some((device, _guard)) = device_or_skip("device_amr_step_matches_the_cpu_patch") else {
         return;
     };
-    let flow = Flow::new([0.6, 0.0]);
+    check_patch(&device, mixed_patch(), [0.6, 0.0], 0.0);
+}
+
+#[test]
+fn diffusion_matches_the_cpu_across_a_coarse_fine_face() {
+    let Some((device, _guard)) = device_or_skip("diffusion_matches_the_cpu") else {
+        return;
+    };
+    // A jump exactly at the level transition. D = 0.25 forces two cycles
+    // even at rest, testing register collection and drainage within one dt.
+    for velocity in [[0.0, 0.0], [-0.5, 0.25]] {
+        let mut patch = Patch::uniform(
+            1,
+            0,
+            // Five coarse bricks outnumber the four fine bricks which set
+            // the size of the register buffers.
+            [6, 1],
+            |x, y| {
+                if x < 8.0 { 1.0 - y / 16.0 } else { 0.0 }
+            },
+        )
+        .unwrap();
+        patch.split(Key::new(0, [1, 0])).unwrap();
+        check_patch(&device, patch, velocity, 0.25);
+    }
+}
+
+fn check_patch(device: &Device, mut cpu: Patch, velocity: [f64; 2], diffusivity: f64) {
+    let flow = Flow::new(velocity);
     let dt = 0.5;
-    let mut cpu = mixed_patch();
     let mut registers: Vec<(u8, [i64; 2], f64)> = Vec::new();
     for round in 0..3 {
         let bricks = gpu_bricks(&cpu);
@@ -68,13 +95,20 @@ fn device_amr_step_matches_the_cpu_patch_and_carries_the_register() {
                 values: values.as_slice(),
             })
             .collect();
-        let mut stepper = DsAmrTransport2D::new(&device, 1, &views, &registers)
+        let mut stepper = DsAmrTransport2D::new(device, 1, &views, &registers)
             .expect("the device stepper accepts the patch");
-        stepper.advance([0.6, 0.0], dt).expect("the step runs");
-
         let traffic_before = cpu.stats().register_traffic;
-        cpu.advance(&flow, dt);
+        if diffusivity == 0.0 {
+            stepper.advance(velocity, dt).expect("the step runs");
+            cpu.advance(&flow, dt);
+        } else {
+            stepper
+                .advance_with_diffusion(velocity, dt, diffusivity)
+                .expect("the diffusive step runs");
+            cpu.advance_with_diffusion(&flow, dt, diffusivity);
+        }
         let cpu_traffic = cpu.stats().register_traffic - traffic_before;
+        assert!(cpu_traffic > 0.0, "expected a nonzero cross-level flux");
         assert!(
             (stepper.register_traffic() - cpu_traffic).abs() < 1e-11,
             "round {round}: register traffic {} vs CPU {cpu_traffic}",
@@ -93,20 +127,18 @@ fn device_amr_step_matches_the_cpu_patch_and_carries_the_register() {
                 );
             }
         }
-        assert!(
-            (stepper.register_traffic() - cpu_traffic).abs() < 1e-11,
-            "round {round}: register traffic {} vs CPU {cpu_traffic}",
-            stepper.register_traffic()
-        );
-
         let gpu_registers = stepper.take_registers();
         let cpu_registers = cpu.register_entries();
-        let gpu_total: f64 = gpu_registers.iter().map(|(_, _, mass)| mass).sum();
-        let cpu_total: f64 = cpu_registers.iter().map(|(_, _, mass)| mass).sum();
-        assert!(
-            (gpu_total - cpu_total).abs() < 1e-10,
-            "round {round}: pending register {gpu_total} vs CPU {cpu_total}"
-        );
+        assert_eq!(gpu_registers.len(), cpu_registers.len());
+        for (&(level, cell, mass), (cpu_level, cpu_cell, cpu_mass)) in
+            gpu_registers.iter().zip(cpu_registers)
+        {
+            assert_eq!((level, cell), (cpu_level, cpu_cell));
+            assert!(
+                (mass - cpu_mass).abs() < 1e-11,
+                "round {round}: pending register at {cell:?} {mass} vs CPU {cpu_mass}"
+            );
+        }
         registers = gpu_registers;
     }
 }

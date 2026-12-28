@@ -649,7 +649,7 @@ pub fn execute_tiled3d(
 ///
 /// The host keeps the quadtree and every split/merge decision (`adapt`), and
 /// hands each interval's brick layout to [`DsAmrTransport2D`]. The device runs
-/// the same level-by-level upwind sweep (and the same `dt / 2^level`
+/// the same advection and diffusion sweep (including `dt / 2^level`
 /// subcycling) as the CPU patch, then the host reads the brick values and the
 /// coarse–fine register back before the next adaptation.
 ///
@@ -692,7 +692,7 @@ pub fn execute_amr(
         let mut stepper = DsAmrTransport2D::new(device, patch.max_level(), &views, &registers)
             .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
         stepper
-            .advance(velocity, dt)
+            .advance_with_diffusion(velocity, dt, setup.diffusivity)
             .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
         let updated = stepper
             .read_bricks()
@@ -727,7 +727,7 @@ pub fn execute_amr(
 ///
 /// The host keeps the octree and every split/merge decision (`adapt`), and
 /// hands each interval's brick layout to [`DsAmrTransport3D`]. The device runs
-/// the same level-by-level upwind sweep (and the same `dt / 2^level`
+/// the same advection and diffusion sweep (including `dt / 2^level`
 /// subcycling) as the CPU patch, then the host reads the brick values and the
 /// coarse–fine register back before the next adaptation.
 ///
@@ -771,7 +771,7 @@ pub fn execute_amr3d(
         let mut stepper = DsAmrTransport3D::new(device, patch.max_level(), &views, &registers)
             .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
         stepper
-            .advance(velocity, dt)
+            .advance_with_diffusion(velocity, dt, setup.diffusivity)
             .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
         let updated = stepper
             .read_bricks()

@@ -1010,8 +1010,8 @@ fn assert_gpu_lines(device: &physis_gpu::Device, actual: &str, expected: &str, c
         return assert_lines_present(actual, expected, context);
     }
     for line in expected.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if line == "backend: gpu (metal)" {
-            assert_lines_present(actual, &backend, context);
+        if let Some(suffix) = line.strip_prefix("backend: gpu (metal)") {
+            assert_lines_present(actual, &format!("{backend}{suffix}"), context);
             continue;
         }
         let (key, reference) = line.split_once(": ").expect("labelled GPU report line");
@@ -1239,10 +1239,10 @@ fn tiled_conduction_run_matches_cli() {
 /// adaptor exists.
 #[test]
 fn tiled_gpu_conduction_run_matches_cli() {
-    if physis_gpu::Device::new().is_err() {
+    let Ok(device) = physis_gpu::Device::new() else {
         eprintln!("skipping tiled_gpu_conduction_run_matches_cli: no GPU adapter");
         return;
-    }
+    };
     let root = workspace_root();
     let output = Command::new(EXE)
         .args([
@@ -1277,7 +1277,7 @@ fn tiled_gpu_conduction_run_matches_cli() {
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_gpu_lines(&device, &actual, &expected, path);
     }
 }
 

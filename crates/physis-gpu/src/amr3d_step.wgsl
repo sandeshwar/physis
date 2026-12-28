@@ -1,4 +1,4 @@
-// 3D adaptive-brick upwind sweep, in double-single.
+// 3D adaptive-brick upwind advection and diffusion, in double-single.
 //
 // This is the device counterpart of `physis-discir::amr3d::Patch3D::step_level`.
 // The host owns the octree, the split/merge decisions and the coarse–fine
@@ -19,11 +19,17 @@
 // host adds them to the patch's coarse–fine register. `drain` folds pending
 // register mass back into the cells of a level before that level steps.
 
+struct LevelOffsets {
+    values: u32,
+    cells: u32,
+    // Diffusivity divided by centre spacing to this neighbour level.
+    diffusion: vec2<f32>,
+};
+
 struct AmrParams {
     // (nx, ny, nz, 0) of the dense level grid, per level.
     dims: array<vec4<u32>, 4>,
-    // Slot offset of each level in `values` / `occupancy`, per level.
-    offsets: array<vec4<u32>, 4>,
+    offsets: array<LevelOffsets, 4>,
     // (level, used_max_level, configured_max_level, cell count).
     control: vec4<u32>,
     // Fast-path (h^2 * dt) as a double-single pair.
@@ -51,7 +57,8 @@ fn to_ds(value: vec2<f32>) -> Ds {
     return Ds(value.x, value.y);
 }
 
-fn floor_div(a: i32, b: i32) -> i32 {    if (a >= 0) {
+fn floor_div(a: i32, b: i32) -> i32 {
+    if (a >= 0) {
         return a / b;
     }
     return -((-a + b - 1) / b);
@@ -68,7 +75,26 @@ fn cell_size_units(lv: u32) -> i32 {
 
 fn slot_of(lv: u32, g: vec3<i32>) -> u32 {
     let d = level_dims(lv);
-    return params.offsets[lv].x + u32((g.z * d.y + g.y) * d.x + g.x);
+    return params.offsets[lv].values + u32((g.z * d.y + g.y) * d.x + g.x);
+}
+
+// Positive flux leaves this cell. Only advection needs the face sign:
+// diffusion always carries mass from higher to lower concentration.
+fn face_flux(value: Ds, other: Ds, velocity: Ds, sign: i32, nb_level: u32) -> Ds {
+    var upwind = other;
+    if ((velocity.hi > 0.0) == (sign > 0)) {
+        upwind = value;
+    }
+    var flux = ds_mul(velocity, upwind);
+    if (sign < 0) {
+        flux = ds_neg(flux);
+    }
+    let coefficient = to_ds(params.offsets[nb_level].diffusion);
+    if (coefficient.hi != 0.0 || coefficient.lo != 0.0) {
+        let difference = ds_sub(value, other, params.one.x);
+        flux = ds_add(flux, ds_mul(coefficient, difference), params.one.x);
+    }
+    return flux;
 }
 
 // (level, gx, gy, gz) of the cell that owns `p`, searched coarsest first.
@@ -101,9 +127,9 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let level = params.control.x;
-    let slot = cells[params.offsets[level].y + idx];
+    let slot = cells[params.offsets[level].cells + idx];
     let d = level_dims(level);
-    let local = slot - params.offsets[level].x;
+    let local = slot - params.offsets[level].values;
     let dx = u32(d.x);
     let lx = i32(local % dx);
     let ly = i32((local / dx) % u32(d.y));
@@ -113,10 +139,13 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var origin = array<i32, 3>(lx * s, ly * s, lz * s);
     var delta = Ds(0.0, 0.0);
     let one = params.one.x;
+    let diffusion = params.offsets[level].diffusion;
 
     for (var fi: u32 = 0u; fi < 6u; fi = fi + 1u) {
-        reg_slots[idx * 6u + fi] = 0u;
-        reg_values[idx * 6u + fi] = vec2<f32>(0.0, 0.0);
+        if (level > 0u) {
+            reg_slots[idx * 6u + fi] = 0u;
+            reg_values[idx * 6u + fi] = vec2<f32>(0.0, 0.0);
+        }
         let axis = i32(fi / 2u);
         let sign = select(-1, 1, fi % 2u == 0u);
         var vel: Ds;
@@ -127,7 +156,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             vel = Ds(params.velocity_z.x, params.velocity_z.y);
         }
-        if (vel.hi == 0.0 && vel.lo == 0.0) {
+        if (vel.hi == 0.0 && vel.lo == 0.0 && diffusion.x == 0.0 && diffusion.y == 0.0) {
             continue;
         }
         var b = 0;
@@ -144,12 +173,6 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let tb1 = tb0 + s;
         let tc0 = origin[c];
         let tc1 = tc0 + s;
-        let self_upwind = (vel.hi > 0.0) == (sign > 0);
-        let area_dt = to_ds(params.area_dt);
-        var signed_area = area_dt;
-        if (sign < 0) {
-            signed_area = ds_neg(area_dt);
-        }
         let inv_volume = to_ds(params.inv_volume);
 
         var centre = array<i32, 3>(origin[0], origin[1], origin[2]);
@@ -161,11 +184,8 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             && covers_face(nb, b, c, tb0, tb1, tc0, tc1)) {
             let nb_slot = slot_of(u32(nb.x), vec3<i32>(nb.y, nb.z, nb.w));
             let other = Ds(values[nb_slot].x, values[nb_slot].y);
-            var upwind = other;
-            if (self_upwind) {
-                upwind = self_val;
-            }
-            let transfer = ds_mul(ds_mul(vel, upwind), signed_area);
+            let flux = face_flux(self_val, other, vel, sign, u32(nb.x));
+            let transfer = ds_mul(flux, to_ds(params.area_dt));
             delta = ds_sub(delta, ds_mul(transfer, inv_volume), one);
             if (nb.x < i32(level)) {
                 reg_slots[idx * 6u + fi] = nb_slot + 1u;
@@ -175,11 +195,6 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let subs = 1u << (params.control.z - level);
-        let area_sub = to_ds(params.area_sub_dt);
-        var signed_step = area_sub;
-        if (sign < 0) {
-            signed_step = ds_neg(area_sub);
-        }
         for (var sb: u32 = 0u; sb < subs; sb = sb + 1u) {
             for (var sc: u32 = 0u; sc < subs; sc = sc + 1u) {
                 var p = array<i32, 3>(origin[0], origin[1], origin[2]);
@@ -192,11 +207,8 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 let nb2_slot = slot_of(u32(nb2.x), vec3<i32>(nb2.y, nb2.z, nb2.w));
                 let other2 = Ds(values[nb2_slot].x, values[nb2_slot].y);
-                var upwind2 = other2;
-                if (self_upwind) {
-                    upwind2 = self_val;
-                }
-                let transfer2 = ds_mul(ds_mul(vel, upwind2), signed_step);
+                let flux2 = face_flux(self_val, other2, vel, sign, u32(nb2.x));
+                let transfer2 = ds_mul(flux2, to_ds(params.area_sub_dt));
                 delta = ds_sub(delta, ds_mul(transfer2, inv_volume), one);
             }
         }

@@ -1315,8 +1315,9 @@ impl AmrDomain3D {
 
     /// Runs `intervals` coarse intervals and measures the outcome.
     pub fn run(&mut self, intervals: u32) -> AmrRunReport3D {
+        let diffusivity = self.config.diffusivity;
         self.run_with(intervals, |patch, dt, velocity| {
-            patch.advance(&Flow3::new(velocity), dt);
+            patch.advance_with_diffusion(&Flow3::new(velocity), dt, diffusivity);
             Ok(())
         })
         .expect("the CPU brick advance cannot fail")

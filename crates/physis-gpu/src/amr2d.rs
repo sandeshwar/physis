@@ -1,8 +1,8 @@
 //! Device stepping for an adaptive 2D brick patch.
 //!
 //! [`DsAmrTransport2D`] is the device counterpart of
-//! `physis_discir::amr::Patch::advance`: it keeps one dense level view per
-//! refinement level and runs the same level-by-level upwind flux sweep in
+//! `physis_space::refine::Patch::advance_with_diffusion`: it keeps one dense
+//! view per level and runs the same upwind and diffusive flux sweep in
 //! double-single, with the same subcycling schedule (`dt / 2^level` per level,
 //! finer levels stepping twice as often). The host keeps the quadtree, the
 //! split/merge decisions and the per-brick indicators; this driver only steps
@@ -406,18 +406,62 @@ impl<'a> DsAmrTransport2D<'a> {
     ///
     /// Returns a GPU error if a dispatch or a register readback fails.
     pub fn advance(&mut self, velocity: [f64; 2], dt: f64) -> Result<(), GpuError> {
+        self.advance_with_diffusion(velocity, dt, 0.0)
+    }
+
+    /// Advances advection and diffusion, sharing a flux register at mixed levels.
+    /// Diffusivity is in base cells squared per unit time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid transport parameters, excessive subcycling,
+    /// or if a dispatch or register readback fails.
+    pub fn advance_with_diffusion(
+        &mut self,
+        velocity: [f64; 2],
+        dt: f64,
+        diffusivity: f64,
+    ) -> Result<(), GpuError> {
         if dt <= 0.0 {
             return Ok(());
         }
+        if !dt.is_finite()
+            || !velocity.iter().all(|v| v.is_finite())
+            || !diffusivity.is_finite()
+            || diffusivity < 0.0
+        {
+            return Err(GpuError::InvalidConfig(
+                "AMR transport requires finite inputs and non-negative diffusivity".to_owned(),
+            ));
+        }
         let used = self.used_level;
         let substeps = 1u32 << used;
-        for sub in 0..substeps {
-            for level in 0..=used {
-                if sub % (1u32 << (used - level)) != 0 {
-                    continue;
+        let cycles = if diffusivity > 0.0 {
+            // Match Patch's finest-level bound. The shortest center distance
+            // across any of the four faces is at least half a local cell.
+            let h = 1.0 / f64::from(substeps);
+            let speed = velocity.iter().map(|v| v.abs()).sum::<f64>();
+            let rate = speed + 4.0 * velocity.len() as f64 * diffusivity / h;
+            let cycles = (dt * rate).ceil().max(1.0);
+            if cycles > f64::from(u32::MAX) {
+                return Err(GpuError::LimitExceeded(
+                    "AMR diffusion cycle count exceeds u32".to_owned(),
+                ));
+            }
+            cycles as u32
+        } else {
+            1
+        };
+        let cycle_dt = dt / f64::from(cycles);
+        for _ in 0..cycles {
+            for sub in 0..substeps {
+                for level in 0..=used {
+                    if sub % (1u32 << (used - level)) != 0 {
+                        continue;
+                    }
+                    let step_dt = cycle_dt / f64::from(1u32 << level);
+                    self.step_level(level, velocity, step_dt, diffusivity)?;
                 }
-                let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, velocity, step_dt)?;
             }
         }
         Ok(())
@@ -464,14 +508,20 @@ impl<'a> DsAmrTransport2D<'a> {
         self.dispatches
     }
 
-    fn step_level(&mut self, level: u32, velocity: [f64; 2], dt: f64) -> Result<(), GpuError> {
+    fn step_level(
+        &mut self,
+        level: u32,
+        velocity: [f64; 2],
+        dt: f64,
+        diffusivity: f64,
+    ) -> Result<(), GpuError> {
         self.drain_registers(level)?;
         let view = &self.levels[level as usize];
         let count = view.occupied;
         if count == 0 {
             return Ok(());
         }
-        let params = self.step_params(level, velocity, dt, count);
+        let params = self.step_params(level, velocity, dt, diffusivity, count);
         let queue = self.device.queue();
         queue.write_buffer(&self.params, 0, &params);
         let groups = count.div_ceil(WORKGROUP);
@@ -502,7 +552,7 @@ impl<'a> DsAmrTransport2D<'a> {
         queue.submit(Some(encoder.finish()));
         self.dispatches += 1;
 
-        if level > 0 && velocity.iter().any(|component| *component != 0.0) {
+        if level > 0 && (diffusivity > 0.0 || velocity.iter().any(|component| *component != 0.0)) {
             self.collect_registers(count)?;
         }
         Ok(())
@@ -656,6 +706,7 @@ impl<'a> DsAmrTransport2D<'a> {
         level: u32,
         velocity: [f64; 2],
         dt: f64,
+        diffusivity: f64,
         count: u32,
     ) -> [u8; PARAMS_BYTES as usize] {
         let mut data = [0u8; PARAMS_BYTES as usize];
@@ -663,6 +714,14 @@ impl<'a> DsAmrTransport2D<'a> {
         let inv_area = 1.0 / (h * h);
         let unit_dt = dt / f64::from(8u32 << self.max_level);
         self.write_preamble(&mut data, level, count);
+        // A finer neighbour owns the face. Store D / center distance for
+        // each possible coarser or equal neighbour in its LevelOffsets slot.
+        for neighbour in 0..=level {
+            let other_h = 1.0 / f64::from(1u32 << neighbour);
+            let distance = 0.5 * (h + other_h);
+            let offset = 64 + 16 * neighbour as usize + 8;
+            write_ds(&mut data, offset, Ds::from_f64(diffusivity / distance));
+        }
         write_ds(&mut data, 144, Ds::from_f64(unit_dt));
         write_ds(&mut data, 152, Ds::from_f64(inv_area));
         write_ds(&mut data, 160, Ds::from_f64(velocity[0]));

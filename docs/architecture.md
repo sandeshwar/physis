@@ -346,7 +346,7 @@ an `IncompressibleFlow` or `IncompressibleFlow3D`.
   `--amr-max-level N` expose both drivers; the `physis-space::refine3d` octree
   geometry is a library API. A 2D or 3D `--amr` run with `--backend gpu` keeps
   the quadtree/octree and the split/merge decisions on the host and runs the
-  per-level upwind sweep on the device through `physis-gpu::DsAmrTransport2D`
+  per-level advection and diffusion sweep on the device through `physis-gpu::DsAmrTransport2D`
   / `physis-gpu::DsAmrTransport3D`.
 - **Conservation ledger.** `ConservationLedger` (`conservation.rs:87`)
   accumulates boundary in/out per step and reports
@@ -687,7 +687,7 @@ is wired to `--amr` on the 3D conduction lowering; on
 `backend: cpu (amr)` with 1056 bricks and 8 splits. With `--backend gpu`, the
 3D adaptive path steps each refinement level's dense view on the device through
 `physis-gpu::DsAmrTransport3D` (device-side multilevel neighbour lookup, the
-same upwind sweep and `dt / 2^level` subcycling as the CPU patch, and a device
+same advection, diffusion and subcycling as the CPU patch, and a device
 pass that folds the coarse–fine register back into the coarse cells); the host
 keeps the octree and the split/merge decisions and reads the brick values and
 register back once per interval. The same run reports

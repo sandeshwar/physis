@@ -1,6 +1,6 @@
-// 2D adaptive-brick upwind sweep, in double-single.
+// 2D adaptive-brick advection and diffusion sweep, in double-single.
 //
-// This is the device counterpart of `physis-discir::amr::Patch::step_level`.
+// This is the device counterpart of `physis_space::refine::Patch::step_level`.
 // The host owns the quadtree, the split/merge decisions and the coarse–fine
 // register bookkeeping; this kernel only advances one refinement level over
 // the dense level views uploaded by the host.
@@ -18,11 +18,18 @@
 // host adds them to the patch's coarse–fine register. `drain` folds pending
 // register mass back into the cells of a level before that level steps.
 
+struct LevelOffsets {
+    values: u32,
+    cells: u32,
+    // Diffusivity divided by the center distance to this neighbour level.
+    diffusion: vec2<f32>,
+};
+
 struct AmrParams {
     // (nx, ny, 0, 0) of the dense level grid, per level.
     dims: array<vec4<u32>, 4>,
     // Slot offset of each level in `values` / `occupancy`, per level.
-    offsets: array<vec4<u32>, 4>,
+    offsets: array<LevelOffsets, 4>,
     // (level, used_max_level, configured_max_level, cell count).
     control: vec4<u32>,
     // One fixed-point unit times `dt` as a double-single pair.
@@ -65,7 +72,7 @@ fn cell_size_units(lv: u32) -> i32 {
 
 fn slot_of(lv: u32, g: vec2<i32>) -> u32 {
     let d = level_dims(lv);
-    return params.offsets[lv].x + u32(g.y * d.x + g.x);
+    return params.offsets[lv].values + u32(g.y * d.x + g.x);
 }
 
 // (level, gx, gy) of the cell that owns `p`, searched coarsest first.
@@ -91,9 +98,11 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let level = params.control.x;
-    let slot = cells[params.offsets[level].y + idx];
+    let slot = cells[params.offsets[level].cells + idx];
     let d = level_dims(level);
-    let local = slot - params.offsets[level].x;
+    let local = slot - params.offsets[level].values;
+    let diffusion = params.offsets[level].diffusion;
+    let diffusing = diffusion.x != 0.0 || diffusion.y != 0.0;
     let lx = i32(local % u32(d.x));
     let ly = i32(local / u32(d.x));
     let self_val = Ds(values[slot].x, values[slot].y);
@@ -105,8 +114,12 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var delta = Ds(0.0, 0.0);
 
     for (var fi: u32 = 0u; fi < 4u; fi = fi + 1u) {
-        reg_slots[idx * 4u + fi] = 0u;
-        reg_values[idx * 4u + fi] = vec2<f32>(0.0, 0.0);
+        // Only fine levels have register storage and can transfer to a
+        // coarser neighbour. Level zero may have more cells than the buffer.
+        if (level > 0u) {
+            reg_slots[idx * 4u + fi] = 0u;
+            reg_values[idx * 4u + fi] = vec2<f32>(0.0, 0.0);
+        }
         let axis = i32(fi / 2u);
         let sign = select(-1, 1, fi % 2u == 0u);
         var vel: Ds;
@@ -115,7 +128,7 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             vel = to_ds(params.velocity_y);
         }
-        if (vel.hi == 0.0 && vel.lo == 0.0) {
+        if (!diffusing && vel.hi == 0.0 && vel.lo == 0.0) {
             continue;
         }
         let b = 1 - axis;
@@ -150,11 +163,16 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (self_upwind) {
                 upwind = self_val;
             }
-            var flux = ds_mul(ds_mul(vel, upwind), unit_dt);
+            var flux = ds_mul(vel, upwind);
             if (sign < 0) {
                 flux = ds_neg(flux);
             }
-            let transfer = ds_mul_f32(flux, f32(end - pos));
+            if (diffusing) {
+                let coefficient = to_ds(params.offsets[u32(nb.x)].diffusion);
+                let jump = ds_sub(self_val, other, one);
+                flux = ds_add(flux, ds_mul(coefficient, jump), one);
+            }
+            let transfer = ds_mul_f32(ds_mul(flux, unit_dt), f32(end - pos));
             delta = ds_sub(delta, ds_mul(transfer, inv_area), one);
             if (nb.x < i32(level)) {
                 let entry = idx * 4u + fi;
