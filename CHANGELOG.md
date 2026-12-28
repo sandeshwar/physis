@@ -6,13 +6,24 @@ Physis is a declarative, physics-native language for describing domains,
 materials, fields, conservation laws, reactions, multiphysics couplings and
 solver strategy in math-aligned syntax, with the long-term goal of a compiler
 that checks dimensions, topological form, frame and conservation before
-generating numerical code. The current tree is a 14-member workspace (13
+generating numerical code. The current tree is a 16-member workspace (15
 crates in `crates/` plus `xtask`) that runs a vertical slice end to end:
 **Stage 1 (syntax, typed PhysIR and the checker) is done**, much of
 **Stages 2–3 (lowering and library-level solvers) is implemented across the
 crates**, and **Stages 4–5 (hardware backend for the whole stack and the
 scale/renormalisation runtime) have not been attempted** beyond the slices
 listed below.
+
+## Unreleased
+
+- Added the `physis-sim` Rust library and [eight CPU experiments](docs/simulations.md)
+  under `physis simulate`. Models cover mesh geometry, collisions, liquid
+  splashes, gas pressure waves, moist convection, electrostatics, electromagnetic
+  waves and ray optics. Export samples to CSV or build the offline gallery.
+- Restored 3D GPU pressure projection for coupled flow and rejected non-finite
+  pressure residuals. CPU projection still requires convergence.
+- Separated the cubic Taylor–Green accuracy checks from the spatial convergence
+  study and refreshed example outputs for the current solvers.
 
 ## 0.2.1 — 2026-12-26
 

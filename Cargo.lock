@@ -742,6 +742,7 @@ dependencies = [
  "physis-physir",
  "physis-reaction",
  "physis-scale",
+ "physis-sim",
  "physis-surrogate",
  "physis-syntax",
 ]
@@ -824,6 +825,13 @@ name = "physis-scale"
 version = "0.2.1"
 dependencies = [
  "physis-space",
+]
+
+[[package]]
+name = "physis-sim"
+version = "0.2.1"
+dependencies = [
+ "physis-discir",
 ]
 
 [[package]]

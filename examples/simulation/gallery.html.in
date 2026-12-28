@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Physis · Eight experiments</title>
+<style>
+*{box-sizing:border-box}body{background:#070e19;color:#eaf2fa;font:16px/1.55 system-ui,sans-serif;margin:auto;max-width:1250px;padding:3vw}
+header,footer,.controls,.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{padding:0 0 20px;border-bottom:1px solid #334359;margin-bottom:24px;justify-content:space-between}
+strong{color:#6aedce;letter-spacing:.22em}small,footer{color:#9bafc7;font-size:14px}
+main{display:grid;grid-template-columns:210px 1fr;gap:28px}nav{display:flex;flex-direction:column;gap:6px}
+button{color:inherit;text-align:left;padding:12px 15px;font:inherit;cursor:pointer;border:1px solid transparent;border-radius:8px;background:#0e192b}
+button:hover{border-color:#74c7ce}button[aria-pressed=true],#play{background:#76f0d4;color:#052024;font-weight:650}
+.top{justify-content:space-between}h1{font-size:clamp(22px,2.4vw,32px);margin:0;letter-spacing:-.04em}
+canvas{display:block;width:100%;background:#0b1526;border-radius:12px;margin:16px auto 12px;touch-action:pan-y}
+p{color:#c2d1e3;margin:12px 0}#value{font:16px monospace;color:#76f0d4}#time{font:15px monospace;text-align:right;min-width:105px}
+.controls button{padding:7px 16px}#play{min-width:95px;text-align:center}input{flex:1;accent-color:#76f0d4;min-width:70px}
+footer{border-top:1px solid #334359;padding-top:16px;margin-top:16px}
+@media(max-width:810px){main{display:block}nav{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:15px}button{padding:8px 3px;font-size:13px;text-align:center}.controls,.top{gap:7px}#play{min-width:70px}.controls button{padding:7px 9px}#time{font-size:13px;min-width:76px}}
+</style>
+</head><body>
+<header><strong>PHYSIS</strong><small>Eight experiments &nbsp; / &nbsp; CPU simulations</small></header>
+<main><nav id="nav" aria-label="Choose a simulation"></nav>
+<section>
+<div class="top"><h1 id="name"></h1><span id="value"></span></div>
+<canvas width="1000" height="568" id="view" aria-label="Simulation results" role="img"></canvas>
+<div class="controls">
+<button id="play">Play</button>
+<input type="range" id="seek" min="0" max="1000" step="1" value="0" aria-label="Timeline">
+<output id="time"></output><button id="reset">Reset</button>
+</div>
+<p id="about"></p>
+</section></main>
+<footer>Measured samples from Physis. Playback speed varies by experiment. The mesh, ray and voltage views explore static results.</footer>
+<script>
+"use strict";
+const packed=/*MEASUREMENTS*/;
+const data={};
+for(const [key,payload] of Object.entries(packed)){
+  data[key]=new Float32Array(Uint8Array.from(atob(payload),x=>x.charCodeAt(0)).buffer);
+}
+const el=id=>document.getElementById(id);
+const ctx=el('view').getContext('2d');
+const ink='#e4f1ff',muted='#9db4cb',teal='#6bf8d5',gold='#ffbc73',blue='#65a7ff';
+const clamp=x=>Math.max(0,Math.min(x,1));
+function text(x,y,s,color=ink,size=21,align='left'){
+  ctx.font='500 '+size+'px "Open Sans", system-ui, sans-serif';
+  ctx.textAlign=align;ctx.fillStyle=color;ctx.fillText(s,x,y);
+}
+function line(points,color,width=1,fill=false){
+  ctx.beginPath();
+  for(const [x,y] of points)ctx.lineTo(x,y);
+  if(fill){ctx.fillStyle=color;ctx.fill()}
+  else{ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke()}
+}
+function dot(x,y,r,color){
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill();
+}
+function background(){
+  const g=ctx.createLinearGradient(0,0,0,568);
+  g.addColorStop(0,'#101f36');g.addColorStop(1,'#091320');
+  ctx.fillStyle=g;ctx.fillRect(0,0,1000,568);
+}
+function sample(values,rowSize,position){
+  const j=Math.floor(position),w=position-j;
+  return i=>values[rowSize*j+i]*(1-w)+(w?values[rowSize*(j+1)+i]*w:0);
+}
+function sprite(r,color){
+  const c=document.createElement('canvas');c.width=c.height=2*r;
+  const g=c.getContext('2d'),s=g.createRadialGradient(.67*r,.45*r,0,r,r,r);
+  s.addColorStop(0,'#f6fffd');s.addColorStop(.23,color);s.addColorStop(1,'#10335d');
+  g.fillStyle=s;g.beginPath();g.arc(r,r,r,0,2*Math.PI);g.fill();return c;
+}
+const water=[sprite(20,'#4190ee'),sprite(20,'#47c9fc'),sprite(20,'#76f5e4')];
+const balls=[sprite(100,'#61f5c9'),sprite(100,'#ffac58')];
+function splash(t){
+  const v=sample(data.splash,2099*3,t*64);
+  const project=(x,y,z)=>[500+470*(x-.6)+225*(y-.4),431+64*(x-.6)-126*(y-.4)-436*z];
+  function edge(x,y,X,Y,z){line([project(x,y,z),project(X,Y,z)],'#436783',1.6)}
+  for(let i=0;i<=12;i++)edge(i/10,0,i/10,.8,0);
+  for(let i=0;i<=8;i++)edge(0,i/10,1.2,i/10,0);
+  const points=[];
+  for(let i=0;i<2099*3;i+=3){
+    const x=v(i),y=v(i+1),z=v(i+2);
+    points.push([...project(x,y,z),y-0.48*x-0.33*z,z]);
+  }
+  points.sort((a,b)=>b[2]-a[2]);
+  for(const [x,y,,z] of points)ctx.drawImage(water[z>.27?2:z>.17?1:0],x-13,y-13,26,26);
+  text(36,47,'2,099 water particles',teal);text(965,530,'1.2 × 0.8 m tank',muted,20,'right');
+}
+function collide(t){
+  const pos=sample(data.collide,6,240*t);
+  ctx.fillStyle='#1b3450';ctx.fillRect(48,466,904,7);
+  text(55,514,'Floor',muted);
+  for(let i=0;i<2;i++){
+    const xy=p=>[500+230*p(2*i),466-230*p(2*i+1)];
+    const trail=[];
+    for(let j=0;j<=Math.floor(240*t);j++)trail.push(xy(sample(data.collide,6,j)));
+    line(trail,i?'#f7a55785':'#6bffda85',3);
+    const [x,y]=xy(pos);dot(x,466,7,'#89b5cf');
+    ctx.drawImage(balls[i],x-46,y-46,92,92);
+  }
+  text(42,54,'Two spheres · 1 kg each',ink,22);
+  text(958,54,'Gravity  9.81 m/s²',muted,21,'right');
+}
+function heatmap(n,color,x,y,width){
+  const tmp=document.createElement('canvas');tmp.width=tmp.height=n;
+  const g=tmp.getContext('2d'),im=g.createImageData(n,n);
+  for(let k=0;k<n*n;k++)im.data.set([...color(k),255],4*((n-1-Math.floor(k/n))*n+k%n));
+  g.putImageData(im,0,0);ctx.imageSmoothingEnabled=true;
+  ctx.drawImage(tmp,x,y,width,width);
+}
+function weather(t){
+  const a=sample(data.weather,48*48*3,96*t);
+  text(50,64,'Smoke',gold,24);text(528,64,'Cloud and rain',teal,24);
+  heatmap(48,i=>{
+    const m=Math.sqrt(clamp(a(3*i)*1.1));
+    return [12+243*m,33+157*m,54+45*m];
+  },50,90,420);
+  heatmap(48,i=>{
+    const c=Math.sqrt(clamp(a(3*i+1)/0.00048)),r=Math.sqrt(clamp(a(3*i+2)/0.00020));
+    return [12+c*240,33+c*220+r*98,54+c*200+r*231];
+  },528,90,420);
+  text(50,545,'Ground to 1 km',muted,19);text(528,545,'White cloud   /   Blue rain',muted,19);
+}
+function blast(t){
+  const a=sample(data.blast,28*28,t*32);
+  const pressure=i=>a(i)/1000;
+  heatmap(28,i=>{
+    const p=pressure(i)-100;
+    const q=clamp(Math.log1p(Math.abs(p))/Math.log(100));
+    return p<0?[13+25*q,33+148*q,54+183*q]:[13+320*q,33+146*q*q,54+34*q*q];
+  },62,67,440);
+  text(554,150,'Gas pressure',ink,29);
+  text(554,210,'Above 100 kPa',gold,22);
+  text(554,255,'Below 100 kPa',blue,22);
+  text(554,370,'Peak on this slice',muted);
+  const peak=Math.max(...Array.from({length:784},(_,i)=>pressure(i)));
+  text(554,420,peak.toFixed(1)+' kPa',ink,36);
+  text(64,545,'Near the middle of the cube',muted,18);
+}
+function wave(t){
+  const a=sample(data.wave,320,144*t);
+  for(let k=0;k<2;k++){
+    const y=250+223*k,col=k?gold:teal;
+    text(68,y-152,k?'Magnetic field · nanoteslas':'Electric field · volts per metre',col,24);
+    const points=Array.from({length:160},(_,i)=>[70+(i+.5*k)*860/160,y-120*a(i*2+k)*(k?299792458:1)]);
+    line([[70,y],[930,y]],'#47647c',2);
+    line([[70,y],...points,[930,y]],col+'22',1,true);
+    line(points,col,4);
+    const peak=Math.max(...Array.from({length:160},(_,i)=>a(i*2+k)));
+    text(930,y-150,'Peak  '+(peak*(k?1e9:1)).toFixed(3),ink,22,'right');
+  }
+  text(70,526,'0 m',muted);text(930,526,'1 m',muted,21,'right');
+}
+function plates(t){
+  const left=110,top=88,w=780,h=350;
+  for(let i=0;i<=16;i++){
+    const v=data.plates[2*i]/5;
+    ctx.fillStyle='rgb('+[20+148*v,64+60*v,107+80*(1-v)].join(',')+')';
+    ctx.fillRect(left+w*i/17,top,Math.ceil(w/17),h);
+  }
+  for(const x of [left,left+w]){ctx.fillStyle=x===left?gold:blue;ctx.fillRect(x-6,top-14,12,h+28)}
+  for(let j=1;j<=4;j++){
+    const y=top+h*j/5;
+    line([[left+50,y],[838,y]],ink,2);
+    line([[824,y-8],[838,y],[824,y+8]],ink,3);
+  }
+  const i=Math.round(16*t),x=left+w*i/16;
+  line([[x,top-22],[x,top+h+22]],teal,5);
+  text(100,53,'5 V',gold);text(900,53,'0 V',blue,21,'right');
+  text(96,519,'Voltage  '+data.plates[2*i].toFixed(3)+' V',teal,24);
+  text(904,519,'Field  '+data.plates[2*i+1].toFixed(1)+' V/m',ink,24,'right');
+}
+function mesh(t){
+  const c=Math.cos(2*Math.PI*t+.6),s=Math.sin(2*Math.PI*t+.6),v=data.mesh;
+  const surfaces=[];
+  for(let i=0;i<72;i+=9){
+    let p=[],depth=0;
+    for(let j=i;j<i+9;j+=3){
+      const x=v[j],y=v[j+1],z=v[j+2];
+      const u=x*c+z*s,d=-x*s+z*c;
+      p.push([500+202*u,278-202*(.94*y+.34*d)]);depth+=.94*d-.34*y;
+    }
+    surfaces.push([p,depth]);
+  }
+  for(const [p,d] of surfaces.sort((a,b)=>b[1]-a[1])){
+    line(p,d>0?'#1e465f':'#247986',1,true);line([...p,p[0]],teal,2.2);
+  }
+  text(40,51,'prism.obj',teal,24);text(960,525,'6 vertices   /   8 triangles',muted,21,'right');
+}
+function optics(t){
+  const p=(x,y)=>[500+x*207,263-y*207],v=data.optics;
+  const tri=[p(-1,-.75),p(1,-.75),p(0,.75)];
+  line(tri,'#225171',1,true);line([...tri,tri[0]],'#81cef0',3);
+  const path=[p(-2,.4),p(v[0],v[1]),p(v[6],v[7]),p(v[12],v[13]),p(v[12]+.58*v[14],v[13]+.58*v[15])];
+  for(let j=0;j<4;j++){
+    const q=clamp(t*4-j);
+    if(q===0)continue;
+    const from=path[j],to=path[j+1];
+    const end=from.map((a,i)=>a+(to[i]-a)*q);
+    ctx.shadowBlur=16;ctx.shadowColor=gold;line([from,end],gold,4);ctx.shadowBlur=0;
+    if(j<3 && q===1)dot(...to,6,ink);
+  }
+  text(55,74,'Air',muted,23);text(480,350,'Glass',ink,25,'center');
+  text(692,169,'Internal reflection',teal,21);
+  line([[580,206],[675,163]],teal,1);
+  const transmitted=(1-v[5])*(1-v[17]);
+  text(940,517,'Transmitted power  '+(100*transmitted).toFixed(1)+'%',gold,21,'right');
+}
+const models=[
+  ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. The model omits air drag and surface tension.',t=>(.8*t).toFixed(3)+' s'],
+  ['Impact','Colliding spheres','2 s · 3D',collide,'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>(2*t).toFixed(3)+' s'],
+  ['Cloud','Warm air rising','240 s · 2D',weather,'Both panels show the same air. A warm plume carries smoke up, cools and forms cloud. Some water turns into rain and falls. Colours are scaled separately to reveal small amounts.',t=>(240*t).toFixed(1)+' s'],
+  ['Pressure','Expanding gas','0.60 ms · 3D',blast,'Gas starts at eight times ambient pressure in a sphere. The colour scale compresses the pressure range so you can see the outgoing shock and the low pressure behind it.',t=>(.6*t).toFixed(3)+' ms'],
+  ['Wave','Light in a vacuum','2.40 ns · 1D',wave,'One electromagnetic pulse travels across a metre. The electric and magnetic samples are half a cell and half a step apart. Each plot uses its own vertical scale.',t=>(2.401661485*t).toFixed(3)+' ns'],
+  ['Voltage','Charged plates','Static · 3D',plates,'Move the probe across a one-centimetre gap. Voltage falls steadily, so the field between the plates is uniform. Arrows show the direction a positive charge would accelerate.',t=>(10*Math.round(t*16)/16).toFixed(3)+' mm'],
+  ['Mesh','Imported prism','OBJ · 3D',mesh,'Turn the imported solid to inspect its triangular faces. The same shape works as a flow obstacle and a transparent optical element.',t=>Math.round(360*t)+'°'],
+  ['Glass','A ray through a prism','Ray path · 3D',optics,'The ray bends at entry, reflects completely inside the glass and bends again at exit. The drawing reveals the path segment by segment. It does not represent travel time.',t=>Math.round(100*t)+'%']
+];
+function draw(k,t){background();models[k][3](t)}
+// Interface
+let active=0,position=0,playing=false,previous=0,pending=0;
+const nav=el('nav'),seek=el('seek'),play=el('play');
+function render(){
+  draw(active,position);
+  seek.value=position*1000;
+  el('time').textContent=models[active][5](position);
+  play.textContent=playing?'Pause':position>=1?'Replay':'Play';
+}
+function select(k){
+  active=k;position=k===5 ? .5 : k===7 ? 1 : 0;playing=false;
+  [...nav.children].forEach((button,i)=>button.setAttribute('aria-pressed',i===k));
+  el('name').textContent=models[k][1];el('value').textContent=models[k][2];
+  el('about').textContent=models[k][4];el('view').setAttribute('aria-label',models[k][1]);
+  seek.setAttribute('aria-label',k===5?'Probe position':k===6?'Rotation':'Playback');
+  render();
+}
+for(const [k,m] of models.entries()){
+  const button=document.createElement('button');button.textContent=m[0];button.onclick=()=>select(k);nav.append(button);
+}
+seek.oninput=()=>{playing=false;position=Number(seek.value)/1000;render()};
+el('reset').onclick=()=>{playing=false;position=0;render()};
+function tick(now){
+  if(!playing)return;
+  position=clamp(position+(now-previous)/8500);previous=now;
+  if(position>=1)playing=false;
+  render();if(playing)pending=requestAnimationFrame(tick);
+}
+play.onclick=()=>{
+  cancelAnimationFrame(pending);
+  if(position===1)position=0;
+  playing=!playing;previous=performance.now();render();
+  if(playing)pending=requestAnimationFrame(tick);
+};
+select(0);
+</script>
+</body></html>

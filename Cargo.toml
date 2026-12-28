@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 physis-core = { path = "crates/physis-core" }
+physis-sim = { path = "crates/physis-sim" }
 physis-equations = { path = "crates/physis-equations" }
 physis-syntax = { path = "crates/physis-syntax" }
 physis-physir = { path = "crates/physis-physir" }

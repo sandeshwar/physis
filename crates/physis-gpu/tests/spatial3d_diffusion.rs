@@ -201,7 +201,7 @@ fn multi_face_outflow_budget_preserves_total_molecules() {
     };
     let graph = Graph::cube(3, 3, 3, 1, 1.0, 1.0);
     let slots = graph.slots();
-    let centre = (1 * 3 + 1) * 3 + 1;
+    let centre = slots / 2;
     let mut counts = vec![0_u64; slots];
     counts[centre] = 1;
     // Set carried residuals so all 6 incident faces try to pull 1 molecule out

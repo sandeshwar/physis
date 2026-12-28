@@ -290,7 +290,7 @@ pub fn tau_leap(
 
     while time < t_end {
         let mut dt = step.min(t_end - time);
-        if !(dt > 0.0) || time + dt <= time {
+        if !(dt.is_finite() && dt > 0.0) || time + dt <= time {
             return Err(StochasticError::StepRejected { time, tau: dt });
         }
         let mut accepted = None;
@@ -332,7 +332,7 @@ pub fn tau_leap(
             // permanently shrinking the nominal step size.
             *rng = saved;
             dt *= 0.5;
-            if !(dt > 0.0) || time + dt <= time {
+            if !(dt.is_finite() && dt > 0.0) || time + dt <= time {
                 break;
             }
         }

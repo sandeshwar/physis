@@ -9,17 +9,13 @@
 //! solves the incompressible Navier–Stokes equations exactly: the nonlinear
 //! term is a pressure gradient and the field decays as `exp(−νk²t)` with
 //! `k² = 2` (rate `2ν`); its kinetic energy decays as `exp(−2νk²t)` with
-//! `2νk² = 4ν`. The velocity is smooth and divergence-free, so the
-//! minmod limiter in [`AdvectionScheme::LimitedSecondOrderUpwind`] is inactive
-//! over the bulk of the domain and the momentum operator should show its
-//! second-order spatial accuracy. The study refines `n = 16, 32, 64` at fixed
-//! viscosity and a short integration time so that the spatial truncation error
-//! dominates the time-stepping error; the L2 error against the analytic decay,
-//! the measured decay rate, and the observed order are reported.
+//! `2νk² = 4ν`.
 //!
-//! Alongside the order study the test checks that the kinetic-energy decay
-//! rate stays within 2 % of the analytic rate at every resolution, keeping the
-//! resolution-accuracy claim honest.
+//! On coarse grids, upwind damping and the under-resolved viscous decay
+//! partially cancel. The full cubic runs therefore check actual error at
+//! each resolution. For the asymptotic order study we refine the two active
+//! axes together and scale the first-order time step as h². A fixed step
+//! would eventually make the time integration error dominate.
 
 use physis_discir::flow3d::{FlowBounds3D, FlowConfig3D, IncompressibleFlow3D};
 use physis_discir::{AdvectionScheme, CflControl3D, Grid3D, KahanSum};
@@ -30,6 +26,9 @@ const AMPLITUDE: f64 = 0.05;
 const DECAY_RATE: f64 = 4.0 * VISCOSITY;
 const DURATION: f64 = 0.02;
 const STEPS: usize = 10;
+/// The exact solution has zero y derivatives. Four periodic layers span
+/// the limited upwind stencil, still covering [0, 2π] in y at every n.
+const Y_LAYERS: usize = 4;
 
 fn exact_velocity(x: f64, z: f64, decay: f64) -> [f64; 3] {
     [
@@ -55,9 +54,8 @@ fn kinetic_energy(flow: &IncompressibleFlow3D) -> f64 {
 
 /// Relative L2 velocity error against the analytic field at time `t`.
 ///
-/// The staggered velocity lives on the `x` and `z` face centres; the error is
-/// gathered there for the two active components. The `y` component is
-/// identically zero in the analytic field and remains zero to round-off.
+/// Include each staggered face once. Across a periodic seam the final
+/// face repeats the first, and the analytic y component is zero.
 fn relative_velocity_error(flow: &IncompressibleFlow3D, t: f64) -> f64 {
     let grid = flow.grid().clone();
     let [x0, _, z0] = grid.origin();
@@ -67,39 +65,25 @@ fn relative_velocity_error(flow: &IncompressibleFlow3D, t: f64) -> f64 {
     let mut error = KahanSum::new();
     let mut norm = KahanSum::new();
 
-    for k in 0..grid.nz() {
-        for j in 0..grid.ny() {
-            for i in 0..=grid.nx() {
-                let x = x0 + i as f64 * grid.dx();
-                let z = z0 + (k as f64 + 0.5) * grid.dz();
-                let exact = exact_velocity(x, z, decay)[0];
-                let actual = flow.velocity().x_at(i as isize, j as isize, k as isize);
-                let diff = actual - exact;
-                error.add(diff * diff);
-                norm.add(exact * exact);
-            }
-        }
-    }
-    for k in 0..=grid.nz() {
-        for j in 0..grid.ny() {
-            for i in 0..grid.nx() {
-                let x = x0 + (i as f64 + 0.5) * grid.dx();
-                let z = z0 + k as f64 * grid.dz();
-                let exact = exact_velocity(x, z, decay)[2];
-                let actual = flow.velocity().z_at(i as isize, j as isize, k as isize);
-                let diff = actual - exact;
-                error.add(diff * diff);
-                norm.add(exact * exact);
-            }
-        }
+    for (i, j, k) in grid.iter_cells() {
+        let x = x0 + i as f64 * grid.dx();
+        let z = z0 + k as f64 * grid.dz();
+        let u = exact_velocity(x, z + 0.5 * grid.dz(), decay)[0];
+        let w = exact_velocity(x + 0.5 * grid.dx(), z, decay)[2];
+        let (i, j, k) = (i as isize, j as isize, k as isize);
+        let du = flow.velocity().x_at(i, j, k) - u;
+        let dv = flow.velocity().y_at(i, j, k);
+        let dw = flow.velocity().z_at(i, j, k) - w;
+        error.add(du * du + dv * dv + dw * dw);
+        norm.add(u * u + w * w);
     }
 
     (error.value() / norm.value()).sqrt()
 }
 
-fn run(n: usize) -> (f64, f64) {
+fn run(n: usize, ny: usize, steps: usize) -> (f64, IncompressibleFlow3D) {
     let extent = std::f64::consts::TAU;
-    let grid = Grid3D::cube(extent, n).unwrap();
+    let grid = Grid3D::new(0.0, 0.0, 0.0, extent, extent, extent, n, ny, n).unwrap();
     let config = FlowConfig3D::new(VISCOSITY)
         .with_bounds(FlowBounds3D::periodic())
         .with_advection(AdvectionScheme::LimitedSecondOrderUpwind);
@@ -108,8 +92,8 @@ fn run(n: usize) -> (f64, f64) {
 
     let initial_energy = kinetic_energy(&flow);
     let cfl = CflControl3D::default();
-    let dt = DURATION / STEPS as f64;
-    for _ in 0..STEPS {
+    let dt = DURATION / steps as f64;
+    for _ in 0..steps {
         flow.step(&cfl, dt, None, None).unwrap();
     }
     assert!(
@@ -122,27 +106,55 @@ fn run(n: usize) -> (f64, f64) {
     let final_energy = kinetic_energy(&flow);
     let measured_rate = -(final_energy / initial_energy).ln() / DURATION;
     let rate_error_percent = ((measured_rate - DECAY_RATE) / DECAY_RATE).abs() * 100.0;
-    (error, rate_error_percent)
+    println!(
+        "Taylor–Green {n}×{ny}×{n}, {steps} steps: relative L2 error = {error:e}, decay-rate error = {rate_error_percent:.3}%"
+    );
+    assert!(
+        rate_error_percent < 2.0,
+        "n={n}: decay-rate error {rate_error_percent:.3}% exceeds 2%"
+    );
+    (error, flow)
+}
+
+#[test]
+fn cubic_grid_velocity_and_decay_match_analytic_vortex() {
+    for (n, ceiling) in [(16, 6.5e-6), (32, 2.05e-6), (64, 5.4e-7)] {
+        let (error, cube) = run(n, n, STEPS);
+        assert!(
+            error < ceiling,
+            "n={n}: relative L2 error {error:e} exceeds {ceiling:e}"
+        );
+        if n == 32 {
+            // Verify that reducing the inactive direction leaves the
+            // staggered velocity field unchanged across all y layers.
+            let (_, thin) = run(n, Y_LAYERS, STEPS);
+            let a = cube.velocity();
+            let b = thin.velocity();
+            for (full, reduced) in [(&a.x, &b.x), (&a.y, &b.y), (&a.z, &b.z)] {
+                for (i, j, k) in cube.grid().iter_cells() {
+                    let (i, k) = (i as isize, k as isize);
+                    let actual = full.value(i, j as isize, k);
+                    let expected = reduced.value(i, (j % Y_LAYERS) as isize, k);
+                    assert!((actual - expected).abs() < 1e-11 * AMPLITUDE);
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn velocity_error_converges_second_order_and_decay_rate_stays_accurate() {
     let mut previous: Option<f64> = None;
     let mut orders = Vec::new();
-    for n in [16, 32, 64] {
-        let (error, rate_error_percent) = run(n);
-        let order = previous.map(|prev| (prev / error).log2());
-        println!(
-            "taylor-green 3d n={n:3}: relative L2 error = {error:e}, order = {order:?}, decay-rate error = {rate_error_percent:.3}%"
-        );
-        if let Some(order) = order {
+    for n in [32_usize, 64, 128] {
+        let steps = STEPS * (n / 32).pow(2);
+        let (error, _) = run(n, Y_LAYERS, steps);
+        if let Some(prev) = previous {
+            let order = (prev / error).log2();
+            println!("order {} → {n}: {order:.3}", n / 2);
             orders.push(order);
         }
         previous = Some(error);
-        assert!(
-            rate_error_percent < 2.0,
-            "n={n}: decay-rate error {rate_error_percent:.3}% exceeds 2%"
-        );
     }
 
     let mean = orders.iter().sum::<f64>() / orders.len() as f64;

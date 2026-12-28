@@ -193,3 +193,65 @@ fn periodic_pressure_solve_stays_accurate() {
         iterations[1]
     );
 }
+
+#[test]
+fn zero_cpu_iterations_never_request_a_device_projection() {
+    use physis_discir::flow3d::FlowError3D;
+
+    let (grid, body, velocity) = fixture(8);
+    let mut config = FlowConfig3D::new(0.0).with_bounds(FlowBounds3D::no_slip());
+    config.pressure_max_iterations = 0;
+    let mut flow = IncompressibleFlow3D::new(grid, config).unwrap();
+    flow.set_velocity(velocity);
+    let cfl = CflControl3D::default();
+    let before = flow.velocity().clone();
+    let predictor = flow.predict_velocity(&cfl, DT, None, Some(&body)).unwrap();
+    for result in [
+        flow.step(&cfl, DT, None, Some(&body)),
+        flow.step_from_prediction(&cfl, DT, predictor, None, Some(&body)),
+    ] {
+        assert!(matches!(
+            result,
+            Err(FlowError3D::PressureFailed { iterations: 0, residual }) if residual > 0.99
+        ));
+    }
+    assert_eq!(flow.time(), 0.0);
+    assert_eq!(flow.velocity(), &before);
+}
+
+#[test]
+fn device_staging_keeps_the_unprojected_prediction_and_impulse_budget() {
+    use physis_discir::flow3d::{Brinkman3D, MomentumBalance3D};
+
+    let (grid, body, _) = fixture(8);
+    let config = FlowConfig3D::new(0.01)
+        .with_density(998.0)
+        .with_brinkman(Brinkman3D::new(1e-4))
+        .with_bounds(FlowBounds3D::no_slip());
+    let mut flow = IncompressibleFlow3D::new(grid, config).unwrap();
+    flow.set_velocity_fn(|_, _, _| [0.01, 0.0, 0.0]);
+    let cfl = CflControl3D::default();
+    let prediction = flow
+        .predict_velocity(&cfl, 0.001, None, Some(&body))
+        .unwrap();
+    let before = flow.velocity().clone();
+    let mut wrong_grid = prediction.clone();
+    wrong_grid.velocity.x = Scalar3D::x_face(Grid3D::cube(1.0, 3).unwrap());
+    assert!(flow.stage_for_device_projection(&cfl, wrong_grid).is_err());
+    assert_eq!(flow.time(), 0.0);
+    assert_eq!(flow.velocity(), &before);
+
+    let mut budget = MomentumBalance3D::begin(flow.momentum());
+    let step = flow
+        .stage_for_device_projection(&cfl, prediction.clone())
+        .unwrap();
+    assert_eq!(flow.time(), prediction.dt);
+    assert_eq!(flow.velocity(), &prediction.velocity);
+    assert_eq!(step.impulse.drag, prediction.drag);
+    assert_eq!(step.impulse.pressure, [0.0; 3]);
+    assert!(step.max_divergence > 0.01);
+    assert_eq!(step.pressure_iterations, 0);
+    assert!(step.pressure_residual.is_infinite());
+    budget.account(&step.impulse, step.inflow, step.outflow);
+    assert!(budget.finish(flow.momentum()).residual_relative() < 1e-13);
+}

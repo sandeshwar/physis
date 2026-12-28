@@ -632,6 +632,26 @@ impl Flow3DBody {
         temperature: Option<&Scalar3D>,
         prediction: MomentumPrediction3D,
     ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
+        self.advance_with_flow_step(|flow, region| {
+            flow.step_from_prediction(cfl, dt_requested, prediction, temperature, Some(region))
+        })
+    }
+
+    /// Stage the momentum and sphere update for an external projector.
+    /// Project the predicted flow against the pre-step body region before
+    /// using its velocity or recording final pressure and momentum metrics.
+    pub fn stage_for_device_projection(
+        &mut self,
+        cfl: &CflControl3D,
+        prediction: MomentumPrediction3D,
+    ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
+        self.advance_with_flow_step(|flow, _| flow.stage_for_device_projection(cfl, prediction))
+    }
+
+    fn advance_with_flow_step(
+        &mut self,
+        advance: impl FnOnce(&mut IncompressibleFlow3D, &Region3D) -> Result<FlowStep3D, FlowError3D>,
+    ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
         self.stage_body()?;
         let density = self.flow.config().density;
         let added_mass = self.body.added_mass(density, &self.region, &self.grid);
@@ -648,13 +668,7 @@ impl Flow3DBody {
         let body_angular_before = scale3(self.body.angular_velocity, carried_inertia);
         let total_angular_before = add3(fluid_angular_before, body_angular_before);
 
-        let flow_step = self.flow.step_from_prediction(
-            cfl,
-            dt_requested,
-            prediction,
-            temperature,
-            Some(&self.region),
-        )?;
+        let flow_step = advance(&mut self.flow, &self.region)?;
         let body_step = self.body.advance(
             flow_step.dt,
             flow_step.impulse.drag,

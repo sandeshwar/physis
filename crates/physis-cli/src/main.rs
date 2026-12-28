@@ -13,6 +13,7 @@ use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
 mod constitutive;
+mod experiments;
 mod export;
 mod gpu;
 mod lower;
@@ -33,6 +34,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Run a physical simulation or inspect a mesh (CPU)
+    Simulate(experiments::Simulation),
     /// Type-check a Physis module
     Check {
         /// Path to the Physis module to check
@@ -139,6 +142,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let status = match &cli.command {
+        Command::Simulate(simulation) => simulation.run(),
         Command::Check { file, json } => check(file, *json),
         Command::Compile { file, grid } => compile(file, *grid),
         Command::Fmt { file, check } => fmt(file, *check),

@@ -21,9 +21,12 @@ light or dark theme.
 
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
-The workspace contains thirteen libraries, the `physis-cli` driver and
+The workspace contains fourteen libraries, the `physis-cli` driver and
 the `xtask` repository task runner. The diagram predates the equation
-compiler and CLI field export through `physis-io`.
+compiler, simulation library and CLI field export through `physis-io`.
+The [simulation commands](simulations.md) call `physis-sim` directly.
+They use the same 3D masks and 2D flow solver as `physis-discir`.
+
 `physis-mpm` runs through the `SoftBody<Material>` lowering,
 `physis-space` runs through `physis-discir`'s tiled and adaptive brick modules
 when `--tiles BX BY [BZ]` or `--amr` is passed for a 2D or 3D conduction path,
@@ -40,7 +43,8 @@ fallback).
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-equations` | Compile and integrate scalar evolution laws | `core`, `syntax`, `physir` | yes |
-| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
+| `physis-sim` | Geometry and CPU simulation models | `discir` | no, used by `physis simulate` |
+| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D/3D transport, 2D/3D adaptive brick stepping, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow, the 2D/3D `--tiles` brick layouts and the 2D/3D `--amr` brick stepping; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
@@ -53,7 +57,7 @@ fallback).
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
-record: `physis-cli` links `equations`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm` and (by default)
+record: `physis-cli` links `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm` and (by default)
 `surrogate`; `physis-discir` links `physis-space` for its brick decomposition,
 and `physis-reaction` links it for the spatial SSA; `physis-scale`, `physis-io`
 and `physis-surrogate` hang off `discir` or `space`. The dependency direction is
@@ -525,9 +529,13 @@ run by `cargo test`:
   disc in cold fluid at `Ra_D = 1382` cools while a buoyant plume rises; the
   32²/48²/64² solid temperature drops are `0.2803`/`0.2825`/`0.2838`, the 64²
   plume peaks at `0.27168 m/s`, and temperature stays in `[0, 1]`.
-- **3D Taylor–Green** (`taylor_green3d_order.rs`): the decaying vortex on
-  16/32/64³ converges at mean observed velocity order `1.979` with decay-rate
-  errors below `0.05%`.
+- **3D Taylor–Green** (`taylor_green3d_order.rs`) checks the decaying vortex
+  on 16³, 32³ and 64³ grids with ten steps each. The decay-rate errors stay
+  below `0.05%`. The order study refines the active x and z directions
+  from 32 to 64 to 128 cells with 10, 40 and 160 steps respectively.
+  The exact solution is independent of y. Four periodic layers span the
+  same y extent and reproduce the 32³ velocity field at matching resolution.
+  The mean observed velocity order is `1.885`.
 - **3D multigrid Poisson** (`poisson3d_order.rs`): a manufactured pressure on
   16/32/64³ converges at mean observed order `2.001` with `10`/`11`/`13` CG
   iterations.
@@ -775,20 +783,20 @@ grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
 spatial engine: exact
 spatial solver: spatial3d continuum bridge (threshold 1 molecule)
-steps: 202
-simulated seconds: 5.0000000000001386
+steps: 605
+simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 555
-O2 molecules before: 33068903301
-O2 inflow through wall: 22326835493 molecules
+steady-state warm-up steps: 1664
+O2 molecules before: 32657232962
+O2 inflow through wall: 22042624058 molecules
 O2 outflow through wall: 0 molecules
-O2 consumed by respiration: 20665379430 molecules
-O2 molecules after: 34730359364
+O2 consumed by respiration: 20405182842 molecules
+O2 molecules after: 34294674178
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1678493513484398e-7 mol/(m² s)
-min tissue O2: 0.00017263264164914374 mol/m³
-mean tissue O2: 0.0017649362896744352 mol/m³
-diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
+O2 wall flux: 1.1529831093270558e-7 mol/(m² s)
+min tissue O2: 0.0001599389867286212 mol/m³
+mean tissue O2: 0.0017427291709405954 mol/m³
+diffusion length: 0.00011997793066431172 m (analytic lambda 0.00012598815766974242 m, error 4.77%)
 ```
 
 The spatial SSA has no full GPU path, but the exact hybrid engine's continuum
@@ -816,20 +824,20 @@ grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
 spatial engine: tau-leaping
 spatial solver: spatial3d tau-leaping (all cells stochastic)
-steps: 202
-simulated seconds: 5.0000000000001386
+steps: 605
+simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 555
-O2 molecules before: 32454260274
-O2 inflow through wall: 61177699066 molecules
-O2 outflow through wall: 39276072246 molecules
-O2 consumed by respiration: 20275984722 molecules
-O2 molecules after: 34079902372
+steady-state warm-up steps: 1664
+O2 molecules before: 32454000258
+O2 inflow through wall: 61177445945 molecules
+O2 outflow through wall: 39275918724 molecules
+O2 consumed by respiration: 20276642346 molecules
+O2 molecules after: 34078885133
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
-min tissue O2: 0.00015384746172406545 mol/m³
-mean tissue O2: 0.0017317507259488848 mol/m³
-diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.1456027598091214e-7 mol/(m² s)
+min tissue O2: 0.00015380201495682094 mol/m³
+mean tissue O2: 0.0017317255524815422 mol/m³
+diffusion length: 0.00011889276242813098 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
 ```
 
 ### The MPM soft-body run
@@ -1340,12 +1348,12 @@ steps one uniform grid.
 | --- | --- | --- |
 | Workspace tests | 1170 passed, 0 failed (1137 library/integration + 34 doctests; one ignored) | `cargo test --workspace` (below) |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
-| Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686323, zero drift | `physis run --backend cpu` |
+| Coupled hot-sphere result | 598.9964179535083 K sphere, 293.1517366517634 K water, 51 steps, max CFL 0.015207727533686214, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179535209 K sphere, 293.1517366517635 K water, peak 0.0007926734403478766 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256); the 2D coupled momentum predictor uses the same gate | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
 | Device vs host path | 1.8× slower at 80², 7.9× faster at 256², 59× faster at 512² end to end (release); CPU vs GPU 6.2× and 59× | measured against the mixed path (device thermal step, host prediction and projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
-| Plume | peak 0.0007926734404617871 m/s at 0.75 R off the axis; column mean 0.00015408439202784852 m/s over 48 cells; edge return flow -0.00011263889885697206 m/s | same run |
-| Pressure solve | 160.09803921568627 CG iterations per step on average, max 174; `max div v` 6.29502858531545e-15 1/s after projection | same run |
+| Plume | peak 0.0007926734404617748 m/s at 0.75 R off the axis; column mean 0.00015408439202782337 m/s over 48 cells; edge return flow -0.00011263889885700364 m/s | same run |
+| Pressure solve | 133.1764705882353 CG iterations per step on average, max 146; `max div v` 1.7252231544404029e-15 1/s after projection | same run |
 | Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
 | 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
@@ -1376,7 +1384,7 @@ steps one uniform grid.
 | de Vahl Davis cavity | Ra = 1e3: Nu 1.12012 (benchmark 1.118); Ra = 1e4: Nu 2.26813 (benchmark 2.243); |u|max 3.703 / 19.618 on 32² | `physis-discir` `natural_convection_cavity` test |
 | Rayleigh–Bénard at Ra = 5000 | Nu 2.1393 vs Clever & Busse 2.112 (+1.3%); Ra = 3000: Nu 1.6772; +27.6% rise; max speed 18.134 | `physis-discir` `rayleigh_benard_finite_amplitude` test |
 | Conjugate convection | Ra_D 1382; solid temperature drops 0.2803/0.2825/0.2838 on 32²/48²/64²; 64² plume peak 0.27168 m/s; energy drift 1.528e-16 | `physis-discir` `conjugate_convection` test |
-| 3D Taylor–Green | 16/32/64³ relative L2 errors 2.535e-5, 6.499e-6, 1.632e-6; orders 1.964 and 1.993; mean 1.979 | `physis-discir` `taylor_green3d_order` test |
+| 3D Taylor–Green | Relative L2 errors on 16³, 32³ and 64³ grids are 6.425e-6, 2.000e-6 and 5.320e-7. The separate x–z refinement study gives orders 1.840 and 1.930 with mean 1.885. | `physis-discir` `taylor_green3d_order` test |
 | 3D multigrid Poisson | 16/32/64³ relative L2 3.219e-3, 8.036e-4, 2.008e-4; orders 2.002 and 2.001; CG 10/11/13 | `physis-discir` `poisson3d_order` test |
 | 3D heat mode (unit cube) | 16/32³ relative L2 2.402e-4, 5.961e-5; order 2.011 | `physis-discir` `heat3d_mode` test |
 | 3D square duct | 2×16×16 L2 error 0.8920%, peak u 0.734458 vs 0.736714; coarse/fine ratio 3.89 | `physis-discir` `flow3d_duct` test |
@@ -1384,8 +1392,8 @@ steps one uniform grid.
 | 3D temporal order | Coupled split: u order 1.047/1.083, T 1.035/1.077 on 16³; Heun thermal alone on 24³: T 2.039/2.044 | `physis-discir` `mms_temporal3d` test |
 | 3D MPM resampling | 90 → 144 particles by 54 splits; max particle axis 0.0298 → 0.0250 m; max stretch 1.492 → 1.499; mass exact, energy change 0; total-energy drift 6.866e-2 vs 3.002e-1 J | `physis-mpm` `resample3d` test |
 | 3D SSA threshold sweep | thresholds 1/100/1000 mean O₂ 242.27–242.41 (0.06% spread); resolved continuum 232.07 (0.79% from SSA); dt = 0.1 worst offset 5.28% | `physis-reaction` `spatial3d_threshold` test |
-| 3D tissue result | 16×8×8 grid, 202 steps, 555 warm-up steps, before 33,068,903,301, inflow 22,326,835,493, consumed 20,665,379,430, after 34,730,359,364 molecules, integer balance exact, diffusion length 1.2221565628142982e-4 m vs 1.2598815766974242e-4 m analytic (2.99%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
-| 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,454,260,274, inflow 61,177,699,066, outflow 39,276,072,246, consumed 20,275,984,722, after 34,079,902,372 (exact); diffusion length 1.1889037853277545e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
+| 3D tissue result | 16×8×8 grid, 605 steps, 1664 warm-up steps, before 32,657,232,962, inflow 22,042,624,058, consumed 20,405,182,842, after 34,294,674,178 molecules, integer balance exact, diffusion length 1.1997793066431172e-4 m vs 1.2598815766974242e-4 m analytic (4.77%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
+| 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,454,000,258, inflow 61,177,445,945, outflow 39,275,918,724, consumed 20,276,642,346, after 34,078,885,133 (exact); diffusion length 1.1889276242813098e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
 | 3D spatial tau-leaping (slab) | tissue slab: tau mean 231.22, exact SSA mean 230.25, continuum 232.10 (tau error 0.38%, SSA 0.80%) | `physis-reaction` `spatial3d_tau` test |
 | Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 0.0 | `physis run examples/conduction_2d.phys --amr` |
 | 3D MPM material validation | z-bar J2 yields at 1000.001 Pa, residual ε_zz 0.019815; damage peak 198.390 Pa vs f_t 200 Pa, dissipated 6.0535e-3 J vs G_c·A 5.7600e-3 J; wave speed 9.9863 m/s | `physis-mpm` `material_3d` test |
@@ -1539,20 +1547,20 @@ The 3D tissue run:
 grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
 spatial solver: spatial3d continuum bridge (threshold 1 molecule)
-steps: 202
-simulated seconds: 5.0000000000001386
+steps: 605
+simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 555
-O2 molecules before: 33068903301
-O2 inflow through wall: 22326835493 molecules
+steady-state warm-up steps: 1664
+O2 molecules before: 32657232962
+O2 inflow through wall: 22042624058 molecules
 O2 outflow through wall: 0 molecules
-O2 consumed by respiration: 20665379430 molecules
-O2 molecules after: 34730359364
+O2 consumed by respiration: 20405182842 molecules
+O2 molecules after: 34294674178
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1678493513484398e-7 mol/(m² s)
-min tissue O2: 0.00017263264164914374 mol/m³
-mean tissue O2: 0.0017649362896744352 mol/m³
-diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
+O2 wall flux: 1.1529831093270558e-7 mol/(m² s)
+min tissue O2: 0.0001599389867286212 mol/m³
+mean tissue O2: 0.0017427291709405954 mol/m³
+diffusion length: 0.00011997793066431172 m (analytic lambda 0.00012598815766974242 m, error 4.77%)
 ```
 
 The `SoftVolume3D` capillary example checks but does not lower:
@@ -1589,19 +1597,19 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727533686323
+max CFL: 0.015207727533686214
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.0019750133915201347 m/s
-mean upward velocity above sphere: 0.00015408439202784852 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0007926734404617871 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011263889885697206 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
-pressure CG iterations per step: mean 160.09803921568627, max 174
-max |div v| after projection: 6.29502858531545e-15 1/s
+max velocity: 0.0019750133915201174 m/s
+mean upward velocity above sphere: 0.00015408439202782337 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734404617748 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889885700364 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 133.1764705882353, max 146
+max |div v| after projection: 1.7252231544404029e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: 1.989459581703921e-18 N*m
+body torque about centre: -0.0 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m

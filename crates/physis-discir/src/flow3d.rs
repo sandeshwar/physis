@@ -1343,6 +1343,77 @@ impl IncompressibleFlow3D {
         )
     }
 
+    /// Stage a no-slip predictor for an external pressure projection.
+    ///
+    /// This is the intermediate handoff used by the coupled 3D GPU step.
+    /// It books momentum through the prediction (including the penalty),
+    /// leaving the pressure impulse and its diagnostics to the projector.
+    /// The caller must complete the projection before using the flow for
+    /// transport or for another step. The pressure residual is unbounded
+    /// until that projector replaces the intermediate diagnostics.
+    pub fn stage_for_device_projection(
+        &mut self,
+        cfl: &CflControl3D,
+        prediction: MomentumPrediction3D,
+    ) -> Result<FlowStep3D, FlowError3D> {
+        use crate::grid3d::Location3D;
+
+        let MomentumPrediction3D {
+            dt,
+            velocity,
+            drag,
+            penalty_torque,
+        } = prediction;
+        if self.config.bounds != FlowBounds3D::no_slip()
+            || self.clamp_dt(cfl, dt)? < dt
+            || !velocity.max_speed().is_finite()
+            || !drag.iter().chain(&penalty_torque).all(|x| x.is_finite())
+        {
+            return Err(FlowError3D::InvalidConfig("invalid device prediction"));
+        }
+        for (field, location) in [
+            (&velocity.x, Location3D::XFace),
+            (&velocity.y, Location3D::YFace),
+            (&velocity.z, Location3D::ZFace),
+        ] {
+            if field.grid() != &self.grid || field.location() != location {
+                return Err(FlowError3D::InvalidConfig(
+                    "device prediction grid mismatch",
+                ));
+            }
+        }
+        let before = self.momentum();
+        let angular_before = self.angular_momentum();
+        self.set_velocity(velocity);
+        self.time += dt;
+        let after = self.momentum();
+        let angular_after = self.angular_momentum();
+        let v = &self.velocity;
+        Ok(FlowStep3D {
+            dt,
+            pressure_iterations: 0,
+            pressure_residual: f64::INFINITY,
+            max_divergence: v.divergence().max_abs(),
+            courant: self.courant(&v.x, &v.y, &v.z, dt, cfl),
+            max_speed: v.max_speed(),
+            slip_speed: 0.0,
+            penalty_torque,
+            impulse: FlowImpulse3D {
+                advective: std::array::from_fn(|i| after[i] - before[i] - drag[i]),
+                drag,
+                ..FlowImpulse3D::default()
+            },
+            angular_impulse: FlowAngularImpulse3D {
+                advective: std::array::from_fn(|i| {
+                    angular_after[i] - angular_before[i] - penalty_torque[i]
+                }),
+                ..FlowAngularImpulse3D::default()
+            },
+            inflow: [0.0; 3],
+            outflow: [0.0; 3],
+        })
+    }
+
     /// Advances the flow from a momentum prediction computed elsewhere.
     ///
     /// The projection, boundary enforcement and diagnostics are the same as
@@ -4352,7 +4423,7 @@ mod review_fix_tests {
         assert_eq!(momentum3d::v_at(&v, &grid, walls, 1, 1, 4), -2.2);
         assert_eq!(momentum3d::w_at(&w, &grid, walls, 1, 1, -1), 0.75);
         assert_eq!(momentum3d::w_at(&w, &grid, walls, 1, 1, 5), -0.75);
-        let _ = w.set(0, 0, 0, [0.0]);
+        w.set(0, 0, 0, [0.0]);
     }
 
     #[test]

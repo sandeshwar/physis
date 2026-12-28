@@ -1190,10 +1190,9 @@ fn gpu_region_mean3d(field: &[f64], grid: GpuGrid3D, region: &Region3D) -> f64 {
 
 /// The GPU 3D coupled momentum projection.
 ///
-/// The host still predicts the momentum and applies Brinkman penalization,
-/// because physics code in `physis-discir` owns that split. The host projection
-/// is disabled for the GPU run and this structure projects the predictor with
-/// [`PressureProjection3D`]. The body mask is rebuilt when the body moves.
+/// The device momentum predictor supplies the penalized face velocities.
+/// The host stages these for [`PressureProjection3D`] without running a
+/// host pressure solve. The body mask is rebuilt when the body moves.
 struct DeviceProjection3D<'a> {
     device: &'a Device,
     cpu_grid: Grid3D,
@@ -1281,7 +1280,7 @@ impl<'a> DeviceProjection3D<'a> {
                 self.warm_start.as_deref(),
             )
             .map_err(|error| format!("GPU 3D pressure projection failed: {error}"))?;
-        if outcome.residual > self.tolerance && outcome.iterations >= self.max_iterations {
+        if !outcome.residual.is_finite() || outcome.residual > self.tolerance {
             return Err(format!(
                 "GPU 3D pressure projection failed: {} iterations left residual {:e}",
                 outcome.iterations, outcome.residual
@@ -1562,8 +1561,8 @@ impl<'a> GpuThermal3D<'a> {
     }
 }
 
-/// The 3D GPU momentum configuration: the host projection is disabled so the
-/// device projection can replace it.
+/// The 3D GPU momentum configuration. Device projection is selected by the
+/// explicit staging calls in both the held and moving body paths.
 fn flow_config_3d_gpu(config: &FlowThermal3DConfig) -> FlowConfig3D {
     let mut flow_config = FlowConfig3D::new(config.kinematic_viscosity)
         .with_density(config.density)
@@ -1571,7 +1570,6 @@ fn flow_config_3d_gpu(config: &FlowThermal3DConfig) -> FlowConfig3D {
         .with_bounds(FlowBounds3D::no_slip())
         .with_advection(AdvectionScheme::LimitedSecondOrderUpwind)
         .with_pressure_tolerance(1.0e-11);
-    flow_config.pressure_max_iterations = 0;
     if let Some(buoyancy) = config.buoyancy {
         flow_config = flow_config.with_buoyancy(buoyancy);
     }
@@ -1914,13 +1912,7 @@ fn execute_coupled_3d_held(
         )?;
         let prediction = momentum.predict(&config.grid, &flow, dt, &temperature, sphere)?;
         let mut flow_step = flow
-            .step_from_prediction(
-                &config.cfl,
-                dt,
-                prediction,
-                Some(&temperature),
-                Some(sphere),
-            )
+            .stage_for_device_projection(&config.cfl, prediction)
             .map_err(|error| format!("flow step failed: {error}"))?;
         let momentum_pred = flow.momentum();
         let angular_pred = flow.angular_momentum();
@@ -2095,7 +2087,7 @@ fn execute_coupled_3d_free(
             &region_before,
         )?;
         let mut step = coupled
-            .step_with_prediction(&config.cfl, dt, Some(&temperature), prediction)
+            .stage_for_device_projection(&config.cfl, prediction)
             .map_err(|error| format!("flow step failed: {error}"))?;
         let fluid_pred = coupled.flow().momentum();
         let angular_pred = coupled.flow().angular_momentum();

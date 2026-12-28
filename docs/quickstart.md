@@ -267,19 +267,19 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727533686323
+max CFL: 0.015207727533686214
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.0019750133915201347 m/s
-mean upward velocity above sphere: 0.00015408439202784852 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0007926734404617871 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011263889885697206 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
-pressure CG iterations per step: mean 160.09803921568627, max 174
-max |div v| after projection: 6.29502858531545e-15 1/s
+max velocity: 0.0019750133915201174 m/s
+mean upward velocity above sphere: 0.00015408439202782337 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007926734404617748 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011263889885700364 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+pressure CG iterations per step: mean 133.1764705882353, max 146
+max |div v| after projection: 1.7252231544404029e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: 1.989459581703921e-18 N*m
+body torque about centre: -0.0 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m
@@ -564,23 +564,23 @@ grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
 spatial engine: exact
 spatial solver: spatial3d continuum bridge (threshold 1 molecule)
-steps: 202
-simulated seconds: 5.0000000000001386
+steps: 605
+simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 555
-O2 molecules before: 33068903301
-O2 inflow through wall: 22326835493 molecules
+steady-state warm-up steps: 1664
+O2 molecules before: 32657232962
+O2 inflow through wall: 22042624058 molecules
 O2 outflow through wall: 0 molecules
-O2 consumed by respiration: 20665379430 molecules
-O2 molecules after: 34730359364
+O2 consumed by respiration: 20405182842 molecules
+O2 molecules after: 34294674178
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1678493513484398e-7 mol/(m² s)
-min tissue O2: 0.00017263264164914374 mol/m³
-mean tissue O2: 0.0017649362896744352 mol/m³
-diffusion length: 0.00012221565628142982 m (analytic lambda 0.00012598815766974242 m, error 2.99%)
+O2 wall flux: 1.1529831093270558e-7 mol/(m² s)
+min tissue O2: 0.0001599389867286212 mol/m³
+mean tissue O2: 0.0017427291709405954 mol/m³
+diffusion length: 0.00011997793066431172 m (analytic lambda 0.00012598815766974242 m, error 4.77%)
 ```
 
-The integer ledger closes exactly, and the measured diffusion length is 2.99%
+The integer ledger closes exactly, and the measured diffusion length is 4.77%
 from the analytic `√(D·Km/Vmax)` length.
 
 `--spatial-tau` runs the same 3D tissue grid with every cell stochastic and
@@ -596,20 +596,20 @@ grid: 16 x 8 x 8 cells (3.1497039417435604e-5 m per cell)
 backend: cpu (spatial 3D)
 spatial engine: tau-leaping
 spatial solver: spatial3d tau-leaping (all cells stochastic)
-steps: 202
-simulated seconds: 5.0000000000001386
+steps: 605
+simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 555
-O2 molecules before: 32454260274
-O2 inflow through wall: 61177699066 molecules
-O2 outflow through wall: 39276072246 molecules
-O2 consumed by respiration: 20275984722 molecules
-O2 molecules after: 34079902372
+steady-state warm-up steps: 1664
+O2 molecules before: 32454000258
+O2 inflow through wall: 61177445945 molecules
+O2 outflow through wall: 39275918724 molecules
+O2 consumed by respiration: 20276642346 molecules
+O2 molecules after: 34078885133
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
-min tissue O2: 0.00015384746172406545 mol/m³
-mean tissue O2: 0.0017317507259488848 mol/m³
-diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.1456027598091214e-7 mol/(m² s)
+min tissue O2: 0.00015380201495682094 mol/m³
+mean tissue O2: 0.0017317255524815422 mol/m³
+diffusion length: 0.00011889276242813098 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
 ```
 
 `--spatial-tau` is accepted only by the 3D spatial reaction solver and rejects

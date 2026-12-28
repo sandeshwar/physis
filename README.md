@@ -18,6 +18,16 @@ cargo run -p physis-cli -- compile examples/equations/exchange_2d.phys --grid 32
 cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --json
 ```
 
+Run the [eight simulation experiments](docs/simulations.md) with
+`physis simulate`. Import an OBJ or STL, collide objects, splash water into
+a pool, follow a pressure wave or rising smoke, calculate electric fields,
+propagate an electromagnetic pulse or trace light through glass.
+
+```sh
+cargo run --release -p physis-cli -- simulate collide --csv impacts.csv
+cargo run --release -p physis-cli -- simulate optics --mesh examples/simulation/prism.obj
+```
+
 Specialized solvers also handle flow, spatial reactions, material-point
 mechanics and stochastic populations. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
@@ -74,7 +84,7 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
   advected by the projected velocity. The run reports zero relative energy and
   mass drift and ends at 598.9964179535083 K in the sphere and
   293.1517366517634 K in the water, with the plume reaching
-  0.0007926734404617871 m/s above the body. `--backend gpu` runs the same
+  0.0007926734404617748 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
   (metal)`, energy drift `1.9073486328125e-6 J` (relative
   `3.8889967949484136e-16`), sphere `598.9964179535209 K`, water
@@ -119,21 +129,21 @@ water mean temperature: 293.1517366517635 K
   and `1.6e-8` in mean tissue O₂.
 - `physis run examples/tissue_oxygen_3d.phys --backend cpu` runs the 3D
   reaction–diffusion path on the spatial 3D compartment solver: a 16×8×8 grid
-  in 202 steps over 5.0 simulated seconds after 555 steady-state warm-up
-  steps. The integer oxygen ledger closes exactly: 33,068,903,301 molecules
-  before, 22,326,835,493 supplied through the capillary wall, 20,665,379,430
-  consumed by respiration and 34,730,359,364 after (outflow zero). The
-  diffusion length is `1.2221565628142982e-4 m` against the analytic
-  `1.2598815766974242e-4 m` (2.99% error). `--spatial` selects the same solver
+  in 605 steps over 5.0 simulated seconds after 1664 steady-state warm-up
+  steps. The integer oxygen ledger closes exactly: 32,657,232,962 molecules
+  before, 22,042,624,058 supplied through the capillary wall, 20,405,182,842
+  consumed by respiration and 34,294,674,178 after (outflow zero). The
+  diffusion length is `1.1997793066431172e-4 m` against the analytic
+  `1.2598815766974242e-4 m` (4.77% error). `--spatial` selects the same solver
   explicitly; it rejects a 2D reaction module with exit code `2`. At 65,536
   cells or more, `--backend gpu` runs the exact hybrid engine's continuum
   diffusion step on the device and keeps the reactions, wall exchange and
   stochastic SSA on the host, reporting that split in a note; below the
   threshold it stays on the CPU with a note. `--spatial-tau` instead keeps every cell stochastic and advances it
   with tau-leaping (the default exact hybrid switches the large populations to
-  the continuum limit): the integer ledger still closes exactly (32,454,260,274
-  before, 61,177,699,066 in, 39,276,072,246 out, 20,275,984,722 consumed,
-  34,079,902,372 after) and the diffusion-length error is 5.63%.
+  the continuum limit): the integer ledger still closes exactly (32,454,000,258
+  before, 61,177,445,945 in, 39,275,918,724 out, 20,276,642,346 consumed,
+  34,078,885,133 after) and the diffusion-length error is 5.63%.
   `--spatial-exact` names the default exact hybrid explicitly.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
@@ -546,7 +556,7 @@ failure.
 
 ## Crates
 
-Thirteen library crates, the `physis-cli` driver and the `xtask` task runner:
+Fourteen library crates, the `physis-cli` driver and the `xtask` task runner:
 
 | Crate | Role |
 | --- | --- |
@@ -554,6 +564,7 @@ Thirteen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
 | `physis-equations` | Compile scalar laws into coupled finite-volume operators and advance them on the CPU |
+| `physis-sim` | Geometry, collisions, free-surface liquids, compressible gas, moist air, electric and magnetic fields, and ray optics |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D and 3D, dense, tiled or adaptive), coupled incompressible flow in 2D and 3D, multigrid-preconditioned 3D pressure, local CFL control and compensated conservation accounting |
 | `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
@@ -563,7 +574,7 @@ Thirteen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file` entry points that emit the CLI's JSON |
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
-| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`) |
+| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`, `simulate`) |
 | `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
 ## Development checks

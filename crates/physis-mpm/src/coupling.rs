@@ -993,7 +993,7 @@ mod tests {
 
         let plastic = Coupling::plastic(
             geometry.clone(),
-            J2Plasticity::new(elastic.clone(), 1.0e5, 0.0).unwrap(),
+            J2Plasticity::new(elastic, 1.0e5, 0.0).unwrap(),
             particles.clone(),
             PlasticConfig::new(9.0e-3),
             config,
@@ -1003,7 +1003,7 @@ mod tests {
 
         let damage = Coupling::damage(
             geometry.clone(),
-            elastic.clone(),
+            elastic,
             particles.clone(),
             FractureParams::new(200.0, 1.6, 0.01, 1.0e6).unwrap(),
             FractureConfig::new(9.0e-3),

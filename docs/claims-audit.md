@@ -411,7 +411,7 @@ claims pinned by the docs-snippet tests.
 | V06 | Cylinder Re = 200 on 6 cells/D: Cd and St | `2.7490` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2804` | verified |
 | V07 | Rayleigh–Bénard Ra = 5000 Nu vs Clever & Busse 2.112 (+1.3%) | `2.1393` | `cargo test -p physis-discir --test rayleigh_benard_finite_amplitude -- --nocapture` | verified |
 | V08 | Rayleigh–Bénard Ra = 3000 Nu and rise to Ra = 5000 | `1.6772` | same test prints `+27.6%` | verified |
-| V09 | 3D Taylor–Green mean observed spatial order | `1.979` | `cargo test -p physis-discir --test taylor_green3d_order -- --nocapture` | verified |
+| V09 | 3D Taylor–Green mean order on 32×4×32, 64×4×64 and 128×4×128 grids with Δt proportional to Δx² | `1.885` | `cargo test -p physis-discir --test taylor_green3d_order -- --nocapture` | verified |
 | V10 | 3D multigrid Poisson mean observed order | `2.001` | `cargo test -p physis-discir --test poisson3d_order -- --nocapture` | verified |
 | V11 | de Vahl Davis cavity Ra = 1e3 Nu (benchmark 1.118) | `1.12012` | `cargo test -p physis-discir --test natural_convection_cavity -- --nocapture` | verified |
 | V12 | de Vahl Davis cavity Ra = 1e4 Nu (benchmark 2.243) | `2.26813` | same test | verified |

@@ -1774,8 +1774,15 @@ impl<'a> PressureProjection3D<'a> {
             let offset = control_offset + index * 4;
             u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
         };
-        let residual = scalar(4).max(0.0).sqrt();
-        let exact_residual = scalar(6).max(0.0).sqrt();
+        // These are sums of squares. Clamping with max(0) would turn
+        // a NaN into an apparent zero residual at the host checkpoint.
+        let residual = scalar(4).sqrt();
+        let exact_residual = scalar(6).sqrt();
+        if !residual.is_finite() || !exact_residual.is_finite() {
+            return Err(GpuError::Readback(
+                "invalid 3D pressure residual".to_owned(),
+            ));
+        }
         Ok(Report {
             residual,
             exact_residual,
