@@ -16,6 +16,18 @@ solve clause. A field marked **always** is present in every report of that
 kind; the other fields appear only when the condition in the **When** column
 holds. Keys whose value would be non-finite are written as `null`.
 
+## Compiled scalar equations
+
+For [compiled equations](../equations.md), `solver` is
+`compiled finite volume (SSP-RK2)`. The `boundary` is `periodic` or `no_flux`.
+`output_field` names the scalar selected for export. The `grid` object gives
+counts (`nx`, `ny`, and in 3D `nz`) and spacing in metres (`dx`, `dy`, `dz`).
+
+Each `fields` entry is keyed by the original scalar name. It includes the
+source `declared_unit`, an `evolved` boolean, an `operators` array, and
+`min_si`, `mean_si`, `max_si`, `initial_integral_si` and `integral_si`.
+The integrals multiply each SI value by cell area in 2D or volume in 3D.
+
 ## Check diagnostics
 
 `physis check <module>.phys --json` writes one JSON object to standard output

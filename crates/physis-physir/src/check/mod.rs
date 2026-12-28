@@ -29,6 +29,7 @@ mod world;
 use physis_core::Dimension;
 use physis_syntax::{Item, Span};
 
+pub use self::geometry::domain_bounds_si;
 use self::world::World;
 use crate::calculus::Form;
 use crate::{Diagnostic, Severity};
@@ -243,7 +244,7 @@ pub enum DiagnosticKind {
         /// The name as written.
         name: String,
     },
-    /// A `timestep` setting names a method other than `local_cfl`.
+    /// A `timestep` setting names an unknown method.
     UnknownTimestepMethod {
         /// The method name as written.
         name: String,

@@ -39,6 +39,7 @@ use physis_syntax::Item;
 use physis_syntax::Span;
 
 pub use analysis::{DivergenceForm, check_equation, check_forms, check_frames, divergence_form};
+pub(crate) use scope::rational_exponent;
 pub use scope::{Equation, Scope, Symbol};
 pub use simplify::{curl_of_grad, div_of_curl, grad_of_grad, simplify};
 pub use term::{FieldFormError, Form, Frame, Statics, Term, TermKind, field_form};

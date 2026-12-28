@@ -735,6 +735,7 @@ dependencies = [
  "clap_complete",
  "physis-core",
  "physis-discir",
+ "physis-equations",
  "physis-gpu",
  "physis-io",
  "physis-mpm",
@@ -758,11 +759,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "physis-equations"
+version = "0.2.1"
+dependencies = [
+ "physis-core",
+ "physis-physir",
+ "physis-syntax",
+]
+
+[[package]]
 name = "physis-ffi"
 version = "0.2.1"
 dependencies = [
  "physis-core",
  "physis-discir",
+ "physis-equations",
  "physis-mpm",
  "physis-physir",
  "physis-reaction",

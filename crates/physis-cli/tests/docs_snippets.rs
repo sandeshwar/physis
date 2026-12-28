@@ -127,6 +127,34 @@ fn documented_phys_blocks_parse() {
     );
 }
 
+/// The guide uses a cosine mode on an insulated plate with constant heating.
+#[test]
+fn equation_guide_heating_converges_to_the_analytic_profile() {
+    let blocks = phys_blocks(&workspace_root().join("docs/equations.md"));
+    let items = parse(&blocks[0].1).unwrap();
+    let max_error = |n| {
+        let program = physis_equations::compile(&items, Some(n)).unwrap();
+        let result = physis_equations::run(&program, None, |_, _, _| Ok(())).unwrap();
+        assert_eq!((result.steps, result.time), (300, 3.0));
+        let temperature = &result.values[0];
+        let mean = temperature.iter().sum::<f64>() / temperature.len() as f64;
+        assert!((mean - 296.0).abs() < 1e-10);
+        let pi = std::f64::consts::PI;
+        let amplitude = 2.0 * (-0.03 * pi * pi).exp();
+        temperature
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| {
+                let x = ((i % n) as f64 + 0.5) / n as f64;
+                (value - 296.0 - amplitude * (pi * x).cos()).abs()
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let coarse = max_error(8);
+    let fine = max_error(16);
+    assert!(fine < 0.002 && coarse / fine > 3.8, "{coarse} -> {fine}");
+}
+
 #[test]
 fn example_programs_parse() {
     let root = workspace_root();
@@ -173,6 +201,11 @@ fn example_programs_check_clean() {
         "examples/soft_block_fluid_3d.phys",
         "examples/thermal_phases_2d.phys",
         "examples/thermal_phases_3d.phys",
+        "examples/population_growth.phys",
+        "examples/equations/exchange_2d.phys",
+        "examples/equations/heat_3d.phys",
+        "examples/equations/oscillator.phys",
+        "examples/equations/scroll_wave_3d.phys",
     ] {
         let path = root.join(relative);
         let source = fs::read_to_string(&path)

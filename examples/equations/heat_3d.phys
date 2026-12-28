@@ -1,0 +1,17 @@
+domain Block : Volume3D<m> [box: (0..1, 0..1, 0..1), boundary: no_flux]
+
+material Solid {
+    conductivity: 2.0<W/(m*K)>
+}
+
+field capacity : Scalar<J/(m³*K)> @Cell over Block = (1 + x[2] / 1<m>) * 500<J/(m³*K)>
+
+field temp : Scalar<K> @Cell over Block = 300<K> + 10<K> * cos(3.141592653589793 * x[2] / 1<m>)
+
+law Heat(m: Solid) over Block {
+    capacity * ∂temp/∂t == ∇ · (m.conductivity * ∇temp)
+}
+
+solve Relax for 0.2<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}

@@ -1,0 +1,14 @@
+domain Patch : Volume2D<m> [box: (0..1, 0..1), adaptive: 1<m>..1<m>]
+
+field displacement : Scalar<m> @Cell over Patch = 1<m>
+
+field speed : Scalar<m/s> @Cell over Patch = 0<m/s>
+
+law Motion() over Patch {
+    ∂displacement/∂t == speed
+    ∂speed/∂t == -displacement / 1<s²>
+}
+
+solve Swing for 1.5707963267948966<s> {
+    timestep : fixed(dt: 1<ms>)
+}

@@ -137,6 +137,29 @@ pub(crate) fn box_attribute(domain: &Domain) -> Option<&Expr> {
         .map(|attribute| &attribute.value)
 }
 
+/// Returns the finite, increasing bounds of each axis in metres for a
+/// length-valued domain. Bare numbers inherit the domain's coordinate unit.
+/// Missing, repeated or malformed boxes and unrepresentable extents have
+/// no valid numerical bounds.
+pub fn domain_bounds_si(domain: &Domain) -> Option<Vec<(f64, f64)>> {
+    let space = domain_space(&domain.ty.name)?;
+    let unit = coordinate_unit(domain);
+    if !is_length(unit.dimension()) {
+        return None;
+    }
+    let mut boxes = domain.attributes.iter().filter(|a| a.name == "box");
+    let bounds = parse_box(&boxes.next()?.value, space, &unit).ok()?;
+    if boxes.next().is_some() || bounds.dimension != *unit.dimension() {
+        return None;
+    }
+    bounds
+        .lo
+        .into_iter()
+        .zip(bounds.hi)
+        .map(|(low, high)| (low < high && (high - low).is_finite()).then_some((low, high)))
+        .collect()
+}
+
 /// The coordinate unit of a domain, from its type argument.
 ///
 /// An absent or unparseable argument falls back to dimensionless, which leaves

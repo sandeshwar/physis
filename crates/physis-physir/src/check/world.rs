@@ -152,7 +152,7 @@ impl World {
                 .and_then(|ty| statics_from_type_ref(ty).ok())
                 .or_else(|| scope.translate(value).ok().map(|term| term.statics()));
             if let Some(statics) = statics {
-                scope.define(name.clone(), statics);
+                scope.define_local(name.clone(), statics);
                 self.law_locals.insert(name.clone(), statics);
             }
         }

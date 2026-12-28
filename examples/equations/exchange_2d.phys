@@ -1,0 +1,25 @@
+domain Sheet : Volume2D<cm> [box: (0..100, 0..100), boundary: periodic]
+
+material Mixture {
+    diffusivity: 0.002<m²/s>,
+    rate: 1.0<1/s>
+}
+
+function transfer(a: Scalar<mol/m³>, b: Scalar<mol/m³>, k: Scalar<1/s>) = k * (a - b)
+
+field drift : Vector<m/s> @Edge over Sheet = (0.2, 0)<m/s>
+
+field a : Scalar<mol/m³> @Cell over Sheet = (1 + 0.5 * cos(6.283185307179586 * x[0] / 1<m>)) * 1<mol/m³>
+
+field b : Scalar<mol/m³> @Cell over Sheet = 0<mol/m³>
+
+law Exchange(m: Mixture) over Sheet {
+    let flux = transfer(a, b, m.rate)
+    ∂a/∂t + ∇ · (drift * a) == ∇ · (m.diffusivity * ∇a) - flux
+    ∂b/∂t + ∇ · (drift * b) == ∇ · (m.diffusivity * ∇b) + flux
+}
+
+solve Mix for 0.5<s> {
+    timestep : local_cfl(max_courant: 0.6)
+    max_dt : 5<ms>
+}

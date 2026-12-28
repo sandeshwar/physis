@@ -8,10 +8,11 @@
 //! `formula`). `shape` and `pos` geometry is owned by [`super::balance`];
 //! unknown properties stay uninterpreted so declarations remain extensible.
 
-use physis_core::{Dimension, Rational, parse_unit};
+use physis_core::{Dimension, parse_unit};
 use physis_syntax::Span;
 use physis_syntax::ast::{BinOp, Body, Expr, ExprKind, Member, UnaryOp};
 
+use crate::calculus::rational_exponent;
 use crate::check::bindings::{is_text_expr, is_text_property};
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
@@ -401,29 +402,6 @@ fn binary_dimension(op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Option<Dimensio
             "must be a scalar value, not a range".to_string(),
         ))),
         _ => Ok(None),
-    }
-}
-
-fn rational_exponent(expr: &Expr) -> Option<Rational> {
-    match &expr.kind {
-        ExprKind::Number(text) => text
-            .parse::<i64>()
-            .ok()
-            .and_then(|value| Rational::new(value, 1)),
-        ExprKind::Binary {
-            op: BinOp::Div,
-            lhs,
-            rhs,
-        } => {
-            let ExprKind::Number(numerator) = &lhs.kind else {
-                return None;
-            };
-            let ExprKind::Number(denominator) = &rhs.kind else {
-                return None;
-            };
-            Rational::new(numerator.parse().ok()?, denominator.parse().ok()?)
-        }
-        _ => None,
     }
 }
 

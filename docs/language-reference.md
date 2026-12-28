@@ -15,7 +15,12 @@ The short version of the current state:
   names and units, checks dimensions, topological forms and reference frames,
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
-- `physis run` lowers the supported subset onto the numerical solvers in
+- `physis compile` checks solver compatibility and prints the execution plan.
+  The [equation compiler](equations.md) accepts coupled scalar evolution laws
+  on a Cartesian box. Coordinates `x[i]` have length units and `t` has time
+  units. The CPU solver supports prescribed velocities, diffusion, upwind
+  transport and nonlinear sources.
+- For specialized models, `physis run` lowers the supported subset onto the numerical solvers in
   `physis-discir`, `physis-mpm`, `physis-reaction` and `physis-surrogate` and
   prints a run report: a coupled incompressible-flow and thermal path when a
   module declares a momentum law (2D, or 3D; the default 3D grid is capped at
@@ -616,11 +621,10 @@ adaptive range. `physis check` resolves an `embedded_in` name, validates the
 coordinate unit and the units of attribute values, checks the box geometry, and
 checks the known attributes: `box` needs one increasing length range per axis
 in the domain's coordinate unit, `adaptive` needs a positive, increasing length
-range, and `inflow` needs a positive velocity. Any other attribute is accepted
-but uninterpreted. `physis run` is stricter about the one domain it supports:
-it requires `Volume2D` with a parseable coordinate unit, a two-axis `box`, and
-an `adaptive` range, and rejects every other `domain` attribute or
-`embedded_in`.
+range, and `inflow` needs a positive velocity. The equation solver accepts
+`boundary: periodic` or `boundary: no_flux` (the default) and requires a single
+`Volume2D` or `Volume3D` box. Its `adaptive` range is optional. Each specialized
+solver validates the domain attributes it can implement.
 
 ### `material`
 
@@ -1218,12 +1222,14 @@ written as a literal, a positive number at most `1`. A `target` call is checked
 for the known `gpu_auto` arguments: `precision` names a precision such as `f32`
 or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. A `surrogate`
 whose `via` call is `learned_operator` checks that `error_bound` is a positive
-dimensionless scalar and `enforce_conservation` is a boolean. Any other
-`timestep` method name is rejected with `local_cfl` named as the supported
-method. Unknown advisory setting names and target arguments remain accepted at
-check time. `physis run` accepts a horizon and `timestep:
-local_cfl(max_courant: …)`, reports `refine`, `sleep` and `target` as
-advisory notes, and dispatches a `surrogate` clause to the learned path or the
+dimensionless scalar and `enforce_conservation` is a boolean. The equation
+solver also accepts `timestep: fixed(dt: 1<ms>)` or a `max_dt: 1<ms>` cap
+with adaptive stepping. These require positive durations. Scalar equation
+models can choose `diffusion_scheme: limited_fourth_order` for constant
+self-diffusion or keep the default `second_order` scheme. The checker
+rejects unknown timestep methods. Specialized runs accept a horizon and
+`timestep: local_cfl(max_courant: …)`, report `refine`, `sleep` and `target` as
+advisory notes, and dispatch a `surrogate` clause to the learned path or the
 FVM fallback. The accepted regimes, report fields and fallback conditions are
 in the [surrogate reference](reference/surrogate.md).
 
@@ -1353,7 +1359,11 @@ cover.
   general implicit multiplication beyond that and the `(v · ∇)v` advection
   case. User-defined functions are pure expressions only: recursion and
   statement blocks are not supported.
-- **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
+- **Scalar equations.** Laws over a single box without bodies, reactions,
+  populations or interfaces use the [equation compiler](equations.md).
+  Each evolved `Scalar @Cell` requires an initializer and one isolatable
+  first-order time derivative.
+- **Thermal and flow models.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
   `conserves momentum` (or `conserves mass`) law is present it integrates

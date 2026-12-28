@@ -22,7 +22,20 @@ The first build ends with (timing depends on your machine and cache):
     Finished `release` profile [optimized] target(s) in 42.46s
 ```
 
-Type-check the module. `check` prints one summary line and exits `0`:
+To see how Physis builds a solver from equations, inspect and run a
+one-cell oscillator. It reaches a quarter period with displacement near
+zero and speed near −1 m/s.
+
+```sh
+./target/release/physis compile examples/equations/oscillator.phys
+./target/release/physis run examples/equations/oscillator.phys --json
+```
+
+The [equation compiler guide](equations.md) extends this workflow to
+diffusion, transport and nonlinear sources on 2D and 3D grids.
+
+For the hot-sphere model, start with a type check. A successful `check`
+prints one summary line and exits `0`.
 
 ```text
 $ ./target/release/physis check examples/hot_sphere_2d.phys
@@ -932,9 +945,9 @@ To reformat a module without checking it, use `physis fmt minimal.phys`;
   `physis run --json` by solver kind.
 - [Surrogate reference](reference/surrogate.md) for the learned regimes, what
   the report prints, and the FVM fallback.
-- [Examples](../examples/README.md) for the eleven reference programs and the C
+- [Examples](../examples/README.md) for the sixteen reference programs and the C
   embedding example.
-- [Architecture](architecture.md) for the crate map, the nine lowered paths,
+- [Architecture](architecture.md) for the crate map, the available solver paths,
   the 3D parity map and what is not wired yet.
 - [ADR 0006](adr/0006-gpu-compute-model.md) for the Metal backend and its
   measured throughput; `physis run --backend gpu` uses it for the 2D thermal

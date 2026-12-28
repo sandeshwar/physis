@@ -12,13 +12,14 @@
 
 use std::collections::BTreeMap;
 
-use physis_core::{Base, Dimension, Rational, parse_unit};
+use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::Span;
 use physis_syntax::ast::{
     Argument, BinOp, Binding, Constitutive, Domain, Expr, ExprKind, Material, Reaction, Species,
     UnaryOp,
 };
 
+use crate::calculus::rational_exponent;
 use crate::check::world::{World, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
@@ -194,10 +195,28 @@ enum ValueErrorKind {
 /// coordinate unit and axis count.
 pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
+    let mut has_boundary = false;
     for attribute in &domain.attributes {
         match attribute.name.as_str() {
             "adaptive" => check_adaptive(domain, &attribute.value, &mut diagnostics),
             "inflow" => check_inflow(domain, &attribute.value, &mut diagnostics),
+            "boundary" => {
+                let problem = if has_boundary {
+                    Some("can only be set once")
+                } else if matches!(&attribute.value.kind, ExprKind::Ident(mode)
+                    if matches!(mode.as_str(), "periodic" | "no_flux"))
+                {
+                    None
+                } else {
+                    Some("must be `periodic` or `no_flux`")
+                };
+                has_boundary = true;
+                if let Some(problem) = problem {
+                    let mut diagnostic = attribute_error(domain, "boundary", problem);
+                    diagnostic.fill_span(attribute.value.span);
+                    diagnostics.push(diagnostic);
+                }
+            }
             name if is_text_property(name) && !is_text_expr(&attribute.value) => {
                 let mut diagnostic = attribute_error(
                     domain,
@@ -1112,31 +1131,8 @@ fn binary_dimension(
     }
 }
 
-fn rational_exponent(expr: &Expr) -> Option<Rational> {
-    match &expr.kind {
-        ExprKind::Number(text) => text
-            .parse::<i64>()
-            .ok()
-            .and_then(|value| Rational::new(value, 1)),
-        ExprKind::Binary {
-            op: BinOp::Div,
-            lhs,
-            rhs,
-        } => {
-            let ExprKind::Number(numerator) = &lhs.kind else {
-                return None;
-            };
-            let ExprKind::Number(denominator) = &rhs.kind else {
-                return None;
-            };
-            Rational::new(numerator.parse().ok()?, denominator.parse().ok()?)
-        }
-        _ => None,
-    }
-}
-
 /// A literal quantity's magnitude in SI units, when it is a literal.
-fn si_magnitude(expr: &Expr) -> Option<f64> {
+pub(super) fn si_magnitude(expr: &Expr) -> Option<f64> {
     match &expr.kind {
         ExprKind::Number(text) => text.parse().ok(),
         ExprKind::Unary {
@@ -1155,7 +1151,7 @@ fn si_magnitude(expr: &Expr) -> Option<f64> {
     }
 }
 
-fn numeric_value(expr: &Expr) -> Option<f64> {
+pub(super) fn numeric_value(expr: &Expr) -> Option<f64> {
     match &expr.kind {
         ExprKind::Number(text) => text.parse().ok(),
         ExprKind::Unary {

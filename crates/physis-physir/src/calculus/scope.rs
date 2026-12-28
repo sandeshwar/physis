@@ -56,6 +56,7 @@ pub struct Equation {
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
     symbols: BTreeMap<String, Symbol>,
+    shadowed: BTreeMap<String, Option<Symbol>>,
     owners: BTreeMap<String, BTreeMap<String, OwnerMember>>,
     aliases: BTreeMap<String, String>,
     functions: BTreeMap<String, Function>,
@@ -71,7 +72,7 @@ impl Scope {
 
     /// A scope with the builtin quantities the examples rely on: the gravity
     /// vector `g`, the identity tensor `I`, an outward normal `n_out` and the
-    /// position vector `x`.
+    /// position vector `x`. The scalar time `t` is measured in seconds.
     pub fn with_builtins() -> Scope {
         let mut scope = Scope::new();
         scope.define(
@@ -90,6 +91,7 @@ impl Scope {
             "x",
             Statics::new(unit_dimension("m"), Form::Edge, Some(Frame::Eulerian)),
         );
+        scope.define("t", Statics::new(unit_dimension("s"), Form::Point, None));
         scope
     }
 
@@ -107,6 +109,33 @@ impl Scope {
     pub fn define(&mut self, name: impl Into<String>, statics: Statics) {
         let name = name.into();
         self.symbols.insert(name.clone(), Symbol { name, statics });
+    }
+
+    /// Bind a local without losing any module declaration it shadows.
+    pub(crate) fn define_local(&mut self, name: String, statics: Statics) {
+        let previous = self.symbols.insert(
+            name.clone(),
+            Symbol {
+                name: name.clone(),
+                statics,
+            },
+        );
+        self.shadowed.entry(name).or_insert(previous);
+    }
+
+    /// Function bodies and material expressions are defined at module scope.
+    /// Keep recursion guards active, but never capture a caller's locals.
+    fn module_scope(&self) -> Self {
+        let mut scope = self.clone();
+        scope.aliases.clear();
+        for (name, previous) in std::mem::take(&mut scope.shadowed) {
+            if let Some(symbol) = previous {
+                scope.symbols.insert(name, symbol);
+            } else {
+                scope.symbols.remove(&name);
+            }
+        }
+        scope
     }
 
     /// The symbol named `name`, if any.
@@ -319,7 +348,7 @@ impl Scope {
             } = stmt
                 && let Ok(statics) = statics_from_type_ref(ty)
             {
-                scope.define(name.clone(), statics);
+                scope.define_local(name.clone(), statics);
             }
         }
         scope
@@ -402,7 +431,7 @@ impl Scope {
                         if let Some(ty) = ty {
                             check_annotation(name, ty, &term, &mut diagnostics);
                         }
-                        scope.define(name.clone(), term.statics());
+                        scope.define_local(name.clone(), term.statics());
                     }
                     Err(error) => diagnostics.push(error),
                 },
@@ -548,7 +577,7 @@ impl Scope {
                 args.len()
             )));
         }
-        let mut scope = self.clone();
+        let mut scope = self.module_scope();
         scope.disabled_functions.insert(function.name.clone());
         for (param, arg) in function.params.iter().zip(args) {
             let statics = match &param.ty {
@@ -583,7 +612,7 @@ impl Scope {
                 }
                 None => Statics::new(arg.dimension(), arg.form(), None),
             };
-            scope.define(param.name.clone(), statics);
+            scope.define_local(param.name.clone(), statics);
         }
         scope.translate(&function.body)
     }
@@ -611,7 +640,7 @@ impl Scope {
                             "recursive member reference to `{qualified}` is not supported"
                         )));
                     }
-                    let mut scope = self.clone();
+                    let mut scope = self.module_scope();
                     scope.resolving_members.insert(qualified.clone());
                     let term = scope.translate(&member.value)?;
                     Ok(match member.frame {
@@ -696,11 +725,15 @@ fn half() -> Rational {
 fn literal_statics(expr: &Expr, frame: Option<Frame>) -> Option<Statics> {
     match &expr.kind {
         ExprKind::Number(_) => Some(Statics::new(Dimension::dimensionless(), Form::Point, frame)),
-        ExprKind::Tuple(_) => Some(Statics::new(Dimension::dimensionless(), Form::Edge, frame)),
+        // Only literal components may share the tuple's unit. A component
+        // expression must not silently lose its own dimension here.
+        ExprKind::Tuple(items) if numeric_components(items).is_ok() => {
+            Some(Statics::new(Dimension::dimensionless(), Form::Edge, frame))
+        }
         ExprKind::Quantity { value, unit } => {
             let unit = parse_unit(&unit.text).ok()?;
             let form = match &value.kind {
-                ExprKind::Tuple(_) => Form::Edge,
+                ExprKind::Tuple(items) if numeric_components(items).is_ok() => Form::Edge,
                 ExprKind::Number(_) => Form::Point,
                 _ => return None,
             };
@@ -752,24 +785,33 @@ fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
         .collect()
 }
 
-fn rational_exponent(expr: &Expr) -> Option<Rational> {
+/// Powers of dimensional quantities require exact exponents. Keep decimal
+/// literals rational, so e.g. a square root expressed as `^0.5` and `^(1/2)`
+/// gives the same type in fields, laws and material properties.
+pub(crate) fn rational_exponent(expr: &Expr) -> Option<Rational> {
     match &expr.kind {
-        ExprKind::Number(text) => text.parse::<i64>().ok().and_then(|n| Rational::new(n, 1)),
+        ExprKind::Number(text) => {
+            if let Some((whole, fraction)) = text.split_once('.') {
+                let fraction = fraction.trim_end_matches('0');
+                let denominator = 10_i64.checked_pow(fraction.len().try_into().ok()?)?;
+                Rational::new(format!("{whole}{fraction}").parse().ok()?, denominator)
+            } else {
+                Some(Rational::integer(text.parse().ok()?))
+            }
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => rational_exponent(expr)?.neg(),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => rational_exponent(expr),
         ExprKind::Binary {
             op: BinOp::Div,
             lhs,
             rhs,
-        } => {
-            let ExprKind::Number(numerator) = &lhs.kind else {
-                return None;
-            };
-            let ExprKind::Number(denominator) = &rhs.kind else {
-                return None;
-            };
-            let numerator = numerator.parse::<i64>().ok()?;
-            let denominator = denominator.parse::<i64>().ok()?;
-            Rational::new(numerator, denominator)
-        }
+        } => rational_exponent(lhs)?.div(rational_exponent(rhs)?),
         _ => None,
     }
 }

@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 
 use crate::calculus::{Form, Scope, Statics, Term};
 use crate::check::balance::{check_assignment, check_domain_set, classify_translation};
-use crate::check::conservation::{BUILTIN_SYMBOLS, ConservedFlux, conserved_fluxes, term_symbols};
+use crate::check::bindings::si_magnitude;
+use crate::check::conservation::{ConservedFlux, conserved_fluxes, term_symbols};
 use crate::check::world::{
     World, domain_names, dotted_name, error, expressions_identifiers, removed_names,
     restricted_variables, statics_from_type_ref,
@@ -34,7 +35,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
     let conservation_laws = coupled_conservation_laws(world, couple);
     let mut scope = world.scope.clone();
     for (name, statics) in &world.law_locals {
-        scope.define(name.clone(), *statics);
+        scope.define_local(name.clone(), *statics);
     }
     for stmt in &couple.body {
         let before = diagnostics.len();
@@ -46,7 +47,7 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                     if let Some(ty) = ty {
                         check_couple_annotation(&couple.name, name, ty, &term, &mut diagnostics);
                     }
-                    scope.define(name.clone(), term.statics());
+                    scope.define_local(name.clone(), term.statics());
                 }
             }
             Stmt::Equation { lhs, rhs, .. } => {
@@ -580,9 +581,6 @@ fn flux_symbols(world: &World, symbols: &BTreeSet<String>) -> BTreeSet<String> {
 }
 
 fn is_constitutive_symbol(world: &World, name: &str) -> bool {
-    if BUILTIN_SYMBOLS.contains(&name) {
-        return false;
-    }
     if world.fields.contains_key(name) || world.law_locals.contains_key(name) {
         return true;
     }
@@ -708,11 +706,17 @@ fn pressure() -> Dimension {
 }
 
 /// Checks a `solve` block: the horizon, refinement and surrogate targets,
-/// guard dimensions, and the recognised settings (`timestep`, `sleep` and
+/// guard dimensions, and the recognised settings (`timestep`, `max_dt`, `sleep` and
 /// `target`).
 pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
-    check_horizon(world, &solve.name, &solve.horizon, &mut diagnostics);
+    check_time(
+        world,
+        &solve.name,
+        "the solve horizon",
+        &solve.horizon,
+        &mut diagnostics,
+    );
     for clause in &solve.clauses {
         match clause {
             SolveClause::Refine { target, condition } => {
@@ -739,21 +743,38 @@ pub(crate) fn check_solve(world: &World, solve: &Solve) -> Vec<CheckDiagnostic> 
                 }
                 check_surrogate(world, &solve.name, via, &mut diagnostics);
             }
-            SolveClause::Setting { name, value } => match name.as_str() {
-                "timestep" => check_timestep(world, &solve.name, value, &mut diagnostics),
-                "sleep" => check_sleep(world, &solve.name, value, &mut diagnostics),
-                "target" => check_target(world, &solve.name, value, &mut diagnostics),
-                _ => {}
-            },
+            SolveClause::Setting { name, value } => {
+                match name.as_str() {
+                    "timestep" => check_timestep(world, &solve.name, value, &mut diagnostics),
+                    "max_dt" => check_step(world, &solve.name, "max_dt", value, &mut diagnostics),
+                    "diffusion_scheme"
+                        if !matches!(&value.kind, ExprKind::Ident(id)
+                    if matches!(id.as_str(), "second_order" | "limited_fourth_order")) =>
+                    {
+                        diagnostics.push(anchored(
+                        error(
+                            &solve.name,
+                            DiagnosticKind::InvalidSolveSetting { setting: name.clone() },
+                            "`diffusion_scheme` expects `second_order` or `limited_fourth_order`",
+                        ),
+                        value.span,
+                    ));
+                    }
+                    "sleep" => check_sleep(world, &solve.name, value, &mut diagnostics),
+                    "target" => check_target(world, &solve.name, value, &mut diagnostics),
+                    _ => {}
+                }
+            }
         }
     }
     diagnostics
 }
 
-/// Checks the solve horizon: it must be a scalar time in seconds.
-fn check_horizon(
+/// Checks a duration shared by the solve horizon and step limits.
+fn check_time(
     world: &World,
     declaration: &str,
+    label: &str,
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
@@ -769,7 +790,7 @@ fn check_horizon(
                             right: time,
                         },
                         format!(
-                            "the solve horizon must be a time in seconds, found `{}`",
+                            "{label} must be a time in seconds, found `{}`",
                             term.dimension()
                         ),
                     ),
@@ -780,12 +801,9 @@ fn check_horizon(
                     error(
                         declaration,
                         DiagnosticKind::TopologicalForm {
-                            detail: "the solve horizon must be a scalar time".to_string(),
+                            detail: format!("{label} must be a scalar time"),
                         },
-                        format!(
-                            "the solve horizon must be a scalar time, found `{}`",
-                            term.form()
-                        ),
+                        format!("{label} must be a scalar time, found `{}`", term.form()),
                     ),
                     value.span,
                 ));
@@ -799,8 +817,34 @@ fn check_horizon(
     }
 }
 
-/// Checks a `timestep` setting: `local_cfl(max_courant: …)` with a
-/// dimensionless scalar courant limit.
+/// Step sizes must be positive even when the horizon is allowed to be zero.
+fn check_step(
+    world: &World,
+    declaration: &str,
+    name: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let before = diagnostics.len();
+    check_time(world, declaration, &format!("`{name}`"), value, diagnostics);
+    if before == diagnostics.len()
+        && let Some(dt) = si_magnitude(value)
+        && !(dt.is_finite() && dt > 0.0)
+    {
+        diagnostics.push(anchored(
+            error(
+                declaration,
+                DiagnosticKind::InvalidSolveSetting {
+                    setting: name.to_string(),
+                },
+                format!("`{name}` must be a positive finite time"),
+            ),
+            value.span,
+        ));
+    }
+}
+
+/// Checks the two time integration settings, `local_cfl` and `fixed`.
 fn check_timestep(
     world: &World,
     declaration: &str,
@@ -813,7 +857,7 @@ fn check_timestep(
             DiagnosticKind::InvalidSolveSetting {
                 setting: "timestep".to_string(),
             },
-            "`timestep` must call `local_cfl(max_courant: …)`",
+            "`timestep` must call `local_cfl(max_courant: …)` or `fixed(dt: …)`",
         ));
         return;
     };
@@ -823,17 +867,38 @@ fn check_timestep(
             DiagnosticKind::InvalidSolveSetting {
                 setting: "timestep".to_string(),
             },
-            "`timestep` must call a named method; the supported method is `local_cfl`",
+            "`timestep` must call a named method; supported methods are `local_cfl` and `fixed`",
         ));
         return;
     };
+    if method == "fixed" {
+        if let [Argument::Named { name, value }] = args.as_slice()
+            && name == "dt"
+        {
+            check_step(world, declaration, "dt", value, diagnostics);
+        } else {
+            diagnostics.push(anchored(
+                error(
+                    declaration,
+                    DiagnosticKind::InvalidSolveSetting {
+                        setting: "timestep".to_string(),
+                    },
+                    "`fixed` takes a single named `dt` argument, e.g. `fixed(dt: 1<ms>)`",
+                ),
+                value.span,
+            ));
+        }
+        return;
+    }
     if method != "local_cfl" {
         diagnostics.push(error(
             declaration,
             DiagnosticKind::UnknownTimestepMethod {
                 name: method.clone(),
             },
-            format!("unknown timestep method `{method}`; the supported method is `local_cfl`"),
+            format!(
+                "unknown timestep method `{method}`; supported methods are `local_cfl` and `fixed`"
+            ),
         ));
         return;
     }

@@ -1,11 +1,16 @@
 # Physis examples
 
-Eleven complete `.phys` programs, plus a C embedding example. Ten programs run
-end to end through `physis run`; the 3D `SoftVolume3D` program and the
-embedding example only check.
+Fifteen of the sixteen programs run through `physis run`. The 3D
+`SoftVolume3D` program and the C embedding example exercise the checker.
+The [equation compiler guide](../docs/equations.md) explains how to write
+a new model and verify the result.
 
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
+| [equations/exchange_2d.phys](equations/exchange_2d.phys) | Coupled transport | compiled equations (CPU) | periodic transport, diffusion and conservative exchange between two species |
+| [equations/heat_3d.phys](equations/heat_3d.phys) | Heat equation | compiled equations (CPU) | insulated block with spatially varying heat capacity |
+| [equations/scroll_wave_3d.phys](equations/scroll_wave_3d.phys) | Scroll wave | compiled equations (CPU) | twisted excitation with limited fourth-order diffusion |
+| [equations/oscillator.phys](equations/oscillator.phys) | Local ODE system | compiled equations (CPU) | two coupled first-order laws and a fixed time step |
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU/GPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
@@ -47,6 +52,16 @@ $ cargo run --quiet -p physis-cli -- check examples/thermal_phases_2d.phys
 ok: 12 items
 $ cargo run --quiet -p physis-cli -- check examples/thermal_phases_3d.phys
 ok: 12 items
+$ cargo run --quiet -p physis-cli -- check examples/population_growth.phys
+ok: 4 items
+$ cargo run --quiet -p physis-cli -- check examples/equations/exchange_2d.phys
+ok: 8 items
+$ cargo run --quiet -p physis-cli -- check examples/equations/heat_3d.phys
+ok: 6 items
+$ cargo run --quiet -p physis-cli -- check examples/equations/oscillator.phys
+ok: 5 items
+$ cargo run --quiet -p physis-cli -- check examples/equations/scroll_wave_3d.phys
+ok: 8 items
 ```
 
 `ok` means the parser and the dimensional, topological, frame, conservation,

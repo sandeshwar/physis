@@ -2,7 +2,7 @@
 
 This page follows one source file through the workspace as it exists on `main`:
 the crates that touch it, the checks that can reject it, the configuration the
-CLI builds from it, the nine lowered numerical paths that can advance it
+CLI builds from it, the numerical paths that can advance it
 (plus the tiled and adaptive conduction modes), and the report that comes
 out. It is written against the code, not the ADRs; where the prose and the code
 disagree, the code wins. Every command and output block below was executed on
@@ -21,9 +21,9 @@ light or dark theme.
 
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
-There are fourteen crates: twelve library crates, the `physis-cli` driver on top
-of them, and the `xtask` repository task runner. One of the libraries
-(`physis-io`) never executes on `physis run`; the diagram draws it dashed.
+The workspace contains thirteen libraries, the `physis-cli` driver and
+the `xtask` repository task runner. The diagram predates the equation
+compiler and CLI field export through `physis-io`.
 `physis-mpm` runs through the `SoftBody<Material>` lowering,
 `physis-space` runs through `physis-discir`'s tiled and adaptive brick modules
 when `--tiles BX BY [BZ]` or `--amr` is passed for a 2D or 3D conduction path,
@@ -39,20 +39,21 @@ fallback).
 | `physis-core` | Exact rational dimensions, units and quantities | nothing | yes, through every stage |
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
-| `physis-cli` | `physis` binary: `check`, `fmt`, `run`; lowering to a solver config | `clap`, `core`, `syntax`, `physir`, `discir`, `gpu`, `reaction`, `mpm`, optional `surrogate` | yes |
+| `physis-equations` | Compile and integrate scalar evolution laws | `core`, `syntax`, `physir` | yes |
+| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D/3D transport, 2D/3D adaptive brick stepping, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow, the 2D/3D `--tiles` brick layouts and the 2D/3D `--amr` brick stepping; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom and the `--zoom-runtime` unsteady runtime |
-| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | no |
-| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
+| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | yes, for export |
+| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `equations`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube, including the prescribed Taylor–Green non-uniform velocity |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
-record: `physis-cli` links `discir`, `gpu`, `reaction`, `mpm` and (by default)
+record: `physis-cli` links `equations`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm` and (by default)
 `surrogate`; `physis-discir` links `physis-space` for its brick decomposition,
 and `physis-reaction` links it for the spatial SSA; `physis-scale`, `physis-io`
 and `physis-surrogate` hang off `discir` or `space`. The dependency direction is
@@ -114,12 +115,13 @@ scheme conserves anything. That guarantee is built in the next two stages.
 
 ## Stage 3: `physis-cli` — lowering to a configuration
 
-`physis run` (`crates/physis-cli/src/main.rs`) parses, checks, then calls
-`lower::lower_with_grid(&items, grid)` (`crates/physis-cli/src/lower.rs:492`).
-The result is one of nine configurations:
+Both `physis compile` and `physis run` parse, check and call
+`lower::lower_with_grid(&items, grid)` in `crates/physis-cli/src/lower.rs`.
+Only `run` advances the result in time.
 
 ```rust
 pub enum Config {
+    Equations(Box<EquationConfig>),
     Thermal(Box<ThermalConfig>),
     Thermal3D(Box<Thermal3DConfig>),
     Flow(Box<FlowThermalConfig>),
@@ -132,14 +134,18 @@ pub enum Config {
 }
 ```
 
-The dispatcher is literal. A `SoftBody` declaration selects `lower_mpm`. Any
-`reaction` declaration selects `lower_reaction`, which chooses the 3D spatial
-compartment lowering when the tissue domain is a `Volume3D`. Any other
-`Volume3D` domain selects `lower_thermal3d`. Everything else goes to
-`lower_thermal`, which returns `Flow` when some law `conserves momentum` or
-`conserves mass` (`resolves_momentum`) and `Thermal` otherwise. Each lowering
-is a whitelist. Anything outside its subset fails with
-`error: <declaration>: <what is not supported yet>` and exit status `2`.
+Laws on a single box without bodies, reactions, populations, inflow or
+interfaces enter `physis-equations`. It resolves lexical bindings and SI
+units, isolates each field's time derivative and separates pointwise
+sources from spatial operators. The resulting `Program` records a grid,
+initial conditions, normalized equations and time controls. It is reusable
+across runs. A two-stage explicit integrator evaluates all equations from
+the same stage state and shares conservative fluxes between adjacent cells.
+See the [equation compiler guide](equations.md) for the supported forms.
+
+The specialized paths use separate lowerings for soft bodies, populations,
+reaction networks, open channels and thermal or flow models with bodies.
+Each lowering rejects unsupported declarations before stepping.
 
 ### Thermal and flow lowering (`lower.rs:278`)
 
@@ -1146,9 +1152,8 @@ remain crate-level.
 ### `physis-io`
 
 Writes VTK XML `ImageData` (`.vti`) for `Scalar2D`/`Scalar3D`, multi-array
-frames for `Vector3D`/`Vector2D`, a `.pvd` series index, and PNG heatmaps; no
-physics and no dependency beyond `discir`. Attach point: it is a consumer of
-the solver's output fields, adding no crate to the CLI.
+frames for `Vector3D`/`Vector2D`, a `.pvd` series index and PNG heatmaps.
+The CLI uses these writers for field exports.
 
 ### `physis-ffi`
 
@@ -1324,8 +1329,7 @@ runs the coupled solve.
 | Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census; `physis-gpu::SpatialDiffusion3D` runs the 3D spatial reaction solver's exact hybrid continuum diffusion step on the device at ≥ 65,536 cells (`PHYSIS_GPU_SPATIAL3D_MIN_CELLS` overrides) | The 3D spatial reactions, permeable wall exchange and stochastic SSA stay on the host, and tau-leaping stays CPU | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`, `gpu_reaction_dirichlet_wall_matches_the_cpu` and `gpu_spatial_3d_diffusion_matches_the_cpu`; a 3D tissue `--backend gpu` run prints the split note |
 | Unsteady upscaling and zoom outside the 2D/3D conduction paths | `physis-scale` 2D/3D upscaling, bounds, steady zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the steady comparison and `--zoom-runtime` runs the unsteady runtime on the 2D and 3D conduction paths through `physis-scale` | Coupled thermal–flow, reaction and MPM lowerings reject both flags with exit code `2`; both run on the CPU and ignore a GPU or surrogate request with a note | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`, `upscale_3d_reports_bounds_zoom_and_l2_errors`, `zoom_runtime_2d_reports_rounds_steps_retired_and_l2`, `zoom_runtime_3d_reports_rounds_steps_retired_and_l2`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
 
-The same evidence says `physis-io` export is a crate-level feature: the crate
-is a dependency of neither `physis-cli` nor the FFI path. `physis-space` runs
+`physis-space` runs
 through `discir::tiled` and `discir::tiled3d` and `discir::amr`/`discir::amr3d`
 on the conduction `--tiles`/`--amr` flags; `physis run` on the default paths
 steps one uniform grid.

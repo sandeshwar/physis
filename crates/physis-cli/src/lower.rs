@@ -109,6 +109,8 @@ pub(crate) const AVOGADRO: f64 = 6.022_140_76e23;
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerError {
+    /// Source location, when the lowerer can isolate a specific expression.
+    pub span: Option<physis_syntax::Span>,
     /// Name of the declaration at fault.
     pub declaration: String,
     /// What about it is not supported or malformed.
@@ -118,6 +120,7 @@ pub struct LowerError {
 impl LowerError {
     fn new(declaration: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
+            span: None,
             declaration: declaration.into(),
             detail: detail.into(),
         }
@@ -132,9 +135,18 @@ impl fmt::Display for LowerError {
 
 impl std::error::Error for LowerError {}
 
+/// A compiled scalar equation system and its selected output.
+#[derive(Debug)]
+pub struct EquationConfig {
+    pub program: physis_equations::Program,
+    /// Field used for scalar exports. By default the first evolution equation.
+    pub output: usize,
+}
+
 /// A solver configuration built from one checked module.
 #[derive(Debug)]
 pub enum Config {
+    Equations(Box<EquationConfig>),
     /// Conjugate heat conduction on a fluid/solid grid.
     Thermal(Box<ThermalConfig>),
     /// Conduction-only heat transport on a 3D fluid/solid grid.
@@ -162,6 +174,7 @@ impl Config {
     /// integrate.
     pub fn notes(&self) -> &[String] {
         match self {
+            Self::Equations(_) => &[],
             Self::Thermal(config) => &config.notes,
             Self::Thermal3D(config) => &config.notes,
             Self::Flow(config) => &config.notes,
@@ -695,6 +708,56 @@ pub struct ReactionSpatial3DConfig {
 ///
 /// Returns the first unsupported or malformed declaration.
 pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    // An ordinary system of field equations is compiled from its operators.
+    // Never recover from a failed specialized lowering by dropping a body,
+    // interface, reaction, or a prescribed channel boundary.
+    let specialized = items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Body(_) | Item::Population(_) | Item::Reaction(_) | Item::Couple(_)
+        )
+    });
+    if !specialized
+        && !has_open_channel(items)
+        && items.iter().any(|item| matches!(item, Item::Law(_)))
+    {
+        let program = physis_equations::compile(items, cells).map_err(|e| LowerError {
+            span: Some(e.span),
+            declaration: "equations".into(),
+            detail: e.message,
+        })?;
+        let output = program
+            .evolved()
+            .next()
+            .expect("compiler requires an equation");
+        return Ok(Config::Equations(Box::new(EquationConfig {
+            program,
+            output,
+        })));
+    }
+    for item in items {
+        match item {
+            Item::Domain(d) if d.attributes.iter().any(|a| a.name == "boundary") => {
+                return Err(LowerError::new(
+                    &d.name,
+                    "the boundary attribute requires a scalar equation system",
+                ));
+            }
+            Item::Solve(s) => {
+                for clause in &s.clauses {
+                    if let SolveClause::Setting { name, .. } = clause
+                        && matches!(name.as_str(), "max_dt" | "diffusion_scheme")
+                    {
+                        return Err(LowerError::new(
+                            &s.name,
+                            format!("{name} requires a scalar equation system"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if items.iter().any(|item| matches!(item, Item::Population(_))) {
         return lower_population(items);
     }

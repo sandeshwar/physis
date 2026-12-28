@@ -45,6 +45,8 @@ pub(crate) fn check_domain(world: &World, domain: &Domain) -> Vec<CheckDiagnosti
     let attribute_values: Vec<Expr> = domain
         .attributes
         .iter()
+        // Boundary modes are enum values, not references to fields.
+        .filter(|attribute| attribute.name != "boundary")
         .map(|attribute| attribute.value.clone())
         .collect();
     for name in expressions_identifiers(attribute_values.iter()) {
@@ -560,7 +562,58 @@ pub(crate) fn check_field(
             ),
         ));
     }
+    // Free fields can be initialized by expressions. Body and reaction
+    // models have their own profile constructors and initialization rules.
+    if inferred == Frame::Eulerian
+        && world.bodies.is_empty()
+        && world.reactions.is_empty()
+        && !world.laws.is_empty()
+        && matches!(field.ty.name.as_str(), "Scalar" | "Vector")
+        && let Some(init) = &field.init
+        && let Some(symbol) = world.scope.symbol(&field.name)
+    {
+        check_initializer(world, field, init, symbol.statics, &mut diagnostics);
+    }
     diagnostics
+}
+
+/// Each component of a spatially varying vector is a scalar expression.
+/// Bare signed numbers in an initializer inherit the declared field unit.
+fn check_initializer(
+    world: &World,
+    field: &Field,
+    init: &Expr,
+    mut declared: Statics,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let components = match &init.kind {
+        ExprKind::Tuple(values) if declared.form == Form::Edge => {
+            declared.form = Form::Point;
+            values.as_slice()
+        }
+        _ => std::slice::from_ref(init),
+    };
+    for value in components {
+        if declared.form == Form::Point && crate::check::bindings::numeric_value(value).is_some() {
+            continue;
+        }
+        let before = diagnostics.len();
+        match world.scope.translate(value) {
+            Ok(term) => check_value_type(
+                &field.name,
+                &format!("initial value of field `{}`", field.name),
+                declared,
+                &term,
+                diagnostics,
+            ),
+            // Already diagnosed by the unit pass.
+            Err(error) if error.message.contains("unknown unit") => {}
+            Err(error) => diagnostics.push(classify_translation(&field.name, error)),
+        }
+        for diagnostic in &mut diagnostics[before..] {
+            diagnostic.fill_span(value.span);
+        }
+    }
 }
 
 /// A human-readable grade for a topological form.
@@ -643,7 +696,7 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                             "inconsistent operator form in a `let` binding",
                         ));
                     }
-                    scope.define(name.clone(), term.statics());
+                    scope.define_local(name.clone(), term.statics());
                 }
                 Err(found) => diagnostics.push(classify_translation(&law.name, found)),
             },
@@ -657,6 +710,29 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
                                 right: rhs.dimension(),
                             },
                             format!("equation `{lhs} == {rhs}` is dimensionally unbalanced"),
+                        ));
+                    }
+                    let rank = |form| match form {
+                        Form::Point | Form::Cell => 0,
+                        Form::Edge | Form::Face => 1,
+                        Form::Symmetric2 => 2,
+                    };
+                    if lhs.dimension() == rhs.dimension()
+                        && rank(lhs.form()) != rank(rhs.form())
+                        && !lhs.is_zero()
+                        && !rhs.is_zero()
+                    {
+                        let detail = format!(
+                            "equation sides have different ranks ({} and {})",
+                            lhs.form(),
+                            rhs.form()
+                        );
+                        diagnostics.push(error(
+                            &law.name,
+                            DiagnosticKind::TopologicalForm {
+                                detail: detail.clone(),
+                            },
+                            detail,
                         ));
                     }
                     push_frame_errors(&law.name, &lhs, &rhs, &mut diagnostics);
@@ -676,7 +752,7 @@ pub(crate) fn check_law(world: &World, law: &Law) -> Vec<CheckDiagnostic> {
             diagnostic.fill_span(stmt.span());
         }
     }
-    check_conservation(law, &equations, &mut diagnostics);
+    check_conservation(world, law, &equations, &mut diagnostics);
     diagnostics
 }
 
@@ -707,7 +783,7 @@ pub(crate) fn check_function(world: &World, function: &Function) -> Vec<CheckDia
         }
         if let Some(ty) = &param.ty {
             match statics_from_type_ref(ty) {
-                Ok(statics) => scope.define(param.name.clone(), statics),
+                Ok(statics) => scope.define_local(param.name.clone(), statics),
                 Err(failure) => {
                     diagnostics.push(error(
                         &function.name,
@@ -721,7 +797,7 @@ pub(crate) fn check_function(world: &World, function: &Function) -> Vec<CheckDia
                 }
             }
         } else if let Some(statics) = infer_parameter(&scope, &function.body, &param.name) {
-            scope.define(param.name.clone(), statics);
+            scope.define_local(param.name.clone(), statics);
         } else {
             unresolved += 1;
         }
@@ -913,6 +989,22 @@ fn check_annotation(
             return;
         }
     };
+    check_value_type(
+        declaration,
+        &format!("`let {name}`"),
+        declared,
+        term,
+        diagnostics,
+    );
+}
+
+fn check_value_type(
+    declaration: &str,
+    label: &str,
+    declared: Statics,
+    term: &Term,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     if declared.dimension != term.dimension() {
         diagnostics.push(error(
             declaration,
@@ -921,7 +1013,7 @@ fn check_annotation(
                 right: term.dimension(),
             },
             format!(
-                "`let {name}` is declared with dimension `{}` but its value has `{}`",
+                "{label} is declared with dimension `{}` but its value has `{}`",
                 declared.dimension,
                 term.dimension()
             ),
@@ -932,13 +1024,13 @@ fn check_annotation(
             declaration,
             DiagnosticKind::TopologicalForm {
                 detail: format!(
-                    "`let {name}` is declared as a {} but its value is a {}",
+                    "{label} is declared as a {} but its value is a {}",
                     declared.form,
                     term.form()
                 ),
             },
             format!(
-                "`let {name}` is declared as a {} but its value is a {}",
+                "{label} is declared as a {} but its value is a {}",
                 declared.form,
                 term.form()
             ),

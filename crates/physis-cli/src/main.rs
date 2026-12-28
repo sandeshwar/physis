@@ -41,6 +41,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Compile a module and show the solver plan without taking a step
+    Compile {
+        file: PathBuf,
+        /// Override the number of cells along each axis
+        #[arg(long)]
+        grid: Option<usize>,
+    },
     /// Reformat a Physis module
     Fmt {
         /// Path to the Physis module to reformat
@@ -102,6 +109,9 @@ enum Command {
         /// tau-leaping
         #[arg(long, conflicts_with = "spatial_exact")]
         spatial_tau: bool,
+        /// Select the scalar field to export for a compiled equation system
+        #[arg(long)]
+        field: Option<String>,
         /// Write the final scalar field as a VTK XML image (.vti)
         #[arg(long, value_name = "PATH")]
         vti: Option<PathBuf>,
@@ -130,6 +140,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let status = match &cli.command {
         Command::Check { file, json } => check(file, *json),
+        Command::Compile { file, grid } => compile(file, *grid),
         Command::Fmt { file, check } => fmt(file, *check),
         Command::Run {
             file,
@@ -147,6 +158,7 @@ fn main() -> ExitCode {
             spatial,
             spatial_exact,
             spatial_tau,
+            field,
             vti,
             png,
             png_size,
@@ -175,6 +187,7 @@ fn main() -> ExitCode {
                     steps: *steps,
                     json: *json,
                     backend: *backend,
+                    field: field.as_deref(),
                     grid: *grid,
                     tiles: tiles.clone(),
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
@@ -209,7 +222,8 @@ fn completions(shell: Shell) -> u8 {
     0
 }
 
-struct RunOptions {
+struct RunOptions<'a> {
+    field: Option<&'a str>,
     steps: Option<u32>,
     json: bool,
     backend: BackendRequest,
@@ -225,39 +239,20 @@ struct RunOptions {
     export: export::ExportOptions,
 }
 
-fn run(path: &Path, options: RunOptions) -> u8 {
-    let RunOptions {
-        steps,
-        json,
-        backend,
-        grid,
-        tiles,
-        amr_max_level,
-        upscale,
-        zoom_threshold,
-        zoom_runtime,
-        mpm,
-        spatial,
-        spatial_engine,
-        export,
-    } = options;
-    let started = Instant::now();
-    let source = match read_source(path) {
-        Ok(source) => source,
-        Err(status) => return status,
-    };
+fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<lower::Config, u8> {
+    let source = read_source(path)?;
     let items = match parse(&source) {
         Ok(items) => items,
         Err(errors) => {
             eprint!("{}", render_diagnostics(path, &source, &errors));
-            return 1;
+            return Err(1);
         }
     };
 
     let (rendered, failed) = render_check_diagnostics(path, &source, &check_items(&items));
     eprint!("{rendered}");
     if failed {
-        return 1;
+        return Err(1);
     }
 
     if mpm && !lower::has_soft_body(&items) {
@@ -273,16 +268,70 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             }
             None => eprintln!("error: --mpm requires a `SoftBody` declaration"),
         }
-        return 2;
+        return Err(2);
     }
 
-    let config = match lower::lower_with_grid(&items, grid) {
-        Ok(config) => config,
-        Err(error) => {
+    lower::lower_with_grid(&items, grid).map_err(|error| {
+        if let Some(span) = error.span {
+            let (line, col) = line_column(&source, span.start);
+            eprintln!("{}:{line}:{col}: error: {error}", path.display());
+        } else {
             eprintln!("error: {error}");
-            return 2;
         }
+        2
+    })
+}
+
+fn compile(path: &Path, grid: Option<usize>) -> u8 {
+    let config = match checked_config(path, grid, false) {
+        Ok(config) => config,
+        Err(status) => return status,
     };
+    match &config {
+        lower::Config::Equations(config) => print!("{}", config.program),
+        _ => {
+            println!("solver: {}", config_kind(&config));
+            for note in config.notes() {
+                println!("note: {note}");
+            }
+        }
+    }
+    0
+}
+
+fn run(path: &Path, options: RunOptions<'_>) -> u8 {
+    let RunOptions {
+        field,
+        steps,
+        json,
+        backend,
+        grid,
+        tiles,
+        amr_max_level,
+        upscale,
+        zoom_threshold,
+        zoom_runtime,
+        mpm,
+        spatial,
+        spatial_engine,
+        export,
+    } = options;
+    let started = Instant::now();
+    let mut config = match checked_config(path, grid, mpm) {
+        Ok(config) => config,
+        Err(status) => return status,
+    };
+    if let Some(name) = field {
+        let lower::Config::Equations(config) = &mut config else {
+            eprintln!("error: --field requires a compiled scalar equation system");
+            return 2;
+        };
+        let Some(index) = config.program.fields().iter().position(|f| f.name == name) else {
+            eprintln!("error: unknown scalar field '{name}'");
+            return 2;
+        };
+        config.output = index;
+    }
 
     if let Some(selector) = spatial
         && !matches!(config, lower::Config::ReactionSpatial3D(_))
@@ -424,6 +473,11 @@ fn run(path: &Path, options: RunOptions) -> u8 {
                 Resolution::Cpu { note: None }
             }
             (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
+            (lower::Config::Equations(_), BackendRequest::Gpu) => {
+                eprintln!("error: compiled scalar equations currently require the CPU backend");
+                return 3;
+            }
+            (lower::Config::Equations(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Population(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Channel(_), BackendRequest::Gpu) => {
                 eprintln!(
@@ -597,6 +651,7 @@ fn validate_export(config: &lower::Config, options: &export::ExportOptions) -> R
     }
     let is_3d = match config {
         lower::Config::Thermal(_) | lower::Config::Flow(_) | lower::Config::Reaction(_) => false,
+        lower::Config::Equations(c) => c.program.grid().dim == 3,
         lower::Config::Channel(_) => false,
         lower::Config::Thermal3D(_)
         | lower::Config::Flow3D(_)
@@ -1120,6 +1175,7 @@ fn config_kind(config: &lower::Config) -> &'static str {
         lower::Config::Thermal3D(_) => "a 3D thermal run",
         lower::Config::Flow(_) => "a 2D coupled thermal–flow run",
         lower::Config::Flow3D(_) => "a 3D coupled thermal–flow run",
+        lower::Config::Equations(_) => "a compiled scalar equation system",
         lower::Config::Channel(_) => "an open channel momentum run",
         lower::Config::Reaction(_) => "a reaction–diffusion run",
         lower::Config::ReactionSpatial3D(_) => "a 3D spatial reaction run",

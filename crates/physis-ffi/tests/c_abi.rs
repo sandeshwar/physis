@@ -607,3 +607,18 @@ fn shared_library_name() -> &'static str {
         "libphysis_ffi.so"
     }
 }
+
+#[test]
+fn compiled_equation_fields_are_available_to_hosts() {
+    let path = repo_root().join("examples/equations/oscillator.phys");
+    let json = run_report(&path).unwrap();
+    for expected in [
+        "\"solver\": \"compiled finite volume (SSP-RK2)\"",
+        "\"steps\": 1571",
+        "\"displacement\": {",
+        "\"speed\": {",
+        "\"mean_si\": -1.000000",
+    ] {
+        assert!(json.contains(expected), "{json}");
+    }
+}

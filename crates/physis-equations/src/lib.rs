@@ -1,0 +1,207 @@
+//! Compilation of scalar evolution laws into a coupled, explicit method of lines.
+//!
+//! The compiler isolates time derivatives, resolves symbolic dependencies and
+//! retains the distinction between cell factors and face fluxes. The same
+//! program can be run repeatedly with independent state and observation sinks.
+//! All numerical values (including coordinates, time and output) are in SI.
+//!
+//! ```
+//! let items = physis_syntax::parse(r#"
+//!     domain Plate : Volume2D<m> [box: (0..1, 0..1)]
+//!     field temp : Scalar<K> @Cell over Plate = 290<K>
+//!     law Heating() over Plate { d/dt(temp) == 2<K/s> }
+//!     solve Warm for 3<s> { timestep: fixed(dt: 0.5<s>) }
+//! "#).unwrap();
+//! let program = physis_equations::compile(&items, Some(4)).unwrap();
+//! let result = physis_equations::run(&program, None, |_, _, _| Ok(())).unwrap();
+//! assert_eq!(result.values[0], vec![296.0; 16]);
+//! ```
+
+mod algebra;
+mod compile;
+mod display;
+mod expr;
+mod normalize;
+mod runtime;
+
+pub use compile::compile;
+use physis_syntax::Span;
+pub use runtime::run;
+
+/// A compilation failure anchored to an expression or declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    pub span: Span,
+    pub message: String,
+}
+
+impl Error {
+    fn new(span: Span, message: impl Into<String>) -> Self {
+        Self {
+            span,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Uniform Cartesian cells. The third extent of a plane is one.
+#[derive(Debug, Clone)]
+pub struct Grid {
+    pub dim: usize,
+    pub shape: [usize; 3],
+    pub origin: [f64; 3],
+    pub spacing: [f64; 3],
+    pub periodic: bool,
+}
+
+/// A scalar field in source declaration order. Unit names refer to the
+/// original declarations. Raw solution values use the corresponding SI units.
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: String,
+    pub unit: String,
+    pub initial: Scalar,
+}
+
+/// Spatial discretization for constant-coefficient self-diffusion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffusionScheme {
+    /// Two-point face differences, with second-order spatial accuracy.
+    #[default]
+    SecondOrder,
+    /// Correct the face differences to give a fourth-order Laplacian where
+    /// smooth. Limit the correction near sharp fronts to keep flux downhill.
+    /// The time integrator remains second order.
+    LimitedFourthOrder,
+}
+
+/// A validated execution plan. Field references have been replaced by indices.
+#[derive(Debug, Clone)]
+pub struct Program {
+    grid: Grid,
+    fields: Vec<Field>,
+    equations: Vec<Equation>,
+    duration: f64,
+    courant: f64,
+    max_dt: Option<f64>,
+    fixed_dt: bool,
+    diffusion_scheme: DiffusionScheme,
+}
+
+impl Program {
+    /// Set the scheme for diffusion of a field into itself with constant
+    /// scale and diffusivity. Other diffusion terms retain harmonic two-point
+    /// fluxes. The limited scheme can require smaller fixed timesteps.
+    #[must_use]
+    pub fn with_diffusion_scheme(mut self, scheme: DiffusionScheme) -> Self {
+        self.diffusion_scheme = scheme;
+        self
+    }
+
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+    /// Source equations in normalized form with field indices resolved.
+    pub fn equations(&self) -> &[Equation] {
+        &self.equations
+    }
+
+    /// Indices of the evolving fields in equation order.
+    pub fn evolved(&self) -> impl Iterator<Item = usize> + '_ {
+        self.equations.iter().map(|eq| eq.field)
+    }
+    /// Iterator over the discrete operators for each equation.
+    pub fn operators(&self, field: usize) -> impl Iterator<Item = &'static str> + '_ {
+        self.equations
+            .iter()
+            .filter(move |eq| eq.field == field)
+            .flat_map(|eq| {
+                eq.terms
+                    .iter()
+                    .map(|term| match term {
+                        Term::Diffusion { .. } => "diffusion",
+                        Term::Advection {
+                            conservative: true, ..
+                        } => "conservative advection",
+                        Term::Advection {
+                            conservative: false,
+                            ..
+                        } => "advection",
+                    })
+                    .chain((eq.source != Scalar::Const(0.)).then_some("source"))
+            })
+    }
+}
+
+/// Values are indexed by field and then by cell with x varying fastest.
+#[derive(Debug, Clone)]
+pub struct Solution {
+    pub values: Vec<Vec<f64>>,
+    pub initial_integrals: Vec<f64>,
+    pub steps: usize,
+    pub time: f64,
+    pub max_courant: f64,
+}
+
+/// Pointwise scalar expression over SI values and resolved field indices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scalar {
+    Const(f64),
+    Field(usize),
+    Coord(usize),
+    Time,
+    Neg(Box<Scalar>),
+    Abs(Box<Scalar>),
+    Sin(Box<Scalar>),
+    Cos(Box<Scalar>),
+    Exp(Box<Scalar>),
+    Ln(Box<Scalar>),
+    Sqrt(Box<Scalar>),
+    Add(Box<Scalar>, Box<Scalar>),
+    Sub(Box<Scalar>, Box<Scalar>),
+    Mul(Box<Scalar>, Box<Scalar>),
+    Div(Box<Scalar>, Box<Scalar>),
+    Min(Box<Scalar>, Box<Scalar>),
+    Max(Box<Scalar>, Box<Scalar>),
+    Pow(Box<Scalar>, i32),
+}
+
+/// The time derivative of one field equals its source plus all spatial terms.
+#[derive(Debug, Clone)]
+pub struct Equation {
+    pub field: usize,
+    pub source: Scalar,
+    pub terms: Vec<Term>,
+}
+
+/// Discrete spatial operators. The scale multiplies the cell update.
+#[derive(Debug, Clone)]
+pub enum Term {
+    /// Positive divergence of a coefficient times the field gradient.
+    Diffusion {
+        scale: Scalar,
+        coefficient: Scalar,
+        field: usize,
+    },
+    /// Negative divergence of the advective flux, or negative velocity dot gradient.
+    Advection {
+        scale: Scalar,
+        velocity: [Scalar; 3],
+        field: usize,
+        conservative: bool,
+    },
+}

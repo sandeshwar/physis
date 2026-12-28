@@ -8,10 +8,18 @@ numerical code; the blueprint in
 [the specification](Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 describes that target.
 
-The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers nine reference examples
-onto the finite-volume, spatial-reaction, material-point and stochastic
-population solvers. The
+Physis compiles coupled scalar equations into a CPU finite-volume solver on
+2D and 3D boxes. Write your own laws for diffusion, advection, local kinetics
+or a combination of these. The [equation compiler guide](docs/equations.md)
+walks through a model with an analytic solution.
+
+```sh
+cargo run -p physis-cli -- compile examples/equations/exchange_2d.phys --grid 32
+cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --json
+```
+
+Specialized solvers also handle flow, spatial reactions, material-point
+mechanics and stochastic populations. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
@@ -43,7 +51,7 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
 
 ## Status
 
-- `physis check` accepts all eleven reference examples:
+- `physis check` accepts all sixteen reference examples, including
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
@@ -53,8 +61,10 @@ the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
   `examples/tissue_oxygen_3d.phys` (`ok: 9 items`),
   `examples/soft_bar_yield_3d.phys` (`ok: 4 items`),
   `examples/soft_block_fluid_3d.phys` (`ok: 5 items`),
-  `examples/thermal_phases_2d.phys` (`ok: 12 items`) and
-  `examples/thermal_phases_3d.phys` (`ok: 12 items`). It checks names, units,
+  `examples/thermal_phases_2d.phys` (`ok: 12 items`),
+  `examples/thermal_phases_3d.phys` (`ok: 12 items`),
+  `examples/population_growth.phys` (`ok: 4 items`) and the four
+  [equation models](examples/equations). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
   the `couple`/`solve` interfaces.
 - `physis run examples/hot_sphere_2d.phys --backend cpu` advances the coupled
@@ -402,9 +412,12 @@ To run the same program and see the report, follow the
 [quickstart](docs/quickstart.md#4-run-the-hot-sphere-example). To reformat
 instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
-## What this is not yet
+## Solver scope
 
-`physis run` is not a general physics engine. It has nine lowered paths:
+The equation compiler advances first-order scalar evolution systems on a
+single Cartesian grid with periodic or closed boundaries. It requires
+explicit time integration and currently runs on the CPU. Physis also
+supports nine specialized configurations.
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -502,6 +515,8 @@ diagnostics carry the offending expression's source span.
 - [Quickstart](docs/quickstart.md): toolchain, every example check, the full
   coupled-run report, the reaction, 3D, tau-leaped, tiled, adaptive and
   soft-body runs, and a minimal checking module.
+- [Equation compiler](docs/equations.md) covers the supported operators,
+  timesteps, boundary conditions and worked numerical checks.
 - [Language reference](docs/language-reference.md): declarations, expressions,
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
@@ -513,9 +528,9 @@ diagnostics carry the offending expression's source span.
   fallback.
 - [Diagnostics reference](docs/reference/diagnostics.md): every checker
   diagnostic variant, its severity, and the CLI exit codes.
-- [Examples](examples/README.md): the eleven reference programs and the C
+- [Examples](examples/README.md) covers the sixteen reference programs and the C
   embedding example.
-- [Architecture](docs/architecture.md): the crate map, the nine lowered paths,
+- [Architecture](docs/architecture.md): the crate map, the equation compiler and specialized paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
@@ -524,20 +539,21 @@ diagnostics carry the offending expression's source span.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all eleven example programs, and the documented check/run output
+documentation, all sixteen example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
 
 ## Crates
 
-Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
+Thirteen library crates, the `physis-cli` driver and the `xtask` task runner:
 
 | Crate | Role |
 | --- | --- |
 | `physis-core` | Exact rational dimensions, units, and quantities; no dependencies |
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
+| `physis-equations` | Compile scalar laws into coupled finite-volume operators and advance them on the CPU |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D and 3D, dense, tiled or adaptive), coupled incompressible flow in 2D and 3D, multigrid-preconditioned 3D pressure, local CFL control and compensated conservation accounting |
 | `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
@@ -547,7 +563,7 @@ Twelve library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file` entry points that emit the CLI's JSON |
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
-| `physis-cli` | The `physis` driver (`check`, `fmt`, `run`) |
+| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`) |
 | `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
 ## Development checks

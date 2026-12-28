@@ -1,0 +1,22 @@
+// Twisted excitation in the two-variable Barkley model.
+// The reaction time and diffusion length have been scaled to 1 s and 1 m.
+domain Cube : Volume3D<m> [box: (-12..12, -12..12, -12..12), boundary: no_flux]
+
+function gate(q: Scalar<m>) = 1 / (1 + exp(-q / 0.25<m>))
+function angle(z: Scalar<m>) = 1.5 * sin(z / 8<m>)
+function across(a: Scalar<m>, b: Scalar<m>, z: Scalar<m>) = a * cos(angle(z)) + b * sin(angle(z))
+
+field u : Scalar<1> @Cell over Cube = 0.96 * gate(across(x[0], x[1], x[2]))
+field v : Scalar<1> @Cell over Cube = 0.83 * gate(across(x[1], -x[0], x[2]))
+
+law Excitation() over Cube {
+    let threshold = (v + 0.06) / 0.75
+    d/dt(u) == div(1<m²/s> * grad(u)) + u * (1 - u) * (u - threshold) / 0.02<s>
+    d/dt(v) == (u - v) / 1<s>
+}
+
+solve Scroll for 14.4<s> {
+    diffusion_scheme: limited_fourth_order
+    timestep: local_cfl(max_courant: 0.92)
+    max_dt: 0.012<s>
+}

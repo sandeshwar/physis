@@ -1,0 +1,1091 @@
+//! Cell-centred finite volumes with one shared flux per face. A stage always
+//! reads the same snapshot of every field, including in coupled source terms.
+
+use crate::{DiffusionScheme, Grid, Program, Scalar, Solution, Term};
+
+#[derive(Clone, Copy)]
+struct State<'a> {
+    grid: &'a Grid,
+    time: f64,
+    fields: &'a [Vec<f64>],
+}
+
+impl State<'_> {
+    /// Evaluate a scalar and, for a source term, its directional derivative
+    /// with respect to one dependent field (forward-mode differentiation).
+    fn eval(self, expr: &Scalar, cell: usize, wrt: Option<usize>) -> Result<(f64, f64), String> {
+        use Scalar::*;
+        let eval = |e: &Scalar| self.eval(e, cell, wrt);
+        let (value, derivative) = match expr {
+            Const(c) => (*c, 0.0),
+            Time => (self.time, 0.0),
+            Coord(axis) => {
+                let i = cell / self.grid.shape[..*axis].iter().product::<usize>()
+                    % self.grid.shape[*axis];
+                (
+                    self.grid.origin[*axis] + (i as f64 + 0.5) * self.grid.spacing[*axis],
+                    0.0,
+                )
+            }
+            Field(id) => {
+                let field = self
+                    .fields
+                    .get(*id)
+                    .ok_or("uninitialized field in expression")?;
+                (field[cell], f64::from(wrt == Some(*id)))
+            }
+            Neg(x) => {
+                let (a, da) = eval(x)?;
+                (-a, -da)
+            }
+            Abs(x) => {
+                let (a, da) = eval(x)?;
+                (a.abs(), da * a.signum())
+            }
+            Sin(x) => {
+                let (a, da) = eval(x)?;
+                (a.sin(), da * a.cos())
+            }
+            Cos(x) => {
+                let (a, da) = eval(x)?;
+                (a.cos(), -da * a.sin())
+            }
+            Exp(x) => {
+                let (a, da) = eval(x)?;
+                let y = a.exp();
+                (y, da * y)
+            }
+            Ln(x) => {
+                let (a, da) = eval(x)?;
+                (a.ln(), da / a)
+            }
+            Sqrt(x) => {
+                let (a, da) = eval(x)?;
+                let y = a.sqrt();
+                (y, if da == 0.0 { 0.0 } else { 0.5 * da / y })
+            }
+            Pow(x, n) => {
+                let (a, da) = eval(x)?;
+                let y = a.powi(*n);
+                let dy = match n {
+                    0 => 0.0,
+                    1 => da,
+                    _ if da == 0.0 || a == 0.0 => 0.0,
+                    _ => f64::from(*n) * (y / a) * da,
+                };
+                (y, dy)
+            }
+            Add(x, y) | Sub(x, y) | Mul(x, y) | Div(x, y) | Min(x, y) | Max(x, y) => {
+                let (a, da) = eval(x)?;
+                let (b, db) = eval(y)?;
+                match expr {
+                    Add(..) => (a + b, da + db),
+                    Sub(..) => (a - b, da - db),
+                    Mul(..) => (a * b, da * b + a * db),
+                    Div(..) => {
+                        if b == 0.0 {
+                            return Err(format!(
+                                "division by zero in cell {cell} at t={}",
+                                self.time
+                            ));
+                        }
+                        let quotient = a / b;
+                        (quotient, (da - quotient * db) / b)
+                    }
+                    Min(..) if a <= b => (a, da),
+                    Max(..) if a >= b => (a, da),
+                    Min(..) | Max(..) => (b, db),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        if !value.is_finite() || !derivative.is_finite() {
+            return Err(format!(
+                "non-finite expression or derivative in cell {cell} at t={}",
+                self.time
+            ));
+        }
+        Ok((value, derivative))
+    }
+
+    fn value(self, expr: &Scalar, cell: usize) -> Result<f64, String> {
+        self.eval(expr, cell, None).map(|(v, _)| v)
+    }
+}
+
+/// Return the set of dependencies and whether the expression reads time.
+fn dependencies(expr: &Scalar, ids: &mut Vec<usize>) -> bool {
+    use Scalar::*;
+    match expr {
+        Field(i) => {
+            if !ids.contains(i) {
+                ids.push(*i);
+            }
+            false
+        }
+        Time => true,
+        Const(_) | Coord(_) => false,
+        Neg(x) | Abs(x) | Sin(x) | Cos(x) | Exp(x) | Ln(x) | Sqrt(x) | Pow(x, _) => {
+            dependencies(x, ids)
+        }
+        Add(x, y) | Sub(x, y) | Mul(x, y) | Div(x, y) | Min(x, y) | Max(x, y) => {
+            // Visit both operands even when the first is time dependent.
+            dependencies(x, ids) | dependencies(y, ids)
+        }
+    }
+}
+
+/// A sparse comparison matrix. The row for each evolved field contains
+/// maximum source sensitivities and finite-volume outflow rates. A field
+/// referenced more than once may contribute several entries to one row.
+#[derive(Default)]
+struct Rates {
+    sources: Vec<(usize, f64)>,
+    // Per term, the transported field first, then each evolved field used
+    // in its multiplier, conductivity or velocity.
+    transport: Vec<Vec<(usize, f64)>>,
+}
+
+impl Rates {
+    fn new(program: &Program) -> (Vec<Self>, bool) {
+        let mut rows = (0..program.fields.len())
+            .map(|_| Self::default())
+            .collect::<Vec<_>>();
+        let mut time_resolution = false;
+        for eq in &program.equations {
+            let row = &mut rows[eq.field];
+            let mut ids = Vec::new();
+            time_resolution |= dependencies(&eq.source, &mut ids);
+            for id in ids {
+                if program.evolved().any(|i| i == id) {
+                    row.sources.push((id, 0.0));
+                    time_resolution = true;
+                }
+            }
+            for term in &eq.terms {
+                let mut fields = Vec::new();
+                let mut reads_time = |e| dependencies(e, &mut fields);
+                let field = match term {
+                    Term::Diffusion {
+                        scale,
+                        coefficient,
+                        field,
+                    } => {
+                        time_resolution |= reads_time(scale) | reads_time(coefficient);
+                        *field
+                    }
+                    Term::Advection {
+                        scale,
+                        velocity,
+                        field,
+                        ..
+                    } => {
+                        time_resolution |= reads_time(scale);
+                        for v in velocity {
+                            time_resolution |= reads_time(v);
+                        }
+                        *field
+                    }
+                };
+                let mut entries = vec![(field, 0.0)];
+                for id in fields {
+                    if program.evolved().any(|i| i == id) {
+                        entries.push((id, 0.0));
+                    }
+                }
+                row.transport.push(entries);
+            }
+        }
+        (rows, time_resolution)
+    }
+
+    /// Each weighted infinity norm bounds the spectral radius. Improve the
+    /// bound with a few damped power iterations. This avoids letting a large
+    /// conversion factor between two fields of unlike units dictate the step.
+    /// Prescribed fields have zero rows and no time step restriction.
+    fn bound(rows: &[Self], weights: &mut [f64], next: &mut [f64]) -> Result<f64, String> {
+        weights.fill(1.0);
+        let mut bound = f64::INFINITY;
+        for _ in 0..12 {
+            let mut upper = 0.0_f64;
+            let mut norm = 0.0_f64;
+            let mut lower = f64::INFINITY;
+            for (i, row) in rows.iter().enumerate() {
+                let sum = row
+                    .sources
+                    .iter()
+                    .chain(row.transport.iter().flatten())
+                    .map(|&(j, rate)| rate * weights[j])
+                    .sum::<f64>();
+                if !sum.is_finite() || (weights[i] == 0.0 && sum > 0.0) {
+                    return Err("non-finite stability rate".to_owned());
+                }
+                if weights[i] > 0.0 {
+                    let rate = sum / weights[i];
+                    lower = lower.min(rate);
+                    upper = upper.max(rate);
+                }
+                next[i] = weights[i].sqrt() * sum.sqrt();
+                norm = norm.max(next[i]);
+            }
+            bound = bound.min(upper);
+            if norm == 0.0 || upper <= lower * (1.0 + 1e-9) {
+                break;
+            }
+            for (w, &x) in weights.iter_mut().zip(next.iter()) {
+                *w = x / norm;
+            }
+        }
+        Ok(bound)
+    }
+}
+
+// Scale the harmonic face mean by the smaller coefficient. Its sensitivity
+// follows from dH/dp = 2 (q/(p+q))², with both inputs nonnegative.
+fn harmonic(p: f64, q: f64) -> f64 {
+    if p == 0.0 || q == 0.0 {
+        return 0.0;
+    }
+    p.min(q) * (2.0 / (1.0 + p.min(q) / p.max(q)))
+}
+
+fn harmonic_sensitivity(p: f64, q: f64, dp: f64, dq: f64) -> f64 {
+    let scale = p.max(q);
+    if scale == 0.0 {
+        return 2.0 * (dp + dq);
+    }
+    let (a, b) = (p / scale, q / scale);
+    2.0 * ((b / (a + b)).powi(2) * dp + (a / (a + b)).powi(2) * dq)
+}
+
+/// The difference of adjacent corrected jumps gives the five-point
+/// fourth-order second derivative along an axis. Extend by reflection at
+/// closed walls (zero exterior jump), or wrap within the same grid line.
+fn limited_jump(u: &[f64], l: usize, r: usize, stride: usize, width: usize, periodic: bool) -> f64 {
+    let before = if l % width >= stride {
+        l - stride
+    } else if periodic {
+        l + width - stride
+    } else {
+        l
+    };
+    let after = if r % width < width - stride {
+        r + stride
+    } else if periodic {
+        r + stride - width
+    } else {
+        r
+    };
+    let jump = u[r] - u[l];
+    let corrected = jump + ((jump - (u[l] - u[before])) + (jump - (u[after] - u[r]))) / 12.0;
+    // Keep a nonnegative effective face diffusivity, bounded by 4/3 of
+    // the physical value. A zero jump must carry no flux.
+    let bound = (4.0 / 3.0) * jump;
+    corrected.clamp(bound.min(0.0), bound.max(0.0))
+}
+
+struct Faces {
+    scale: Vec<f64>,
+    coefficient: Vec<f64>,
+    rate: Vec<f64>,
+}
+
+impl Faces {
+    fn new(n: usize) -> Self {
+        Self {
+            scale: vec![0.0; n],
+            coefficient: vec![0.0; n],
+            rate: vec![0.0; n],
+        }
+    }
+
+    fn accumulate(
+        &mut self,
+        term: &Term,
+        output: usize,
+        state: State<'_>,
+        rhs: &mut [f64],
+        wrt: Option<usize>,
+        scheme: DiffusionScheme,
+    ) -> Result<f64, String> {
+        let grid = state.grid;
+        let (scale, field) = match term {
+            Term::Diffusion { scale, field, .. } | Term::Advection { scale, field, .. } => {
+                (scale, *field)
+            }
+        };
+        let u = &state.fields[field];
+        let limited = scheme == DiffusionScheme::LimitedFourthOrder
+            && field == output
+            && matches!(
+                term,
+                Term::Diffusion {
+                    scale: Scalar::Const(_),
+                    coefficient: Scalar::Const(_),
+                    ..
+                }
+            );
+        self.rate.fill(0.0);
+        for (i, factor) in self.scale.iter_mut().enumerate() {
+            *factor = state.value(scale, i)?;
+            if let Term::Diffusion { coefficient, .. } = term {
+                self.coefficient[i] = state.value(coefficient, i)?;
+                if self.coefficient[i] < 0.0 || (field == output && *factor < 0.0) {
+                    return Err(format!(
+                        "negative diffusion in cell {i} at t={}",
+                        state.time
+                    ));
+                }
+            }
+        }
+        let mut stride = 1;
+        for axis in 0..grid.dim {
+            let h = grid.spacing[axis];
+            let extent = grid.shape[axis];
+            let width = stride * extent;
+            if let Term::Advection { velocity, .. } = term {
+                for (i, v) in self.coefficient.iter_mut().enumerate() {
+                    *v = state.value(&velocity[axis], i)?;
+                }
+            }
+            // Exterior faces have zero through-flux. For periodic axes,
+            // connect the last cell to the first exactly once instead.
+            for l in 0..u.len() {
+                let r = if l % width < width - stride {
+                    l + stride
+                } else if grid.periodic && extent > 1 {
+                    l + stride - width
+                } else {
+                    continue;
+                };
+                let (a, b) = (self.scale[l], self.scale[r]);
+                let (p, q) = (self.coefficient[l], self.coefficient[r]);
+                // A changing coefficient can feed back on the evolved field
+                // even if the transported field is prescribed. Accumulate an
+                // absolute derivative bound on each side of the face. These
+                // extra sweeps only run for state-dependent coefficients.
+                if wrt.is_some() {
+                    let slope = |expr, i| state.eval(expr, i, wrt).map(|(_, d)| d.abs());
+                    let (da, db) = (slope(scale, l)?, slope(scale, r)?);
+                    let jump = (u[r] - u[l]).abs();
+                    let (dl, dr) = match term {
+                        Term::Diffusion { coefficient, .. } => {
+                            let k = harmonic(p, q);
+                            let dk = harmonic_sensitivity(
+                                p,
+                                q,
+                                slope(coefficient, l)?,
+                                slope(coefficient, r)?,
+                            );
+                            (
+                                (da * k + a.abs() * dk) * jump / h / h,
+                                (db * k + b.abs() * dk) * jump / h / h,
+                            )
+                        }
+                        Term::Advection {
+                            velocity,
+                            conservative,
+                            ..
+                        } => {
+                            let (dp, dq) = (slope(&velocity[axis], l)?, slope(&velocity[axis], r)?);
+                            if *conservative {
+                                let v = (0.5 * p + 0.5 * q).abs();
+                                let dv = 0.5 * dp + 0.5 * dq;
+                                let magnitude = u[l].abs().max(u[r].abs());
+                                (
+                                    (da * v + a.abs() * dv) * magnitude / h,
+                                    (db * v + b.abs() * dv) * magnitude / h,
+                                )
+                            } else {
+                                let dl = if a * p <= 0.0 {
+                                    (da * p.abs() + a.abs() * dp) * jump / h
+                                } else {
+                                    0.0
+                                };
+                                let dr = if b * q >= 0.0 {
+                                    (db * q.abs() + b.abs() * dq) * jump / h
+                                } else {
+                                    0.0
+                                };
+                                (dl, dr)
+                            }
+                        }
+                    };
+                    self.rate[l] += dl;
+                    self.rate[r] += dr;
+                    continue;
+                }
+                let (left, right, rate_l, rate_r) = match term {
+                    Term::Diffusion { .. } => {
+                        let rate = harmonic(p, q) / h / h;
+                        let (jump, max_rate) = if limited {
+                            // Account for the largest allowed face coefficient
+                            // even if the current jump is small or zero.
+                            (
+                                limited_jump(u, l, r, stride, width, grid.periodic),
+                                rate * (4.0 / 3.0),
+                            )
+                        } else {
+                            (u[r] - u[l], rate)
+                        };
+                        let flux = rate * jump;
+                        (a * flux, -b * flux, a.abs() * max_rate, b.abs() * max_rate)
+                    }
+                    Term::Advection {
+                        conservative: true, ..
+                    } => {
+                        if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+                            return Err("conservative advection scale changes sign across a face"
+                                .to_owned());
+                        }
+                        let v = (0.5 * p + 0.5 * q) / h;
+                        let upstream = if (v >= 0.0) == (a >= 0.0 && b >= 0.0) {
+                            l
+                        } else {
+                            r
+                        };
+                        let flux = v * u[upstream];
+                        (-a * flux, b * flux, (a * v).max(0.0), (-b * v).max(0.0))
+                    }
+                    Term::Advection {
+                        conservative: false,
+                        ..
+                    } => {
+                        // v dot grad(u) samples velocity locally, preserving a
+                        // uniform state even when the velocity has divergence.
+                        let from_r = (-a * p / h).max(0.0);
+                        let from_l = (b * q / h).max(0.0);
+                        let jump = u[r] - u[l];
+                        (from_r * jump, -from_l * jump, from_r, from_l)
+                    }
+                };
+                rhs[l] += left;
+                rhs[r] += right;
+                self.rate[l] += rate_l;
+                self.rate[r] += rate_r;
+            }
+            stride = width;
+        }
+        self.rate.iter().try_fold(0.0_f64, |max, &rate| {
+            if rate.is_finite() {
+                Ok(max.max(rate))
+            } else {
+                Err("non-finite transport rate".to_owned())
+            }
+        })
+    }
+}
+
+struct Operator {
+    rows: Vec<Rates>,
+    faces: Faces,
+    weights: Vec<f64>,
+    next: Vec<f64>,
+}
+
+impl Operator {
+    fn stage(
+        &mut self,
+        p: &Program,
+        values: &[Vec<f64>],
+        time: f64,
+        slopes: &mut [Vec<f64>],
+    ) -> Result<f64, String> {
+        let state = State {
+            grid: &p.grid,
+            time,
+            fields: values,
+        };
+        for (eq, rhs) in p.equations.iter().zip(slopes) {
+            let name = &p.fields[eq.field].name;
+            let row = &mut self.rows[eq.field];
+            for (_, rate) in &mut row.sources {
+                *rate = 0.0;
+            }
+            for (i, value) in rhs.iter_mut().enumerate() {
+                if row.sources.is_empty() {
+                    *value = state
+                        .value(&eq.source, i)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                } else {
+                    for (j, rate) in &mut row.sources {
+                        let (v, dv) = state
+                            .eval(&eq.source, i, Some(*j))
+                            .map_err(|e| format!("{name}: {e}"))?;
+                        *value = v;
+                        *rate = rate.max(dv.abs());
+                    }
+                }
+            }
+            for (term, rates) in eq.terms.iter().zip(&mut row.transport) {
+                for (i, (id, rate)) in rates.iter_mut().enumerate() {
+                    let wrt = (i > 0).then_some(*id);
+                    *rate = self
+                        .faces
+                        .accumulate(term, eq.field, state, rhs, wrt, p.diffusion_scheme)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                }
+            }
+            if let Some(i) = rhs.iter().position(|v| !v.is_finite()) {
+                return Err(format!("{name}: non-finite rate in cell {i} at t={time}"));
+            }
+        }
+        Rates::bound(&self.rows, &mut self.weights, &mut self.next)
+    }
+}
+
+fn initialize(program: &Program, cells: usize) -> Result<Solution, String> {
+    let volume = program.grid.spacing.iter().product::<f64>();
+    if !volume.is_finite() || volume <= 0.0 {
+        return Err("invalid cell volume".to_owned());
+    }
+    let mut values = Vec::with_capacity(program.fields.len());
+    let mut initial_integrals = Vec::with_capacity(program.fields.len());
+    for field in &program.fields {
+        let state = State {
+            grid: &program.grid,
+            time: 0.0,
+            fields: &values,
+        };
+        let mut data = Vec::with_capacity(cells);
+        let mut integral = 0.0;
+        let mut correction = 0.0;
+        for i in 0..cells {
+            let value = state
+                .value(&field.initial, i)
+                .map_err(|e| format!("initial {}: {e}", field.name))?;
+            let delta = value * volume - correction;
+            let sum = integral + delta;
+            correction = (sum - integral) - delta;
+            integral = sum;
+            data.push(value);
+        }
+        if !integral.is_finite() {
+            return Err(format!("non-finite initial integral for {}", field.name));
+        }
+        initial_integrals.push(integral);
+        values.push(data);
+    }
+    Ok(Solution {
+        values,
+        initial_integrals,
+        time: 0.0,
+        steps: 0,
+        max_courant: 0.0,
+    })
+}
+
+fn checked_step(dt: f64, rate: f64, limit: f64, fixed: bool) -> Result<f64, String> {
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err("timestep must be positive and finite".to_owned());
+    }
+    if rate * dt <= limit * (1.0 + 8.0 * f64::EPSILON) {
+        Ok(dt)
+    } else if fixed {
+        Err(format!(
+            "fixed timestep {dt:e} exceeds the CFL limit of {:e} seconds",
+            limit / rate
+        ))
+    } else {
+        Ok(limit / rate)
+    }
+}
+
+/// Advance the coupled program with SSP-RK2 (Heun). The observer receives all
+/// fields in declaration order after each accepted step. A step cap stops early
+/// and never extends the timestep. A zero cap returns just the initial state.
+///
+/// # Errors
+///
+/// Rejects invalid arithmetic, stalled time, negative diffusivity and fixed
+/// steps exceeding the stability estimate. Observer failures are propagated.
+pub fn run<F>(program: &Program, cap: Option<u32>, mut observe: F) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    let cells = program
+        .grid
+        .shape
+        .iter()
+        .try_fold(1usize, |n, &m| n.checked_mul(m))
+        .ok_or("grid cell count overflows")?;
+    let mut result = initialize(program, cells)?;
+    if cap == Some(0) {
+        return Ok(result);
+    }
+    let (rows, time_resolution) = Rates::new(program);
+    let mut operator = Operator {
+        rows,
+        faces: Faces::new(cells),
+        weights: vec![1.0; program.fields.len()],
+        next: vec![0.0; program.fields.len()],
+    };
+    let mut predicted = result.values.clone();
+    let mut first = vec![vec![0.0; cells]; program.equations.len()];
+    let mut second = first.clone();
+    let limit = if program.fixed_dt {
+        1.0
+    } else {
+        program.courant
+    };
+    // A stable step can still skip a time-dependent forcing entirely. Without
+    // an explicit dt resolve changing sources or time-dependent coefficients
+    // with at least 100 intervals.
+    let ceiling = program.max_dt.unwrap_or(if time_resolution {
+        (program.duration / 100.0).max(f64::from_bits(1))
+    } else {
+        program.duration
+    });
+
+    // Compensate for rounding when adding many small steps to the clock.
+    // Update the correction only after the predictor has been accepted.
+    let mut clock_error = 0.0;
+    while result.time < program.duration && cap.is_none_or(|cap| result.steps < cap as usize) {
+        let remaining = program.duration - result.time;
+        let rate = operator.stage(program, &result.values, result.time, &mut first)?;
+        let mut dt = checked_step(ceiling.min(remaining), rate, limit, program.fixed_dt)?;
+        // The predictor can increase a velocity, diffusivity or source rate.
+        // Retry against the *same* old state if the second stage is stricter.
+        let (next_time, courant) = loop {
+            if cap.is_none() && remaining / dt >= usize::MAX as f64 {
+                return Err(format!(
+                    "estimated step count at dt={dt:e} exceeds the supported range; shorten the duration or set a step cap"
+                ));
+            }
+            let time = if remaining - dt <= 8.0 * f64::EPSILON * program.duration {
+                program.duration
+            } else {
+                result.time + (dt - clock_error)
+            };
+            if dt <= 0.0 || time <= result.time || !time.is_finite() {
+                return Err(format!(
+                    "cannot advance time from {} with timestep {dt}",
+                    result.time
+                ));
+            }
+            for (id, slope) in program.evolved().zip(&first) {
+                for ((out, &u), &du) in predicted[id].iter_mut().zip(&result.values[id]).zip(slope)
+                {
+                    *out = u + dt * du;
+                    if !out.is_finite() {
+                        return Err(format!(
+                            "non-finite predictor for {}",
+                            program.fields[id].name
+                        ));
+                    }
+                }
+            }
+            let rate2 = operator.stage(program, &predicted, time, &mut second)?;
+            let stable = checked_step(dt, rate2, limit, program.fixed_dt)?;
+            if stable >= dt {
+                break (time, dt * rate.max(rate2));
+            }
+            dt = stable.min(0.9 * dt);
+        };
+        for ((id, a), b) in program.evolved().zip(&first).zip(&second) {
+            for ((out, &da), &db) in result.values[id].iter_mut().zip(a).zip(b) {
+                *out += dt * (0.5 * da + 0.5 * db);
+                if !out.is_finite() {
+                    return Err(format!("non-finite state for {}", program.fields[id].name));
+                }
+            }
+        }
+        result.max_courant = result.max_courant.max(courant);
+        clock_error = (next_time - result.time) - (dt - clock_error);
+        result.time = next_time;
+        result.steps += 1;
+        observe(result.steps, result.time, &result.values)?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Equation, Field};
+    use Scalar::{Const, Coord, Time};
+    use std::f64::consts::{PI, TAU};
+
+    fn product(a: Scalar, b: Scalar) -> Scalar {
+        Scalar::Mul(Box::new(a), Box::new(b))
+    }
+
+    fn plan(shape: [usize; 3], initial: Scalar) -> Program {
+        Program {
+            grid: Grid {
+                dim: if shape[2] == 1 { 2 } else { 3 },
+                shape,
+                origin: [0.0; 3],
+                spacing: shape.map(|n| 1.0 / n as f64),
+                periodic: false,
+            },
+            fields: vec![Field {
+                name: "u".into(),
+                unit: "1".into(),
+                initial,
+            }],
+            equations: vec![Equation {
+                field: 0,
+                source: Const(0.0),
+                terms: vec![],
+            }],
+            duration: 1.0,
+            courant: 0.5,
+            max_dt: None,
+            fixed_dt: false,
+            diffusion_scheme: DiffusionScheme::default(),
+        }
+    }
+
+    fn solve(p: &Program) -> Solution {
+        run(p, None, |_, _, _| Ok(())).unwrap()
+    }
+
+    fn diffusion(coefficient: Scalar) -> Term {
+        Term::Diffusion {
+            scale: Const(1.0),
+            coefficient,
+            field: 0,
+        }
+    }
+
+    #[test]
+    fn source_exchange_is_simultaneous_and_independent_of_equation_order() {
+        let mut p = plan([2, 3, 1], Const(1.0));
+        p.fields.push(Field {
+            name: "v".into(),
+            unit: "1".into(),
+            initial: Const(2.0),
+        });
+        p.equations[0].source = Scalar::Neg(Box::new(Scalar::Field(0)));
+        p.equations.push(Equation {
+            field: 1,
+            source: Scalar::Field(0),
+            terms: vec![],
+        });
+        let forward = solve(&p);
+        p.equations.reverse();
+        let reverse = solve(&p);
+        assert_eq!(forward.values, reverse.values);
+        assert_eq!(forward.steps, 100);
+        assert_eq!(forward.time, 1.0);
+        let u = forward.values[0][0];
+        let v = forward.values[1][0];
+        assert!((u - (-1.0f64).exp()).abs() < 1e-5);
+        assert!((u + v - 3.0).abs() < 1e-14);
+
+        p.max_dt = Some(0.5);
+        let capped = run(&p, Some(1), |step, time, state| {
+            assert_eq!((step, time), (1, 0.5));
+            assert_eq!(state[0][0], 0.625);
+            assert_eq!(state[1][0], 2.375);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((capped.steps, capped.time), (1, 0.5));
+    }
+
+    #[test]
+    fn unlike_field_units_do_not_force_a_vanishing_timestep() {
+        // u' = 1e12 v, v' = -1e-12 u is an oscillator with unit frequency.
+        let mut p = plan([1, 1, 1], Const(1.0));
+        p.fields.push(Field {
+            name: "v".into(),
+            unit: "m".into(),
+            initial: Const(0.0),
+        });
+        p.equations[0].source = product(Const(1e12), Scalar::Field(1));
+        p.equations.push(Equation {
+            field: 1,
+            source: product(Const(-1e-12), Scalar::Field(0)),
+            terms: vec![],
+        });
+        let s = run(&p, Some(101), |_, _, _| Ok(())).unwrap();
+        assert_eq!(s.steps, 100);
+        assert!((s.values[0][0] - 1.0f64.cos()).abs() < 2e-5);
+        assert!((s.values[1][0] * 1e12 + 1.0f64.sin()).abs() < 2e-5);
+    }
+
+    #[test]
+    fn manufactured_neumann_diffusion_is_second_order() {
+        let error = |n| {
+            let mode = |axis| Scalar::Cos(Box::new(product(Const(PI), Coord(axis))));
+            let mut p = plan([n, n, 1], product(mode(0), mode(1)));
+            p.equations[0].terms.push(diffusion(Const(0.1)));
+            p.duration = 0.2;
+            let s = solve(&p);
+            let amplitude = (-2.0 * PI * PI * 0.1 * p.duration).exp();
+            let exact = |i| (PI * (i as f64 + 0.5) / n as f64).cos();
+            assert!(s.max_courant <= 0.5 + 1e-14);
+            assert!(s.values[0].iter().sum::<f64>().abs() < 1e-12);
+            s.values[0]
+                .iter()
+                .enumerate()
+                .map(|(i, &u)| (u - amplitude * exact(i % n) * exact(i / n)).abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let ratio = error(8) / error(16);
+        assert!((3.7..4.5).contains(&ratio), "{ratio}");
+    }
+
+    #[test]
+    fn periodic_z_diffusion_matches_the_discrete_eigenmode_in_3d() {
+        let mut p = plan(
+            [3, 4, 7],
+            Scalar::Sin(Box::new(product(Const(TAU), Coord(2)))),
+        );
+        p.grid.periodic = true;
+        p.equations[0].terms.push(diffusion(Const(0.01)));
+        let s = run(&p, Some(1), |_, _, _| Ok(())).unwrap();
+        let z = -4.0 * 0.01 * 49.0 * (PI / 7.0).sin().powi(2) * s.time;
+        for (i, &u) in s.values[0].iter().enumerate() {
+            let exact =
+                (TAU * (i as f64 / 12.0).floor() / 7.0 + PI / 7.0).sin() * (1.0 + z + 0.5 * z * z);
+            assert!((u - exact).abs() < 2e-15);
+        }
+    }
+
+    #[test]
+    fn harmonic_face_conductivity_conserves_weighted_quantity() {
+        let mut p = plan([2, 1, 1], Coord(0));
+        p.grid.spacing[0] = 1.0;
+        p.duration = 0.1;
+        p.equations[0].terms.push(Term::Diffusion {
+            field: 0,
+            coefficient: product(Const(2.0), Coord(0)),
+            scale: Scalar::Div(
+                Box::new(Const(1.0)),
+                Box::new(Scalar::Add(Box::new(Coord(0)), Box::new(Const(0.5)))),
+            ),
+        });
+        let s = solve(&p);
+        let (a, b) = (s.values[0][0], s.values[0][1]);
+        // Conductivities 1 and 3, heat capacities 1 and 2. The internal
+        // conductivity is 1.5, so the jump decays at 2.25 per second.
+        assert!((a - (0.5 + 0.15 * (1.0 - 0.225 / 2.0))).abs() < 1e-15);
+        assert!((a + 2.0 * b - 3.5).abs() < 1e-15);
+        assert_eq!(s.initial_integrals, vec![2.0]);
+    }
+
+    #[test]
+    fn periodic_upwind_handles_both_signs_and_both_forms() {
+        for conservative in [true, false] {
+            for (scale, speed) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
+                let mut p = plan([5, 2, 1], Coord(0));
+                p.grid.periodic = true;
+                p.courant = 1.0;
+                p.equations[0].terms.push(Term::Advection {
+                    scale: Const(scale),
+                    velocity: [Const(speed), Const(0.0), Const(0.0)],
+                    field: 0,
+                    conservative,
+                });
+                let s = run(&p, Some(1), |_, _, _| Ok(())).unwrap();
+                // At unit CFL, Heun is the mean of the initial state and
+                // the same state shifted by two cells in the flow direction.
+                assert_eq!(s.time, 0.2);
+                for (i, &u) in s.values[0].iter().enumerate() {
+                    let j = (i + if scale * speed > 0.0 { 3 } else { 2 }) % 5;
+                    assert!((u - (i % 5 + j + 1) as f64 * 0.1).abs() < 1e-15);
+                }
+                assert!((s.values[0].iter().sum::<f64>() - 5.0).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn closed_advection_and_advective_derivative_differ_when_velocity_diverges() {
+        for conservative in [true, false] {
+            let mut p = plan([8, 2, 1], Const(1.0));
+            p.equations[0].terms.push(Term::Advection {
+                scale: Const(1.0),
+                field: 0,
+                velocity: [Coord(0), Const(0.0), Const(0.0)],
+                conservative,
+            });
+            let s = solve(&p);
+            assert!((s.values[0].iter().sum::<f64>() - 16.0).abs() < 1e-13);
+            if conservative {
+                assert!(s.values[0][0] < 1.0 && s.values[0][7] > 1.0);
+            } else {
+                assert!(s.values[0].iter().all(|&x| x == 1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn cfl_is_checked_at_both_stages_and_rejected_trials_are_never_observed() {
+        let mut p = plan([2, 1, 1], Coord(0));
+        p.grid.spacing[0] = 1.0;
+        p.equations[0].terms.push(diffusion(Time));
+        p.max_dt = Some(1.0);
+        let mut observed = 0;
+        let s = run(&p, Some(1), |_, t, data| {
+            observed += 1;
+            assert_eq!(t, 0.5);
+            assert_eq!(data[0], vec![0.625, 1.375]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(observed, 1);
+        assert_eq!(s.max_courant, 0.25);
+        p.fixed_dt = true;
+        p.equations[0].terms[0] = diffusion(product(Const(2.0), Time));
+        let error = run(&p, None, |_, _, _| panic!("unstable step observed")).unwrap_err();
+        assert!(error.contains("CFL"));
+    }
+
+    #[test]
+    fn decimal_time_steps_finish_without_a_spurious_final_frame() {
+        let mut p = plan([1, 1, 1], Const(0.0));
+        p.equations[0].source = Time;
+        p.duration = 3.0;
+        p.max_dt = Some(0.01);
+        for fixed in [false, true] {
+            p.fixed_dt = fixed;
+            let s = solve(&p);
+            assert_eq!((s.steps, s.time), (300, 3.0));
+            assert!((s.values[0][0] - 4.5).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn zero_cap_clip_and_observer_failure() {
+        let mut p = plan([1, 1, 1], Const(0.0));
+        p.equations[0].source = Time;
+        p.max_dt = Some(0.3);
+        p.fixed_dt = true;
+        let s = run(&p, Some(0), |_, _, _| panic!("observed despite cap")).unwrap();
+        assert_eq!((s.steps, s.time), (0, 0.0));
+        let s = solve(&p);
+        assert_eq!((s.steps, s.time), (4, 1.0));
+        assert!((s.values[0][0] - 0.5).abs() < 1e-15);
+        let error = run(&p, None, |i, _, _| {
+            assert_eq!(i, 1);
+            Err("sink closed".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(error, "sink closed");
+    }
+
+    #[test]
+    fn evolving_coefficients_limit_steps_even_with_prescribed_transport() {
+        let mut p = plan([2, 1, 1], Const(1.0));
+        p.grid.spacing[0] = 1.0;
+        p.fields.push(Field {
+            name: "v".into(),
+            unit: "1".into(),
+            initial: product(Const(20.0), Coord(0)),
+        });
+        // u_t = u * laplacian(v) with v=[10,30] and zero boundary flux
+        // reduces to u_t=20u in one cell and u_t=-20u in the other.
+        let u = Scalar::Field(0);
+        p.equations[0].terms.push(Term::Diffusion {
+            field: 1,
+            scale: u.clone(),
+            coefficient: Const(1.),
+        });
+        let result = run(&p, Some(1), |_, _, _| Ok(())).unwrap();
+        assert!((result.time - 0.025).abs() < 1e-15);
+        assert_eq!(result.values[0], vec![1.625, 0.625]);
+        assert_eq!(result.values[1], vec![10.0, 30.0]);
+
+        p.fixed_dt = true;
+        p.max_dt = Some(0.1);
+        let unstable = |plan: &Program| {
+            let msg = run(plan, None, |_, _, _| panic!("oversized step was accepted")).unwrap_err();
+            assert!(msg.contains("CFL"), "{msg}");
+        };
+        unstable(&p);
+        p.equations[0].terms[0] = Term::Diffusion {
+            field: 1,
+            scale: Const(1.0),
+            coefficient: u.clone(),
+        };
+        unstable(&p);
+        for conservative in [true, false] {
+            p.equations[0].terms[0] = Term::Advection {
+                field: 1,
+                scale: Const(1.0),
+                velocity: [u.clone(), Const(0.0), Const(0.0)],
+                conservative,
+            };
+            unstable(&p);
+        }
+    }
+
+    #[test]
+    fn cyclic_conductivity_is_resolved_even_when_both_endpoints_vanish() {
+        let mut p = plan([2, 1, 1], Coord(0));
+        p.grid.spacing[0] = 1.0;
+        let pulse = Scalar::Sin(Box::new(product(Const(PI), Time)));
+        p.equations[0]
+            .terms
+            .push(diffusion(Scalar::Pow(Box::new(pulse), 2)));
+        let s = solve(&p);
+        // Jump' = -2 sin²(pi*t) jump, with time-integrated rate -1.
+        assert_eq!(s.steps, 100);
+        assert!((s.values[0][1] - s.values[0][0] - (-1.0f64).exp()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tiny_step_horizons_and_unrepresentable_step_counts() {
+        let mut p = plan([1, 1, 1], Const(0.0));
+        p.equations[0].source = Const(1.0);
+        p.duration = 1e-20;
+        let s = solve(&p);
+        assert_eq!((s.steps, s.time, s.values[0][0]), (1, 1e-20, 1e-20));
+        p.max_dt = Some(1e-300);
+        assert!(run(&p, None, |_, _, _| panic!("impossible count")).is_err());
+        let capped = run(&p, Some(1), |_, _, _| Ok(())).unwrap();
+        assert_eq!(capped.time, 1e-300);
+
+        let mut stiff = plan([2, 2, 1], Const(1.0));
+        stiff.equations[0].terms.push(diffusion(Const(1e100)));
+        let err = run(&stiff, None, |_, _, _| {
+            panic!("unrepresentable iteration count")
+        })
+        .unwrap_err();
+        assert!(err.contains("step cap"), "{err}");
+        let capped = run(&stiff, Some(1), |_, _, _| Ok(())).unwrap();
+        assert_eq!(capped.steps, 1);
+        assert!(capped.time > 0.0 && capped.time < 1e-100);
+    }
+
+    #[test]
+    fn singular_sensitivities_and_trial_stage_domain_failures_are_diagnosed() {
+        let mut p = plan([2, 1, 1], Const(0.0));
+        p.equations[0].source = Scalar::Sqrt(Box::new(Scalar::Field(0)));
+        let error = run(&p, None, |_, _, _| panic!("singular derivative")).unwrap_err();
+        assert!(
+            error.contains("derivative") && error.contains("cell 0"),
+            "{error}"
+        );
+        p.equations[0].source = Scalar::Div(
+            Box::new(Const(1.0)),
+            Box::new(Scalar::Sub(Box::new(Const(0.5)), Box::new(Time))),
+        );
+        p.max_dt = Some(0.5);
+        let error = run(&p, None, |_, _, _| panic!("trial should fail")).unwrap_err();
+        assert!(
+            error.contains("division by zero") && error.contains("t=0.5"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn invalid_coefficients_and_nonfinite_arithmetic_fail_without_an_observation() {
+        let error =
+            |p: &Program| run(p, None, |_, _, _| panic!("invalid state observed")).unwrap_err();
+        let mut p = plan([2, 3, 1], Const(0.0));
+        p.equations[0].terms.push(diffusion(Const(-0.1)));
+        assert!(error(&p).contains("negative diffusion"));
+        p.equations[0].terms.clear();
+        p.equations[0].source = Scalar::Div(Box::new(Const(1.0)), Box::new(Scalar::Field(0)));
+        assert!(error(&p).contains("division by zero"));
+        p.equations[0].source = Scalar::Ln(Box::new(Scalar::Field(0)));
+        assert!(error(&p).contains("non-finite"));
+        p.fields[0].initial = Scalar::Exp(Box::new(Const(1e10)));
+        assert!(error(&p).contains("initial u"));
+    }
+}

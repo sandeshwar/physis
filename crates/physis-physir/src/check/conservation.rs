@@ -5,11 +5,11 @@
 use std::collections::BTreeSet;
 
 use physis_core::{Base, Dimension, parse_unit};
-use physis_syntax::ast::Law;
+use physis_syntax::ast::{Law, Stmt};
 
 use crate::calculus::{Equation, Scope, Term, TermKind};
 use crate::check::balance::divergences;
-use crate::check::world::{error, warning};
+use crate::check::world::{World, error, warning};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
 /// The sign of an additive term once an equation is normalised to
@@ -118,10 +118,11 @@ fn collect_divergence_flux_symbols(term: &Term, flux: Dimension, out: &mut BTree
 }
 
 /// Scope builtins that are not constitutive flux symbols.
-pub(crate) const BUILTIN_SYMBOLS: [&str; 4] = ["I", "g", "n_out", "x"];
+const BUILTIN_SYMBOLS: [&str; 5] = ["I", "g", "n_out", "x", "t"];
 
 /// Checks every `conserves` clause of a law against its translated equations.
 pub(crate) fn check_conservation(
+    world: &World,
     law: &Law,
     equations: &[Equation],
     diagnostics: &mut Vec<CheckDiagnostic>,
@@ -129,6 +130,14 @@ pub(crate) fn check_conservation(
     if law.conserves.is_empty() {
         return;
     }
+    let is_flux_symbol = |name: &&str| {
+        !BUILTIN_SYMBOLS.contains(name)
+            || world.fields.contains_key(*name)
+            || law
+                .body
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::Let { name: local, .. } if local == *name))
+    };
     let found = divergences(equations);
     let time = Dimension::base(Base::Time);
     for quantity in &law.conserves {
@@ -184,13 +193,13 @@ pub(crate) fn check_conservation(
             let matching_symbols: BTreeSet<&str> = balances
                 .iter()
                 .flat_map(|balance| balance.flux_symbols.iter().map(String::as_str))
-                .filter(|name| !BUILTIN_SYMBOLS.contains(name))
+                .filter(is_flux_symbol)
                 .collect();
             let boundary_symbols: BTreeSet<&str> = boundary
                 .symbols
                 .iter()
                 .map(String::as_str)
-                .filter(|name| !BUILTIN_SYMBOLS.contains(name))
+                .filter(is_flux_symbol)
                 .collect();
             if !matching_symbols.is_empty()
                 && !boundary_symbols.is_empty()
@@ -222,36 +231,41 @@ pub(crate) fn check_conservation(
             }
         }
 
-        if balances.iter().any(|balance| !balance.matching.is_empty()) {
-            if !balances.iter().any(has_matching_sign) {
-                diagnostics.push(error(
-                    &law.name,
-                    DiagnosticKind::ConservationSign {
-                        quantity: quantity.clone(),
-                    },
-                    format!(
-                        "`conserves {quantity}` has the flux divergence with the same sign as the conserved-density time derivative; write the balance as ∂ρ/∂t + ∇·J = source"
-                    ),
-                ));
-            }
-            continue;
+        // Check each equation independently. A valid flux in one equation
+        // cannot justify a reversed sign or an unbalanced source in another.
+        if balances
+            .iter()
+            .any(|balance| !balance.matching.is_empty() && !has_matching_sign(balance))
+        {
+            diagnostics.push(error(
+                &law.name,
+                DiagnosticKind::ConservationSign {
+                    quantity: quantity.clone(),
+                },
+                format!(
+                    "`conserves {quantity}` has the flux divergence with the same sign as the conserved-density time derivative; write the balance as ∂ρ/∂t + ∇·J = source"
+                ),
+            ));
         }
 
-        if balances.iter().any(|balance| balance.rate.is_some()) {
-            if balances
-                .iter()
-                .any(|balance| balance.rate.is_some() && balance.source)
-            {
-                diagnostics.push(error(
-                    &law.name,
-                    DiagnosticKind::ConservationSource {
-                        quantity: quantity.clone(),
-                    },
-                    format!(
-                        "`conserves {quantity}` has a non-zero source or sink with no divergence of the claimed flux `{flux}`; a source is not a strict conservation law"
-                    ),
-                ));
-            }
+        if balances
+            .iter()
+            .any(|balance| balance.rate.is_some() && balance.matching.is_empty() && balance.source)
+        {
+            diagnostics.push(error(
+                &law.name,
+                DiagnosticKind::ConservationSource {
+                    quantity: quantity.clone(),
+                },
+                format!(
+                    "`conserves {quantity}` has a non-zero source or sink with no divergence of the claimed flux `{flux}`; a source is not a strict conservation law"
+                ),
+            ));
+        }
+        if balances
+            .iter()
+            .any(|balance| balance.rate.is_some() || !balance.matching.is_empty())
+        {
             continue;
         }
 
