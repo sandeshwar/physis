@@ -153,6 +153,13 @@ pub(super) struct Reaction {
 }
 
 impl Reaction {
+    pub(super) fn gas_constant(&self) -> f64 {
+        match self.chemistry {
+            Chemistry::Premixed(law) => law.gas_constant,
+            Chemistry::Finite { law, .. } => law.gas_constant,
+        }
+    }
+
     fn heat(&self) -> f64 {
         match &self.chemistry {
             Chemistry::Premixed(law) => law.heat,
@@ -347,6 +354,12 @@ impl Gas {
             .any(|(u, f)| !(u[4] + f * heat).is_finite())
         {
             return Err("chemical energy out of range".into());
+        }
+        if self
+            .heat
+            .is_some_and(|heat| heat.gas_constant != reaction.gas_constant())
+        {
+            return Err("heat transfer and chemistry require the same gas constant".into());
         }
         self.reaction = Some(reaction);
         if !self.total_energy().is_finite() {

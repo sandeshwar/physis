@@ -251,6 +251,12 @@ pub(super) struct Weather {
     /// Sensible heat flux in W/m² at the ground, positive upward
     #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
     surface_heat: f64,
+    /// Incident vertical sunlight in W/m²
+    #[arg(long, default_value_t = 0.)]
+    sunlight: f64,
+    /// Fraction of sunlight reflected at the ground
+    #[arg(long, default_value_t = 0.2)]
+    albedo: f64,
     /// Latent heat flux from ground evaporation in W/m² (nonnegative)
     #[arg(long, default_value_t = 0.)]
     surface_latent: f64,
@@ -263,6 +269,15 @@ pub(super) struct Weather {
     /// Allow raindrops to collect cloud water and vary fall speed with concentration
     #[arg(long)]
     warm_rain: bool,
+    /// Enable cloud ice, snow and melting
+    #[arg(long)]
+    ice: bool,
+    /// Background temperature at ground level, kelvin
+    #[arg(long, default_value_t = 295.)]
+    temperature: f64,
+    /// Snow settling speed in m/s
+    #[arg(long, default_value_t = 1.)]
+    snow_speed: f64,
     /// Simulated seconds
     #[arg(long, default_value_t = 120.)]
     duration: f64,
@@ -284,10 +299,15 @@ impl Weather {
         cfg.humidity = self.humidity;
         cfg.lapse_rate = self.lapse_rate;
         cfg.surface_heat = self.surface_heat;
+        cfg.sunlight = self.sunlight;
+        cfg.albedo = self.albedo;
         cfg.surface_latent = self.surface_latent;
         cfg.mixing = self.mixing;
         cfg.mixing_length = self.mixing_length;
         cfg.warm_rain = self.warm_rain;
+        cfg.ice = self.ice;
+        cfg.temperature = self.temperature;
+        cfg.snow_speed = self.snow_speed;
         if self.volume {
             self.record(Atmosphere3D::plume_with(cfg, self.dry)?, out)
         } else {
@@ -313,29 +333,42 @@ impl Weather {
         let mut steps = 0;
         let mut highest_cloud = 0_f64;
         let mut highest_rain = 0_f64;
+        let frozen = if self.ice {
+            ",ice_kg_kg,snow_kg_kg"
+        } else {
+            ""
+        };
+        let mut highest_snow = 0_f64;
         out.row(format_args!(
-            "time_s,x_m,{extra_axis}height_m,temperature_K,smoke,vapor_kg_kg,cloud_kg_kg,rain_kg_kg"
+            "time_s,x_m,{extra_axis}height_m,temperature_K,smoke,vapor_kg_kg,cloud_kg_kg,rain_kg_kg{frozen}"
         ))?;
         for frame in 0..=self.frames {
             if frame > 0 {
                 steps += air.step(self.duration / f64::from(self.frames))?
             }
+            let winter = air.frozen();
             for (i, c) in air.cells().iter().enumerate() {
                 highest_cloud = highest_cloud.max(c.cloud);
                 highest_rain = highest_rain.max(c.rain);
+                if let Some(f) = winter {
+                    highest_snow = highest_snow.max(f[i].snow);
+                }
                 if out.enabled() {
                     let x = (0.5 + (i % n) as f64) * dx;
                     let z = (0.5 + (i / layer) as f64) * dx;
                     let time = air.time();
+                    let cold = winter
+                        .map(|f| format!(",{},{}", f[i].ice, f[i].snow))
+                        .unwrap_or_default();
                     if self.volume {
                         let y = (0.5 + (i / n % n) as f64) * dx;
                         out.row(format_args!(
-                            "{time},{x},{y},{z},{},{},{},{},{}",
+                            "{time},{x},{y},{z},{},{},{},{},{}{cold}",
                             c.temperature, c.smoke, c.vapor, c.cloud, c.rain
                         ))?;
                     } else {
                         out.row(format_args!(
-                            "{time},{x},{z},{},{},{},{},{}",
+                            "{time},{x},{z},{},{},{},{},{}{cold}",
                             c.temperature, c.smoke, c.vapor, c.cloud, c.rain
                         ))?;
                     }
@@ -352,9 +385,20 @@ impl Weather {
             / smoke;
         let joules = if self.volume { "J" } else { "J/m" };
         let water_error = air.water() + air.fallout() - water - air.surface_water();
-        let energy_error = air.moist_static_energy() - energy - air.surface_energy();
+        let energy_error =
+            air.moist_static_energy() - energy - air.surface_energy() - air.solar_energy();
+        let snow = if self.ice {
+            format!(
+                "\npeak snow {highest_snow:.6e} kg/kg | snow on ground {:.6e} {units}",
+                air.snow_fallout()
+            )
+        } else {
+            String::new()
+        };
+        let solar = air.solar_energy();
+        let reflected = air.reflected_energy();
         Ok(format!(
-            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | surface vapour {:.6e} {units} | water balance error {water_error:.3e} {units}\nsurface energy {:.6e} {joules} | moist static energy balance error {energy_error:.3e} {joules}",
+            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | surface vapour {:.6e} {units} | water balance error {water_error:.3e} {units}\nsurface energy {:.6e} {joules} | sunlight absorbed {solar:.6e} {joules} | reflected {reflected:.6e} {joules} | moist static energy balance error {energy_error:.3e} {joules}{snow}",
             air.time(),
             air.fallout(),
             air.surface_water(),

@@ -752,7 +752,7 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
             Item::Solve(s) => {
                 for clause in &s.clauses {
                     if let SolveClause::Setting { name, .. } = clause
-                        && matches!(name.as_str(), "max_dt" | "diffusion_scheme")
+                        && matches!(name.as_str(), "max_dt" | "diffusion_scheme" | "integrator")
                     {
                         return Err(LowerError::new(
                             &s.name,

@@ -1,0 +1,14 @@
+domain Orbit : Volume3D<m> [box: (0..1, 0..1, 0..1), adaptive: 1<m>..1<m>]
+
+field velocity : Vector<m/s> @Edge over Orbit = (1, 0, 0)
+
+field position : Vector<m> @Edge over Orbit = (0, 0, 0)
+
+law Motion() over Orbit {
+    ∂velocity/∂t == velocity × (0, 0, 1)<1/s>
+    ∂position/∂t == velocity
+}
+
+solve Curve for 1.5707963267948966<s> {
+    max_dt : 1<ms>
+}

@@ -8,14 +8,18 @@
 //! expansion after an energy release. Optional [Combustion] or [FiniteRate]
 //! kinetics convert stored chemical energy into heat. Reactants and products
 //! move with the gas. Mixing occurs through numerical diffusion only, so
-//! a predicted reaction front can depend on resolution. The model omits
-//! detailed chemistry, thermal conduction, radiation and debris. A one-cell
+//! a predicted reaction front can depend on resolution. [HeatTransfer]
+//! adds optional thermal conduction and grey optically thin radiation.
+//! The model omits detailed chemistry, viscosity and debris. A one-cell
 //! axis is homogeneous and has no faces.
 
 mod averaged;
 mod chemistry;
+mod heat;
 use chemistry::Reaction;
 pub use chemistry::{FiniteRate, Species};
+pub use heat::HeatTransfer;
+use physis_discir::KahanSum;
 use std::array::from_fn;
 
 /// Primitive gas state in SI units.
@@ -152,6 +156,8 @@ pub struct Gas {
     gamma: f64,
     state: Vec<State>,
     reaction: Option<Reaction>,
+    heat: Option<HeatTransfer>,
+    radiated: KahanSum,
     time: f64,
 }
 
@@ -204,6 +210,8 @@ impl Gas {
             gamma,
             state,
             reaction: None,
+            heat: None,
+            radiated: KahanSum::new(),
             time: 0.,
         })
     }
@@ -304,6 +312,9 @@ impl Gas {
         }
         let mut state = self.state.clone();
         let mut reaction = self.reaction.clone();
+        let mut radiated = self.radiated;
+        let radiation = self.heat.filter(|heat| heat.absorption > 0.);
+        let conduction = self.heat.filter(|heat| heat.conductivity > 0.);
         let mut transport = if reaction.is_some() {
             vec![[0.; 3]; state.len()]
         } else {
@@ -320,6 +331,7 @@ impl Gas {
             }
             prim.clear();
             let mut fastest = [0.0_f64; 3];
+            let mut minimum_density = f64::INFINITY;
             for (i, &u) in state.iter().enumerate() {
                 let q = Cell::recover(u, self.gamma).ok_or("invalid gas state")?;
                 // Bound acoustic speeds even if all remaining energy is released.
@@ -334,12 +346,18 @@ impl Gas {
                 for (a, speed) in fastest.iter_mut().enumerate() {
                     *speed = speed.max(q.velocity[a].abs() + c);
                 }
+                if conduction.is_some() {
+                    minimum_density = minimum_density.min(q.density);
+                }
                 prim.push(q);
             }
-            let rate = (0..3)
+            let mut rate = (0..3)
                 .filter(|&a| self.shape[a] > 1)
                 .map(|a| fastest[a] / self.spacing[a])
                 .sum::<f64>();
+            if let Some(heat) = conduction {
+                rate += heat.conduction_rate(self, minimum_density);
+            }
             let mut h = (0.45 / rate).min(end - time);
             if let Some(r) = &reaction {
                 h = h.min(r.step_limit());
@@ -371,6 +389,8 @@ impl Gas {
                     if n == 1 {
                         continue;
                     }
+                    let conductance = conduction
+                        .map(|heat| heat.conductivity / heat.gas_constant / self.spacing[a]);
                     for i in 0..state.len() {
                         let pos = i / stride % n;
                         if pos == 0 && self.boundary[a] != Boundary::Periodic {
@@ -402,7 +422,14 @@ impl Gas {
                             }
                             continue;
                         };
-                        let flux = hllc(prim[i], prim[j], a, self.gamma);
+                        let mut flux = hllc(prim[i], prim[j], a, self.gamma);
+                        if let Some(k) = conductance {
+                            // Fourier flux from i to j. Pressure divided by
+                            // density is R T, with R in the conductance.
+                            flux[4] += k
+                                * (prim[i].pressure / prim[i].density
+                                    - prim[j].pressure / prim[j].density);
+                        }
                         if let Some(r) = &reaction {
                             // Use the same mass crossing this face for the reactant.
                             let up = if flux[0] >= 0. { i } else { j };
@@ -458,6 +485,7 @@ impl Gas {
                 let mut sample = Gas {
                     state: old.clone(),
                     reaction: law.clone(),
+                    radiated,
                     time,
                     ..*self
                 };
@@ -465,12 +493,22 @@ impl Gas {
                 observe(&sample)?;
                 frame += 1;
             }
+            if let Some(heat) = radiation {
+                heat.radiate(
+                    &mut state,
+                    self.gamma,
+                    self.spacing.iter().product(),
+                    h,
+                    &mut radiated,
+                )?;
+            }
             time += h;
             steps += 1;
         }
         let result = Gas {
             state,
             reaction,
+            radiated,
             time: end,
             ..*self
         };

@@ -9,7 +9,7 @@
 #![allow(unexpected_cfgs)]
 
 #[path = "equations.rs"]
-mod equations;
+pub(crate) mod equations;
 
 use std::fmt;
 use std::time::Duration;
@@ -154,7 +154,7 @@ pub struct Outcome {
     pub mpm: Option<MpmOutcome>,
     /// Final-count statistics and ledger, for a stochastic population run.
     pub population: Option<PopulationOutcome>,
-    pub(crate) equations: Option<Vec<equations::Summary>>,
+    pub(crate) equations: Option<equations::Report>,
     /// How a declared `surrogate` clause was resolved.
     pub surrogate: Option<SurrogateOutcome>,
     /// Final scalar field of the run, when the solver can export one.

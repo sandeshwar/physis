@@ -1,0 +1,10 @@
+experiment blast {
+    grid: 16,
+    ratio: 4,
+    finite_rate: true,
+    conductivity: 0.035<W/(m*K)>,
+    absorption: 0.12<1/m>,
+    background: 290<K>,
+    duration: 0.6<ms>,
+    frames: 12
+}

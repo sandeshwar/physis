@@ -99,21 +99,30 @@ pub(super) struct ContactOptions {
     /// Mesh mass in kg, zero for fixed (default). File origin is the centre of mass
     #[arg(long, requires = "mesh", value_name = "KG")]
     mesh_mass: Vec<f64>,
-    /// Translation of the mesh origin in metres (default 0,0,0)
+    /// World position of the mesh origin, or of its centre of mass with --auto-inertia
     #[arg(long,requires="mesh",value_name="X,Y,Z",allow_hyphen_values=true,value_parser=components::<3>)]
     mesh_position: Vec<[f64; 3]>,
     /// Initial mesh velocity in m/s (default 0,0,0)
     #[arg(long,requires="mesh",value_name="VX,VY,VZ",allow_hyphen_values=true,value_parser=components::<3>)]
     mesh_velocity: Vec<[f64; 3]>,
+    /// Derive centre of mass and inertia for positive-mass closed uniform solids
+    #[arg(long, requires = "mesh_mass", conflicts_with_all = ["mesh_inertia", "mesh_tensor"])]
+    auto_inertia: bool,
     /// Isotropic mesh inertia in kg m². Zero locks rotation (default)
     #[arg(long, requires = "mesh", value_name = "I")]
     mesh_inertia: Vec<f64>,
+    /// Symmetric body-frame inertia entries in kg m² (zero tuple for scalar or locked)
+    #[arg(long,requires="mesh",value_name="XX,YY,ZZ,XY,XZ,YZ",allow_hyphen_values=true,value_parser=components::<6>)]
+    mesh_tensor: Vec<[f64; 6]>,
     /// Mesh angular velocity in rad/s. Rotation requires a positive inertia
     #[arg(long,requires="mesh",value_name="WX,WY,WZ",allow_hyphen_values=true,value_parser=components::<3>)]
     mesh_spin: Vec<[f64; 3]>,
     /// Initial mesh orientation as a unit quaternion (default 1,0,0,0)
     #[arg(long,requires="mesh",value_name="W,X,Y,Z",allow_hyphen_values=true,value_parser=components::<4>)]
     mesh_orientation: Vec<[f64; 4]>,
+    /// Connect two body centres. IDs start at zero. Use 0 N s for an unbreakable link
+    #[arg(long,value_name="ID1,ID2,LENGTH,BREAK_IMPULSE",value_parser=components::<4>)]
+    link: Vec<[f64; 4]>,
     /// Add a horizontal floor at this height in metres
     #[arg(long, allow_negative_numbers = true)]
     floor: Option<f64>,
@@ -149,6 +158,7 @@ impl ContactOptions {
             ("velocity", self.mesh_velocity.len()),
             ("inertia", self.mesh_inertia.len()),
             ("spin", self.mesh_spin.len()),
+            ("tensor", self.mesh_tensor.len()),
             ("orientation", self.mesh_orientation.len()),
         ] {
             if count > 0 {
@@ -157,6 +167,9 @@ impl ContactOptions {
                     return Err(format!("supply --mesh-{flag} once per --mesh or omit it"));
                 }
             }
+        }
+        if self.auto_inertia && !self.mesh_mass.iter().any(|m| *m > 0.) {
+            return Err("automatic inertia requires at least one positive mesh mass".into());
         }
         let demo = self.sphere.is_empty() && self.boxes.is_empty() && !custom_mesh;
         if demo {
@@ -182,20 +195,46 @@ impl ContactOptions {
         for (index, path) in self.mesh.iter().enumerate() {
             let mass = self.mesh_mass.get(index).copied().unwrap_or_default();
             let inertia = self.mesh_inertia.get(index).copied().unwrap_or_default();
-            let mut body = Body::moving_mesh(Mesh::load(path)?, mass);
-            body.position = self.mesh_position.get(index).copied().unwrap_or_default();
+            let mesh = Mesh::load(path)?;
+            let mut body = if self.auto_inertia && mass > 0. {
+                Body::uniform_mesh(mesh, mass)?
+            } else {
+                Body::moving_mesh(mesh, mass)
+            };
+            if let Some(&position) = self.mesh_position.get(index) {
+                body.position = position;
+            }
             body.velocity = self.mesh_velocity.get(index).copied().unwrap_or_default();
             if let Some(q) = self.mesh_orientation.get(index) {
                 body.orientation = *q;
             }
             body.mesh_inertia = (inertia != 0.).then_some(inertia);
+            if let Some(&t) = self.mesh_tensor.get(index)
+                && t != [0.; 6]
+            {
+                body.mesh_inertia_tensor = Some(physis_sim::contact::InertiaTensor::new(t)?);
+            }
             body.angular_velocity = self.mesh_spin.get(index).copied().unwrap_or_default();
             add(body);
+        }
+        for &[a, b, length, impulse] in &self.link {
+            if [a, b]
+                .iter()
+                .any(|&id| id.fract() != 0. || id < 0. || id >= world.bodies().len() as f64)
+            {
+                return Err("links need valid integer body indices".into());
+            }
+            world.add_link(
+                a as usize,
+                b as usize,
+                length,
+                (impulse != 0.).then_some(impulse),
+            )?;
         }
         let rotating = world
             .bodies()
             .iter()
-            .any(|body| body.mesh_inertia.is_some() || body.orientation != [1., 0., 0., 0.]);
+            .any(|body| body.mesh_rotation_enabled() || body.orientation != [1., 0., 0., 0.]);
         let extra = if rotating { ",qw,qx,qy,qz" } else { "" };
         let mut contacts = 0;
         out.row(format_args!(
@@ -228,6 +267,10 @@ impl ContactOptions {
             world.bodies().len(),
             world.time()
         );
+        if !self.link.is_empty() {
+            let broken = world.links().iter().filter(|l| l.broken).count();
+            report.push_str(&format!("\n{} links | {broken} broken", self.link.len()));
+        }
         for (i, b) in world
             .bodies()
             .iter()
@@ -238,7 +281,7 @@ impl ContactOptions {
                 "\nbody {i} | position {:.6?} m | velocity {:.6?} m/s",
                 b.position, b.velocity
             ));
-            if b.mesh_inertia.is_some() {
+            if b.mesh_rotation_enabled() {
                 report.push_str(&format!(
                     " | spin {:.6?} rad/s | orientation {:.6?}",
                     b.angular_velocity, b.orientation
@@ -263,6 +306,15 @@ pub(super) struct SplashOptions {
     /// Kinematic viscosity in m²/s
     #[arg(long, default_value_t = 1e-6)]
     viscosity: f64,
+    /// Surface tension in N/m
+    #[arg(long, default_value_t = 0.)]
+    surface_tension: f64,
+    /// Ambient density for quadratic drag in kg/m³
+    #[arg(long, default_value_t = 0.)]
+    air_density: f64,
+    /// Approximate contact angle at walls in radians
+    #[arg(long,default_value_t=std::f64::consts::FRAC_PI_2)]
+    contact_angle: f64,
 }
 
 impl SplashOptions {
@@ -271,6 +323,9 @@ impl SplashOptions {
         let mut config = *setup.config();
         config.gravity[2] = -self.gravity;
         config.viscosity = self.viscosity;
+        config.surface_tension = self.surface_tension;
+        config.air_density = self.air_density;
+        config.contact_angle = self.contact_angle;
         let mut liquid = Liquid::new(config, setup.particles().to_vec())?;
         out.row(format_args!("time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s"))?;
         let mut steps = 0;

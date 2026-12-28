@@ -1,0 +1,8 @@
+experiment acoustics {
+    volume: true,
+    speed: 343<m/s>,
+    length: 1<m>,
+    grid: 32,
+    steps: 44,
+    stride: 4
+}

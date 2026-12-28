@@ -37,7 +37,7 @@ pub struct Mesh {
     triangles: Vec<Face>,
     normals: Vec<Point>,
     tree: search::Node,
-    solid: Result<(), String>,
+    solid: Result<usize, String>,
 }
 
 pub(super) fn sub(a: Point, b: Point) -> Point {
@@ -150,6 +150,11 @@ impl Mesh {
     /// closed fan at each used vertex and nonzero volume for each connected
     /// shell. Does not detect intersections.
     pub fn validate_solid(&self) -> Result<(), String> {
+        self.shell_count().map(|_| ())
+    }
+
+    /// Number of connected shells after checking solid topology.
+    pub(crate) fn shell_count(&self) -> Result<usize, String> {
         self.solid.clone()
     }
 
@@ -234,7 +239,7 @@ impl Mesh {
 // A directed edge (a,b) maps to the next neighbour c around vertex a.
 // Opposite edges ensure consistent orientation. Traversing the neighbour
 // cycles also rejects two otherwise closed shells pinched at one vertex.
-fn topology(vertices: &[Point], faces: &[Face]) -> Result<(), String> {
+fn topology(vertices: &[Point], faces: &[Face]) -> Result<usize, String> {
     let mut fans = HashMap::new();
     let mut unique = HashSet::new();
     let mut starts = HashMap::new();
@@ -251,6 +256,7 @@ fn topology(vertices: &[Point], faces: &[Face]) -> Result<(), String> {
             }
         }
     }
+    let mut shells = 0;
     for &[root, _, _] in faces {
         if !starts.contains_key(&root) {
             continue;
@@ -258,6 +264,7 @@ fn topology(vertices: &[Point], faces: &[Face]) -> Result<(), String> {
         // Integrate signed tetrahedron volumes separately for each shell so
         // an oppositely wound second shell cannot cancel a real volume.
         let origin = vertices[root];
+        shells += 1;
         let mut volume6 = 0.;
         let mut total6 = 0.;
         let mut stack = vec![root];
@@ -290,5 +297,5 @@ fn topology(vertices: &[Point], faces: &[Face]) -> Result<(), String> {
     if !fans.is_empty() {
         return Err("non-manifold vertex in solid".into());
     }
-    Ok(())
+    Ok(shells)
 }

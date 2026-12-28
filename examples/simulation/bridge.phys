@@ -1,0 +1,14 @@
+experiment collide {
+    sphere: (-0.8<m>, 0<m>, 2.2<m>, 0.12<m>, 0<kg>, 0<m/s>, 0<m/s>, 0<m/s>),
+    sphere: (0.8<m>, 0<m>, 2.2<m>, 0.12<m>, 0<kg>, 0<m/s>, 0<m/s>, 0<m/s>),
+    sphere: (0<m>, 0<m>, 1.6<m>, 0.18<m>, 1<kg>, 0<m/s>, 0<m/s>, 0<m/s>),
+    sphere: (0<m>, 0<m>, 3<m>, 0.18<m>, 2<kg>, 0<m/s>, 0<m/s>, -3<m/s>),
+    link: (0, 2, 1<m>, 1.2<N*s>),
+    link: (1, 2, 1<m>, 1.2<N*s>),
+    gravity: 9.81<m/s²>,
+    restitution: 0.25,
+    friction: 0,
+    floor: 0<m>,
+    duration: 1<s>,
+    frames: 120
+}

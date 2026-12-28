@@ -1,0 +1,7 @@
+experiment splash {
+    surface_tension: 0.072<N/m>,
+    contact_angle: 1.2<rad>,
+    air_density: 1.2<kg/m³>,
+    duration: 0.4<s>,
+    frames: 24
+}

@@ -15,7 +15,9 @@
 //!
 //! A shallow Boussinesq approximation fixes dry air density at 1.2 kg/m³,
 //! with a hydrostatic pressure profile used only for saturation. This is a
-//! local warm-cloud experiment. It omits ice, radiation,
+//! local cloud experiment. Optional ice tracks freezing, melting, cloud ice
+//! and snow with instantaneous phase equilibrium and latent heat of fusion.
+//! It omits ice nucleation kinetics, longwave radiation,
 //! rotation, terrain and large-scale forcing. Smoke has no chemistry.
 //!
 //! ```
@@ -30,7 +32,10 @@
 //! ```
 
 mod dynamics;
+mod frozen;
+pub use frozen::Frozen;
 mod mixing;
+mod radiation;
 mod transport;
 
 use physis_discir::KahanSum;
@@ -130,6 +135,11 @@ impl Air {
             (self.cloud - cfg.cloud_threshold).max(0.0) * -(-dt / cfg.rain_time).exp_m1();
         self.cloud -= conversion;
         self.rain += conversion;
+        self.accrete(cfg, dt);
+        self.validate()
+    }
+
+    fn accrete(&mut self, cfg: &AtmosphereConfig, dt: f64) {
         if cfg.warm_rain && self.cloud > 0.0 && self.rain > 0.0 {
             // Kessler accretion (kg/kg, seconds). Freeze the collector
             // concentration for this substep, then integrate the linear
@@ -139,7 +149,6 @@ impl Air {
             self.cloud -= collected;
             self.rain += collected;
         }
-        self.validate()
     }
 }
 
@@ -173,11 +182,21 @@ pub struct AtmosphereConfig {
     pub lapse_rate: f64,
     /// Uniform upward sensible heat flux at the ground (W/m²).
     pub surface_heat: f64,
+    /// Downward solar flux at the top in W/m². Zero disables sunlight.
+    pub sunlight: f64,
+    /// Fraction of incident sunlight reflected by the ground, 0 to 1.
+    pub albedo: f64,
     /// Upward latent heat flux at the ground (W/m²). Supplies water vapour
     /// from an external reservoir at the rate surface_latent / L.
     pub surface_latent: f64,
     /// Enable bulk warm-rain accretion and variable drop settling speeds.
     pub warm_rain: bool,
+    /// Include freezing, melting, cloud ice and sedimenting snow.
+    pub ice: bool,
+    /// Background temperature at ground level in K, 255 through 310.
+    pub temperature: f64,
+    /// Downward speed of snow relative to the air (m/s).
+    pub snow_speed: f64,
     /// Downward settling speed of rain relative to the air (m/s). In warm
     /// rain this scales the empirical speed by fall_speed / (5 m/s).
     pub fall_speed: f64,
@@ -204,8 +223,13 @@ impl AtmosphereConfig {
             humidity: 0.90,
             lapse_rate: 0.007,
             surface_heat: 0.0,
+            sunlight: 0.,
+            albedo: 0.2,
             surface_latent: 0.0,
             warm_rain: false,
+            ice: false,
+            temperature: T_REF,
+            snow_speed: 1.,
             fall_speed: 5.0,
             cloud_threshold: 0.0003,
             rain_time: 30.0,
@@ -219,8 +243,14 @@ impl AtmosphereConfig {
         if !(4..=max).contains(&self.n) {
             return Err(format!("a {dim}D atmosphere needs 4–{max} cells per axis"));
         }
+        if !(255.0..=310.0).contains(&self.temperature) {
+            return Err("ground temperature must be in 255–310 K".into());
+        }
         if !(0.0..=1.0).contains(&self.humidity) || !(-0.01..=0.015).contains(&self.lapse_rate) {
             return Err("humidity must be in 0–1 and lapse rate in −0.01 to 0.015 K/m".into());
+        }
+        if !(0.0..=1.).contains(&self.albedo) || !self.sunlight.is_finite() || self.sunlight < 0. {
+            return Err("expected nonnegative finite sunlight and albedo in 0..=1".into());
         }
         if !self.surface_heat.is_finite()
             || !self.surface_latent.is_finite()
@@ -236,6 +266,7 @@ impl AtmosphereConfig {
                 self.mixing,
                 self.mixing_length,
                 self.fall_speed,
+                self.snow_speed,
                 self.cloud_threshold,
                 self.rain_evaporation,
             ]
@@ -259,12 +290,12 @@ impl AtmosphereConfig {
         DENSITY * self.dx().powi(dim as i32)
     }
 
-    // Integrate dp/dz = -p g/(R T) with T = T_ref − lapse_rate z.
+    // Integrate dp/dz = -p g/(R T) with T = temperature − lapse_rate z.
     // ln(1+x)/x approaches 1 for isothermal profiles.
     fn pressure(&self, z: f64) -> f64 {
-        let x = -self.lapse_rate * z / T_REF;
+        let x = -self.lapse_rate * z / self.temperature;
         let factor = if x == 0.0 { 1.0 } else { x.ln_1p() / x };
-        101325.0 * (-G * z / (287.05 * T_REF) * factor).exp()
+        101325.0 * (-G * z / (287.05 * self.temperature) * factor).exp()
     }
 
     // Bulk Kessler terminal velocity, with constant Boussinesq air
@@ -297,6 +328,10 @@ pub struct Convection<F: Wind> {
     cells: Vec<Air>,
     flow: F,
     fallout: KahanSum,
+    snowfall: KahanSum,
+    frozen: Option<Vec<Frozen>>,
+    solar: KahanSum,
+    reflected: KahanSum,
 }
 
 impl<F: Wind> Convection<F> {
@@ -316,6 +351,10 @@ impl<F: Wind> Convection<F> {
             cells,
             flow: F::build(&cfg)?,
             fallout: KahanSum::new(),
+            snowfall: KahanSum::new(),
+            frozen: cfg.ice.then(|| vec![Frozen::default(); count]),
+            solar: KahanSum::new(),
+            reflected: KahanSum::new(),
         })
     }
 
@@ -350,12 +389,16 @@ impl<F: Wind> Convection<F> {
             } else {
                 0.0
             };
-            let temperature = T_REF - cfg.lapse_rate * z + 4.0 * smoke;
+            let temperature = cfg.temperature - cfg.lapse_rate * z + 4.0 * smoke;
             let vapor = if dry {
                 0.0
             } else {
                 (cfg.humidity * (1.0 + 0.1 * smoke)).min(1.0)
-                    * saturation(temperature, cfg.pressure(z))
+                    * if cfg.ice {
+                        frozen::equilibrium(temperature, cfg.pressure(z))
+                    } else {
+                        saturation(temperature, cfg.pressure(z))
+                    }
             };
             cells.push(Air {
                 smoke,
@@ -370,6 +413,34 @@ impl<F: Wind> Convection<F> {
     pub fn cells(&self) -> &[Air] {
         &self.cells
     }
+    /// Frozen water samples, in the same order as [Self::cells], if enabled.
+    pub fn frozen(&self) -> Option<&[Frozen]> {
+        self.frozen.as_deref()
+    }
+
+    /// Set initial cloud ice and snow at time zero.
+    pub fn with_frozen(mut self, fields: Vec<Frozen>) -> Result<Self, String> {
+        if !self.cfg.ice || self.time() != 0. || fields.len() != self.cells.len() {
+            return Err("expected one initial frozen-water value per cell with ice enabled".into());
+        }
+        for f in &fields {
+            f.validate()?;
+        }
+        self.frozen = Some(fields);
+        Ok(self)
+    }
+
+    fn frozen_water(&self) -> f64 {
+        self.frozen.as_ref().map_or(0., |fields| {
+            self.cfg.mass(F::DIM) * KahanSum::sum_of(fields.iter().map(Frozen::total))
+        })
+    }
+
+    fn buoyancy_temperature(&self, i: usize) -> f64 {
+        let frozen = self.frozen.as_ref().map_or(0., |f| f[i].total());
+        self.cells[i].virtual_temperature() - T_REF * frozen
+    }
+
     pub fn config(&self) -> &AtmosphereConfig {
         &self.cfg
     }
@@ -385,10 +456,15 @@ impl<F: Wind> Convection<F> {
         // vapour inventory. Compensate the sum before forming a budget.
         self.cfg.mass(F::DIM)
             * KahanSum::sum_of(self.cells.iter().map(|a| a.vapor + a.cloud + a.rain))
+            + self.frozen_water()
     }
-    /// Cumulative rain deposited through the lower boundary (kg in 3D, kg/m in 2D).
+    /// Cumulative rain and snow deposited through the lower boundary (kg in 3D, kg/m in 2D).
     pub fn fallout(&self) -> f64 {
-        self.fallout.value()
+        self.fallout.value() + self.snow_fallout()
+    }
+    /// Cumulative snow deposited at ground level (kg in 3D, kg/m in 2D).
+    pub fn snow_fallout(&self) -> f64 {
+        self.snowfall.value()
     }
 
     /// Water supplied by ground evaporation since the start (kg or kg/m).
@@ -405,7 +481,9 @@ impl<F: Wind> Convection<F> {
     }
 
     /// Integrated moist static energy (J in 3D or J/m in 2D).
-    /// Uses cp T + g z + L qv per kg of dry air. The heat capacity of
+    /// Uses cp T + g z + L qv per kg of dry air, less latent heat of fusion
+    /// for suspended ice and snow, including deposited snow, which is
+    /// retained as ice for the energy budget. The heat capacity of
     /// liquid water and the gravitational energy of condensate are neglected.
     pub fn moist_static_energy(&self) -> f64 {
         let layer = self.cells.len() / self.cfg.n;
@@ -413,6 +491,7 @@ impl<F: Wind> Convection<F> {
             * KahanSum::sum_of(self.cells.iter().enumerate().map(|(i, a)| {
                 CP * a.temperature + G * self.cfg.height(i / layer) + LATENT * a.vapor
             }))
+            - frozen::FUSION * (self.frozen_water() + self.snow_fallout())
     }
 
     /// Advance by a finite positive number of seconds and return the number
@@ -431,6 +510,7 @@ impl<F: Wind> Convection<F> {
                 return Err("atmospheric step budget exhausted".into());
             }
             let dt = trial.advance_wind((end - trial.time()).min(self.cfg.max_dt))?;
+            trial.sunlight(dt)?;
             trial.transport(dt, &mut budget)?;
             steps += 1;
         }
@@ -441,16 +521,15 @@ impl<F: Wind> Convection<F> {
     fn advance_wind(&mut self, dt: f64) -> Result<f64, String> {
         let layer = self.cells.len() / self.cfg.n;
         let mut anomaly = Vec::with_capacity(self.cells.len());
-        for row in self.cells.chunks_exact(layer) {
+        for start in (0..self.cells.len()).step_by(layer) {
             // The pressure gradient supports each horizontally homogeneous
             // layer. Remove its mean analytically before projection.
-            let base = row[0].virtual_temperature();
-            let mean = row
-                .iter()
-                .map(|a| a.virtual_temperature() - base)
-                .sum::<f64>()
-                / layer as f64;
-            anomaly.extend(row.iter().map(|a| a.virtual_temperature() - base - mean));
+            let base = self.buoyancy_temperature(start);
+            anomaly.extend((start..start + layer).map(|i| self.buoyancy_temperature(i) - base));
+            let mean = anomaly[start..].iter().sum::<f64>() / layer as f64;
+            for value in &mut anomaly[start..] {
+                *value -= mean;
+            }
         }
         let before = self.time();
         let dt = self.flow.advance(&anomaly, dt)?;

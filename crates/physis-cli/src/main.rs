@@ -16,6 +16,7 @@ mod constitutive;
 mod experiments;
 mod export;
 mod gpu;
+mod gpu_equations;
 mod lower;
 mod simulate;
 mod upscale;
@@ -522,9 +523,18 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
                 Resolution::Cpu { note: None }
             }
             (lower::Config::Mpm(_), _) => Resolution::Cpu { note: None },
-            (lower::Config::Equations(_), BackendRequest::Gpu) => {
-                eprintln!("error: compiled scalar equations currently require the CPU backend");
-                return 3;
+            (lower::Config::Equations(config), BackendRequest::Gpu) => {
+                if let Err(message) = config.program.uniform_diffusion() {
+                    eprintln!("error: {message}");
+                    return 3;
+                }
+                match backend::resolve(backend, acquire) {
+                    Ok(resolution) => resolution,
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return 3;
+                    }
+                }
             }
             (lower::Config::Equations(_), _) => Resolution::Cpu { note: None },
             (lower::Config::Population(_), BackendRequest::Gpu) => {
@@ -577,6 +587,9 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
         None => &mut no_frames,
     };
     let outcome = match (&config, &resolution) {
+        (lower::Config::Equations(config), Resolution::Gpu(device)) => {
+            gpu_equations::execute(config, steps, device, sink)
+        }
         (lower::Config::Thermal(thermal), Resolution::Gpu(device)) => {
             gpu::execute_gpu(thermal, steps, device, sink)
         }

@@ -1,0 +1,14 @@
+experiment electrothermal {
+    grid: 12,
+    volume: true,
+    length: 1<cm>,
+    volts: 1<V>,
+    temperature: 300<K>,
+    hotspot: 20<K>,
+    conductivity: 1000<A/(V*m)>,
+    coefficient: 0.004<1/K>,
+    thermal: 10<W/(m*K)>,
+    capacity: 2000000<J/(m³*K)>,
+    duration: 1<s>,
+    frames: 12
+}

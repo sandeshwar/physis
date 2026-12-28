@@ -1,0 +1,9 @@
+experiment collide {
+    mesh: "bar.obj",
+    mesh_mass: 3<kg>,
+    auto_inertia: true,
+    mesh_spin: (0.1, 6, 0.15)<rad/s>,
+    gravity: 0<m/s²>,
+    duration: 4<s>,
+    frames: 240
+}

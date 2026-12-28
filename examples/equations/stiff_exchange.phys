@@ -1,0 +1,16 @@
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+
+field hot : Scalar<K> @Cell over Sheet = 310<K> + 5<K> * cos(6.283185307179586 * x[0] / 1<m>)
+
+field cold : Scalar<K> @Cell over Sheet = 290<K>
+
+law Exchange() over Sheet {
+    let transfer = (hot - cold) / 1<s>
+    ∂hot/∂t == ∇ · (1<m²/s> * ∇hot) - transfer
+    ∂cold/∂t == ∇ · (0.1<m²/s> * ∇cold) + transfer
+}
+
+solve Relax for 0.25<s> {
+    integrator : auto
+    max_dt : 2.5<ms>
+}

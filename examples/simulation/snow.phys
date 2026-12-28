@@ -1,0 +1,13 @@
+experiment weather {
+    grid: 32,
+    ice: true,
+    temperature: 265<K>,
+    wind: 1<m/s>,
+    snow_speed: 1.5<m/s>,
+    sunlight: 400<W/m²>,
+    albedo: 0.65,
+    humidity: 0.98,
+    lapse_rate: 0.008<K/m>,
+    duration: 480<s>,
+    frames: 96
+}

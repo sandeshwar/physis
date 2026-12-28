@@ -51,7 +51,7 @@ fn push_unique(axes: &mut Vec<V>, n: V) {
 
 impl Polytope {
     fn new(body: &Body) -> Option<Self> {
-        if body.mesh_inertia.is_some() {
+        if body.mesh_rotation_enabled() {
             return None;
         }
         let mut vertices = Vec::new();

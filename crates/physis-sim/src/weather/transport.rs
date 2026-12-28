@@ -1,8 +1,9 @@
-//! Conservative transport of five scalars on the projected velocity field.
+//! Conservative transport of five or seven scalars on the projected velocity field.
 use super::{CP, Convection, DENSITY, G, KahanSum, LATENT, T_REF, Wind};
 
 const RAIN: usize = 3;
-type State = [f64; 5];
+const ICE: usize = 5;
+const SNOW: usize = 6;
 
 fn slope(a: f64, b: f64) -> f64 {
     if a * b <= 0.0 {
@@ -14,6 +15,20 @@ fn slope(a: f64, b: f64) -> f64 {
 
 impl<F: Wind> Convection<F> {
     pub(super) fn transport(&mut self, dt: f64, budget: &mut usize) -> Result<(), String> {
+        // Specialize storage and face loops to keep the original warm
+        // solver free of additional dynamic state and snow transport.
+        if self.cfg.ice {
+            self.transport_scalars::<7>(dt, budget)
+        } else {
+            self.transport_scalars::<5>(dt, budget)
+        }
+    }
+
+    fn transport_scalars<const N: usize>(
+        &mut self,
+        dt: f64,
+        budget: &mut usize,
+    ) -> Result<(), String> {
         let dx = self.cfg.dx();
         let layer = self.cells.len() / self.cfg.n;
         // A minmod face value is at most 1.5 times its nonnegative donor.
@@ -27,6 +42,11 @@ impl<F: Wind> Convection<F> {
         } else {
             self.cfg.fall_speed
         };
+        let settling = if N > SNOW {
+            settling.max(self.cfg.snow_speed)
+        } else {
+            settling
+        };
         let rate = 1.5 * (faces * self.flow.max_speed() + settling) / dx
             + (faces * self.cfg.mixing + 2.0 * max_eddy) / (dx * dx);
         let count = (dt * rate / 0.9).ceil().max(1.0) as usize;
@@ -37,26 +57,31 @@ impl<F: Wind> Convection<F> {
         let pressures: Vec<_> = (0..self.cfg.n)
             .map(|k| self.cfg.pressure(self.cfg.height(k)))
             .collect();
-        let mut start = vec![[0.0; 5]; self.cells.len()];
+        let mut start = vec![[0.0; N]; self.cells.len()];
         let mut stage = start.clone();
         let mut end = start.clone();
         for _ in 0..count {
             for (index, a) in self.cells.iter().enumerate() {
                 let z = self.cfg.height(index / layer);
-                start[index] = [
+                start[index][..5].copy_from_slice(&[
                     a.temperature - T_REF + G * z / CP,
                     a.vapor,
                     a.cloud,
                     a.rain,
                     a.smoke,
-                ];
+                ]);
+                if let Some(f) = &self.frozen {
+                    start[index][ICE] = f[index].ice;
+                    start[index][SNOW] = f[index].snow;
+                }
             }
             // SSPRK2 on the flow frozen at this momentum step. Apply the
             // same quadrature to the rain flux leaving through the ground.
             let out1 = self.euler(&start, &mut stage, &eddy, delta);
             let out2 = self.euler(&stage, &mut end, &eddy, delta);
-            self.fallout
-                .add(self.cfg.mass(F::DIM) * 0.5 * (out1 + out2));
+            let mass = self.cfg.mass(F::DIM);
+            self.fallout.add(mass * 0.5 * (out1.0 + out2.0));
+            self.snowfall.add(mass * 0.5 * (out1.1 + out2.1));
             for (index, air) in self.cells.iter_mut().enumerate() {
                 let q = |k: usize| 0.5 * (start[index][k] + end[index][k]);
                 // Height is fixed at each cell. Apply just the change in
@@ -67,19 +92,34 @@ impl<F: Wind> Convection<F> {
                 air.rain = q(RAIN);
                 air.smoke = q(4);
                 air.validate()?;
-                air.adjust(pressures[index / layer], &self.cfg, delta)?;
+                if let Some(f) = &mut self.frozen {
+                    let phase = &mut f[index];
+                    phase.ice = q(ICE);
+                    phase.snow = q(SNOW);
+                    phase.validate()?;
+                    phase.adjust(air, pressures[index / layer], &self.cfg, delta)?;
+                } else {
+                    air.adjust(pressures[index / layer], &self.cfg, delta)?;
+                }
             }
         }
         Ok(())
     }
 
-    fn euler(&self, u: &[State], out: &mut [State], eddy: &[f64], dt: f64) -> f64 {
+    fn euler<const N: usize>(
+        &self,
+        u: &[[f64; N]],
+        out: &mut [[f64; N]],
+        eddy: &[f64],
+        dt: f64,
+    ) -> (f64, f64) {
         let n = self.cfg.n;
         let layer = self.cells.len() / n;
         let scale = dt / self.cfg.dx();
         let dx = self.cfg.dx();
         out.copy_from_slice(u);
         let mut deposited = KahanSum::new();
+        let mut snowfall = KahanSum::new();
         for left in 0..u.len() {
             let i = left % n;
             let j = left / n % n;
@@ -92,9 +132,11 @@ impl<F: Wind> Convection<F> {
                     } else {
                         self.cfg.mixing / dx
                     };
-                    for k in 0..5 {
+                    for k in 0..N {
                         let rain = vertical && k == RAIN;
-                        let speed = if rain && !self.cfg.warm_rain {
+                        let speed = if vertical && k == SNOW {
+                            v - self.cfg.snow_speed
+                        } else if rain && !self.cfg.warm_rain {
                             v - self.cfg.fall_speed
                         } else {
                             v
@@ -160,8 +202,13 @@ impl<F: Wind> Convection<F> {
                 let amount = scale * self.cfg.settling(u[left][RAIN]) * u[left][RAIN];
                 out[left][RAIN] -= amount;
                 deposited.add(amount);
+                if N > SNOW {
+                    let snow = scale * self.cfg.snow_speed * u[left][SNOW];
+                    out[left][SNOW] -= snow;
+                    snowfall.add(snow);
+                }
             }
         }
-        deposited.value()
+        (deposited.value(), snowfall.value())
     }
 }

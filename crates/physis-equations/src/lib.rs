@@ -1,4 +1,4 @@
-//! Compilation of scalar evolution laws into a coupled, explicit method of lines.
+//! Compilation of scalar and vector evolution laws into a coupled method of lines.
 //!
 //! The compiler isolates time derivatives, resolves symbolic dependencies and
 //! retains the distinction between cell factors and face fluxes. The same
@@ -19,10 +19,13 @@
 
 mod algebra;
 mod compile;
+pub mod coupling;
 mod display;
 mod expr;
 mod normalize;
 mod runtime;
+mod uniform;
+pub use uniform::UniformDiffusion;
 
 pub use compile::compile;
 use physis_syntax::Span;
@@ -83,6 +86,21 @@ pub enum DiffusionScheme {
     LimitedFourthOrder,
 }
 
+/// Time stepping for the compiled equations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Integrator {
+    /// Apply SSP-RK2 to all terms.
+    #[default]
+    Explicit,
+    /// Follow SSP-RK2 on sources, transport and cross-diffusion with
+    /// backward Euler line solves for self-diffusion. This splitting is
+    /// first order in time and requires the second-order spatial stencil.
+    Imex,
+    /// Choose IMEX when self-diffusion limits the initial target step.
+    /// Keep the explicit method for the limited fourth-order stencil.
+    Auto,
+}
+
 /// A validated execution plan. Field references have been replaced by indices.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -94,9 +112,22 @@ pub struct Program {
     max_dt: Option<f64>,
     fixed_dt: bool,
     diffusion_scheme: DiffusionScheme,
+    integrator: Integrator,
 }
 
 impl Program {
+    /// Choose the time integration method. Explicit SSP-RK2 is the default.
+    #[must_use]
+    pub fn with_integrator(mut self, integrator: Integrator) -> Self {
+        self.integrator = integrator;
+        self
+    }
+
+    /// The requested integration method, before automatic selection.
+    pub fn integrator(&self) -> Integrator {
+        self.integrator
+    }
+
     /// Set the scheme for diffusion of a field into itself with constant
     /// scale and diffusivity. Other diffusion terms retain harmonic two-point
     /// fluxes. The limited scheme can require smaller fixed timesteps.
@@ -150,10 +181,13 @@ impl Program {
 /// Values are indexed by field and then by cell with x varying fastest.
 #[derive(Debug, Clone)]
 pub struct Solution {
+    /// The method actually selected for execution.
+    pub integrator: Integrator,
     pub values: Vec<Vec<f64>>,
     pub initial_integrals: Vec<f64>,
     pub steps: usize,
     pub time: f64,
+    /// Maximum Courant estimate of the explicit terms only.
     pub max_courant: f64,
 }
 

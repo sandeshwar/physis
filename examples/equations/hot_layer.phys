@@ -1,0 +1,11 @@
+domain Sheet : Volume2D<m> [box: (0..1, 0..1)]
+
+field temp : Scalar<K> @Cell over Sheet = 320<K> + 5<K> * cos(3.141592653589793 * x[0] / 1<m>)
+
+law Relax() over Sheet {
+    ∂temp/∂t == ∇ · (0.01<m²/s> * ∇temp)
+}
+
+solve Layer for 1<s> {
+    max_dt : 10<ms>
+}

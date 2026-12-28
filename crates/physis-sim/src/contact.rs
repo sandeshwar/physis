@@ -4,8 +4,10 @@
 //! the world, so the constraint on its orientation can exert a torque.
 //! Planes stay fixed. An imported mesh can translate and exchange impulses
 //! with spheres, planes, boxes and meshes. Set [Body::mesh_inertia] to let the mesh rotate
-//! with an isotropic moment of inertia about its file origin. Position the
-//! model's centre of mass at that origin before importing it.
+//! with an isotropic moment of inertia or [Body::mesh_inertia_tensor] for
+//! a general symmetric inertia tensor and torque-free precession. Position the
+//! model's centre of mass at that origin before importing it, or use
+//! [Body::uniform_mesh] to compute the centre and inertia from a solid.
 //!
 //! Spheres see a two-sided shell with one nearest contact. Split sharp
 //! interior corners into separate surfaces when both walls need to act
@@ -38,8 +40,13 @@ use crate::geometry::Mesh;
 use std::sync::Arc;
 
 mod convex;
+mod inertia;
+mod link;
 mod solver;
 mod surface;
+
+pub use inertia::InertiaTensor;
+pub use link::DistanceLink;
 
 type V = [f64; 3];
 
@@ -75,6 +82,9 @@ pub struct Body {
     /// Isotropic moment of inertia in kg m² about a moving mesh's origin.
     /// Omit for locked rotation. Spheres derive inertia from mass and radius.
     pub mesh_inertia: Option<f64>,
+    /// Body-frame tensor about the centre of mass, mutually exclusive
+    /// with `mesh_inertia`. Requires a moving mesh.
+    pub mesh_inertia_tensor: Option<InertiaTensor>,
     /// Kilograms. Zero indicates a fixed obstacle.
     pub mass: f64,
     /// Fraction of incident normal speed to restore, from zero to one.
@@ -95,6 +105,7 @@ impl Body {
             angular_velocity: [0.; 3],
             orientation: [1., 0., 0., 0.],
             mesh_inertia: None,
+            mesh_inertia_tensor: None,
             restitution: 0.,
             friction: 0.5,
         }
@@ -121,7 +132,7 @@ impl Body {
     }
 
     /// A translating mesh with its file origin at its centre of mass.
-    /// Set `mesh_inertia` to enable rotation and off-centre impulses.
+    /// Set `mesh_inertia` or `mesh_inertia_tensor` to enable rotation and off-centre impulses.
     pub fn moving_mesh(mesh: Mesh, mass: f64) -> Self {
         Self::new([0.; 3], mass, Shape::Mesh(Arc::new(mesh)))
     }
@@ -129,6 +140,11 @@ impl Body {
     /// Convert a point in mesh coordinates to its world position.
     pub fn world_point(&self, point: [f64; 3]) -> [f64; 3] {
         add(self.position, rotate(self.orientation, point))
+    }
+
+    /// Whether mesh rotation is unlocked by either inertia model.
+    pub fn mesh_rotation_enabled(&self) -> bool {
+        self.mesh_inertia.is_some() || self.mesh_inertia_tensor.is_some()
     }
 
     fn inverse_mass(&self) -> f64 {
@@ -174,8 +190,18 @@ impl Body {
         {
             return Err("a positive finite mesh inertia requires a moving mesh".into());
         }
+        if let Some(tensor) = &self.mesh_inertia_tensor
+            && (!is_mesh
+                || self.mass == 0.
+                || self.mesh_inertia.is_some()
+                || !InertiaTensor::rate(self).is_finite()
+                || !norm(tensor.momentum(unrotate(self.orientation, self.angular_velocity)))
+                    .is_finite())
+        {
+            return Err("a mesh inertia tensor requires a moving mesh with finite spin and no scalar inertia".into());
+        }
         if !matches!(self.shape, Shape::Sphere { .. })
-            && self.mesh_inertia.is_none()
+            && !self.mesh_rotation_enabled()
             && self.angular_velocity != [0.; 3]
         {
             return Err("only spheres and meshes with a specified inertia may spin".into());
@@ -212,6 +238,7 @@ pub struct Step {
 pub struct World {
     pub gravity: [f64; 3],
     bodies: Vec<Body>,
+    links: Vec<DistanceLink>,
     time: f64,
 }
 
@@ -220,6 +247,7 @@ impl World {
         Self {
             gravity,
             bodies: Vec::new(),
+            links: Vec::new(),
             time: 0.,
         }
     }
@@ -276,6 +304,12 @@ impl World {
             // A moving triangle must not sweep through even a fixed sphere.
             size = size.min(sphere_size);
         }
+        for link in &self.links {
+            link.check(&self.bodies)?;
+            if !link.broken {
+                size = size.min(link.length * 0.25);
+            }
+        }
         let pairs = convex::Pairs::new(&self.bodies, &mut size)?;
         if size.is_infinite() {
             self.time = time;
@@ -286,24 +320,33 @@ impl World {
         }
 
         let mut bodies = self.bodies.clone();
+        let mut links = self.links.clone();
         let mut report = Step {
-            contacts: solver::initial_contacts(&mut bodies, &pairs)?,
+            contacts: solver::initial_contacts(&mut bodies, &pairs, &mut links)?,
             substeps: 0,
         };
         let mut predicted = bodies.clone();
         let mut remaining = dt;
         let g = norm(self.gravity);
         while remaining > 0. {
+            let mut max_spin = 0.0_f64;
             let speed = bodies
                 .iter()
                 .map(|b| {
                     let mut speed = norm(b.velocity);
                     if let Shape::Mesh(mesh) = &b.shape
-                        && b.mesh_inertia.is_some()
+                        && b.mesh_rotation_enabled()
                     {
                         let (lo, hi) = mesh.bounds();
                         let radius = norm(std::array::from_fn(|a| lo[a].abs().max(hi[a].abs())));
-                        speed += radius * norm(b.angular_velocity);
+                        let spin = if b.mesh_inertia_tensor.is_some() {
+                            let rate = InertiaTensor::rate(b);
+                            max_spin = max_spin.max(rate);
+                            rate
+                        } else {
+                            norm(b.angular_velocity)
+                        };
+                        speed += radius * spin;
                     }
                     speed
                 })
@@ -316,17 +359,20 @@ impl World {
             } else {
                 remaining.min((size * 0.25) / limit)
             };
-            if g > 0. {
+            if g > 0. || links.iter().any(|l| !l.broken) {
                 h = h.min(1. / 240.);
             }
             if bodies.len() == 1 {
                 h = remaining;
             }
+            if max_spin > 0. {
+                h = h.min(0.04 / max_spin);
+            }
             if remaining - h >= remaining || h <= 0. || report.substeps >= 65536 {
                 return Err("contact time step too large, reduce dt".into());
             }
             let (elapsed, contacts) =
-                solver::advance(&bodies, &mut predicted, self.gravity, h, &pairs)?;
+                solver::advance(&bodies, &mut predicted, self.gravity, h, &pairs, &mut links)?;
             if remaining - elapsed >= remaining {
                 return Err("contact event time too small, reduce dt".into());
             }
@@ -336,6 +382,7 @@ impl World {
             remaining -= elapsed;
         }
         self.bodies = bodies;
+        self.links = links;
         self.time = time;
         Ok(report)
     }

@@ -1,0 +1,10 @@
+experiment exchange {
+    left: "../equations/hot_layer.phys",
+    right: "../equations/cold_layer.phys",
+    left_capacity: 1000<J/(m³*K)>,
+    right_capacity: 2000<J/(m³*K)>,
+    conductance: 1000<W/(m³*K)>,
+    grid: 24,
+    duration: 1<s>,
+    frames: 20
+}

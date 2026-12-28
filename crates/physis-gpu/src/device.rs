@@ -240,7 +240,7 @@ impl Device {
 }
 
 /// Minimal executor for the `wgpu` futures, which resolve from driver threads.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(std::thread::Thread);
 
     impl Wake for ThreadWaker {

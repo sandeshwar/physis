@@ -8,8 +8,9 @@ numerical code; the blueprint in
 [the specification](Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 describes that target.
 
-Physis compiles coupled scalar equations into a CPU finite-volume solver on
-2D and 3D boxes. Write your own laws for diffusion, advection, local kinetics
+Physis compiles coupled scalar and vector equations into finite-volume solvers
+on 2D and 3D boxes. The CPU solver supports explicit and implicit diffusion.
+Uniform scalar diffusion can also run on a GPU. Write your own laws for diffusion, advection, local kinetics
 or a combination of these. The [equation compiler guide](docs/equations.md)
 walks through a model with an analytic solution.
 
@@ -18,11 +19,12 @@ cargo run -p physis-cli -- compile examples/equations/exchange_2d.phys --grid 32
 cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --json
 ```
 
-Run the [eight simulation experiments](docs/simulations.md) with
+Run the [simulation experiments](docs/simulations.md) with
 `physis simulate` or save the settings in a standalone `.phys` file.
 Collide rotating concave OBJ or STL solids, splash water into a pool,
-follow reacting gas or warm rain, calculate electric fields,
-propagate an electromagnetic pulse or trace light through glass.
+follow reacting gas, rain or snow, calculate electric heating,
+propagate sound or trace light through glass. Try the
+[3D editor and coupled examples](docs/simulations.md#edit-and-replay-collisions).
 
 ```sh
 cargo run --release -p physis-cli -- run examples/simulation/collide.phys --csv impacts.csv
@@ -429,10 +431,13 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
 
 ## Solver scope
 
-The equation compiler advances first-order scalar evolution systems on a
-single Cartesian grid with periodic or closed boundaries. It requires
-explicit time integration and currently runs on the CPU. Physis also
-supports nine specialized configurations.
+The equation compiler advances first-order scalar and vector evolution
+systems on a Cartesian grid with periodic or closed boundaries. CPU
+integration supports explicit, line-implicit and automatic modes.
+An explicit scalar equation with constant self-diffusion and optional
+constant heating can also run on the GPU. Two equation programs on
+coincident grids can exchange heat. Physis also supports nine specialized
+configurations.
 
 - a coupled 2D incompressible-flow and thermal path with one `Volume2D`
   domain, one circular rigid body, a fluid momentum law, fluid and solid
@@ -568,10 +573,10 @@ Fourteen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-core` | Exact rational dimensions, units, and quantities; no dependencies |
 | `physis-syntax` | Lexer, AST, parser, and formatter for `.phys` source |
 | `physis-physir` | Dimensional, topological, frame, conservation, stoichiometry and interface checks |
-| `physis-equations` | Compile scalar laws into coupled finite-volume operators and advance them on the CPU |
-| `physis-sim` | Geometry, collisions, free-surface liquids, compressible gas, moist air, electric and magnetic fields, and ray optics |
+| `physis-equations` | Compile scalar and vector laws, select time integrators and exchange heat between programs |
+| `physis-sim` | Geometry, collisions, free-surface liquids, compressible gas, moist air, electrothermal coupling, electric and magnetic fields, acoustics and optics |
 | `physis-discir` | CPU finite-volume advection–diffusion (2D and 3D, dense, tiled or adaptive), coupled incompressible flow in 2D and 3D, multigrid-preconditioned 3D pressure, local CFL control and compensated conservation accounting |
-| `physis-gpu` | `wgpu`/Metal dense stencil, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
+| `physis-gpu` | `wgpu`/Metal dense stencil, scalar waves, compiled uniform diffusion, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA in 2D and 3D with permeable walls, spatial 3D tau-leaping, 1D reaction–diffusion bridge; supplies the 2D tissue network and the 3D spatial solver for `physis run` |
 | `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D) |

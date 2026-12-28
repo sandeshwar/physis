@@ -2,8 +2,10 @@
 //! callers can choose their own initial conditions and output cadence.
 //! Spatial coordinates and time steps are in SI units unless documented.
 
+pub mod acoustics;
 pub mod contact;
 pub mod electrostatic;
+pub mod electrothermal;
 pub mod em;
 pub mod gas;
 pub mod geometry;

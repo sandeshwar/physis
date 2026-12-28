@@ -26,8 +26,8 @@ impl<F: Wind> Convection<F> {
                 let shear_sq =
                     ((above[0] - below[0]).powi(2) + (above[1] - below[1]).powi(2)) / dx.powi(2);
                 let index = h + layer * k;
-                let delta = self.cells[index + layer].virtual_temperature()
-                    - self.cells[index].virtual_temperature();
+                let delta =
+                    self.buoyancy_temperature(index + layer) - self.buoyancy_temperature(index);
                 let n_sq = G / T_REF * (delta / dx + G / CP);
                 // A critical gradient Richardson number N²/S² of 1/4
                 // quenches mixing in stable layers. Negative N² promotes

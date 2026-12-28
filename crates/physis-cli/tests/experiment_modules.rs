@@ -116,6 +116,16 @@ fn csv_and_overrides_are_checked() {
 fn invalid_experiments_have_source_diagnostics() {
     for source in [
         "experiment mystery {}",
+        "experiment exchange { left: \"a.phys\", right: \"b.phys\" }",
+        "experiment acoustics { optical: true, speed: 42<m/s> }",
+        "experiment acoustics { volume: true, grid: 256 }",
+        "experiment acoustics { length: -1<m> }",
+        "experiment electrothermal { conductivity: 4<W/m> }",
+        "experiment weather { albedo: 1.1 }",
+        "experiment blast { absorption: 3<m> }",
+        "experiment splash { surface_tension: -1<N/m> }",
+        "experiment collide { auto_inertia: true }",
+        "experiment collide { mesh: \"test.obj\", mesh_mass: 1<kg>, mesh_tensor: (1,1,4,0,0,0)<kg*m²> }",
         "experiment wave { grid: 32, grid: 64 }",
         "experiment wave { grid: 1/0 }",
         "experiment plates { gap: 9<s> }",
@@ -252,6 +262,16 @@ fn gpu_module_samples_match_cpu_or_report_an_unavailable_device() {
 fn new_experiments_check_format_and_compile_to_si() {
     for (name, expected) in [
         ("rotors", "mesh_inertia: 0.248"),
+        ("layers", "conductance: 1000"),
+        ("electrothermal", "thermal: 10"),
+        ("sound", "solver: experiment acoustics"),
+        ("diffraction", "optical: true"),
+        ("snow", "ice: true"),
+        ("droplets", "surface_tension: 0.072"),
+        ("cooling", "absorption: 0.12"),
+        ("bridge", "link:"),
+        ("uniform_bar", "auto_inertia: true"),
+        ("tumble", "mesh_tensor:"),
         ("cloud", "surface_latent: 250"),
         ("reaction", "duration: 0.0006"),
     ] {
@@ -336,4 +356,114 @@ fn heated_surface_supplies_vapour_in_slice_and_volume() {
         assert!((water - added).abs() < 1e-8, "{report}");
     }
     fs::remove_file(p).unwrap();
+}
+
+#[test]
+fn coupled_layers_follow_the_exact_heat_budget_at_every_frame() {
+    let (_, rows) = samples("layers", &["--grid", "8"], ",left_K,right_K");
+    assert_eq!(rows.len(), 21 * 64);
+    for (k, frame) in rows.chunks_exact(64).enumerate() {
+        let mean = |idx: usize| frame.iter().map(|r| r[idx]).sum::<f64>() / 64.;
+        let difference = 30. * (-1.5 * k as f64 / 20.).exp();
+        assert!((mean(4) - mean(5) - difference).abs() < 1e-9);
+        assert!((mean(4) + 2. * mean(5) - 900.).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn thermal_feedback_and_cooling_run_from_source() {
+    let (report, rows) = samples(
+        "electrothermal",
+        &[],
+        ",temperature_K,potential_V,heating_W_m3",
+    );
+    assert_eq!(rows.len(), 13 * 12usize.pow(3));
+    assert!(
+        rows.iter()
+            .all(|r| r[4] > 299. && (0.0..=1.0).contains(&r[5]) && r[6] >= 0.)
+    );
+    let balance = report
+        .split("balance error ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(balance.abs() < 1e-8);
+    assert!(ok("run", &example("cooling"), &["--grid", "8"]).contains("radiated energy"));
+    let snow = ok("run", &example("snow"), &[]);
+    let deposited = snow
+        .split("snow on ground ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(deposited > 0. && deposited < 0.01);
+}
+
+#[test]
+fn solid_integration_reproduces_tensor_and_rods_break_on_impact() {
+    let (_, manual) = samples("tumble", &[], ",qw,qx,qy,qz");
+    let (_, auto) = samples("uniform_bar", &[], ",qw,qx,qy,qz");
+    assert_eq!(manual.len(), 241);
+    assert_eq!(auto.len(), manual.len());
+    for (a, b) in manual.iter().flatten().zip(auto.iter().flatten()) {
+        assert!((a - b).abs() < 1e-8, "{a} vs {b}");
+    }
+    assert!(ok("run", &example("bridge"), &[]).contains("2 links | 2 broken"));
+}
+
+#[test]
+fn slit_waves_match_cpu_for_all_saved_cells_and_partial_last_batch() {
+    for (name, field, n) in [
+        ("sound", ",active,pressure_Pa", 4096),
+        ("diffraction", ",active,electric_V_m", 256),
+    ] {
+        let path = example(name);
+        let steps = "13";
+        let args = ["--grid", "16", "--steps", steps, "--backend", "cpu"];
+        let (_, cpu) = samples(name, &args, field);
+        let gpu = temp("csv");
+        let out = invoke(
+            "run",
+            &path,
+            &[
+                "--grid",
+                "16",
+                "--steps",
+                steps,
+                "--backend",
+                "gpu",
+                "--csv",
+                gpu.to_str().unwrap(),
+            ],
+        );
+        if out.status.code() == Some(3) {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("no usable GPU adapter"));
+            assert!(!gpu.exists());
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let csv = fs::read_to_string(&gpu).unwrap();
+        fs::remove_file(gpu).unwrap();
+        assert!(cpu.len() >= 3 * n);
+        assert_eq!(csv.lines().count(), cpu.len() + 1);
+        for (row, reference) in csv.lines().skip(1).zip(cpu) {
+            let row = row
+                .split(',')
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(&row[..5], &reference[..5]);
+            assert!((row[5] - reference[5]).abs() < 1e-9);
+        }
+    }
 }

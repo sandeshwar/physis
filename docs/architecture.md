@@ -47,7 +47,7 @@ fallback).
 | `physis-core` | Exact rational dimensions, units and quantities | nothing | yes, through every stage |
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
-| `physis-equations` | Compile and integrate scalar evolution laws | `core`, `syntax`, `physir` | yes |
+| `physis-equations` | Compile and integrate scalar and vector evolution laws and couple thermal fields | `core`, `syntax`, `physir` | yes |
 | `physis-sim` | Geometry and simulation models | `discir` | yes, for `experiment` files and `physis simulate` |
 | `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
@@ -148,8 +148,13 @@ interfaces enter `physis-equations`. It resolves lexical bindings and SI
 units, isolates each field's time derivative and separates pointwise
 sources from spatial operators. The resulting `Program` records a grid,
 initial conditions, normalized equations and time controls. It is reusable
-across runs. A two-stage explicit integrator evaluates all equations from
-the same stage state and shares conservative fluxes between adjacent cells.
+across runs. The default two-stage explicit integrator evaluates all
+equations from the same stage state and shares conservative fluxes between
+adjacent cells. The IMEX path performs directional line solves for
+self-diffusion. Vector components share stage data with the scalar fields.
+Two programs can synchronize at specified times and exchange heat with
+`HeatExchange`. The CLI can dispatch eligible explicit uniform diffusion
+plans to `physis-gpu`, leaving the core compiler independent of graphics APIs.
 See the [equation compiler guide](equations.md) for the supported forms.
 
 The specialized paths use separate lowerings for soft bodies, populations,

@@ -1,0 +1,7 @@
+experiment acoustics {
+    optical: true,
+    length: 3<um>,
+    grid: 120,
+    steps: 152,
+    stride: 4
+}

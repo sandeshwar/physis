@@ -16,10 +16,12 @@ The short version of the current state:
   validates `conserves` claims, balances reaction stoichiometry, and checks
   `couple`/`solve` interfaces.
 - `physis compile` checks solver compatibility and prints the execution plan.
-  The [equation compiler](equations.md) accepts coupled scalar evolution laws
+  The [equation compiler](equations.md) accepts coupled scalar and vector evolution laws
   on a Cartesian box. Coordinates `x[i]` have length units and `t` has time
-  units. The CPU solver supports prescribed velocities, diffusion, upwind
-  transport and nonlinear sources.
+  units. The CPU solver supports prescribed or evolving velocities, explicit
+  or line-implicit diffusion, upwind transport and nonlinear sources.
+  Explicit scalar diffusion with constant coefficients and optional
+  constant forcing also supports GPU execution.
 - For specialized models, `physis run` lowers the supported subset onto the numerical solvers in
   `physis-discir`, `physis-mpm`, `physis-sim`, `physis-reaction` and `physis-surrogate` and
   prints a run report: a coupled incompressible-flow and thermal path when a
@@ -106,8 +108,8 @@ The full EBNF, including every parser quirk described below, is in
 ### Standalone experiments
 
 A module can consist of one `experiment` with named parameters. The available
-models are `mesh`, `collide`, `splash`, `blast`, `weather`, `plates`, `wave`
-and `optics`. A module cannot mix an experiment with other declarations.
+models are `mesh`, `collide`, `splash`, `blast`, `weather`, `plates`, `wave`,
+`optics`, `acoustics`, `electrothermal` and `exchange`. A module cannot mix an experiment with other declarations.
 
 ```phys
 experiment weather {
@@ -1246,9 +1248,12 @@ or `mixed_f32_f64`, and `tolerance` is a dimensionless scalar. A `surrogate`
 whose `via` call is `learned_operator` checks that `error_bound` is a positive
 dimensionless scalar and `enforce_conservation` is a boolean. The equation
 solver also accepts `timestep: fixed(dt: 1<ms>)` or a `max_dt: 1<ms>` cap
-with adaptive stepping. These require positive durations. Scalar equation
+with adaptive stepping. These require positive durations. Equation
 models can choose `diffusion_scheme: limited_fourth_order` for constant
-self-diffusion or keep the default `second_order` scheme. The checker
+self-diffusion or keep the default `second_order` scheme.
+The [time integrator](equations.md#choosing-a-time-integrator) accepts
+`integrator: explicit` (default), `integrator: imex` or `integrator: auto`.
+Implicit self-diffusion requires the second-order spatial scheme. The checker
 rejects unknown timestep methods. Specialized runs accept a horizon and
 `timestep: local_cfl(max_courant: …)`, report `refine`, `sleep` and `target` as
 advisory notes, and dispatch a `surrogate` clause to the learned path or the

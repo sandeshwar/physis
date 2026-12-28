@@ -1,6 +1,6 @@
 # Compiling equations into a solver
 
-Physis can assemble a CPU solver from scalar evolution laws on a rectangular
+Physis can assemble a solver from scalar and vector evolution laws on a rectangular
 2D or 3D domain. Field names, material names and the number of equations come
 from the source file. A model can combine local ODEs, diffusion, advection and
 nonlinear coupling. You can inspect its discrete operators before running it.
@@ -51,7 +51,14 @@ Use one `Volume2D` or `Volume3D` box, initialized Eulerian fields, one or more
 laws covering the whole domain, and one `solve` block with a positive duration.
 The compiler accepts both `∂u/∂t` and `d/dt(u)`. Terms may appear on either
 side of `==`. Each equation must isolate a single first-order time derivative.
-Every evolved scalar needs exactly one equation.
+Each evolving field needs one equation. A vector equation advances all
+components together. The compiler lowers it to one scalar update per axis.
+For example, [thermal drift](../examples/equations/thermal_drift_2d.phys)
+uses temperature to accelerate a velocity field. The updated velocity
+carries the temperature distribution. Inspect its vertical component with
+`physis run examples/equations/thermal_drift_2d.phys --field 'drift[1]' --json`.
+[Gyroscopic motion](../examples/equations/gyro_3d.phys) uses a cross product
+to turn a velocity in 3D. Its final velocity should approach (0, −1, 0) m/s.
 
 | Expression | Numerical meaning |
 | --- | --- |
@@ -68,7 +75,10 @@ for a local capacity. A derivative of a general product would also need a
 chain rule term.
 
 - Initialize each `Scalar<unit> @Cell`. A scalar without a time derivative
-  keeps its initial profile. A `Vector<m/s> @Edge` can prescribe a velocity.
+  keeps its initial profile. Initialize a `Vector<m/s> @Edge` with
+  a tuple of two or three components. An evolving vector occupies one
+  cell-centred array per component. A prescribed velocity can also supply
+  face values for transport.
 - `x[0]`, `x[1]` and, in 3D, `x[2]` are positions in metres. Initial profiles
   are sampled at cell centres. `t` is simulation time in seconds. Initial
   scalar profiles cannot reference other fields.
@@ -90,7 +100,7 @@ width. The defaults are 64 × 64 and 16 × 16 × 16. The compiler limits a
 program to 256 scalar fields and 16,777,216 scalar values in total.
 
 Each interior face contributes one shared flux to the two adjacent cells.
-All equations use the same stage state in a two-stage, second-order explicit
+By default all equations use the same stage state in a two-stage, second-order explicit
 Runge–Kutta update (SSP-RK2). Equation order therefore does not determine
 which updated values other equations read.
 
@@ -122,10 +132,53 @@ step to reach the requested time. `--steps N` can end a run early.
 The estimate is a safeguard. It cannot guarantee accuracy or stability for
 arbitrary nonlinear systems. Repeat a calculation with smaller steps and
 finer grids, particularly for stiff reactions or rapidly changing forcing.
-Mixed time derivatives, algebraic constraints, general implicit solves,
-evolved vector fields, irregular geometry and GPU execution are outside this
-compiler's scope. Models with bodies, populations, reaction networks or
+Mixed time derivatives, general algebraic constraints, fully implicit
+coupled solves and irregular geometry remain outside this compiler's scope. Models with bodies, populations, reaction networks or
 interfaces use the existing specialized paths.
+
+### Choosing a time integrator
+
+Set `integrator` in the `solve` block. The default `explicit` method is
+second order in time. Choose `imex` to follow the explicit stage for
+sources, transport and cross-diffusion with a backward Euler solve along
+each axis for each field's own diffusion. This uses linear work per cell,
+also for periodic boundaries. The split is first order in time. Coefficients
+can vary in space. Reactions and transport can still require short steps.
+The limited fourth-order spatial scheme requires explicit integration.
+
+With `auto` the solver selects once at initialization, using the initial
+diffusion rates, Courant target and requested step (or duration / 100).
+It retains explicit stepping for limited fourth order. Selection targets
+stability and does not estimate the solution error. Reduce `max_dt` until
+the values of interest settle.
+
+Try [two exchanging fields](../examples/equations/stiff_exchange.phys).
+Run `python3 scripts/benchmark-equations.py` after building the release CLI.
+The script compares medians over five runs and reports errors in both
+means and maxima against the continuous solution. Its optional `--baseline`
+takes the path of an older CLI. The explicit case uses the default method.
+
+### Exchanging heat between two modules
+
+```sh
+physis run examples/simulation/layers.phys --csv layers.csv
+```
+
+[Layers](../examples/simulation/layers.phys) names two equation files relative
+to its own path. Each evolves `temp` in temperature units on the same grid.
+Each retains its own internal steps. The exchange uses two exact half-steps
+around the independent solves. Heat lost by one side goes to the other.
+Set both capacities in J/(m³ K) and the conductance per volume in W/(m³ K).
+Increase `frames` to refine the coupling interval and `--grid` to refine both
+grids. The duration must fit inside both solve intervals. File contents and
+grid compatibility are checked when running.
+
+At one second the example's difference in mean temperatures should be
+30 exp(−1.5) K, or about 6.694 K. The capacity-weighted mean remains
+300 K throughout. Positive reported transfer goes from left to right.
+For Rust hosts, [Evolution and HeatExchange](../crates/physis-equations/src/coupling.rs)
+support importing SI field arrays at an absolute time, advancing to a
+target time and linking two named temperature fields.
 
 ## Results and embedding
 
@@ -164,3 +217,31 @@ within each array.
 - [Harmonic oscillator](../examples/equations/oscillator.phys) uses a single
   cell and two coupled ODEs. At a quarter period the displacement approaches
   zero and the speed approaches −1 m/s.
+
+## Running uniform diffusion on a GPU
+
+```sh
+physis compile examples/equations/gpu_heat.phys --grid 64
+physis run examples/equations/gpu_heat.phys --grid 64 --backend gpu --json
+```
+
+The [example](../examples/equations/gpu_heat.phys) starts at a mean
+temperature of 300 K. Uniform heating at 2 K/s for 0.1 s raises the mean to
+300.2 K while diffusion smooths the temperature differences. Repeat with
+`--backend cpu` to compare the results.
+
+The compiler lists GPU eligibility for one evolving scalar on a 2D or 3D
+grid with periodic or zero-flux walls, constant self-diffusion and an
+optional constant source. Use explicit SSP-RK2 and the default second-order
+spatial scheme. Other fields may supply initial values. Coefficients and
+forcing must reduce to constants at compile time. Requesting `--backend gpu`
+fails if the program is unsupported or no usable adapter is available.
+Compiled equations otherwise use the CPU by default.
+
+The CPU evaluates the initial conditions and determines the stable step.
+The GPU keeps two arrays resident, advances up to 128 steps per batch and
+returns data at requested output frames and the end. Larger grids and longer
+runs help amortize setup and transfer costs. Each cell uses a pair of
+single-precision values for extra precision, so small differences from CPU
+double precision are expected. The GPU path supports up to 16,777,216 cells,
+subject to adapter limits. Use the CPU for extreme dynamic ranges.

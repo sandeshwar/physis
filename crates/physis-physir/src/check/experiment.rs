@@ -36,23 +36,51 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
     use Kind::*;
     Some(match (model, name) {
         ("mesh", "file") | ("collide" | "optics", "mesh") => Path,
+        ("exchange", "left" | "right") => Path,
+        ("exchange", "grid") => Integer(1, 16384),
+        ("exchange", "frames") => Integer(1, 10000),
+        ("exchange", "duration") => Scalar("s"),
+        ("exchange", "left_capacity" | "right_capacity") => Scalar("J/(m³*K)"),
+        ("exchange", "conductance") => Scalar("W/(m³*K)"),
+        ("electrothermal", "grid") => Integer(2, 64),
+        ("electrothermal", "volume") => Boolean,
+        ("electrothermal", "temperature" | "hotspot") => Scalar("K"),
+        ("electrothermal", "conductivity") => Scalar("A/(V*m)"),
+        ("electrothermal", "coefficient") => Scalar("1/K"),
+        ("electrothermal", "thermal") => Scalar("W/(m*K)"),
+        ("electrothermal", "capacity") => Scalar("J/(m³*K)"),
+        ("electrothermal", "length") => Scalar("m"),
         ("mesh", "grid") => Integer(1, 256),
         ("mesh", "scale") => Scalar("1"),
         ("collide", "sphere") => Vector(&["m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
         ("collide", "box") => Vector(&["m", "m", "m", "m", "m", "m", "kg", "m/s", "m/s", "m/s"]),
+        ("collide", "link") => Vector(&["1", "1", "m", "N*s"]),
+        ("collide", "auto_inertia") => Boolean,
         ("collide", "mesh_mass") => Scalar("kg"),
         ("collide", "mesh_inertia") => Scalar("kg*m²"),
         ("collide", "mesh_position") | ("optics", "origin") => Vector(&["m"; 3]),
         ("collide", "mesh_velocity") => Vector(&["m/s"; 3]),
         ("collide", "mesh_orientation") => Vector(&["1"; 4]),
+        ("collide", "mesh_tensor") => Vector(&["kg*m²"; 6]),
+        ("splash", "air_density") => Scalar("kg/m³"),
+        ("splash", "surface_tension") => Scalar("N/m"),
+        ("splash", "contact_angle") => Scalar("rad"),
+        ("weather", "ice") => Boolean,
+        ("weather", "temperature") => Scalar("K"),
+        ("weather", "snow_speed") => Scalar("m/s"),
+        ("weather", "sunlight") => Scalar("W/m²"),
+        ("weather", "albedo") => Scalar("1"),
+        ("blast", "conductivity") => Scalar("W/(m*K)"),
+        ("blast", "absorption") => Scalar("1/m"),
+        ("blast", "background") => Scalar("K"),
         ("collide", "mesh_spin") => Vector(&["rad/s"; 3]),
         ("collide", "floor") => Scalar("m"),
         ("collide", "restitution" | "friction") => Scalar("1"),
         ("collide" | "splash", "gravity") => Scalar("m/s²"),
         ("splash", "viscosity") => Scalar("m²/s"),
-        ("collide" | "splash" | "blast" | "weather", "duration") => Scalar("s"),
+        ("collide" | "splash" | "blast" | "weather" | "electrothermal", "duration") => Scalar("s"),
         ("collide", "frames") => Integer(1, 100000),
-        ("splash" | "weather" | "blast", "frames") => Integer(1, 10000),
+        ("splash" | "weather" | "blast" | "electrothermal", "frames") => Integer(1, 10000),
         ("weather", "grid") => Integer(4, 512),
         ("weather", "dry" | "volume" | "warm_rain") => Boolean,
         ("weather", "humidity") => Scalar("1"),
@@ -66,10 +94,15 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("blast", "ratio" | "fuel" | "oxidizer") => Scalar("1"),
         ("blast", "combustion" | "finite_rate") => Boolean,
         ("plates", "grid") => Integer(3, 97),
-        ("plates", "volts") => Scalar("V"),
+        ("plates" | "electrothermal", "volts") => Scalar("V"),
         ("plates", "gap") => Scalar("m"),
         ("plates", "charge") => Scalar("C/m³"),
         ("plates", "permittivity") => Scalar("1"),
+        ("acoustics", "grid") => Integer(16, 1024),
+        ("acoustics", "volume" | "optical" | "clear") => Boolean,
+        ("acoustics", "speed") => Scalar("m/s"),
+        ("acoustics", "length") => Scalar("m"),
+        ("acoustics", "stride" | "steps") => Integer(1, 100000),
         ("wave", "grid") => Integer(16, 8192),
         ("wave", "steps") => Integer(1, 100000),
         ("wave" | "optics", "index") | ("optics", "ambient") => Scalar("1"),
@@ -162,11 +195,23 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
         Kind::Scalar(u) => {
             let x = scalar(e, u)?;
             let problem = match name {
-                "scale" | "gap" | "duration" | "permittivity" | "ambient" if x <= 0. => {
+                "contact_angle" if !(0.0..=std::f64::consts::PI).contains(&x) => {
+                    Some("must be between 0 and π radians")
+                }
+                "temperature" if model == "weather" && !(255.0..=310.).contains(&x) => {
+                    Some("must be in 255..=310 K")
+                }
+                "conductivity" if model == "electrothermal" && x <= 0. => Some("must be positive"),
+                "scale" | "left_capacity" | "right_capacity" | "speed" | "gap" | "duration"
+                | "permittivity" | "ambient" | "temperature" | "capacity" | "length"
+                    if x <= 0. =>
+                {
                     Some("must be positive")
                 }
-                "mesh_mass" | "mesh_inertia" | "rain_evaporation" | "viscosity" | "friction"
-                | "gravity" | "surface_latent" | "mixing" | "mixing_length"
+                "conductance" | "mesh_mass" | "mesh_inertia" | "rain_evaporation" | "viscosity"
+                | "friction" | "gravity" | "thermal" | "conductivity" | "hotspot"
+                | "background" | "surface_tension" | "air_density" | "snow_speed" | "sunlight"
+                | "absorption" | "surface_latent" | "mixing" | "mixing_length"
                     if x < 0. =>
                 {
                     Some("cannot be negative")
@@ -174,7 +219,9 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 "lapse_rate" if !(-0.01..=0.015).contains(&x) => {
                     Some("must be in -0.01..=0.015 K/m")
                 }
-                "restitution" | "fuel" | "oxidizer" | "humidity" if !(0.0..=1.).contains(&x) => {
+                "restitution" | "albedo" | "fuel" | "oxidizer" | "humidity"
+                    if !(0.0..=1.).contains(&x) =>
+                {
                     Some("must be between 0 and 1")
                 }
                 "index" if model == "wave" && x < 1. => Some("must be at least 1"),
@@ -214,10 +261,24 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                 }
                 values.push(value);
             }
+            if name == "mesh_tensor" && values.iter().any(|v| *v != 0.) {
+                let [x, y, z] = [values[0], values[1], values[2]];
+                if x.min(y).min(z) <= 0. || x > y + z || y > x + z || z > x + y {
+                    return Err("mesh inertia needs positive diagonal moments satisfying the triangle inequalities".into());
+                }
+            }
             if name == "mesh_orientation"
                 && (values.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 1e-12
             {
                 return Err("expected a unit quaternion in w,x,y,z order".into());
+            }
+            if name == "link"
+                && (values[0] == values[1]
+                    || values[..2].iter().any(|x| x.fract() != 0. || *x < 0.)
+                    || values[2] <= 0.
+                    || values[3] < 0.)
+            {
+                return Err("expected two distinct nonnegative integer IDs, positive length and nonnegative break impulse".into());
             }
             if name == "direction" && values.iter().all(|x| *x == 0.) {
                 return Err("direction cannot be zero".into());
@@ -268,6 +329,20 @@ impl Plan {
                 .filter(|(name, _)| name == key)
                 .count()
         };
+        if self.model == "exchange" {
+            for name in [
+                "left",
+                "right",
+                "left_capacity",
+                "right_capacity",
+                "conductance",
+                "duration",
+            ] {
+                if count(name) == 0 {
+                    return Err(format!("exchange requires {name}"));
+                }
+            }
+        }
         if self.model == "mesh" && count("file") == 0 {
             return Err("mesh requires a file".into());
         }
@@ -280,6 +355,15 @@ impl Plan {
                 _ => None,
             })
         };
+        if self.enabled("optical") && (self.enabled("volume") || count("speed") > 0) {
+            return Err("optical diffraction is 2D with a fixed vacuum light speed".into());
+        }
+        if self.model == "acoustics"
+            && self.enabled("volume")
+            && number("grid").is_some_and(|x| x > 128.)
+        {
+            return Err("3D acoustics requires grid <= 128".into());
+        }
         if self.enabled("dry") && number("surface_latent").unwrap_or(0.) > 0. {
             return Err("dry weather cannot supply water through surface_latent".into());
         }
@@ -293,7 +377,8 @@ impl Plan {
         } else if count("fuel") + count("oxidizer") > 0 {
             return Err("fuel and oxidizer require finite_rate".into());
         }
-        if self.enabled("volume")
+        if self.model == "weather"
+            && self.enabled("volume")
             && self
                 .parameters
                 .iter()
@@ -302,11 +387,21 @@ impl Plan {
             return Err("3D weather supports 4..=64 cells per axis".into());
         }
         if self.model == "collide" {
+            let bodies = count("box") + count("sphere") + count("mesh") + count("floor");
+            for (k, v) in &self.parameters {
+                if k == "link"
+                    && let Value::Tuple(p) = v
+                    && p[..2].iter().any(|&x| x >= bodies as f64)
+                {
+                    return Err("link refers to a body outside this scene".into());
+                }
+            }
             for k in [
                 "mesh_mass",
                 "mesh_inertia",
                 "mesh_position",
                 "mesh_velocity",
+                "mesh_tensor",
                 "mesh_spin",
                 "mesh_orientation",
             ] {
@@ -327,11 +422,26 @@ impl Plan {
             };
             let mass = flags("mesh_mass");
             let inertia = flags("mesh_inertia");
+            let tensor = flags("mesh_tensor");
+            let auto = self.enabled("auto_inertia");
+            if auto && (!mass.contains(&true) || !inertia.is_empty() || !tensor.is_empty()) {
+                return Err(
+                    "automatic inertia requires a positive mesh mass and no manual inertia".into(),
+                );
+            }
             let spin = flags("mesh_spin");
             let velocity = flags("mesh_velocity");
             for i in 0..count("mesh") {
                 let moving = mass.get(i) == Some(&true);
-                let rotational = inertia.get(i) == Some(&true);
+                if inertia.get(i) == Some(&true) && tensor.get(i) == Some(&true) {
+                    return Err(format!(
+                        "mesh {} cannot have both a tensor and scalar inertia",
+                        i + 1
+                    ));
+                }
+                let rotational = (auto && moving)
+                    || inertia.get(i) == Some(&true)
+                    || tensor.get(i) == Some(&true);
                 if !moving && (rotational || velocity.get(i) == Some(&true)) {
                     return Err(format!(
                         "mesh {} needs positive mass for motion or inertia",
@@ -363,7 +473,17 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
     };
     if !matches!(
         model.as_str(),
-        "mesh" | "collide" | "splash" | "weather" | "blast" | "wave" | "plates" | "optics"
+        "mesh"
+            | "collide"
+            | "splash"
+            | "weather"
+            | "blast"
+            | "wave"
+            | "plates"
+            | "optics"
+            | "electrothermal"
+            | "acoustics"
+            | "exchange"
     ) {
         return Err(vec![error(
             source.span,
@@ -384,7 +504,8 @@ pub fn compile(source: &Experiment) -> Result<Plan, Vec<CheckDiagnostic>> {
         };
         if !seen.insert(name)
             && !(model == "collide"
-                && (matches!(name, "box" | "sphere" | "mesh") || name.starts_with("mesh_")))
+                && (matches!(name, "box" | "sphere" | "mesh" | "link")
+                    || name.starts_with("mesh_")))
         {
             errors.push(error(entry.span, format!("duplicate parameter `{name}`")));
             continue;
@@ -412,7 +533,7 @@ impl std::fmt::Display for Plan {
         writeln!(
             out,
             "backend: {}",
-            if self.model == "wave" {
+            if matches!(self.model.as_str(), "wave" | "acoustics") {
                 "CPU or GPU"
             } else {
                 "CPU"

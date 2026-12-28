@@ -1,5 +1,5 @@
 //! A readable, deterministic listing of the numerical program, in SI.
-use crate::{Program, Scalar, Term};
+use crate::{Integrator, Program, Scalar, Term};
 use std::fmt::{self, Display, Formatter};
 
 struct Expression<'a>(&'a Program, &'a Scalar);
@@ -31,11 +31,28 @@ impl Display for Expression<'_> {
     }
 }
 
+impl Display for Integrator {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Explicit => "SSP-RK2",
+            Self::Imex => "IMEX (SSP-RK2 + line-implicit diffusion)",
+            Self::Auto => "automatic SSP-RK2 or IMEX",
+        })
+    }
+}
+
 impl Display for Program {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let show = |s| Expression(self, s);
         let g = &self.grid;
-        writeln!(f, "solver: compiled finite volume (CPU, SSP-RK2)")?;
+        writeln!(
+            f,
+            "solver: compiled finite volume (CPU, {})",
+            self.integrator
+        )?;
+        if self.uniform_diffusion().is_ok() {
+            writeln!(f, "optional backend: GPU (uniform diffusion)")?;
+        }
         if self.diffusion_scheme == crate::DiffusionScheme::LimitedFourthOrder {
             writeln!(f, "constant self-diffusion: limited fourth order")?;
         }

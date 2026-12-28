@@ -204,6 +204,8 @@ fn shipped_equation_examples_format_and_execute() {
         "heat_3d.phys",
         "oscillator.phys",
         "scroll_wave_3d.phys",
+        "gpu_heat.phys",
+        "stiff_exchange.phys",
     ] {
         let path = example(name);
         let formatted = success(invoke("fmt", &path, &[]));
@@ -214,5 +216,77 @@ fn shipped_equation_examples_format_and_execute() {
         );
         let body = success(invoke("run", &path, &["--grid", "4", "--backend", "cpu"]));
         assert!(body.contains("compiled finite volume"), "{body}");
+    }
+}
+
+#[test]
+fn compiled_gpu_diffusion_matches_cpu_with_clipped_step_and_exports() {
+    let dir = Directory::new();
+    for (case, grid, steps) in [("periodic", "11", "100"), ("no_flux", "8", "4")] {
+        let path = dir.0.join(format!("{case}.phys"));
+        let source = fs::read_to_string(example("gpu_heat.phys"))
+            .unwrap()
+            .replace("periodic", case);
+        let source = if case == "no_flux" {
+            source
+                .replace("Volume3D", "Volume2D")
+                .replace("(0..1, 0..1, 0..1)", "(0..1, 0..1)")
+                .replace("x[2]", "x[1]")
+        } else {
+            source
+        };
+        fs::write(&path, source).unwrap();
+        let image = |backend: &str| dir.0.join(format!("{case}-{backend}.vti"));
+        let series = |backend: &str| dir.0.join(format!("{case}-{backend}"));
+        let run_case = |backend: &str| {
+            invoke(
+                "run",
+                &path,
+                &[
+                    "--backend",
+                    backend,
+                    "--json",
+                    "--grid",
+                    grid,
+                    "--steps",
+                    steps,
+                    "--vti",
+                    image(backend).to_str().unwrap(),
+                    "--pvd",
+                    series(backend).to_str().unwrap(),
+                    "--pvd-every",
+                    "2",
+                ],
+            )
+        };
+        let gpu = run_case("gpu");
+        if gpu.status.code() == Some(3) {
+            assert!(
+                String::from_utf8_lossy(&gpu.stderr).contains("no usable GPU adapter"),
+                "{:?}",
+                gpu.stderr
+            );
+            return;
+        }
+        let report = success(gpu);
+        assert!(report.contains("\"backend\": \"gpu ("), "{report}");
+        success(run_case("cpu"));
+        let compare = |gpu: &Path, cpu: &Path| {
+            let g = read_vti(gpu).unwrap();
+            let c = read_vti(cpu).unwrap();
+            assert_eq!(g.extent, c.extent);
+            for (i, (&x, &y)) in g.values.iter().zip(&c.values).enumerate() {
+                assert!((x - y).abs() < 1e-8, "{case} cell {i} {x} vs {y}");
+            }
+        };
+        compare(&image("gpu"), &image("cpu"));
+        let g = Pvd::read(series("gpu").join("series.pvd")).unwrap();
+        let c = Pvd::read(series("cpu").join("series.pvd")).unwrap();
+        assert_eq!(g.frames().len(), c.frames().len());
+        assert!(!g.frames().is_empty());
+        for (a, b) in g.frames().iter().zip(c.frames()) {
+            assert!((a.time - b.time).abs() < 1e-14);
+            compare(&series("gpu").join(&a.file), &series("cpu").join(&b.file));
+        }
     }
 }

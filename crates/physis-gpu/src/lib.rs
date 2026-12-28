@@ -80,10 +80,14 @@
 //! device and `DsTransportSolver3D::new_coupled_with_velocity` binds those
 //! buffers directly, removing the per-step velocity readback and upload.
 
+mod acoustics;
+pub use acoustics::WaveStepper;
 mod amr2d;
 mod amr3d;
 mod audit;
 mod device;
+mod diffusion;
+pub use diffusion::DiffusionStepper;
 mod ds_stencil;
 mod em;
 pub mod float_float;

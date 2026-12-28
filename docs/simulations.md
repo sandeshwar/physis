@@ -1,10 +1,52 @@
-# Eight experiments with Physis
+# Simulation experiments with Physis
 
 Use `physis simulate` to try an experiment directly, or save a setup in a
 `.phys` file and use `physis run`. Both use the same models. The
 [Rust API](../crates/physis-sim/src) also accepts custom particle positions,
-initial fields, optical scenes and voltage sources. The wave experiment
-supports both CPU and GPU. The other seven run on the CPU.
+initial fields, optical scenes and voltage sources. The wave and acoustics
+experiments support CPU and GPU execution. The other experiments run on the CPU.
+
+## Edit and replay collisions
+
+```sh
+cargo build --release -p physis-cli
+python3 examples/simulation/studio.py
+```
+
+Open the printed loopback address on the same computer. Add spheres or
+axis-aligned cubes, change their positions, speeds and masses, and click
+**Simulate**. Drag the view to orbit, scroll to zoom, or scrub the timeline.
+The editor draws 181 positions per object from the release solver. The
+orthographic view sorts objects by centre depth, so very close bodies can
+overlap visually. Use a second view to check the contact.
+
+**Save .phys** exports a reusable input. For a portable editor with one
+embedded replay, run `python3 examples/simulation/studio.py --offline studio.html`.
+After editing offline, save the scene, run
+`physis run scene.phys --csv motion.csv` and load the matching CSV.
+The local Python server only accepts numeric settings for these two
+shapes. Use a module for meshes and links.
+
+## Couple heat and electricity
+
+```sh
+physis run examples/simulation/electrothermal.phys --csv conductor.csv
+physis run examples/simulation/layers.phys --csv exchange.csv
+```
+
+The [conductor](../examples/simulation/electrothermal.phys) is a 1 cm cube.
+One volt drives a current. The current heats the material, increasing its
+resistance, so the current falls. The solid is thermally insulated. Compare
+electrical heat supplied with the change in thermal energy. The CSV includes
+temperature, potential and local heat production. The model assumes a
+linear resistivity law and instantaneous electrical equilibration. It omits
+contact resistance and phase change. A spatially uniform conductor at a
+uniform temperature uses the analytic solution.
+
+The [layers experiment](equations.md#exchanging-heat-between-two-modules)
+runs two separate equation files and exchanges heat across matching cells.
+Try doubling the heat capacity on one side and observe which side changes
+temperature more slowly.
 
 ## See the results
 
@@ -14,12 +56,16 @@ standard library. Allow 250 MB of temporary space. The extended gallery
 adds three views from the checked example files. Omit `--extended` for
 the original eight views. Add `--gpu-wave` to require GPU wave propagation.
 Use `--realism` on its own for a three-scene player with rotating
-crosses, rain over warm ground and reacting gas.
+crosses, rain over warm ground and reacting gas. Use `--fields` on its
+own to explore thermal exchange, current heating, snow, sound and diffraction.
+The 3D fields show a slice just above the middle of each cube. The maps use
+the nearest recorded time and smooth the display between cell centres.
 Open the resulting HTML file locally. Choose an experiment and press Play,
 or drag the slider to inspect a specific time or position.
 
 ```sh
 cargo build --locked --release -p physis-cli
+python3 examples/simulation/gallery.py --fields --output physis-fields.html
 python3 examples/simulation/gallery.py --extended --output physis-gallery.html
 python3 examples/simulation/gallery.py --realism --output physis-realism.html
 ```
@@ -81,13 +127,33 @@ mesh settings to specify multiple bodies.
 | [wave.phys](../examples/simulation/wave.phys) | Set `index` to 1.5 to slow light in a dielectric. |
 | [optics.phys](../examples/simulation/optics.phys) | Change the direction of the incoming ray. |
 
-A command-line `--grid` overrides a model's grid where applicable. Only
-the wave accepts `--steps`. For other time-dependent models `duration` is
+A command-line `--grid` overrides a model's grid where applicable. Both
+`wave` and `acoustics` accept `--steps`. For other time-dependent models `duration` is
 the requested physical time and `frames` is the number of output intervals.
 Each interval may contain several solver steps. Gas samples advance private
 copies between solver steps, so changing `frames` leaves the final gas
 state unchanged. For the other time-dependent experiments, reducing the
 interval can change numerical error. Check convergence for the quantity of interest.
+
+## Sound and diffraction
+
+```sh
+physis run examples/simulation/sound.phys --backend cpu --csv pressure.csv
+physis run examples/simulation/diffraction.phys --backend gpu --csv light.csv
+```
+
+The sound example sends a pressure pulse through two openings in a rigid
+screen in a 1 m cube. The optical example models a single electric-field
+component in a 2D vacuum with a conducting screen. Both solve the linear
+wave equation on a uniform grid with a constant speed and reflecting outer
+walls. Late arrivals include echoes. The optical output is signed field
+amplitude in V/m. Intensity involves a time average of its square.
+This approximation omits polarization changes and dispersive media.
+
+Use `stride` to control CSV size. Samples include the initial and last
+steps. Blocked cells have `active=0`. In Rust, use
+[Wave](../crates/physis-sim/src/acoustics.rs) to specify a custom obstacle
+mask. With `physis simulate acoustics --clear` you can remove the screen.
 
 ## Import a 3D object
 
@@ -135,9 +201,13 @@ defaults to fixed. Set `--mesh-mass` in kg for a moving mesh, then
 setting, either omit it or give one value per `--mesh` in input order.
 The [two-prism example](../examples/simulation/collide.phys) shows this.
 
-Spheres and planes can hit open or closed meshes. To allow rotation,
-place the mesh's centre of mass at its file origin and supply a positive
-isotropic `--mesh-inertia` in kg m². Specify `--mesh-spin` in rad/s and
+Spheres and planes can hit open or closed meshes. For a uniform solid
+bounded by a single closed, consistently wound shell, `--auto-inertia`
+computes its centre of mass and inertia from the triangles. This keeps the
+original placement unless `--mesh-position` sets a new centre. For manual
+rotation parameters, place the centre of mass at the file origin. Supply
+either isotropic `--mesh-inertia` or six `--mesh-tensor` entries in kg m²
+in xx, yy, zz, xy, xz, yz order. Use signed off-diagonal matrix entries. Specify `--mesh-spin` in rad/s and
 `--mesh-orientation` as a unit quaternion in w, x, y, z order. The default
 orientation is `1,0,0,0`. The CSV adds these four components for scenes
 with rotation or a nonidentity starting orientation.
@@ -157,8 +227,19 @@ Each [cross](../examples/simulation/cross.obj) consists of seven equal
 0.4 m cubes. Symmetry makes its rotational inertia the same about any
 axis through its centre. For mass 2.1 kg, adding the cubes' own inertia
 and the contribution from their offsets gives
-`2.1 × 0.4² × (1/6 + 4/7) = 0.248 kg m²`. A long, thin object would need
-a full inertia tensor for accurate rotation about different axes.
+`2.1 × 0.4² × (1/6 + 4/7) = 0.248 kg m²`. Compare a tumbling bar with
+[computed](../examples/simulation/uniform_bar.phys) and
+[manual](../examples/simulation/tumble.phys) moments of inertia. The
+rotation changes even during free flight.
+
+The [bridge](../examples/simulation/bridge.phys) connects a hanging sphere
+to two fixed spheres with massless rods. The falling load breaks both.
+Each `link` contains two zero-based body IDs, the initial centre distance
+in metres and a break impulse in N s. Zero means unbreakable. IDs follow
+spheres, boxes, optional floor and meshes in that order. Planes cannot
+be endpoints. Under a sustained load the impulse depends on the duration
+of an internal step. This models a joint breaking under impact. It does
+not split the mesh itself.
 
 ## Splash, gas and weather
 
@@ -175,7 +256,9 @@ physis run examples/simulation/cloud.phys --csv cloud.csv
 
 - **Splash.** A blob hits a shallow pool in a closed tank. Each of 2,099
   particles carries 0.125 kg. The particle solver models pressure, viscosity,
-  gravity and wall contact. It omits air drag, wetting and surface tension.
+  gravity and wall contact. [Droplets](../examples/simulation/droplets.phys)
+  adds approximate surface tension in N/m, a contact angle in radians
+  and drag against still air with density in kg/m³.
   Individual particles in the spray cannot predict droplet size.
 - **Blast.** A high-pressure sphere expands in a 1 m sealed cube. The
   finite-volume Euler solver tracks density, momentum and total energy.
@@ -184,7 +267,9 @@ physis run examples/simulation/cloud.phys --csv cloud.csv
   transports unburned mass and converts a finite chemical energy reserve
   to heat. Energy accounting includes that reserve. The CSV adds unburned
   density in kg/m³. This illustrative one-step model omits detailed fuel
-  chemistry, heat conduction and fragments. The first-order solution
+  chemistry and fragments. [Cooling](../examples/simulation/cooling.phys)
+  adds gas conduction and optically thin radiation to an environment at
+  fixed temperature. The model tracks the net energy radiated separately. The first-order solution
   spreads a sharp shock over several cells. Use `Gas::from_fn` to set
   other initial states and `Gas::with_combustion` to specify the reaction.
 - **Weather.** Watch warm air lift smoke, cool, form cloud and produce rain.
@@ -195,8 +280,12 @@ physis run examples/simulation/cloud.phys --csv cloud.csv
   sets the evaporation time in seconds, with zero disabling evaporation.
   The moisture budget includes water reaching the ground, reported in
   kg per metre of depth for the slice and kg for the volume. Use `--dry`
-  to isolate smoke and heat. The model assumes shallow warm air and omits
-  ice, terrain, radiation and regional forcing. It cannot forecast weather.
+  to isolate smoke and heat. [Snow](../examples/simulation/snow.phys)
+  activates cloud ice, falling snow, freezing, melting and sublimation.
+  Direct vertical sunlight warms cloud and surface air. Albedo sets
+  the fraction reflected by the ground. This shallow model omits terrain,
+  detailed ice growth, multiple scattering and regional forcing.
+  It cannot forecast weather.
 
 ### Reacting gas
 

@@ -8,7 +8,13 @@ use super::{FinalField, FrameSink, Outcome, json_number, json_string};
 use crate::lower::EquationConfig;
 
 #[derive(Debug)]
-pub(crate) struct Summary {
+pub(crate) struct Report {
+    integrator: physis_equations::Integrator,
+    fields: Vec<Summary>,
+}
+
+#[derive(Debug)]
+struct Summary {
     min: f64,
     max: f64,
     mean: f64,
@@ -16,7 +22,7 @@ pub(crate) struct Summary {
     integral: f64,
 }
 
-fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
+pub(crate) fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
     let g = config.program.grid();
     let name = config.program.fields()[config.output].name.clone();
     let [nx, ny, nz] = g.shape;
@@ -51,6 +57,14 @@ pub(super) fn execute(
         }
         Ok(())
     })?;
+    summarize(config, result, "cpu".into())
+}
+
+pub(crate) fn summarize(
+    config: &EquationConfig,
+    result: physis_equations::Solution,
+    backend: String,
+) -> Result<Outcome, String> {
     let volume = config.program.grid().spacing.iter().product::<f64>();
     let mut summaries = Vec::new();
     for (values, &initial_integral) in result.values.iter().zip(&result.initial_integrals) {
@@ -78,7 +92,7 @@ pub(super) fn execute(
         });
     }
     Ok(Outcome {
-        backend: "cpu".into(),
+        backend,
         steps: result.steps,
         simulated_seconds: result.time,
         max_courant: result.max_courant,
@@ -94,7 +108,10 @@ pub(super) fn execute(
         mpm: None,
         population: None,
         surrogate: None,
-        equations: Some(summaries),
+        equations: Some(Report {
+            integrator: result.integrator,
+            fields: summaries,
+        }),
         field: Some(frame(config, &result.values[config.output])?),
     })
 }
@@ -106,7 +123,8 @@ pub(super) fn report(
 ) -> fmt::Result {
     let p = &config.program;
     let g = p.grid();
-    writeln!(f, "solver: compiled finite volume (SSP-RK2)")?;
+    let report = outcome.equations.as_ref().expect("equation results");
+    writeln!(f, "solver: compiled finite volume ({})", report.integrator)?;
     writeln!(f, "backend: {}", outcome.backend)?;
     writeln!(
         f,
@@ -120,11 +138,7 @@ pub(super) fn report(
     writeln!(f, "steps: {}", outcome.steps)?;
     writeln!(f, "simulated seconds: {}", outcome.simulated_seconds)?;
     writeln!(f, "max CFL: {}", outcome.max_courant)?;
-    for (field, summary) in p
-        .fields()
-        .iter()
-        .zip(outcome.equations.as_ref().expect("equation results"))
-    {
+    for (field, summary) in p.fields().iter().zip(&report.fields) {
         writeln!(
             f,
             "{} (SI): min {}, mean {}, max {}, integral {} -> {}",
@@ -142,7 +156,13 @@ pub(super) fn report(
 pub(super) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome) {
     let p = &config.program;
     let g = p.grid();
-    out.push_str("  \"solver\": \"compiled finite volume (SSP-RK2)\",\n");
+    let report = outcome.equations.as_ref().expect("equation results");
+    writeln!(
+        out,
+        "  \"solver\": \"compiled finite volume ({})\",",
+        report.integrator
+    )
+    .unwrap();
     let boundary = if g.periodic { "periodic" } else { "no_flux" };
     writeln!(out, "  \"boundary\": \"{boundary}\",").unwrap();
     writeln!(
@@ -165,12 +185,7 @@ pub(super) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome)
         .unwrap();
     }
     out.push_str("},\n  \"fields\": {");
-    for (i, (field, s)) in p
-        .fields()
-        .iter()
-        .zip(outcome.equations.as_ref().expect("equation results"))
-        .enumerate()
-    {
+    for (i, (field, s)) in p.fields().iter().zip(&report.fields).enumerate() {
         if i > 0 {
             out.push(',');
         }

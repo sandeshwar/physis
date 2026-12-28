@@ -14,9 +14,13 @@ use physis_syntax::{
     },
 };
 
-use crate::{DiffusionScheme, Error, Field, Grid, Program, expr::Context, normalize::normalize};
+use crate::{
+    DiffusionScheme, Error, Field, Grid, Program,
+    expr::Context,
+    normalize::{derivative_targets, normalize},
+};
 
-/// Check and compile a module for the Cartesian scalar equation solver.
+/// Check and compile scalar and vector laws for the Cartesian equation solver.
 ///
 /// A grid override sets the number of cells along each axis. Without one,
 /// the coarsest declared spacing is used, or 64² / 16³ for a plain box.
@@ -108,11 +112,34 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     let domain = domain.ok_or_else(|| Error::new(span, "missing equation domain"))?;
     let solve = solve.ok_or_else(|| Error::new(span, "missing solve block"))?;
     let grid = grid(domain, cells)?;
-    let names: Vec<_> = declarations
-        .iter()
-        .filter(|f| f.ty.name == "Scalar")
-        .map(|f| f.name.clone())
-        .collect();
+    // Preserve the established behavior of prescribed vector velocities,
+    // including dependence on coordinates, time and evolving scalar fields.
+    // Only vectors that occur inside a time derivative need state slots.
+    let mut targets = HashSet::new();
+    if declarations.iter().any(|f| f.ty.name == "Vector") {
+        let scalars = declarations
+            .iter()
+            .filter(|f| f.ty.name == "Scalar")
+            .map(|f| f.name.as_str())
+            .collect();
+        for &law in &laws {
+            let ctx = Context::new(items, grid.dim, &[], Some(law));
+            for stmt in &law.body {
+                if let Stmt::Equation { lhs, rhs, .. } = stmt {
+                    derivative_targets(&ctx.expand(lhs)?, &scalars, &mut targets);
+                    derivative_targets(&ctx.expand(rhs)?, &scalars, &mut targets);
+                }
+            }
+        }
+    }
+    let mut names = Vec::new();
+    for f in &declarations {
+        if f.ty.name == "Scalar" {
+            names.push(f.name.clone());
+        } else if f.ty.name == "Vector" && targets.contains(&f.name) {
+            names.extend((0..grid.dim).map(|i| format!("{}[{i}]", f.name)));
+        }
+    }
     // The solver materializes multiple stage arrays and a local coupling
     // matrix. Bound the dense working set before allocating any cell data.
     if names.len() > 256
@@ -146,37 +173,39 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                 "x and t are reserved for position and time",
             ));
         }
-        match (f.ty.name.as_str(), f.ty.marker.as_deref()) {
-            ("Scalar", Some("Cell")) => {
-                let initial = global.initial(f)?;
-                if initial.contains_field() {
-                    return Err(Error::new(
-                        f.span,
-                        "initial conditions may use coordinates but cannot read other fields",
-                    ));
-                }
-                fields.push(Field {
-                    name: f.name.clone(),
-                    unit: f
-                        .ty
-                        .unit
-                        .as_ref()
-                        .map_or_else(|| "1".to_owned(), |u| u.text.clone()),
-                    initial,
-                });
-            }
+        let values = match (f.ty.name.as_str(), f.ty.marker.as_deref()) {
+            ("Scalar", Some("Cell")) => vec![global.initial(f)?],
+            ("Vector", Some("Edge")) if targets.contains(&f.name) => global.initial_vector(f)?,
             ("Vector", Some("Edge")) => {
                 global.vector(&Expr::new(ExprKind::Ident(f.name.clone()), f.span))?;
+                continue;
             }
             _ => {
                 return Err(Error::new(
                     f.span,
                     format!(
-                        "unsupported field '{}': use Scalar at Cell or a prescribed vector",
+                        "unsupported field '{}': use Scalar at Cell or Vector at Edge",
                         f.name
                     ),
                 ));
             }
+        };
+        for initial in values {
+            if initial.contains_field() {
+                return Err(Error::new(
+                    f.span,
+                    "initial conditions may use coordinates but cannot read other fields",
+                ));
+            }
+            fields.push(Field {
+                name: names[fields.len()].clone(),
+                unit: f
+                    .ty
+                    .unit
+                    .as_ref()
+                    .map_or_else(|| "1".to_owned(), |u| u.text.clone()),
+                initial,
+            });
         }
     }
     let mut equations = Vec::new();
@@ -209,16 +238,19 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                     "assignments are not evolution equations",
                 ));
             };
-            let eq = normalize(&ctx, &names, &ctx.expand(lhs)?, &ctx.expand(rhs)?, *span).map_err(
-                |error| Error::new(error.span, format!("{}: {}", law.name, error.message)),
-            )?;
-            if !evolved.insert(eq.field) {
-                return Err(Error::new(
-                    *span,
-                    format!("multiple evolution equations for '{}'", names[eq.field]),
-                ));
+            let components =
+                normalize(&ctx, &ctx.expand(lhs)?, &ctx.expand(rhs)?, *span).map_err(|error| {
+                    Error::new(error.span, format!("{}: {}", law.name, error.message))
+                })?;
+            for eq in components {
+                if !evolved.insert(eq.field) {
+                    return Err(Error::new(
+                        *span,
+                        format!("multiple evolution equations for '{}'", names[eq.field]),
+                    ));
+                }
+                equations.push(eq);
             }
-            equations.push(eq);
         }
         if equations.len() == start {
             return Err(Error::new(
@@ -230,8 +262,16 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     if equations.is_empty() {
         return Err(Error::new(
             solve.span,
-            "expected a law with a first-order scalar time derivative",
+            "expected a law with a first-order time derivative",
         ));
+    }
+    for (id, name) in names.iter().enumerate() {
+        if name.contains('[') && !evolved.contains(&id) {
+            return Err(Error::new(
+                solve.span,
+                format!("missing evolution equation for vector component '{name}'"),
+            ));
+        }
     }
     let mut program = Program {
         grid,
@@ -242,6 +282,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         max_dt: None,
         fixed_dt: false,
         diffusion_scheme: DiffusionScheme::default(),
+        integrator: crate::Integrator::default(),
     };
     settings(solve, &mut program)?;
     Ok(program)
@@ -390,6 +431,19 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
         unique(&mut seen, name, value.span)?;
         match name.as_str() {
             "max_dt" => program.max_dt = Some(positive(value, "s", None)?),
+            "integrator" => {
+                program.integrator = match &value.kind {
+                    ExprKind::Ident(id) if id == "explicit" => crate::Integrator::Explicit,
+                    ExprKind::Ident(id) if id == "imex" => crate::Integrator::Imex,
+                    ExprKind::Ident(id) if id == "auto" => crate::Integrator::Auto,
+                    _ => {
+                        return Err(Error::new(
+                            value.span,
+                            "expected explicit, imex or auto for integrator",
+                        ));
+                    }
+                };
+            }
             "diffusion_scheme" => {
                 program.diffusion_scheme = match &value.kind {
                     ExprKind::Ident(id) if id == "second_order" => DiffusionScheme::SecondOrder,
@@ -442,6 +496,14 @@ fn settings(solve: &Solve, program: &mut Program) -> Result<(), Error> {
                 ));
             }
         }
+    }
+    if program.integrator == crate::Integrator::Imex
+        && program.diffusion_scheme == DiffusionScheme::LimitedFourthOrder
+    {
+        return Err(Error::new(
+            solve.span,
+            "imex requires second_order diffusion",
+        ));
     }
     if program.fixed_dt && seen.contains("max_dt") {
         return Err(Error::new(

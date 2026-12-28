@@ -2,7 +2,7 @@
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
 use super::{
-    Body, Shape, V, add, advance_orientation,
+    Body, DistanceLink, Shape, V, add, advance_orientation,
     convex::{Pair, Pairs},
     cross, dot, norm, rotate, scale, sub, surface, unrotate,
 };
@@ -170,7 +170,10 @@ fn detect(
 #[derive(Clone, Copy)]
 struct Lever {
     arm: V,
+    // Exact for isotropic inertia. For a tensor, an upper bound used
+    // only in the friction iteration and the convergence budget.
     inverse: f64,
+    tensor: Option<super::inertia::Symmetric>,
 }
 impl Lever {
     fn new(body: &Body, other: &Body, normal: V, position: V) -> Self {
@@ -179,10 +182,11 @@ impl Lever {
                 return Self {
                     arm: scale(normal, -radius),
                     inverse: 2.5 * body.inverse_mass() / radius / radius,
+                    tensor: None,
                 };
             }
             if let Shape::Mesh(mesh) = &body.shape
-                && let Some(inertia) = body.mesh_inertia
+                && body.mesh_rotation_enabled()
             {
                 let arm = match other.shape {
                     Shape::Sphere { radius } => {
@@ -191,15 +195,24 @@ impl Lever {
                     Shape::Plane { .. } => lowest(mesh, body, normal),
                     _ => sub(position, body.position),
                 };
+                if let Some(tensor) = &body.mesh_inertia_tensor {
+                    return Self {
+                        arm,
+                        inverse: tensor.inverse_bound(body.orientation, arm),
+                        tensor: Some(tensor.world_inverse(body.orientation)),
+                    };
+                }
                 return Self {
                     arm,
-                    inverse: inertia.recip(),
+                    inverse: body.mesh_inertia.expect("rotation enabled").recip(),
+                    tensor: None,
                 };
             }
         }
         Self {
             arm: [0.; 3],
             inverse: 0.,
+            tensor: None,
         }
     }
 
@@ -209,15 +222,23 @@ impl Lever {
 
     fn inverse_along(self, n: V) -> f64 {
         let rotation = cross(self.arm, n);
-        self.inverse * dot(rotation, rotation)
+        if let Some(tensor) = self.tensor {
+            dot(rotation, tensor.apply(rotation))
+        } else {
+            self.inverse * dot(rotation, rotation)
+        }
     }
 
     fn impulse(self, b: &mut Body, j: V) {
         if b.mass > 0. {
             b.velocity = add(b.velocity, scale(j, b.inverse_mass()));
             if self.inverse > 0. {
-                b.angular_velocity =
-                    add(b.angular_velocity, scale(cross(self.arm, j), self.inverse));
+                let torque = cross(self.arm, j);
+                let spin = match self.tensor {
+                    Some(tensor) => tensor.apply(torque),
+                    None => scale(torque, self.inverse),
+                };
+                b.angular_velocity = add(b.angular_velocity, spin);
             }
         }
     }
@@ -367,12 +388,16 @@ fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contac
     Ok(contacts)
 }
 
-pub(super) fn initial_contacts(bodies: &mut [Body], pairs: &Pairs) -> Result<usize, String> {
+pub(super) fn initial_contacts(
+    bodies: &mut [Body],
+    pairs: &Pairs,
+    links: &mut [DistanceLink],
+) -> Result<usize, String> {
     let contacts = candidates(bodies, [0.; 3], pairs)?;
-    resolve(bodies, contacts)
+    resolve(bodies, contacts, links)
 }
 
-fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) {
+fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) -> Result<(), String> {
     let dv = if b.mass > 0. {
         scale(gravity, h)
     } else {
@@ -380,8 +405,15 @@ fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) {
     };
     result.position = add(b.position, scale(add(b.velocity, scale(dv, 0.5)), h));
     result.velocity = add(b.velocity, dv);
-    result.angular_velocity = b.angular_velocity;
-    result.orientation = advance_orientation(b, h);
+    if let Some(tensor) = &b.mesh_inertia_tensor
+        && b.angular_velocity != [0.; 3]
+    {
+        (result.orientation, result.angular_velocity) = tensor.advance(b, h)?;
+    } else {
+        result.angular_velocity = b.angular_velocity;
+        result.orientation = advance_orientation(b, h);
+    }
+    Ok(())
 }
 
 /// Locate the first newly closing contact within a bounded trial step.
@@ -393,13 +425,19 @@ pub(super) fn advance(
     gravity: V,
     h: f64,
     pairs: &Pairs,
+    links: &mut [DistanceLink],
 ) -> Result<(f64, usize), String> {
-    let predict_all = |out: &mut [Body], t: f64| {
-        for (b, next) in current.iter().zip(out) {
-            predict(b, next, gravity, t);
+    let linked = links.iter().any(|l| !l.broken);
+    let mut predict_all = |out: &mut [Body], t: f64| -> Result<(), String> {
+        for (b, next) in current.iter().zip(out.iter_mut()) {
+            predict(b, next, gravity, t)?;
         }
+        if linked {
+            super::link::flight(links, current, out, t)?;
+        }
+        Ok(())
     };
-    predict_all(predicted, h);
+    predict_all(predicted, h)?;
     let dv = scale(gravity, h);
     let mut contacts = candidates(predicted, dv, pairs)?;
     let mut elapsed = h;
@@ -408,6 +446,16 @@ pub(super) fn advance(
         let mut upper = h;
         let mut lower = 0.;
         let (mut x, mut y) = (a.clone(), b.clone());
+        let mut probe = |t: f64| -> Result<bool, String> {
+            if linked {
+                predict_all(predicted, t)?;
+                Ok(overlap(&predicted[pair.i], &predicted[pair.j], pair.pair)?.depth >= 0.)
+            } else {
+                predict(a, &mut x, gravity, t)?;
+                predict(b, &mut y, gravity, t)?;
+                Ok(overlap(&x, &y, pair.pair)?.depth >= 0.)
+            }
+        };
         if overlap(a, b, pair.pair)?.depth >= 0. {
             if pair.pair.is_none_or(|p| p.solids.is_none()) {
                 continue;
@@ -416,17 +464,13 @@ pub(super) fn advance(
             // just after a rebound. Test for renewed separation so we can
             // bracket that second impact rather than project a deep overlap.
             lower = h * 1e-6;
-            predict(a, &mut x, gravity, lower);
-            predict(b, &mut y, gravity, lower);
-            if overlap(&x, &y, pair.pair)?.depth >= 0. {
+            if probe(lower)? {
                 continue;
             }
         }
         for _ in 0..40 {
             let mid = 0.5 * (upper - lower) + lower;
-            predict(a, &mut x, gravity, mid);
-            predict(b, &mut y, gravity, mid);
-            if overlap(&x, &y, pair.pair)?.depth >= 0. {
+            if probe(mid)? {
                 upper = mid;
             } else {
                 lower = mid;
@@ -438,25 +482,37 @@ pub(super) fn advance(
             elapsed = elapsed.min(upper);
         }
     }
-    if elapsed < h {
-        predict_all(predicted, elapsed);
+    if elapsed < h || (linked && !contacts.is_empty()) {
+        predict_all(predicted, elapsed)?;
         contacts = candidates(predicted, scale(gravity, elapsed), pairs)?;
     }
-    Ok((elapsed, resolve(predicted, contacts)?))
+    Ok((elapsed, resolve(predicted, contacts, links)?))
 }
 
-fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize, String> {
-    if contacts.is_empty() {
+fn resolve(
+    bodies: &mut [Body],
+    mut contacts: Vec<Contact<'_>>,
+    links: &mut [DistanceLink],
+) -> Result<usize, String> {
+    let linked = links.iter().any(|l| !l.broken);
+    if contacts.is_empty() && !linked {
         return Ok(0);
     }
-    let sweeps = (contacts.len() * 12).clamp(16, 128);
+    let sweeps = if linked {
+        256
+    } else {
+        (contacts.len() * 12).clamp(16, 128)
+    };
     // A light rotational mode can converge much more slowly than linear
     // momentum, especially at the two ends of a long supporting edge. Scale
     // the iteration budget by their effective inverse-mass ratio. Most
     // contacts exit early once the velocity corrections are negligible.
     let mut velocity_sweeps = sweeps;
     for c in &contacts {
-        if c.pair.is_some_and(|p| p.solids.is_some()) {
+        if c.pair.is_some_and(|p| p.solids.is_some())
+            || c.first.tensor.is_some()
+            || c.second.tensor.is_some()
+        {
             let inv = bodies[c.i].inverse_mass() + bodies[c.j].inverse_mass();
             let rotation = c.first.inverse * dot(c.first.arm, c.first.arm)
                 + c.second.inverse * dot(c.second.arm, c.second.arm);
@@ -472,12 +528,19 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize,
                 .expect("distinct contacts");
             changed |= contact.solve(a, b)?;
         }
+        for link in links.iter_mut() {
+            changed |= link.velocity(bodies)?;
+        }
         if !changed {
             break;
         }
     }
+    for link in links.iter_mut() {
+        link.finish();
+    }
     // Only positions change here. A bias added to the normal impulse would
     // create kinetic energy when bodies are initially placed in overlap.
+    let mut unconverged = false;
     for _ in 0..sweeps {
         let mut changed = false;
         for contact in contacts.iter().filter(|p| p.leader) {
@@ -493,8 +556,31 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize,
                 changed |= depth > 1e-12;
             }
         }
+        for link in links.iter() {
+            changed |= link.project(bodies)?;
+        }
+        unconverged = changed;
         if !changed {
             break;
+        }
+    }
+    for link in links.iter() {
+        link.check(bodies)?;
+    }
+    // Alternating projections can keep returning a rod to its rest
+    // length while forcing the endpoints through an obstacle. Reject
+    // this incompatible configuration instead of silently accepting it.
+    if linked && unconverged {
+        for c in contacts.iter().filter(|p| p.leader) {
+            let Some(link) = links
+                .iter()
+                .find(|l| !l.broken && (l.bodies.contains(&c.i) || l.bodies.contains(&c.j)))
+            else {
+                continue;
+            };
+            if overlap(&bodies[c.i], &bodies[c.j], c.pair)?.depth > 1e-8 * link.length {
+                return Err("link and contact constraints did not converge; check geometry or reduce the time step".into());
+            }
         }
     }
     for body in bodies {

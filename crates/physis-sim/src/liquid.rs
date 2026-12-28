@@ -8,9 +8,12 @@
 //!
 //! Use SI units, a roughly cubic initial packing and a numerical sound speed at
 //! least ten times the expected flow speed. This is a single-phase model with
-//! no air drag, surface tension or wetting. Spray smaller than the kernel
-//! support is only resolved as ballistic particles. Shock physics and detailed
-//! droplet sizes are outside this model's accuracy.
+//! optional cohesion, wall wetting and drag from quiescent air. Surface
+//! tension is calibrated by the work required to split the reference lattice
+//! across an axis-aligned plane. The contact angle sets the strength of the
+//! wall images via the Young–Dupré work of adhesion. Both are approximations
+//! at the particle scale. Bubbles, shock physics and droplet sizes below
+//! the kernel support are outside this model's accuracy.
 //!
 //! ```
 //! use physis_sim::liquid::{Liquid, LiquidConfig, Particle};
@@ -61,6 +64,12 @@ pub struct LiquidConfig {
     pub gravity: [f64; 3],
     /// Ratio of outgoing to incoming wall-normal speed, from 0 to 1.
     pub wall_restitution: f64,
+    /// Surface tension in N/m. Zero disables cohesion and wetting.
+    pub surface_tension: f64,
+    /// Equilibrium contact angle in radians, 0 to π. Smaller attracts more.
+    pub contact_angle: f64,
+    /// Ambient air density in kg/m³. Zero disables aerodynamic drag.
+    pub air_density: f64,
 }
 
 impl LiquidConfig {
@@ -75,6 +84,9 @@ impl LiquidConfig {
             artificial_viscosity: 0.08,
             gravity: [0.0, 0.0, -9.81],
             wall_restitution: 0.0,
+            surface_tension: 0.0,
+            contact_angle: std::f64::consts::FRAC_PI_2,
+            air_density: 0.0,
         }
     }
 
@@ -91,10 +103,16 @@ impl LiquidConfig {
                 .iter()
                 .any(|&b| !(2.0 * h..=1e12 * h).contains(&b) || !b.is_finite())
             || !self.gravity.iter().all(|x| x.is_finite())
-            || [self.viscosity, self.artificial_viscosity]
-                .iter()
-                .any(|&v| v < 0.0 || !v.is_finite())
+            || [
+                self.viscosity,
+                self.artificial_viscosity,
+                self.surface_tension,
+                self.air_density,
+            ]
+            .iter()
+            .any(|&v| v < 0.0 || !v.is_finite())
             || !(0.0..=1.0).contains(&self.wall_restitution)
+            || !(0.0..=std::f64::consts::PI).contains(&self.contact_angle)
         {
             return Err("invalid liquid configuration, tank dimensions or particle mass".into());
         }
@@ -201,7 +219,7 @@ impl Liquid {
     }
 
     /// Advance by `duration` seconds. Returns the number of acoustic,
-    /// acceleration and viscosity limited substeps. Failure leaves the
+    /// capillary, drag, acceleration and viscosity limited substeps. Failure leaves the
     /// original state intact. Split requests longer than 20,000 substeps.
     pub fn step(&mut self, duration: f64) -> Result<usize, String> {
         let end = self.time + duration;
@@ -275,6 +293,24 @@ fn norm2(v: [f64; 3]) -> f64 {
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
 }
 
+// Compactly supported pair potential -A W(t), t=r²/(2h)².
+// W=(1-t)³(1+9t) has a maximum near one spacing, providing short
+// range repulsion and longer range cohesion. Per unit area, separating
+// two half lattices cuts Σ k W(t) / spacing² bonds (weighted). Equate
+// this work to the energy of two free surfaces, 2σ, to set A.
+fn cut_weight() -> f64 {
+    let mut weight = 0.;
+    for i in -2..=2 {
+        for j in -2..=2 {
+            for k in 1..=2 {
+                let t = (i * i + j * j + k * k) as f64 / (4. * H * H);
+                weight += k as f64 * (1. - t).max(0.).powi(3) * (1. + 9. * t);
+            }
+        }
+    }
+    weight
+}
+
 struct Pair {
     i: usize,
     j: usize,
@@ -285,22 +321,26 @@ struct Pair {
 
 struct Work {
     bins: HashMap<[i64; 3], Vec<usize>>,
+    dense: Vec<Vec<usize>>,
     pairs: Vec<Pair>,
     density: Vec<f64>,
     pressure: Vec<f64>,
     accel: Vec<[f64; 3]>,
     drag: Vec<f64>,
+    cut: f64,
 }
 
 impl Work {
     fn new(n: usize) -> Self {
         Self {
             bins: HashMap::new(),
+            dense: Vec::new(),
             pairs: Vec::new(),
             density: vec![0.0; n],
             pressure: vec![0.0; n],
             accel: vec![[0.0; 3]; n],
             drag: vec![0.0; n],
+            cut: cut_weight(),
         }
     }
 
@@ -309,15 +349,40 @@ impl Work {
         self.density.fill(1.0); // self term at q=0
         self.bins.clear();
         let support = 2.0 * H * cfg.spacing;
+        // For a populated tank direct addressing avoids 27 hash lookups
+        // per particle. Add a one-bin halo and reuse bin storage. Sparse
+        // clouds in large domains keep a map bounded by particle count.
+        let dims = cfg
+            .bounds
+            .map(|b| ((b / support) as usize).saturating_add(3));
+        let count = dims.into_iter().try_fold(1usize, usize::checked_mul);
+        if let Some(n) = count.filter(|&n| n <= particles.len().saturating_mul(4)) {
+            self.dense.resize_with(n, Vec::new);
+            self.dense.iter_mut().for_each(Vec::clear);
+        } else {
+            self.dense.clear();
+        }
+        let index = |[i, j, k]: [i64; 3]| {
+            ((k + 1) as usize * dims[1] + (j + 1) as usize) * dims[0] + (i + 1) as usize
+        };
         for (i, p) in particles.iter().enumerate() {
             let key = p.position.map(|x| (x / support).floor() as i64);
-            self.bins.entry(key).or_default().push(i);
+            if self.dense.is_empty() {
+                self.bins.entry(key).or_default().push(i);
+            } else {
+                self.dense[index(key)].push(i);
+            }
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         let cell = [key[0] + dx, key[1] + dy, key[2] + dz];
-                        let Some(bin) = self.bins.get(&cell) else {
-                            continue;
+                        let bin = if self.dense.is_empty() {
+                            let Some(bin) = self.bins.get(&cell) else {
+                                continue;
+                            };
+                            bin
+                        } else {
+                            &self.dense[index(cell)]
                         };
                         for &j in bin {
                             let x = p.position;
@@ -400,6 +465,25 @@ impl Work {
         }
         self.accel.fill(cfg.gravity);
         self.drag.fill(0.0);
+        let capillary_rate2 = cfg.surface_tension / (cfg.rest_density * cfg.spacing.powi(3));
+        let cohesion = capillary_rate2 / (self.cut * H * H);
+        let affinity = 1. + cfg.contact_angle.cos();
+        if cfg.air_density > 0. {
+            // F = ρ_air Cd A |v|² / 2, Cd=0.47 for a sphere. Use the
+            // projected area of an equal-volume sphere. Scale by kernel
+            // deficit, so interior fluid has no air drag and isolated
+            // particles receive the full force.
+            let radius = cfg.spacing * (3. / (4. * std::f64::consts::PI)).cbrt();
+            let factor = 3. * 0.47 * cfg.air_density / (8. * cfg.rest_density * radius);
+            for (i, p) in particles.iter().enumerate() {
+                let exposed = ((1. - self.density[i]) / (1. - normalization.recip())).clamp(0., 1.);
+                let rate = factor * exposed * norm2(p.velocity).sqrt();
+                self.drag[i] += rate;
+                for d in 0..3 {
+                    self.accel[i][d] -= rate * p.velocity[d];
+                }
+            }
+        }
         for &Pair {
             i,
             j,
@@ -428,7 +512,14 @@ impl Work {
                     0.0
                 };
             let visc = damping / ((r2 + 0.01 * h * h) * 0.5 * (self.density[i] + self.density[j]));
-            let force = coefficient * (self.pressure[i] + self.pressure[j] - visc * relative);
+            let mut force = coefficient * (self.pressure[i] + self.pressure[j] - visc * relative);
+            if cohesion > 0. {
+                // 2 A W'(t) / (m (2h)²) times displacement. Scaling
+                // image bonds by (1 + cos θ) models wall affinity.
+                let t = r2 / (4. * h * h);
+                let weight = if image == 0 { 1. } else { affinity };
+                force += cohesion * weight * (1. - t).powi(2) * (6. - 36. * t);
+            }
             self.drag[i] += coefficient * visc * r2;
             if i != j {
                 self.drag[j] += coefficient * visc * r2;
@@ -441,7 +532,8 @@ impl Work {
                 }
             }
         }
-        let mut dt = 0.2 * h / signal;
+        // Resolve capillary waves even when net force cancels at rest.
+        let mut dt = (0.2 * h / signal).min(0.1 / capillary_rate2.sqrt());
         for (&a, &drag) in self.accel.iter().zip(&self.drag) {
             let magnitude = norm2(a).sqrt();
             if !magnitude.is_finite() || !drag.is_finite() {

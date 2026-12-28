@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Physis · Collision studio</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:2vw;max-width:1500px;background:#0a111e;color:#eff6ff;font:15px/1.45 system-ui}
+header,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:24px}
+strong{letter-spacing:4px;color:#71f3d0}h1{font-size:28px;margin:4px 0 0}h2{font-size:18px;margin:0 0 10px}
+button,input,select,.button{font:inherit;color:inherit;border:1px solid #39526f;background:#14253b;border-radius:7px;padding:8px 12px;min-width:0}
+button,.button,select{cursor:pointer}button:hover,.button:hover{border-color:#6cddf7}button:disabled{opacity:.5;cursor:default}
+#run{background:#75f1cf;color:#07221c;font-weight:700}main{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:18px}
+article,aside{background:#101e31;border:1px solid #243750;padding:16px;border-radius:14px}article{align-self:start}
+canvas{display:block;width:100%;touch-action:none;cursor:grab;border-radius:9px;background:#091424}
+canvas:active{cursor:grabbing}.muted,label,footer{font-size:14px;color:#afc4d9}
+.trio{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:12px 0}
+input[type=number],select{color:white;width:100%;padding:7px;margin-top:4px}#clock{font:15px monospace;color:#71f3d0}
+#seek{flex:1;accent-color:#71f3d0}#status{color:#9ddcfe;min-height:22px}hr{border:0;border-top:1px solid #2c415a;margin:22px 0}footer{margin-top:18px}code{color:#c3f4e2}
+@media(max-width:925px){main{display:flex;flex-direction:column}article,aside{width:100%}}
+</style>
+</head>
+<body>
+<header><div><strong>PHYSIS</strong><h1>Collision studio</h1></div>
+<div class="row"><button id="reset">Reset scene</button><button id="save">Save .phys</button><button id="run">Simulate</button></div></header>
+<main>
+<article>
+<canvas width="1120" height="720" id="view" aria-label="Orbiting 3D view of the experiment"></canvas>
+<p class="row"><button id="play">Play</button><input id="seek" aria-label="Timeline" type="range" min="0" max="180" step="1" value="0"><span id="clock"></span></p>
+<div class="row"><button id="front">Front</button><button id="orbit">Orbit</button><button id="top">Top</button><span class="muted">Drag to orbit · scroll to zoom</span></div>
+<p id="status" role="status"></p>
+<label class="button">Load CSV<input id="csv" hidden type="file" accept=".csv"></label>
+</article>
+<aside>
+<h2>Objects</h2><div class="row"><button id="ball">+ Sphere</button><button id="box">+ Cube</button><button id="remove">Remove</button></div>
+<label>Selected object<select id="list"></select></label>
+<div id="parts"></div>
+<p class="muted">Position in metres, velocity in m/s. Set mass to zero to fix an object in place.</p>
+<hr><h2>Scene</h2>
+<div class="trio" id="scene"></div>
+<p class="muted">The floor is at 0 m. Bounce sets how much impact speed is retained. Each floor square is 0.5 m wide.</p>
+</aside>
+</main>
+<footer>Run locally with <code>python3 examples/simulation/studio.py</code> after building Physis. For offline use, save your scene, run <code>physis run scene.phys --csv motion.csv</code> and load the CSV here. Playback uses Physis samples.</footer>
+<script type="application/json" id="initial">{"duration":2,"bounce":0.8,"gravity":9.81,"bodies":[{"kind":"sphere","data":[-1.2,0,1.55,0.24,1,2.4,0,0.2]},{"kind":"sphere","data":[1.2,0,1.55,0.24,1,-2.4,0,0.2]},{"kind":"box","data":[0,0,0.18,0.18,0,0,0,0]}]}</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),view=$('view'),g=view.getContext('2d');
+const palette=['#6af1d1','#ffb56a','#7caaff','#d797fc','#fb8392'];
+const builtIn=/*SAMPLES*/null;
+let scene,selected,frames=[],index=0,playing=false,epoch=0,stamp=0,yaw=-.42,pitch=.44,zoom=1;
+const offline=/*OFFLINE*/false || location.protocol==='file:';
+const bodies=()=>scene.bodies;
+const ordered=()=>[...bodies()].sort((a,b)=>Number(a.kind==='box')-Number(b.kind==='box'));
+function stop(){playing=false;$('play').textContent='Play';cancelAnimationFrame(stamp)}
+function mark(text){$('status').textContent=text}
+function invalidate(){stop();epoch++;index=0;frames=[];mark('Initial positions · '+(offline?'save and run the scene to replay it':'simulate to update playback'));draw()}
+function number(label,value,edit,low,high){
+  const node=document.createElement('label'),input=document.createElement('input');
+  node.textContent=label;input.type='number';input.min=low;input.max=high;input.step='any';input.value=value;
+  input.onchange=()=>{if(!input.value||!input.checkValidity()){input.value=value;mark('Enter a number between '+low+' and '+high);return}
+    value=Number(input.value);edit(value);invalidate()};
+  node.append(input);return node;
+}
+function controls(){
+  const entries=bodies().map((b,i)=>new Option((i+1)+' · '+b.kind,i));
+  $('list').replaceChildren(...entries);$('list').value=selected;
+  const b=bodies()[selected],form=$('parts');
+  form.replaceChildren();
+  for(const indexes of [[0,1,2],[5,6,7],[3,4]]){
+    const row=document.createElement('div');row.className='trio';
+    for(const i of indexes){
+      const name=['X','Y','Height',b.kind==='box'?'Half size':'Radius','Mass (kg)','Vx','Vy','Vz'][i];
+      row.append(number(name,b.data[i],x=>b.data[i]=x,i===3?.05:i===4?0:i<3?-10:-20,i===3?2:i===4?100:i<3?10:20));
+    }
+    form.append(row);
+  }
+  $('scene').replaceChildren(...[['gravity','g (m/s²)',0,40],['bounce','Bounce',0,1],['duration','Time (s)',.1,10]].map(
+    ([key,name,lo,hi])=>number(name,scene[key],v=>scene[key]=v,lo,hi)));
+  $('remove').disabled=bodies().length===1;
+  draw();
+}
+function draw(){
+  const c=Math.cos(yaw),s=Math.sin(yaw),a=Math.cos(pitch),b=Math.sin(pitch),k=190*zoom;
+  const point=([x,y,z])=>[560+k*(x*c-y*s),360-k*((z-1.05)*a+(x*s+y*c)*b),z*b-(x*s+y*c)*a];
+  function line(vertices,color,fill=false){
+    g.beginPath();for(const v of vertices){const [x,y]=point(v);g.lineTo(x,y)}
+    if(fill){g.fillStyle=color;g.fill()}else{g.strokeStyle=color;g.stroke()}
+  }
+  g.clearRect(0,0,1120,720);g.lineWidth=1.5;
+  for(let j=-12;j<=12;j++){
+    line([[j/2,-6,0],[j/2,6,0]],j?'#203650':'#416b81');
+    line([[-6,j/2,0],[6,j/2,0]],j?'#203650':'#416b81');
+  }
+  const items=ordered().map((o,id)=>{
+    const i=bodies().indexOf(o),pos=frames.length?frames[index][id]:o.data;
+    return {o,i,id,pos,screen:point(pos),color:palette[i%palette.length]};
+  }).sort((a,b)=>a.screen[2]-b.screen[2]);
+  for(const {o,i,id,pos,screen:[x,y],color} of items){
+    const [X,Y,Z]=pos,r=o.data[3];
+    if(frames.length && index)line(frames.slice(Math.max(0,index-48),index+1).map(f=>f[id]),color+'95');
+    if(o.kind==='sphere'){
+      const R=k*r,shade=g.createRadialGradient(x-.35*R,y-.46*R,.04*R,x,y,R);
+      shade.addColorStop(0,'#faffff');shade.addColorStop(.29,color);shade.addColorStop(1,'#173355');
+      g.beginPath();g.arc(x,y,R,0,Math.PI*2);g.fillStyle=shade;g.fill();
+      if(selected===i){g.strokeStyle='white';g.stroke()}
+    }else{
+      const pts=Array.from({length:8},(_,m)=>[X+r*(m&1?1:-1),Y+r*(m&2?1:-1),Z+r*(m&4?1:-1)]);
+      const faces=[[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]];
+      const depth=ids=>ids.reduce((sum,q)=>sum+point(pts[q])[2],0);
+      for(const face of faces.sort((a,b)=>depth(a)-depth(b))){
+        const verts=face.map(q=>pts[q]);line(verts,color,true);
+        line(verts,face[0]===4?'#ffffff26':face[0]===face[1]-1?'#00163150':'#00163080',true);
+        line([...verts,verts[0]],i===selected?'white':'#83b9dc');
+      }
+    }
+    g.fillStyle=color;g.font='600 22px system-ui';g.fillText(String(i+1),x-6,y-k*r-16);
+  }
+  $('play').disabled=!frames.length;$('seek').disabled=!frames.length;$('seek').value=index;
+  $('clock').textContent=(scene.duration*index/180).toFixed(3)+' s';
+}
+function readCSV(csv){
+  const lines=csv.trim().split(/\r?\n/),n=bodies().length+1;
+  if(!lines.shift().startsWith('time_s,id,x_m,y_m,z_m,')||lines.length!==181*n)throw Error('Use the collision CSV from this scene.');
+  const rows=lines.map((line,i)=>{
+    const [time,id,x,y,z]=line.split(',').map(Number);
+    if(![time,x,y,z].every(Number.isFinite)||id!==i%n||Math.abs(time-Math.floor(i/n)*scene.duration/180)>1e-8)throw Error('CSV times or object IDs differ from this scene.');
+    return [x,y,z];
+  });
+  for(const [i,o] of ordered().entries()){
+    if(rows[i].some((x,j)=>Math.abs(x-o.data[j])>1e-8))throw Error('Initial positions differ from this scene.');
+  }
+  stop();frames=Array.from({length:181},(_,i)=>rows.slice(i*n,i*n+n-1));index=0;
+  mark('181 frames from Physis · '+bodies().length+' objects');draw();
+}
+function reset(){
+  scene=JSON.parse($('initial').textContent);selected=0;invalidate();controls();
+  if(builtIn)readCSV(builtIn);
+}
+function source(){
+  const entries=ordered().map(({kind,data})=>{
+    const [x,y,z,r,m,u,v,w]=data;
+    return kind+': ('+[x,y,z,...(kind==='box'?[r,r,r]:[r])].map(q=>q+'<m>').concat(m+'<kg>',[u,v,w].map(q=>q+'<m/s>')).join(', ')+')';
+  });
+  entries.push('floor: 0<m>','gravity: '+scene.gravity+'<m/s²>','restitution: '+scene.bounce,'duration: '+scene.duration+'<s>','frames: 180');
+  return 'experiment collide {\n    '+entries.join(',\n    ')+'\n}\n';
+}
+$('save').onclick=()=>{
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([source()],{type:'text/plain'}));a.download='scene.phys';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+$('run').disabled=offline;
+$('run').onclick=async()=>{
+  const ticket=epoch;stop();$('run').disabled=true;mark('Running Physis…');
+  try{
+    const r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(scene)});
+    const body=await r.text();if(ticket!==epoch)return;if(!r.ok)throw Error(body);readCSV(body);
+  }catch(e){if(ticket===epoch)mark(e.message)}finally{$('run').disabled=false}
+};
+$('csv').onchange=async e=>{try{const f=e.target.files[0];if(f){if(f.size>4000000)throw Error('File too large');readCSV(await f.text())}}catch(e){mark(e.message)}e.target.value=''};
+$('list').onchange=e=>{selected=Number(e.target.value);controls()};
+function add(kind){
+  if(bodies().length>=24)return mark('Maximum 24 objects');
+  bodies().push({kind,data:[0,0,1.6,.2,1,0,0,0]});selected=bodies().length-1;invalidate();controls();
+}
+$('ball').onclick=()=>add('sphere');$('box').onclick=()=>add('box');
+$('remove').onclick=()=>{bodies().splice(selected,1);selected=0;invalidate();controls()};
+$('reset').onclick=reset;
+$('seek').oninput=e=>{stop();index=Number(e.target.value);draw()};
+$('play').onclick=()=>{
+  if(playing)return stop();
+  playing=true;$('play').textContent='Pause';if(index===180)index=0;
+  const start=performance.now()-index*scene.duration*1000/180;
+  function tick(now){index=Math.min(180,Math.max(0,Math.floor((now-start)*180/(scene.duration*1000))));draw();if(index<180)stamp=requestAnimationFrame(tick);else stop()}
+  stamp=requestAnimationFrame(tick);
+};
+for(const [key,h,v] of [['front',0,0],['orbit',-.42,.44],['top',0,Math.PI/2]]){
+  $(key).onclick=()=>{yaw=h;pitch=v;zoom=1;draw()};
+}
+view.onpointerdown=e=>view.setPointerCapture(e.pointerId);
+view.onpointermove=e=>{if(view.hasPointerCapture(e.pointerId)){yaw+=e.movementX*.008;pitch=Math.min(Math.PI/2,Math.max(0,pitch+e.movementY*.008));draw()}};
+view.onwheel=e=>{e.preventDefault();zoom=Math.max(.2,Math.min(3,zoom*Math.exp(-e.deltaY*.001)));draw()};
+reset();
+</script></body></html>

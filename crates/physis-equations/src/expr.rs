@@ -76,6 +76,32 @@ impl<'a> Context<'a> {
         self.pointwise(&expr)?.scalar(expr.span)?.fold(expr.span)
     }
 
+    pub(crate) fn initial_vector(&self, field: &Field) -> Result<Vec<Scalar>, Error> {
+        let init = initializer(field)?;
+        let mut expanded = self.expand_with(init, true)?;
+        inherit_vector_units(&mut expanded, init, field);
+        let Value::Vector(values) = self.pointwise(&expanded)? else {
+            return Err(Error::new(init.span, "expected a vector initial value"));
+        };
+        values.into_iter().map(|v| v.fold(init.span)).collect()
+    }
+
+    /// Project vector balances at compile time so that all component fields
+    /// read the same stage state and use the existing scalar kernels.
+    pub(crate) fn component(&self, expr: &Expr, axis: Option<usize>) -> Result<Scalar, Error> {
+        match axis {
+            Some(i) => Ok(self.vector(expr)?[i].clone()),
+            None => self.scalar(expr),
+        }
+    }
+
+    pub(crate) fn width(&self, expr: &Expr) -> Result<usize, Error> {
+        Ok(match self.pointwise(&self.expand_with(expr, true)?)? {
+            Value::Scalar(_) => 1,
+            Value::Vector(v) => v.len(),
+        })
+    }
+
     pub(crate) fn scalar(&self, expr: &Expr) -> Result<Scalar, Error> {
         let expr = self.expand_with(expr, true)?;
         self.pointwise(&expr)?.scalar(expr.span)?.fold(expr.span)
@@ -130,6 +156,14 @@ fn inherit_unit(expanded: &mut Expr, original: &Expr, field: &Field) {
             value: Box::new(expanded.clone()),
             unit: unit.clone(),
         };
+    }
+}
+
+fn inherit_vector_units(expanded: &mut Expr, init: &Expr, field: &Field) {
+    if let (E::Tuple(values), E::Tuple(originals)) = (&mut expanded.kind, &init.kind) {
+        for (value, original) in values.iter_mut().zip(originals) {
+            inherit_unit(value, original, field);
+        }
     }
 }
 
@@ -276,13 +310,18 @@ impl Expansion<'_, '_> {
                 _ => None,
             })
         {
+            // A vector with an evolution law is stored componentwise. Only
+            // prescribed velocities should re-evaluate their initializer.
+            let component = |i| format!("{name}[{i}]");
+            if self.context.fields.contains(&component(0)) {
+                let slots = (0..self.context.dim)
+                    .map(|i| Expr::new(E::Ident(component(i)), expr.span))
+                    .collect();
+                return Ok(Expr::new(E::Tuple(slots), expr.span));
+            }
             let init = initializer(field)?;
             let mut expanded = self.node(init, &Scope::Module, next)?;
-            if let (E::Tuple(values), E::Tuple(originals)) = (&mut expanded.kind, &init.kind) {
-                for (value, original) in values.iter_mut().zip(originals) {
-                    inherit_unit(value, original, field);
-                }
-            }
+            inherit_vector_units(&mut expanded, init, field);
             return Ok(expanded);
         }
         Ok(expr.clone())
@@ -538,6 +577,19 @@ impl Lower<'_> {
                 .fold(Scalar::Const(0.), |acc, p| {
                     Scalar::Add(Box::new(acc), Box::new(p))
                 }))),
+            (BinOp::Cross, V(x), V(y)) if self.dim == 3 => {
+                // Each input occurs in two distinct output components.
+                self.charge(before - self.remaining, span)?;
+                let product = |j: usize, k: usize| {
+                    Scalar::Mul(Box::new(x[j].clone()), Box::new(y[k].clone()))
+                };
+                Ok(V((0..3)
+                    .map(|i| {
+                        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                        Scalar::Sub(Box::new(product(j, k)), Box::new(product(k, j)))
+                    })
+                    .collect()))
+            }
             (BinOp::Pow, S(x), S(y)) => {
                 let power = y.constant(rhs.span)?;
                 if power == 0.5 {

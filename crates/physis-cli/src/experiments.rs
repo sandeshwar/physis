@@ -8,15 +8,18 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
+mod electrothermal;
+mod exchange;
 mod fields;
 mod mechanics;
+mod waves;
 
 #[derive(Debug, Args)]
 pub(super) struct Simulation {
     /// Save numerical samples to a new CSV file, including the initial state
     #[arg(long, global = true)]
     csv: Option<PathBuf>,
-    /// Computation backend. Only the electromagnetic wave supports GPU execution
+    /// Computation backend. Wave and acoustics support GPU execution
     #[arg(long, global = true, value_enum, default_value_t = BackendRequest::Cpu)]
     backend: BackendRequest,
     #[command(subcommand)]
@@ -27,8 +30,14 @@ pub(super) struct Simulation {
 enum Model {
     /// Model buoyant smoke, clouds and rain in a 2D slice or 3D volume
     Weather(fields::Weather),
+    /// Exchange heat between two compiled field programs
+    Exchange(exchange::Options),
+    /// Couple resistive heating and temperature-dependent electrical conduction
+    Electrothermal(electrothermal::Options),
     /// Solve the voltage and static electric field between plates
     Plates(fields::Plates),
+    /// Propagate sound or a scalar light pulse through two slits
+    Acoustics(waves::Waves),
     /// Propagate a pulse of electric and magnetic fields
     Wave(fields::Wave),
     /// Trace a light ray through glass or off a mirror
@@ -70,6 +79,15 @@ struct Blast {
     /// Initial oxidizer mass fraction (default 0.4 in finite-rate mode)
     #[arg(long, requires = "finite_rate")]
     oxidizer: Option<f64>,
+    /// Gas thermal conductivity in W/(m K)
+    #[arg(long, default_value_t = 0.)]
+    conductivity: f64,
+    /// Grey absorption coefficient in 1/m
+    #[arg(long, default_value_t = 0.)]
+    absorption: f64,
+    /// Surrounding temperature for radiative exchange in K
+    #[arg(long, default_value_t = 290.)]
+    background: f64,
 }
 
 /// Stream samples without keeping a potentially large grid history in memory.
@@ -184,7 +202,7 @@ impl Simulation {
     }
 
     fn execute(&self, json_model: Option<&str>) -> u8 {
-        let device = if matches!(self.model, Model::Wave(_)) {
+        let device = if matches!(self.model, Model::Wave(_) | Model::Acoustics(_)) {
             match backend::resolve(self.backend, physis_gpu::Device::new) {
                 Ok(Resolution::Gpu(device)) => Some(device),
                 Ok(Resolution::Cpu { note }) => {
@@ -199,7 +217,7 @@ impl Simulation {
                 }
             }
         } else if self.backend == BackendRequest::Gpu {
-            eprintln!("error: --backend gpu is available for the wave experiment only");
+            eprintln!("error: --backend gpu is available for wave and acoustics");
             return 3;
         } else {
             None
@@ -226,7 +244,7 @@ impl Simulation {
                     );
                 } else {
                     println!("{summary}");
-                    if matches!(self.model, Model::Wave(_)) {
+                    if matches!(self.model, Model::Wave(_) | Model::Acoustics(_)) {
                         println!("backend: {backend}");
                     }
                 }
@@ -249,8 +267,11 @@ impl Simulation {
         device: Option<&physis_gpu::Device>,
     ) -> Result<String, String> {
         match &self.model {
+            Model::Exchange(opt) => opt.run(out),
+            Model::Electrothermal(opt) => opt.run(out),
             Model::Weather(opt) => opt.run(out),
             Model::Plates(opt) => opt.run(out),
+            Model::Acoustics(opt) => opt.run(out, device),
             Model::Wave(opt) => opt.run(out, device),
             Model::Optics(opt) => opt.run(out),
             Model::Mesh(opt) => opt.run(out),
@@ -272,6 +293,9 @@ impl Blast {
             finite_rate,
             fuel,
             oxidizer,
+            conductivity,
+            absorption,
+            background,
         } = *self;
         let n = grid as usize;
         let law = FiniteRate::default();
@@ -297,6 +321,15 @@ impl Blast {
                 },
                 |_| 1.,
             )?;
+        }
+        let exchange = conductivity != 0. || absorption != 0.;
+        if exchange || background != 290. {
+            gas = gas.with_heat_transfer(physis_sim::gas::HeatTransfer {
+                conductivity,
+                absorption,
+                background,
+                ..Default::default()
+            })?;
         }
         let initial = gas.totals();
         let reserve = gas.chemical_energy();
@@ -340,6 +373,11 @@ impl Blast {
         })?;
         let peak = gas.cells().map(|c| c.pressure).fold(0_f64, f64::max);
         let end = gas.totals();
+        let radiation = if exchange {
+            format!("\nradiated energy {:.8e} J", gas.radiated_energy())
+        } else {
+            String::new()
+        };
         let release = if let Some(mass) = gas.species_masses() {
             format!(
                 "\nfinite-rate combustion | heat released {:.6e} J | fuel {:.6e} kg | oxidizer {:.6e} kg | products {:.6e} kg",
@@ -358,10 +396,10 @@ impl Blast {
             String::new()
         };
         Ok(format!(
-            "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}{release}",
+            "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}{release}{radiation}",
             gas.time(),
             end[0] / initial[0] - 1.,
-            (end[4] + gas.chemical_energy()) / (initial[4] + reserve) - 1.
+            (end[4] + gas.chemical_energy() + gas.radiated_energy()) / (initial[4] + reserve) - 1.
         ))
     }
 }

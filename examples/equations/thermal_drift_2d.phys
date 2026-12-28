@@ -1,0 +1,17 @@
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+
+field drift : Vector<m/s> @Edge over Sheet = (0, 0)
+
+field excess : Scalar<K> @Cell over Sheet = (1 + 0.5 * cos(6.283185307179586 * x[1] / 1<m>)) * 1<K>
+
+law Buoyancy() over Sheet {
+    ∂drift/∂t == (0, 0.1)<m/s²> * (excess / 1<K>) - drift / 2<s> + ∇ · (0.01<m²/s> * ∇drift)
+}
+
+law Heating() over Sheet {
+    ∂excess/∂t + drift · ∇excess == ∇ · (0.01<m²/s> * ∇excess)
+}
+
+solve Plume for 1<s> {
+    max_dt : 5<ms>
+}

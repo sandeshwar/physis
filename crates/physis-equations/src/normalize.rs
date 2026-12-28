@@ -5,6 +5,7 @@ use physis_syntax::{
     Span,
     ast::{BinOp, Expr, ExprKind as E, UnaryOp},
 };
+use std::collections::HashSet;
 
 use crate::{Equation, Error, Scalar, Term, expr::Context};
 
@@ -64,22 +65,87 @@ fn extract_sign(scalar: Scalar) -> (Scalar, bool) {
 
 struct Balance<'a, 'src> {
     ctx: &'a Context<'src>,
-    fields: &'a [String],
+    axis: Option<usize>,
     derivative: Option<(usize, Scalar)>,
     source: Scalar,
     terms: Vec<Term>,
 }
 
+// Expand aliases before discovering derivative targets. Traversing just
+// these operators matches collect() and density() below. An unsupported
+// derivative is diagnosed by normalization, never taken as a prescription.
+pub(crate) fn derivative_targets(e: &Expr, scalars: &HashSet<&str>, names: &mut HashSet<String>) {
+    fn collect<'a>(e: &'a Expr, names: &mut Vec<&'a str>) {
+        match &e.kind {
+            E::Ident(name) => {
+                names.push(name);
+            }
+            E::Index { base, .. } | E::Unary { expr: base, .. } => collect(base, names),
+            E::Binary {
+                op: BinOp::Mul | BinOp::Div,
+                lhs,
+                rhs,
+            } => {
+                collect(lhs, names);
+                collect(rhs, names);
+            }
+            _ => {}
+        }
+    }
+    match &e.kind {
+        E::Partial { var, expr } if var == "t" => {
+            // In d/dt(C[0] * T), if T is a scalar field then C[0] must
+            // be a prescribed constant. A genuine product of states is
+            // still rejected by density() after all targets are known.
+            let mut candidates = Vec::new();
+            collect(expr, &mut candidates);
+            if !candidates.iter().any(|n| scalars.contains(n)) {
+                names.extend(candidates.into_iter().map(str::to_owned));
+            }
+        }
+        E::Unary { expr, .. } => derivative_targets(expr, scalars, names),
+        E::Binary { lhs, rhs, .. } => {
+            derivative_targets(lhs, scalars, names);
+            derivative_targets(rhs, scalars, names);
+        }
+        _ => {}
+    }
+}
+
+fn derivative(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        E::Partial { var, expr } if var == "t" => Some(expr),
+        E::Unary { expr, .. } => derivative(expr),
+        E::Binary { lhs, rhs, .. } => derivative(lhs).or_else(|| derivative(rhs)),
+        _ => None,
+    }
+}
+
 pub(crate) fn normalize(
     ctx: &Context<'_>,
-    fields: &[String],
+    lhs: &Expr,
+    rhs: &Expr,
+    span: Span,
+) -> Result<Vec<Equation>, Error> {
+    let width = match derivative(lhs).or_else(|| derivative(rhs)) {
+        None => 1,
+        Some(e) => ctx.width(e)?,
+    };
+    (0..width)
+        .map(|i| normalize_component(ctx, (width > 1).then_some(i), lhs, rhs, span))
+        .collect()
+}
+
+fn normalize_component(
+    ctx: &Context<'_>,
+    axis: Option<usize>,
     lhs: &Expr,
     rhs: &Expr,
     span: Span,
 ) -> Result<Equation, Error> {
     let mut balance = Balance {
         ctx,
-        fields,
+        axis,
         derivative: None,
         source: Scalar::Const(0.),
         terms: Vec::new(),
@@ -175,26 +241,26 @@ fn differential(e: &Expr) -> bool {
 
 impl Balance<'_, '_> {
     fn field(&self, x: &Expr) -> Result<usize, Error> {
-        if let E::Ident(name) = &x.kind
-            && let Some(id) = self.fields.iter().position(|n| n == name)
+        if matches!(x.kind, E::Ident(_) | E::Index { .. })
+            && let Scalar::Field(id) = self.ctx.component(x, self.axis)?
         {
             return Ok(id);
         }
         Err(Error::new(
             x.span,
-            "expected the name of a scalar cell field",
+            "expected a cell field or vector component",
         ))
     }
 
     fn collect(&mut self, e: &Expr, factor: Scalar) -> Result<(), Error> {
         if !differential(e) {
-            let source = factor.times(self.ctx.scalar(e)?);
+            let source = factor.times(self.ctx.component(e, self.axis)?);
             self.source = std::mem::replace(&mut self.source, Scalar::Const(0.)).plus(source);
             return Ok(());
         }
         match &e.kind {
             E::Partial { var, expr } if var == "t" => {
-                let (field, weight) = density(self.ctx.scalar(expr)?, expr.span)?;
+                let (field, weight) = density(self.ctx.component(expr, self.axis)?, expr.span)?;
                 let mut mass = factor.neg().times(weight);
                 if let Some((previous, previous_mass)) = self.derivative.take() {
                     if field != previous {

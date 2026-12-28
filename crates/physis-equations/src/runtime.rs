@@ -1,7 +1,9 @@
 //! Cell-centred finite volumes with one shared flux per face. A stage always
 //! reads the same snapshot of every field, including in coupled source terms.
 
-use crate::{DiffusionScheme, Grid, Program, Scalar, Solution, Term};
+use crate::{DiffusionScheme, Grid, Integrator, Program, Scalar, Solution, Term};
+
+mod implicit;
 
 #[derive(Clone, Copy)]
 struct State<'a> {
@@ -334,16 +336,31 @@ impl Faces {
                 }
             );
         self.rate.fill(0.0);
-        for (i, factor) in self.scale.iter_mut().enumerate() {
-            *factor = state.value(scale, i)?;
-            if let Term::Diffusion { coefficient, .. } = term {
-                self.coefficient[i] = state.value(coefficient, i)?;
-                if self.coefficient[i] < 0.0 || (field == output && *factor < 0.0) {
-                    return Err(format!(
-                        "negative diffusion in cell {i} at t={}",
-                        state.time
-                    ));
+        let populate = |values: &mut [f64], expr: &Scalar| -> Result<(), String> {
+            if let Scalar::Const(x) = expr
+                && x.is_finite()
+            {
+                values.fill(*x);
+            } else {
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = state.value(expr, i)?;
                 }
+            }
+            Ok(())
+        };
+        populate(&mut self.scale, scale)?;
+        if let Term::Diffusion { coefficient, .. } = term {
+            populate(&mut self.coefficient, coefficient)?;
+            if let Some(i) = self
+                .coefficient
+                .iter()
+                .zip(&self.scale)
+                .position(|(&k, &s)| k < 0. || (field == output && s < 0.))
+            {
+                return Err(format!(
+                    "negative diffusion in cell {i} at t={}",
+                    state.time
+                ));
             }
         }
         let mut stride = 1;
@@ -352,9 +369,7 @@ impl Faces {
             let extent = grid.shape[axis];
             let width = stride * extent;
             if let Term::Advection { velocity, .. } = term {
-                for (i, v) in self.coefficient.iter_mut().enumerate() {
-                    *v = state.value(&velocity[axis], i)?;
-                }
+                populate(&mut self.coefficient, &velocity[axis])?;
             }
             // Exterior faces have zero through-flux. For periodic axes,
             // connect the last cell to the first exactly once instead.
@@ -485,6 +500,7 @@ impl Faces {
 }
 
 struct Operator {
+    imex: bool,
     rows: Vec<Rates>,
     faces: Faces,
     weights: Vec<f64>,
@@ -499,6 +515,9 @@ impl Operator {
         time: f64,
         slopes: &mut [Vec<f64>],
     ) -> Result<f64, String> {
+        if slopes.is_empty() {
+            return Ok(0.0);
+        }
         let state = State {
             grid: &p.grid,
             time,
@@ -510,22 +529,29 @@ impl Operator {
             for (_, rate) in &mut row.sources {
                 *rate = 0.0;
             }
-            for (i, value) in rhs.iter_mut().enumerate() {
-                if row.sources.is_empty() {
-                    *value = state
-                        .value(&eq.source, i)
-                        .map_err(|e| format!("{name}: {e}"))?;
-                } else {
-                    for (j, rate) in &mut row.sources {
-                        let (v, dv) = state
-                            .eval(&eq.source, i, Some(*j))
+            if let Scalar::Const(x) = eq.source {
+                rhs.fill(x);
+            } else {
+                for (i, value) in rhs.iter_mut().enumerate() {
+                    if row.sources.is_empty() {
+                        *value = state
+                            .value(&eq.source, i)
                             .map_err(|e| format!("{name}: {e}"))?;
-                        *value = v;
-                        *rate = rate.max(dv.abs());
+                    } else {
+                        for (j, rate) in &mut row.sources {
+                            let (v, dv) = state
+                                .eval(&eq.source, i, Some(*j))
+                                .map_err(|e| format!("{name}: {e}"))?;
+                            *value = v;
+                            *rate = rate.max(dv.abs());
+                        }
                     }
                 }
             }
             for (term, rates) in eq.terms.iter().zip(&mut row.transport) {
+                if self.imex && implicit::self_diffusion(term, eq.field) {
+                    continue;
+                }
                 for (i, (id, rate)) in rates.iter_mut().enumerate() {
                     let wrt = (i > 0).then_some(*id);
                     *rate = self
@@ -542,48 +568,75 @@ impl Operator {
     }
 }
 
-fn initialize(program: &Program, cells: usize) -> Result<Solution, String> {
+pub(super) fn initialize(
+    program: &Program,
+    time: f64,
+    imported: Option<Vec<Vec<f64>>>,
+) -> Result<Solution, String> {
+    let cells = program
+        .grid
+        .shape
+        .iter()
+        .try_fold(1usize, |n, &m| n.checked_mul(m))
+        .ok_or("grid cell count overflows")?;
+    if !time.is_finite() || !(0.0..=program.duration).contains(&time) {
+        return Err("initial time must be inside the program's duration".into());
+    }
     let volume = program.grid.spacing.iter().product::<f64>();
     if !volume.is_finite() || volume <= 0.0 {
         return Err("invalid cell volume".to_owned());
     }
-    let mut values = Vec::with_capacity(program.fields.len());
-    let mut initial_integrals = Vec::with_capacity(program.fields.len());
-    for field in &program.fields {
-        let state = State {
-            grid: &program.grid,
-            time: 0.0,
-            fields: &values,
-        };
-        let mut data = Vec::with_capacity(cells);
+    let values = if let Some(data) = imported {
+        if data.len() != program.fields.len() || data.iter().any(|v| v.len() != cells) {
+            return Err("imported state must provide one complete cell array per field".into());
+        }
+        data
+    } else {
+        let mut values = Vec::with_capacity(program.fields.len());
+        for field in &program.fields {
+            let state = State {
+                grid: &program.grid,
+                time,
+                fields: &values,
+            };
+            let mut data = Vec::with_capacity(cells);
+            for i in 0..cells {
+                data.push(
+                    state
+                        .value(&field.initial, i)
+                        .map_err(|e| format!("initial {}: {e}", field.name))?,
+                );
+            }
+            values.push(data);
+        }
+        values
+    };
+    let mut initial_integrals = Vec::with_capacity(values.len());
+    for (field, data) in program.fields.iter().zip(&values) {
         let mut integral = 0.0;
         let mut correction = 0.0;
-        for i in 0..cells {
-            let value = state
-                .value(&field.initial, i)
-                .map_err(|e| format!("initial {}: {e}", field.name))?;
+        for &value in data {
             let delta = value * volume - correction;
             let sum = integral + delta;
             correction = (sum - integral) - delta;
             integral = sum;
-            data.push(value);
         }
         if !integral.is_finite() {
             return Err(format!("non-finite initial integral for {}", field.name));
         }
         initial_integrals.push(integral);
-        values.push(data);
     }
     Ok(Solution {
+        integrator: implicit::select(program, &values, time)?,
         values,
         initial_integrals,
-        time: 0.0,
+        time,
         steps: 0,
         max_courant: 0.0,
     })
 }
 
-fn checked_step(dt: f64, rate: f64, limit: f64, fixed: bool) -> Result<f64, String> {
+pub(super) fn checked_step(dt: f64, rate: f64, limit: f64, fixed: bool) -> Result<f64, String> {
     if !dt.is_finite() || dt <= 0.0 {
         return Err("timestep must be positive and finite".to_owned());
     }
@@ -599,7 +652,7 @@ fn checked_step(dt: f64, rate: f64, limit: f64, fixed: bool) -> Result<f64, Stri
     }
 }
 
-/// Advance the coupled program with SSP-RK2 (Heun). The observer receives all
+/// Advance the coupled program with its selected method. The observer receives all
 /// fields in declaration order after each accepted step. A step cap stops early
 /// and never extends the timestep. A zero cap returns just the initial state.
 ///
@@ -607,50 +660,117 @@ fn checked_step(dt: f64, rate: f64, limit: f64, fixed: bool) -> Result<f64, Stri
 ///
 /// Rejects invalid arithmetic, stalled time, negative diffusivity and fixed
 /// steps exceeding the stability estimate. Observer failures are propagated.
-pub fn run<F>(program: &Program, cap: Option<u32>, mut observe: F) -> Result<Solution, String>
+pub fn run<F>(program: &Program, cap: Option<u32>, observe: F) -> Result<Solution, String>
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
-    let cells = program
-        .grid
-        .shape
-        .iter()
-        .try_fold(1usize, |n, &m| n.checked_mul(m))
-        .ok_or("grid cell count overflows")?;
-    let mut result = initialize(program, cells)?;
-    if cap == Some(0) {
-        return Ok(result);
+    let mut result = initialize(program, 0., None)?;
+    if cap != Some(0) {
+        let mut work = Workspace::new(program, &result);
+        advance(
+            program,
+            &mut result,
+            program.duration,
+            cap,
+            observe,
+            &mut work,
+        )?;
     }
-    let (rows, time_resolution) = Rates::new(program);
-    let mut operator = Operator {
-        rows,
-        faces: Faces::new(cells),
-        weights: vec![1.0; program.fields.len()],
-        next: vec![0.0; program.fields.len()],
-    };
-    let mut predicted = result.values.clone();
-    let mut first = vec![vec![0.0; cells]; program.equations.len()];
-    let mut second = first.clone();
+    Ok(result)
+}
+
+// Retain the spatial operator and stage buffers across exchange intervals.
+pub(super) struct Workspace {
+    operator: Operator,
+    predicted: Vec<Vec<f64>>,
+    first: Vec<Vec<f64>>,
+    second: Vec<Vec<f64>>,
+    line: implicit::Line,
+    ceiling: f64,
+}
+impl Workspace {
+    pub(super) fn new(program: &Program, result: &Solution) -> Self {
+        let cells = program.grid.shape.iter().product();
+        let (rows, time_resolution) = Rates::new(program);
+        let imex = result.integrator == Integrator::Imex;
+        let only_implicit = imex
+            && program.equations.iter().all(|eq| {
+                eq.source == Scalar::Const(0.0)
+                    && eq
+                        .terms
+                        .iter()
+                        .all(|t| implicit::self_diffusion(t, eq.field))
+            });
+        let line = implicit::Line::default();
+        let operator = Operator {
+            imex,
+            rows,
+            faces: Faces::new(cells),
+            weights: vec![1.0; program.fields.len()],
+            next: vec![0.0; program.fields.len()],
+        };
+        let predicted = result.values.clone();
+        let first = if only_implicit {
+            Vec::new()
+        } else {
+            vec![vec![0.0; cells]; program.equations.len()]
+        };
+        let second = first.clone();
+        // A stable step can still skip a time-dependent forcing entirely. Without
+        // an explicit dt resolve changing sources or time-dependent coefficients
+        // with at least 100 intervals.
+        let ceiling = program.max_dt.unwrap_or(if time_resolution || imex {
+            (program.duration / 100.0).max(f64::from_bits(1))
+        } else {
+            program.duration
+        });
+
+        Self {
+            operator,
+            predicted,
+            first,
+            second,
+            line,
+            ceiling,
+        }
+    }
+}
+
+pub(super) fn advance<F>(
+    program: &Program,
+    result: &mut Solution,
+    end: f64,
+    cap: Option<u32>,
+    mut observe: F,
+    work: &mut Workspace,
+) -> Result<(), String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    let Workspace {
+        operator,
+        predicted,
+        first,
+        second,
+        line,
+        ceiling,
+    } = work;
+    let imex = operator.imex;
+    let only_implicit = imex && first.is_empty();
     let limit = if program.fixed_dt {
         1.0
     } else {
         program.courant
     };
-    // A stable step can still skip a time-dependent forcing entirely. Without
-    // an explicit dt resolve changing sources or time-dependent coefficients
-    // with at least 100 intervals.
-    let ceiling = program.max_dt.unwrap_or(if time_resolution {
-        (program.duration / 100.0).max(f64::from_bits(1))
-    } else {
-        program.duration
-    });
-
     // Compensate for rounding when adding many small steps to the clock.
     // Update the correction only after the predictor has been accepted.
     let mut clock_error = 0.0;
-    while result.time < program.duration && cap.is_none_or(|cap| result.steps < cap as usize) {
-        let remaining = program.duration - result.time;
-        let rate = operator.stage(program, &result.values, result.time, &mut first)?;
+    // Large imported absolute times must not turn a sub-ULP step into a
+    // jump over the entire requested exchange interval.
+    let snap = 8.0 * f64::EPSILON * (end - result.time);
+    while result.time < end && cap.is_none_or(|cap| result.steps < cap as usize) {
+        let remaining = end - result.time;
+        let rate = operator.stage(program, &result.values, result.time, first)?;
         let mut dt = checked_step(ceiling.min(remaining), rate, limit, program.fixed_dt)?;
         // The predictor can increase a velocity, diffusivity or source rate.
         // Retry against the *same* old state if the second stage is stricter.
@@ -660,8 +780,8 @@ where
                     "estimated step count at dt={dt:e} exceeds the supported range; shorten the duration or set a step cap"
                 ));
             }
-            let time = if remaining - dt <= 8.0 * f64::EPSILON * program.duration {
-                program.duration
+            let time = if remaining - dt <= snap {
+                end
             } else {
                 result.time + (dt - clock_error)
             };
@@ -671,7 +791,7 @@ where
                     result.time
                 ));
             }
-            for (id, slope) in program.evolved().zip(&first) {
+            for (id, slope) in program.evolved().zip(first.iter()) {
                 for ((out, &u), &du) in predicted[id].iter_mut().zip(&result.values[id]).zip(slope)
                 {
                     *out = u + dt * du;
@@ -683,28 +803,51 @@ where
                     }
                 }
             }
-            let rate2 = operator.stage(program, &predicted, time, &mut second)?;
+            let rate2 = operator.stage(program, predicted, time, second)?;
             let stable = checked_step(dt, rate2, limit, program.fixed_dt)?;
             if stable >= dt {
                 break (time, dt * rate.max(rate2));
             }
             dt = stable.min(0.9 * dt);
         };
-        for ((id, a), b) in program.evolved().zip(&first).zip(&second) {
-            for ((out, &da), &db) in result.values[id].iter_mut().zip(a).zip(b) {
-                *out += dt * (0.5 * da + 0.5 * db);
-                if !out.is_finite() {
-                    return Err(format!("non-finite state for {}", program.fields[id].name));
+        // Preserve one common old state for all lagged coefficients.
+        for (index, eq) in program.equations.iter().enumerate() {
+            let id = eq.field;
+            let out = &mut predicted[id];
+            let old = &result.values[id];
+            if only_implicit {
+                out.copy_from_slice(old);
+            } else {
+                for (((v, &u), &da), &db) in out
+                    .iter_mut()
+                    .zip(old)
+                    .zip(&first[index])
+                    .zip(&second[index])
+                {
+                    *v = u + dt * (0.5 * da + 0.5 * db);
                 }
             }
+            if imex {
+                let state = State {
+                    grid: &program.grid,
+                    time: result.time,
+                    fields: &result.values,
+                };
+                line.advance(&mut operator.faces, state, eq, dt, out)
+                    .map_err(|e| format!("{}: {e}", program.fields[id].name))?;
+            }
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(format!("non-finite state for {}", program.fields[id].name));
+            }
         }
+        std::mem::swap(&mut result.values, predicted);
         result.max_courant = result.max_courant.max(courant);
         clock_error = (next_time - result.time) - (dt - clock_error);
         result.time = next_time;
         result.steps += 1;
         observe(result.steps, result.time, &result.values)?;
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -742,6 +885,7 @@ mod tests {
             max_dt: None,
             fixed_dt: false,
             diffusion_scheme: DiffusionScheme::default(),
+            integrator: Integrator::default(),
         }
     }
 

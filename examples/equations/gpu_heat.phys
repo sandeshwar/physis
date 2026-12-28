@@ -1,0 +1,11 @@
+domain Block : Volume3D<m> [box: (0..1, 0..1, 0..1), boundary: periodic]
+
+field temp : Scalar<K> @Cell over Block = 300<K> + 10<K> * cos(6.283185307179586 * x[2] / 1<m>)
+
+law Heat() over Block {
+    ∂temp/∂t == ∇ · (0.02<m²/s> * ∇temp) + 2<K/s>
+}
+
+solve Warm for 0.1<s> {
+    timestep : local_cfl(max_courant: 0.5)
+}

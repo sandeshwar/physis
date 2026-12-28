@@ -341,7 +341,7 @@ function reaction(t){
   text(528,545,'Peak mass fraction   '+(100*products).toFixed(2)+'%',teal,20);
 }
 const models=[
-  ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. The model omits air drag and surface tension.',t=>(.8*t).toFixed(3)+' s'],
+  ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. This run leaves air drag and surface tension off.',t=>(.8*t).toFixed(3)+' s'],
   ['Impact','Colliding spheres','2 s · 3D',collide,'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>(2*t).toFixed(3)+' s'],
   ['Cloud','Warm air rising','240 s · 2D',weather,'Both panels show the same air. A warm plume carries smoke up, cools and forms cloud. Some water turns into rain and falls. Colours are scaled separately to reveal small amounts.',t=>(240*t).toFixed(1)+' s'],
   ['Pressure','Expanding gas','0.60 ms · 3D',blast,'Gas starts at eight times ambient pressure in a sphere. The colour scale compresses the pressure range so you can see the outgoing shock and the low pressure behind it.',t=>(.6*t).toFixed(3)+' ms'],
@@ -363,6 +363,65 @@ if(data.rotors){
     ['Collision','Rotating crosses','1.5 s · 3D',rotors,'The two crosses have open corners. Contact on one arm changes the spin and the direction of travel. The signs below show which way each object turns around the vertical axis.',t=>(1.5*t).toFixed(3)+' s'],
     ['Warm rain','Clouds over warm ground','240 s · 2D',t=>weather(t,data.cloud,60),'The ground adds heat and water vapour. Wind carries the rising air to the right. White shows cloud droplets and blue shows falling rain, which collects more droplets on the way down. Air leaving one side returns on the other.',t=>(240*t).toFixed(1)+' s'],
     ['Combustion','Reacting gas','0.6 ms · 3D',reaction,'A slice near the middle of a sealed cube. Fuel reacts faster in hot gas, using up oxidizer and leaving products behind. Bright colours reveal the hottest gas and the highest proportion of products on separate scales.',t=>(.6*t).toFixed(3)+' ms']
+  );
+}
+// Field views use the nearest saved frame, including the last short interval.
+if(data.layers){
+  const warm=u=>[18+236*Math.sqrt(u),43+135*u*u,135-75*u];
+  const cool=u=>[12+120*u,31+200*u,56+190*u];
+  function pair(name,n,frames,left,right){
+    return t=>{
+      const a=sample(data[name],n*n*2,Math.round(t*frames));
+      [left,right].forEach(([label,unit,scale,low,high,decimals,palette,mean],side)=>{
+        const x=50+478*side;
+        let value=mean?0:-Infinity;
+        text(x,58,label,ink,25);
+        heatmap(n,i=>{
+          const v=a(2*i+side)*scale;
+          value=mean?value+v/(n*n):Math.max(value,v);
+          return palette(clamp((v-low)/(high-low)));
+        },x,81,420);
+        text(x,542,(mean?'Mean   ':'Peak   ')+value.toFixed(decimals)+' '+unit,teal,22);
+        text(x+420,542,low+' – '+high,muted,18,'right');
+      });
+    };
+  }
+  function slits(name,n,frames,unit){
+    return t=>{
+      const a=sample(data[name],n*n*2,Math.round(t*frames));
+      let peak=0;
+      heatmap(n,i=>{
+        if(!a(2*i))return [198,208,220];
+        const v=a(2*i+1);
+        peak=Math.max(peak,Math.abs(v));
+        const h=Math.sqrt(clamp(Math.abs(v)));
+        return v>0?[10+400*h,23+208*h,42+46*h]:[10+65*h,23+270*h,42+420*h];
+      },30,24,520);
+      text(605,98,'Largest amplitude',muted,23);
+      text(605,153,peak.toFixed(4)+' '+unit,ink,38);
+      for(const [i,label,color] of [[0,'Positive',gold],[1,'Negative',blue],[2,'Screen',ink]]){
+        dot(618,246+i*52,10,color);text(646,254+i*52,label,ink,22);
+      }
+      text(605,450,'Brightness highlights',muted,21);
+      text(605,482,'even faint waves.',muted,21);
+    };
+  }
+  const clock=(frames,end,unit)=>t=>(Math.round(t*frames)*end/frames).toFixed(3)+' '+unit;
+  models.length=0;
+  models.push(
+    ['Heat exchange','Heat flow between layers','1 s · 2D',
+      pair('layers',24,20,['Hot layer','K',1,285,325,2,warm,true],['Cold layer','K',1,285,325,2,warm,true]),
+      'Heat flows from left to right. Warming the cold layer by one degree takes twice as much energy as warming the hot layer. Watch the hot layer lose two degrees for each degree the cold layer gains. Both maps share one temperature scale.',clock(20,1,'s')],
+    ['Electricity','Current heats a solid','1 cm cube · slice',
+      pair('electrothermal',12,12,['Temperature','K',1,300,320,2,warm],['Electrical heating','MW/m³',1e-6,9.7,10.1,3,cool]),
+      'Current flows from left to right. The initial hot spot spreads out while the current adds heat throughout the block. Warmer material resists the current more. The right map magnifies small differences in heating power per unit volume. The numbers describe the slice shown here.',clock(12,1,'s')],
+    ['Snow','From cloud ice to snow','1 km · vertical slice',
+      pair('snow',32,96,['Cloud ice','mg/kg',1e6,0,350,1,cool],['Falling snow','mg/kg',1e6,0,85,1,cool]),
+      'Cold, damp air forms ice crystals. Some of the ice becomes snow that falls through the moving air. Bright areas hold more ice or snow per kilogram of dry air. The two maps use different scales.',clock(96,480,'s')],
+    ['Sound','Sound through two openings','1 m cube · slice',slits('sound',32,11,'Pa'),
+      'A pulse of pressure expands from the left. Part reflects off a rigid wall. The rest passes through two openings and spreads out. Orange shows compressed air and blue shows lower pressure. The outer walls reflect sound too.',clock(11,44*.5/32/343*1000,'ms')],
+    ['Light','Light through two openings','3 µm · 2D',slits('diffraction',120,38,'V/m'),
+      'The electric field changes direction as the wave travels. The screen blocks most of the pulse. Waves from the two openings overlap, reinforcing or cancelling each other. The colours show the direction of the field. A femtosecond is a millionth of a billionth of a second.',clock(38,152*.5*3e-6/120/299792458*1e15,'fs')]
   );
 }
 function draw(k,t){background();models[k][3](t)}
