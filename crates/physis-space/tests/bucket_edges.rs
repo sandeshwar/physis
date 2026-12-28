@@ -50,17 +50,20 @@ fn bucket_rule_handles_threshold_boundaries_and_invalid_activity() {
     assert_eq!(bucket_for_activity(1.0, f64::NAN, 4), 3, "NaN is quiet");
     assert_eq!(bucket_for_activity(1.0, f64::INFINITY, 4), 0);
 
-    // A hair above a halving boundary still rounds up one bucket; a hair
-    // below takes two.
-    assert_eq!(bucket_for_activity(1.0, 0.500_000_1, 4), 1);
-    assert_eq!(bucket_for_activity(1.0, 0.499_999_9, 4), 2);
+    // A step of 2^b is safe only if activity * 2^b <= 1. Check both
+    // neighboring floats at every boundary, where a rounded log can err.
+    for (boundary, bucket) in [(0.5_f64, 1), (0.25, 2), (0.125, 3)] {
+        assert_eq!(bucket_for_activity(1.0, boundary.next_up(), 4), bucket - 1);
+        assert_eq!(bucket_for_activity(1.0, boundary.next_down(), 4), bucket);
+    }
 
     // A non-positive fine threshold cannot gate anything: everything is fine.
     assert_eq!(bucket_for_activity(0.0, 0.0, 4), 0);
     assert_eq!(bucket_for_activity(-1.0, 0.0, 4), 0);
 
-    // The two-level schedule keeps the original binary rule.
-    assert_eq!(bucket_for_activity(1.0, 0.75, 2), 1);
+    // A two-level schedule can double the step at half the budget or less.
+    assert_eq!(bucket_for_activity(1.0, 0.5, 2), 1);
+    assert_eq!(bucket_for_activity(1.0, 0.75, 2), 0);
     assert_eq!(bucket_for_activity(1.0, 1.0, 2), 0);
 }
 
