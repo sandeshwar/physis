@@ -44,6 +44,7 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "mesh_inertia") => Scalar("kg*m²"),
         ("collide", "mesh_position") | ("optics", "origin") => Vector(&["m"; 3]),
         ("collide", "mesh_velocity") => Vector(&["m/s"; 3]),
+        ("collide", "mesh_orientation") => Vector(&["1"; 4]),
         ("collide", "mesh_spin") => Vector(&["rad/s"; 3]),
         ("collide", "floor") => Scalar("m"),
         ("collide", "restitution" | "friction") => Scalar("1"),
@@ -53,12 +54,17 @@ fn kind(model: &str, name: &str) -> Option<Kind> {
         ("collide", "frames") => Integer(1, 100000),
         ("splash" | "weather" | "blast", "frames") => Integer(1, 10000),
         ("weather", "grid") => Integer(4, 512),
-        ("weather", "dry" | "volume") => Boolean,
+        ("weather", "dry" | "volume" | "warm_rain") => Boolean,
+        ("weather", "humidity") => Scalar("1"),
+        ("weather", "lapse_rate") => Scalar("K/m"),
+        ("weather", "surface_heat" | "surface_latent") => Scalar("W/m²"),
+        ("weather", "mixing") => Scalar("m²/s"),
+        ("weather", "mixing_length") => Scalar("m"),
         ("weather", "wind") => Scalar("m/s"),
         ("weather", "rain_evaporation") => Scalar("s"),
         ("blast", "grid") => Integer(8, 128),
-        ("blast", "ratio") => Scalar("1"),
-        ("blast", "combustion") => Boolean,
+        ("blast", "ratio" | "fuel" | "oxidizer") => Scalar("1"),
+        ("blast", "combustion" | "finite_rate") => Boolean,
         ("plates", "grid") => Integer(3, 97),
         ("plates", "volts") => Scalar("V"),
         ("plates", "gap") => Scalar("m"),
@@ -160,12 +166,17 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                     Some("must be positive")
                 }
                 "mesh_mass" | "mesh_inertia" | "rain_evaporation" | "viscosity" | "friction"
-                | "gravity"
+                | "gravity" | "surface_latent" | "mixing" | "mixing_length"
                     if x < 0. =>
                 {
                     Some("cannot be negative")
                 }
-                "restitution" if !(0.0..=1.).contains(&x) => Some("must be between 0 and 1"),
+                "lapse_rate" if !(-0.01..=0.015).contains(&x) => {
+                    Some("must be in -0.01..=0.015 K/m")
+                }
+                "restitution" | "fuel" | "oxidizer" | "humidity" if !(0.0..=1.).contains(&x) => {
+                    Some("must be between 0 and 1")
+                }
                 "index" if model == "wave" && x < 1. => Some("must be at least 1"),
                 "index" if x <= 0. => Some("must be positive"),
                 "ratio" if x <= 1. => Some("must exceed 1"),
@@ -202,6 +213,11 @@ fn parameter(model: &str, name: &str, e: &Expr, spec: Kind) -> Result<Value, Str
                     return Err("non-finite vector component".into());
                 }
                 values.push(value);
+            }
+            if name == "mesh_orientation"
+                && (values.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 1e-12
+            {
+                return Err("expected a unit quaternion in w,x,y,z order".into());
             }
             if name == "direction" && values.iter().all(|x| *x == 0.) {
                 return Err("direction cannot be zero".into());
@@ -258,6 +274,25 @@ impl Plan {
         if self.enabled("mirror") && (count("mesh") == 0 || count("index") != 0) {
             return Err("mirror requires a mesh and excludes index".into());
         }
+        let number = |key: &str| {
+            self.parameters.iter().find_map(|(k, v)| match v {
+                Value::Number(x) if k == key => Some(*x),
+                _ => None,
+            })
+        };
+        if self.enabled("dry") && number("surface_latent").unwrap_or(0.) > 0. {
+            return Err("dry weather cannot supply water through surface_latent".into());
+        }
+        if self.enabled("finite_rate") {
+            if self.enabled("combustion") {
+                return Err("select only one of finite_rate and combustion".into());
+            }
+            if number("fuel").unwrap_or(0.4) + number("oxidizer").unwrap_or(0.4) > 1. {
+                return Err("fuel and oxidizer mass fractions must sum to at most 1".into());
+            }
+        } else if count("fuel") + count("oxidizer") > 0 {
+            return Err("fuel and oxidizer require finite_rate".into());
+        }
         if self.enabled("volume")
             && self
                 .parameters
@@ -273,6 +308,7 @@ impl Plan {
                 "mesh_position",
                 "mesh_velocity",
                 "mesh_spin",
+                "mesh_orientation",
             ] {
                 if count(k) != 0 && count(k) != count("mesh") {
                     return Err(format!("supply one {k} per mesh or omit it"));
@@ -304,9 +340,6 @@ impl Plan {
                 }
                 if !rotational && spin.get(i) == Some(&true) {
                     return Err(format!("mesh {} needs positive inertia for spin", i + 1));
-                }
-                if rotational && (count("mesh") > 1 || count("box") > 0) {
-                    return Err("rotating meshes can contact spheres and the floor only".into());
                 }
             }
         }

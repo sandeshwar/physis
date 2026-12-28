@@ -1,0 +1,9 @@
+experiment blast {
+    grid: 24,
+    ratio: 4,
+    finite_rate: true,
+    fuel: 0.35,
+    oxidizer: 0.45,
+    duration: 0.6<ms>,
+    frames: 24
+}

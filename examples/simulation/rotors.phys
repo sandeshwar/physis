@@ -1,0 +1,21 @@
+experiment collide {
+    mesh: "cross.obj",
+    mesh: "cross.obj",
+    mesh_mass: 2.1<kg>,
+    mesh_mass: 2.1<kg>,
+    mesh_inertia: 0.248<kg*m²>,
+    mesh_inertia: 0.248<kg*m²>,
+    mesh_orientation: (1, 0, 0, 0),
+    mesh_orientation: (0.9659258262890683, 0, 0, -0.25881904510252074),
+    mesh_position: (-1, 0.08, 0)<m>,
+    mesh_position: (1, -0.08, 0)<m>,
+    mesh_velocity: (1, 0, 0)<m/s>,
+    mesh_velocity: (-1, 0, 0)<m/s>,
+    mesh_spin: (0, 0, 1.5)<rad/s>,
+    mesh_spin: (0, 0, -1)<rad/s>,
+    gravity: 0<m/s²>,
+    restitution: 0.85,
+    friction: 0.2,
+    duration: 1.5<s>,
+    frames: 90
+}

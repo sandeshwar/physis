@@ -13,12 +13,15 @@ with Python 3.9 or later to build an offline player using only the Python
 standard library. Allow 250 MB of temporary space. The extended gallery
 adds three views from the checked example files. Omit `--extended` for
 the original eight views. Add `--gpu-wave` to require GPU wave propagation.
+Use `--realism` on its own for a three-scene player with rotating
+crosses, rain over warm ground and reacting gas.
 Open the resulting HTML file locally. Choose an experiment and press Play,
 or drag the slider to inspect a specific time or position.
 
 ```sh
 cargo build --locked --release -p physis-cli
 python3 examples/simulation/gallery.py --extended --output physis-gallery.html
+python3 examples/simulation/gallery.py --realism --output physis-realism.html
 ```
 
 For individual runs, add `target/release` to your PATH or substitute
@@ -71,6 +74,9 @@ mesh settings to specify multiple bodies.
 | [splash.phys](../examples/simulation/splash.phys) | Reduce the acceleration due to gravity. |
 | [blast.phys](../examples/simulation/blast.phys) | Set `combustion` to false and compare the pressure peaks. |
 | [weather.phys](../examples/simulation/weather.phys) | Reverse the wind or try a 2D slice. |
+| [rotors.phys](../examples/simulation/rotors.phys) | Change the starting angle and watch which arm hits first. |
+| [cloud.phys](../examples/simulation/cloud.phys) | Turn off the heat or moisture supply at the ground. |
+| [reaction.phys](../examples/simulation/reaction.phys) | Set `oxidizer` to zero and check the heat released. |
 | [plates.phys](../examples/simulation/plates.phys) | Change the gap between the plates. |
 | [wave.phys](../examples/simulation/wave.phys) | Set `index` to 1.5 to slow light in a dielectric. |
 | [optics.phys](../examples/simulation/optics.phys) | Change the direction of the incoming ray. |
@@ -78,8 +84,10 @@ mesh settings to specify multiple bodies.
 A command-line `--grid` overrides a model's grid where applicable. Only
 the wave accepts `--steps`. For other time-dependent models `duration` is
 the requested physical time and `frames` is the number of output intervals.
-Each interval may contain several solver steps. Reducing the interval can
-change numerical error. Check convergence for the quantity of interest.
+Each interval may contain several solver steps. Gas samples advance private
+copies between solver steps, so changing `frames` leaves the final gas
+state unchanged. For the other time-dependent experiments, reducing the
+interval can change numerical error. Check convergence for the quantity of interest.
 
 ## Import a 3D object
 
@@ -129,14 +137,28 @@ The [two-prism example](../examples/simulation/collide.phys) shows this.
 
 Spheres and planes can hit open or closed meshes. To allow rotation,
 place the mesh's centre of mass at its file origin and supply a positive
-isotropic `--mesh-inertia` in kg m². Specify `--mesh-spin` in rad/s. The
-CSV appends a unit quaternion in w, x, y, z order when rotation is enabled.
-Mesh–mesh and mesh–box collisions require convex closed solids with locked
-rotation. The [contact module](../crates/physis-sim/src/contact.rs) lists
-the complexity limits. The solver refines detected contact times and applies
-bounce and friction impulses. A resting pair may contribute
-many contact samples. Shorten the time between output frames to check
-grazing impacts and dense stacks.
+isotropic `--mesh-inertia` in kg m². Specify `--mesh-spin` in rad/s and
+`--mesh-orientation` as a unit quaternion in w, x, y, z order. The default
+orientation is `1,0,0,0`. The CSV adds these four components for scenes
+with rotation or a nonidentity starting orientation.
+
+For mesh–mesh and mesh–box contact, use consistently wound, closed solids
+without self-intersections. Rotating and concave solids use their actual
+triangles so another object can enter a recess. Off-centre hits can change
+the spin. Locked convex pairs use cached separating axes. Start objects
+apart. The [contact solver](../crates/physis-sim/src/contact.rs) refines
+detected contact times but samples motion at finite intervals. Check
+thin features and grazing impacts with shorter intervals. Already interlocked
+objects and dense stacks can be unreliable. A resting pair may contribute
+many contact samples.
+
+Run `physis run examples/simulation/rotors.phys --csv rotors.csv`.
+Each [cross](../examples/simulation/cross.obj) consists of seven equal
+0.4 m cubes. Symmetry makes its rotational inertia the same about any
+axis through its centre. For mass 2.1 kg, adding the cubes' own inertia
+and the contribution from their offsets gives
+`2.1 × 0.4² × (1/6 + 4/7) = 0.248 kg m²`. A long, thin object would need
+a full inertia tensor for accurate rotation about different axes.
 
 ## Splash, gas and weather
 
@@ -147,6 +169,8 @@ physis simulate weather --duration 240 --grid 48
 physis simulate weather --dry --duration 120
 physis run examples/simulation/weather.phys --csv weather3d.csv
 physis run examples/simulation/blast.phys --csv burning.csv
+physis run examples/simulation/reaction.phys --csv reaction.csv
+physis run examples/simulation/cloud.phys --csv cloud.csv
 ```
 
 - **Splash.** A blob hits a shallow pool in a closed tank. Each of 2,099
@@ -173,6 +197,54 @@ physis run examples/simulation/blast.phys --csv burning.csv
   kg per metre of depth for the slice and kg for the volume. Use `--dry`
   to isolate smoke and heat. The model assumes shallow warm air and omits
   ice, terrain, radiation and regional forcing. It cannot forecast weather.
+
+### Reacting gas
+
+Choose `--finite-rate` for separate fuel, oxidizer and product densities.
+It is an alternative to `--combustion`. Set `--fuel` and `--oxidizer` as
+initial mass fractions, defaulting to 0.4 each. They must be nonnegative
+and sum to at most one. The remainder is inert gas. The CSV adds all three
+species densities in kg/m³ and temperature in kelvin.
+
+The reaction rate grows with temperature and depends on both reactants.
+With the illustrative defaults, equal masses of fuel and oxidizer combine
+and release 500 kJ per kg of fuel consumed. If either runs out, heating
+stops locally. The energy balance includes the reserve in all remaining fuel.
+Use [`Gas::with_finite_rate`](../crates/physis-sim/src/gas/chemistry.rs)
+for a custom rate law's constants and spatially varying initial fractions.
+This one-step model has no separate species heat capacities or molecular
+diffusion. It cannot predict real ignition or flame speeds.
+
+All CLI gas modes use `Gas::averaged_blast` to average the initial pressure
+over cells crossing the sphere. This keeps the same starting energy as the
+grid changes. The original `Gas::blast` API samples cell centres. Expect
+different peaks on coarse grids. Check several resolutions because averaging
+hot and cold gas also affects how quickly it reacts.
+
+### Ground, wind and rain
+
+In either weather geometry, `--humidity` sets the ambient water vapour as a
+fraction of saturation (0 to 1, default 0.90). The initial warm plume can be
+moister. A positive `--lapse-rate` cools the background with height. The
+default 0.007 K/m gives a 7 K drop across the box. Use a negative value for
+warmer air aloft. The accepted range is −0.01 to 0.015 K/m.
+
+- `--surface-heat` adds heat from the ground in W/m². Negative values cool
+  the air. `--surface-latent` supplies vapour from an external reservoir in
+  W/m², with 2.5 MJ supplying 1 kg of water. Both default to zero. A dry
+  run cannot add moisture.
+- `--mixing` sets background viscosity and scalar diffusivity in m²/s
+  (default 2). A positive `--mixing-length` in metres enables additional
+  vertical mixing of heat, moisture and smoke where the wind changes with
+  height or unstable layers overturn. The grid and walls limit this length.
+- `--warm-rain` lets falling rain collect cloud droplets. Rainier cells
+  have faster settling. Set `--rain-evaporation` separately for evaporation
+  in drier air.
+
+Compare the reported changes in water and moist static energy with the
+surface inputs. The water balance counts vapour, cloud, airborne rain and
+water on the ground. A small balance error checks the bookkeeping. It does
+not guarantee the amount of rain reaching the ground is accurate.
 
 ## Electricity, magnetic fields and light
 

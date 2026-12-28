@@ -1,0 +1,14 @@
+experiment weather {
+    grid: 48,
+    humidity: 0.96,
+    lapse_rate: 0.008<K/m>,
+    wind: 1.5<m/s>,
+    surface_heat: 150<W/m²>,
+    surface_latent: 250<W/m²>,
+    mixing: 2<m²/s>,
+    mixing_length: 12<m>,
+    warm_rain: true,
+    rain_evaporation: 60<s>,
+    duration: 240<s>,
+    frames: 60
+}

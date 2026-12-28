@@ -363,10 +363,10 @@ fn mesh_pair_guards_fail_before_advancing() {
     let mut other = Body::moving_mesh(prism(), 1.);
     other.position[2] = 5.;
     world.add(other);
-    assert!(world.step(0.1).unwrap_err().contains("closed convex"));
+    assert!(world.step(0.1).unwrap_err().contains("closed solids"));
     *world.body_mut(0).unwrap() = Body::moving_mesh(prism(), 2.);
-    world.body_mut(0).unwrap().mesh_inertia = Some(1.);
-    assert!(world.step(0.1).unwrap_err().contains("locked rotation"));
+    world.body_mut(0).unwrap().angular_velocity[2] = 1.;
+    assert!(world.step(0.1).unwrap_err().contains("specified inertia"));
     world.body_mut(0).unwrap().mesh_inertia = Some(-1.);
     assert!(
         world
@@ -390,8 +390,7 @@ fn box_inside_prism_bounds_but_outside_the_diagonal_face_stays_clear() {
     near(world.bodies()[0].position[0], 0.01, 1e-12);
 }
 
-#[test]
-fn concave_solid_rejects_polytope_pairs_before_motion() {
+fn notched_cube() -> Mesh {
     // A cube with one face replaced by an inward pyramid.
     let mesh = Mesh::from_obj(
         "
@@ -416,9 +415,284 @@ fn concave_solid_rejects_polytope_pairs_before_motion() {
     )
     .unwrap();
     mesh.validate_solid().unwrap();
+    mesh
+}
+
+fn spinning_body(mesh: Mesh) -> Body {
+    let mut b = Body::moving_mesh(mesh, 1.);
+    b.mesh_inertia = Some(1.);
+    b.restitution = 1.;
+    b.friction = 0.;
+    b
+}
+
+#[test]
+fn box_can_enter_a_rotating_cavity_without_hitting_a_convex_hull() {
+    for reverse in [false, true] {
+        let mut world = free();
+        let mut body = spinning_body(notched_cube());
+        body.angular_velocity[2] = 2.;
+        let mut small = Body::cuboid([0., 0., 1.6], [0.1; 3], 1.);
+        small.velocity[2] = -2.;
+        if reverse {
+            world.add(small);
+            world.add(body);
+        } else {
+            world.add(body);
+            world.add(small);
+        }
+        let report = world.step(0.6).unwrap();
+        assert_eq!(report.contacts, 0);
+        near(
+            world.bodies()[usize::from(!reverse)].position[2],
+            0.4,
+            1e-11,
+        );
+    }
+}
+
+#[test]
+fn box_rebounds_from_four_inside_faces_of_a_concavity() {
     let mut world = free();
-    world.add(Body::moving_mesh(mesh, 1.));
-    world.add(Body::cuboid([0., 0., 3.], [0.1; 3], 0.));
-    assert!(world.step(0.1).unwrap_err().contains("convex solids"));
-    assert_eq!(world.time(), 0.);
+    let mut body = Body::mesh(notched_cube());
+    body.restitution = 1.;
+    body.friction = 0.;
+    world.add(body);
+    let mut small = Body::cuboid([0., 0., 0.6], [0.1; 3], 1.);
+    small.restitution = 1.;
+    small.velocity[2] = -2.;
+    world.add(small);
+    let report = world.step(0.3).unwrap();
+    assert_eq!(report.contacts, 1);
+    // In this notch the wall is at z = max(|x|, |y|), so the bottom
+    // corners reach the walls at z_center = 0.2, after 0.2 seconds.
+    let b = &world.bodies()[1];
+    near(b.position[2], 0.4, 1e-9);
+    near(b.velocity[2], 2., 1e-10);
+    near(b.velocity[0], 0., 1e-10);
+    near(b.velocity[1], 0., 1e-10);
+}
+
+#[test]
+fn two_rotating_concave_meshes_exchange_speed_without_frictional_torque() {
+    let mut world = free();
+    for sign in [-1., 1.] {
+        let mut b = spinning_body(notched_cube());
+        if sign < 0. {
+            b.orientation = [0., 1., 0., 0.];
+        }
+        b.angular_velocity[2] = 0.93 * sign;
+        b.position[2] = 2. * sign;
+        b.velocity[2] = -2. * sign;
+        world.add(b);
+    }
+    let report = world.step(0.75).unwrap();
+    assert_eq!(report.contacts, 1);
+    for (b, sign) in world.bodies().iter().zip([-1., 1.]) {
+        near(b.position[2], 1.5 * sign, 1e-9);
+        near(b.velocity[2], 2. * sign, 1e-9);
+        near(b.angular_velocity[0], 0., 1e-9);
+        near(b.angular_velocity[1], 0., 1e-9);
+        near(b.angular_velocity[2], 0.93 * sign, 1e-10);
+    }
+}
+
+fn tetra() -> Mesh {
+    Mesh::new(
+        vec![
+            [0.5, 0., 1.],
+            [-0.5, -0.5, -1. / 3.],
+            [0.5, -0.5, -1. / 3.],
+            [-0.5, 1., -1. / 3.],
+        ],
+        vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]],
+    )
+    .unwrap()
+}
+
+#[test]
+fn fast_off_centre_vertex_face_hit_spins_both_meshes_and_conserves_energy() {
+    for reverse in [false, true] {
+        let mut world = free();
+        let mut a = spinning_body(tetra());
+        a.position[2] = -8.371;
+        a.velocity[2] = 2000.;
+        let mut b = spinning_body(notched_cube());
+        b.position[2] = 1.;
+        if reverse {
+            world.add(b);
+            world.add(a);
+        } else {
+            world.add(a);
+            world.add(b);
+        }
+        let after = 0.00001;
+        let report = world.step(7.371 / 2000. + after).unwrap();
+        assert_eq!(report.contacts, 1);
+        let a = &world.bodies()[usize::from(reverse)];
+        let b = &world.bodies()[usize::from(!reverse)];
+        // Both lever arms are 0.5 metres. A unit mass and inertia give
+        // J = 2 * 2000 / (1 + 1 + .25 + .25) = 1600 N s.
+        near(a.velocity[2], 400., 1e-8);
+        near(b.velocity[2], 1600., 1e-8);
+        near(a.angular_velocity[1], 800., 1e-8);
+        near(b.angular_velocity[1], -800., 1e-8);
+        near(a.position[2], -1. + 400. * after, 1e-9);
+        near(b.position[2], 1. + 1600. * after, 1e-9);
+        let twice_energy = [a, b]
+            .iter()
+            .flat_map(|b| b.velocity.into_iter().chain(b.angular_velocity))
+            .map(|v| v * v)
+            .sum::<f64>();
+        near(twice_energy, 2000_f64.powi(2), 1e-6);
+    }
+}
+
+#[test]
+fn crossing_prism_ridges_collide_even_with_all_vertices_outside() {
+    let mut world = free();
+    let mut a = spinning_body(prism());
+    a.position[1] = -1.75;
+    a.velocity[1] = 2.;
+    world.add(a);
+    let mut b = spinning_body(prism());
+    b.position[1] = 1.75;
+    b.velocity[1] = -2.;
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    // The second ridge points down and runs along x. The first runs along z.
+    b.orientation = [0., s, 0., s];
+    world.add(b);
+    let report = world.step(0.65).unwrap();
+    assert_eq!(report.contacts, 1);
+    for (b, sign) in world.bodies().iter().zip([-1., 1.]) {
+        near(b.velocity[1], 2. * sign, 1e-9);
+        near(b.position[1], 1.05 * sign, 1e-9);
+        for w in b.angular_velocity {
+            near(w, 0., 1e-10);
+        }
+    }
+}
+
+#[test]
+fn rotation_alone_can_strike_a_box_and_lose_spin() {
+    let mut world = free();
+    let mut b = spinning_body(notched_cube());
+    b.angular_velocity[2] = 1.;
+    world.add(b);
+    let mut wall = Body::cuboid([1.4, -0.6, 0.], [0.2, 0.5, 2.], 0.);
+    wall.restitution = 1.;
+    world.add(wall);
+    let report = world.step(0.25).unwrap();
+    assert_eq!(report.contacts, 1);
+    // A vertical edge sweeps a circle of radius sqrt(2). At x = 1.2
+    // the contact arm has |y| = sqrt(2 - 1.2²).
+    let arm = (2.0 - 1.2_f64.powi(2)).sqrt();
+    let impulse = 2. * arm / (1. + arm * arm);
+    let b = &world.bodies()[0];
+    near(b.velocity[0], -impulse, 1e-9);
+    near(b.angular_velocity[2], 1. - arm * impulse, 1e-9);
+    near(b.angular_velocity[1], 0., 1e-9);
+}
+
+fn cube(h: f64, inverted: bool) -> Mesh {
+    let vertices = (0..8)
+        .map(|index| std::array::from_fn(|i| if index & (1 << i) != 0 { h } else { -h }))
+        .collect();
+    let triangles = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [1, 3, 7, 5],
+        [3, 2, 6, 7],
+        [2, 0, 4, 6],
+    ]
+    .into_iter()
+    .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+    .map(|[a, b, c]| if inverted { [b, a, c] } else { [a, b, c] })
+    .collect();
+    Mesh::new(vertices, triangles).unwrap()
+}
+
+#[test]
+fn reversed_shell_winding_preserves_contact_for_either_body() {
+    for inside_out in [false, true] {
+        let mut w = free();
+        let mut floor = Body::mesh(cube(2., inside_out));
+        floor.position[2] = -2.;
+        floor.restitution = 1.;
+        w.add(floor);
+        let mut small = spinning_body(cube(0.5, !inside_out));
+        small.position = [0.1, -0.2, 1.2];
+        small.mesh_inertia = Some(1. / 6.);
+        small.velocity[2] = -1.;
+        w.add(small);
+        assert_eq!(w.step(1.).unwrap().contacts, 1);
+        let b = &w.bodies()[1];
+        near(b.position[2], 0.8, 1e-9);
+        near(b.velocity[2], 1., 1e-9);
+        for spin in b.angular_velocity {
+            near(spin, 0., 1e-9);
+        }
+    }
+}
+
+#[test]
+fn nested_shell_is_a_hollow_cavity_with_inward_contact_normals() {
+    let (outer, inner) = (cube(2., false), cube(1., false));
+    let vertices = outer
+        .vertices()
+        .iter()
+        .chain(inner.vertices())
+        .copied()
+        .collect();
+    let triangles = outer
+        .triangles()
+        .iter()
+        .copied()
+        .chain(inner.triangles().iter().map(|face| face.map(|i| i + 8)))
+        .collect();
+    let mut shell = Body::mesh(Mesh::new(vertices, triangles).unwrap());
+    shell.restitution = 1.;
+    let mut w = free();
+    w.add(shell);
+    let mut b = spinning_body(cube(0.2, false));
+    b.velocity[1] = 3.;
+    w.add(b);
+    assert_eq!(w.step(0.2).unwrap().contacts, 0);
+    assert_eq!(w.step(0.2).unwrap().contacts, 1);
+    near(w.bodies()[1].position[1], 0.4, 1e-9);
+    near(w.bodies()[1].velocity[1], -3., 1e-9);
+}
+
+#[test]
+fn very_small_mesh_inertia_still_balances_a_centred_line_impact() {
+    let mut w = free();
+    let mut wall = Body::mesh(cube(2., false));
+    wall.position[2] = -2.;
+    wall.restitution = 1.;
+    w.add(wall);
+    let mut b = spinning_body(cube(0.5, false));
+    let (s, c) = std::f64::consts::FRAC_PI_8.sin_cos();
+    b.orientation = [c, 0., s, 0.];
+    b.position[2] = 0.7 + std::f64::consts::FRAC_1_SQRT_2;
+    b.velocity[2] = -1.;
+    b.mesh_inertia = Some(0.001);
+    w.add(b);
+    w.step(0.70000001).unwrap();
+    near(w.bodies()[1].velocity[2], 1., 1e-9);
+    for spin in w.bodies()[1].angular_velocity {
+        near(spin, 0., 1e-9);
+    }
+}
+
+#[test]
+fn uniform_gravity_does_not_dampen_a_slow_free_fall_collision() {
+    let mut w = World::new([10., 0., 0.]);
+    w.add(ball(0., 0.01, 1.));
+    w.add(ball(1.00002, 0., 1.));
+    assert!(w.step(0.004).unwrap().contacts > 0);
+    // At 2 ms, equal masses exchange their relative velocities. Both
+    // gain the same 0.04 m/s from gravity over the complete interval.
+    near(w.bodies()[0].velocity[0], 0.04, 1e-10);
+    near(w.bodies()[1].velocity[0], 0.05, 1e-10);
 }

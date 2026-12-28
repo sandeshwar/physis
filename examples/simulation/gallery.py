@@ -35,13 +35,23 @@ EXTENDED = {
 }
 
 
-def pack(directory, executable, extended=False, gpu_wave=False):
+REALISM = {
+    "rotors": (["rotors.phys"], 91 * 2, [2, 3, 4, 10, 11, 12, 13, 14]),
+    "cross": ([str(HERE / "cross.obj")], 60 * 3, [2, 3, 4]),
+    "cloud": (["cloud.phys"], 61 * 48**2, [4, 6, 7]),
+    "reaction": (["reaction.phys"], 25 * 24**3, [4, 11, 12]),
+}
+
+
+def pack(directory, executable, extended=False, gpu_wave=False, realism=False):
     data = {}
-    runs = RUNS | EXTENDED if extended else RUNS
+    runs = REALISM if realism else (RUNS | EXTENDED if extended else RUNS)
     for name, (options, count, columns) in runs.items():
         path = directory / (name + ".csv")
         if executable:
-            if name in EXTENDED:
+            if name == "cross":
+                command = ["simulate", "mesh", *options]
+            elif name in EXTENDED or name in REALISM:
                 command = ["run", str(HERE / options[0]), "--backend", "cpu"]
             elif name == "wave" and gpu_wave:
                 command = ["run", str(HERE / "wave.phys"), "--backend", "gpu"]
@@ -56,6 +66,8 @@ def pack(directory, executable, extended=False, gpu_wave=False):
             for n, row in enumerate(rows, 1):
                 # Use one near-central z layer for the pressure map.
                 if name == "blast" and (n - 1) // (28 * 28) % 28 != 14:
+                    continue
+                if name == "reaction" and (n - 1) // (24 * 24) % 24 != 12:
                     continue
                 for j in columns:
                     item = row[j]
@@ -73,19 +85,24 @@ if __name__ == "__main__":
     parser.add_argument("--binary", default="target/release/physis")
     parser.add_argument("--output", type=Path, default=Path("physis-gallery.html"))
     parser.add_argument("--samples", type=Path, help="reuse CSV files from these exact runs")
-    parser.add_argument("--extended", action="store_true", help="add moving prisms, 3D weather and combustion")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--realism", action="store_true", help="play rotating crosses, warm rain and reacting gas")
+    views.add_argument("--extended", action="store_true", help="add moving prisms, 3D weather and combustion")
     parser.add_argument("--gpu-wave", action="store_true", help="run the electromagnetic wave on a GPU backend")
     args = parser.parse_args()
-    if args.gpu_wave and args.samples:
-        parser.error("--gpu-wave requires a fresh run")
+    if args.gpu_wave and (args.samples or args.realism):
+        parser.error("--gpu-wave requires a fresh run that includes the wave")
     with tempfile.TemporaryDirectory() as temp:
         measurements = pack(args.samples or Path(temp), None if args.samples else args.binary,
-                            args.extended, args.gpu_wave)
+                            args.extended, args.gpu_wave, args.realism)
     template = (HERE / "gallery.html.in").read_text(encoding="utf-8")
     backend = "GPU wave, CPU for other models" if args.gpu_wave else "CPU simulations"
     if args.samples:
         backend = "Saved samples"
     template = template.replace("/*BACKEND*/", backend)
+    if args.realism:
+        template = template.replace("Eight experiments", "Spinning solids, clouds and combustion")
+        template = template.replace("The mesh, ray and voltage views explore static results.", "")
     with args.output.open("x", encoding="utf-8") as out:
         out.write(template.replace("/*MEASUREMENTS*/", json.dumps(measurements)))
     print(args.output)

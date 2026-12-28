@@ -213,3 +213,54 @@ fn rejects_bad_reactions_and_rolls_back_failed_steps() {
     assert_eq!(gas.heat_released(), 0.);
     assert_eq!(gas.time(), 0.);
 }
+
+#[test]
+fn sampling_does_not_change_dynamics_even_for_multiple_outputs_per_step() {
+    use physis_sim::gas::{FiniteRate, Species};
+    let inert = Gas::averaged_blast(8, 4.).unwrap();
+    let reactive = inert
+        .clone()
+        .with_finite_rate(FiniteRate::default(), |_| Species {
+            fuel: 0.35,
+            oxidizer: 0.45,
+            products: 0.,
+        })
+        .unwrap();
+    for mut initial in [inert, reactive] {
+        initial.step(1e-5).unwrap();
+        let duration = 1e-4;
+        let mut reference = initial.clone();
+        let steps = reference.step(duration).unwrap();
+        assert!(steps < 40);
+        for intervals in [1, 40, 80] {
+            let mut gas = initial.clone();
+            let mut seen = 0;
+            let actual = gas
+                .step_sampled(duration, intervals, &mut |sample| {
+                    let time = initial.time() + duration * (f64::from(seen) / f64::from(intervals));
+                    assert!((time - sample.time()).abs() < 1e-18);
+                    assert!((initial.total_energy() - sample.total_energy()).abs() < 1e-7);
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, intervals + 1);
+            assert_eq!(actual, steps);
+            assert!(reference.cells().eq(gas.cells()));
+            assert_eq!(reference.species_masses(), gas.species_masses());
+            assert_eq!(reference.heat_released(), gas.heat_released());
+        }
+        let mut gas = initial.clone();
+        let result = gas.step_sampled(duration, 2, &mut |sample| {
+            if sample.time() > initial.time() {
+                Err("write failed".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err(), "write failed");
+        assert!(initial.cells().eq(gas.cells()));
+        assert_eq!(initial.time(), gas.time());
+        assert_eq!(initial.species_masses(), gas.species_masses());
+    }
+}

@@ -14,6 +14,8 @@ pub trait Solver: Clone {
     fn max_speed(&self) -> f64;
     /// Positive x, y and vertical face velocities. In a slice y is unused.
     fn faces(&self, i: isize, j: isize, k: isize) -> [f64; 3];
+    /// Cell-centred horizontal components for the vertical shear estimate.
+    fn horizontal(&self, i: isize, j: isize, k: isize) -> [f64; 2];
     fn advance(&mut self, anomaly: &[f64], dt: f64) -> Result<f64, String>;
 }
 
@@ -42,6 +44,11 @@ impl Solver for IncompressibleFlow {
     fn faces(&self, i: isize, _: isize, k: isize) -> [f64; 3] {
         let v = self.velocity();
         [v.x_at(i + 1, k), 0.0, v.y_at(i, k + 1)]
+    }
+
+    fn horizontal(&self, i: isize, _: isize, k: isize) -> [f64; 2] {
+        let v = self.velocity();
+        [0.5 * (v.x_at(i, k) + v.x_at(i + 1, k)), 0.0]
     }
 
     fn advance(&mut self, anomaly: &[f64], dt: f64) -> Result<f64, String> {
@@ -88,6 +95,14 @@ impl Solver for IncompressibleFlow3D {
             v.x_at(i + 1, j, k),
             v.y_at(i, j + 1, k),
             v.z_at(i, j, k + 1),
+        ]
+    }
+
+    fn horizontal(&self, i: isize, j: isize, k: isize) -> [f64; 2] {
+        let v = self.velocity();
+        [
+            0.5 * (v.x_at(i, j, k) + v.x_at(i + 1, j, k)),
+            0.5 * (v.y_at(i, j, k) + v.y_at(i, j + 1, k)),
         ]
     }
 

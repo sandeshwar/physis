@@ -242,6 +242,27 @@ pub(super) struct Weather {
     /// Evaporation time of rain in dry air in seconds (0 disables evaporation)
     #[arg(long, default_value_t = 0.)]
     rain_evaporation: f64,
+    /// Ambient vapour mixing ratio as a fraction of saturation (0–1)
+    #[arg(long, default_value_t = 0.90)]
+    humidity: f64,
+    /// Background temperature decrease in K/m (−0.01 to 0.015)
+    #[arg(long, default_value_t = 0.007, allow_negative_numbers = true)]
+    lapse_rate: f64,
+    /// Sensible heat flux in W/m² at the ground, positive upward
+    #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
+    surface_heat: f64,
+    /// Latent heat flux from ground evaporation in W/m² (nonnegative)
+    #[arg(long, default_value_t = 0.)]
+    surface_latent: f64,
+    /// Background eddy viscosity and diffusivity in m²/s
+    #[arg(long, default_value_t = 2.)]
+    mixing: f64,
+    /// Vertical scalar mixing length in m for shear and unstable layers (0 disables)
+    #[arg(long, default_value_t = 0.)]
+    mixing_length: f64,
+    /// Allow raindrops to collect cloud water and vary fall speed with concentration
+    #[arg(long)]
+    warm_rain: bool,
     /// Simulated seconds
     #[arg(long, default_value_t = 120.)]
     duration: f64,
@@ -260,6 +281,13 @@ impl Weather {
         let mut cfg = AtmosphereConfig::new(n);
         cfg.wind = self.wind;
         cfg.rain_evaporation = self.rain_evaporation;
+        cfg.humidity = self.humidity;
+        cfg.lapse_rate = self.lapse_rate;
+        cfg.surface_heat = self.surface_heat;
+        cfg.surface_latent = self.surface_latent;
+        cfg.mixing = self.mixing;
+        cfg.mixing_length = self.mixing_length;
+        cfg.warm_rain = self.warm_rain;
         if self.volume {
             self.record(Atmosphere3D::plume_with(cfg, self.dry)?, out)
         } else {
@@ -280,6 +308,7 @@ impl Weather {
             ("²", "kg/m", "")
         };
         let water = air.water();
+        let energy = air.moist_static_energy();
         let dx = air.config().side / n as f64;
         let mut steps = 0;
         let mut highest_cloud = 0_f64;
@@ -321,11 +350,15 @@ impl Weather {
             .map(|(i, c)| c.smoke * (0.5 + (i / layer) as f64) * dx)
             .sum::<f64>()
             / smoke;
+        let joules = if self.volume { "J" } else { "J/m" };
+        let water_error = air.water() + air.fallout() - water - air.surface_water();
+        let energy_error = air.moist_static_energy() - energy - air.surface_energy();
         Ok(format!(
-            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | water balance error {:.3e} {units}",
+            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | surface vapour {:.6e} {units} | water balance error {water_error:.3e} {units}\nsurface energy {:.6e} {joules} | moist static energy balance error {energy_error:.3e} {joules}",
             air.time(),
             air.fallout(),
-            air.water() + air.fallout() - water
+            air.surface_water(),
+            air.surface_energy()
         ))
     }
 }

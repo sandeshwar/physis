@@ -142,11 +142,52 @@ fn failures_neither_overwrite_inputs_nor_leave_partial_samples() {
     fs::remove_file(&csv).unwrap();
     for args in [
         &["blast", "--duration", "NaN"][..],
+        &["blast", "--finite-rate", "--combustion"],
+        &["blast", "--finite-rate", "--fuel", "NaN"],
+        &["blast", "--finite-rate", "--oxidizer", "0.7"],
+        &["blast", "--fuel", "0.5"],
+        &["weather", "--dry", "--surface-latent", "1"],
+        &["weather", "--humidity", "1.1"],
+        &["weather", "--lapse-rate", "0.1"],
+        &["collide", "--mesh", PRISM, "--mesh-orientation=0,0,0,0"],
         &["collide", "--sphere=1,2,3"],
         &["wave", "--index", "0"],
         &["weather", "--frames", "0"],
     ] {
         assert!(!run(args, &csv).status.success());
         assert!(!csv.exists());
+    }
+}
+
+#[test]
+fn inert_and_reactive_modes_share_the_same_initial_energy() {
+    let args = [
+        "blast",
+        "--grid",
+        "8",
+        "--ratio",
+        "4",
+        "--frames",
+        "1",
+        "--duration",
+        "0.00008",
+    ];
+    let (_, inert) = samples(&args);
+    for options in [
+        &["--combustion"][..],
+        &["--finite-rate", "--fuel", "0"],
+        &["--finite-rate", "--oxidizer", "0"],
+    ] {
+        let (_, reactive) = samples(&[args.as_slice(), options].concat());
+        // The premixed case reacts. With either reactant missing, the
+        // finite-rate case must still agree after transport.
+        let n = if options[0] == "--combustion" {
+            512
+        } else {
+            1024
+        };
+        for (a, b) in inert.lines().zip(reactive.lines()).skip(1).take(n) {
+            assert_eq!(a, b.split(',').take(9).collect::<Vec<_>>().join(","));
+        }
     }
 }

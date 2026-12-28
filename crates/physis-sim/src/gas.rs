@@ -5,10 +5,17 @@
 //! the more diffusive local Lax–Friedrichs flux.
 //!
 //! This is a first-order Euler solver for pressure waves, including the
-//! expansion after an energy release. An optional premixed reaction converts
-//! a finite chemical energy reserve into heat. It omits species chemistry,
-//! radiation and debris. A one-cell axis is homogeneous and has no faces.
+//! expansion after an energy release. Optional [Combustion] or [FiniteRate]
+//! kinetics convert stored chemical energy into heat. Reactants and products
+//! move with the gas. Mixing occurs through numerical diffusion only, so
+//! a predicted reaction front can depend on resolution. The model omits
+//! detailed chemistry, thermal conduction, radiation and debris. A one-cell
+//! axis is homogeneous and has no faces.
 
+mod averaged;
+mod chemistry;
+use chemistry::Reaction;
+pub use chemistry::{FiniteRate, Species};
 use std::array::from_fn;
 
 /// Primitive gas state in SI units.
@@ -136,37 +143,6 @@ pub struct Combustion {
     pub heat: f64,
 }
 
-#[derive(Debug, Clone)]
-struct Reaction {
-    law: Combustion,
-    unburned: Vec<f64>,
-    burned_density: physis_discir::KahanSum,
-}
-
-impl Reaction {
-    fn burn(&mut self, state: &mut [State], gamma: f64, dt: f64) -> Result<(), String> {
-        let law = self.law;
-        let fraction = -(-dt / law.burn_time).exp_m1();
-        for (fuel, u) in self.unburned.iter_mut().zip(state) {
-            let cell = Cell::recover(*u, gamma).ok_or("invalid gas state")?;
-            let temperature = (cell.pressure / cell.density) / law.gas_constant;
-            if !temperature.is_normal() {
-                return Err("gas temperature out of range".into());
-            }
-            if temperature >= law.ignition {
-                let burnt = *fuel * fraction;
-                *fuel -= burnt;
-                self.burned_density.add(burnt);
-                u[4] += burnt * law.heat;
-                if !Cell::recover(*u, gamma).is_some_and(|q| q.sound(gamma).is_normal()) {
-                    return Err("heat release exceeds numerical range".into());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// A finite volume gas domain. Coordinates run from zero to the box lengths.
 #[derive(Debug, Clone)]
 pub struct Gas {
@@ -246,65 +222,6 @@ impl Gas {
         })
     }
 
-    /// Attach a reaction to an initial state. The callback gives an
-    /// unburned mass fraction between zero and one at each cell index.
-    pub fn with_combustion(
-        mut self,
-        law: Combustion,
-        mut fraction: impl FnMut([usize; 3]) -> f64,
-    ) -> Result<Self, String> {
-        if self.time != 0.
-            || self.reaction.is_some()
-            || ![law.gas_constant, law.ignition, law.burn_time, law.heat]
-                .iter()
-                .all(|x| x.is_normal() && *x > 0.)
-        {
-            return Err("combustion requires fresh gas and positive finite parameters".into());
-        }
-        let [nx, ny, _] = self.shape;
-        let mut unburned = Vec::with_capacity(self.state.len());
-        for (i, cell) in self.state.iter().enumerate() {
-            let f = fraction([i % nx, i / nx % ny, i / (nx * ny)]);
-            if !(0.0..=1.0).contains(&f) || !(cell[4] + f * cell[0] * law.heat).is_finite() {
-                return Err("invalid unburned fraction or energy".into());
-            }
-            unburned.push(f * cell[0]);
-        }
-        self.reaction = Some(Reaction {
-            law,
-            unburned,
-            burned_density: physis_discir::KahanSum::new(),
-        });
-        if !self.total_energy().is_finite() {
-            return Err("chemical energy out of range".into());
-        }
-        Ok(self)
-    }
-
-    /// Unburned mixture in kg/m³, x fastest, if combustion is active.
-    pub fn unburned_density(&self) -> Option<&[f64]> {
-        self.reaction.as_ref().map(|r| r.unburned.as_slice())
-    }
-
-    /// Energy actually converted to heat in joules. Transport across open
-    /// boundaries can also change the reserve but does not count as burning.
-    pub fn heat_released(&self) -> f64 {
-        self.reaction.as_ref().map_or(0., |r| {
-            r.burned_density.value() * self.spacing.iter().product::<f64>() * r.law.heat
-        })
-    }
-
-    /// Stored chemical energy in joules.
-    pub fn chemical_energy(&self) -> f64 {
-        self.reaction.as_ref().map_or(0., |r| {
-            let mut sum = physis_discir::KahanSum::new();
-            for &mass in &r.unburned {
-                sum.add(mass);
-            }
-            sum.value() * self.spacing.iter().product::<f64>() * r.law.heat
-        })
-    }
-
     /// Energy in joules, including kinetic, thermal and chemical energy.
     pub fn total_energy(&self) -> f64 {
         self.totals()[4] + self.chemical_energy()
@@ -358,14 +275,37 @@ impl Gas {
     /// Advance for a positive duration with adaptive internal time steps.
     /// An invalid state or work limit leaves the entire input untouched.
     pub fn step(&mut self, dt: f64) -> Result<usize, String> {
+        self.step_sampled(dt, 0, &mut |_| Ok(()))
+    }
+
+    /// As [Gas::step], with equally spaced observations including both
+    /// endpoints. Zero intervals disables output. A sample inside a solver
+    /// step advances a private copy for the shorter interval. The observed
+    /// state never feeds back into the main trajectory. The returned count
+    /// includes only steps on that trajectory. An output error leaves the
+    /// gas unchanged but cannot undo side effects of the observer.
+    pub fn step_sampled(
+        &mut self,
+        dt: f64,
+        intervals: u32,
+        observe: &mut dyn FnMut(&Gas) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let end = self.time + dt;
         if !end.is_finite() || end <= self.time {
             return Err("gas duration must be positive, finite and advance time".into());
         }
+        let sample_time = |i: u32| self.time + dt * (f64::from(i) / f64::from(intervals));
+        let mut frame = 1;
+        if intervals > 0 {
+            if intervals > 10_000 || (1..=intervals).any(|i| sample_time(i) <= sample_time(i - 1)) {
+                return Err("gas sampling needs at most 10000 distinct intervals".into());
+            }
+            observe(self)?;
+        }
         let mut state = self.state.clone();
         let mut reaction = self.reaction.clone();
         let mut transport = if reaction.is_some() {
-            vec![0.; state.len()]
+            vec![[0.; 3]; state.len()]
         } else {
             Vec::new()
         };
@@ -385,7 +325,7 @@ impl Gas {
                 // Bound acoustic speeds even if all remaining energy is released.
                 let mut heated = q;
                 if let Some(r) = &reaction {
-                    heated.pressure += (self.gamma - 1.) * r.law.heat * r.unburned[i];
+                    heated.pressure += (self.gamma - 1.) * r.maximum_release(i);
                 }
                 let c = heated.sound(self.gamma);
                 if !c.is_normal() {
@@ -402,7 +342,7 @@ impl Gas {
                 .sum::<f64>();
             let mut h = (0.45 / rate).min(end - time);
             if let Some(r) = &reaction {
-                h = h.min(0.05 * r.law.burn_time);
+                h = h.min(r.step_limit());
             }
             if !rate.is_normal() || (end - time) / h > (10_000 - steps) as f64 {
                 return Err("gas CFL bound requires a shorter interval".into());
@@ -410,14 +350,16 @@ impl Gas {
             // Bracket conservative transport with two half reactions.
             // A hot cell can cool during transport. Account for that initial
             // ignition even when the final temperature is below threshold.
-            let backup = reaction.as_ref().map(|r| (state.clone(), r.clone()));
+            let need_sample = frame < intervals && sample_time(frame) <= time + h;
+            let backup =
+                (reaction.is_some() || need_sample).then(|| (state.clone(), reaction.clone()));
             let mut retries = 0;
             loop {
                 if time + h <= time || retries > 16 {
                     return Err("cannot resolve a positive gas state".into());
                 }
                 rhs.fill([0.; 5]);
-                transport.fill(0.);
+                transport.fill([0.; 3]);
                 if let Some(r) = &mut reaction {
                     r.burn(&mut state, self.gamma, h * 0.5)?;
                     for (p, u) in prim.iter_mut().zip(&state) {
@@ -434,8 +376,10 @@ impl Gas {
                         if pos == 0 && self.boundary[a] != Boundary::Periodic {
                             let f = self.outer_flux(prim[i], a, true);
                             if let Some(r) = &reaction {
-                                transport[i] +=
-                                    (f[0] / self.spacing[a]) * (r.unburned[i] / prim[i].density);
+                                let species = r.flux(i, prim[i].density, f[0] / self.spacing[a]);
+                                for (change, flow) in transport[i].iter_mut().zip(species) {
+                                    *change += flow;
+                                }
                             }
                             for (value, flux) in rhs[i].iter_mut().zip(f) {
                                 *value += flux / self.spacing[a]
@@ -448,8 +392,10 @@ impl Gas {
                         } else {
                             let f = self.outer_flux(prim[i], a, false);
                             if let Some(r) = &reaction {
-                                transport[i] -=
-                                    (f[0] / self.spacing[a]) * (r.unburned[i] / prim[i].density);
+                                let species = r.flux(i, prim[i].density, f[0] / self.spacing[a]);
+                                for (change, flow) in transport[i].iter_mut().zip(species) {
+                                    *change -= flow;
+                                }
                             }
                             for (value, flux) in rhs[i].iter_mut().zip(f) {
                                 *value -= flux / self.spacing[a]
@@ -460,10 +406,11 @@ impl Gas {
                         if let Some(r) = &reaction {
                             // Use the same mass crossing this face for the reactant.
                             let up = if flux[0] >= 0. { i } else { j };
-                            let exchange =
-                                (flux[0] / self.spacing[a]) * (r.unburned[up] / prim[up].density);
-                            transport[i] -= exchange;
-                            transport[j] += exchange;
+                            let species = r.flux(up, prim[up].density, flux[0] / self.spacing[a]);
+                            for (k, flow) in species.into_iter().enumerate() {
+                                transport[i][k] -= flow;
+                                transport[j][k] += flow;
+                            }
                         }
                         for (k, value) in flux.into_iter().enumerate() {
                             let exchange = value / self.spacing[a];
@@ -480,19 +427,15 @@ impl Gas {
                     {
                         return false;
                     }
-                    if let Some(r) = &reaction {
-                        let mass = r.unburned[i] + h * transport[i];
-                        let tol = 64. * f64::EPSILON * next[0];
-                        if !(-tol..=next[0] + tol).contains(&mass) {
-                            return false;
-                        }
-                    }
-                    true
+                    // The reaction snapshot is restored on every rejected trial.
+                    reaction
+                        .as_mut()
+                        .is_none_or(|r| r.advect(i, next[0], transport[i], h))
                 });
                 if !valid {
                     if let Some((initial, law)) = &backup {
                         state.clone_from(initial);
-                        reaction = Some(law.clone());
+                        reaction.clone_from(law);
                     }
                     h *= 0.5;
                     retries += 1;
@@ -502,20 +445,39 @@ impl Gas {
                     *u = update(u, du);
                 }
                 if let Some(r) = &mut reaction {
-                    // Clamp only roundoff at fraction zero and one.
-                    for (i, m) in r.unburned.iter_mut().enumerate() {
-                        *m = (*m + h * transport[i]).clamp(0., state[i][0]);
-                    }
                     r.burn(&mut state, self.gamma, h * 0.5)?;
                 }
                 break;
             }
+            // Use the accepted time increment. A rejected trial may
+            // have shortened it so the next sample is still in the future.
+            while frame < intervals && sample_time(frame) <= time + h {
+                let (old, law) = backup
+                    .as_ref()
+                    .expect("saved state for intermediate sample");
+                let mut sample = Gas {
+                    state: old.clone(),
+                    reaction: law.clone(),
+                    time,
+                    ..*self
+                };
+                sample.step(sample_time(frame) - time)?;
+                observe(&sample)?;
+                frame += 1;
+            }
             time += h;
             steps += 1;
         }
-        self.reaction = reaction;
-        self.state = state;
-        self.time = end;
+        let result = Gas {
+            state,
+            reaction,
+            time: end,
+            ..*self
+        };
+        if intervals > 0 {
+            observe(&result)?;
+        }
+        *self = result;
         Ok(steps)
     }
 }

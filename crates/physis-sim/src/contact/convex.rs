@@ -1,13 +1,18 @@
-//! Fixed-orientation polytope pairs. Precompute projection intervals for
-//! each face normal and each cross product of edges. Only the relative
-//! translation changes during flight, bisection or position projection.
+//! Choose the narrow-phase solver once per solid pair, caching data shared
+//! by its substeps. With fixed, convex shapes we can precompute projection
+//! intervals for face normals and edge cross products. Otherwise pass the
+//! original boundaries to the surface solver, including for large hulls.
 
+use super::surface::Solid;
 use super::{Body, Shape, V, cross, dot, norm, rotate, scale, sub};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) struct Pairs(HashMap<(usize, usize), Pair>);
 
-pub(super) struct Pair(Vec<Slab>);
+pub(super) struct Pair {
+    slabs: Vec<Slab>,
+    pub(super) solids: Option<[Arc<Solid>; 2]>,
+}
 
 struct Slab {
     axis: V,
@@ -45,9 +50,9 @@ fn push_unique(axes: &mut Vec<V>, n: V) {
 }
 
 impl Polytope {
-    fn new(body: &Body) -> Result<Self, String> {
+    fn new(body: &Body) -> Option<Self> {
         if body.mesh_inertia.is_some() {
-            return Err("mesh-to-box and mesh-to-mesh contacts require locked rotation".into());
+            return None;
         }
         let mut vertices = Vec::new();
         let mut normals = Vec::new();
@@ -63,11 +68,7 @@ impl Polytope {
                 edges = normals.clone();
             }
             Shape::Mesh(mesh) => {
-                mesh.validate_solid().map_err(|e| {
-                    format!(
-                        "mesh-to-box and mesh-to-mesh contacts require closed convex solids: {e}"
-                    )
-                })?;
+                mesh.validate_solid().ok()?;
                 let mut used = vec![false; mesh.vertices().len()];
                 for &i in mesh.triangles().iter().flatten() {
                     if !used[i] {
@@ -78,7 +79,7 @@ impl Polytope {
                 // This direct SAT reference path is for modest convex hulls.
                 // Do not accidentally run a quadratic search on a visual mesh.
                 if vertices.len().saturating_mul(mesh.triangles().len()) > 1_000_000 {
-                    return Err("convex mesh contact exceeds the face/vertex work limit, use a simpler hull".into());
+                    return None;
                 }
                 let (lo, hi) = mesh.bounds();
                 let tolerance = 256. * f64::EPSILON * norm(sub(hi, lo));
@@ -89,9 +90,7 @@ impl Polytope {
                     let (lo, hi) = project(&vertices, normal);
                     let plane = dot(a, normal);
                     if !plane.is_finite() || (plane - lo > tolerance && hi - plane > tolerance) {
-                        return Err(
-                            "mesh-to-box and mesh-to-mesh contacts require convex solids".into(),
-                        );
+                        return None;
                     }
                     push_unique(&mut normals, normal);
                     for e in [sub(a, b), sub(b, c), sub(c, a)] {
@@ -101,7 +100,7 @@ impl Polytope {
             }
             _ => unreachable!("polytope contacts only"),
         }
-        Ok(Self {
+        Some(Self {
             vertices,
             normals,
             edges,
@@ -112,7 +111,8 @@ impl Polytope {
 impl Pairs {
     pub(super) fn new(bodies: &[Body], size: &mut f64) -> Result<Self, String> {
         let mut pairs = HashMap::new();
-        let mut cache: HashMap<usize, Polytope> = HashMap::new();
+        let mut cache: HashMap<usize, Option<Polytope>> = HashMap::new();
+        let mut surfaces: HashMap<usize, Arc<Solid>> = HashMap::new();
         for (i, a) in bodies
             .iter()
             .enumerate()
@@ -127,12 +127,30 @@ impl Pairs {
                 }
                 for index in [i, j] {
                     if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(index) {
-                        slot.insert(Polytope::new(&bodies[index])?);
+                        slot.insert(Polytope::new(&bodies[index]));
                     }
                 }
                 let key = (i.min(j), i.max(j));
-                let pair = Pair::new(&cache[&key.0], &cache[&key.1], size)?;
-                pairs.insert(key, pair);
+                if let (Some(x), Some(y)) = (&cache[&key.0], &cache[&key.1])
+                    && let Some(pair) = Pair::new(x, y, size)?
+                {
+                    pairs.insert(key, pair);
+                    continue;
+                }
+                for index in [i, j] {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = surfaces.entry(index) {
+                        slot.insert(Arc::new(Solid::new(&bodies[index])?));
+                    }
+                }
+                let solids = [key.0, key.1].map(|id| Arc::clone(&surfaces[&id]));
+                *size = size.min(0.5 * (solids[0].feature + solids[1].feature));
+                pairs.insert(
+                    key,
+                    Pair {
+                        slabs: Vec::new(),
+                        solids: Some(solids),
+                    },
+                );
             }
         }
         Ok(Self(pairs))
@@ -143,7 +161,7 @@ impl Pairs {
 }
 
 impl Pair {
-    fn new(a: &Polytope, b: &Polytope, size: &mut f64) -> Result<Self, String> {
+    fn new(a: &Polytope, b: &Polytope, size: &mut f64) -> Result<Option<Self>, String> {
         let mut slabs = Vec::new();
         let axes = a.normals.iter().chain(&b.normals).copied().chain(
             a.edges
@@ -155,9 +173,7 @@ impl Pair {
         let count = a.vertices.len() + b.vertices.len();
         for axis in axes {
             if slabs.len() >= 16_777_216 / count {
-                return Err(
-                    "convex contact exceeds the projection work limit, use simpler hulls".into(),
-                );
+                return Ok(None);
             }
             let (amin, amax) = project(&a.vertices, axis);
             let (bmin, bmax) = project(&b.vertices, axis);
@@ -168,14 +184,17 @@ impl Pair {
             *size = size.min((high - low) * 0.5);
             slabs.push(Slab { axis, low, high });
         }
-        Ok(Self(slabs))
+        Ok(Some(Self {
+            slabs,
+            solids: None,
+        }))
     }
 
     /// For delta = position_a - position_b, all low <= delta·axis <= high
     /// must hold. The closest endpoint gives the minimum separating move.
     pub(super) fn overlap(&self, delta: V) -> (V, f64) {
         let mut result = ([0.; 3], f64::INFINITY);
-        for slab in &self.0 {
+        for slab in &self.slabs {
             let center = dot(delta, slab.axis);
             let (d0, d1) = (center - slab.low, slab.high - center);
             if d0 < result.1 {

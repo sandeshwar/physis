@@ -127,6 +127,18 @@ fn invalid_experiments_have_source_diagnostics() {
         "experiment collide { mesh: \"a.obj\", mesh_velocity: (1,2,3)<m/s> }",
         "experiment collide { sphere: (1,2,3) }",
         "experiment weather { volume: 1 }",
+        "experiment weather { humidity: 1.01 }",
+        "experiment weather { lapse_rate: 0.016<K/m> }",
+        "experiment weather { surface_heat: 12<W> }",
+        "experiment weather { mixing_length: -1<m> }",
+        "experiment weather { mixing: -1<m²/s> }",
+        "experiment weather { dry: true, surface_latent: 1<W/m²> }",
+        "experiment blast { combustion: true, finite_rate: true }",
+        "experiment blast { fuel: 0.1 }",
+        "experiment blast { finite_rate: true, fuel: 0.61 }",
+        "experiment blast { finite_rate: true, oxidizer: -0.1 }",
+        "experiment collide { mesh: \"a.obj\", mesh_orientation: (1,1,0,0) }",
+        "experiment collide { mesh: \"a.obj\", mesh: \"b.obj\", mesh_orientation: (1,0,0,0) }",
         "experiment wave {} experiment mesh {}",
         "experiment blast {} material M { x: 1 }",
     ] {
@@ -234,4 +246,94 @@ fn gpu_module_samples_match_cpu_or_report_an_unavailable_device() {
         let scale = if i % 7 == 6 { 299792458. } else { 1. };
         assert!((a - b).abs() * scale < 1e-9, "sample {i}: {a} vs {b}");
     }
+}
+
+#[test]
+fn new_experiments_check_format_and_compile_to_si() {
+    for (name, expected) in [
+        ("rotors", "mesh_inertia: 0.248"),
+        ("cloud", "surface_latent: 250"),
+        ("reaction", "duration: 0.0006"),
+    ] {
+        let p = example(name);
+        ok("fmt", &p, &["--check"]);
+        ok("check", &p, &[]);
+        let plan = ok("compile", &p, &[]);
+        assert!(plan.contains(expected), "{plan}");
+    }
+}
+
+fn samples(name: &str, options: &[&str], header: &str) -> (String, Vec<Vec<f64>>) {
+    let p = temp("csv");
+    let mut args = options.to_vec();
+    args.extend(["--csv", p.to_str().unwrap()]);
+    let report = ok("run", &example(name), &args);
+    let csv = fs::read_to_string(&p).unwrap();
+    fs::remove_file(p).unwrap();
+    let mut lines = csv.lines();
+    assert!(lines.next().unwrap().ends_with(header));
+    let rows = lines
+        .map(|line| line.split(',').map(|x| x.parse::<f64>().unwrap()).collect())
+        .collect();
+    (report, rows)
+}
+
+#[test]
+fn spinning_concave_solids_bounce_and_exchange_spin() {
+    let (_, rows) = samples("rotors", &[], ",qw,qx,qy,qz");
+    assert_eq!(rows.len(), 2 * 91);
+    assert!((rows[1][14] + 0.25881904510252074).abs() < 1e-12);
+    let mut changed = false;
+    for pair in rows.chunks_exact(2) {
+        for b in pair {
+            let norm = b[11..15].iter().map(|x| x * x).sum::<f64>();
+            assert!((norm - 1.).abs() < 1e-11);
+        }
+        for (u, v) in pair[0][5..8].iter().zip(&pair[1][5..8]) {
+            assert!((u + v).abs() < 1e-10);
+        }
+        changed |= (pair[0][10] - 1.5).abs() > 1e-4;
+    }
+    assert!(changed);
+    assert!(rows.last().unwrap()[5] > 0.);
+}
+
+#[test]
+fn finite_rate_csv_accounts_for_both_reactants_and_products() {
+    let (report, rows) = samples(
+        "reaction",
+        &["--grid", "8"],
+        ",fuel_kg_m3,oxidizer_kg_m3,products_kg_m3,temperature_K",
+    );
+    assert!(report.contains("heat released"));
+    assert_eq!(rows.len(), 25 * 512);
+    for row in &rows {
+        let rho = row[4];
+        assert!((row[9] + 0.5 * row[11] - 0.35 * rho).abs() < 1e-10);
+        assert!((row[10] + 0.5 * row[11] - 0.45 * rho).abs() < 1e-10);
+        assert!(row[9..].iter().all(|q| q.is_finite() && *q >= 0.));
+        assert!((row[12] * rho * 287. - row[5]).abs() < 1e-8);
+    }
+    assert!(rows.iter().any(|row| row[11] > 1e-5));
+}
+
+#[test]
+fn heated_surface_supplies_vapour_in_slice_and_volume() {
+    let p = temp("phys");
+    for volume in [true, false] {
+        fs::write(&p,format!("experiment weather {{ volume: {volume}, grid: 6, frames: 1, humidity: 0, surface_heat: -10<W/m²>, surface_latent: 250<W/m²>, lapse_rate: -0.005<K/m>, warm_rain: true, mixing_length: 8<m>, duration: 1<s> }}")).unwrap();
+        let report = ok("run", &p, &[]);
+        let added = if volume { 100. } else { 0.1 };
+        let water = report
+            .split("surface vapour ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((water - added).abs() < 1e-8, "{report}");
+    }
+    fs::remove_file(p).unwrap();
 }

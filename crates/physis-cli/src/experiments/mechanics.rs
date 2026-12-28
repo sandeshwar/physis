@@ -111,6 +111,9 @@ pub(super) struct ContactOptions {
     /// Mesh angular velocity in rad/s. Rotation requires a positive inertia
     #[arg(long,requires="mesh",value_name="WX,WY,WZ",allow_hyphen_values=true,value_parser=components::<3>)]
     mesh_spin: Vec<[f64; 3]>,
+    /// Initial mesh orientation as a unit quaternion (default 1,0,0,0)
+    #[arg(long,requires="mesh",value_name="W,X,Y,Z",allow_hyphen_values=true,value_parser=components::<4>)]
+    mesh_orientation: Vec<[f64; 4]>,
     /// Add a horizontal floor at this height in metres
     #[arg(long, allow_negative_numbers = true)]
     floor: Option<f64>,
@@ -146,6 +149,7 @@ impl ContactOptions {
             ("velocity", self.mesh_velocity.len()),
             ("inertia", self.mesh_inertia.len()),
             ("spin", self.mesh_spin.len()),
+            ("orientation", self.mesh_orientation.len()),
         ] {
             if count > 0 {
                 custom_mesh = true;
@@ -181,6 +185,9 @@ impl ContactOptions {
             let mut body = Body::moving_mesh(Mesh::load(path)?, mass);
             body.position = self.mesh_position.get(index).copied().unwrap_or_default();
             body.velocity = self.mesh_velocity.get(index).copied().unwrap_or_default();
+            if let Some(q) = self.mesh_orientation.get(index) {
+                body.orientation = *q;
+            }
             body.mesh_inertia = (inertia != 0.).then_some(inertia);
             body.angular_velocity = self.mesh_spin.get(index).copied().unwrap_or_default();
             add(body);
@@ -188,7 +195,7 @@ impl ContactOptions {
         let rotating = world
             .bodies()
             .iter()
-            .any(|body| body.mesh_inertia.is_some());
+            .any(|body| body.mesh_inertia.is_some() || body.orientation != [1., 0., 0., 0.]);
         let extra = if rotating { ",qw,qx,qy,qz" } else { "" };
         let mut contacts = 0;
         out.row(format_args!(

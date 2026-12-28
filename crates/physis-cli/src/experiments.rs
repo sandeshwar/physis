@@ -2,7 +2,7 @@
 use crate::backend::{self, BackendRequest, Resolution};
 use clap::{Args, FromArgMatches, Subcommand};
 use physis_physir::check::experiment::{Plan, Value};
-use physis_sim::gas::Gas;
+use physis_sim::gas::{FiniteRate, Gas, Species};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -35,28 +35,41 @@ enum Model {
     Optics(fields::Optics),
     /// Inspect OBJ or STL triangles and optionally convert a solid to grid cells
     Mesh(mechanics::MeshOptions),
-    /// Simulate spheres, boxes and fixed obstacles in three dimensions
+    /// Simulate spheres, boxes and rotating meshes in three dimensions
     Collide(mechanics::ContactOptions),
     /// Drop liquid into a tank using 3D free-surface particles
     Splash(mechanics::SplashOptions),
     /// Expand a hot sphere of gas in a sealed 1 m cube
-    Blast {
-        /// Number of cells per axis
-        #[arg(long, default_value_t=20, value_parser=clap::value_parser!(u32).range(8..=128))]
-        grid: u32,
-        /// Enable an idealized one-step premixed reaction in hot gas
-        #[arg(long)]
-        combustion: bool,
-        /// Initial pressure inside the sphere divided by ambient pressure
-        #[arg(long, default_value_t = 8.0)]
-        ratio: f64,
-        /// Simulated seconds
-        #[arg(long, default_value_t = 0.0006)]
-        duration: f64,
-        /// Equal output intervals, each may use many internal solver steps
-        #[arg(long, default_value_t=12,value_parser=clap::value_parser!(u32).range(1..=10000))]
-        frames: u32,
-    },
+    Blast(Blast),
+}
+
+#[derive(Debug, Args)]
+struct Blast {
+    /// Number of cells per axis
+    #[arg(long, default_value_t=20, value_parser=clap::value_parser!(u32).range(8..=128))]
+    grid: u32,
+    /// Enable an idealized one-step premixed reaction in hot gas
+    #[arg(long)]
+    combustion: bool,
+    /// Initial pressure inside the sphere divided by ambient pressure
+    #[arg(long, default_value_t = 8.0)]
+    ratio: f64,
+    /// Simulated seconds
+    #[arg(long, default_value_t = 0.0006)]
+    duration: f64,
+    /// Equal output intervals, each may use many internal solver steps
+    #[arg(long, default_value_t=12,value_parser=clap::value_parser!(u32).range(1..=10000))]
+    frames: u32,
+
+    /// Track fuel and oxidizer separately with temperature-dependent reaction rates
+    #[arg(long, conflicts_with = "combustion")]
+    finite_rate: bool,
+    /// Initial fuel mass fraction (default 0.4 in finite-rate mode)
+    #[arg(long, requires = "finite_rate")]
+    fuel: Option<f64>,
+    /// Initial oxidizer mass fraction (default 0.4 in finite-rate mode)
+    #[arg(long, requires = "finite_rate")]
+    oxidizer: Option<f64>,
 }
 
 /// Stream samples without keeping a potentially large grid history in memory.
@@ -243,60 +256,78 @@ impl Simulation {
             Model::Mesh(opt) => opt.run(out),
             Model::Collide(opt) => opt.run(out),
             Model::Splash(opt) => opt.run(out),
-            Model::Blast {
-                grid,
-                ratio,
-                combustion,
-                duration,
-                frames,
-            } => blast(*grid as usize, *ratio, *combustion, *duration, *frames, out),
+            Model::Blast(opt) => opt.run(out),
         }
     }
 }
 
-fn blast(
-    n: usize,
-    ratio: f64,
-    combustion: bool,
-    duration: f64,
-    frames: u32,
-    out: &mut Recorder,
-) -> Result<String, String> {
-    let mut gas = Gas::blast(n, ratio)?;
-    if combustion {
-        // Illustrative parameters for a generic gas, with a finite energy
-        // reserve. They do not represent a calibrated fuel.
-        gas = gas.with_combustion(
-            physis_sim::gas::Combustion {
-                gas_constant: 287.,
-                ignition: 500.,
-                burn_time: 0.0001,
-                heat: 250_000.,
-            },
-            |_| 1.,
-        )?;
-    }
-    let initial = gas.totals();
-    let reserve = gas.chemical_energy();
-    let extra = if combustion { ",unburned_kg_m3" } else { "" };
-    out.row(format_args!(
-        "time_s,x_m,y_m,z_m,density_kg_m3,pressure_Pa,vx_m_s,vy_m_s,vz_m_s{extra}"
-    ))?;
-    let mut steps = 0;
-    for frame in 0..=frames {
-        if frame > 0 {
-            steps += gas.step(duration / f64::from(frames))?
+impl Blast {
+    fn run(&self, out: &mut Recorder) -> Result<String, String> {
+        let Self {
+            grid,
+            ratio,
+            duration,
+            frames,
+            combustion,
+            finite_rate,
+            fuel,
+            oxidizer,
+        } = *self;
+        let n = grid as usize;
+        let law = FiniteRate::default();
+        // Use the same sphere volume and initial energy in every mode so
+        // switching off a reactant isolates the effect of chemistry.
+        let mut gas = Gas::averaged_blast(n, ratio)?;
+        if finite_rate {
+            let mixture = Species {
+                fuel: fuel.unwrap_or(0.4),
+                oxidizer: oxidizer.unwrap_or(0.4),
+                products: 0.,
+            };
+            gas = gas.with_finite_rate(law, |_| mixture)?;
+        } else if combustion {
+            // Illustrative parameters for a generic gas, with a finite energy
+            // reserve. They do not represent a calibrated fuel.
+            gas = gas.with_combustion(
+                physis_sim::gas::Combustion {
+                    gas_constant: 287.,
+                    ignition: 500.,
+                    burn_time: 0.0001,
+                    heat: 250_000.,
+                },
+                |_| 1.,
+            )?;
         }
-        if out.enabled() {
+        let initial = gas.totals();
+        let reserve = gas.chemical_energy();
+        let extra = if finite_rate {
+            ",fuel_kg_m3,oxidizer_kg_m3,products_kg_m3,temperature_K"
+        } else if combustion {
+            ",unburned_kg_m3"
+        } else {
+            ""
+        };
+        out.row(format_args!(
+            "time_s,x_m,y_m,z_m,density_kg_m3,pressure_Pa,vx_m_s,vy_m_s,vz_m_s{extra}"
+        ))?;
+        let intervals = if out.enabled() { frames } else { 0 };
+        let steps = gas.step_sampled(duration, intervals, &mut |gas| {
             let center = |i: usize| (i as f64 + 0.5) / n as f64;
             for (i, cell) in gas.cells().enumerate() {
                 let [u, v, w] = cell.velocity;
-                let unburned = gas
-                    .unburned_density()
-                    .map(|r| format!(",{}", r[i]))
-                    .unwrap_or_default();
+                let chemistry = if let Some(species) = gas.species_density(i) {
+                    let temperature = cell.pressure / (cell.density * law.gas_constant);
+                    format!(
+                        ",{},{},{},{temperature}",
+                        species.fuel, species.oxidizer, species.products
+                    )
+                } else {
+                    gas.unburned_density()
+                        .map(|r| format!(",{}", r[i]))
+                        .unwrap_or_default()
+                };
                 out.row(format_args!(
-                    "{},{},{},{},{},{},{u},{v},{w}{unburned}",
+                    "{},{},{},{},{},{},{u},{v},{w}{chemistry}",
                     gas.time(),
                     center(i % n),
                     center(i / n % n),
@@ -305,23 +336,32 @@ fn blast(
                     cell.pressure
                 ))?;
             }
-        }
+            Ok(())
+        })?;
+        let peak = gas.cells().map(|c| c.pressure).fold(0_f64, f64::max);
+        let end = gas.totals();
+        let release = if let Some(mass) = gas.species_masses() {
+            format!(
+                "\nfinite-rate combustion | heat released {:.6e} J | fuel {:.6e} kg | oxidizer {:.6e} kg | products {:.6e} kg",
+                gas.heat_released(),
+                mass.fuel,
+                mass.oxidizer,
+                mass.products,
+            )
+        } else if combustion {
+            format!(
+                "\ncombustion | heat released {:.6e} J | remaining chemical energy {:.6e} J",
+                gas.heat_released(),
+                gas.chemical_energy()
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}{release}",
+            gas.time(),
+            end[0] / initial[0] - 1.,
+            (end[4] + gas.chemical_energy()) / (initial[4] + reserve) - 1.
+        ))
     }
-    let peak = gas.cells().map(|c| c.pressure).fold(0_f64, f64::max);
-    let end = gas.totals();
-    let release = if combustion {
-        format!(
-            "\ncombustion | heat released {:.6e} J | remaining chemical energy {:.6e} J",
-            gas.heat_released(),
-            gas.chemical_energy()
-        )
-    } else {
-        String::new()
-    };
-    Ok(format!(
-        "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}{release}",
-        gas.time(),
-        end[0] / initial[0] - 1.,
-        (end[4] + gas.chemical_energy()) / (initial[4] + reserve) - 1.
-    ))
 }

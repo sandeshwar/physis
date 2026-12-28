@@ -110,8 +110,8 @@ function heatmap(n,color,x,y,width){
   g.putImageData(im,0,0);ctx.imageSmoothingEnabled=true;
   ctx.drawImage(tmp,x,y,width,width);
 }
-function weather(t){
-  const a=sample(data.weather,48*48*3,96*t);
+function weather(t,cells=data.weather,frames=96){
+  const a=sample(cells,48*48*3,frames*t);
   text(50,64,'Smoke',gold,24);text(528,64,'Cloud and rain',teal,24);
   heatmap(48,i=>{
     const m=Math.sqrt(clamp(a(3*i)*1.1));
@@ -287,6 +287,59 @@ function burn(t){
   text(50,545,'Heat released  '+heat.toFixed(2)+' kJ',gold,20);
   text(528,545,'Orange above 100 kPa, blue below',muted,19);
 }
+function rotors(t){
+  const a=sample(data.rotors,16,90*t),faces=[];
+  for(let x=-2;x<=2;x+=.25)line([[500+220*x,80],[500+220*x,480]],'#20334c');
+  for(let y=-1;y<=1;y+=.25)line([[60,280+200*y],[940,280+200*y]],'#20334c');
+  for(let b=0;b<2;b++){
+    const v=i=>a(8*b+i);
+    // Normalize the interpolated quaternion before rotating the OBJ vertices.
+    const norm=Math.hypot(v(4),v(5),v(6),v(7));
+    const [w,x,y,z]=[4,5,6,7].map(i=>v(i)/norm);
+    function project(i){
+      const [u,h,r]=data.cross.subarray(i,i+3);
+      const l=2*(y*r-z*h),m=2*(z*u-x*r),n=2*(x*h-y*u);
+      const X=v(0)+u+w*l+y*n-z*m,Y=v(1)+h+w*m+z*l-x*n,Z=v(2)+r+w*n+x*m-y*l;
+      return [500+220*X,280-220*(.8*Y+.6*Z),.8*Z-.6*Y];
+    }
+    for(let i=0;i<data.cross.length;i+=9){
+      const p=project(i),q=project(i+3),r=project(i+6);
+      const area=(q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]);
+      if(area<0)faces.push([p[2]+q[2]+r[2],[p,q,r],b,-area/7744]);
+    }
+  }
+  for(const [,tri,b,shade] of faces.sort((a,b)=>a[0]-b[0])){
+    const rgb=b?[255,169,82]:[66,231,209];
+    line(tri,'rgb('+rgb.map(v=>Math.round(v*(.32+.8*shade))).join(',')+')',1,true);
+    line([...tri,tri[0]],b?'#ffe1ad':'#adfff7',1.4);
+  }
+  text(50,49,'Two solid crosses',ink,24);
+  text(950,49,'2.1 kg each',muted,21,'right');
+  const speed=b=>data.rotors[16*Math.round(90*t)+8*b+3].toFixed(2)+' rad/s';
+  text(50,535,speed(0),teal,24);
+  text(500,535,'Spin about the vertical axis',muted,20,'center');
+  text(950,535,speed(1),gold,24,'right');
+}
+function reaction(t){
+  const a=sample(data.reaction,24*24*3,24*t);
+  text(50,64,'Gas temperature',gold,24);
+  text(528,64,'Reaction products',teal,24);
+  let peak=0,products=0;
+  heatmap(24,i=>{
+    const temp=a(3*i+2);
+    peak=Math.max(peak,temp);
+    const h=clamp(Math.sqrt(Math.max(0,temp-290)/880));
+    return [12+390*h,33+180*h*h,54+40*h];
+  },50,90,420);
+  heatmap(24,i=>{
+    const f=a(3*i+1)/a(3*i);
+    products=Math.max(products,f);
+    const h=clamp(Math.sqrt(f/.3));
+    return [12+84*h,33+220*h,54+164*h];
+  },528,90,420);
+  text(50,545,'Peak on slice   '+Math.round(peak)+' K',gold,20);
+  text(528,545,'Peak mass fraction   '+(100*products).toFixed(2)+'%',teal,20);
+}
 const models=[
   ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. The model omits air drag and surface tension.',t=>(.8*t).toFixed(3)+' s'],
   ['Impact','Colliding spheres','2 s · 3D',collide,'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>(2*t).toFixed(3)+' s'],
@@ -302,6 +355,14 @@ if(data.prisms){
     ['Prisms','Two moving prisms','2 s · 3D',prisms,'The flat faces of two identical imported objects meet. They exchange velocities and move apart. Their orientation stays fixed. The signs show the two directions along the track.',t=>(2*t).toFixed(3)+' s'],
     ['Wind','Wind and a rising plume','120 s · 3D',cloud3d,'Each coloured mark represents a grid cell. Wind carries smoke sideways while buoyancy lifts it. White marks show condensed cloud water and blue marks show rain. The colour scales differ.',t=>(120*t).toFixed(1)+' s'],
     ['Burning','Heat from burning gas','0.60 ms · 3D',burn,'Both maps show a slice near the centre of the sealed box. Hot gas consumes a finite supply of premixed reactant. The left map shows the local fraction consumed. Heat released is integrated over the whole box.',t=>(.6*t).toFixed(3)+' ms']
+  );
+}
+if(data.rotors){
+  models.length=0;
+  models.push(
+    ['Collision','Rotating crosses','1.5 s · 3D',rotors,'The two crosses have open corners. Contact on one arm changes the spin and the direction of travel. The signs below show which way each object turns around the vertical axis.',t=>(1.5*t).toFixed(3)+' s'],
+    ['Warm rain','Clouds over warm ground','240 s · 2D',t=>weather(t,data.cloud,60),'The ground adds heat and water vapour. Wind carries the rising air to the right. White shows cloud droplets and blue shows falling rain, which collects more droplets on the way down. Air leaving one side returns on the other.',t=>(240*t).toFixed(1)+' s'],
+    ['Combustion','Reacting gas','0.6 ms · 3D',reaction,'A slice near the middle of a sealed cube. Fuel reacts faster in hot gas, using up oxidizer and leaving products behind. Bright colours reveal the hottest gas and the highest proportion of products on separate scales.',t=>(.6*t).toFixed(3)+' ms']
   );
 }
 function draw(k,t){background();models[k][3](t)}

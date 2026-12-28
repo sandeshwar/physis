@@ -1,0 +1,452 @@
+//! Closed, possibly concave solids. Work on their actual boundary, without a
+//! convex hull or a voxel approximation. At first touch, a separating direction
+//! supports a vertex against a face, or two edges against one another. Test
+//! these local features only on intersecting triangle pairs. In particular,
+//! coincident supporting planes across the mouth of a cavity are not a hit.
+
+use super::{Body, Mesh, Shape, V, add, cross, dot, norm, rotate, scale, sub, unrotate};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Copy)]
+pub(super) struct Point {
+    pub(super) normal: V, // B towards A
+    pub(super) position: V,
+    pub(super) depth: f64,
+}
+
+struct Face {
+    ids: [usize; 3],
+    normal: V,
+    // For each convex edge, the opposite vertex of its second triangle.
+    // Flat triangulation diagonals and reentrant edges cannot support a hit.
+    across: [Option<usize>; 3],
+}
+
+pub(super) struct Solid {
+    mesh: Arc<Mesh>,
+    faces: Vec<Face>,
+    neighbours: Vec<Vec<usize>>,
+    roots: Vec<usize>,
+    span: f64,
+    pub(super) feature: f64,
+}
+
+fn box_mesh(h: V) -> Result<Mesh, String> {
+    let vertices = (0..8)
+        .map(|k| std::array::from_fn(|i| if k & (1 << i) == 0 { -h[i] } else { h[i] }))
+        .collect();
+    let triangles = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ]
+    .into_iter()
+    .flat_map(|[a, b, c, d]| [[a, b, c], [c, d, a]])
+    .collect();
+    Mesh::new(vertices, triangles)
+}
+
+impl Solid {
+    pub(super) fn new(body: &Body) -> Result<Self, String> {
+        let mesh = match &body.shape {
+            Shape::Mesh(m) => Arc::clone(m),
+            Shape::Cuboid { half_extents } => Arc::new(box_mesh(*half_extents)?),
+            _ => unreachable!("solid pairs only"),
+        };
+        mesh.validate_solid().map_err(|e| {
+            format!("mesh-to-box and mesh-to-mesh contacts require closed solids: {e}")
+        })?;
+        let (lo, hi) = mesh.bounds();
+        let span = norm(sub(hi, lo));
+        let vertices = mesh.vertices();
+        let mut feature = sub(hi, lo).into_iter().fold(span, f64::min);
+        let mut neighbours = vec![Vec::new(); vertices.len()];
+        let mut adjacent = HashMap::new();
+        let mut faces = Vec::with_capacity(mesh.triangles().len());
+        for (index, &ids) in mesh.triangles().iter().enumerate() {
+            let [a, b, c] = ids.map(|i| vertices[i]);
+            let n = cross(sub(b, a), sub(c, a));
+            let normal = scale(n, norm(n).recip());
+            faces.push(Face {
+                ids,
+                normal,
+                across: [None; 3],
+            });
+            for k in 0..3 {
+                let (i, j) = (ids[k], ids[(k + 1) % 3]);
+                neighbours[i].push(j);
+                adjacent.insert((i, j), (index, ids[(k + 2) % 3]));
+            }
+        }
+
+        // Consistency of winding is checked by validate_solid. Determine its
+        // sign once per connected shell using the same odd-even fill rule as
+        // Mesh::contains. An inner cavity and an inverted file both work.
+        let mut seen = vec![false; faces.len()];
+        let mut roots = Vec::new();
+        for index in 0..faces.len() {
+            if seen[index] {
+                continue;
+            }
+            let face = &faces[index];
+            roots.push(face.ids[0]);
+            let [a, b, c] = face.ids.map(|i| vertices[i]);
+            let center = add(a, scale(add(sub(b, a), sub(c, a)), 1. / 3.));
+            let probe = scale(face.normal, 1024. * f64::EPSILON * span);
+            let sign = if mesh.contains(add(center, probe))? {
+                -1.
+            } else {
+                1.
+            };
+            let mut stack = vec![index];
+            while let Some(id) = stack.pop() {
+                if seen[id] {
+                    continue;
+                }
+                seen[id] = true;
+                let face = &mut faces[id];
+                face.normal = scale(face.normal, sign);
+                for k in 0..3 {
+                    let (i, j) = (face.ids[k], face.ids[(k + 1) % 3]);
+                    let &(other, opposite) = adjacent.get(&(j, i)).ok_or("open solid edge")?;
+                    stack.push(other);
+                    let distance = dot(face.normal, sub(vertices[opposite], vertices[i]));
+                    if distance < -128. * f64::EPSILON * span {
+                        face.across[k] = Some(opposite);
+                        feature = feature.min(norm(sub(vertices[i], vertices[j])));
+                    }
+                }
+                if sign < 0. {
+                    // Keep edge directions consistent with the physical
+                    // normal used by the barycentric half-space tests.
+                    face.ids.swap(1, 2);
+                    face.across.swap(0, 2);
+                }
+            }
+        }
+        Ok(Self {
+            mesh,
+            faces,
+            neighbours,
+            roots,
+            span,
+            feature,
+        })
+    }
+}
+
+struct Triangle {
+    id: usize,
+    normal: V,
+    low: V,
+    high: V,
+}
+
+struct Pose<'a> {
+    solid: &'a Solid,
+    body: &'a Body,
+    vertices: Vec<V>,
+    triangles: Vec<Triangle>,
+}
+
+impl<'a> Pose<'a> {
+    fn new(solid: &'a Solid, body: &'a Body) -> Result<Self, String> {
+        let vertices: Vec<_> = solid
+            .mesh
+            .vertices()
+            .iter()
+            .map(|&v| body.world_point(v))
+            .collect();
+        let mut triangles = Vec::with_capacity(solid.faces.len());
+        for (id, face) in solid.faces.iter().enumerate() {
+            let [a, b, c] = face.ids.map(|i| vertices[i]);
+            let low: V = std::array::from_fn(|k| a[k].min(b[k]).min(c[k]));
+            let high: V = std::array::from_fn(|k| a[k].max(b[k]).max(c[k]));
+            if !low.iter().chain(&high).all(|v| v.is_finite()) {
+                return Err("non-finite mesh contact bounds".into());
+            }
+            triangles.push(Triangle {
+                id,
+                normal: rotate(body.orientation, face.normal),
+                low,
+                high,
+            });
+        }
+        triangles.sort_unstable_by(|a, b| a.low[0].total_cmp(&b.low[0]));
+        Ok(Self {
+            solid,
+            body,
+            vertices,
+            triangles,
+        })
+    }
+
+    // After ruling out boundary intersections a single vertex per connected
+    // component suffices to detect complete enclosure.
+    fn contained(&self, other: &Pose, sign: f64) -> Result<Option<Point>, String> {
+        for &root in &self.solid.roots {
+            let position = self.vertices[root];
+            let q = unrotate(other.body.orientation, sub(position, other.body.position));
+            if other.solid.mesh.contains(q)? {
+                let hit = other
+                    .solid
+                    .mesh
+                    .closest_point(q)
+                    .ok_or("invalid solid distance")?;
+                let outward = if hit.distance > 0. {
+                    scale(sub(hit.point, q), 1. / hit.distance)
+                } else {
+                    other.solid.faces[hit.triangle].normal
+                };
+                return Ok(Some(Point {
+                    normal: scale(rotate(other.body.orientation, outward), sign),
+                    position,
+                    depth: hit.distance,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn patch(&self, t: &Triangle) -> Patch<'_> {
+        let face = &self.solid.faces[t.id];
+        let p = face.ids.map(|i| self.vertices[i]);
+        let edges = std::array::from_fn(|i| sub(p[(i + 1) % 3], p[i]));
+        Patch {
+            points: p,
+            edges,
+            face,
+            normal: t.normal,
+            pose: self,
+        }
+    }
+}
+
+struct Patch<'a> {
+    points: [V; 3],
+    edges: [V; 3],
+    face: &'a Face,
+    normal: V,
+    pose: &'a Pose<'a>,
+}
+
+impl Patch<'_> {
+    // Complete triangle SAT, including the in-plane axes needed for
+    // coplanar triangles. A box overlap alone never establishes contact.
+    fn intersects(&self, other: &Self, tol: f64) -> bool {
+        let origin = self.points[0];
+        let separates = |axis: V| {
+            let project = |p: [V; 3]| {
+                let [a, b, c] = p.map(|x| dot(sub(x, origin), axis));
+                (a.min(b).min(c), a.max(b).max(c))
+            };
+            let (a0, a1) = project(self.points);
+            let (b0, b1) = project(other.points);
+            let slack = tol * dot(axis, axis).sqrt();
+            a1 + slack < b0 || b1 + slack < a0
+        };
+        if separates(self.normal) || separates(other.normal) {
+            return false;
+        }
+        for i in 0..3 {
+            if separates(cross(self.normal, self.edges[i]))
+                || separates(cross(other.normal, other.edges[i]))
+            {
+                return false;
+            }
+            for e in other.edges {
+                if separates(cross(self.edges[i], e)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn vertices_against(&self, other: &Self, sign: f64, set: &mut Manifold) {
+        let n = other.normal;
+        for (k, &p) in self.points.iter().enumerate() {
+            let depth = dot(n, sub(other.points[0], p));
+            if !set.accepts(depth) {
+                continue;
+            }
+            // Require a local supporting plane at this vertex and an actual
+            // point in the opposing triangle, not just its infinite plane.
+            if self.pose.solid.neighbours[self.face.ids[k]]
+                .iter()
+                .any(|&id| dot(n, sub(self.pose.vertices[id], p)) < -set.tol)
+            {
+                continue;
+            }
+            let q = add(p, scale(n, depth));
+            if (0..3).all(|i| {
+                let edge = other.edges[i];
+                dot(n, cross(edge, sub(q, other.points[i]))) >= -set.tol * norm(edge)
+            }) {
+                set.push(Point {
+                    position: add(p, scale(n, 0.5 * depth)),
+                    normal: scale(n, sign),
+                    depth,
+                });
+            }
+        }
+    }
+
+    fn supports(&self, i: usize, n: V, tol: f64) -> bool {
+        self.face.across[i].is_some_and(|id| {
+            let p = self.points[i];
+            [self.points[(i + 2) % 3], self.pose.vertices[id]]
+                .into_iter()
+                .all(|v| dot(n, sub(v, p)) >= -tol)
+        })
+    }
+
+    fn edges_against(&self, other: &Self, set: &mut Manifold) {
+        for i in 0..3 {
+            if self.face.across[i].is_none() {
+                continue;
+            }
+            let u = self.edges[i];
+            for j in 0..3 {
+                if other.face.across[j].is_none() {
+                    continue;
+                }
+                let v = other.edges[j];
+                let axis = cross(u, v);
+                let length = norm(axis);
+                // Parallel edges have vertex/face witnesses instead.
+                if length <= 128. * f64::EPSILON * norm(u) * norm(v) {
+                    continue;
+                }
+                let mut n = scale(axis, 1. / length);
+                if !self.supports(i, n, set.tol) {
+                    n = scale(n, -1.);
+                }
+                if !self.supports(i, n, set.tol) || !other.supports(j, scale(n, -1.), set.tol) {
+                    continue;
+                }
+                let delta = sub(other.points[j], self.points[i]);
+                let depth = dot(n, delta);
+                if !set.accepts(depth) {
+                    continue;
+                }
+                // Closest points on the infinite lines must both be on the
+                // finite edges. The shared lever point preserves angular
+                // momentum even for a slightly penetrated contact.
+                let den = dot(n, axis);
+                let s = dot(n, cross(delta, v)) / den;
+                let t = dot(n, cross(delta, u)) / den;
+                let inside = |f: f64, e: V| (f - f.clamp(0., 1.)).abs() * norm(e) <= set.tol;
+                if inside(s, u) && inside(t, v) {
+                    let p = add(self.points[i], scale(u, s));
+                    set.push(Point {
+                        position: add(p, scale(n, 0.5 * depth)),
+                        normal: n,
+                        depth,
+                    });
+                }
+            }
+        }
+    }
+}
+
+// Keep simultaneous contacts on the nearest separating features. A corner
+// can have several independent normals, and a flat support can have several
+// lever arms. Repeated triangles must not weight one corner more heavily.
+struct Manifold {
+    tol: f64,
+    minimum: f64,
+    hits: Vec<Point>,
+}
+
+impl Manifold {
+    fn accepts(&self, depth: f64) -> bool {
+        depth >= -self.tol && depth <= self.minimum + self.tol
+    }
+    fn push(&mut self, mut p: Point) {
+        p.depth = p.depth.max(0.);
+        if p.depth < self.minimum {
+            self.minimum = p.depth;
+            self.hits.retain(|q| q.depth <= self.minimum + self.tol);
+        }
+        if self.hits.iter().any(|q| {
+            norm(sub(q.position, p.position)) <= self.tol && dot(q.normal, p.normal) > 1. - 1e-12
+        }) {
+            return;
+        }
+        self.hits.push(p);
+    }
+}
+
+pub(super) fn contacts(solids: &[Arc<Solid>; 2], a: &Body, b: &Body) -> Result<Vec<Point>, String> {
+    let a = Pose::new(&solids[0], a)?;
+    let b = Pose::new(&solids[1], b)?;
+    let tol = 128. * f64::EPSILON * a.solid.span.max(b.solid.span);
+    // Bracket the hit to machine precision. Group nearby witnesses only
+    // after establishing a true boundary intersection. Otherwise a tiny
+    // residual tilt from a previous impact can select just one end of a
+    // line of simultaneous contacts on the next bounce.
+    let near = tol * 1024.;
+    let mut set = Manifold {
+        tol: near,
+        minimum: f64::INFINITY,
+        hits: Vec::new(),
+    };
+    let mut fallback: Option<Point> = None;
+    let mut intersecting = false;
+    let mut first = 0;
+    for x in &a.triangles {
+        while first < b.triangles.len() && b.triangles[first].high[0] + near < x.low[0] {
+            first += 1;
+        }
+        let u = a.patch(x);
+        for y in &b.triangles[first..] {
+            if y.low[0] > x.high[0] + near {
+                break;
+            }
+            if (0..3).any(|k| y.high[k] + near < x.low[k] || x.high[k] + near < y.low[k]) {
+                continue;
+            }
+            let v = b.patch(y);
+            if !u.intersects(&v, near) {
+                continue;
+            }
+            intersecting = intersecting || u.intersects(&v, tol);
+            u.vertices_against(&v, 1., &mut set);
+            v.vertices_against(&u, -1., &mut set);
+            u.edges_against(&v, &mut set);
+            // If a trial step has already crossed both supports retain a
+            // boundary witness so bisection still brackets the first hit.
+            // This case is ambiguous for initially interpenetrating solids.
+            if set.hits.is_empty() {
+                let point = u
+                    .points
+                    .into_iter()
+                    .min_by(|&p, &q| dot(p, v.normal).total_cmp(&dot(q, v.normal)))
+                    .unwrap();
+                let depth = dot(sub(v.points[0], point), v.normal).max(0.);
+                if fallback.is_none_or(|p| p.depth < depth) {
+                    fallback = Some(Point {
+                        position: point,
+                        normal: v.normal,
+                        depth,
+                    });
+                }
+            }
+        }
+    }
+    if !intersecting {
+        return Ok(a
+            .contained(&b, 1.)?
+            .or(b.contained(&a, -1.)?)
+            .into_iter()
+            .collect());
+    }
+    if set.hits.is_empty() {
+        set.hits.extend(fallback);
+    }
+    Ok(set.hits)
+}

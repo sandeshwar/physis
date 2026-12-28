@@ -4,7 +4,7 @@
 use super::{
     Body, Shape, V, add, advance_orientation,
     convex::{Pair, Pairs},
-    cross, dot, norm, rotate, scale, sub, unrotate,
+    cross, dot, norm, rotate, scale, sub, surface, unrotate,
 };
 
 #[derive(Clone, Copy)]
@@ -70,6 +70,15 @@ fn lowest(mesh: &crate::geometry::Mesh, body: &Body, n: V) -> V {
 }
 
 fn overlap(a: &Body, b: &Body, pair: Option<&Pair>) -> Result<Overlap, String> {
+    detect(a, b, pair, &mut Vec::new())
+}
+
+fn detect(
+    a: &Body,
+    b: &Body,
+    pair: Option<&Pair>,
+    points: &mut Vec<surface::Point>,
+) -> Result<Overlap, String> {
     use Shape::*;
     let delta = sub(a.position, b.position);
     let hit = match (&a.shape, &b.shape) {
@@ -127,8 +136,26 @@ fn overlap(a: &Body, b: &Body, pair: Option<&Pair>) -> Result<Overlap, String> {
             }
         }
         _ => {
-            let (normal, depth) = pair.ok_or("unsupported contact pair")?.overlap(delta);
-            Overlap { normal, depth }
+            let pair = pair.ok_or("unsupported contact pair")?;
+            if let Some(solids) = &pair.solids {
+                let ((a0, a1), (b0, b1)) = (bounds_x(a)?, bounds_x(b)?);
+                if a1 >= b0 && b1 >= a0 {
+                    *points = surface::contacts(solids, a, b)?;
+                }
+                match points.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)) {
+                    Some(p) => Overlap {
+                        normal: p.normal,
+                        depth: p.depth,
+                    },
+                    None => Overlap {
+                        normal: [0.; 3],
+                        depth: -1.,
+                    },
+                }
+            } else {
+                let (normal, depth) = pair.overlap(delta);
+                Overlap { normal, depth }
+            }
         }
     };
     if !hit.depth.is_finite() || !norm(hit.normal).is_finite() {
@@ -146,7 +173,7 @@ struct Lever {
     inverse: f64,
 }
 impl Lever {
-    fn new(body: &Body, other: &Body, normal: V) -> Self {
+    fn new(body: &Body, other: &Body, normal: V, position: V) -> Self {
         if body.mass > 0. {
             if let Shape::Sphere { radius } = body.shape {
                 return Self {
@@ -162,7 +189,7 @@ impl Lever {
                         add(sub(other.position, body.position), scale(normal, radius))
                     }
                     Shape::Plane { .. } => lowest(mesh, body, normal),
-                    _ => unreachable!("rotating polytope pairs rejected at step start"),
+                    _ => sub(position, body.position),
                 };
                 return Self {
                     arm,
@@ -199,6 +226,7 @@ impl Lever {
 struct Contact<'p> {
     i: usize,
     j: usize,
+    leader: bool,
     normal: V,
     target: f64,
     first: Lever,
@@ -295,30 +323,45 @@ fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contac
             if a.mass == 0. && b.mass == 0. {
                 continue;
             }
-            let Overlap { normal, depth } = overlap(a, b, pair)?;
+            let mut points = Vec::new();
+            let Overlap { normal, depth } = detect(a, b, pair, &mut points)?;
             if depth < 0. {
                 continue;
             }
-            // Suppress spurious bounce caused by a single gravity kick at rest.
-            let first = Lever::new(a, b, normal);
-            let second = Lever::new(b, a, scale(normal, -1.));
-            let closing = -dot(sub(first.velocity(a), second.velocity(b)), normal);
-            let target = if closing > 1.5 * dot(dv, normal).abs() {
-                a.restitution.min(b.restitution) * closing
-            } else {
-                0.
-            };
-            contacts.push(Contact {
-                i,
-                j,
-                normal,
-                target,
-                first,
-                second,
-                pair,
-                normal_impulse: 0.,
-                tangent_impulse: [0.; 3],
-            });
+            let num = points.len().max(1);
+            for index in 0..num {
+                let (normal, position) = points
+                    .get(index)
+                    .map_or((normal, [0.; 3]), |p| (p.normal, p.position));
+                // Suppress spurious bounce caused by a single gravity kick at rest.
+                let first = Lever::new(a, b, normal, position);
+                let second = Lever::new(b, a, scale(normal, -1.), position);
+                let closing = -dot(sub(first.velocity(a), second.velocity(b)), normal);
+                // A shared gravitational acceleration cancels from the
+                // relative velocity of two freely moving bodies.
+                let resting_kick = if a.mass == 0. || b.mass == 0. {
+                    dot(dv, normal).abs()
+                } else {
+                    0.
+                };
+                let target = if closing > 1.5 * resting_kick {
+                    a.restitution.min(b.restitution) * closing
+                } else {
+                    0.
+                };
+                contacts.push(Contact {
+                    i,
+                    j,
+                    leader: index == 0,
+                    normal,
+                    target,
+                    first,
+                    second,
+                    pair,
+                    normal_impulse: 0.,
+                    tangent_impulse: [0.; 3],
+                });
+            }
         }
     }
     Ok(contacts)
@@ -360,14 +403,25 @@ pub(super) fn advance(
     let dv = scale(gravity, h);
     let mut contacts = candidates(predicted, dv, pairs)?;
     let mut elapsed = h;
-    for pair in &contacts {
+    for pair in contacts.iter().filter(|p| p.leader) {
         let (a, b) = (&current[pair.i], &current[pair.j]);
-        if overlap(a, b, pair.pair)?.depth >= 0. {
-            continue;
-        }
         let mut upper = h;
         let mut lower = 0.;
         let (mut x, mut y) = (a.clone(), b.clone());
+        if overlap(a, b, pair.pair)?.depth >= 0. {
+            if pair.pair.is_none_or(|p| p.solids.is_none()) {
+                continue;
+            }
+            // Two other features of the same rotating solids can collide
+            // just after a rebound. Test for renewed separation so we can
+            // bracket that second impact rather than project a deep overlap.
+            lower = h * 1e-6;
+            predict(a, &mut x, gravity, lower);
+            predict(b, &mut y, gravity, lower);
+            if overlap(&x, &y, pair.pair)?.depth >= 0. {
+                continue;
+            }
+        }
         for _ in 0..40 {
             let mid = 0.5 * (upper - lower) + lower;
             predict(a, &mut x, gravity, mid);
@@ -386,7 +440,7 @@ pub(super) fn advance(
     }
     if elapsed < h {
         predict_all(predicted, elapsed);
-        contacts = candidates(predicted, dv, pairs)?;
+        contacts = candidates(predicted, scale(gravity, elapsed), pairs)?;
     }
     Ok((elapsed, resolve(predicted, contacts)?))
 }
@@ -396,7 +450,21 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize,
         return Ok(0);
     }
     let sweeps = (contacts.len() * 12).clamp(16, 128);
-    for _ in 0..sweeps {
+    // A light rotational mode can converge much more slowly than linear
+    // momentum, especially at the two ends of a long supporting edge. Scale
+    // the iteration budget by their effective inverse-mass ratio. Most
+    // contacts exit early once the velocity corrections are negligible.
+    let mut velocity_sweeps = sweeps;
+    for c in &contacts {
+        if c.pair.is_some_and(|p| p.solids.is_some()) {
+            let inv = bodies[c.i].inverse_mass() + bodies[c.j].inverse_mass();
+            let rotation = c.first.inverse * dot(c.first.arm, c.first.arm)
+                + c.second.inverse * dot(c.second.arm, c.second.arm);
+            velocity_sweeps =
+                velocity_sweeps.max((64. * rotation / inv).clamp(512., 32768.) as usize);
+        }
+    }
+    for _ in 0..velocity_sweeps {
         let mut changed = false;
         for contact in &mut contacts {
             let [a, b] = bodies
@@ -412,7 +480,7 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize,
     // create kinetic energy when bodies are initially placed in overlap.
     for _ in 0..sweeps {
         let mut changed = false;
-        for contact in &contacts {
+        for contact in contacts.iter().filter(|p| p.leader) {
             let [a, b] = bodies
                 .get_disjoint_mut([contact.i, contact.j])
                 .expect("distinct contacts");
@@ -432,5 +500,5 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize,
     for body in bodies {
         body.check()?;
     }
-    Ok(contacts.len())
+    Ok(contacts.iter().filter(|p| p.leader).count())
 }

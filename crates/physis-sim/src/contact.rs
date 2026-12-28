@@ -3,7 +3,7 @@
 //! A sphere can spin and roll. A cuboid translates with its axes locked to
 //! the world, so the constraint on its orientation can exert a torque.
 //! Planes stay fixed. An imported mesh can translate and exchange impulses
-//! with spheres and planes. Set [Body::mesh_inertia] to let the mesh rotate
+//! with spheres, planes, boxes and meshes. Set [Body::mesh_inertia] to let the mesh rotate
 //! with an isotropic moment of inertia about its file origin. Position the
 //! model's centre of mass at that origin before importing it.
 //!
@@ -11,12 +11,13 @@
 //! interior corners into separate surfaces when both walls need to act
 //! simultaneously. A sphere starting deep inside a closed shell stays inside.
 //! A plane uses the centre of the mesh's lowest support feature. Contacts
-//! between meshes or a mesh and a box use the separating axis theorem for
-//! closed convex meshes with locked rotation. The solver rejects other mesh
-//! pairs. Use unambiguous, initially separate placements. For the convex
-//! pair tests, use at most 1,000,000 face/vertex combinations per mesh
-//! and 16,777,216 axis/vertex projections per pair. Sphere and wall
-//! contacts have no such hull-size restrictions.
+//! between meshes or a mesh and a box require non-self-intersecting,
+//! closed, consistently wound shells. Initial positions should be separate.
+//! Locked convex bodies use precomputed separating axes. Rotating or
+//! concave pairs test the actual triangle surfaces and solve simultaneous
+//! vertex/face and edge/edge constraints. This costs more for detailed
+//! surfaces. Overlap recovery is local for these pairs and cannot reliably
+//! untangle already interlocked objects.
 //!
 //! Each substep uses ballistic motion and then sequential normal and Coulomb
 //! friction impulses. Positional projection removes overlap independently
@@ -38,6 +39,7 @@ use std::sync::Arc;
 
 mod convex;
 mod solver;
+mod surface;
 
 type V = [f64; 3];
 
@@ -119,7 +121,7 @@ impl Body {
     }
 
     /// A translating mesh with its file origin at its centre of mass.
-    /// Set `mesh_inertia` to enable rotations for sphere and wall contacts.
+    /// Set `mesh_inertia` to enable rotation and off-centre impulses.
     pub fn moving_mesh(mesh: Mesh, mass: f64) -> Self {
         Self::new([0.; 3], mass, Shape::Mesh(Arc::new(mesh)))
     }

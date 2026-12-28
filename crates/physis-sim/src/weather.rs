@@ -9,6 +9,9 @@
 //! rate until condensation returns latent heat. Cloud water above a threshold
 //! converts to rain, which settles relative to the air and leaves at ground.
 //! Optional rain evaporation cools the air until it reaches saturation.
+//! The warm-rain option adds cloud collection and a concentration-dependent
+//! fall speed. Ground fluxes can supply heat and water vapour. A mixing
+//! length enables extra vertical scalar mixing in shear and unstable layers.
 //!
 //! A shallow Boussinesq approximation fixes dry air density at 1.2 kg/m³,
 //! with a hydrostatic pressure profile used only for saturation. This is a
@@ -27,6 +30,7 @@
 //! ```
 
 mod dynamics;
+mod mixing;
 mod transport;
 
 use physis_discir::KahanSum;
@@ -126,12 +130,17 @@ impl Air {
             (self.cloud - cfg.cloud_threshold).max(0.0) * -(-dt / cfg.rain_time).exp_m1();
         self.cloud -= conversion;
         self.rain += conversion;
+        if cfg.warm_rain && self.cloud > 0.0 && self.rain > 0.0 {
+            // Kessler accretion (kg/kg, seconds). Freeze the collector
+            // concentration for this substep, then integrate the linear
+            // cloud sink exactly so even very large rates preserve positivity.
+            let rate = 2.2 * self.rain.powf(0.875);
+            let collected = self.cloud * -(-dt * rate).exp_m1();
+            self.cloud -= collected;
+            self.rain += collected;
+        }
         self.validate()
     }
-}
-
-fn pressure(z: f64) -> f64 {
-    101325.0 * (-G * z / (287.05 * T_REF)).exp()
 }
 
 // Bolton's liquid-water saturation pressure fit, with partial pressures in Pa.
@@ -154,7 +163,23 @@ pub struct AtmosphereConfig {
     pub side: f64,
     /// Eddy viscosity and scalar diffusivity (m²/s).
     pub mixing: f64,
-    /// Downward settling speed of rain relative to the air (m/s).
+    /// Extra vertical scalar mixing length in m. Zero disables it.
+    pub mixing_length: f64,
+    /// Ambient vapour mixing ratio as a fraction of saturation, 0–1.
+    /// The initial plume enhances it by up to 10%, capped at saturation.
+    pub humidity: f64,
+    /// Background temperature decrease with height in K/m. Negative values
+    /// produce an inversion. Also sets the hydrostatic pressure profile.
+    pub lapse_rate: f64,
+    /// Uniform upward sensible heat flux at the ground (W/m²).
+    pub surface_heat: f64,
+    /// Upward latent heat flux at the ground (W/m²). Supplies water vapour
+    /// from an external reservoir at the rate surface_latent / L.
+    pub surface_latent: f64,
+    /// Enable bulk warm-rain accretion and variable drop settling speeds.
+    pub warm_rain: bool,
+    /// Downward settling speed of rain relative to the air (m/s). In warm
+    /// rain this scales the empirical speed by fall_speed / (5 m/s).
     pub fall_speed: f64,
     /// Cloud mixing ratio above which conversion to rain starts (kg/kg).
     pub cloud_threshold: f64,
@@ -175,6 +200,12 @@ impl AtmosphereConfig {
             n,
             side: 1000.0,
             mixing: 2.0,
+            mixing_length: 0.0,
+            humidity: 0.90,
+            lapse_rate: 0.007,
+            surface_heat: 0.0,
+            surface_latent: 0.0,
+            warm_rain: false,
             fall_speed: 5.0,
             cloud_threshold: 0.0003,
             rain_time: 30.0,
@@ -188,10 +219,22 @@ impl AtmosphereConfig {
         if !(4..=max).contains(&self.n) {
             return Err(format!("a {dim}D atmosphere needs 4–{max} cells per axis"));
         }
+        if !(0.0..=1.0).contains(&self.humidity) || !(-0.01..=0.015).contains(&self.lapse_rate) {
+            return Err("humidity must be in 0–1 and lapse rate in −0.01 to 0.015 K/m".into());
+        }
+        if !self.surface_heat.is_finite()
+            || !self.surface_latent.is_finite()
+            || self.surface_latent < 0.0
+        {
+            return Err(
+                "surface heat fluxes must be finite and latent heat flux nonnegative".into(),
+            );
+        }
         if !(1.0..=3000.0).contains(&self.side)
             || !self.wind.is_finite()
             || [
                 self.mixing,
+                self.mixing_length,
                 self.fall_speed,
                 self.cloud_threshold,
                 self.rain_evaporation,
@@ -214,6 +257,25 @@ impl AtmosphereConfig {
     }
     fn mass(&self, dim: u32) -> f64 {
         DENSITY * self.dx().powi(dim as i32)
+    }
+
+    // Integrate dp/dz = -p g/(R T) with T = T_ref − lapse_rate z.
+    // ln(1+x)/x approaches 1 for isothermal profiles.
+    fn pressure(&self, z: f64) -> f64 {
+        let x = -self.lapse_rate * z / T_REF;
+        let factor = if x == 0.0 { 1.0 } else { x.ln_1p() / x };
+        101325.0 * (-G * z / (287.05 * T_REF) * factor).exp()
+    }
+
+    // Bulk Kessler terminal velocity, with constant Boussinesq air
+    // density and the Atlas large-drop speed limit (9.65 m/s).
+    fn settling(&self, rain: f64) -> f64 {
+        if self.warm_rain {
+            let velocity = 36.34 * (1.0e-3 * DENSITY * rain).powf(0.1364);
+            self.fall_speed / 5.0 * velocity.min(9.65)
+        } else {
+            self.fall_speed
+        }
     }
 }
 
@@ -265,6 +327,9 @@ impl<F: Wind> Convection<F> {
     /// Seed a compact plume near the ground. Setting `dry` omits water.
     pub fn plume_with(cfg: AtmosphereConfig, dry: bool) -> Result<Self, String> {
         cfg.validate(F::DIM)?;
+        if dry && cfg.surface_latent > 0.0 {
+            return Err("dry air cannot receive a surface vapour flux".into());
+        }
         let n = cfg.n;
         let layer = n.pow(F::DIM - 1);
         let mut cells = Vec::with_capacity(n * layer);
@@ -285,11 +350,12 @@ impl<F: Wind> Convection<F> {
             } else {
                 0.0
             };
-            let temperature = T_REF - 0.007 * z + 4.0 * smoke;
+            let temperature = T_REF - cfg.lapse_rate * z + 4.0 * smoke;
             let vapor = if dry {
                 0.0
             } else {
-                (0.90 + 0.09 * smoke) * saturation(temperature, pressure(z))
+                (cfg.humidity * (1.0 + 0.1 * smoke)).min(1.0)
+                    * saturation(temperature, cfg.pressure(z))
             };
             cells.push(Air {
                 smoke,
@@ -323,6 +389,30 @@ impl<F: Wind> Convection<F> {
     /// Cumulative rain deposited through the lower boundary (kg in 3D, kg/m in 2D).
     pub fn fallout(&self) -> f64 {
         self.fallout.value()
+    }
+
+    /// Water supplied by ground evaporation since the start (kg or kg/m).
+    pub fn surface_water(&self) -> f64 {
+        self.cfg.surface_latent * self.time() / LATENT * self.cfg.side.powi(F::DIM as i32 - 1)
+    }
+
+    /// Sensible plus latent heat supplied at the ground (J or J/m).
+    pub fn surface_energy(&self) -> f64 {
+        // For a short pulse the integrated energy can be finite even when
+        // the instantaneous power over the whole domain would overflow.
+        (self.cfg.surface_heat * self.time() + self.cfg.surface_latent * self.time())
+            * self.cfg.side.powi(F::DIM as i32 - 1)
+    }
+
+    /// Integrated moist static energy (J in 3D or J/m in 2D).
+    /// Uses cp T + g z + L qv per kg of dry air. The heat capacity of
+    /// liquid water and the gravitational energy of condensate are neglected.
+    pub fn moist_static_energy(&self) -> f64 {
+        let layer = self.cells.len() / self.cfg.n;
+        self.cfg.mass(F::DIM)
+            * KahanSum::sum_of(self.cells.iter().enumerate().map(|(i, a)| {
+                CP * a.temperature + G * self.cfg.height(i / layer) + LATENT * a.vapor
+            }))
     }
 
     /// Advance by a finite positive number of seconds and return the number
