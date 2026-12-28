@@ -1,0 +1,4 @@
+experiment mesh {
+    file: "prism.obj",
+    grid: 20
+}

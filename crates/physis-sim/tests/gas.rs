@@ -122,3 +122,94 @@ fn invalid_states_and_unresolvable_steps_are_rejected() {
         assert_eq!(gas.totals(), before);
     }
 }
+
+fn reaction() -> physis_sim::gas::Combustion {
+    physis_sim::gas::Combustion {
+        gas_constant: 287.,
+        ignition: 500.,
+        burn_time: 0.0001,
+        heat: 250_000.,
+    }
+}
+
+#[test]
+fn uniform_burning_matches_exact_exponential_and_conserves_mass() {
+    let law = reaction();
+    let mut gas = Gas::from_fn([5, 3, 2], [1.; 3], 1.4, [Boundary::Wall; 3], |_| {
+        Cell::still(1., 2e5)
+    })
+    .unwrap()
+    .with_combustion(law, |_| 0.25)
+    .unwrap();
+    let initial = gas.total_energy();
+    gas.step(2. * law.burn_time).unwrap();
+    let remaining = 0.25 * (-2f64).exp();
+    let heat = (0.25 - remaining) * law.heat;
+    for (&fuel, c) in gas.unburned_density().unwrap().iter().zip(gas.cells()) {
+        assert!((fuel - remaining).abs() < 1e-13);
+        assert!((c.pressure - (2e5 + 0.4 * heat)).abs() < 1e-7);
+        assert_eq!(c.density, 1.);
+    }
+    assert!((gas.heat_released() / heat - 1.).abs() < 1e-13);
+    assert!((gas.total_energy() / initial - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn reaction_near_ignition_is_resolved_independently_of_output_cadence() {
+    let heat = |frames: u32| {
+        let mut gas = Gas::blast(8, 1.73)
+            .unwrap()
+            .with_combustion(reaction(), |_| 1.)
+            .unwrap();
+        let before = gas.total_energy();
+        for _ in 0..frames {
+            gas.step(0.00002 / frames as f64).unwrap();
+        }
+        assert!((gas.total_energy() / before - 1.).abs() < 1e-13);
+        assert!((gas.totals()[0] - 1.2).abs() < 1e-13);
+        gas.heat_released()
+    };
+    let reference = heat(40);
+    assert!(reference > 0.);
+    for frames in [1, 2, 10] {
+        let coarse = heat(frames);
+        assert!(
+            (coarse / reference - 1.).abs() < 0.01,
+            "{coarse} vs {reference}"
+        );
+    }
+}
+
+#[test]
+fn cold_fuel_advects_without_burning_or_leaking() {
+    let mut gas = Gas::from_fn([40, 1, 1], [1.; 3], 1.4, [Boundary::Periodic; 3], |_| {
+        Cell {
+            density: 1.2,
+            pressure: 1e5,
+            velocity: [200., 0., 0.],
+        }
+    })
+    .unwrap()
+    .with_combustion(reaction(), |[x, _, _]| if x < 8 { 1. } else { 0. })
+    .unwrap();
+    let energy = gas.chemical_energy();
+    gas.step(0.001).unwrap();
+    assert!(gas.unburned_density().unwrap()[11] > 0.9);
+    assert_eq!(gas.heat_released(), 0.);
+    assert!((gas.chemical_energy() / energy - 1.).abs() < 1e-13);
+}
+
+#[test]
+fn rejects_bad_reactions_and_rolls_back_failed_steps() {
+    let gas = Gas::blast(8, 2.).unwrap();
+    let mut bad = reaction();
+    bad.burn_time = 0.;
+    assert!(gas.clone().with_combustion(bad, |_| 1.).is_err());
+    assert!(gas.clone().with_combustion(reaction(), |_| 1.01).is_err());
+    let mut gas = gas.with_combustion(reaction(), |_| 0.5).unwrap();
+    let before = gas.total_energy();
+    assert!(gas.step(1e4).is_err());
+    assert_eq!(gas.total_energy(), before);
+    assert_eq!(gas.heat_released(), 0.);
+    assert_eq!(gas.time(), 0.);
+}

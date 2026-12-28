@@ -20,7 +20,7 @@ module      = { item }, EOF ;
 
 item        = domain-decl | material-decl | species-decl | field-decl
             | body-decl | population-decl | law-decl | reaction-decl
-            | couple-decl | solve-decl | function-decl ;
+            | couple-decl | solve-decl | function-decl | experiment-decl ;
 
 ident       = ident-start, { ident-part } ;
 ident-start = letter | "_" ;
@@ -70,6 +70,8 @@ Notes on the lexer:
 ## Declarations
 
 ```text
+experiment-decl = "experiment", ident, "{", bindings, "}" ;
+
 domain-decl     = "domain", ident, ":", type-ref,
                   [ "embedded_in", ident ], [ attributes ] ;
 
@@ -144,7 +146,9 @@ binding-separator = [ "," ], [ ";" ] ;
 ```
 
 A `frame-attribute` on a `binding` is accepted only inside a `material` or
-`phase` block; a `species` or `reaction` binding cannot declare a frame.
+`phase` block. An `experiment` is the only declaration allowed in its
+module. See [experiment parameters](simulations.md) for the per-model
+checks and examples.
 
 `dimension` is a raw angle-bracketed literal:
 

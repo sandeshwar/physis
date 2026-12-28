@@ -24,8 +24,13 @@ light or dark theme.
 The workspace contains fourteen libraries, the `physis-cli` driver and
 the `xtask` repository task runner. The diagram predates the equation
 compiler, simulation library and CLI field export through `physis-io`.
-The [simulation commands](simulations.md) call `physis-sim` directly.
-They use the same 3D masks and 2D flow solver as `physis-discir`.
+The [simulation commands](simulations.md) use the same 3D masks and 2D and
+3D flow solvers as `physis-discir`. For a standalone `experiment`, the
+PhysIR checker validates the model, computes constant quantities in SI and
+builds a parameter list. `physis run` applies command-line overrides and
+resolves input meshes relative to the module. It then uses the same driver
+as `physis simulate`. The wave model can dispatch a periodic Yee update
+through `physis-gpu`. Other experiments use the CPU.
 
 `physis-mpm` runs through the `SoftBody<Material>` lowering,
 `physis-space` runs through `physis-discir`'s tiled and adaptive brick modules
@@ -43,7 +48,7 @@ fallback).
 | `physis-syntax` | Lexer, AST, parser, formatter | nothing | yes |
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-equations` | Compile and integrate scalar evolution laws | `core`, `syntax`, `physir` | yes |
-| `physis-sim` | Geometry and CPU simulation models | `discir` | no, used by `physis simulate` |
+| `physis-sim` | Geometry and simulation models | `discir` | yes, for `experiment` files and `physis simulate` |
 | `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D/3D transport, 2D/3D adaptive brick stepping, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow, the 2D/3D `--tiles` brick layouts and the 2D/3D `--amr` brick stepping; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells) |

@@ -93,9 +93,24 @@ pub(super) struct ContactOptions {
     /// Axis-aligned box with half extents HX,HY,HZ. Zero mass means fixed
     #[arg(long="box",value_name="X,Y,Z,HX,HY,HZ,M,VX,VY,VZ",value_parser=components::<10>)]
     boxes: Vec<[f64; 10]>,
-    /// Fixed OBJ or STL surface for sphere contact, in metres
+    /// OBJ or STL in metres. Repeat each optional mesh property once per file, in order
     #[arg(long)]
-    mesh: Option<PathBuf>,
+    mesh: Vec<PathBuf>,
+    /// Mesh mass in kg, zero for fixed (default). File origin is the centre of mass
+    #[arg(long, requires = "mesh", value_name = "KG")]
+    mesh_mass: Vec<f64>,
+    /// Translation of the mesh origin in metres (default 0,0,0)
+    #[arg(long,requires="mesh",value_name="X,Y,Z",allow_hyphen_values=true,value_parser=components::<3>)]
+    mesh_position: Vec<[f64; 3]>,
+    /// Initial mesh velocity in m/s (default 0,0,0)
+    #[arg(long,requires="mesh",value_name="VX,VY,VZ",allow_hyphen_values=true,value_parser=components::<3>)]
+    mesh_velocity: Vec<[f64; 3]>,
+    /// Isotropic mesh inertia in kg m². Zero locks rotation (default)
+    #[arg(long, requires = "mesh", value_name = "I")]
+    mesh_inertia: Vec<f64>,
+    /// Mesh angular velocity in rad/s. Rotation requires a positive inertia
+    #[arg(long,requires="mesh",value_name="WX,WY,WZ",allow_hyphen_values=true,value_parser=components::<3>)]
+    mesh_spin: Vec<[f64; 3]>,
     /// Add a horizontal floor at this height in metres
     #[arg(long, allow_negative_numbers = true)]
     floor: Option<f64>,
@@ -124,7 +139,22 @@ impl ContactOptions {
             body.friction = self.friction;
             world.add(body);
         };
-        let demo = self.sphere.is_empty() && self.boxes.is_empty();
+        let mut custom_mesh = false;
+        for (flag, count) in [
+            ("mass", self.mesh_mass.len()),
+            ("position", self.mesh_position.len()),
+            ("velocity", self.mesh_velocity.len()),
+            ("inertia", self.mesh_inertia.len()),
+            ("spin", self.mesh_spin.len()),
+        ] {
+            if count > 0 {
+                custom_mesh = true;
+                if count != self.mesh.len() {
+                    return Err(format!("supply --mesh-{flag} once per --mesh or omit it"));
+                }
+            }
+        }
+        let demo = self.sphere.is_empty() && self.boxes.is_empty() && !custom_mesh;
         if demo {
             for (x, u) in [(-0.75, 1.5), (0.75, -1.5)] {
                 let mut body = Body::sphere([x, 0., 1.], 0.2, 1.);
@@ -142,15 +172,27 @@ impl ContactOptions {
             body.velocity = [u, v, w];
             add(body);
         }
-        if let Some(z) = self.floor.or((demo && self.mesh.is_none()).then_some(0.)) {
+        if let Some(z) = self.floor.or((demo && self.mesh.is_empty()).then_some(0.)) {
             add(Body::plane([0., 0., 1.], z))
         }
-        if let Some(path) = &self.mesh {
-            add(Body::mesh(Mesh::load(path)?))
+        for (index, path) in self.mesh.iter().enumerate() {
+            let mass = self.mesh_mass.get(index).copied().unwrap_or_default();
+            let inertia = self.mesh_inertia.get(index).copied().unwrap_or_default();
+            let mut body = Body::moving_mesh(Mesh::load(path)?, mass);
+            body.position = self.mesh_position.get(index).copied().unwrap_or_default();
+            body.velocity = self.mesh_velocity.get(index).copied().unwrap_or_default();
+            body.mesh_inertia = (inertia != 0.).then_some(inertia);
+            body.angular_velocity = self.mesh_spin.get(index).copied().unwrap_or_default();
+            add(body);
         }
+        let rotating = world
+            .bodies()
+            .iter()
+            .any(|body| body.mesh_inertia.is_some());
+        let extra = if rotating { ",qw,qx,qy,qz" } else { "" };
         let mut contacts = 0;
         out.row(format_args!(
-            "time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,wx_rad_s,wy_rad_s,wz_rad_s"
+            "time_s,id,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s,wx_rad_s,wy_rad_s,wz_rad_s{extra}"
         ))?;
         for frame in 0..=self.frames {
             if frame > 0 {
@@ -161,8 +203,14 @@ impl ContactOptions {
                     let [x, y, z] = body.position;
                     let [u, v, w] = body.velocity;
                     let [a, b, c] = body.angular_velocity;
+                    let extra = if rotating {
+                        let [qw, qx, qy, qz] = body.orientation;
+                        format!(",{qw},{qx},{qy},{qz}")
+                    } else {
+                        String::new()
+                    };
                     out.row(format_args!(
-                        "{},{id},{x},{y},{z},{u},{v},{w},{a},{b},{c}",
+                        "{},{id},{x},{y},{z},{u},{v},{w},{a},{b},{c}{extra}",
                         world.time()
                     ))?;
                 }
@@ -183,6 +231,12 @@ impl ContactOptions {
                 "\nbody {i} | position {:.6?} m | velocity {:.6?} m/s",
                 b.position, b.velocity
             ));
+            if b.mesh_inertia.is_some() {
+                report.push_str(&format!(
+                    " | spin {:.6?} rad/s | orientation {:.6?}",
+                    b.angular_velocity, b.orientation
+                ));
+            }
         }
         Ok(report)
     }

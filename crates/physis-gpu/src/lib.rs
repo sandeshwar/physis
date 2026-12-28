@@ -9,7 +9,7 @@
 //! CPU reference is `f64`. Programs that need better than ~1e-6 relative
 //! accuracy use [`DsStencilSolver`], which carries each value as a
 //! double-single `(hi, lo)` pair of `f32`s (about 45-48 bits of mantissa) and
-//! evaluates the stencil in two ordered passes. [`audit`] sums the conserved
+//! evaluates the stencil in two ordered passes. [`conserved_mass`] sums the conserved
 //! quantity back on the host in `f64` at configurable bucket boundaries.
 //! Rationale and measured numbers: `docs/adr/0009-gpu-mixed-precision.md`.
 //!
@@ -48,6 +48,10 @@
 //! diffusion: the residual-carrying rounded face flux over its slot graph,
 //! leaving the reactions, wall exchange and stochastic SSA on the host.
 //!
+//! [`YeeSolver`] advances the source-free Maxwell equations on periodic
+//! grids in one to three dimensions. The Faraday and Ampère curls run as
+//! ordered double-single dispatches with edge-resolved permittivity.
+//!
 //! [`PressureProjection`] is the third: a double-single Jacobi-preconditioned
 //! conjugate-gradient solve of the cell-centred pressure Poisson equation over
 //! the 2D flow's fluid mask, plus the staggered velocity update
@@ -81,6 +85,7 @@ mod amr3d;
 mod audit;
 mod device;
 mod ds_stencil;
+mod em;
 pub mod float_float;
 mod grid3d;
 mod momentum;
@@ -102,6 +107,7 @@ pub use amr3d::{AmrBrick3D, DsAmrTransport3D};
 pub use audit::{DriftReport, conserved_mass};
 pub use device::{Device, DeviceInfo, GpuError, LimitsSnapshot};
 pub use ds_stencil::DsStencilSolver;
+pub use em::YeeSolver;
 pub use float_float::{Ds, PrimitiveCheck, probe_primitives};
 pub use grid3d::Grid3D;
 pub use momentum::{

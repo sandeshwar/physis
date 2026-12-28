@@ -1,0 +1,7 @@
+experiment blast {
+    grid: 16,
+    ratio: 4,
+    duration: 0.6<ms>,
+    frames: 12,
+    combustion: true
+}

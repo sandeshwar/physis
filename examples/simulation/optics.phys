@@ -1,0 +1,6 @@
+experiment optics {
+    mesh: "prism.obj",
+    index: 1.5,
+    origin: (-2, 0.4, 0)<m>,
+    direction: (1, 0, 0)
+}

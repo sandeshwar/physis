@@ -34,7 +34,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
-    /// Run a physical simulation or inspect a mesh (CPU)
+    /// Run a physical simulation or inspect a mesh
     Simulate(experiments::Simulation),
     /// Type-check a Physis module
     Check {
@@ -112,6 +112,9 @@ enum Command {
         /// tau-leaping
         #[arg(long, conflicts_with = "spatial_exact")]
         spatial_tau: bool,
+        /// Save samples from an experiment module to a new CSV file
+        #[arg(long)]
+        csv: Option<PathBuf>,
         /// Select the scalar field to export for a compiled equation system
         #[arg(long)]
         field: Option<String>,
@@ -163,6 +166,7 @@ fn main() -> ExitCode {
             spatial_exact,
             spatial_tau,
             field,
+            csv,
             vti,
             png,
             png_size,
@@ -192,6 +196,7 @@ fn main() -> ExitCode {
                     json: *json,
                     backend: *backend,
                     field: field.as_deref(),
+                    csv: csv.clone(),
                     grid: *grid,
                     tiles: tiles.clone(),
                     amr_max_level: amr.then(|| amr_max_level.unwrap_or(1)),
@@ -227,6 +232,7 @@ fn completions(shell: Shell) -> u8 {
 }
 
 struct RunOptions<'a> {
+    csv: Option<PathBuf>,
     field: Option<&'a str>,
     steps: Option<u32>,
     json: bool,
@@ -243,7 +249,12 @@ struct RunOptions<'a> {
     export: export::ExportOptions,
 }
 
-fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<lower::Config, u8> {
+enum Program {
+    Experiment(physis_physir::check::experiment::Plan),
+    Solver(Box<lower::Config>),
+}
+
+fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<Program, u8> {
     let source = read_source(path)?;
     let items = match parse(&source) {
         Ok(items) => items,
@@ -275,20 +286,36 @@ fn checked_config(path: &Path, grid: Option<usize>, mpm: bool) -> Result<lower::
         return Err(2);
     }
 
-    lower::lower_with_grid(&items, grid).map_err(|error| {
-        if let Some(span) = error.span {
-            let (line, col) = line_column(&source, span.start);
-            eprintln!("{}:{line}:{col}: error: {error}", path.display());
-        } else {
-            eprintln!("error: {error}");
+    if let [physis_syntax::Item::Experiment(model)] = items.as_slice() {
+        let mut plan = physis_physir::check::experiment::compile(model).map_err(|_| 1u8)?;
+        if let Some(n) = grid {
+            plan.override_count("grid", n).map_err(|e| {
+                eprintln!("error: {e}");
+                2u8
+            })?;
         }
-        2
-    })
+        return Ok(Program::Experiment(plan));
+    }
+    lower::lower_with_grid(&items, grid)
+        .map(|config| Program::Solver(Box::new(config)))
+        .map_err(|error| {
+            if let Some(span) = error.span {
+                let (line, col) = line_column(&source, span.start);
+                eprintln!("{}:{line}:{col}: error: {error}", path.display());
+            } else {
+                eprintln!("error: {error}");
+            }
+            2
+        })
 }
 
 fn compile(path: &Path, grid: Option<usize>) -> u8 {
     let config = match checked_config(path, grid, false) {
-        Ok(config) => config,
+        Ok(Program::Experiment(plan)) => {
+            print!("{plan}");
+            return 0;
+        }
+        Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
     };
     match &config {
@@ -304,27 +331,33 @@ fn compile(path: &Path, grid: Option<usize>) -> u8 {
 }
 
 fn run(path: &Path, options: RunOptions<'_>) -> u8 {
+    let mut config = match checked_config(path, options.grid, options.mpm) {
+        Ok(Program::Experiment(plan)) => return experiments::run_module(path, plan, options),
+        Ok(Program::Solver(config)) => *config,
+        Err(status) => return status,
+    };
+    if options.csv.is_some() {
+        eprintln!("error: --csv requires an experiment module");
+        return 2;
+    }
     let RunOptions {
+        csv: _,
         field,
         steps,
         json,
         backend,
-        grid,
+        grid: _,
         tiles,
         amr_max_level,
         upscale,
         zoom_threshold,
         zoom_runtime,
-        mpm,
+        mpm: _,
         spatial,
         spatial_engine,
         export,
     } = options;
     let started = Instant::now();
-    let mut config = match checked_config(path, grid, mpm) {
-        Ok(config) => config,
-        Err(status) => return status,
-    };
     if let Some(name) = field {
         let lower::Config::Equations(config) = &mut config else {
             eprintln!("error: --field requires a compiled scalar equation system");

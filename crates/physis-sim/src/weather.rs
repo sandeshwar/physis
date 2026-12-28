@@ -1,29 +1,37 @@
-//! Moist convection, rain and a passive smoke tracer in a vertical slice.
+//! Moist convection, rain and a passive smoke tracer in a 2D slice or 3D box.
 //!
 //! The Physis incompressible solver advances the air velocity under buoyancy
 //! from temperature, vapour and suspended water. It projects the flow in
-//! a square channel with periodic sides and a no-slip ground and lid.
+//! a box with periodic sides and a no-slip ground and lid. A uniform initial
+//! wind can develop shear as the air mixes against these walls.
 //! A conservative transport step carries smoke, water and dry static energy
 //! (cp T + g z). Rising parcels therefore cool at the dry adiabatic lapse
 //! rate until condensation returns latent heat. Cloud water above a threshold
 //! converts to rain, which settles relative to the air and leaves at ground.
+//! Optional rain evaporation cools the air until it reaches saturation.
 //!
 //! A shallow Boussinesq approximation fixes dry air density at 1.2 kg/m³,
 //! with a hydrostatic pressure profile used only for saturation. This is a
-//! local warm-cloud experiment. It omits ice, rain evaporation, radiation,
+//! local warm-cloud experiment. It omits ice, radiation,
 //! rotation, terrain and large-scale forcing. Smoke has no chemistry.
 //!
 //! ```
-//! use physis_sim::weather::Atmosphere;
-//! let mut air = Atmosphere::plume(16).unwrap();
+//! use physis_sim::weather::{Atmosphere3D, AtmosphereConfig};
+//! let mut cfg = AtmosphereConfig::new(8);
+//! cfg.wind = 2.0;
+//! cfg.rain_evaporation = 60.0;
+//! let mut air = Atmosphere3D::plume_with(cfg, false).unwrap();
 //! let initial = air.water();
 //! air.step(1.0).unwrap();
-//! assert!((air.water() + air.fallout() - initial).abs() < 1e-8);
+//! assert!((air.water() + air.fallout() - initial).abs() < initial * 1e-12);
 //! ```
 
+mod dynamics;
 mod transport;
-use physis_discir::flow::{Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
-use physis_discir::{CflControl, Grid2D, Scalar2D};
+
+use physis_discir::KahanSum;
+use physis_discir::flow::IncompressibleFlow;
+use physis_discir::flow3d::IncompressibleFlow3D;
 
 const G: f64 = 9.81;
 const CP: f64 = 1004.0;
@@ -77,12 +85,20 @@ impl Air {
     // Saturation adjustment at fixed pressure conserves liquid + vapour and
     // cp*T + L*q_v. A negative transfer evaporates suspended liquid.
     fn adjust(&mut self, pressure: f64, cfg: &AtmosphereConfig, dt: f64) -> Result<(), String> {
+        // Cloud water evaporates first. Only the fraction of rain that can
+        // evaporate over this step participates in saturation adjustment.
+        let available_rain = if cfg.rain_evaporation > 0.0 {
+            self.rain * -(-dt / cfg.rain_evaporation).exp_m1()
+        } else {
+            0.0
+        };
+        let liquid = self.cloud + available_rain;
         let water = self.vapor + self.cloud;
         let residual =
             |dq: f64| self.vapor - dq - saturation(self.temperature + LATENT / CP * dq, pressure);
         // Bound the monotone root search to the valid temperature interval
         // of the model. Never extrapolate the fit across its singularity.
-        let mut low = (-self.cloud).max((240.0 - self.temperature) * CP / LATENT);
+        let mut low = (-liquid).max((240.0 - self.temperature) * CP / LATENT);
         let mut high = self.vapor.min((330.0 - self.temperature) * CP / LATENT);
         let transfer = if residual(low) >= 0.0 {
             if residual(high) > 0.0 {
@@ -97,14 +113,15 @@ impl Air {
                 }
             }
             0.5 * (low + high)
-        } else if low == -self.cloud {
+        } else if low == -liquid {
             low
         } else {
             return Err("evaporation would cool air below 240 K".into());
         };
         self.temperature += LATENT / CP * transfer;
-        self.vapor = (self.vapor - transfer).clamp(0.0, water);
-        self.cloud = water - self.vapor;
+        self.vapor = (self.vapor - transfer).clamp(0.0, water + available_rain);
+        self.rain -= (self.vapor - water).clamp(0.0, available_rain);
+        self.cloud = (water - self.vapor).max(0.0);
         let conversion =
             (self.cloud - cfg.cloud_threshold).max(0.0) * -(-dt / cfg.rain_time).exp_m1();
         self.cloud -= conversion;
@@ -131,9 +148,9 @@ fn saturation(t: f64, p: f64) -> f64 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtmosphereConfig {
-    /// Number of cells along each axis, from 4 through 512.
+    /// Number of cells along each axis, 4–512 for a slice or 4–64 for a volume.
     pub n: usize,
-    /// Width and height of the slice in m, from 1 through 3000.
+    /// Side length of the domain in m, from 1 through 3000.
     pub side: f64,
     /// Eddy viscosity and scalar diffusivity (m²/s).
     pub mixing: f64,
@@ -143,6 +160,11 @@ pub struct AtmosphereConfig {
     pub cloud_threshold: f64,
     /// Conversion time for excess cloud water (s).
     pub rain_time: f64,
+    /// Initial wind along the x axis (m/s). Negative values blow toward −x.
+    pub wind: f64,
+    /// E-folding time (s) for rain evaporating into unsaturated air.
+    /// Zero disables rain evaporation, the default.
+    pub rain_evaporation: f64,
     /// Upper bound on a momentum step (s).
     pub max_dt: f64,
 }
@@ -156,20 +178,31 @@ impl AtmosphereConfig {
             fall_speed: 5.0,
             cloud_threshold: 0.0003,
             rain_time: 30.0,
+            wind: 0.0,
+            rain_evaporation: 0.0,
             max_dt: 1.0,
         }
     }
-    fn validate(&self) -> Result<(), String> {
-        if !(4..=512).contains(&self.n)
-            || !(1.0..=3000.0).contains(&self.side)
-            || [self.mixing, self.fall_speed, self.cloud_threshold]
-                .iter()
-                .any(|&x| x < 0.0 || !x.is_finite())
+    fn validate(&self, dim: u32) -> Result<(), String> {
+        let max = if dim == 3 { 64 } else { 512 };
+        if !(4..=max).contains(&self.n) {
+            return Err(format!("a {dim}D atmosphere needs 4–{max} cells per axis"));
+        }
+        if !(1.0..=3000.0).contains(&self.side)
+            || !self.wind.is_finite()
+            || [
+                self.mixing,
+                self.fall_speed,
+                self.cloud_threshold,
+                self.rain_evaporation,
+            ]
+            .iter()
+            .any(|&x| x < 0.0 || !x.is_finite())
             || [self.rain_time, self.max_dt]
                 .iter()
                 .any(|&x| x <= 0.0 || !x.is_finite())
         {
-            return Err("invalid atmosphere grid, mixing or time controls".into());
+            return Err("invalid atmosphere size, wind, mixing or time controls".into());
         }
         Ok(())
     }
@@ -179,67 +212,90 @@ impl AtmosphereConfig {
     fn height(&self, j: usize) -> f64 {
         (j as f64 + 0.5) * self.dx()
     }
-    fn mass(&self) -> f64 {
-        DENSITY * self.dx().powi(2)
+    fn mass(&self, dim: u32) -> f64 {
+        DENSITY * self.dx().powi(dim as i32)
     }
 }
 
-/// A square 2D slice with x horizontal, y vertical and unit depth.
+/// Air motion for a slice or volume, provided by the Physis flow solvers.
+pub trait Wind: dynamics::Solver {}
+impl Wind for IncompressibleFlow {}
+impl Wind for IncompressibleFlow3D {}
+
+/// A square slice with x horizontal, y vertical and unit depth.
+pub type Atmosphere = Convection<IncompressibleFlow>;
+/// A cubic volume with x and y horizontal and z vertical.
+pub type Atmosphere3D = Convection<IncompressibleFlow3D>;
+
+/// Moist air and smoke coupled to a projected velocity field.
+/// Construct with [Atmosphere] or [Atmosphere3D] to choose the geometry.
 #[derive(Clone, Debug)]
-pub struct Atmosphere {
+pub struct Convection<F: Wind> {
     cfg: AtmosphereConfig,
     cells: Vec<Air>,
-    flow: IncompressibleFlow,
-    fallout: f64,
+    flow: F,
+    fallout: KahanSum,
 }
 
-impl Atmosphere {
-    /// Start at rest with x-fastest row-major data, bottom row first.
+impl<F: Wind> Convection<F> {
+    /// Start from x-fastest row-major data, bottom layer first.
+    /// In 3D the index for (x, y, z) is x + n (y + n z).
     pub fn new(cfg: AtmosphereConfig, cells: Vec<Air>) -> Result<Self, String> {
-        cfg.validate()?;
-        if cells.len() != cfg.n * cfg.n {
-            return Err("expected n × n atmosphere cells".into());
+        cfg.validate(F::DIM)?;
+        let count = cfg.n.pow(F::DIM);
+        if cells.len() != count {
+            return Err(format!("expected {count} atmosphere cells"));
         }
         for cell in &cells {
             cell.validate()?;
         }
-        let grid = Grid2D::square(cfg.side, cfg.n).map_err(|e| e.to_string())?;
-        let model = FlowConfig::new(cfg.mixing)
-            .with_bounds(FlowBounds::channel())
-            .with_buoyancy(Buoyancy::new([0.0, -G], 1.0 / T_REF, 0.0))
-            .with_pressure_tolerance(1e-9);
-        let flow = IncompressibleFlow::new(grid, model).map_err(|e| e.to_string())?;
         Ok(Self {
             cfg,
             cells,
-            flow,
-            fallout: 0.0,
+            flow: F::build(&cfg)?,
+            fallout: KahanSum::new(),
         })
     }
 
     /// A warm, nearly saturated air parcel carrying a patch of smoke.
     pub fn plume(n: usize) -> Result<Self, String> {
-        let cfg = AtmosphereConfig::new(n);
-        cfg.validate()?;
-        let mut cells = Vec::with_capacity(n * n);
-        for j in 0..n {
-            let z = cfg.height(j);
-            for i in 0..n {
-                let x = (i as f64 + 0.5) * cfg.dx();
-                let r = ((x - 500.0) / 190.0).hypot((z - 190.0) / 170.0);
-                let smoke = if r < 1.0 {
-                    (std::f64::consts::FRAC_PI_2 * r).cos().powi(2)
-                } else {
-                    0.0
-                };
-                let temperature = T_REF - 0.007 * z + 4.0 * smoke;
-                let vapor = (0.90 + 0.09 * smoke) * saturation(temperature, pressure(z));
-                cells.push(Air {
-                    smoke,
-                    vapor,
-                    ..Air::dry(temperature)
-                });
-            }
+        Self::plume_with(AtmosphereConfig::new(n), false)
+    }
+
+    /// Seed a compact plume near the ground. Setting `dry` omits water.
+    pub fn plume_with(cfg: AtmosphereConfig, dry: bool) -> Result<Self, String> {
+        cfg.validate(F::DIM)?;
+        let n = cfg.n;
+        let layer = n.pow(F::DIM - 1);
+        let mut cells = Vec::with_capacity(n * layer);
+        for index in 0..n * layer {
+            let z = cfg.height(index / layer);
+            let x = cfg.height(index % n) - 0.5 * cfg.side;
+            // A wider base helps resolve the finite volume of the 3D parcel
+            // on coarse grids. Its initial profile is axisymmetric about z.
+            let (radius, width) = if F::DIM == 3 {
+                let y = cfg.height(index / n % n) - 0.5 * cfg.side;
+                (x.hypot(y), 0.25 * cfg.side)
+            } else {
+                (x, 0.19 * cfg.side)
+            };
+            let r = (radius / width).hypot((z - 0.19 * cfg.side) / (0.17 * cfg.side));
+            let smoke = if r < 1.0 {
+                (std::f64::consts::FRAC_PI_2 * r).cos().powi(2)
+            } else {
+                0.0
+            };
+            let temperature = T_REF - 0.007 * z + 4.0 * smoke;
+            let vapor = if dry {
+                0.0
+            } else {
+                (0.90 + 0.09 * smoke) * saturation(temperature, pressure(z))
+            };
+            cells.push(Air {
+                smoke,
+                vapor,
+                ..Air::dry(temperature)
+            });
         }
         Self::new(cfg, cells)
     }
@@ -251,24 +307,22 @@ impl Atmosphere {
     pub fn config(&self) -> &AtmosphereConfig {
         &self.cfg
     }
-    pub fn flow(&self) -> &IncompressibleFlow {
+    pub fn flow(&self) -> &F {
         &self.flow
     }
     pub fn time(&self) -> f64 {
-        self.flow.time()
+        self.flow.seconds()
     }
-    /// Total suspended water, including rain in transit (kg per m of depth).
+    /// Total suspended water, including rain in transit (kg in 3D, kg/m in 2D).
     pub fn water(&self) -> f64 {
-        self.cfg.mass()
-            * self
-                .cells
-                .iter()
-                .map(|a| a.vapor + a.cloud + a.rain)
-                .sum::<f64>()
+        // Early rain can be many orders of magnitude smaller than the
+        // vapour inventory. Compensate the sum before forming a budget.
+        self.cfg.mass(F::DIM)
+            * KahanSum::sum_of(self.cells.iter().map(|a| a.vapor + a.cloud + a.rain))
     }
-    /// Cumulative rain deposited through the lower boundary (kg per m of depth).
+    /// Cumulative rain deposited through the lower boundary (kg in 3D, kg/m in 2D).
     pub fn fallout(&self) -> f64 {
-        self.fallout
+        self.fallout.value()
     }
 
     /// Advance by a finite positive number of seconds and return the number
@@ -295,8 +349,9 @@ impl Atmosphere {
     }
 
     fn advance_wind(&mut self, dt: f64) -> Result<f64, String> {
-        let mut buoyancy = Scalar2D::cell(self.flow.grid().clone());
-        for (j, row) in self.cells.chunks_exact(self.cfg.n).enumerate() {
+        let layer = self.cells.len() / self.cfg.n;
+        let mut anomaly = Vec::with_capacity(self.cells.len());
+        for row in self.cells.chunks_exact(layer) {
             // The pressure gradient supports each horizontally homogeneous
             // layer. Remove its mean analytically before projection.
             let base = row[0].virtual_temperature();
@@ -304,19 +359,14 @@ impl Atmosphere {
                 .iter()
                 .map(|a| a.virtual_temperature() - base)
                 .sum::<f64>()
-                / self.cfg.n as f64;
-            for (i, a) in row.iter().enumerate() {
-                buoyancy.set_value(i, j, a.virtual_temperature() - base - mean);
-            }
+                / layer as f64;
+            anomaly.extend(row.iter().map(|a| a.virtual_temperature() - base - mean));
         }
         let before = self.time();
-        let step = self
-            .flow
-            .step(&CflControl::new(0.6), dt, Some(&buoyancy), None)
-            .map_err(|e| e.to_string())?;
+        let dt = self.flow.advance(&anomaly, dt)?;
         if self.time() <= before {
             return Err("atmospheric time step did not advance".into());
         }
-        Ok(step.dt)
+        Ok(dt)
     }
 }

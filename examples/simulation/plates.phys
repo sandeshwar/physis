@@ -1,0 +1,5 @@
+experiment plates {
+    grid: 17,
+    volts: 2<V> + 3000<mV>,
+    gap: 1<cm>
+}

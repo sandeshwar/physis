@@ -19,7 +19,7 @@ footer{border-top:1px solid #334359;padding-top:16px;margin-top:16px}
 @media(max-width:810px){main{display:block}nav{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:15px}button{padding:8px 3px;font-size:13px;text-align:center}.controls,.top{gap:7px}#play{min-width:70px}.controls button{padding:7px 9px}#time{font-size:13px;min-width:76px}}
 </style>
 </head><body>
-<header><strong>PHYSIS</strong><small>Eight experiments &nbsp; / &nbsp; CPU simulations</small></header>
+<header><strong>PHYSIS</strong><small>Eight experiments &nbsp; / &nbsp; /*BACKEND*/</small></header>
 <main><nav id="nav" aria-label="Choose a simulation"></nav>
 <section>
 <div class="top"><h1 id="name"></h1><span id="value"></span></div>
@@ -208,6 +208,85 @@ function optics(t){
   const transmitted=(1-v[5])*(1-v[17]);
   text(940,517,'Transmitted power  '+(100*transmitted).toFixed(1)+'%',gold,21,'right');
 }
+function prisms(t) {
+  // The two copies have locked orientations and move along the z axis.
+  const v=sample(data.prisms,4,t*40), surfaces=[];
+  for(let b=0;b<2;b++){
+    const z0=v(2*b),color=b?gold:teal;
+    for(let i=0;i<data.mesh.length;i+=9){
+      let depth=0,p=[];
+      for(let j=i;j<i+9;j+=3){
+        const x=data.mesh[j],y=data.mesh[j+1],z=z0+data.mesh[j+2];
+        const d=.92*x-.392*z;
+        p.push([500+180*(.392*x+.92*z),273-180*(.90*y+.435*d)]);
+        depth+=.90*d-.435*y;
+      }
+      surfaces.push([depth,p,color,b]);
+    }
+  }
+  for(const [d,p,c,b] of surfaces.sort((a,b)=>b[0]-a[0])){
+    line(p,b?(d>0?'#8c4b26':'#bc723a'):(d>0?'#165064':'#218482'),1,true);
+    line([...p,p[0]],c,2.5);
+  }
+  text(43,49,'Same mass  ·  1 kg each',ink,22);
+  text(958,49,'Elastic collision',muted,21,'right');
+  // Velocity jumps at contact. Display the nearest computed sample.
+  const j=4*Math.round(t*40);
+  const speed=i=>data.prisms[j+2*i+1].toFixed(2)+' m/s';
+  text(46,529,'A   '+speed(0),teal,25);
+  text(954,529,'B   '+speed(1),gold,25,'right');
+  text(500,529,'Velocity along the track',muted,19,'center');
+}
+function cloud3d(t) {
+  const v=sample(data.cloud3d,3*4096,24*t);
+  const project=(x,y,z)=>[376+424*(x-.5)+224*(y-.5),453+82*(x-.5)-119*(y-.5)-337*z];
+  for(let j=0;j<=8;j++){
+    line([project(0,j/8,0),project(1,j/8,0)],'#304b65',1);
+    line([project(j/8,0,0),project(j/8,1,0)],'#304b65',1);
+  }
+  for(const x of [0,1])for(const y of [0,1])line([project(x,y,0),project(x,y,1)],'#304b65',1);
+  const points=[];
+  let mass=0,height=0;
+  for(let i=0;i<4096;i++){
+    const x=(i%16+.5)/16,y=(Math.floor(i/16)%16+.5)/16,z=(Math.floor(i/256)+.5)/16;
+    const s=v(3*i),c=v(3*i+1),r=v(3*i+2);
+    mass+=s;height+=s*z;
+    if(s>1e-4||c>1e-7||r>1e-7)points.push([...project(x,y,z),y-.53*x-.43*z,s,c,r]);
+  }
+  for(const [x,y,,s,c,r] of points.sort((a,b)=>b[2]-a[2])){
+    const smoke=clamp(Math.sqrt(Math.max(s,0)));
+    if(smoke>.01){ctx.globalAlpha=.44*smoke;dot(x,y,9+13*smoke,gold)}
+    if(c>1e-7){ctx.globalAlpha=.84*Math.sqrt(clamp(c/.0004));dot(x,y,18,ink)}
+    if(r>1e-7){ctx.globalAlpha=.91*Math.sqrt(clamp(r/.00005));line([[x,y],[x-2,y+11]],blue,4)}
+  }
+  ctx.globalAlpha=1;
+  text(40,49,'1 km cube  ·  wind 1.5 m/s',ink,22);
+  text(725,135,'Smoke',gold,24);
+  text(725,181,'Cloud',ink,24);
+  text(725,227,'Rain',blue,24);
+  text(725,359,'Mean smoke height',muted,20);
+  text(725,411,Math.round(height/mass*1000)+' m',teal,34);
+}
+function burn(t){
+  const v=sample(data.burn,3*4096,t*12);
+  const k=i=>3*(8*256+i);
+  let reserve=0;
+  for(let i=0;i<4096;i++)reserve+=v(3*i+2)*250000/4096;
+  const heat=Math.max(0,(data.burn[2]*250000-reserve)/1000);
+  text(50,64,'Mixture burned',gold,24);
+  text(528,64,'Gas pressure',teal,24);
+  heatmap(16,i=>{
+    const b=clamp(1-v(k(i)+2)/v(k(i)));
+    return [12+242*b,33+158*b*b,54+24*b];
+  },50,90,420);
+  heatmap(16,i=>{
+    const p=(v(k(i)+1)-1e5)/1e5;
+    const q=clamp(Math.sqrt(Math.abs(p)));
+    return p<0?[15+26*q,33+141*q,54+192*q]:[13+331*q,33+175*q*q,54+34*q*q];
+  },528,90,420);
+  text(50,545,'Heat released  '+heat.toFixed(2)+' kJ',gold,20);
+  text(528,545,'Orange above 100 kPa, blue below',muted,19);
+}
 const models=[
   ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. The model omits air drag and surface tension.',t=>(.8*t).toFixed(3)+' s'],
   ['Impact','Colliding spheres','2 s · 3D',collide,'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>(2*t).toFixed(3)+' s'],
@@ -218,6 +297,13 @@ const models=[
   ['Mesh','Imported prism','OBJ · 3D',mesh,'Turn the imported solid to inspect its triangular faces. The same shape works as a flow obstacle and a transparent optical element.',t=>Math.round(360*t)+'°'],
   ['Glass','A ray through a prism','Ray path · 3D',optics,'The ray bends at entry, reflects completely inside the glass and bends again at exit. The drawing reveals the path segment by segment. It does not represent travel time.',t=>Math.round(100*t)+'%']
 ];
+if(data.prisms){
+  models.push(
+    ['Prisms','Two moving prisms','2 s · 3D',prisms,'The flat faces of two identical imported objects meet. They exchange velocities and move apart. Their orientation stays fixed. The signs show the two directions along the track.',t=>(2*t).toFixed(3)+' s'],
+    ['Wind','Wind and a rising plume','120 s · 3D',cloud3d,'Each coloured mark represents a grid cell. Wind carries smoke sideways while buoyancy lifts it. White marks show condensed cloud water and blue marks show rain. The colour scales differ.',t=>(120*t).toFixed(1)+' s'],
+    ['Burning','Heat from burning gas','0.60 ms · 3D',burn,'Both maps show a slice near the centre of the sealed box. Hot gas consumes a finite supply of premixed reactant. The left map shows the local fraction consumed. Heat released is integrated over the whole box.',t=>(.6*t).toFixed(3)+' ms']
+  );
+}
 function draw(k,t){background();models[k][3](t)}
 // Interface
 let active=0,position=0,playing=false,previous=0,pending=0;

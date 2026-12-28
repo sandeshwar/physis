@@ -1,7 +1,7 @@
 //! Symbolic simplification, symmetry exploitation and adjoint generation.
 //!
 //! This module is the typed symbolic layer of PhysIR. [`Term`] is the value
-//! level of `physis-syntax`: every node carries a physical [`Dimension`], a
+//! level of `physis-syntax`: every node carries a physical [`Dimension`](physis_core::Dimension), a
 //! discrete topological [`Form`] and a reference [`Frame`]. [`Scope`] builds
 //! the symbol table from a parsed module and translates any expression (or a
 //! whole [`Law`](physis_syntax::ast::Law)) into terms, reporting constructs it

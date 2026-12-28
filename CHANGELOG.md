@@ -20,6 +20,10 @@ listed below.
   under `physis simulate`. Models cover mesh geometry, collisions, liquid
   splashes, gas pressure waves, moist convection, electrostatics, electromagnetic
   waves and ray optics. Export samples to CSV or build the offline gallery.
+- Added standalone `experiment` modules with checked SI parameters, moving
+  mesh contacts, three-dimensional warm clouds with wind and rain evaporation,
+  idealized premixed combustion and periodic GPU Maxwell wave propagation.
+  The extended gallery shows results from the new example modules.
 - Restored 3D GPU pressure projection for coupled flow and rejected non-finite
   pressure residuals. CPU projection still requires convergence.
 - Separated the cubic Taylor–Green accuracy checks from the spatial convergence

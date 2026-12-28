@@ -1,7 +1,11 @@
 //! Broad phase along x followed by exact primitive overlap tests and a
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
-use super::{Body, Shape, V, add, cross, dot, norm, scale, sub};
+use super::{
+    Body, Shape, V, add, advance_orientation,
+    convex::{Pair, Pairs},
+    cross, dot, norm, rotate, scale, sub, unrotate,
+};
 
 #[derive(Clone, Copy)]
 struct Overlap {
@@ -39,7 +43,33 @@ fn radial(delta: V, radius: f64, fallback: V) -> Overlap {
     }
 }
 
-fn overlap(a: &Body, b: &Body) -> Result<Overlap, String> {
+// The contact arm to the centre of the lowest supporting feature. Weight
+// vertices equally and include each referenced vertex only once.
+fn lowest(mesh: &crate::geometry::Mesh, body: &Body, n: V) -> V {
+    let axis = unrotate(body.orientation, n);
+    let points = mesh.vertices();
+    let minimum = mesh
+        .triangles()
+        .iter()
+        .flatten()
+        .map(|&i| dot(points[i], axis))
+        .fold(f64::INFINITY, f64::min);
+    let (lo, hi) = mesh.bounds();
+    let tolerance = 64. * f64::EPSILON * norm(sub(hi, lo));
+    let mut used = vec![false; points.len()];
+    let mut sum = [0.; 3];
+    let mut count = 0.;
+    for &i in mesh.triangles().iter().flatten() {
+        if !used[i] && dot(points[i], axis) - minimum <= tolerance {
+            used[i] = true;
+            count += 1.;
+            sum = add(sum, points[i]);
+        }
+    }
+    rotate(body.orientation, scale(sum, 1. / count))
+}
+
+fn overlap(a: &Body, b: &Body, pair: Option<&Pair>) -> Result<Overlap, String> {
     use Shape::*;
     let delta = sub(a.position, b.position);
     let hit = match (&a.shape, &b.shape) {
@@ -62,20 +92,26 @@ fn overlap(a: &Body, b: &Body) -> Result<Overlap, String> {
         }
         (Sphere { radius }, Mesh(mesh)) => {
             let nearest = mesh
-                .closest_point(delta)
+                .closest_point(unrotate(b.orientation, delta))
                 .ok_or("mesh contact query failed")?;
-            let n = nearest.normal;
-            let fallback = if dot(a.velocity, n) > 0. {
+            let n = rotate(b.orientation, nearest.normal);
+            let point = rotate(b.orientation, nearest.point);
+            let relative = sub(
+                a.velocity,
+                add(b.velocity, cross(b.angular_velocity, point)),
+            );
+            let fallback = if dot(relative, n) > 0. {
                 scale(n, -1.)
             } else {
                 n
             };
-            radial(sub(delta, nearest.point), *radius, fallback)
+            radial(sub(delta, point), *radius, fallback)
         }
         (_, Plane { normal: n, offset }) => {
             let extent = match a.shape {
                 Sphere { radius } => radius,
                 Cuboid { half_extents } => dot(n.map(f64::abs), half_extents),
+                Mesh(ref mesh) => -dot(*n, lowest(mesh, a, *n)),
                 _ => return Err("invalid wall contact".into()),
             };
             Overlap {
@@ -84,13 +120,16 @@ fn overlap(a: &Body, b: &Body) -> Result<Overlap, String> {
             }
         }
         (Cuboid { .. }, Sphere { .. }) | (Mesh(_), Sphere { .. }) | (Plane { .. }, _) => {
-            let opposite = overlap(b, a)?;
+            let opposite = overlap(b, a, None)?;
             Overlap {
                 normal: scale(opposite.normal, -1.),
                 depth: opposite.depth,
             }
         }
-        _ => return Err("unsupported contact pair".into()),
+        _ => {
+            let (normal, depth) = pair.ok_or("unsupported contact pair")?.overlap(delta);
+            Overlap { normal, depth }
+        }
     };
     if !hit.depth.is_finite() || !norm(hit.normal).is_finite() {
         return Err("non-finite contact geometry".into());
@@ -98,61 +137,106 @@ fn overlap(a: &Body, b: &Body) -> Result<Overlap, String> {
     Ok(hit)
 }
 
-// Return the surface velocity relative to the centre and change in surface
-// speed per unit tangential impulse. For a sphere this is r²/I = 5/(2m).
-fn spin(b: &Body, n: V) -> (V, f64) {
-    if let Shape::Sphere { radius } = b.shape {
-        (
-            cross(b.angular_velocity, scale(n, radius)),
-            2.5 * b.inverse_mass(),
-        )
-    } else {
-        ([0.; 3], 0.)
+// Contact arm in world coordinates, and isotropic inverse moment of inertia.
+// For locked rotation both are zero. The same contact point acts on the
+// two bodies at impact, so opposing impulses conserve angular momentum.
+#[derive(Clone, Copy)]
+struct Lever {
+    arm: V,
+    inverse: f64,
+}
+impl Lever {
+    fn new(body: &Body, other: &Body, normal: V) -> Self {
+        if body.mass > 0. {
+            if let Shape::Sphere { radius } = body.shape {
+                return Self {
+                    arm: scale(normal, -radius),
+                    inverse: 2.5 * body.inverse_mass() / radius / radius,
+                };
+            }
+            if let Shape::Mesh(mesh) = &body.shape
+                && let Some(inertia) = body.mesh_inertia
+            {
+                let arm = match other.shape {
+                    Shape::Sphere { radius } => {
+                        add(sub(other.position, body.position), scale(normal, radius))
+                    }
+                    Shape::Plane { .. } => lowest(mesh, body, normal),
+                    _ => unreachable!("rotating polytope pairs rejected at step start"),
+                };
+                return Self {
+                    arm,
+                    inverse: inertia.recip(),
+                };
+            }
+        }
+        Self {
+            arm: [0.; 3],
+            inverse: 0.,
+        }
+    }
+
+    fn velocity(self, b: &Body) -> V {
+        add(b.velocity, cross(b.angular_velocity, self.arm))
+    }
+
+    fn inverse_along(self, n: V) -> f64 {
+        let rotation = cross(self.arm, n);
+        self.inverse * dot(rotation, rotation)
+    }
+
+    fn impulse(self, b: &mut Body, j: V) {
+        if b.mass > 0. {
+            b.velocity = add(b.velocity, scale(j, b.inverse_mass()));
+            if self.inverse > 0. {
+                b.angular_velocity =
+                    add(b.angular_velocity, scale(cross(self.arm, j), self.inverse));
+            }
+        }
     }
 }
 
-fn impulse(b: &mut Body, normal: V, j: V, jt: V) {
-    if b.mass == 0. {
-        return;
-    }
-    b.velocity = add(b.velocity, scale(j, b.inverse_mass()));
-    if let Shape::Sphere { radius } = b.shape {
-        let dw = scale(cross(normal, jt), 2.5 * b.inverse_mass()).map(|x| x / radius);
-        b.angular_velocity = add(b.angular_velocity, dw);
-    }
-}
-
-struct Contact {
+struct Contact<'p> {
     i: usize,
     j: usize,
     normal: V,
     target: f64,
+    first: Lever,
+    second: Lever,
+    pair: Option<&'p Pair>,
     normal_impulse: f64,
     tangent_impulse: V,
 }
 
-impl Contact {
+impl Contact<'_> {
     fn solve(&mut self, a: &mut Body, b: &mut Body) -> Result<bool, String> {
         let n = self.normal;
-        let relative = sub(a.velocity, b.velocity);
-        let vn = dot(relative, n);
+        let (first, second) = (self.first, self.second);
         let inv = a.inverse_mass() + b.inverse_mass();
-        let increment = (self.target - vn) / inv;
-        if !increment.is_finite() {
+        let relative = sub(first.velocity(a), second.velocity(b));
+        let normal_inv = inv + first.inverse_along(n) + second.inverse_along(n);
+        let increment = (self.target - dot(relative, n)) / normal_inv;
+        if !increment.is_finite() || !normal_inv.is_finite() {
             return Err("non-finite normal impulse".into());
         }
         let jn = (self.normal_impulse + increment).max(0.);
         let djn = jn - self.normal_impulse;
         self.normal_impulse = jn;
+        first.impulse(a, scale(n, djn));
+        second.impulse(b, scale(n, -djn));
 
-        let (spin_a, ia) = spin(a, scale(n, -1.));
-        let (spin_b, ib) = spin(b, n);
-        let v = add(relative, sub(spin_a, spin_b));
+        // Conservative inverse-mass bound in every tangent direction.
+        // Re-evaluate slip after the normal impulse because an off-centre
+        // mesh contact can couple normal and frictional motion.
+        let bound = inv
+            + first.inverse * dot(first.arm, first.arm)
+            + second.inverse * dot(second.arm, second.arm);
+        let v = sub(first.velocity(a), second.velocity(b));
         let vt = sub(v, scale(n, dot(v, n)));
-        let mut jt = sub(self.tangent_impulse, scale(vt, 1. / (inv + ia + ib)));
+        let mut jt = sub(self.tangent_impulse, scale(vt, 1. / bound));
         let magnitude = norm(jt);
         let limit = a.friction.sqrt() * b.friction.sqrt() * jn;
-        if !magnitude.is_finite() || !limit.is_finite() {
+        if !magnitude.is_finite() || !limit.is_finite() || !bound.is_finite() {
             return Err("non-finite friction impulse".into());
         }
         if magnitude > limit {
@@ -160,10 +244,9 @@ impl Contact {
         }
         let djt = sub(jt, self.tangent_impulse);
         self.tangent_impulse = jt;
-        let j = add(scale(n, djn), djt);
-        impulse(a, scale(n, -1.), j, djt);
-        impulse(b, n, scale(j, -1.), scale(djt, -1.));
-        Ok(norm(j) * inv > 1e-12)
+        first.impulse(a, djt);
+        second.impulse(b, scale(djt, -1.));
+        Ok((djn.abs() + norm(djt)) * bound > 1e-12)
     }
 }
 
@@ -175,7 +258,15 @@ fn bounds_x(body: &Body) -> Result<(f64, f64), String> {
         Shape::Plane { .. } => return Ok((f64::NEG_INFINITY, f64::INFINITY)),
         Shape::Mesh(mesh) => {
             let (min, max) = mesh.bounds();
-            (x + min[0], x + max[0])
+            let direction = unrotate(body.orientation, [1., 0., 0.]);
+            let mut low = x;
+            let mut high = x;
+            for i in 0..3 {
+                let (a, b) = (direction[i] * min[i], direction[i] * max[i]);
+                low += a.min(b);
+                high += a.max(b);
+            }
+            (low, high)
         }
     };
     if !bounds.0.is_finite() || !bounds.1.is_finite() {
@@ -184,7 +275,7 @@ fn bounds_x(body: &Body) -> Result<(f64, f64), String> {
     Ok(bounds)
 }
 
-fn candidates(bodies: &[Body], dv: V) -> Result<Vec<Contact>, String> {
+fn candidates<'p>(bodies: &[Body], dv: V, pairs: &'p Pairs) -> Result<Vec<Contact<'p>>, String> {
     let mut intervals = Vec::with_capacity(bodies.len());
     for (i, body) in bodies.iter().enumerate() {
         body.check()?;
@@ -194,21 +285,24 @@ fn candidates(bodies: &[Body], dv: V) -> Result<Vec<Contact>, String> {
     intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut contacts = Vec::new();
     for (index, &(_, end, i)) in intervals.iter().enumerate() {
-        let a = &bodies[i];
         for &(start, _, j) in &intervals[index + 1..] {
             if start > end {
                 break;
             }
-            let b = &bodies[j];
+            let (i, j) = (i.min(j), i.max(j));
+            let (a, b) = (&bodies[i], &bodies[j]);
+            let pair = pairs.get(i, j);
             if a.mass == 0. && b.mass == 0. {
                 continue;
             }
-            let Overlap { normal, depth } = overlap(a, b)?;
+            let Overlap { normal, depth } = overlap(a, b, pair)?;
             if depth < 0. {
                 continue;
             }
             // Suppress spurious bounce caused by a single gravity kick at rest.
-            let closing = -dot(sub(a.velocity, b.velocity), normal);
+            let first = Lever::new(a, b, normal);
+            let second = Lever::new(b, a, scale(normal, -1.));
+            let closing = -dot(sub(first.velocity(a), second.velocity(b)), normal);
             let target = if closing > 1.5 * dot(dv, normal).abs() {
                 a.restitution.min(b.restitution) * closing
             } else {
@@ -219,6 +313,9 @@ fn candidates(bodies: &[Body], dv: V) -> Result<Vec<Contact>, String> {
                 j,
                 normal,
                 target,
+                first,
+                second,
+                pair,
                 normal_impulse: 0.,
                 tangent_impulse: [0.; 3],
             });
@@ -227,8 +324,8 @@ fn candidates(bodies: &[Body], dv: V) -> Result<Vec<Contact>, String> {
     Ok(contacts)
 }
 
-pub(super) fn initial_contacts(bodies: &mut [Body]) -> Result<usize, String> {
-    let contacts = candidates(bodies, [0.; 3])?;
+pub(super) fn initial_contacts(bodies: &mut [Body], pairs: &Pairs) -> Result<usize, String> {
+    let contacts = candidates(bodies, [0.; 3], pairs)?;
     resolve(bodies, contacts)
 }
 
@@ -241,6 +338,7 @@ fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) {
     result.position = add(b.position, scale(add(b.velocity, scale(dv, 0.5)), h));
     result.velocity = add(b.velocity, dv);
     result.angular_velocity = b.angular_velocity;
+    result.orientation = advance_orientation(b, h);
 }
 
 /// Locate the first newly closing contact within a bounded trial step.
@@ -251,6 +349,7 @@ pub(super) fn advance(
     predicted: &mut [Body],
     gravity: V,
     h: f64,
+    pairs: &Pairs,
 ) -> Result<(f64, usize), String> {
     let predict_all = |out: &mut [Body], t: f64| {
         for (b, next) in current.iter().zip(out) {
@@ -259,11 +358,11 @@ pub(super) fn advance(
     };
     predict_all(predicted, h);
     let dv = scale(gravity, h);
-    let mut contacts = candidates(predicted, dv)?;
+    let mut contacts = candidates(predicted, dv, pairs)?;
     let mut elapsed = h;
     for pair in &contacts {
         let (a, b) = (&current[pair.i], &current[pair.j]);
-        if overlap(a, b)?.depth >= 0. {
+        if overlap(a, b, pair.pair)?.depth >= 0. {
             continue;
         }
         let mut upper = h;
@@ -273,7 +372,7 @@ pub(super) fn advance(
             let mid = 0.5 * (upper - lower) + lower;
             predict(a, &mut x, gravity, mid);
             predict(b, &mut y, gravity, mid);
-            if overlap(&x, &y)?.depth >= 0. {
+            if overlap(&x, &y, pair.pair)?.depth >= 0. {
                 upper = mid;
             } else {
                 lower = mid;
@@ -287,12 +386,12 @@ pub(super) fn advance(
     }
     if elapsed < h {
         predict_all(predicted, elapsed);
-        contacts = candidates(predicted, dv)?;
+        contacts = candidates(predicted, dv, pairs)?;
     }
     Ok((elapsed, resolve(predicted, contacts)?))
 }
 
-fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact>) -> Result<usize, String> {
+fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact<'_>>) -> Result<usize, String> {
     if contacts.is_empty() {
         return Ok(0);
     }
@@ -317,7 +416,7 @@ fn resolve(bodies: &mut [Body], mut contacts: Vec<Contact>) -> Result<usize, Str
             let [a, b] = bodies
                 .get_disjoint_mut([contact.i, contact.j])
                 .expect("distinct contacts");
-            let Overlap { normal, depth } = overlap(a, b)?;
+            let Overlap { normal, depth } = overlap(a, b, contact.pair)?;
             if depth > 0. {
                 let (wa, wb) = (a.inverse_mass(), b.inverse_mass());
                 let correction = scale(normal, depth);

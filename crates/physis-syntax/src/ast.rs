@@ -1,4 +1,4 @@
-//! AST nodes for the seven declaration forms in the language reference.
+//! AST nodes for the declaration forms in the language reference.
 //!
 //! Declarations, bindings, law statements and expression nodes carry their
 //! source [`Span`]. [`PartialEq`] ignores spans so that structural equality
@@ -13,6 +13,7 @@ use crate::Span;
 /// A top-level declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Experiment(Experiment),
     Domain(Domain),
     Material(Material),
     Species(Species),
@@ -30,6 +31,7 @@ impl Item {
     /// The source span of the whole declaration.
     pub fn span(&self) -> Span {
         match self {
+            Item::Experiment(item) => item.span,
             Item::Domain(item) => item.span,
             Item::Material(item) => item.span,
             Item::Species(item) => item.span,
@@ -42,6 +44,20 @@ impl Item {
             Item::Solve(item) => item.span,
             Item::Function(item) => item.span,
         }
+    }
+}
+
+/// A standalone built-in simulation, e.g. `experiment wave { grid: 128 }`.
+#[derive(Debug, Clone)]
+pub struct Experiment {
+    pub model: String,
+    pub entries: Vec<Binding>,
+    pub span: Span,
+}
+
+impl PartialEq for Experiment {
+    fn eq(&self, other: &Self) -> bool {
+        self.model == other.model && self.entries == other.entries
     }
 }
 

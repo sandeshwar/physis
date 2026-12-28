@@ -1,7 +1,9 @@
-//! Direct access to the simulation library from the command line. These
-//! commands share no state or implicit solver selection with .phys modules.
-use clap::{Args, Subcommand};
+//! Shared runtime for standalone experiment declarations and direct commands.
+use crate::backend::{self, BackendRequest, Resolution};
+use clap::{Args, FromArgMatches, Subcommand};
+use physis_physir::check::experiment::{Plan, Value};
 use physis_sim::gas::Gas;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -14,13 +16,16 @@ pub(super) struct Simulation {
     /// Save numerical samples to a new CSV file, including the initial state
     #[arg(long, global = true)]
     csv: Option<PathBuf>,
+    /// Computation backend. Only the electromagnetic wave supports GPU execution
+    #[arg(long, global = true, value_enum, default_value_t = BackendRequest::Cpu)]
+    backend: BackendRequest,
     #[command(subcommand)]
     model: Model,
 }
 
 #[derive(Debug, Subcommand)]
 enum Model {
-    /// Model buoyant smoke, clouds and rain in a vertical slice
+    /// Model buoyant smoke, clouds and rain in a 2D slice or 3D volume
     Weather(fields::Weather),
     /// Solve the voltage and static electric field between plates
     Plates(fields::Plates),
@@ -39,6 +44,9 @@ enum Model {
         /// Number of cells per axis
         #[arg(long, default_value_t=20, value_parser=clap::value_parser!(u32).range(8..=128))]
         grid: u32,
+        /// Enable an idealized one-step premixed reaction in hot gas
+        #[arg(long)]
+        combustion: bool,
         /// Initial pressure inside the sphere divided by ambient pressure
         #[arg(long, default_value_t = 8.0)]
         ratio: f64,
@@ -77,21 +85,138 @@ impl Recorder {
     }
 }
 
+/// Lower already checked SI values through the same argument schema as a
+/// direct simulation. Only schema-defined names can become options. All
+/// paths are literal data and CSV destinations must come from the caller.
+fn from_plan(path: &std::path::Path, plan: Plan) -> Result<Simulation, String> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut args = vec![OsString::from("simulate"), OsString::from(plan.model)];
+    let mut file = None;
+    for (name, value) in plan.parameters {
+        let key = format!("--{}", name.replace('_', "-"));
+        let mut arg = OsString::from(&key);
+        match value {
+            Value::Flag(false) => continue,
+            Value::Flag(true) => {}
+            Value::Number(x) => arg.push(format!("={x}")),
+            Value::Tuple(xs) => arg.push(format!(
+                "={}",
+                xs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )),
+            Value::File(p) if name == "file" => {
+                file = Some(parent.join(p));
+                continue;
+            }
+            Value::File(p) => {
+                arg.push("=");
+                arg.push(parent.join(p));
+            }
+        }
+        args.push(arg);
+    }
+    if let Some(file) = file {
+        args.push("--".into());
+        args.push(file.into_os_string());
+    }
+    let matches = Simulation::augment_args(clap::Command::new("simulate"))
+        .try_get_matches_from(args)
+        .map_err(|e| e.to_string())?;
+    Simulation::from_arg_matches(&matches).map_err(|e| e.to_string())
+}
+
+pub(super) fn run_module(
+    path: &std::path::Path,
+    mut plan: Plan,
+    options: crate::RunOptions<'_>,
+) -> u8 {
+    if options.tiles.is_some()
+        || options.amr_max_level.is_some()
+        || options.upscale.is_some()
+        || options.spatial.is_some()
+        || options.field.is_some()
+        || options.export.requested()
+        || options.export.png_size.is_some()
+        || options.export.pvd_every.is_some()
+    {
+        eprintln!(
+            "error: experiment modules support --csv, --json, --backend and applicable --grid or --steps overrides"
+        );
+        return 2;
+    }
+    if let Some(n) = options.steps
+        && let Err(e) = plan.override_count("steps", n as usize)
+    {
+        eprintln!("error: {e}");
+        return 2;
+    }
+    let model = plan.model.clone();
+    let mut simulation = match from_plan(path, plan) {
+        Ok(simulation) => simulation,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    simulation.backend = options.backend;
+    simulation.csv = options.csv;
+    simulation.execute(options.json.then_some(model.as_str()))
+}
+
 impl Simulation {
     pub(super) fn run(&self) -> u8 {
+        self.execute(None)
+    }
+
+    fn execute(&self, json_model: Option<&str>) -> u8 {
+        let device = if matches!(self.model, Model::Wave(_)) {
+            match backend::resolve(self.backend, physis_gpu::Device::new) {
+                Ok(Resolution::Gpu(device)) => Some(device),
+                Ok(Resolution::Cpu { note }) => {
+                    if let Some(message) = note {
+                        eprintln!("note: {message}");
+                    }
+                    None
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 3;
+                }
+            }
+        } else if self.backend == BackendRequest::Gpu {
+            eprintln!("error: --backend gpu is available for the wave experiment only");
+            return 3;
+        } else {
+            None
+        };
         let mut out = Recorder {
             path: self.csv.clone(),
             writer: None,
         };
-        let result = self.simulate(&mut out).and_then(|summary| {
-            if let Some(writer) = &mut out.writer {
-                writer.flush().map_err(|e| format!("flush CSV: {e}"))?
-            }
-            Ok(summary)
-        });
+        let result = self
+            .simulate(&mut out, device.as_deref())
+            .and_then(|summary| {
+                if let Some(writer) = &mut out.writer {
+                    writer.flush().map_err(|e| format!("flush CSV: {e}"))?
+                }
+                Ok(summary)
+            });
         match result {
             Ok(summary) => {
-                println!("{summary}");
+                let backend = if device.is_some() { "gpu" } else { "cpu" };
+                if let Some(model) = json_model {
+                    println!(
+                        r#"{{"solver":"{model}","backend":"{backend}","report":{}}}"#,
+                        crate::json_string(&summary)
+                    );
+                } else {
+                    println!("{summary}");
+                    if matches!(self.model, Model::Wave(_)) {
+                        println!("backend: {backend}");
+                    }
+                }
                 0
             }
             Err(e) => {
@@ -105,11 +230,15 @@ impl Simulation {
         }
     }
 
-    fn simulate(&self, out: &mut Recorder) -> Result<String, String> {
+    fn simulate(
+        &self,
+        out: &mut Recorder,
+        device: Option<&physis_gpu::Device>,
+    ) -> Result<String, String> {
         match &self.model {
             Model::Weather(opt) => opt.run(out),
             Model::Plates(opt) => opt.run(out),
-            Model::Wave(opt) => opt.run(out),
+            Model::Wave(opt) => opt.run(out, device),
             Model::Optics(opt) => opt.run(out),
             Model::Mesh(opt) => opt.run(out),
             Model::Collide(opt) => opt.run(out),
@@ -117,9 +246,10 @@ impl Simulation {
             Model::Blast {
                 grid,
                 ratio,
+                combustion,
                 duration,
                 frames,
-            } => blast(*grid as usize, *ratio, *duration, *frames, out),
+            } => blast(*grid as usize, *ratio, *combustion, *duration, *frames, out),
         }
     }
 }
@@ -127,14 +257,30 @@ impl Simulation {
 fn blast(
     n: usize,
     ratio: f64,
+    combustion: bool,
     duration: f64,
     frames: u32,
     out: &mut Recorder,
 ) -> Result<String, String> {
     let mut gas = Gas::blast(n, ratio)?;
+    if combustion {
+        // Illustrative parameters for a generic gas, with a finite energy
+        // reserve. They do not represent a calibrated fuel.
+        gas = gas.with_combustion(
+            physis_sim::gas::Combustion {
+                gas_constant: 287.,
+                ignition: 500.,
+                burn_time: 0.0001,
+                heat: 250_000.,
+            },
+            |_| 1.,
+        )?;
+    }
     let initial = gas.totals();
+    let reserve = gas.chemical_energy();
+    let extra = if combustion { ",unburned_kg_m3" } else { "" };
     out.row(format_args!(
-        "time_s,x_m,y_m,z_m,density_kg_m3,pressure_Pa,vx_m_s,vy_m_s,vz_m_s"
+        "time_s,x_m,y_m,z_m,density_kg_m3,pressure_Pa,vx_m_s,vy_m_s,vz_m_s{extra}"
     ))?;
     let mut steps = 0;
     for frame in 0..=frames {
@@ -145,8 +291,12 @@ fn blast(
             let center = |i: usize| (i as f64 + 0.5) / n as f64;
             for (i, cell) in gas.cells().enumerate() {
                 let [u, v, w] = cell.velocity;
+                let unburned = gas
+                    .unburned_density()
+                    .map(|r| format!(",{}", r[i]))
+                    .unwrap_or_default();
                 out.row(format_args!(
-                    "{},{},{},{},{},{},{u},{v},{w}",
+                    "{},{},{},{},{},{},{u},{v},{w}{unburned}",
                     gas.time(),
                     center(i % n),
                     center(i / n % n),
@@ -159,10 +309,19 @@ fn blast(
     }
     let peak = gas.cells().map(|c| c.pressure).fold(0_f64, f64::max);
     let end = gas.totals();
+    let release = if combustion {
+        format!(
+            "\ncombustion | heat released {:.6e} J | remaining chemical energy {:.6e} J",
+            gas.heat_released(),
+            gas.chemical_energy()
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}",
+        "blast | {n}³ cells | {steps} steps | {:.6e} s\npeak pressure {peak:.6e} Pa | relative mass change {:.3e} | relative energy change {:.3e}{release}",
         gas.time(),
         end[0] / initial[0] - 1.,
-        end[4] / initial[4] - 1.
+        (end[4] + gas.chemical_energy()) / (initial[4] + reserve) - 1.
     ))
 }

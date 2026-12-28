@@ -1,0 +1,15 @@
+experiment collide {
+    mesh: "prism.obj",
+    mesh: "prism.obj",
+    mesh_mass: 1<kg>,
+    mesh_mass: 1<kg>,
+    mesh_position: (0, 0, -1.5)<m>,
+    mesh_position: (0, 0, 1.5)<m>,
+    mesh_velocity: (0, 0, 1)<m/s>,
+    mesh_velocity: (0, 0, -1)<m/s>,
+    gravity: 0<m/s²>,
+    restitution: 1,
+    friction: 0,
+    duration: 2<s>,
+    frames: 40
+}

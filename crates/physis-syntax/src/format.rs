@@ -38,6 +38,13 @@ pub fn format(items: &[Item]) -> String {
 
 fn format_item(out: &mut String, item: &Item) {
     match item {
+        Item::Experiment(experiment) => {
+            out.push_str("experiment ");
+            out.push_str(&experiment.model);
+            out.push_str(" {\n");
+            format_bindings(out, &experiment.entries);
+            out.push('}');
+        }
         Item::Domain(domain) => format_domain(out, domain),
         Item::Material(material) => format_material(out, material),
         Item::Species(species) => format_species(out, species),

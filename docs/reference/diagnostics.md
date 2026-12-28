@@ -139,6 +139,15 @@ For example, `gravity: "down"` on a `SoftBody` reports `BodyProperty`.
 | `PopulationSpecies` | error | A population omits its species or names an undeclared one. |
 | `PopulationProperty` | error | A population property is missing or malformed, for example `count`, `birth` or `death`. |
 
+## Simulation experiments
+
+| Variant | Severity | Meaning |
+| --- | --- | --- |
+| `Experiment` | error | A standalone simulation names an unknown model or parameter, uses a value with the wrong type, units or range, duplicates a setting, or mixes incompatible declarations. |
+
+For example, `experiment plates { gap: 1<s> }` gives the gap a time unit.
+Use a length such as `1<cm>`.
+
 ## Solve settings
 
 | Variant | Severity | Meaning |

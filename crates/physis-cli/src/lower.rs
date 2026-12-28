@@ -708,6 +708,12 @@ pub struct ReactionSpatial3DConfig {
 ///
 /// Returns the first unsupported or malformed declaration.
 pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
+    if items.iter().any(|item| matches!(item, Item::Experiment(_))) {
+        return Err(LowerError::new(
+            "module",
+            "an experiment requires the simulation driver",
+        ));
+    }
     // An ordinary system of field equations is compiled from its operators.
     // Never recover from a failed specialized lowering by dropping a body,
     // interface, reaction, or a prescribed channel boundary.
@@ -845,7 +851,7 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) => {}
+            Item::Function(_) | Item::Experiment(_) => {}
         }
     }
 
@@ -912,7 +918,13 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    check_momentum_law(momentum_law, &fluid_material_name, velocity_name, "", &fields)?;
+    check_momentum_law(
+        momentum_law,
+        &fluid_material_name,
+        velocity_name,
+        "",
+        &fields,
+    )?;
     let grid = choose_channel_grid(domain, &geometry, cells)?;
     let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &domain.name, None)?;
 
@@ -1008,7 +1020,8 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
             | Item::Law(_)
             | Item::Reaction(_)
             | Item::Couple(_)
-            | Item::Function(_) => {}
+            | Item::Function(_)
+            | Item::Experiment(_) => {}
         }
     }
 
@@ -1210,7 +1223,8 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             | Item::Species(_)
             | Item::Population(_)
             | Item::Reaction(_)
-            | Item::Function(_) => {}
+            | Item::Function(_)
+            | Item::Experiment(_) => {}
         }
     }
 
@@ -1931,7 +1945,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) => {}
+            Item::Function(_) | Item::Experiment(_) => {}
         }
     }
 
@@ -2469,7 +2483,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) => {}
+            Item::Function(_) | Item::Experiment(_) => {}
         }
     }
 
@@ -3042,7 +3056,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     "laws are not supported by the reaction solve yet",
                 ));
             }
-            Item::Function(_) => {}
+            Item::Function(_) | Item::Experiment(_) => {}
         }
     }
 

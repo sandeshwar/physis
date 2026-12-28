@@ -2,11 +2,21 @@
 //!
 //! A sphere can spin and roll. A cuboid translates with its axes locked to
 //! the world, so the constraint on its orientation can exert a torque.
-//! Planes and imported triangle surfaces stay fixed. Triangle surfaces are
-//! two-sided shells with one nearest contact per sphere and mesh. Split
-//! sharp interior corners into separate surfaces when both walls need to
-//! act simultaneously. A sphere starting deep inside a closed shell stays
-//! inside. Use unambiguous, initially separate placements.
+//! Planes stay fixed. An imported mesh can translate and exchange impulses
+//! with spheres and planes. Set [Body::mesh_inertia] to let the mesh rotate
+//! with an isotropic moment of inertia about its file origin. Position the
+//! model's centre of mass at that origin before importing it.
+//!
+//! Spheres see a two-sided shell with one nearest contact. Split sharp
+//! interior corners into separate surfaces when both walls need to act
+//! simultaneously. A sphere starting deep inside a closed shell stays inside.
+//! A plane uses the centre of the mesh's lowest support feature. Contacts
+//! between meshes or a mesh and a box use the separating axis theorem for
+//! closed convex meshes with locked rotation. The solver rejects other mesh
+//! pairs. Use unambiguous, initially separate placements. For the convex
+//! pair tests, use at most 1,000,000 face/vertex combinations per mesh
+//! and 16,777,216 axis/vertex projections per pair. Sphere and wall
+//! contacts have no such hull-size restrictions.
 //!
 //! Each substep uses ballistic motion and then sequential normal and Coulomb
 //! friction impulses. Positional projection removes overlap independently
@@ -26,6 +36,7 @@
 use crate::geometry::Mesh;
 use std::sync::Arc;
 
+mod convex;
 mod solver;
 
 type V = [f64; 3];
@@ -45,7 +56,7 @@ pub enum Shape {
         normal: [f64; 3],
         offset: f64,
     },
-    /// Fixed triangular shell for sphere contacts. The position translates it.
+    /// Triangles in body coordinates. The origin is the centre of mass.
     Mesh(Arc<Mesh>),
 }
 
@@ -55,8 +66,13 @@ pub struct Body {
     pub shape: Shape,
     pub position: [f64; 3],
     pub velocity: [f64; 3],
-    /// Angular velocity in rad/s. Only moving spheres may spin.
+    /// Angular velocity in rad/s, in world coordinates.
     pub angular_velocity: [f64; 3],
+    /// Mesh rotation as a unit quaternion [w, x, y, z], local to world.
+    pub orientation: [f64; 4],
+    /// Isotropic moment of inertia in kg m² about a moving mesh's origin.
+    /// Omit for locked rotation. Spheres derive inertia from mass and radius.
+    pub mesh_inertia: Option<f64>,
     /// Kilograms. Zero indicates a fixed obstacle.
     pub mass: f64,
     /// Fraction of incident normal speed to restore, from zero to one.
@@ -75,6 +91,8 @@ impl Body {
             shape,
             velocity: [0.; 3],
             angular_velocity: [0.; 3],
+            orientation: [1., 0., 0., 0.],
+            mesh_inertia: None,
             restitution: 0.,
             friction: 0.5,
         }
@@ -95,9 +113,20 @@ impl Body {
         Self::new([0.; 3], 0., Shape::Plane { normal, offset })
     }
 
-    /// Fixed, two-sided mesh obstacle. Only spheres can interact with it.
+    /// Fixed, two-sided mesh obstacle.
     pub fn mesh(mesh: Mesh) -> Self {
         Self::new([0.; 3], 0., Shape::Mesh(Arc::new(mesh)))
+    }
+
+    /// A translating mesh with its file origin at its centre of mass.
+    /// Set `mesh_inertia` to enable rotations for sphere and wall contacts.
+    pub fn moving_mesh(mesh: Mesh, mass: f64) -> Self {
+        Self::new([0.; 3], mass, Shape::Mesh(Arc::new(mesh)))
+    }
+
+    /// Convert a point in mesh coordinates to its world position.
+    pub fn world_point(&self, point: [f64; 3]) -> [f64; 3] {
+        add(self.position, rotate(self.orientation, point))
     }
 
     fn inverse_mass(&self) -> f64 {
@@ -127,8 +156,27 @@ impl Body {
         if self.mass == 0. && (self.velocity != [0.; 3] || self.angular_velocity != [0.; 3]) {
             return Err("fixed bodies must have zero velocity and spin".into());
         }
-        if !matches!(self.shape, Shape::Sphere { .. }) && self.angular_velocity != [0.; 3] {
-            return Err("only spheres may rotate".into());
+        let is_mesh = matches!(self.shape, Shape::Mesh(_));
+        if !self.orientation.iter().all(|q| q.is_finite())
+            || (self.orientation.iter().map(|q| q * q).sum::<f64>() - 1.).abs() > 1e-12
+            || (!is_mesh && self.orientation != [1., 0., 0., 0.])
+        {
+            return Err("expected a unit quaternion for a mesh, identity for other shapes".into());
+        }
+        if let Some(inertia) = self.mesh_inertia
+            && (!is_mesh
+                || self.mass == 0.
+                || !inertia.is_finite()
+                || inertia <= 0.
+                || !inertia.recip().is_finite())
+        {
+            return Err("a positive finite mesh inertia requires a moving mesh".into());
+        }
+        if !matches!(self.shape, Shape::Sphere { .. })
+            && self.mesh_inertia.is_none()
+            && self.angular_velocity != [0.; 3]
+        {
+            return Err("only spheres and meshes with a specified inertia may spin".into());
         }
         let valid_length = |x: f64| x > 0. && x.is_finite() && x.recip().is_finite();
         match &self.shape {
@@ -143,9 +191,7 @@ impl Body {
             {
                 Err("plane requires a unit normal and finite offset".into())
             }
-            Shape::Plane { .. } | Shape::Mesh(_) if self.mass != 0. => {
-                Err("planes and meshes must be fixed".into())
-            }
+            Shape::Plane { .. } if self.mass != 0. => Err("planes must be fixed".into()),
             _ => Ok(()),
         }
     }
@@ -202,23 +248,33 @@ impl World {
             );
         }
         let mut size = f64::INFINITY;
-        let mut has_mesh = false;
-        let mut moving_box = false;
+        let mut moving_mesh = false;
+        let mut sphere_size = f64::INFINITY;
         for (index, b) in self.bodies.iter().enumerate() {
             b.check().map_err(|err| format!("body {index}: {err}"))?;
             match b.shape {
-                Shape::Mesh(_) => has_mesh = true,
-                Shape::Sphere { radius } if b.mass > 0. => size = size.min(radius),
+                Shape::Mesh(ref mesh) if b.mass > 0. => {
+                    moving_mesh = true;
+                    let (lo, hi) = mesh.bounds();
+                    size = size.min(norm(sub(hi, lo)) * 0.5);
+                }
+                Shape::Sphere { radius } => {
+                    sphere_size = sphere_size.min(radius);
+                    if b.mass > 0. {
+                        size = size.min(radius);
+                    }
+                }
                 Shape::Cuboid { half_extents } if b.mass > 0. => {
-                    moving_box = true;
                     size = half_extents.into_iter().fold(size, f64::min);
                 }
                 _ => {}
             }
         }
-        if moving_box && has_mesh {
-            return Err("mesh obstacles support moving spheres only".into());
+        if moving_mesh {
+            // A moving triangle must not sweep through even a fixed sphere.
+            size = size.min(sphere_size);
         }
+        let pairs = convex::Pairs::new(&self.bodies, &mut size)?;
         if size.is_infinite() {
             self.time = time;
             return Ok(Step {
@@ -229,14 +285,27 @@ impl World {
 
         let mut bodies = self.bodies.clone();
         let mut report = Step {
-            contacts: solver::initial_contacts(&mut bodies)?,
+            contacts: solver::initial_contacts(&mut bodies, &pairs)?,
             substeps: 0,
         };
         let mut predicted = bodies.clone();
         let mut remaining = dt;
         let g = norm(self.gravity);
         while remaining > 0. {
-            let speed = bodies.iter().map(|b| norm(b.velocity)).fold(0., f64::max);
+            let speed = bodies
+                .iter()
+                .map(|b| {
+                    let mut speed = norm(b.velocity);
+                    if let Shape::Mesh(mesh) = &b.shape
+                        && b.mesh_inertia.is_some()
+                    {
+                        let (lo, hi) = mesh.bounds();
+                        let radius = norm(std::array::from_fn(|a| lo[a].abs().max(hi[a].abs())));
+                        speed += radius * norm(b.angular_velocity);
+                    }
+                    speed
+                })
+                .fold(0., f64::max);
             // Bound travel by size/4 even as gravity accelerates the body.
             // The additional cap resolves gravity-driven bounce timing.
             let limit = speed + g.sqrt() * (size * 0.125).sqrt();
@@ -254,7 +323,8 @@ impl World {
             if remaining - h >= remaining || h <= 0. || report.substeps >= 65536 {
                 return Err("contact time step too large, reduce dt".into());
             }
-            let (elapsed, contacts) = solver::advance(&bodies, &mut predicted, self.gravity, h)?;
+            let (elapsed, contacts) =
+                solver::advance(&bodies, &mut predicted, self.gravity, h, &pairs)?;
             if remaining - elapsed >= remaining {
                 return Err("contact event time too small, reduce dt".into());
             }
@@ -290,4 +360,31 @@ fn cross(x: V, y: V) -> V {
         x[2] * y[0] - x[0] * y[2],
         x[0] * y[1] - x[1] * y[0],
     ]
+}
+
+fn rotate([w, x, y, z]: [f64; 4], p: V) -> V {
+    let axis = [x, y, z];
+    let v = cross(axis, p);
+    add(p, scale(add(scale(v, w), cross(axis, v)), 2.))
+}
+
+fn unrotate([w, x, y, z]: [f64; 4], p: V) -> V {
+    rotate([w, -x, -y, -z], p)
+}
+
+// For isotropic inertia the world angular velocity stays constant in free
+// flight. Left-multiply by the exact incremental rotation and renormalize.
+fn advance_orientation(body: &Body, h: f64) -> [f64; 4] {
+    let omega = norm(body.angular_velocity);
+    if body.mesh_inertia.is_none() || omega == 0. {
+        return body.orientation;
+    }
+    let (s, c) = (0.5 * omega * h).sin_cos();
+    let r = scale(body.angular_velocity, s / omega);
+    let [w, x, y, z] = body.orientation;
+    let p = [x, y, z];
+    let [x, y, z] = add(add(scale(p, c), scale(r, w)), cross(r, p));
+    let q = [c * w - dot(r, p), x, y, z];
+    let len = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    q.map(|v| v / len)
 }

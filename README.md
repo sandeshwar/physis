@@ -19,12 +19,14 @@ cargo run -p physis-cli -- run examples/equations/exchange_2d.phys --grid 32 --j
 ```
 
 Run the [eight simulation experiments](docs/simulations.md) with
-`physis simulate`. Import an OBJ or STL, collide objects, splash water into
-a pool, follow a pressure wave or rising smoke, calculate electric fields,
+`physis simulate` or save the settings in a standalone `.phys` file.
+Import an OBJ or STL, collide objects, splash water into a pool, follow a pressure wave or rising smoke, calculate electric fields,
 propagate an electromagnetic pulse or trace light through glass.
 
 ```sh
-cargo run --release -p physis-cli -- simulate collide --csv impacts.csv
+cargo run --release -p physis-cli -- run examples/simulation/collide.phys --csv impacts.csv
+cargo run --release -p physis-cli -- run examples/simulation/weather.phys
+cargo run --release -p physis-cli -- run examples/simulation/wave.phys --backend gpu
 cargo run --release -p physis-cli -- simulate optics --mesh examples/simulation/prism.obj
 ```
 

@@ -1,7 +1,7 @@
 # Physis language reference
 
 This reference describes the language as implemented by `physis-syntax`,
-`physis-physir`, `physis-discir`, `physis-mpm`, `physis-reaction` and
+`physis-physir`, `physis-discir`, `physis-mpm`, `physis-sim`, `physis-reaction` and
 `physis-gpu` in this repository. Where the blueprint in
 [`Physis_ Blueprint for a Physics-Native Programming Language & Reality Simulation Architecture.md`](../Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 asks for more than the code does, this document says so and marks the blueprint
@@ -21,7 +21,7 @@ The short version of the current state:
   units. The CPU solver supports prescribed velocities, diffusion, upwind
   transport and nonlinear sources.
 - For specialized models, `physis run` lowers the supported subset onto the numerical solvers in
-  `physis-discir`, `physis-mpm`, `physis-reaction` and `physis-surrogate` and
+  `physis-discir`, `physis-mpm`, `physis-sim`, `physis-reaction` and `physis-surrogate` and
   prints a run report: a coupled incompressible-flow and thermal path when a
   module declares a momentum law (2D, or 3D; the default 3D grid is capped at
   the coupled solver's 64,000-cell budget and an explicit `--grid` overrides
@@ -102,6 +102,28 @@ field T : Scalar<K> @Cell over Tank = 293.15<K>
 
 The full EBNF, including every parser quirk described below, is in
 [`grammar.md`](grammar.md).
+
+### Standalone experiments
+
+A module can consist of one `experiment` with named parameters. The available
+models are `mesh`, `collide`, `splash`, `blast`, `weather`, `plates`, `wave`
+and `optics`. A module cannot mix an experiment with other declarations.
+
+```phys
+experiment weather {
+    volume: true,
+    grid: 16,
+    duration: 2 * 60<s>,
+    wind: 1.5<m/s>,
+    rain_evaporation: 60<s>
+}
+```
+
+The checker evaluates numeric constants with physical dimensions, validates
+literal paths, tuples and booleans, and checks parameter combinations.
+`compile` displays the SI parameters. `run` shares the built-in models with
+`simulate`. The [simulation guide](simulations.md) explains each model's
+inputs, output options and physical limitations.
 
 ## What `physis check` does
 

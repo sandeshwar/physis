@@ -19,6 +19,7 @@ mod balance;
 mod bindings;
 mod body;
 mod conservation;
+pub mod experiment;
 mod geometry;
 mod interface;
 mod population;
@@ -40,6 +41,8 @@ use crate::{Diagnostic, Severity};
 /// improve without breaking the negative corpus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    /// An unknown experiment, invalid setting or incompatible combination.
+    Experiment { detail: String },
     /// Two values that must agree carry different canonical dimensions.
     DimensionMismatch {
         /// The dimension found on the declared or left side.
@@ -440,6 +443,20 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
         let before = diagnostics.len();
         diagnostics.extend(units::check_item_units(item));
         match item {
+            Item::Experiment(model) => {
+                if items.len() != 1 {
+                    diagnostics.push(CheckDiagnostic::error(
+                        &model.model,
+                        DiagnosticKind::Experiment {
+                            detail: "mixed module".into(),
+                        },
+                        "an experiment must be the only declaration in the module",
+                    ));
+                }
+                if let Err(errors) = experiment::compile(model) {
+                    diagnostics.extend(errors);
+                }
+            }
             Item::Domain(domain) => {
                 diagnostics.extend(balance::check_domain(&world, domain));
             }

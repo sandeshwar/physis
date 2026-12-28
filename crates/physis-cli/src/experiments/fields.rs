@@ -77,7 +77,11 @@ pub(super) struct Wave {
 }
 
 impl Wave {
-    pub(super) fn run(&self, out: &mut Recorder) -> Result<String, String> {
+    pub(super) fn run(
+        &self,
+        out: &mut Recorder,
+        device: Option<&physis_gpu::Device>,
+    ) -> Result<String, String> {
         if self.index < 1. || !self.index.is_finite() {
             return Err("wave index must be finite and at least 1".into());
         }
@@ -93,43 +97,69 @@ impl Wave {
             |[x, _, _]| [0., pulse(x), 0.],
             |[x, _, _]| [0., 0., pulse(x + speed * dt / 2.) / speed],
         )?;
+        let mut gpu = device
+            .map(|d| {
+                physis_gpu::YeeSolver::new(
+                    d,
+                    wave.size(),
+                    dx,
+                    dt,
+                    wave.electric(),
+                    wave.magnetic(),
+                    wave.dielectric(),
+                )
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let start = wave.energy();
         if !start.is_normal() || start < 0. {
             return Err("initial electromagnetic energy outside numerical range".into());
         }
         out.row(format_args!("step,t_E_s,x_E_m,Ey_V_m,t_B_s,x_B_m,Bz_T"))?;
-        for i in 0..=self.steps {
+        let stride = if out.enabled() { 1 } else { self.steps };
+        for i in (0..=self.steps).step_by(stride as usize) {
             if i != 0 {
-                wave.step()?
+                if let Some(solver) = &mut gpu {
+                    solver.advance(stride).map_err(|e| e.to_string())?;
+                } else {
+                    for _ in 0..stride {
+                        wave.step()?;
+                    }
+                }
             }
             if out.enabled() {
-                for (j, (e, b)) in wave.electric().iter().zip(wave.magnetic()).enumerate() {
+                let (time, electric, magnetic) = match &gpu {
+                    Some(solver) => (solver.time(), solver.electric(), solver.magnetic()),
+                    None => (wave.time(), wave.electric(), wave.magnetic()),
+                };
+                for (j, (e, b)) in electric.iter().zip(magnetic).enumerate() {
                     let x = dx * j as f64;
                     out.row(format_args!(
-                        "{i},{},{x},{},{},{},{}",
-                        wave.time(),
+                        "{i},{time},{x},{},{},{},{}",
                         e[1],
-                        wave.time() - 0.5 * dt,
+                        time - 0.5 * dt,
                         x + 0.5 * dx,
                         b[2]
                     ))?;
                 }
             }
         }
-        let peak = wave
-            .electric()
+        let (time, electric, energy) = match &gpu {
+            Some(solver) => (solver.time(), solver.electric(), solver.energy()),
+            None => (wave.time(), wave.electric(), wave.energy()),
+        };
+        let peak = electric
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]))
             .unwrap()
             .0 as f64
             * dx;
-        let expected = (0.2 + speed * wave.time()).rem_euclid(1.);
+        let expected = (0.2 + speed * time).rem_euclid(1.);
         Ok(format!(
-            "wave | {} steps | {:.6e} s\npulse peak {peak:.6} m | expected {expected:.6} m | relative energy change {:.3e}",
+            "wave | {} steps | {time:.6e} s\npulse peak {peak:.6} m | expected {expected:.6} m | relative energy change {:.3e}",
             self.steps,
-            wave.time(),
-            wave.energy() / start - 1.
+            energy / start - 1.
         ))
     }
 }
@@ -200,9 +230,18 @@ impl Optics {
 
 #[derive(Debug, Args)]
 pub(super) struct Weather {
-    /// Cells per side of a 1 km vertical slice
-    #[arg(long,default_value_t=48,value_parser=clap::value_parser!(u32).range(4..=512))]
-    grid: u32,
+    /// Simulate a 3D volume instead of a vertical slice
+    #[arg(long)]
+    volume: bool,
+    /// Cells per km along each axis (slice 4–512, default 48, volume 4–64, default 16)
+    #[arg(long,value_parser=clap::value_parser!(u32).range(4..=512))]
+    grid: Option<u32>,
+    /// Initial wind along x in m/s
+    #[arg(long, default_value_t = 0., allow_negative_numbers = true)]
+    wind: f64,
+    /// Evaporation time of rain in dry air in seconds (0 disables evaporation)
+    #[arg(long, default_value_t = 0.)]
+    rain_evaporation: f64,
     /// Simulated seconds
     #[arg(long, default_value_t = 120.)]
     duration: f64,
@@ -216,25 +255,37 @@ pub(super) struct Weather {
 
 impl Weather {
     pub(super) fn run(&self, out: &mut Recorder) -> Result<String, String> {
-        use physis_sim::weather::Atmosphere;
-        let n = self.grid as usize;
-        let mut air = Atmosphere::plume(n)?;
-        if self.dry {
-            let mut cells = air.cells().to_vec();
-            for cell in &mut cells {
-                cell.vapor = 0.;
-                cell.cloud = 0.;
-                cell.rain = 0.;
-            }
-            air = Atmosphere::new(*air.config(), cells)?;
+        use physis_sim::weather::{Atmosphere, Atmosphere3D, AtmosphereConfig};
+        let n = self.grid.unwrap_or(if self.volume { 16 } else { 48 }) as usize;
+        let mut cfg = AtmosphereConfig::new(n);
+        cfg.wind = self.wind;
+        cfg.rain_evaporation = self.rain_evaporation;
+        if self.volume {
+            self.record(Atmosphere3D::plume_with(cfg, self.dry)?, out)
+        } else {
+            self.record(Atmosphere::plume_with(cfg, self.dry)?, out)
         }
+    }
+
+    fn record<F: physis_sim::weather::Wind>(
+        &self,
+        mut air: physis_sim::weather::Convection<F>,
+        out: &mut Recorder,
+    ) -> Result<String, String> {
+        let n = air.config().n;
+        let layer = air.cells().len() / n;
+        let (dim, units, extra_axis) = if self.volume {
+            ("³", "kg", "y_m,")
+        } else {
+            ("²", "kg/m", "")
+        };
         let water = air.water();
         let dx = air.config().side / n as f64;
         let mut steps = 0;
         let mut highest_cloud = 0_f64;
         let mut highest_rain = 0_f64;
         out.row(format_args!(
-            "time_s,x_m,height_m,temperature_K,smoke,vapor_kg_kg,cloud_kg_kg,rain_kg_kg"
+            "time_s,x_m,{extra_axis}height_m,temperature_K,smoke,vapor_kg_kg,cloud_kg_kg,rain_kg_kg"
         ))?;
         for frame in 0..=self.frames {
             if frame > 0 {
@@ -245,16 +296,20 @@ impl Weather {
                 highest_rain = highest_rain.max(c.rain);
                 if out.enabled() {
                     let x = (0.5 + (i % n) as f64) * dx;
-                    let z = (0.5 + (i / n) as f64) * dx;
-                    out.row(format_args!(
-                        "{},{x},{z},{},{},{},{},{}",
-                        air.time(),
-                        c.temperature,
-                        c.smoke,
-                        c.vapor,
-                        c.cloud,
-                        c.rain
-                    ))?;
+                    let z = (0.5 + (i / layer) as f64) * dx;
+                    let time = air.time();
+                    if self.volume {
+                        let y = (0.5 + (i / n % n) as f64) * dx;
+                        out.row(format_args!(
+                            "{time},{x},{y},{z},{},{},{},{},{}",
+                            c.temperature, c.smoke, c.vapor, c.cloud, c.rain
+                        ))?;
+                    } else {
+                        out.row(format_args!(
+                            "{time},{x},{z},{},{},{},{},{}",
+                            c.temperature, c.smoke, c.vapor, c.cloud, c.rain
+                        ))?;
+                    }
                 }
             }
         }
@@ -263,11 +318,11 @@ impl Weather {
             .cells()
             .iter()
             .enumerate()
-            .map(|(i, c)| c.smoke * (0.5 + (i / n) as f64) * dx)
+            .map(|(i, c)| c.smoke * (0.5 + (i / layer) as f64) * dx)
             .sum::<f64>()
             / smoke;
         Ok(format!(
-            "weather | {n}² cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} kg/m | water balance error {:.3e} kg/m",
+            "weather | {n}{dim} cells | {steps} wind steps | {:.3} s\nmean smoke height {height:.3} m | sampled peak cloud {highest_cloud:.6e} kg/kg | rain {highest_rain:.6e} kg/kg\nwater on ground {:.6e} {units} | water balance error {:.3e} {units}",
             air.time(),
             air.fallout(),
             air.water() + air.fallout() - water

@@ -1,0 +1,5 @@
+experiment wave {
+    grid: 160,
+    steps: 144,
+    index: 1
+}

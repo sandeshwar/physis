@@ -26,14 +26,28 @@ RUNS = {
 }
 
 
-def pack(directory, executable):
+# These additional scenes use the checked .phys modules, including paths
+# relative to the source file. Keep all three coordinates for the plume.
+EXTENDED = {
+    "prisms": (["collide.phys"], 41 * 2, [4, 7]),
+    "cloud3d": (["weather.phys"], 25 * 16**3, [5, 7, 8]),
+    "burn": (["blast.phys"], 13 * 16**3, [4, 5, 9]),
+}
+
+
+def pack(directory, executable, extended=False, gpu_wave=False):
     data = {}
-    for name, (options, count, columns) in RUNS.items():
+    runs = RUNS | EXTENDED if extended else RUNS
+    for name, (options, count, columns) in runs.items():
         path = directory / (name + ".csv")
         if executable:
-            subprocess.run(
-                [executable, "simulate", name, *options, "--csv", str(path)], check=True
-            )
+            if name in EXTENDED:
+                command = ["run", str(HERE / options[0]), "--backend", "cpu"]
+            elif name == "wave" and gpu_wave:
+                command = ["run", str(HERE / "wave.phys"), "--backend", "gpu"]
+            else:
+                command = ["simulate", name, *options]
+            subprocess.run([executable, *command, "--csv", str(path)], check=True)
         samples = array.array("f")
         with path.open(newline="") as source:
             rows = csv.reader(source)
@@ -59,10 +73,19 @@ if __name__ == "__main__":
     parser.add_argument("--binary", default="target/release/physis")
     parser.add_argument("--output", type=Path, default=Path("physis-gallery.html"))
     parser.add_argument("--samples", type=Path, help="reuse CSV files from these exact runs")
+    parser.add_argument("--extended", action="store_true", help="add moving prisms, 3D weather and combustion")
+    parser.add_argument("--gpu-wave", action="store_true", help="run the electromagnetic wave on a GPU backend")
     args = parser.parse_args()
+    if args.gpu_wave and args.samples:
+        parser.error("--gpu-wave requires a fresh run")
     with tempfile.TemporaryDirectory() as temp:
-        measurements = pack(args.samples or Path(temp), None if args.samples else args.binary)
+        measurements = pack(args.samples or Path(temp), None if args.samples else args.binary,
+                            args.extended, args.gpu_wave)
     template = (HERE / "gallery.html.in").read_text(encoding="utf-8")
+    backend = "GPU wave, CPU for other models" if args.gpu_wave else "CPU simulations"
+    if args.samples:
+        backend = "Saved samples"
+    template = template.replace("/*BACKEND*/", backend)
     with args.output.open("x", encoding="utf-8") as out:
         out.write(template.replace("/*MEASUREMENTS*/", json.dumps(measurements)))
     print(args.output)

@@ -241,6 +241,18 @@ impl<'a> Parser<'a> {
             _ => return Err(self.error_here("expected a declaration")),
         };
         match word.as_str() {
+            "experiment" => {
+                let start = self.bump().span.start;
+                let model = self.expect_ident("an experiment model")?;
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let entries = self.parse_bindings(false)?;
+                self.expect(&TokenKind::RBrace, "`}`")?;
+                Ok(Item::Experiment(crate::ast::Experiment {
+                    model,
+                    entries,
+                    span: Span::new(start, self.last_span.end),
+                }))
+            }
             "domain" => self.parse_domain().map(Item::Domain),
             "material" => self.parse_material().map(Item::Material),
             "species" => self.parse_species().map(Item::Species),
@@ -1658,6 +1670,7 @@ fn is_item_start(word: &str) -> bool {
     matches!(
         word,
         "domain"
+            | "experiment"
             | "material"
             | "species"
             | "field"

@@ -1,0 +1,8 @@
+experiment weather {
+    volume: true,
+    grid: 16,
+    wind: 1.5<m/s>,
+    rain_evaporation: 60<s>,
+    duration: 120<s>,
+    frames: 24
+}

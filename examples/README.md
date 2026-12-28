@@ -1,6 +1,10 @@
 # Physis examples
 
-Fifteen of the sixteen programs run through `physis run`. The 3D
+The [simulation examples](../docs/simulations.md) include eight standalone
+`.phys` experiments and an offline gallery. Start with
+[colliding prisms](simulation/collide.phys) or [3D clouds](simulation/weather.phys).
+
+Fifteen of the sixteen programs in the table below run through `physis run`. The 3D
 `SoftVolume3D` program and the C embedding example exercise the checker.
 The [equation compiler guide](../docs/equations.md) explains how to write
 a new model and verify the result.
