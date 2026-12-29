@@ -532,27 +532,23 @@ fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
     let remaining_steps =
         usize::try_from(total_steps as u64 - checkpoint.step).unwrap_or(usize::MAX);
     let started = Instant::now();
-    let result = match physis_equations::run_with_initial_at(
-        &eq_config.program,
+    // The continuation leg runs through the same Session driver as
+    // `run` (see `physis_runtime::equations::execute_from_state`):
+    // one committed session step per internal equations step, with
+    // the leg's accepted-step count named if a step is rejected.
+    let mut outcome = match simulate::equations::execute_from_state(
+        eq_config,
         &per_field,
         checkpoint.time,
         Some(remaining_steps),
-        |_, _, _| Ok(()),
     ) {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
-        }
-    };
-    let ran_steps = result.steps;
-    let mut outcome = match simulate::equations::summarize(eq_config, result, "cpu".into()) {
         Ok(outcome) => outcome,
         Err(error) => {
             eprintln!("error: {error}");
             return 2;
         }
     };
+    let ran_steps = outcome.steps;
     outcome.elapsed = started.elapsed();
     if json {
         print!("{}", simulate::to_json(&outcome, &config));
@@ -780,10 +776,13 @@ fn materials_show(id: &str, temperature: Option<f64>) -> u8 {
 
 /// Writes the runtime checkpoint for a completed equation run.
 ///
-/// The equations solver is deterministic and carries no RNG stream or
-/// pending events at this boundary, so `rng_state` is 0 and
-/// `pending_events` is empty. Non-finite final values are rejected
-/// rather than written as an unreadable checkpoint.
+/// Session-driven runs carry their checkpoint on the report (step and
+/// time from the session, fields from the accepted state); other
+/// equation runs fall back to the same fields/step/time assembled
+/// here. The equations solver is deterministic and carries no RNG
+/// stream or pending events at this boundary, so `rng_state` is 0
+/// and `pending_events` is empty either way. Non-finite final values
+/// are rejected rather than written as an unreadable checkpoint.
 fn write_checkpoint(
     path: &Path,
     config: &lower::Config,
@@ -810,14 +809,17 @@ fn write_checkpoint(
                 .to_owned(),
         );
     }
-    let checkpoint = physis_runtime::Checkpoint::new(
-        "physis-equations",
-        outcome.steps as u64,
-        outcome.simulated_seconds,
-        fields,
-        0,
-        Vec::new(),
-    );
+    let checkpoint = match report.session_checkpoint() {
+        Some(checkpoint) => checkpoint.clone(),
+        None => physis_runtime::Checkpoint::new(
+            "physis-equations",
+            outcome.steps as u64,
+            outcome.simulated_seconds,
+            fields,
+            0,
+            Vec::new(),
+        ),
+    };
     fs::write(path, format!("{}\n", checkpoint.to_json()))
         .map_err(|error| format!("cannot write checkpoint {}: {error}", path.display()))
 }

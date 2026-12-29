@@ -830,6 +830,174 @@ where
     run_core(program, Some(initial), start_time, steps_to_run, observe)
 }
 
+/// Evaluate every pointwise algebraic residual at one cell.
+fn pointwise_residuals(
+    program: &Program,
+    values: &[Vec<f64>],
+    time: f64,
+    cell: usize,
+) -> Result<Vec<f64>, String> {
+    let state = State {
+        grid: &program.grid,
+        mask: program.active_mask(),
+        time,
+        fields: values,
+    };
+    program
+        .dae_residuals
+        .iter()
+        .map(|residual| state.eval(residual, cell, None).map(|(v, _)| v))
+        .collect()
+}
+
+/// Solve the pointwise algebraic constraints `g = 0` independently in
+/// every active cell by coupled Newton iteration over the algebraic
+/// fields (one residual per field), with a forward finite-difference
+/// Jacobian, dense Gaussian elimination, a scaled tolerance of 1e-12
+/// and at most 50 iterations. The initial guess in each cell is the
+/// algebraic values already present in `values` (the previous stage or
+/// accepted state). No-op for programs without pointwise laws.
+fn solve_pointwise_algebraic(
+    program: &Program,
+    values: &mut [Vec<f64>],
+    time: f64,
+) -> Result<(), String> {
+    if program.dae_residuals.is_empty() {
+        return Ok(());
+    }
+    let indices = &program.dae_pointwise_indices;
+    let names = &program.dae_pointwise;
+    if indices.len() != names.len() || program.dae_residuals.len() != names.len() {
+        return Err("pointwise algebraic program metadata is inconsistent".into());
+    }
+    let m = names.len();
+    let cells = values[indices[0]].len();
+    for cell in 0..cells {
+        if !program.active_mask().is_none_or(|mask| mask[cell]) {
+            continue;
+        }
+        let mut z: Vec<f64> = indices.iter().map(|&i| values[i][cell]).collect();
+        let mut converged = false;
+        for _ in 0..50 {
+            for (slot, &value) in indices.iter().zip(&z) {
+                values[*slot][cell] = value;
+            }
+            let gz = pointwise_residuals(program, values, time, cell)?;
+            if gz
+                .iter()
+                .zip(&z)
+                .all(|(g, zi)| g.abs() <= 1e-12 * (1.0 + zi.abs()))
+            {
+                converged = true;
+                break;
+            }
+            let mut jac = vec![vec![0.0; m]; m];
+            for j in 0..m {
+                let h = f64::EPSILON.sqrt() * z[j].abs().max(1.0);
+                values[indices[j]][cell] = z[j] + h;
+                let perturbed = pointwise_residuals(program, values, time, cell)?;
+                values[indices[j]][cell] = z[j];
+                for (i, row) in jac.iter_mut().enumerate() {
+                    row[j] = (perturbed[i] - gz[i]) / h;
+                }
+            }
+            let rhs: Vec<f64> = gz.iter().map(|g| -g).collect();
+            let delta = solve_pointwise_linear(&jac, &rhs).map_err(|e| {
+                format!(
+                    "pointwise algebraic Newton for {} in cell {cell} at t={time}: {e}",
+                    names.join(", ")
+                )
+            })?;
+            for (value, step) in z.iter_mut().zip(&delta) {
+                *value += step;
+            }
+            if z.iter().any(|value| !value.is_finite()) {
+                return Err(format!(
+                    "pointwise algebraic Newton for {} produced a non-finite iterate in cell {cell} at t={time}",
+                    names.join(", ")
+                ));
+            }
+        }
+        if !converged {
+            return Err(format!(
+                "pointwise algebraic Newton for {} did not converge in 50 iterations in cell {cell} at t={time}",
+                names.join(", ")
+            ));
+        }
+        for (slot, &value) in indices.iter().zip(&z) {
+            values[*slot][cell] = value;
+        }
+    }
+    Ok(())
+}
+
+/// Dense Gaussian elimination with partial pivoting for the small
+/// coupled per-cell Newton systems.
+fn solve_pointwise_linear(jac: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, String> {
+    let m = rhs.len();
+    let scale = jac
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+    if scale <= 0.0 || !scale.is_finite() {
+        return Err("singular Jacobian".into());
+    }
+    let pivot_tol = 1e-12 * scale;
+    let mut a: Vec<Vec<f64>> = jac
+        .iter()
+        .zip(rhs)
+        .map(|(row, bi)| {
+            let mut augmented = row.clone();
+            augmented.push(*bi);
+            augmented
+        })
+        .collect();
+    for col in 0..m {
+        let mut pivot_row = col;
+        let mut best = a[col][col].abs();
+        for (row, values) in a.iter().enumerate().take(m).skip(col + 1) {
+            if values[col].abs() > best {
+                best = values[col].abs();
+                pivot_row = row;
+            }
+        }
+        if best <= pivot_tol || !best.is_finite() {
+            return Err("singular Jacobian".into());
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+        }
+        let pivot_value = a[col][col];
+        let (head, tail) = a.split_at_mut(col + 1);
+        let pivot_row_values = &head[col];
+        for row_values in tail.iter_mut() {
+            let factor = row_values[col] / pivot_value;
+            if factor != 0.0 {
+                for (target, source) in row_values
+                    .iter_mut()
+                    .skip(col)
+                    .zip(pivot_row_values.iter().skip(col))
+                {
+                    *target -= factor * *source;
+                }
+            }
+            row_values[col] = 0.0;
+        }
+    }
+    let mut x = vec![0.0; m];
+    for i in (0..m).rev() {
+        let mut sum = a[i][m];
+        for j in i + 1..m {
+            sum -= a[i][j] * x[j];
+        }
+        x[i] = sum / a[i][i];
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err("non-finite Newton step".into());
+    }
+    Ok(x)
+}
+
 fn run_core<F>(
     program: &Program,
     initial: Option<&[(String, Vec<f64>)]>,
@@ -840,12 +1008,12 @@ fn run_core<F>(
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
-    // Tensor classification dispatch: isotropic elasticity delegates to
-    // the tensor library; other tensor laws are honestly not executed by
-    // this finite-volume runtime.
+    // Tensor classification dispatch: isotropic and thermoelasticity
+    // delegate to the tensor library; other tensor laws are honestly not
+    // executed by this finite-volume runtime.
     if let Some(spec) = &program.elasticity {
         if initial.is_some_and(|i| !i.is_empty()) {
-            return Err("initial overrides are not supported for isotropic elasticity tensor programs; use the physis_equations::tensor::Elasticity2d library API directly".to_owned());
+            return Err("initial overrides are not supported for isotropic elasticity tensor programs (including thermoelastic dispatch, where the temperature field is frozen at its declared initial values); use the physis_equations::tensor::Elasticity2d library API directly".to_owned());
         }
         return run_elasticity(program, spec, start_time, steps_to_run, observe);
     }
@@ -859,6 +1027,9 @@ where
         Some(initial) => initialize_with_overrides(program, start_time, initial)?,
         None => initialize(program, start_time, None)?,
     };
+    // Consistent initialization: project the algebraic components onto
+    // their pointwise constraints at the start time.
+    solve_pointwise_algebraic(program, &mut result.values, start_time)?;
     if steps_to_run != Some(0) {
         let cap = steps_to_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let mut work = Workspace::new(program, &result);
@@ -874,8 +1045,12 @@ where
     Ok(result)
 }
 
-/// Execute an isotropic-elasticity program with
-/// [`crate::tensor::Elasticity2d`]. The timestep is the program's fixed or
+/// Execute an isotropic- or thermoelasticity program with
+/// [`crate::tensor::Elasticity2d`]. For `ThermoElastic2d` the temperature
+/// field's declared initial values are loaded once and held frozen for the
+/// whole mechanical run (coupled thermal evolution is future work via
+/// composing the library API between steps); its solution entry therefore
+/// stays at those initial values. The timestep is the program's fixed or
 /// maximum `dt` when the solve block sets one, else half the library
 /// stable step; the step count is the nominal count for that step size
 /// (equal to [`total_steps`] for fixed-step programs), capped as usual.
@@ -929,6 +1104,15 @@ where
             }
         })
         .collect();
+    if spec.temperature.is_some() {
+        // Frozen-temperature slice: seed the thermal state from the scalar
+        // temperature field's declared initial values (already evaluated
+        // into `base`) and never update it during the mechanical run.
+        sim.set_thermal_expansion(spec.alpha, spec.t_ref);
+        if let Some(idx) = spec.temperature {
+            sim.set_temperature(&base[idx]);
+        }
+    }
     let build = |sim: &crate::tensor::Elasticity2d| -> Vec<Vec<f64>> {
         program
             .fields
@@ -1219,6 +1403,10 @@ where
     // Large imported absolute times must not turn a sub-ULP step into a
     // jump over the entire requested exchange interval.
     let snap = 8.0 * f64::EPSILON * (end - result.time);
+    // Stage values must satisfy the pointwise algebraic constraints
+    // before any right-hand side reads them (also covers callers that
+    // reach `advance` without going through `run_core` initialization).
+    solve_pointwise_algebraic(program, &mut result.values, result.time)?;
     while result.time < end && cap.is_none_or(|cap| result.steps < cap as usize) {
         let remaining = end - result.time;
         let rate = operator.stage(program, &result.values, result.time, first)?;
@@ -1254,6 +1442,9 @@ where
                     }
                 }
             }
+            // Solve the algebraic components at the predictor state
+            // before the second stage right-hand side reads them.
+            solve_pointwise_algebraic(program, predicted, time)?;
             let rate2 = operator.stage(program, predicted, time, second)?;
             let stable = checked_step(dt, rate2, limit, program.fixed_dt)?;
             if stable >= dt {
@@ -1302,6 +1493,9 @@ where
                     format!("global Newton at t={next_time}: {e}; try a smaller timestep")
                 })?;
         }
+        // Re-solve at the accepted state so the observed algebraic
+        // values lie on the constraint manifold at the new time.
+        solve_pointwise_algebraic(program, predicted, next_time)?;
         std::mem::swap(&mut result.values, predicted);
         result.max_courant = result.max_courant.max(courant);
         clock_error = (next_time - result.time) - (dt - clock_error);
@@ -1344,6 +1538,9 @@ mod tests {
                 terms: vec![],
             }],
             algebraic_eliminated: vec![],
+            dae_pointwise: vec![],
+            dae_residuals: vec![],
+            dae_pointwise_indices: vec![],
             tensor_classification: TensorClassification::None,
             elasticity: None,
             duration: 1.0,

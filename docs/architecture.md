@@ -21,7 +21,7 @@ light or dark theme.
 
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
-The workspace contains seventeen libraries, the `physis-cli` driver and
+The workspace contains nineteen libraries, the `physis-cli` driver and
 the `xtask` repository task runner. The diagram predates the equation
 compiler, simulation library and CLI field export through `physis-io`.
 The [simulation commands](simulations.md) use the same 3D masks and 2D and
@@ -178,7 +178,7 @@ The specialized paths use separate lowerings for soft bodies, populations,
 reaction networks, open channels and thermal or flow models with bodies.
 Each lowering rejects unsupported declarations before stepping.
 
-### Thermal and flow lowering (`lower.rs:278`)
+### Thermal and flow lowering (`lower.rs:1912`)
 
 Both paths accept the same declarations:
 
@@ -197,12 +197,12 @@ Both paths accept the same declarations:
 - one `solve` block whose only operational setting is
   `timestep: local_cfl(max_courant: …)`.
 
-`lower_with_grid` builds a uniform `Grid2D` (`choose_grid`, `lower.rs:1732`):
+`lower_with_grid` builds a uniform `Grid2D` (`choose_grid`, `lower.rs:4455`):
 start from the coarsest cell the `adaptive` range allows, then refine until the
 body diameter spans a target number of cells, clamped to the `adaptive`
 minimum. The target is `BODY_CELLS_ACROSS = 8` for the conduction-only path
-(`lower.rs:43`) and `FLOW_BODY_CELLS_ACROSS = 4` for the coupled flow path
-(`lower.rs:48`), because the momentum projection costs
+(`lower.rs:58`) and `FLOW_BODY_CELLS_ACROSS = 4` for the coupled flow path
+(`lower.rs:63`), because the momentum projection costs
 `O(cells · CG iterations)` per step. `--grid N` overrides both with `N × N`.
 
 For `examples/hot_sphere_2d.phys` that rule is visible in the report. The box
@@ -223,7 +223,7 @@ The coupled flow configuration adds the fluid's kinematic viscosity and density
 from the material, a Boussinesq buoyancy when the momentum law reads the
 temperature field, the standard gravity `[0, -9.80665] m/s²` (the declared `g`
 carries no unit), and a Brinkman penalty time of `1e-4 s` on the faces touching
-the body (`lower.rs:62`). A constant declared traction `t` on the body surface
+the body (`lower.rs:97`). A constant declared traction `t` on the body surface
 is integrated over the unit-depth disk as the external force `t · 2πR` N
 (`RigidBody2D::external_force`); a uniform traction has zero moment about the
 centre. The body note and the report state the declared traction and its
@@ -231,7 +231,7 @@ integrated force. When the couple declares no constant traction, or declares a
 stress-derived `traction` binding such as `sigma · n_out`, the body's traction
 is the Brinkman penalization force and torque as before, with a note saying so.
 
-### 3D conduction and coupled lowering (`lower.rs:1385`)
+### 3D conduction and coupled lowering (`lower.rs:2450`)
 
 A `Volume3D` domain selects `lower_thermal3d`. It accepts the same shape of
 module as the 2D path with three-dimensional types: one `Volume3D` box and
@@ -289,7 +289,7 @@ capacity or step) reports a note and falls back to the FVM reference. The 3D
 `capillary_o2.phys` still checks without running because its `SoftVolume3D`
 domain is outside the lowering subset.
 
-### MPM lowering (`lower.rs:427`)
+### MPM lowering (`lower.rs:1206`)
 
 A `SoftBody<Material>` body selects `lower_mpm`. It accepts one `Volume2D` or
 `Volume3D` domain, one `SoftBody<Material>` with a `Box2D(size: (w, h))` or
@@ -423,7 +423,7 @@ bodies.
 `execute_flow` applies the operator split the report names: momentum
 prediction (advection, viscosity, buoyancy), Brinkman penalization, pressure
 projection, then energy advection–diffusion with the projected velocity. The
-step is clamped by `clamp_coupled_dt` (`simulate.rs:135`), the tightest of the
+step is clamped by `clamp_coupled_dt` (`simulate.rs:1321`), the tightest of the
 flow CFL limit, the thermal diffusion limit, and an acceleration bound
 `dt · 2(|v| + a dt)/dx ≤ max_courant` derived from the hottest cell's buoyant
 acceleration. That acceleration bound is why the coupled example takes 51
@@ -869,7 +869,7 @@ diffusion length: 0.00011889276242813098 m (analytic lambda 0.000125988157669742
 
 ### The MPM soft-body run
 
-`execute_mpm` (`simulate.rs:1259`) builds an `Mpm` from the lowered grid,
+`execute_mpm` (`simulate.rs:4314`) builds an `Mpm` from the lowered grid,
 neo-Hookean material, particles and `MpmConfig`, steps it to the horizon (or
 `--steps`), and reports particle count, step count, gravity, the initial and
 final centre-of-mass height and velocity, mechanical energy, declared and
@@ -1067,7 +1067,7 @@ double-single variant (`ds_stencil.rs`) and a host-side bucketed drift audit
 ## Stage 5: the report
 
 All paths produce `simulate::Outcome`; `Report` renders text and `to_json`
-renders the same figures as one object (`simulate.rs:2991`). The MPM report
+renders the same figures as one object (`simulate.rs:6311`, `simulate.rs:8047`). The MPM report
 prints the grid, `backend: cpu (mpm)`, body and material names, particle
 count, steps, simulated seconds, gravity, centre-of-mass height and velocity,
 mechanical energy, declared and current mass, mass drift and the mass transfer
@@ -1388,17 +1388,17 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | `cargo test --workspace -- --list` lists 1777 tests (1733 library/integration + 44 doctests; one ignored cylinder refinement → 1776 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary; method is `--list` plus the ignored count, not a full-pass claim — a full `--no-fail-fast` run was cut short during this audit after 79 binaries (498 passed, 1 failed on the known README GPU pin, 1 ignored) |
-| Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:48` |
+| Workspace tests | `cargo test --workspace -- --list` lists 2314 tests at 2026-12-29 (2265 library/integration + 49 doctests; one ignored cylinder refinement → 2313 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
+| Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:63` |
 | Coupled hot-sphere result | 598.9964179614548 K sphere, 293.15173665174956 K water, 51 steps, max CFL 0.015210195539119353, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179614605 K sphere, 293.1517366517497 K water, peak 0.0007924005597212931 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256); the 2D coupled momentum predictor uses the same gate | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
 | Device vs host path | 1.8× slower at 80², 7.9× faster at 256², 59× faster at 512² end to end (release); CPU vs GPU 6.2× and 59× | measured against the mixed path (device thermal step, host prediction and projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
 | Plume | peak 0.0007924005598230926 m/s at 0.75 R off the axis; column mean 0.00015403032286221945 m/s over 48 cells; edge return flow -0.00011259876702626363 m/s | same run |
 | Pressure solve | 133.1764705882353 CG iterations per step on average, max 146; `max div v` 1.8388068845354155e-15 1/s after projection | same run |
-| Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:43` |
+| Conduction-only grid | 160 × 160, 0.0125 m cells | `physis run` of a copy of the module with the `FluidMomentum` law removed; follows `BODY_CELLS_ACROSS = 8` in `lower.rs:58` |
 | Conduction-only GPU result | `backend: gpu (metal)`, energy residual 9.5367431640625e-7 J (relative 1.9442298694112165e-16) after two steps | the same copy with `--backend gpu --steps 2` |
-| 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:55` |
+| 3D conduction grid | 80 × 80 × 80, 0.025 m cells | `physis run` output; follows `BODY_CELLS_3D_ACROSS = 4` in `lower.rs:70` |
 | 3D conduction result | 598.3089873403553 K sphere, 293.15009736380546 K water, 2 steps, max CFL 0.5, zero drift, first step 4.4519675925925934 s | `physis run examples/hot_sphere_3d.phys --backend cpu` |
 | 3D conduction GPU result | `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement with the CPU sphere mean | `physis run examples/hot_sphere_3d.phys --backend gpu` |
 | 3D GPU speed at 96³ | 0.089 s GPU against 0.301 s CPU (3.4×, release); 48³ is dispatch-bound (0.038 s GPU against 0.021 s CPU) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
@@ -1463,7 +1463,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace -- --list 2>&1 | rg -c ': test$'
-1777 listed (1733 library/integration + 44 doctests; one ignored → 1776 non-ignored; full run cut short, see Numbers table)
+2314 listed at 2026-12-29 (2265 library/integration + 49 doctests; one ignored → 2313 non-ignored; listed-only count, see Numbers table)
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

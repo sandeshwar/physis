@@ -120,6 +120,26 @@ impl<S: Clone> Session<S> {
         self.time
     }
 
+    /// Reconciles the session clock with a time carried by the committed
+    /// state itself.
+    ///
+    /// [`step`](Self::step) advances this clock by the caller-supplied
+    /// `dt`, which is the right model for steppers whose step size is
+    /// chosen by the caller. Steppers that choose their own internal
+    /// step size (and carry the authoritative clock in the state, as
+    /// `physis_runtime::equations::EquationState` does) instead advance
+    /// the state by the size they actually took, so the naive
+    /// `time += dt` mirror can differ from the state clock by rounding
+    /// (the equations runtime advances its clock with compensated
+    /// summation). Drivers for such steppers call `sync_clock` with the
+    /// committed state's time immediately after each successful step,
+    /// keeping checkpoint times and due-event checks exact. The
+    /// supplied time must come from the last committed state; syncing
+    /// to any other value breaks the session invariants.
+    pub fn sync_clock(&mut self, time: f64) {
+        self.time = time;
+    }
+
     /// Current RNG state, as stored in checkpoints.
     pub fn rng_state(&self) -> u64 {
         self.rng.state()

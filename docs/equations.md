@@ -209,8 +209,11 @@ step to reach the requested time. `--steps N` can end a run early.
 The estimate is a safeguard. It cannot guarantee accuracy or stability for
 arbitrary nonlinear systems. Repeat a calculation with smaller steps and
 finer grids, particularly for stiff reactions or rapidly changing forcing.
-Variable matrices of coupled time derivatives, general algebraic constraints
-and implicit advection remain outside this compiler's scope. Models with
+Variable matrices of coupled time derivatives, spatially coupled algebraic
+constraints and implicit advection remain outside this compiler's scope.
+Pointwise algebraic laws are inside it: explicit forms are eliminated by
+substitution and nonlinear pointwise laws are solved in-loop by per-cell
+Newton iteration (see [numerics](numerics.md#dae-and-tensor-classification-in-the-phys-equation-compiler)). Models with
 bodies, populations, reaction networks or interfaces use the existing
 specialized paths.
 

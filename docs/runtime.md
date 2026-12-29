@@ -160,6 +160,67 @@ let mut session = Session::restore(&stepper, &cp, rebuild)?;
 session.step(&stepper, dt)?;
 ```
 
+## Session-driven equation execution
+
+The CPU equation path (`physis_runtime::simulate::equations::execute`,
+and the continuation helper `execute_from_state` behind
+`resume --model`) now advances eligible programs through a runtime
+`Session`: an `EquationStepper` performs exactly one internal equations
+step per committed session step (`run_with_initial_at(.., Some(1))`),
+so a rejected step leaves the accepted state, step count, clock and RNG
+stream untouched under the commit/rollback contract above, and the
+failure is reported with the accepted-step count. Chunking re-runs the
+equations runtime's initialisation per step, so `EquationState` carries
+a replica of the direct run's compensated clock (the same rounding
+recurrence, plus the leg's end-snap threshold and ceiling cache) and the
+driver reconciles the session clock with `sync_clock` after every
+committed step; the deterministic stepper consumes no randomness, so
+the session RNG stream is preserved by construction (session
+checkpoints carry `rng_state` 0, matching what `run --checkpoint-out`
+has always written).
+
+**Bitwise equivalence (bounded).** For eligible programs the
+session-driven outcome is identical to a direct uninterrupted
+`physis_equations::run`: same step count, simulated time and maximum
+Courant, and bitwise-equal final field values. The tests in
+`crates/physis-runtime/tests/session_loop.rs` cover a fixed-step
+oscillator, a stability-limited 3D heat run (tightened Courant target,
+small grid, many internal steps), a stiff exchange run under automatic
+integrator selection, and a global-Newton program; each also asserts
+the attached session checkpoint (`solver_id` `physis-equations`,
+step/time matching the outcome, fields equal to the report's checkpoint
+fields). A split run (3-step leg, checkpoint, resumed leg through the
+same driver) matches the uninterrupted run to `< 1e-12` drift on the
+tested oscillator.
+
+**Eligibility restrictions.** Programs outside these bounds keep the
+direct single-call path bit-for-bit (identical outcome, but no session
+checkpoint is attached):
+
+- any time-dependent term (`Scalar::Time` in an initial expression,
+  source, diffusion scale/coefficient, or advection scale/velocity) — a
+  chunk's second stage evaluates at the uncompensated predicted time,
+  which differs from the direct predicted time by rounding;
+- automatic integrator selection with a self-diffusion term whose scale
+  or coefficient is not constant — per-chunk re-selection could switch
+  methods mid-run (the tested ineligible case);
+- pointwise-algebraic (DAE) programs (`Program::dae_pointwise()`
+  non-empty) — re-projecting the accepted state at every chunk start
+  could perturb it;
+- tensor-classified programs (any non-`None` `TensorClassification`,
+  including isotropic/thermoelastic dispatch, which also reject
+  initial-value overrides).
+
+**Checkpoint-out from the session.** When a run is session-driven,
+`run --checkpoint-out` writes the `Session` checkpoint itself
+(`Report::session_checkpoint`): solver id `physis-equations`, the
+accepted step count and clock, RNG state 0, and the same per-field list
+the direct path writes. `resume --model` is unchanged: it still seeds
+the continuation from the checkpoint's per-field values at the
+checkpoint time (fixed-timestep exactness caveat below), now through
+`execute_from_state`, which is session-driven for eligible programs and
+direct otherwise.
+
 ## Coupling graph: Jacobi exchange with all-or-nothing rollback
 
 `physis_runtime::coupling` generalises the single-session contract to
@@ -257,9 +318,10 @@ it continues an equation run:
   (exit 2).
 - The per-field checkpoint values seed a continuation at the
   checkpoint time for the remaining steps to the model horizon,
-  through the equations program's initial values — **not** through a
-  runtime `Session`. The `Session` stepper still does not drive the CLI
-  run loop (Phase 1's remaining item).
+  through the equations program's initial values. The continuation
+  leg (`execute_from_state`) is session-driven for eligible programs
+  and direct otherwise (see Session-driven equation execution above);
+  bare `resume` still only validates and reports.
 - **Fixed-timestep exactness caveat:** `total_steps` is exact only for
   fixed-timestep programs, so split-run exactness (interrupted +
   resumed == uninterrupted, drift 0 on the tested oscillator) is
@@ -283,21 +345,23 @@ part of the current design, not oversights:
   `#[path = "equations.rs"]` submodule attribute — module organisation
   inside one crate, not cross-crate source sharing (the unrelated
   pre-existing `#[path]` in `physis-discir`'s `flow3d` is likewise
-  intra-crate). The remaining Phase 1 item is not extraction but
-  drive: the runtime `Session` stepper does not yet drive the CLI
-  `run` loop ([roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
-- **CLI checkpoint-out/resume have landed; the Session still does not drive
-  the CLI loop.** `physis run --checkpoint-out <path>` writes a v1 checkpoint
-  after a successful run (equation programs only; other run kinds are
-  rejected), and Python `checkpoint_info(path)` inspects the same format
+  intra-crate). The former remaining Phase 1 item, drive, has landed:
+  for eligible programs the runtime `Session` stepper now drives the
+  CLI `run` loop (see Session-driven equation execution above;
+  [roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
+- **CLI checkpoint-out/resume have landed; the Session drives the
+  eligible-program CLI loop.** `physis run --checkpoint-out <path>` writes a
+  v1 checkpoint after a successful run (equation programs only; other
+  run kinds are rejected) — for session-driven runs it is the session's
+  own checkpoint, otherwise it is built from the completed run's
+  outcome — and Python `checkpoint_info(path)` inspects the same format
   (stdlib `json`, no FFI call). Bare `physis resume <path>` validates and
   reports a checkpoint only — it does not continue a simulation; with
   `--model` it continues an equation run from the checkpoint fields
   (see `resume --model` continuation semantics above), through the
-  equations program's initial values rather than a `Session`. Solver-
-  specific continuation without a model uses the library
+  equations program's initial values, session-driven when eligible.
+  Solver-specific continuation without a model uses the library
   `Session`/`Checkpoint` API (`Checkpoint::from_json` plus a session).
-  `--checkpoint-out` is written from the completed equation run's outcome.
 - **No portable cross-solver state.** A checkpoint carries the clock, step
   count, pending events, RNG state and the solver's declared named fields
   (each a `Vec<f64>`) — nothing else. There is no claim that one solver's checkpoint can

@@ -225,6 +225,34 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         }
     }
     let mut equations = Vec::new();
+    // Lower pointwise algebraic residuals (`lhs - rhs`) so the runtime can
+    // evaluate them per cell during its coupled Newton solves. The fields
+    // keep their state slots (unlike eliminated fields).
+    let mut dae_residuals = Vec::with_capacity(dae.pointwise.len());
+    for alg in &dae.pointwise {
+        let actx = Context::new(items, grid.dim, &names, Some(laws[alg.law_idx]));
+        let wrap = |e: Error| Error::new(e.span, format!("{}: {}", alg.law_name, e.message));
+        let lhs = actx.scalar(&alg.lhs).map_err(wrap)?;
+        let rhs = actx.scalar(&alg.rhs).map_err(wrap)?;
+        dae_residuals.push(
+            Scalar::Sub(Box::new(lhs), Box::new(rhs))
+                .fold(alg.span)
+                .map_err(wrap)?,
+        );
+    }
+    let dae_pointwise_indices: Vec<usize> = dae
+        .pointwise_names
+        .iter()
+        .map(|n| {
+            names.iter().position(|x| x == n).ok_or_else(|| {
+                Error::new(
+                    span,
+                    format!("pointwise algebraic field '{n}' has no state slot"),
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let dae_pointwise_names = dae.pointwise_names.clone();
 
     for (law_idx, law) in laws.into_iter().enumerate() {
         if !matches!(&law.over, Some(DomainSet::Name(name)) if name == &domain.name) {
@@ -244,6 +272,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         let ctx = Context::new(items, grid.dim, &names, Some(law));
         let start = equations.len();
         let mut eliminated_here = 0usize;
+        let mut algebraic_here = 0usize;
         for (stmt_idx, stmt) in law.body.iter().enumerate() {
             let Stmt::Equation { lhs, rhs, span } = stmt else {
                 if let Stmt::Let { name, span, .. } = stmt {
@@ -260,6 +289,10 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                     eliminated_here += 1;
                     continue;
                 }
+                PreparedStmt::Algebraic => {
+                    algebraic_here += 1;
+                    continue;
+                }
                 PreparedStmt::Substituted(l, r) => (l.clone(), r.clone()),
                 PreparedStmt::Normal => (ctx.expand(lhs)?, ctx.expand(rhs)?),
             };
@@ -269,7 +302,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                 })?;
             equations.extend(components);
         }
-        if equations.len() == start && eliminated_here == 0 {
+        if equations.len() == start && eliminated_here == 0 && algebraic_here == 0 {
             return Err(Error::new(
                 law.span,
                 format!("law '{}' has no evolution equation", law.name),
@@ -298,6 +331,9 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         fields,
         equations,
         algebraic_eliminated: dae.eliminated,
+        dae_pointwise: dae_pointwise_names,
+        dae_residuals,
+        dae_pointwise_indices,
         tensor_classification: TensorClassification::None,
         elasticity: None,
         duration: positive(&solve.horizon, "s", None)?,
@@ -340,12 +376,29 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
 enum PreparedStmt {
     Normal,
     Eliminated,
+    /// Pointwise algebraic law kept for the in-loop per-cell Newton solve;
+    /// skipped during equation normalization.
+    Algebraic,
     Substituted(Expr, Expr),
 }
 
 struct DaePlan {
     eliminated: Vec<String>,
     prepared: Vec<Vec<PreparedStmt>>,
+    /// Pointwise algebraic field names in declaration order.
+    pointwise_names: Vec<String>,
+    /// Pointwise algebraic law statements (lhs, rhs expanded, with any
+    /// eliminated fields already substituted), in law order.
+    pointwise: Vec<PointwiseAlg>,
+}
+
+#[derive(Debug, Clone)]
+struct PointwiseAlg {
+    law_idx: usize,
+    law_name: String,
+    span: Span,
+    lhs: Expr,
+    rhs: Expr,
 }
 
 /// Classify laws as differential (a derivative occurs) or algebraic (no
@@ -417,6 +470,8 @@ fn dae_plan(
                 .iter()
                 .map(|row| row.iter().map(|_| PreparedStmt::Normal).collect())
                 .collect(),
+            pointwise_names: Vec::new(),
+            pointwise: Vec::new(),
         }
     };
     let candidates: HashSet<String> = scalar_names
@@ -503,15 +558,60 @@ fn dae_plan(
         eliminated_set.insert(z);
         eliminated_stmts.insert((a.law_idx, a.stmt_idx));
     }
+    let mut pointwise_names: Vec<String> = Vec::new();
+    let mut pointwise: Vec<PointwiseAlg> = Vec::new();
+    let mut pointwise_stmts: HashSet<(usize, usize)> = HashSet::new();
     if !remaining.is_empty() {
-        let a = &remaining[0];
-        return Err(Error::new(
-            a.span,
-            format!(
-                "law '{}': algebraic law is not explicitly solvable by the compiler: expected an explicit form such as `z == <expr>` or `0 == z - <expr>` for a single algebraic field `z` with no time derivative in any law; use the physis_equations::dae::solve_semi_explicit library API for general semi-explicit DAE systems",
-                a.law_name
-            ),
-        ));
+        // Pointwise nonlinear algebraic laws: every remaining statement
+        // mentions at least one pending algebraic field, contains no
+        // spatial operator (grad/div/curl/integral/partial/material
+        // derivative) in its expanded tree, and there is exactly one
+        // statement per pending algebraic field, so the coupled per-cell
+        // Newton system in the runtime is square. Anything else keeps
+        // the explicit-library error below.
+        let mut pending_fields: HashSet<String> = HashSet::new();
+        for a in &remaining {
+            pending_fields.extend(
+                idents_of(&a.lhs)
+                    .union(&idents_of(&a.rhs))
+                    .filter(|n| candidates.contains(*n) && !eliminated_set.contains(*n))
+                    .cloned(),
+            );
+        }
+        let is_pointwise = !pending_fields.is_empty()
+            && remaining.len() == pending_fields.len()
+            && remaining.iter().all(|a| {
+                !contains_spatial(&a.lhs)
+                    && !contains_spatial(&a.rhs)
+                    && idents_of(&a.lhs)
+                        .union(&idents_of(&a.rhs))
+                        .any(|n| pending_fields.contains(n))
+            });
+        if !is_pointwise {
+            let a = &remaining[0];
+            return Err(Error::new(
+                a.span,
+                format!(
+                    "law '{}': algebraic law is not explicitly solvable by the compiler: expected an explicit form such as `z == <expr>` or `0 == z - <expr>` for a single algebraic field `z` with no time derivative in any law; use the physis_equations::dae::solve_semi_explicit library API for general semi-explicit DAE systems",
+                    a.law_name
+                ),
+            ));
+        }
+        pointwise_names = declarations
+            .iter()
+            .filter(|f| f.ty.name == "Scalar" && pending_fields.contains(&f.name))
+            .map(|f| f.name.clone())
+            .collect();
+        for a in &remaining {
+            pointwise.push(PointwiseAlg {
+                law_idx: a.law_idx,
+                law_name: a.law_name.clone(),
+                span: a.span,
+                lhs: a.lhs.clone(),
+                rhs: a.rhs.clone(),
+            });
+            pointwise_stmts.insert((a.law_idx, a.stmt_idx));
+        }
     }
     let mut prepared: Vec<Vec<PreparedStmt>> = infos
         .iter()
@@ -521,6 +621,8 @@ fn dae_plan(
         for (si, info) in row.iter().enumerate() {
             if eliminated_stmts.contains(&(li, si)) {
                 prepared[li][si] = PreparedStmt::Eliminated;
+            } else if pointwise_stmts.contains(&(li, si)) {
+                prepared[li][si] = PreparedStmt::Algebraic;
             } else if info.has_deriv
                 && let Some((el, er)) = &info.expanded
             {
@@ -531,6 +633,8 @@ fn dae_plan(
     Ok(DaePlan {
         eliminated,
         prepared,
+        pointwise_names,
+        pointwise,
     })
 }
 
@@ -699,6 +803,30 @@ fn contains_partial(e: &Expr) -> bool {
             &x.kind,
             ExprKind::Partial { .. } | ExprKind::MaterialDerivative(_)
         ) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// True when the expanded expression tree contains a spatial operator
+/// (`grad`/`div`/`curl`, a partial or material derivative, or an
+/// integral), so a law using it cannot be a per-cell pointwise
+/// algebraic law.
+fn contains_spatial(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        let spatial = matches!(
+            &x.kind,
+            ExprKind::Grad(_)
+                | ExprKind::Divergence(_)
+                | ExprKind::Curl(_)
+                | ExprKind::GradOp
+                | ExprKind::Integral { .. }
+                | ExprKind::MaterialDerivative(_)
+                | ExprKind::Partial { .. }
+        ) || matches!(&x.kind, ExprKind::Call { callee, .. } if matches!(ident_name(callee), Some("grad" | "div" | "curl" | "divergence" | "laplacian")));
+        if spatial {
             found = true;
         }
     });
@@ -997,6 +1125,73 @@ fn constant_vector(init: Option<&Expr>, dim: usize) -> Option<Vec<f64>> {
     }
 }
 
+/// Whether a declaration is a scalar temperature field: declared in a
+/// kelvin-like unit, or named `temperature` / `temp` / `T` / `theta`.
+fn is_temperature_scalar(f: &physis_syntax::ast::Field) -> bool {
+    if f.ty.name != "Scalar" {
+        return false;
+    }
+    let kelvin = f.ty.unit.as_ref().is_some_and(|u| {
+        matches!(
+            u.text.trim(),
+            "K" | "kelvin" | "Kelvin" | "°C" | "degC" | "celsius" | "Celsius"
+        )
+    });
+    kelvin
+        || matches!(
+            f.name.as_str(),
+            "temperature" | "temp" | "T" | "theta" | "Temperature"
+        )
+}
+
+/// Find the temperature field accepted for thermoelastic dispatch: the
+/// first scalar temperature field (declaration order) mentioned in a
+/// single law statement that also mentions the declared stress field, or
+/// defines a `SymTensor`-typed `let`. Identifiers are taken from the raw
+/// statement unioned with its `let`-expanded form, so a temperature
+/// reached through a local binding still counts. This raw-plus-expanded
+/// co-occurrence is the documented accepted pattern; no attempt is made
+/// to parse a specific algebraic stress law.
+fn thermo_temperature_in(
+    items: &[Item],
+    dim: usize,
+    declarations: &[&physis_syntax::ast::Field],
+    laws: &[&Law],
+    stress_name: Option<&str>,
+) -> Option<String> {
+    let candidates: Vec<String> = declarations
+        .iter()
+        .filter(|f| is_temperature_scalar(f))
+        .map(|f| f.name.clone())
+        .collect();
+    for candidate in &candidates {
+        for law in laws {
+            let ctx = Context::new(items, dim, &[], Some(law));
+            for stmt in &law.body {
+                let mut ids = stmt_idents(stmt);
+                let exprs: Vec<&Expr> = match stmt {
+                    Stmt::Let { value, .. } => vec![value],
+                    Stmt::Equation { lhs, rhs, .. } => vec![lhs, rhs],
+                    Stmt::Assign { target, value, .. } => vec![target, value],
+                };
+                for expr in exprs {
+                    if let Ok(expanded) = ctx.expand(expr) {
+                        ids.extend(idents_of(&expanded));
+                    }
+                }
+                if !ids.contains(candidate) {
+                    continue;
+                }
+                let stress_mention = stress_name.is_some_and(|s| ids.contains(s))
+                    || matches!(stmt, Stmt::Let { ty: Some(t), .. } if is_tensor_type(&t.name));
+                if stress_mention {
+                    return Some(candidate.clone());
+                }
+            }
+        }
+    }
+    None
+}
 /// Build a tensor-classified program. Isotropic elasticity requires a 2D
 /// domain, a vector displacement field (named `u` when present, else the
 /// first vector field), a declared symmetric tensor stress field, numeric
@@ -1006,6 +1201,10 @@ fn constant_vector(init: Option<&Expr>, dim: usize) -> Option<Vec<f64>> {
 /// the stress field. Anything less falls back to `TensorLaw`. Elastic
 /// dispatch additionally supports only constant displacement and zero
 /// velocity initial values; other forms are a compile error here.
+/// Thermoelastic dispatch (`ThermoElastic2d`) further requires the
+/// accepted pattern documented on [`TensorClassification`]: the same flat
+/// material binding provides `alpha` / `thermal_expansion` (1/K), and a
+/// temperature scalar field is mentioned in a stress statement.
 /// One `Field` entry is stored per declared field (vector and tensor
 /// fields are single entries; `run` fills them with flattened values).
 fn compile_tensor(
@@ -1021,7 +1220,7 @@ fn compile_tensor(
         .iter()
         .find(|f| f.ty.name == "Vector" && f.name == "u")
         .or_else(|| declarations.iter().find(|f| f.ty.name == "Vector"));
-    let mut params: Option<(f64, f64, f64)> = None;
+    let mut params: Option<(f64, f64, f64, Option<f64>, f64)> = None;
     for item in items {
         let Item::Material(m) = item else { continue };
         let entry_si = |names: &[&str], target: &str, m: &physis_syntax::ast::Material| {
@@ -1036,7 +1235,14 @@ fn compile_tensor(
         let mu = entry_si(&["lame_mu", "shear_modulus", "mu"], "Pa", m);
         if let (Some(l), Some(mu)) = (lambda, mu) {
             let rho = entry_si(&["rho", "rho0"], "kg/m³", m).unwrap_or(1.0);
-            params = Some((l, mu, rho));
+            let alpha = entry_si(&["alpha", "thermal_expansion"], "1/K", m);
+            let t_ref = entry_si(
+                &["t_ref", "reference_temperature", "temp_ref", "T_ref"],
+                "K",
+                m,
+            )
+            .unwrap_or(0.0);
+            params = Some((l, mu, rho, alpha, t_ref));
             break;
         }
     }
@@ -1062,9 +1268,37 @@ fn compile_tensor(
         && stress_decl.is_some()
         && momentum
         && stress_in_laws
-        && params.is_some_and(|(l, mu, rho)| {
-            l.is_finite() && mu.is_finite() && rho.is_finite() && rho > 0.0 && l + 2.0 * mu > 0.0
+        && params.is_some_and(|(l, mu, rho, alpha, t_ref)| {
+            l.is_finite()
+                && mu.is_finite()
+                && rho.is_finite()
+                && rho > 0.0
+                && l + 2.0 * mu > 0.0
+                && alpha.is_none_or(|a| a.is_finite())
+                && t_ref.is_finite()
         });
+    // Thermoelastic acceptance (see `TensorClassification`): a temperature
+    // scalar mentioned in a stress statement, plus a finite alpha binding
+    // in the same flat material binding that supplied lambda/mu.
+    let temp_name = thermo_temperature_in(
+        items,
+        grid.dim,
+        declarations,
+        laws,
+        stress_decl.map(|d| d.name.as_str()),
+    );
+    let thermal_alpha = params
+        .and_then(|p| p.3)
+        .filter(|a| a.is_finite() && temp_name.is_some());
+    let thermo = eligible && thermal_alpha.is_some();
+    let (alpha, t_ref) = if thermo {
+        (
+            thermal_alpha.expect("thermoelastic alpha"),
+            params.expect("eligible parameters").4,
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let mut disp_init = [0.0_f64; 2];
     if eligible {
         let d = disp_decl.expect("eligible displacement");
@@ -1116,8 +1350,16 @@ fn compile_tensor(
         });
     }
     let classification = if eligible {
-        let (l, mu, _) = params.expect("eligible parameters");
-        TensorClassification::IsotropicElasticity2d { lambda: l, mu }
+        let (l, mu, ..) = params.expect("eligible parameters");
+        if thermo {
+            TensorClassification::ThermoElastic2d {
+                lambda: l,
+                mu,
+                alpha: thermal_alpha.expect("thermoelastic alpha"),
+            }
+        } else {
+            TensorClassification::IsotropicElasticity2d { lambda: l, mu }
+        }
     } else if !info.fields.is_empty() {
         TensorClassification::TensorLaw {
             fields: info.fields,
@@ -1126,7 +1368,7 @@ fn compile_tensor(
         TensorClassification::TensorLaw { fields: info.lets }
     };
     let elasticity = if eligible {
-        let (l, mu, rho) = params.expect("eligible parameters");
+        let (l, mu, rho, ..) = params.expect("eligible parameters");
         let pos = |name: &str| {
             fields
                 .iter()
@@ -1139,6 +1381,11 @@ fn compile_tensor(
             .iter()
             .find(|f| f.ty.name == "Vector" && f.name != d_name)
             .map(|f| pos(&f.name));
+        let temperature = if thermo {
+            temp_name.as_ref().map(|name| pos(name))
+        } else {
+            None
+        };
         Some(ElasticitySpec {
             lambda: l,
             mu,
@@ -1147,6 +1394,9 @@ fn compile_tensor(
             stress: pos(&s_name),
             velocity,
             init: disp_init,
+            alpha,
+            t_ref,
+            temperature,
         })
     } else {
         None
@@ -1157,6 +1407,9 @@ fn compile_tensor(
         fields,
         equations: Vec::new(),
         algebraic_eliminated: Vec::new(),
+        dae_pointwise: Vec::new(),
+        dae_residuals: Vec::new(),
+        dae_pointwise_indices: Vec::new(),
         tensor_classification: classification,
         elasticity,
         duration: positive(&solve.horizon, "s", None)?,

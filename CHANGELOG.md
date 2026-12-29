@@ -16,6 +16,20 @@ listed below.
 
 ## Unreleased
 
+- Depth integration (roadmap items 1/2/4): test count re-pinned at 2314
+  listed (2265 + 49 new, 2313 non-ignored); PIC/FLIP incompressible pressure
+  projection on by default in `PicFlip2d::new` (`with_projection(false)`
+  reproduces the old unprojected pipeline); 1D DG gains SIPG diffusion
+  (`with_diffusivity`, combined `stable_dt`, `nu=0` bitwise unchanged); AMG
+  gains anisotropic (`poisson2d_aniso`), convection-diffusion, restarted
+  GMRES and AMG-preconditioned GMRES robustness; nonlinear pointwise DAE
+  laws solve in-loop by per-cell Newton in the compiler runtime
+  (`Program::dae_pointwise()`, spatially coupled laws still library-error);
+  tensor dispatch gains the `ThermoElastic2d` frozen-temperature variant;
+  new library P1 vector-elasticity FEM (`fem_elastic.rs`); and eligible CPU
+  equation programs now execute through the runtime `Session` in the CLI
+  loop, bitwise identical to the direct run (EX-13, EQ-24; see
+  `docs/numerics.md`, `docs/runtime.md`).
 - Added the `physis-sim` Rust library and [eight CPU experiments](docs/simulations.md)
   under `physis simulate`. Models cover mesh geometry, collisions, liquid
   splashes, gas pressure waves, moist convection, electrostatics, electromagnetic

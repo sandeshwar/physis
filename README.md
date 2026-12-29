@@ -341,9 +341,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **1777 tests** (1733
-  library/integration plus 44 doctests; one ignored cylinder refinement), so
-  1776 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2314 tests** at 2026-12-29
+  (2265 library/integration plus 49 doctests; one ignored cylinder
+  refinement), so 2313 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -383,8 +383,8 @@ and `vel`/`omega` release a 2D body; and a population lowers to a Gillespie
 birth–death run (`examples/population_growth.phys`). `physis-mpm` combines J2
 plasticity with scalar damage, couples elastic, plastic, damaging and
 plastic-damage bodies to a 3D flow, and exposes resampling. The claims audit
-is refreshed to 278 verified rows, and the workspace lists 1777 tests (1776
-non-ignored).
+is refreshed to 278 verified rows, and the workspace listed 1777 tests then
+(1776 non-ignored); the current dated count is given above.
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
@@ -623,7 +623,7 @@ failure.
 
 ## Crates
 
-Eighteen library crates, the `physis-cli` driver and the `xtask` task runner (20 crates in `crates/` plus `xtask` = 21 workspace members):
+Nineteen library crates, the `physis-cli` driver and the `xtask` task runner (20 crates in `crates/` plus `xtask` = 21 workspace members):
 
 | Crate | Role |
 | --- | --- |

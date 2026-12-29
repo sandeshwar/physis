@@ -11,6 +11,16 @@
 //! Composing a central gradient with a central divergence gives a wide
 //! (`2 * dx`) stencil for the second derivatives; this is the scheme
 //! specified here and the tests measure its wave dispersion.
+//!
+//! Thermoelasticity is supported by holding a per-node temperature field
+//! fixed during mechanical stepping: the elastic strain is
+//! `eps - alpha * (T - T_ref) * I`, so a uniform temperature rise under
+//! zero (periodic) displacement gives the hydrostatic compressive stress
+//! `-2 * (lambda + mu) * alpha * (T - T_ref)` on the diagonal. The
+//! temperature is never evolved by [`Elasticity2d::step`]; a caller
+//! composing coupled evolution may call [`Elasticity2d::set_temperature`]
+//! between steps. With the default `alpha = 0` the thermal term is
+//! skipped entirely and results are bitwise identical to plain elasticity.
 
 /// Periodic isotropic linear elasticity in two dimensions.
 #[derive(Clone, Debug)]
@@ -24,6 +34,9 @@ pub struct Elasticity2d {
     mu: f64,
     u: Vec<[f64; 2]>,
     v: Vec<[f64; 2]>,
+    alpha: f64,
+    t_ref: f64,
+    temperature: Vec<f64>,
 }
 
 impl Elasticity2d {
@@ -45,7 +58,47 @@ impl Elasticity2d {
             mu,
             u: vec![[0.0, 0.0]; nx * ny],
             v: vec![[0.0, 0.0]; nx * ny],
+            alpha: 0.0,
+            t_ref: 0.0,
+            temperature: vec![0.0; nx * ny],
         }
+    }
+
+    /// Set the per-node temperature field (one value per node, x-fastest,
+    /// same units as the reference temperature). The field is held fixed
+    /// by [`Elasticity2d::step`]; update it between steps to compose a
+    /// coupled thermal evolution. Panics if `temp.len() != nx * ny`.
+    pub fn set_temperature(&mut self, temp: &[f64]) {
+        assert_eq!(
+            temp.len(),
+            self.nx * self.ny,
+            "temperature must have one value per node (nx * ny)"
+        );
+        self.temperature.copy_from_slice(temp);
+    }
+
+    /// Set the linear thermal expansion coefficient `alpha` (1/K) and the
+    /// stress-free reference temperature `t_ref` (same units as the values
+    /// passed to [`Elasticity2d::set_temperature`]). The default
+    /// `alpha = 0` disables the thermal strain exactly.
+    pub fn set_thermal_expansion(&mut self, alpha: f64, t_ref: f64) {
+        self.alpha = alpha;
+        self.t_ref = t_ref;
+    }
+
+    /// Per-node temperatures in x-fastest order (all zero until set).
+    pub fn temperature(&self) -> &[f64] {
+        &self.temperature
+    }
+
+    /// Linear thermal expansion coefficient `alpha` in 1/K (0 by default).
+    pub fn thermal_expansion(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Stress-free reference temperature paired with `alpha`.
+    pub fn reference_temperature(&self) -> f64 {
+        self.t_ref
     }
 
     /// Replace the displacement by `f(x, y)` evaluated at the node
@@ -105,19 +158,30 @@ impl Elasticity2d {
         [[dudx[0], exy], [exy, dudy[1]]]
     }
 
-    /// Stress `sigma = lambda * tr(eps) * I + 2 * mu * eps` at node
-    /// `(i, j)`. Indices wrap modulo the grid size.
+    /// Stress `sigma = lambda * tr(eps_el) * I + 2 * mu * eps_el` at node
+    /// `(i, j)`, where `eps_el = eps - alpha * (T - T_ref) * I` is the
+    /// elastic strain (`eps = sym(grad u)` as returned by
+    /// [`Elasticity2d::strain`]). Indices wrap modulo the grid size. When
+    /// `alpha = 0` the thermal correction is skipped, preserving the
+    /// plain-elasticity arithmetic (and rounding) exactly.
     pub fn stress(&self, i: usize, j: usize) -> [[f64; 2]; 2] {
         let eps = self.strain(i, j);
-        let trace = eps[0][0] + eps[1][1];
+        let thermal = if self.alpha == 0.0 {
+            0.0
+        } else {
+            self.alpha * (self.temperature[self.index(i, j)] - self.t_ref)
+        };
+        let exx = eps[0][0] - thermal;
+        let eyy = eps[1][1] - thermal;
+        let trace = exx + eyy;
         [
             [
-                self.lambda * trace + 2.0 * self.mu * eps[0][0],
+                self.lambda * trace + 2.0 * self.mu * exx,
                 2.0 * self.mu * eps[0][1],
             ],
             [
                 2.0 * self.mu * eps[1][0],
-                self.lambda * trace + 2.0 * self.mu * eps[1][1],
+                self.lambda * trace + 2.0 * self.mu * eyy,
             ],
         ]
     }
@@ -298,5 +362,70 @@ mod tests {
             .fold(0.0_f64, f64::max);
         eprintln!("momentum drift after 200 steps: {drift:.3e}");
         assert!(drift < 1e-10, "momentum drift {drift}");
+    }
+
+    #[test]
+    fn uniform_temperature_rise_gives_hydrostatic_compressive_stress() {
+        // Zero displacement on the periodic grid: eps = 0, so the elastic
+        // strain is -alpha * dT * I and tr(eps_el) = -2 * alpha * dT, hence
+        // sigma_ii = lambda * (-2 a dT) + 2 mu * (-a dT) = -2 (lambda + mu) a dT.
+        let (lambda, mu, alpha, t_ref, temp) = (1e11, 5e10, 12e-6, 293.15, 313.15);
+        let mut sim = Elasticity2d::new(4, 4, 0.25, 0.25, 7800.0, lambda, mu);
+        sim.set_thermal_expansion(alpha, t_ref);
+        sim.set_temperature(&[temp; 16]);
+        let expected = -2.0 * (lambda + mu) * alpha * (temp - t_ref);
+        for j in 0..4 {
+            for i in 0..4 {
+                // Mechanical strain itself is unchanged (zero displacement).
+                assert_eq!(sim.strain(i, j), [[0.0, 0.0], [0.0, 0.0]]);
+                let sigma = sim.stress(i, j);
+                assert!((sigma[0][0] - expected).abs() < 1e-6, "{}", sigma[0][0]);
+                assert!((sigma[1][1] - expected).abs() < 1e-6, "{}", sigma[1][1]);
+                assert_eq!(sigma[0][1], 0.0);
+                assert_eq!(sigma[1][0], 0.0);
+            }
+        }
+        // Uniform stress has zero divergence: no acceleration, so the
+        // constrained state is stationary under stepping.
+        for _ in 0..3 {
+            sim.step(0.001);
+        }
+        assert!(sim.displacement().iter().all(|u| *u == [0.0, 0.0]));
+        assert!(sim.velocity().iter().all(|v| *v == [0.0, 0.0]));
+        assert_eq!(sim.temperature(), &[temp; 16]);
+    }
+
+    #[test]
+    fn zero_alpha_reproduces_plain_elasticity_bitwise() {
+        let mut plain = Elasticity2d::new(8, 6, 0.125, 0.2, 2.0, 1.3, 0.7);
+        plain.set_displacement(|x, y| [0.07 * (TAU * x).sin(), 0.05 * (TAU * y).cos()]);
+        let mut thermo = plain.clone();
+        // A varying temperature with alpha explicitly zero (and a nonzero
+        // reference) must not perturb a single rounding.
+        thermo.set_thermal_expansion(0.0, 999.0);
+        thermo.set_temperature(&(0..48).map(f64::from).collect::<Vec<_>>());
+        for j in 0..6 {
+            for i in 0..8 {
+                let (a, b) = (plain.stress(i, j), thermo.stress(i, j));
+                for row in 0..2 {
+                    for col in 0..2 {
+                        assert_eq!(a[row][col].to_bits(), b[row][col].to_bits());
+                    }
+                }
+            }
+        }
+        for _ in 0..5 {
+            plain.step(0.001);
+            thermo.step(0.001);
+        }
+        assert_eq!(plain.displacement(), thermo.displacement());
+        assert_eq!(plain.velocity(), thermo.velocity());
+    }
+
+    #[test]
+    #[should_panic(expected = "one value per node")]
+    fn set_temperature_rejects_wrong_node_count() {
+        let mut sim = Elasticity2d::new(2, 2, 0.5, 0.5, 1.0, 1.0, 1.0);
+        sim.set_temperature(&[300.0; 3]);
     }
 }

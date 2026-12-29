@@ -190,7 +190,8 @@ fn unsupported_equations_have_a_source_location_and_no_partial_output() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(2), "{stderr}");
         assert!(
-            stderr.contains("bad.phys:4:5: error:") && stderr.contains("time derivative"),
+            stderr.contains("bad.phys:6:1: error:")
+                && stderr.contains("equations: expected a law with a first-order time derivative"),
             "{stderr}"
         );
         assert!(out.stdout.is_empty());

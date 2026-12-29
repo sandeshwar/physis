@@ -69,6 +69,26 @@
 //! exceeds min_coarse_size, and aggregation produced strictly fewer
 //! aggregates than unknowns. When aggregation fails to coarsen,
 //! construction stops before adding a degenerate level.
+//!
+//! # Anisotropic, nonsymmetric, and Krylov-accelerated solves
+//!
+//! Two matrix builders support robustness work beyond the symmetric
+//! Poisson case: poisson2d_aniso for anisotropic diffusion (strong
+//! coupling in x when epsilon is small; on the fine level the
+//! relative per-row strength test therefore keeps y neighbours out
+//! of an aggregate once epsilon falls below theta, giving
+//! semicoarsening along x) and convection_diffusion_2d for
+//! convection-diffusion with an upwind discretization, which is
+//! nonsymmetric and diagonally dominant. For nonsymmetric systems a
+//! plain V-cycle has no clean convergence theory, so gmres_solve
+//! provides restarted GMRES (modified Gram-Schmidt Arnoldi with
+//! Givens rotations and no preconditioner) and
+//! solve_amg_preconditioned_gmres wraps the same iteration with one
+//! fixed V-cycle (3 pre- and 3 post-smoothing sweeps, starting from
+//! zero) as a right preconditioner. Fixed smoothing counts make
+//! one V-cycle a fixed linear operator, so right preconditioning
+//! is legitimate without a flexible outer iteration; the docs on
+//! solve_amg_preconditioned_gmres state this contract explicitly.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -174,6 +194,18 @@ pub struct AmgResult {
     pub rel_residual: f64,
     /// Number of unknowns on each hierarchy level, finest first.
     pub hierarchy_sizes: Vec<usize>,
+}
+
+/// Result of a successful GMRES run, shared by gmres_solve and
+/// solve_amg_preconditioned_gmres.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GmresResult {
+    /// Solution vector.
+    pub x: Vec<f64>,
+    /// Total Arnoldi (inner) iterations performed across all restarts.
+    pub iterations: usize,
+    /// Final true relative residual norm(b - A x) / norm(b).
+    pub rel_residual: f64,
 }
 
 fn mismatch(message: String) -> AmgError {
@@ -911,10 +943,405 @@ pub fn solve_amg(
     Err(AmgError::NonConverged { rel_residual })
 }
 
+/// Builds the anisotropic two-dimensional Dirichlet Laplacian on an
+/// n by n interior grid with unknown numbering row-major over the
+/// grid, as in sparse::poisson2d.
+///
+/// Every row has diagonal entry 2 (1 + epsilon), entry -1 for each
+/// in-grid x neighbour, and entry -epsilon for each in-grid y
+/// neighbour. Neighbours on the Dirichlet boundary contribute no
+/// entry (the boundary value is zero) but the diagonal stays
+/// 2 (1 + epsilon), matching the boundary convention of
+/// sparse::poisson2d. With epsilon = 1 the result equals
+/// sparse::poisson2d(n); with epsilon small the coupling is strong
+/// in x and weak in y, and the relative per-row strength test used
+/// for aggregation then forms aggregates along x lines only
+/// (semicoarsening). epsilon is expected to be non-negative;
+/// negative values still assemble the same arithmetic stencil,
+/// which is not a diffusion operator. poisson2d_aniso(0, epsilon)
+/// is the empty matrix, and an epsilon of exactly 0 stores no
+/// y-neighbour entries.
+pub fn poisson2d_aniso(n: usize, epsilon: f64) -> CsrMatrix {
+    if n == 0 {
+        return csr_from_rows(0, 0, Vec::new());
+    }
+    let size = n * n;
+    let diagonal = 2.0 * (1.0 + epsilon);
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(size);
+    for iy in 0..n {
+        for ix in 0..n {
+            let index = iy * n + ix;
+            let mut row: Vec<(usize, f64)> = Vec::with_capacity(5);
+            if iy > 0 {
+                row.push((index - n, -epsilon));
+            }
+            if ix > 0 {
+                row.push((index - 1, -1.0));
+            }
+            row.push((index, diagonal));
+            if ix + 1 < n {
+                row.push((index + 1, -1.0));
+            }
+            if iy + 1 < n {
+                row.push((index + n, -epsilon));
+            }
+            rows.push(row);
+        }
+    }
+    csr_from_rows(size, size, rows)
+}
+
+/// Builds a two-dimensional convection-diffusion operator
+/// -eps_diffusion Laplacian u + velocity dot grad u on an n by n
+/// interior grid over the unit square, with Dirichlet boundary
+/// conditions and unknown numbering row-major over the grid.
+///
+/// The grid spacing is h = 1 / (n + 1). Diffusion uses the standard
+/// centred 5-point stencil with coefficient eps_diffusion / h^2.
+/// Convection uses first-order upwinding: in each direction the
+/// derivative is differenced toward the upwind neighbour, so a
+/// positive velocity component contributes its coefficient to the
+/// upwind neighbour and the opposite diagonal share, and a
+/// negative component does the mirror image. Boundary neighbours
+/// are omitted (boundary value zero) while the diagonal keeps the
+/// full share, exactly as in sparse::poisson2d. The diagonal entry
+/// is therefore 4 eps_diffusion / h^2 + (|vx| + |vy|) / h in every
+/// row, off-diagonal magnitudes sum to the same value in interior
+/// rows and to less on boundary rows, so for eps_diffusion >= 0
+/// the matrix is diagonally dominant (weakly in the interior,
+/// strictly on boundary rows) and nonsymmetric whenever velocity
+/// is nonzero. eps_diffusion and velocity are expected to be
+/// finite with eps_diffusion non-negative; other values still
+/// assemble the same arithmetic stencil. Passing n = 0 gives the
+/// empty matrix.
+pub fn convection_diffusion_2d(n: usize, eps_diffusion: f64, velocity: [f64; 2]) -> CsrMatrix {
+    if n == 0 {
+        return csr_from_rows(0, 0, Vec::new());
+    }
+    let h = 1.0 / ((n + 1) as f64);
+    let diff = eps_diffusion / (h * h);
+    let vx = velocity[0];
+    let vy = velocity[1];
+    let west = -diff - vx.max(0.0) / h;
+    let east = -diff + vx.min(0.0) / h;
+    let south = -diff - vy.max(0.0) / h;
+    let north = -diff + vy.min(0.0) / h;
+    let diagonal = 4.0 * diff + vx.abs() / h + vy.abs() / h;
+    let size = n * n;
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(size);
+    for iy in 0..n {
+        for ix in 0..n {
+            let index = iy * n + ix;
+            let mut row: Vec<(usize, f64)> = Vec::with_capacity(5);
+            if iy > 0 {
+                row.push((index - n, south));
+            }
+            if ix > 0 {
+                row.push((index - 1, west));
+            }
+            row.push((index, diagonal));
+            if ix + 1 < n {
+                row.push((index + 1, east));
+            }
+            if iy + 1 < n {
+                row.push((index + n, north));
+            }
+            rows.push(row);
+        }
+    }
+    csr_from_rows(size, size, rows)
+}
+
+/// Dot product of two equal-length vectors (GMRES internal helper).
+fn dot_product(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+}
+
+/// Shared input validation for the GMRES entry points. Returns the
+/// Euclidean norm of b.
+fn validate_gmres_inputs(
+    a: &CsrMatrix,
+    b: &[f64],
+    restart: usize,
+    tol: f64,
+    max_iter: usize,
+    operation: &str,
+) -> Result<f64, AmgError> {
+    validate_square(a, operation)?;
+    if a.nrows == 0 {
+        return Err(invalid("GMRES requires a non-empty matrix".to_string()));
+    }
+    if b.len() != a.nrows {
+        return Err(mismatch(format!(
+            "{operation} expects a right-hand side of length {}, got {}",
+            a.nrows,
+            b.len()
+        )));
+    }
+    if tol <= 0.0 || !tol.is_finite() {
+        return Err(invalid("tolerance must be positive and finite".to_string()));
+    }
+    if restart == 0 {
+        return Err(invalid("GMRES restart must be at least 1".to_string()));
+    }
+    if max_iter == 0 {
+        return Err(invalid("max_iter must be at least 1".to_string()));
+    }
+    Ok(euclidean_norm(b))
+}
+
+/// Applies the GMRES preconditioner to one vector: the identity when
+/// hierarchy is None, otherwise one V-cycle from a zero starting
+/// vector with the fixed PRE_SMOOTH / POST_SMOOTH sweep counts.
+fn apply_gmres_preconditioner(
+    hierarchy: Option<&AmgHierarchy>,
+    vector: &[f64],
+) -> Result<Vec<f64>, AmgError> {
+    match hierarchy {
+        None => Ok(vector.to_vec()),
+        Some(h) => {
+            let mut z = vec![0.0f64; vector.len()];
+            vcycle(h, 0, vector, &mut z, PRE_SMOOTH, POST_SMOOTH)?;
+            Ok(z)
+        }
+    }
+}
+
+/// Restarted GMRES shared core. With hierarchy None this is plain
+/// GMRES; with Some(h) it is right-preconditioned GMRES for the
+/// operator A M^{-1}, where M^{-1} is one fixed V-cycle on h, and
+/// the returned solution is M^{-1} applied to the Arnoldi correction.
+fn gmres_core(
+    a: &CsrMatrix,
+    b: &[f64],
+    restart: usize,
+    tol: f64,
+    max_iter: usize,
+    hierarchy: Option<&AmgHierarchy>,
+    operation: &str,
+) -> Result<GmresResult, AmgError> {
+    let rhs_norm = validate_gmres_inputs(a, b, restart, tol, max_iter, operation)?;
+    let n = a.nrows;
+    let mut x = vec![0.0f64; n];
+    if rhs_norm == 0.0 {
+        return Ok(GmresResult {
+            x,
+            iterations: 0,
+            rel_residual: 0.0,
+        });
+    }
+    let basis_size = restart.min(n);
+    let mut iterations = 0usize;
+    loop {
+        let product = a
+            .try_matvec(&x)
+            .map_err(|error| mismatch(error.to_string()))?;
+        let residual: Vec<f64> = b
+            .iter()
+            .zip(&product)
+            .map(|(&rhs, &value)| rhs - value)
+            .collect();
+        let beta = euclidean_norm(&residual);
+        let rel_residual = beta / rhs_norm;
+        if rel_residual <= tol {
+            return Ok(GmresResult {
+                x,
+                iterations,
+                rel_residual,
+            });
+        }
+        if iterations >= max_iter {
+            return Err(AmgError::NonConverged { rel_residual });
+        }
+        let steps_budget = (max_iter - iterations).min(basis_size);
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(steps_budget + 1);
+        basis.push(residual.iter().map(|&value| value / beta).collect());
+        let mut z_columns: Vec<Vec<f64>> = Vec::with_capacity(steps_budget);
+        let mut hessenberg = vec![vec![0.0f64; steps_budget]; steps_budget + 1];
+        let mut cosines = vec![0.0f64; steps_budget];
+        let mut sines = vec![0.0f64; steps_budget];
+        let mut givens_rhs = vec![0.0f64; steps_budget + 1];
+        givens_rhs[0] = beta;
+        let mut steps = 0usize;
+        for column in 0..steps_budget {
+            let preconditioned = apply_gmres_preconditioner(hierarchy, &basis[column])?;
+            let mut w = a
+                .try_matvec(&preconditioned)
+                .map_err(|error| mismatch(error.to_string()))?;
+            z_columns.push(preconditioned);
+            // Modified Gram-Schmidt with one reorthogonalisation pass.
+            for _pass in 0..2 {
+                for row in 0..=column {
+                    let hij = dot_product(&basis[row], &w);
+                    if hij != 0.0 {
+                        hessenberg[row][column] += hij;
+                        for (w_entry, &basis_entry) in w.iter_mut().zip(&basis[row]) {
+                            *w_entry -= hij * basis_entry;
+                        }
+                    }
+                }
+            }
+            let h_next = euclidean_norm(&w);
+            hessenberg[column + 1][column] = h_next;
+            if h_next > 0.0 && column + 1 < steps_budget {
+                basis.push(w.iter().map(|&value| value / h_next).collect());
+            }
+            for index in 0..column {
+                let top = hessenberg[index][column];
+                let bottom = hessenberg[index + 1][column];
+                hessenberg[index][column] = cosines[index] * top + sines[index] * bottom;
+                hessenberg[index + 1][column] = -sines[index] * top + cosines[index] * bottom;
+            }
+            let diagonal_entry = hessenberg[column][column];
+            let subdiagonal_entry = hessenberg[column + 1][column];
+            let denominator =
+                (diagonal_entry * diagonal_entry + subdiagonal_entry * subdiagonal_entry).sqrt();
+            let (cosine, sine) = if denominator > 0.0 {
+                (
+                    diagonal_entry / denominator,
+                    subdiagonal_entry / denominator,
+                )
+            } else {
+                (1.0, 0.0)
+            };
+            cosines[column] = cosine;
+            sines[column] = sine;
+            hessenberg[column][column] = cosine * diagonal_entry + sine * subdiagonal_entry;
+            hessenberg[column + 1][column] = 0.0;
+            let g_top = givens_rhs[column];
+            let g_bottom = givens_rhs[column + 1];
+            givens_rhs[column] = cosine * g_top + sine * g_bottom;
+            givens_rhs[column + 1] = -sine * g_top + cosine * g_bottom;
+            steps = column + 1;
+            if h_next == 0.0 || givens_rhs[column + 1].abs() <= tol * rhs_norm {
+                break;
+            }
+        }
+        let mut y = vec![0.0f64; steps];
+        for row in (0..steps).rev() {
+            let diagonal_entry = hessenberg[row][row];
+            if diagonal_entry == 0.0 || !diagonal_entry.is_finite() {
+                return Err(invalid(format!(
+                    "GMRES breakdown: zero or non-finite diagonal in the Arnoldi least-squares problem at step {row}",
+                )));
+            }
+            let mut sum = givens_rhs[row];
+            for k in row + 1..steps {
+                sum -= hessenberg[row][k] * y[k];
+            }
+            y[row] = sum / diagonal_entry;
+        }
+        for (k, &yk) in y.iter().enumerate() {
+            if yk != 0.0 {
+                for (x_entry, &z_entry) in x.iter_mut().zip(&z_columns[k]) {
+                    *x_entry += yk * z_entry;
+                }
+            }
+        }
+        iterations += steps;
+    }
+}
+
+/// Solves A x = b by restarted GMRES with restart length m = restart,
+/// without any preconditioner.
+///
+/// Each restart cycle builds an Arnoldi basis for A from the current
+/// residual by modified Gram-Schmidt (with one reorthogonalisation
+/// pass), updates the Hessenberg least-squares problem with Givens
+/// rotations, and minimises the residual over the Krylov subspace.
+/// The effective restart is capped at the problem size. Iteration
+/// starts at x = 0, stops as soon as the true relative residual
+/// norm(b - A x) / norm(b) measured after a restart update is at
+/// most tol, and reports the total number of Arnoldi steps performed
+/// across all restarts in GmresResult::iterations. A zero right-hand
+/// side returns the zero solution with zero iterations.
+///
+/// Returns AmgError::DimensionMismatch for a non-square operator or
+/// a right-hand side of the wrong length, AmgError::InvalidInput for
+/// an empty operator, a non-positive or non-finite tol, restart == 0,
+/// max_iter == 0, or an Arnoldi breakdown with a zero diagonal in
+/// the least-squares problem, and AmgError::NonConverged carrying
+/// the achieved relative residual when max_iter Arnoldi steps are
+/// exhausted first.
+pub fn gmres_solve(
+    a: &CsrMatrix,
+    b: &[f64],
+    restart: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<GmresResult, AmgError> {
+    gmres_core(a, b, restart, tol, max_iter, None, "gmres_solve")
+}
+
+/// Solves A x = b by restarted GMRES right-preconditioned with one
+/// fixed AMG V-cycle.
+///
+/// The hierarchy is built exactly as in solve_amg (at most
+/// DEFAULT_MAX_LEVELS levels down to a coarsest size of
+/// DEFAULT_MIN_COARSE_SIZE, with the Galerkin product using
+/// restriction R = P^T). The preconditioner M^{-1} maps a vector r
+/// to the result of one V-cycle started from zero with PRE_SMOOTH
+/// forward pre-smoothing and POST_SMOOTH backward post-smoothing
+/// sweeps per level. Because the sweep counts are fixed and every
+/// ingredient of a V-cycle (Gauss-Seidel sweeps, restriction and
+/// prolongation, the dense coarsest solve) is linear in its inputs,
+/// M^{-1} is a fixed linear operator for this hierarchy. GMRES is
+/// therefore run in standard right-preconditioned form on
+/// A M^{-1} y = b with x = M^{-1} y, and no flexible-GMRES outer
+/// iteration is needed; a preconditioner whose action depended on
+/// the input vector would break that claim and is not used here.
+///
+/// Convergence behaviour is otherwise identical to gmres_solve:
+/// start at x = 0, stop when the true relative residual is at most
+/// tol, and count total Arnoldi steps. Note that the hierarchy and
+/// the R = P^T Galerkin product are designed for symmetric systems;
+/// for a nonsymmetric operator the V-cycle is only an empirical
+/// preconditioner (the tests measure it on convection-diffusion
+/// and on anisotropic Poisson, where it helps), and plain GMRES
+/// remains the fallback when it does not.
+///
+/// Returns the same errors as gmres_solve, plus any error from
+/// building the hierarchy (for example a zero diagonal entry).
+pub fn solve_amg_preconditioned_gmres(
+    a: &CsrMatrix,
+    b: &[f64],
+    restart: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<GmresResult, AmgError> {
+    let rhs_norm = validate_gmres_inputs(
+        a,
+        b,
+        restart,
+        tol,
+        max_iter,
+        "solve_amg_preconditioned_gmres",
+    )?;
+    if rhs_norm == 0.0 {
+        return Ok(GmresResult {
+            x: vec![0.0f64; a.nrows],
+            iterations: 0,
+            rel_residual: 0.0,
+        });
+    }
+    let hierarchy = build_hierarchy(a, DEFAULT_MAX_LEVELS, DEFAULT_MIN_COARSE_SIZE)?;
+    gmres_core(
+        a,
+        b,
+        restart,
+        tol,
+        max_iter,
+        Some(&hierarchy),
+        "solve_amg_preconditioned_gmres",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AmgError, build_hierarchy, csr_matmat, jacobi_sweep, solve_amg, transpose_csr, vcycle,
+        AmgError, build_hierarchy, convection_diffusion_2d, csr_matmat, gmres_solve, jacobi_sweep,
+        poisson2d_aniso, solve_amg, solve_amg_preconditioned_gmres, transpose_csr, vcycle,
     };
     use crate::sparse::{CsrMatrix, pcg, poisson2d};
 
@@ -1175,6 +1602,224 @@ mod tests {
         // Exhausting the cycle budget reports the achieved residual.
         let rhs = vec![1.0f64; 256];
         let err = solve_amg(&poisson2d(16), &rhs, 1e-12, 1).unwrap_err();
+        match err {
+            AmgError::NonConverged { rel_residual } => {
+                assert!(rel_residual > 1e-12, "relative residual {rel_residual}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// Deterministic right-hand side with entries in [-6, 6] that
+    /// excites the whole spectrum (same pattern as the existing
+    /// two-dimensional Poisson test).
+    fn pattern_rhs(len: usize) -> Vec<f64> {
+        (0..len)
+            .map(|index| ((index * 37 + 11) % 13) as f64 - 6.0)
+            .collect()
+    }
+
+    #[test]
+    fn poisson2d_aniso_structure_and_isotropic_limit() {
+        // epsilon = 1 recovers the isotropic Laplacian exactly.
+        assert_eq!(poisson2d_aniso(3, 1.0).to_dense(), poisson2d(3).to_dense());
+        // Centre row of the 3 by 3 anisotropic matrix at epsilon = 0.01:
+        // y neighbours -0.01, x neighbours -1, diagonal 2.02.
+        let dense = poisson2d_aniso(3, 0.01).to_dense();
+        let expected_centre = [0.0, -0.01, 0.0, -1.0, 2.02, -1.0, 0.0, -0.01, 0.0];
+        for (actual, expected) in dense[4].iter().zip(expected_centre) {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "centre row entry {actual} != {expected}"
+            );
+        }
+        // epsilon = 0 stores no y-neighbour entries: on a 2 by 2 grid
+        // every row is its diagonal plus one x neighbour.
+        assert_eq!(poisson2d_aniso(2, 0.0).nnz(), 8);
+        // The empty grid is the empty matrix.
+        assert_eq!(poisson2d_aniso(0, 0.01).nrows, 0);
+        let hierarchy = build_hierarchy(&poisson2d_aniso(16, 0.01), 10, 8).unwrap();
+        assert_strictly_decreasing(&hierarchy.sizes());
+    }
+
+    #[test]
+    fn aniso_amg_convergence_measured() {
+        // Measured on this code (n = 16, pattern right-hand side,
+        // tolerance 1e-10, geometric-mean V-cycle factor over 10 cycles
+        // from zero): epsilon = 1 needs 10 cycles with factor 0.085,
+        // epsilon = 0.01 needs 7 cycles with factor 0.032. The bounds
+        // below carry a margin over those measured counts. The
+        // anisotropic case is faster, not slower: the relative
+        // strength test rejects the weak y couplings (0.01 < theta),
+        // so aggregation semicoarsens along x lines first.
+        for (epsilon, cycle_bound) in [(1.0f64, 18usize), (0.01f64, 15usize)] {
+            let matrix = poisson2d_aniso(16, epsilon);
+            let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+            assert_strictly_decreasing(&hierarchy.sizes());
+            let rhs = pattern_rhs(256);
+            let solved = solve_amg(&matrix, &rhs, 1e-10, 100).unwrap();
+            let mut x = vec![0.0f64; 256];
+            let first = rel_residual(&matrix, &x, &rhs);
+            let mut previous = first;
+            for _ in 0..10 {
+                vcycle(&hierarchy, 0, &rhs, &mut x, 3, 3).unwrap();
+                previous = rel_residual(&matrix, &x, &rhs);
+            }
+            let factor = (previous / first).powf(0.1);
+            println!(
+                "aniso eps={epsilon}: sizes={:?} solve_amg cycles={} relres={:.3e} vcycle_mean_factor_10={factor:.4}",
+                hierarchy.sizes(),
+                solved.cycles,
+                solved.rel_residual
+            );
+            assert!(solved.rel_residual <= 1e-10);
+            assert!(
+                solved.cycles <= cycle_bound,
+                "eps={epsilon} needed {} cycles, bound {cycle_bound}",
+                solved.cycles
+            );
+            assert!(
+                rel_residual(&matrix, &solved.x, &rhs) <= 1e-10,
+                "recomputed residual for eps={epsilon}"
+            );
+            assert!(
+                factor < 0.5,
+                "eps={epsilon} mean V-cycle factor {factor} is not below 0.5"
+            );
+        }
+    }
+
+    #[test]
+    fn convection_diffusion_gmres_and_amg_preconditioned_gmres() {
+        let matrix = convection_diffusion_2d(16, 0.05, [1.0, 0.3]);
+        assert!(!matrix.is_symmetric(1e-9), "upwind matrix is nonsymmetric");
+        assert!(matrix.is_diagonally_dominant());
+        // Centre row (ix = iy = 8): h = 1/17, diffusion coefficient
+        // 0.05 / h^2 = 14.45, so west = -14.45 - 17, south =
+        // -14.45 - 5.1, east = north = -14.45, diagonal =
+        // 4 * 14.45 + 17 + 5.1 = 79.9.
+        let dense = matrix.to_dense();
+        let centre = 8 * 16 + 8;
+        for (column, expected) in [
+            (centre - 16, -19.55),
+            (centre - 1, -31.45),
+            (centre, 79.9),
+            (centre + 1, -14.45),
+            (centre + 16, -14.45),
+        ] {
+            let actual = dense[centre][column];
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "entry ({centre}, {column}) = {actual}, expected {expected}"
+            );
+        }
+        let rhs = pattern_rhs(256);
+        let plain = gmres_solve(&matrix, &rhs, 30, 1e-9, 1000).unwrap();
+        let prec = solve_amg_preconditioned_gmres(&matrix, &rhs, 30, 1e-9, 1000).unwrap();
+        println!(
+            "convection-diffusion tol 1e-9: plain GMRES(30) iterations={} relres={:.3e}, AMG-preconditioned GMRES(30) iterations={} relres={:.3e}",
+            plain.iterations, plain.rel_residual, prec.iterations, prec.rel_residual
+        );
+        assert!(plain.rel_residual <= 1e-9);
+        assert!(prec.rel_residual <= 1e-9);
+        assert!(rel_residual(&matrix, &plain.x, &rhs) <= 1e-9);
+        assert!(rel_residual(&matrix, &prec.x, &rhs) <= 1e-9);
+        // Measured counts: plain 75 iterations, AMG-preconditioned 6.
+        // The bounds carry roughly a factor of two of margin, and the
+        // preconditioned run must use at most a third of the plain
+        // iterations (measured ratio is 6 against 75).
+        assert!(
+            plain.iterations <= 150,
+            "plain GMRES took {} iterations",
+            plain.iterations
+        );
+        assert!(
+            prec.iterations <= 12,
+            "AMG-preconditioned GMRES took {} iterations",
+            prec.iterations
+        );
+        assert!(
+            3 * prec.iterations <= plain.iterations,
+            "preconditioned {} not at most a third of plain {}",
+            prec.iterations,
+            plain.iterations
+        );
+    }
+
+    #[test]
+    fn aniso_amg_preconditioned_gmres_works() {
+        let matrix = poisson2d_aniso(16, 0.01);
+        let rhs = pattern_rhs(256);
+        let plain = gmres_solve(&matrix, &rhs, 30, 1e-10, 1000).unwrap();
+        let prec = solve_amg_preconditioned_gmres(&matrix, &rhs, 30, 1e-10, 1000).unwrap();
+        println!(
+            "anisotropic eps=0.01 tol 1e-10: plain GMRES(30) iterations={}, AMG-preconditioned GMRES(30) iterations={}",
+            plain.iterations, prec.iterations
+        );
+        assert!(prec.rel_residual <= 1e-10);
+        assert!(rel_residual(&matrix, &prec.x, &rhs) <= 1e-10);
+        // Measured counts: plain 105 iterations, preconditioned 6.
+        assert!(
+            prec.iterations <= 12,
+            "AMG-preconditioned GMRES took {} iterations",
+            prec.iterations
+        );
+        assert!(
+            3 * prec.iterations <= plain.iterations,
+            "preconditioned {} not at most a third of plain {}",
+            prec.iterations,
+            plain.iterations
+        );
+    }
+
+    #[test]
+    fn gmres_error_and_edge_cases() {
+        let matrix = convection_diffusion_2d(16, 0.05, [1.0, 0.3]);
+        let rhs = pattern_rhs(256);
+        for (restart, tol, max_iter) in [(0usize, 1e-9f64, 100usize), (30, 0.0, 100), (30, 1e-9, 0)]
+        {
+            let err = gmres_solve(&matrix, &rhs, restart, tol, max_iter).unwrap_err();
+            assert!(
+                matches!(err, AmgError::InvalidInput(_)),
+                "restart={restart} tol={tol} max_iter={max_iter}: unexpected {err:?}"
+            );
+            let err =
+                solve_amg_preconditioned_gmres(&matrix, &rhs, restart, tol, max_iter).unwrap_err();
+            assert!(
+                matches!(err, AmgError::InvalidInput(_)),
+                "unexpected {err:?}"
+            );
+        }
+        // Wrong-length right-hand side and non-square operator.
+        let err = gmres_solve(&matrix, &[1.0, 2.0], 30, 1e-9, 100).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+        let err = solve_amg_preconditioned_gmres(&matrix, &[1.0, 2.0], 30, 1e-9, 100).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+        let rectangular = CsrMatrix::from_dense(&[vec![1.0, 0.0, -1.0], vec![0.0, 2.0, 1.0]]);
+        let err = gmres_solve(&rectangular, &[1.0, 2.0], 30, 1e-9, 100).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+        // Empty operator.
+        let empty = CsrMatrix::from_dense(&[]);
+        let err = gmres_solve(&empty, &[], 30, 1e-9, 100).unwrap_err();
+        assert!(matches!(err, AmgError::InvalidInput(_)));
+        // Zero right-hand side: zero solution, zero iterations.
+        let zero_rhs = vec![0.0f64; 256];
+        let plain_zero = gmres_solve(&matrix, &zero_rhs, 30, 1e-9, 100).unwrap();
+        assert_eq!(plain_zero.iterations, 0);
+        assert_eq!(plain_zero.rel_residual, 0.0);
+        assert!(plain_zero.x.iter().all(|&value| value == 0.0));
+        let prec_zero = solve_amg_preconditioned_gmres(&matrix, &zero_rhs, 30, 1e-9, 100).unwrap();
+        assert_eq!(prec_zero.iterations, 0);
+        assert_eq!(prec_zero.rel_residual, 0.0);
+        // Exhausting the iteration budget reports the achieved residual.
+        let err = gmres_solve(&poisson2d(16), &rhs, 30, 1e-12, 1).unwrap_err();
+        match err {
+            AmgError::NonConverged { rel_residual } => {
+                assert!(rel_residual > 1e-12, "relative residual {rel_residual}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let err = solve_amg_preconditioned_gmres(&poisson2d(16), &rhs, 30, 1e-12, 1).unwrap_err();
         match err {
             AmgError::NonConverged { rel_residual } => {
                 assert!(rel_residual > 1e-12, "relative residual {rel_residual}");

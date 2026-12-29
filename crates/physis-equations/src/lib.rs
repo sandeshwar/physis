@@ -25,6 +25,7 @@ mod display;
 pub mod eigen;
 mod expr;
 pub mod fem;
+pub mod fem_elastic;
 mod normalize;
 pub mod optimize;
 mod runtime;
@@ -34,6 +35,9 @@ mod uniform;
 pub use uniform::{UniformComponent, UniformDiffusion, UniformSystem};
 
 pub use compile::compile;
+pub use fem_elastic::{
+    ElasticityParams, FemElasticError, l2_error, solve_elasticity, strain_energy,
+};
 use physis_syntax::Span;
 pub use runtime::{
     TetSolution, run, run_tetrahedral, run_with_initial, run_with_initial_at, total_steps,
@@ -126,6 +130,18 @@ pub struct Program {
     /// (see `compile` DAE classification), in elimination order. Empty for
     /// ordinary ODE programs. Eliminated fields are absent from `fields`.
     algebraic_eliminated: Vec<String>,
+    /// Algebraic fields kept in the state and solved pointwise in-loop at
+    /// every RK stage (see `compile` DAE classification), in declaration
+    /// order. Unlike eliminated fields they appear in `fields()` and in
+    /// `Solution::values`. Empty when there are no pointwise laws.
+    dae_pointwise: Vec<String>,
+    /// Pointwise algebraic residuals `lhs - rhs` lowered to `Scalar`
+    /// expressions, one per pointwise algebraic law statement, in law
+    /// order. Aligned with `dae_pointwise_indices` for the coupled
+    /// per-cell Newton solve in the runtime.
+    dae_residuals: Vec<Scalar>,
+    /// Field indices of `dae_pointwise` names in `fields` order.
+    dae_pointwise_indices: Vec<usize>,
     tensor_classification: TensorClassification,
     elasticity: Option<ElasticitySpec>,
     duration: f64,
@@ -141,13 +157,28 @@ pub struct Program {
 /// `TensorLaw` programs are classified but not executed by the
 /// finite-volume runtime; `run` returns an error directing the caller to
 /// the tensor library API. `IsotropicElasticity2d` programs are dispatched
-/// to [`tensor::Elasticity2d`] by `run`.
+/// to [`tensor::Elasticity2d`] by `run`, as are `ThermoElastic2d` programs.
 ///
 /// Isotropic classification requires, in a flat material binding, numeric
 /// `lambda` and `mu` parameters (in Pa). Because `mu` is reserved by the
 /// checker for viscosity (Pa·s), the accepted shear-modulus names are
 /// `lame_mu` and `shear_modulus` (a Pa-valued `mu` is also accepted but is
 /// rejected earlier by the checker); `lambda` is accepted as spelled.
+///
+/// Thermoelastic classification additionally requires, in that same flat
+/// material binding, a numeric linear thermal expansion coefficient
+/// `alpha` or `thermal_expansion` (1/K; an optional `t_ref` /
+/// `reference_temperature` binding in K gives the stress-free reference
+/// temperature, defaulting to 0 K), and a temperature scalar field
+/// mentioned in a stress statement. The accepted detection pattern is
+/// precise: a single law statement (expanded through `let` bindings) that
+/// mentions both the declared `SymTensor` stress field (or defines a
+/// `SymTensor`-typed `let`) and a scalar field recognised as temperature
+/// (declared in kelvin, or named `temperature` / `temp` / `T`). Programs
+/// missing either half classify as plain `IsotropicElasticity2d`. The
+/// dispatch freezes that temperature field at its declared initial values
+/// for the whole mechanical run; coupled thermal evolution is left to
+/// composing the [`tensor::Elasticity2d`] library API.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorClassification {
     /// No tensor field, tensor-valued `let`, or symmetric-gradient pattern.
@@ -160,12 +191,23 @@ pub enum TensorClassification {
     /// tensor stress field, and a momentum law with a time derivative of
     /// a vector field.
     IsotropicElasticity2d { lambda: f64, mu: f64 },
+    /// Two-dimensional thermoelasticity: the isotropic criteria above,
+    /// plus a temperature scalar field mentioned in a stress statement
+    /// and a numeric `alpha` / `thermal_expansion` binding (1/K) in the
+    /// same flat material binding as `lambda` / `mu`. Stress uses the
+    /// elastic strain `eps - alpha * (T - T_ref) * I` with `T` frozen at
+    /// the temperature field's declared initial values during dispatch.
+    ThermoElastic2d { lambda: f64, mu: f64, alpha: f64 },
 }
 
 /// Execution plan for isotropic elasticity dispatch. Field indices refer
 /// to `Program::fields` in declaration order: the displacement entry is
 /// flattened `[ux, uy]` per node and the stress entry flattened
 /// `[sxx, syy, sxy]` per node, both x-fastest like `tensor::Elasticity2d`.
+/// For thermoelastic dispatch `temperature` indexes the scalar temperature
+/// field whose declared initial values seed `Elasticity2d`; they are held
+/// fixed for the run. Plain isotropic dispatch sets `alpha = 0` and no
+/// temperature field, preserving the original arithmetic exactly.
 #[derive(Debug, Clone)]
 pub(crate) struct ElasticitySpec {
     pub(crate) lambda: f64,
@@ -175,6 +217,9 @@ pub(crate) struct ElasticitySpec {
     pub(crate) stress: usize,
     pub(crate) velocity: Option<usize>,
     pub(crate) init: [f64; 2],
+    pub(crate) alpha: f64,
+    pub(crate) t_ref: f64,
+    pub(crate) temperature: Option<usize>,
 }
 
 impl Program {
@@ -260,8 +305,17 @@ impl Program {
         &self.algebraic_eliminated
     }
 
+    /// Algebraic fields with pointwise nonlinear laws solved in-loop at
+    /// every RK stage (coupled per-cell Newton), in declaration order.
+    /// Empty when the program has no pointwise algebraic laws. Unlike
+    /// [`Program::algebraic_eliminated`] fields, these keep state slots
+    /// in `fields()` and `Solution::values`.
+    pub fn dae_pointwise(&self) -> &[String] {
+        &self.dae_pointwise
+    }
+
     /// Tensor classification detected at compile time. Execution is
-    /// dispatched only for `IsotropicElasticity2d`; see
+    /// dispatched only for `IsotropicElasticity2d` and `ThermoElastic2d`; see
     /// [`TensorClassification`].
     pub fn tensor_classification(&self) -> &TensorClassification {
         &self.tensor_classification

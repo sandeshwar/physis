@@ -77,15 +77,85 @@ solve Test for 1<s> { timestep: fixed(dt: 1<ms>) }
     }
 }
 
+/// `z^2 = y` (positive branch `z = sqrt(y)`) with `y' = -z`, `y(0) = 1`
+/// gives `sqrt(y) = 1 - t/2`, i.e. `y(t) = (1 - t/2)^2` and `y(1) = 0.25`.
+/// The declared `z` initial value (3) is inconsistent with the constraint
+/// at `t = 0`, so this also exercises consistent initialization.
 #[test]
-fn nonlinear_algebraic_law_is_a_compile_error_naming_the_law() {
+fn nonlinear_pointwise_algebraic_law_solves_in_loop() {
+    let p = plan(
+        r#"
+domain Plate : Volume2D<m> [box: (0..1, 0..1), boundary: no_flux]
+field y : Scalar<1> @Cell over Plate = 1<1>
+field z : Scalar<1> @Cell over Plate = 3<1>
+law Diff() over Plate { d/dt(y) == -z / 1<s> }
+law Alg() over Plate { z * z == y }
+solve Test for 1<s> { timestep: fixed(dt: 0.0001<s>) }
+"#,
+        2,
+    );
+    assert_eq!(p.dae_pointwise(), ["z"]);
+    assert!(p.algebraic_eliminated().is_empty());
+    assert_eq!(p.field_names().collect::<Vec<_>>(), ["y", "z"]);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(s.steps, 10000);
+    assert_eq!(s.values.len(), 2);
+    for &y in &s.values[0] {
+        assert!((y - 0.25).abs() < 1e-6, "y(1) = {y}, analytic 0.25");
+    }
+    for &z in &s.values[1] {
+        assert!((z - 0.5).abs() < 1e-6, "z(1) = {z}, analytic 0.5");
+    }
+}
+
+/// Coupled two-field pointwise system `a^2 = y`, `b^2 = a^2` (positive
+/// branches, so `b = a`) driven by `y' = -a`: `a = 1 - t/2` and
+/// `y = (1 - t/2)^2`. At `t = 1`: `y = 0.25`, `a = b = 0.5`. The second
+/// law depends on the first algebraic field, so the per-cell Newton
+/// system is genuinely coupled across the two fields.
+#[test]
+fn coupled_two_field_pointwise_algebraic_laws_solve_in_loop() {
+    let p = plan(
+        r#"
+domain Plate : Volume2D<m> [box: (0..1, 0..1), boundary: no_flux]
+field y : Scalar<1> @Cell over Plate = 1<1>
+field a : Scalar<1> @Cell over Plate = 3<1>
+field b : Scalar<1> @Cell over Plate = 3<1>
+law Diff() over Plate { d/dt(y) == -a / 1<s> }
+law AlgA() over Plate { a * a == y }
+law AlgB() over Plate { b * b == a * a }
+solve Test for 1<s> { timestep: fixed(dt: 0.0001<s>) }
+"#,
+        2,
+    );
+    assert_eq!(p.dae_pointwise(), ["a", "b"]);
+    assert!(p.algebraic_eliminated().is_empty());
+    assert_eq!(p.field_names().collect::<Vec<_>>(), ["y", "a", "b"]);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(s.steps, 10000);
+    for &y in &s.values[0] {
+        assert!((y - 0.25).abs() < 1e-6, "y(1) = {y}, analytic 0.25");
+    }
+    for &a in &s.values[1] {
+        assert!((a - 0.5).abs() < 1e-6, "a(1) = {a}, analytic 0.5");
+    }
+    for &b in &s.values[2] {
+        assert!((b - 0.5).abs() < 1e-6, "b(1) = {b}, analytic 0.5");
+    }
+}
+
+/// A nonlinear algebraic law whose expanded tree contains a spatial
+/// operator is not pointwise: it stays a compile error directing the
+/// caller to the library DAE solver.
+#[test]
+fn spatial_algebraic_law_is_a_compile_error_naming_the_law() {
     let err = compile_err(
         r#"
 domain Plate : Volume2D<m> [box: (0..1, 0..1), boundary: no_flux]
 field y : Scalar<1> @Cell over Plate = 1<1>
 field z : Scalar<1> @Cell over Plate = 1<1>
 law Diff() over Plate { d/dt(y) == -z / 1<s> }
-law Alg() over Plate { z * z == y }
+law Alg() over Plate { z * z == div(grad(y)) * 1<m^2> }
 solve Test for 1<s> { timestep: fixed(dt: 1<ms>) }
 "#,
     );
@@ -239,4 +309,142 @@ fn isotropic_nonzero_velocity_init_is_a_compile_error() {
         err.message
     );
     assert!(err.message.contains("'v'"), "{}", err.message);
+}
+
+/// Accepted thermoelastic pattern (documented on `TensorClassification`):
+/// the flat material binding provides `alpha` (1/K) and `t_ref` (K)
+/// alongside `lambda`/`lame_mu`, and a `SymTensor` stress statement
+/// mentions the kelvin scalar field `temp`. Zero displacement on the
+/// periodic grid with a uniform 20 K rise above `t_ref` is fully
+/// constrained, so the stress is hydrostatic compressive (below).
+const THERMO: &str = r#"
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+material Steel { lambda: 1e11<Pa>, lame_mu: 5e10<Pa>, rho: 7800<kg/m³>, alpha: 12e-6<1/K>, t_ref: 293.15<K> }
+field u : Vector<m> @Edge over Sheet = (0, 0)<m>
+field v : Vector<m/s> @Edge over Sheet = (0, 0)<m/s>
+field temp : Scalar<K> @Cell over Sheet = 313.15<K>
+field sigma : SymTensor<Pa> over Sheet
+law Motion(m: Steel) over Sheet {
+    let thermal_stress : SymTensor<Pa> = -2 * (m.lambda + m.lame_mu) * m.alpha * (temp - m.t_ref) * I
+    d/dt(u) == v
+    d/dt(v) == div(sigma) / m.rho
+}
+solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+"#;
+
+#[test]
+fn thermoelastic_classifies_and_constrained_rise_is_hydrostatic() {
+    let p = plan(THERMO, 4);
+    assert_eq!(
+        p.tensor_classification(),
+        &TensorClassification::ThermoElastic2d {
+            lambda: 1e11,
+            mu: 5e10,
+            alpha: 12e-6
+        }
+    );
+    assert_eq!(
+        p.field_names().collect::<Vec<_>>(),
+        ["u", "v", "temp", "sigma"]
+    );
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(s.steps, 10);
+    // Temperature is frozen at its declared initial values during dispatch.
+    assert_eq!(s.values[2], vec![313.15; 16]);
+    // Uniform thermal stress has zero divergence: nothing moves.
+    assert!(
+        s.values[0].iter().all(|&x| x == 0.0),
+        "u drifted: {:?}",
+        s.values[0]
+    );
+    assert!(
+        s.values[1].iter().all(|&x| x == 0.0),
+        "v drifted: {:?}",
+        s.values[1]
+    );
+    // eps_el = -alpha*dT*I, tr(eps_el) = -2*alpha*dT, hence
+    // sigma_ii = -2*(lambda+mu)*alpha*dT and sigma_xy = 0.
+    let expected = -2.0 * (1e11_f64 + 5e10) * 12e-6 * (313.15 - 293.15);
+    for triple in s.values[3].chunks_exact(3) {
+        assert!(
+            (triple[0] - expected).abs() < 1e-6 * expected.abs(),
+            "sxx {} vs {expected}",
+            triple[0]
+        );
+        assert!(
+            (triple[1] - expected).abs() < 1e-6 * expected.abs(),
+            "syy {} vs {expected}",
+            triple[1]
+        );
+        assert_eq!(triple[2], 0.0);
+    }
+    // Bitwise agreement with the direct library reference on the same grid.
+    let mut reference = Elasticity2d::new(4, 4, 0.25, 0.25, 7800.0, 1e11, 5e10);
+    reference.set_thermal_expansion(12e-6, 293.15);
+    reference.set_temperature(&[313.15; 16]);
+    for _ in 0..10 {
+        reference.step(0.001);
+    }
+    let mut flat_sigma = Vec::new();
+    for j in 0..4 {
+        for i in 0..4 {
+            let sigma = reference.stress(i, j);
+            flat_sigma.extend([sigma[0][0], sigma[1][1], sigma[0][1]]);
+        }
+    }
+    assert_eq!(s.values[3], flat_sigma);
+}
+
+#[test]
+fn thermoelastic_without_alpha_binding_classifies_as_plain_isotropic() {
+    // Same temperature-mentioning stress statement, but the coefficient is
+    // a literal rather than an `alpha`/`thermal_expansion` binding: the
+    // documented pattern requires the binding, so plain isotropic remains.
+    let src = THERMO
+        .replace(", alpha: 12e-6<1/K>", "")
+        .replace("m.alpha", "12e-6<1/K>");
+    let p = plan(&src, 4);
+    assert_eq!(
+        p.tensor_classification(),
+        &TensorClassification::IsotropicElasticity2d {
+            lambda: 1e11,
+            mu: 5e10
+        }
+    );
+}
+
+#[test]
+fn thermoelastic_zero_alpha_matches_plain_isotropic_bitwise() {
+    let plain_src = THERMO
+        .replace(", alpha: 12e-6<1/K>, t_ref: 293.15<K>", "")
+        .replace("field temp : Scalar<K> @Cell over Sheet = 313.15<K>\n", "")
+        .replace(
+            "    let thermal_stress : SymTensor<Pa> = -2 * (m.lambda + m.lame_mu) * m.alpha * (temp - m.t_ref) * I\n",
+            "",
+        );
+    let plain = plan(&plain_src, 4);
+    assert_eq!(
+        plain.tensor_classification(),
+        &TensorClassification::IsotropicElasticity2d {
+            lambda: 1e11,
+            mu: 5e10
+        }
+    );
+    let zero = plan(&THERMO.replace("alpha: 12e-6<1/K>", "alpha: 0<1/K>"), 4);
+    assert_eq!(
+        zero.tensor_classification(),
+        &TensorClassification::ThermoElastic2d {
+            lambda: 1e11,
+            mu: 5e10,
+            alpha: 0.0
+        }
+    );
+    let (sz, sp) = (
+        run(&zero, None, |_, _, _| Ok(())).unwrap(),
+        run(&plain, None, |_, _, _| Ok(())).unwrap(),
+    );
+    let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&sz.values[0]), bits(&sp.values[0]), "displacement");
+    assert_eq!(bits(&sz.values[1]), bits(&sp.values[1]), "velocity");
+    assert_eq!(bits(&sz.values[3]), bits(&sp.values[2]), "stress");
 }

@@ -244,44 +244,44 @@
       "id": "EQ-18",
       "area": "DAE classification in the equation compiler",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent chain in dependency order, nonlinear z*z==y compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification)",
+      "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); nonlinear pointwise laws kept in Program (Program::dae_pointwise()) and solved in-loop by coupled per-cell Newton (FD Jacobian, 50 iterations, scaled tol 1e-12) at initialisation, stages and accepted steps; analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent explicit chain, nonlinear pointwise z*z==y gives y(1)=0.25 within 1e-6 including inconsistent z0=3 and a coupled two-field system, spatial algebraic law (div-grad term) remains a compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/tests/classification.rs"
       ],
       "reproduce": "cargo test --locked -p physis-equations --test classification",
-      "limitations": "Explicit forms only: z==expr, expr==z, 0==z-expr, z-expr==0 and additive analogues for a single algebraic candidate field, expression not mentioning z. Nonlinear/non-explicit algebraic laws are compile errors at the law span; general semi-explicit DAE systems remain the library solver (EQ-06).",
+      "limitations": "Explicit elimination forms only: z==expr, expr==z, 0==z-expr, z-expr==0 and additive analogues for a single algebraic candidate field, expression not mentioning z. In-loop Newton covers pointwise nonlinear laws only (expanded tree with no spatial operator or integral, dense FD Jacobians per cell); spatially coupled algebraic laws are compile errors at the law span; general semi-explicit DAE systems remain the library solver (EQ-06).",
       "owner": "A - Programming language and mathematical compiler",
-      "next_work": "Consistent-initialisation reporting on the compiled path; implicit algebraic elimination beyond explicit forms."
+      "next_work": "Consistent-initialisation diagnostics beyond projection on the compiled path; larger coupled pointwise systems (sparse or analytic Jacobians)."
     },
     {
       "id": "EQ-19",
       "area": "Tensor law classification and elasticity dispatch",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu} with lame_mu/shear_modulus material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification)",
+      "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/tests/classification.rs",
         "crates/physis-equations/src/tensor.rs"
       ],
       "reproduce": "cargo test --locked -p physis-equations --test classification",
-      "limitations": "Tensor execution only for the isotropic 2D pattern (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding) with constant displacement and zero velocity initial values. TensorLaw programs are not executed by the finite-volume runtime.",
+      "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime.",
       "owner": "A - Programming language and mathematical compiler",
-      "next_work": "Tensor execution beyond the isotropic-2D pattern, boundaries and anisotropy."
+      "next_work": "Coupled thermal evolution in thermoelastic dispatch; tensor execution beyond the isotropic/thermoelastic patterns, boundaries and anisotropy."
     },
     {
       "id": "EQ-20",
       "area": "Discontinuous Galerkin",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): 1D nodal LGL periodic advection, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5 (dg)",
+      "level_scope": "E2 (bounded): 1D nodal LGL periodic advection-diffusion, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5; SIPG diffusion via with_diffusivity (penalty sigma=10, combined stable_dt min(CFL*h/(a*p^2), CFL*h^2/(nu*(p+1)^4))): pure-diffusion sine amplitude error 8.2e-5 at t=1 with refinement ratio 15.2, advection-diffusion traveling wave L2 1.2e-6, nu=0 bitwise identical to advection-only (dg)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-discir/src/dg.rs"
       ],
       "reproduce": "cargo test --locked -p physis-discir --lib dg",
-      "limitations": "1D periodic linear advection with positive speed only, degrees 1-4, explicit RK4 with dt=CFL*h/(a*p^2). No diffusion/SIPG, multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
+      "limitations": "1D periodic linear advection-diffusion, degrees 1-4, explicit RK4 under the combined advective/diffusive stable_dt. No multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
       "owner": "B - Numerical algorithms and linear algebra",
-      "next_work": "Multi-dimensional DG and diffusion (SIPG); DG selection in the equation compiler."
+      "next_work": "Multi-dimensional DG; DG selection in the equation compiler."
     },
     {
       "id": "EQ-21",
@@ -301,29 +301,43 @@
       "id": "EQ-22",
       "area": "PIC/FLIP particle-grid methods",
       "evidence_level": "E1",
-      "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; gentle-vortex kinetic-energy retention FLIP ~0.522 vs PIC ~0.0004 over 300 steps (picflip)",
+      "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC (picflip)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-discir/src/picflip.rs"
       ],
       "reproduce": "cargo test --locked -p physis-discir --lib picflip",
-      "limitations": "No pressure projection: grid velocity is not divergence-free and incompressibility is not enforced; vigorous unprojected FLIP amplifies divergent grid noise and blows up (documented in module). Gravity and explicit viscosity only, rectangular wall clamp, equal-weight tracers with no density tracking. E1 qualitative energy ordering only.",
+      "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); no density/pressure equation of state, surface tension, or solid geometry beyond rectangular walls. Gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction on tested fields).",
       "owner": "B - Numerical algorithms and linear algebra",
-      "next_work": "Incompressible pressure projection for a faithful FLIP/APIC solver."
+      "next_work": "Density/pressure physics (equation of state, free surface) and wider boundary geometry for a faithful FLIP/APIC solver."
     },
     {
       "id": "EQ-23",
       "area": "Algebraic multigrid",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9 (amg)",
+      "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9; anisotropic poisson2d_aniso(16, eps=0.01) is faster than isotropic (7 cycles, mean factor 0.032 to 1e-10, semicoarsening along x) and convection_diffusion_2d (upwind, nonsymmetric) takes 75 plain GMRES(30) iterations vs 6 AMG-preconditioned GMRES iterations at tol 1e-9 (anisotropic Poisson GMRES: 105 vs 6 at 1e-10) (amg)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-discir/src/amg.rs"
       ],
       "reproduce": "cargo test --locked -p physis-discir --lib amg",
-      "limitations": "SPD square CSR systems only (caller owns SPD obligation); dense Gaussian-elimination coarsest solve. No nonsymmetric, indefinite or anisotropic robustness claim; library API.",
+      "limitations": "V-cycle solve_amg path SPD only (caller owns SPD obligation); restarted GMRES and AMG-preconditioned GMRES cover the tested nonsymmetric convection-diffusion and anisotropic Poisson classes only, no indefinite-system claim; dense Gaussian-elimination coarsest solve. Library API.",
       "owner": "B - Numerical algorithms and linear algebra",
-      "next_work": "Nonsymmetric/anisotropic robustness; conditioning estimates."
+      "next_work": "Nonsymmetric robustness beyond the convection-diffusion test class; indefinite systems; conditioning estimates."
+    },
+    {
+      "id": "EQ-24",
+      "area": "Vector elasticity FEM",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): P1 tetrahedral vector elasticity (-div sigma(u)=f, Voigt K_e=V_e*B^T*C*B, lumped nodal load, Dirichlet by elimination, Jacobi-PCG tol 1e-12) with manufactured-solution L2 errors 0.118/0.0644/0.0275 at n=3/4/6 (strictly decreasing), rigid translation preserved, strain energy positive under deformation and zero for rigid modes, no-Dirichlet-node singular case and invalid Lame parameters (mu<=0, lambda<-mu) rejected (fem_elastic in-module tests)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-equations/src/fem_elastic.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --lib fem_elastic",
+      "limitations": "Static isotropic P1 vector elasticity only, Dirichlet conditions prescribed for all three components at a node; lumped load quadrature. No general weak-form compiler, Neumann/traction conditions, plasticity, finite deformation, or higher-order elements; library API, not .phys syntax.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "General variational forms beyond P1 Poisson + elasticity; Neumann/traction conditions and higher order."
     }
   ]
 }

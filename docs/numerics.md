@@ -15,14 +15,18 @@ module tests (inline tests in the linked source files, run with
 **Honest scope.** Most of these are ordinary Rust library APIs in
 `physis-equations` and `physis-discir` (a caller writes closures or
 constructs the types below directly). The DAE/tensor **classification**
-section below is the exception: explicit algebraic laws and the
-isotropic-2D elasticity pattern are now classified — and, for those
-explicit forms only, executed — from a `.phys` file by the equation
-compiler. General nonlinear algebraic laws still go to the library DAE
-solver, general tensor laws classify but do not execute, and no parser,
+section below is the exception: explicit algebraic laws are eliminated
+by substitution, **nonlinear pointwise** algebraic laws are now solved
+in-loop by per-cell Newton during execution, and the isotropic-2D
+elasticity pattern plus its thermoelastic variant are classified —
+and executed — from a `.phys` file by the equation compiler. Spatial
+(non-pointwise) algebraic laws still go to the library DAE solver,
+general tensor laws classify but do not execute, and no parser,
 checker, or lowering classification accepts a weak form, an LBM/SPH/DG/
 spectral/PIC-FLIP discretisation, or a stochastic law from a `.phys`
-file today. Evidence levels per module are in
+file today. The CPU equation run loop for eligible programs is now
+driven by the runtime `Session` (see [runtime](runtime.md#session-driven-equation-execution));
+that changes the driver, not the eligibility bounds. Evidence levels per module are in
 the [capability matrix](capability-matrix.md) and the
 [evidence registry](evidence/README.md) (EQ-06 onwards); a level applies
 only to the named check, regime and quantity, never to a whole domain.
@@ -82,9 +86,10 @@ strictly decreasing under refinement. Bounded E2 (EQ-07).
 Modules: [`compile.rs`](../crates/physis-equations/src/compile.rs),
 [`lib.rs`](../crates/physis-equations/src/lib.rs)
 (`TensorClassification`), [`runtime.rs`](../crates/physis-equations/src/runtime.rs)  
-API: `Program::algebraic_eliminated()`, `Program::tensor_classification()`;
+API: `Program::algebraic_eliminated()`, `Program::dae_pointwise()`,
+`Program::tensor_classification()`;
 tests: [`classification.rs`](../crates/physis-equations/tests/classification.rs)
-(9 tests).
+(14 tests).
 
 **DAE classification and elimination.** A law (after expansion of lets)
 with no time derivative anywhere is algebraic; a scalar field with no
@@ -99,23 +104,42 @@ already-eliminated fields (never a still-pending candidate), the
 substitution `z := <expr>` (expanded AST) is applied to every remaining
 algebraic law and every differential law, and the eliminated field is
 dropped from `Program` fields and from `Solution` values, recorded in
-elimination order in `Program::algebraic_eliminated()`. Any remaining
-algebraic law that mentions a candidate but admits no such explicit
-elimination is a **compile error at the law statement's span**, naming
-the law and directing the caller to
+elimination order in `Program::algebraic_eliminated()`. **Nonlinear pointwise algebraic laws (in-loop Newton).** An algebraic
+law that is not explicitly eliminable but whose expanded tree is
+pointwise — it mentions no spatial operator, integral, or other
+non-local term — is kept instead: the field stays in `Program` and in
+every `Solution`, is recorded in `Program::dae_pointwise()`, and its
+residual `lhs - rhs` is solved **in-loop** by the compiler runtime.
+`solve_pointwise_algebraic` runs coupled Newton iteration independently
+in every active cell over all pointwise fields together (forward
+finite-difference Jacobian in the algebraic fields, dense Gaussian
+elimination, scaled tolerance `1e-12 * (1 + |z_i|)`, at most 50
+iterations), starting from the values already present (previous stage
+or accepted state), at initialisation, at every stage, and after every
+accepted step — so inconsistent declared initial values are projected
+onto the constraint (consistent initialisation) and stage values always
+satisfy the constraints. Any remaining algebraic law that mentions a
+candidate but is neither explicitly eliminable nor pointwise (its
+tree contains a spatial operator) is a **compile error at the law
+statement's span**, naming the law and directing the caller to
 `physis_equations::dae::solve_semi_explicit` for general semi-explicit
 DAE systems. Evidence: `z = 1 - t` with `y' = -z` integrates
 analytically to `y(1) = -0.5` within `1e-9` through both the direct
 and the `0 == z - <expr>` spellings; a two-field chain eliminates in
-dependency order (`z1`, then `z2`; `y(1) = -1.5` within `1e-9`);
-the nonlinear `z * z == y` law is the compile error above; an ordinary
-ODE program keeps an empty eliminated list and `TensorClassification::None`.
-Bounded E2 (EQ-18).
+dependency order (`z1`, then `z2`; `y(1) = -1.5` within `1e-9`); the
+nonlinear pointwise law `z * z == y` with `y' = -z`, `y(0) = 1` solves
+in-loop to `y(1) = 0.25` within `1e-6` (`z(1) = 0.5`), including from
+an inconsistent declared `z(0) = 3`, and a coupled two-field system
+(`a^2 = y`, `b^2 = a^2`) solves the same way (`dae_pointwise() == ["a", "b"]`);
+the spatial law `z * z == div(grad(y)) * 1<m^2>` stays the compile
+error above; an ordinary ODE program keeps empty eliminated and
+pointwise lists and `TensorClassification::None`. Bounded E2 (EQ-18).
 
 **Tensor classification and dispatch.** Detection (`TensorInfo`) fires
 on a tensor-typed (`SymTensor`) declared field, a tensor-typed `let`,
 or a symmetric-gradient pattern. `TensorClassification` is then `None`,
-`TensorLaw { fields }`, or `IsotropicElasticity2d { lambda, mu }`.
+`TensorLaw { fields }`, `IsotropicElasticity2d { lambda, mu }`, or
+`ThermoElastic2d { lambda, mu, alpha }`.
 The isotropic pattern requires all of: a 2D domain; a vector displacement
 field (`u` when present, else the first vector field); a declared
 symmetric tensor stress field mentioned in the laws; a momentum law
@@ -136,17 +160,40 @@ tensor library API — no silent finite-volume approximation. The
 dispatch path additionally supports only a **constant** displacement
 initial value and **zero** velocity initial values; other forms are
 compile errors at the field span directing to `Elasticity2d` directly.
-Evidence: the isotropic fixture matches a direct `Elasticity2d`
-reference step-for-step on the same grid/step/initial state (displacement
-bit-exact in the test, stress within `1e-6`), and the non-isotropic
-fixture classifies as `TensorLaw` with the honest run error. Bounded
-E2 (EQ-19).
 
-**Remaining, honestly.** Nonlinear / non-explicit algebraic laws are not
-eliminated by the compiler — they are the library DAE solver's job
-(EQ-06). Tensor execution exists only for the isotropic 2D pattern
-above; `TensorLaw` programs, coordinate-dependent displacement or
-nonzero-velocity initialisations, boundaries, anisotropy and 3D are not
+**Thermoelastic variant (`ThermoElastic2d`).** The isotropic criteria
+plus two more classify as `ThermoElastic2d { lambda, mu, alpha }`: the
+same flat material binding provides a numeric linear thermal expansion
+coefficient `alpha` or `thermal_expansion` (1/K; optional `t_ref` /
+`reference_temperature` in K, default 0 K), and a temperature scalar
+field is mentioned in a stress statement (a single statement, expanded
+through `let` bindings, mentioning both the stress field / a
+`SymTensor` `let` and a scalar recognised as temperature — declared in
+kelvin, or named `temperature` / `temp` / `T`). Missing either half
+classifies as plain `IsotropicElasticity2d`. Dispatch is a
+**frozen-temperature slice**: the temperature field's declared initial
+values seed `Elasticity2d` (`set_thermal_expansion(alpha, t_ref)`,
+stress from elastic strain `eps - alpha*(T - T_ref)*I`) and are held
+fixed for the whole mechanical run — the temperature entry in the
+solution stays at its initial values; coupled thermal evolution is
+composing the library API between steps (future work). Evidence: a
+uniform 20 K constrained rise at zero displacement gives the exact
+hydrostatic stress `sigma = -2*(lambda+mu)*alpha*dT` with `sigma_xy = 0`,
+nothing moves, and the dispatched stress is bit-identical to a direct
+`Elasticity2d` reference; `alpha = 0` reproduces the plain isotropic
+run bitwise. Evidence (both patterns): the isotropic fixture matches a
+direct `Elasticity2d` reference step-for-step on the same
+grid/step/initial state (displacement bit-exact in the test, stress
+within `1e-6`), and the non-isotropic fixture classifies as `TensorLaw`
+with the honest run error. Bounded E2 (EQ-19).
+
+**Remaining, honestly.** Spatially coupled (non-pointwise) algebraic
+laws are not handled by the compiler — they are the library DAE
+solver's job (EQ-06), and the compiler says so at the law span. Tensor
+execution exists only for the isotropic 2D pattern and its
+frozen-temperature thermoelastic variant above; `TensorLaw` programs,
+coordinate-dependent displacement or nonzero-velocity initialisations,
+coupled thermal evolution, boundaries, anisotropy and 3D are not
 executed from `.phys` today.
 
 ## Weak-form finite elements (P1 Poisson)
@@ -173,6 +220,39 @@ Evidence: manufactured L2 errors `n=4`: `1.87e-2`, `n=6`: `8.19e-3`,
 variable-conductivity case `1.87e-2 -> 4.56e-3` (`n=4 -> 8`). Conformity,
 constant-boundary preservation, zero solution, and mesh rejection are
 asserted. Bounded E2 (EQ-08).
+## Vector elasticity FEM (P1, library)
+
+Module: [`crates/physis-equations/src/fem_elastic.rs`](../crates/physis-equations/src/fem_elastic.rs)  
+API: `ElasticityParams { lambda, mu }` (validated), `solve_elasticity`,
+`strain_energy`, `l2_error`; tests are the in-module tests in that file.
+
+Formulation: static isotropic linear elasticity `-div(sigma(u)) = f`,
+`sigma = lambda*div(u)*I + mu*(grad u + grad u^T)`, weak form
+`int eps(v) : C : eps(u) = int v.f` with P1 tetrahedra, Voigt
+`K_e = V_e * B^T * C * B` stiffness, nodal (lumped) body-force load,
+Dirichlet conditions by elimination at the DOF level, and the SPD free
+system solved by Jacobi-PCG (relative tolerance `1e-12`, at most
+`10*n_free` iterations; CSR assembly is local to the module — this
+crate does not depend on `physis-discir`). At least one Dirichlet node
+is required: a problem with none is pure Neumann with a singular
+stiffness matrix (rigid-body null modes) and is rejected, as are
+invalid Lamé parameters (`mu <= 0` or `lambda < -mu`) and
+degenerate elements.
+
+Limits: vector P1 elasticity only — no weak-form compiler layer, no
+Neumann/traction conditions, plasticity, finite deformation, or
+higher order. Library API, not `.phys` syntax.
+
+Evidence: manufactured-solution L2 errors `n=3`: `0.118`, `n=4`: `0.0644`,
+`n=6`: `0.0275` (strictly decreasing under refinement); rigid
+translation preserved, strain energy positive for deformation and zero
+for rigid translation, and the rejection cases above asserted.
+Bounded E2 (EQ-24).
+
+Eligible CPU equation runs are driven by the runtime `Session`
+(one internal equations step per committed session step, bitwise-equal
+to the direct run); see [runtime](runtime.md#session-driven-equation-execution)
+for the eligibility bounds and restrictions.
 
 ## Eigenproblems and optimisation
 
@@ -328,38 +408,55 @@ exactly [1, 3]; PCG with Jacobi recovers the Poisson solution (max
 error `< 1e-9`); at tolerance `1e-10` on `poisson2d(16)`, SSOR takes 21
 iterations vs 58 for Jacobi (= identity there, as the test explains).
 Bounded E2 (EQ-14).
-## Discontinuous Galerkin (1D nodal LGL periodic advection)
+## Discontinuous Galerkin (1D nodal LGL periodic advection-diffusion)
 
 Module: [`dg.rs`](../crates/physis-discir/src/dg.rs)  
 API: `Dg1d::new(n_elements, degree, length, speed)` (degree 1-4,
-positive length and speed), `set_initial`, `step`/`run`/`run_until`,
+positive length; speed `a >= 0`), `with_diffusivity(nu)`, `set_initial`,
+`step`/`run`/`run_until`, `stable_dt(cfl)`, `dt`, `nu`/`diffusivity`,
 `solution`, `total_integral`, `l2_error`, `lgl_nodes`/`lgl_weights`.
 
-Formulation: linear advection `u_t + a*u_x = 0` with `a > 0` on a
+Formulation: linear advection-diffusion `u_t + a*u_x = nu*u_xx` on a
 periodic domain `[0, L]`, split into uniform elements of width
 `h = L/n_elements`. The solution is nodal on Legendre-Gauss-Lobatto
 points per element (computed numerically by Newton iteration on Legendre
 polynomials, not tabulated); the semi-discrete scheme is the nodal weak
 form with a diagonal (lumped) mass matrix from LGL quadrature and an
 upwind numerical flux `a*u_upwind` at every interface, wrapping
-periodically. Time integration is classical RK4 with
-`dt = CFL*h/(a*degree^2)`, `CFL = 0.1`. For degree `p` and a smooth
-solution the L2 error is `O(h^(p+1))` (RK4 adds `O(dt^4)`).
+periodically. Diffusion (`nu > 0`, via `with_diffusivity`) uses the
+symmetric interior penalty Galerkin (**SIPG**) form: a volume term
+`nu * integral(grad phi_i . grad u)` plus, at every interface, the
+symmetrised average-flux terms and a penalty `-tau * jump` with
+`tau = nu * sigma * degree^2 / h` (`DIFFUSION_PENALTY_SIGMA = 10`);
+because LGL nodes include endpoints, interface traces are nodal
+endpoint values. Speed `0` with `nu > 0` is the pure-diffusion path.
+Time integration is classical RK4 with the combined step
+`dt = min(CFL*h/(a*p^2), CFL*h^2/(nu*(p+1)^4))` (`CFL = 0.1`; each term
+present only when its coefficient is positive) exposed by `stable_dt`.
+For degree `p` and a smooth solution the advection L2 error is
+`O(h^(p+1))` (RK4 adds `O(dt^4)`); the SIPG diffusion discretisation is
+likewise consistent of high order for smooth solutions.
 
-Limits: 1D periodic linear advection with positive speed only, degrees
-1-4, explicit RK4 under the CFL above. No diffusion term (no SIPG or
-other diffusive flux), no multi-dimensional, unstructured or
+Limits: 1D periodic linear advection-diffusion, degrees 1-4, explicit
+RK4 under the combined CFL above. No multi-dimensional, unstructured or
 non-periodic elements, and no DG selection from `.phys` — this is a
-library solver, not compiler-generated.
+library solver, not compiler-generated. With `nu = 0` (the default)
+the diffusion terms are skipped entirely, so the advection-only path
+is **bitwise identical** to the pre-diffusion solver (asserted).
 
 Evidence: degree-2 sine advection over one period gives L2 errors
 `7.15e-3` / `8.37e-4` / `1.03e-4` at `N = 8/16/32` elements
 (refinement ratios 8.5 and 8.2, measured order ~3 = `p+1`; the tests
 assert the ratios exceed 3); degree 3 beats degree 1 by more than a
-factor 5 at 16 elements; a constant state is preserved; the integral
-drift over one period is `2.2e-16` relative. Element/degree/time-step
-validation and LGL node/weight checks (weights sum to 2, analytic p2/p3
-nodes) are asserted. Bounded E2 (EQ-20).
+factor 5 at 16 elements; a constant state is preserved (also with
+diffusion); the integral drift over one period is `2.2e-16` relative.
+Pure diffusion (degree 2, `nu = 0.1`, sine mode to `t = 1`): relative
+amplitude error `8.2e-5` at 16 elements (L2 `1.3e-6`), refinement ratio
+`15.2` from 8 to 16 elements; an advection-diffusion travelling wave
+at 32 elements matches to L2 `1.2e-6` at `t = 0.5`, and diffusive
+energy is nonincreasing. Element/degree/time-step/diffusivity
+validation, the combined `stable_dt`, and LGL node/weight checks
+(weights sum to 2, analytic p2/p3 nodes) are asserted. Bounded E2 (EQ-20).
 
 ## Fourier spectral methods (1D periodic)
 
@@ -389,45 +486,63 @@ decay); advection by whole cells recovers the exact permutation
 (`< 1e-12`) and a half-cell shift matches the analytic shift
 (L2 `< 1e-8`). Bounded E2 (EQ-21).
 
-## PIC/FLIP particle-grid methods (2D MAC, no pressure projection)
+## PIC/FLIP particle-grid methods (2D MAC, incompressible projection on by default)
 
 Module: [`picflip.rs`](../crates/physis-discir/src/picflip.rs)  
-API: `PicFlip2d::new(nx, ny, dx, particles, flip_alpha)`, `Particle`
-(`position`, `velocity`), `step(dt)`, `scatter_particles_to_grid`,
-`sample_velocity`, `set_uniform_grid_velocity`,
+API: `PicFlip2d::new(nx, ny, dx, particles, flip_alpha)` (projection
+on), `PicFlip2d::with_projection(..., projection)`,
+`set_projection_enabled`, `project_incompressible`, `divergence_l2`,
+`Particle` (`position`, `velocity`), `step(dt)`,
+`scatter_particles_to_grid`, `sample_velocity`,
+`set_uniform_grid_velocity`, `set_face_velocities`,
 `kinetic_energy_particles`/`positions`/`velocities`; public `gravity`
-and `viscosity` fields and `flip_alpha` in `[0, 1]`.
+and `viscosity` fields, `flip_alpha` in `[0, 1]`, and
+`projection_enabled`.
 
 Formulation: a staggered MAC grid on `[0, nx*dx] x [0, ny*dx]` — `u`
 on the `(nx+1)*ny` vertical faces, `v` on the `nx*(ny+1)` horizontal
 faces. Each step scatters particle velocities to the grid by bilinear
-PIC weights, applies the grid forces, blends the particle update by
-`flip_alpha` (0 = pure PIC, particles take the interpolated grid
-velocity; 1 = pure FLIP, particles keep their velocity plus the
+PIC weights, applies the grid forces, **projects the face velocities
+to discrete divergence-free form (on by default)**, blends the particle
+update by `flip_alpha` (0 = pure PIC, particles take the interpolated
+grid velocity; 1 = pure FLIP, particles keep their velocity plus the
 interpolated grid-velocity change), then advects particles by RK2
 midpoint through the new grid velocity, with a rectangular wall clamp.
-Grid forces are gravity plus explicit viscosity diffusion only.
+Grid forces are gravity plus explicit viscosity diffusion only. The
+projection solves a scaled cell-centred pressure Poisson equation
+(5-point Laplacian, homogeneous Neumann conditions on all walls,
+CG on the cell pressures after removing the right-hand-side mean —
+the constant-pressure nullspace gauge) and corrects `u -= grad(phi)`;
+it drives the cell divergence to its spatial mean (zero for
+zero-net-boundary-flux fields such as uniform flow and the test
+vortices), with density `1` and `dt/rho` absorbed into `phi`.
 
-**No pressure projection (read this first).** There is deliberately no
-pressure Poisson solve in this slice: the grid velocity is not made
-divergence-free and incompressibility is not enforced. There is also no
-density/pressure equation of state, no surface tension, and no solid
-geometry beyond the rectangular domain walls; particles are
-equal-weight unit-mass tracers and density is not tracked. A documented
-consequence, recorded in the module's vortex fixture: at vigorous
-amplitudes pure FLIP **without** a projection amplifies divergent grid
-noise and blows up over a few hundred steps — the energy test therefore
-uses a deliberately gentle vortex, and a faithful FLIP/APIC solver needs
-the pressure projection this slice omits.
+**Defaults and the old pipeline.** `PicFlip2d::new` enables the
+projection; `with_projection(..., false)` (or
+`set_projection_enabled(false)`) reproduces the previous unprojected
+pipeline exactly. There is still no density/pressure equation of
+state, no surface tension, and no solid geometry beyond the rectangular
+domain walls; particles are equal-weight unit-mass tracers and density
+is not tracked. At vigorous amplitudes unprojected pure FLIP still
+amplifies divergent grid noise and blows up over a few hundred steps
+(measured retained energy ~`1e33` in the module's vigorous fixture)
+— that is the documented consequence of switching the projection off,
+not of the default path.
 
 Evidence (qualitative/functional, not a PDE verification case): uniform
-translation is exact for both pure PIC and pure FLIP; free fall under
-gravity reaches a mean `vy` within 15% of `-9.81` after 1 s; in the
-gentle vortex over 300 steps FLIP retains far more kinetic energy than
-PIC (retained fractions ~0.522 for FLIP vs ~0.0004 for PIC, asserted as
-FLIP > 1.5x PIC with both below their initial energies). E1 (EQ-22):
-the energy ordering and the fall/translation checks only, never an
-incompressible-flow accuracy claim.
+translation is exact for both pure PIC and pure FLIP (divergence `< 1e-12`
+before and after projection); a strongly divergent sinusoidal face
+field drops in divergence L2 from ~44 to ~`4e-13` in one projected step
+(asserted as a >100x reduction); free fall under gravity reaches a mean
+`vy` within 15% of `-9.81` after 1 s; in the gentle vortex over 300
+steps FLIP retains far more kinetic energy than PIC (asserted as
+FLIP > 1.5x PIC with both below their initial energies; earlier
+unprojected measurement ~0.522 vs ~0.0004), and at five times that
+amplitude the projected vigorous FLIP run stays bounded (measured
+retained fraction ~0.175 of initial energy over 300 steps, asserted
+below 5x initial). E1 (EQ-22): the energy ordering, the
+fall/translation checks, and divergence reduction on the tested fields
+only, never a general incompressible-flow accuracy claim.
 
 ## Algebraic multigrid (smoothed aggregation, SPD)
 
@@ -435,7 +550,10 @@ Module: [`amg.rs`](../crates/physis-discir/src/amg.rs) (on the CSR
 storage of EQ-14)  
 API: `build_hierarchy(a, max_levels, min_coarse_size)`, `AmgHierarchy`
 (`levels`, `sizes()`), `vcycle`, `solve_amg(a, b, tol, max_cycles)`,
-`jacobi_sweep` (standalone smoother), `AmgResult`.
+`jacobi_sweep` (standalone smoother), `AmgResult`; robustness builders
+and Krylov solvers: `poisson2d_aniso(n, epsilon)`,
+`convection_diffusion_2d(n, eps_diffusion, velocity)`, `gmres_solve`,
+`solve_amg_preconditioned_gmres`.
 
 Formulation: smoothed-aggregation AMG for SPD systems. Strong
 connections use threshold `theta = 0.25` (off-diagonal at least a
@@ -458,11 +576,18 @@ remains the public standalone damped-Jacobi smoother and is exercised
 directly (it reduces the residual as a smoother); it is just not what
 the V-cycle uses.
 
-Limits: SPD square CSR systems only (the caller owns the SPD
-obligation, as for PCG); the dense coarsest solve suits the small
-coarsest levels the stopping rules produce. No non-symmetric, indefinite
-or anisotropic-robustness claim is made, and there is no `.phys`
-multigrid selection — `solve_amg` is a library solver.
+Limits: the V-cycle `solve_amg` path remains for SPD square CSR systems
+(the caller owns the SPD obligation, as for PCG); the dense coarsest
+solve suits the small coarsest levels the stopping rules produce.
+Anisotropic and nonsymmetric robustness is now exercised at library
+level through the builders/solvers above (see Evidence): anisotropic
+Poisson semicoarsens along the strong direction, restarted GMRES
+(modified Gram-Schmidt Arnoldi, Givens rotations) handles the
+nonsymmetric convection-diffusion operator, and one fixed V-cycle as a
+right preconditioner (fixed smoothing counts make it a fixed linear
+operator, so no flexible outer iteration is needed) accelerates it.
+No indefinite-system claim is made, and there is no `.phys` multigrid
+selection — these are library solvers.
 
 Evidence: the 1D Poisson hierarchy decreases strictly and a V-cycle
 contracts the residual geometrically (measured mean factor ~0.237 per
@@ -470,7 +595,17 @@ cycle on `poisson1d(64)`; the test asserts < 0.35 over 8 cycles with
 every cycle < 0.5) and recovers the sine mode to `1e-8`; on 2D
 `poisson2d(16)` AMG reaches relative tolerance `1e-9` in 8 cycles
 where unpreconditioned CG needs 53 iterations (the test asserts at
-most a third as many AMG cycles as CG iterations). Bounded E2 (EQ-23).
+most a third as many AMG cycles as CG iterations). Robustness:
+anisotropic `poisson2d_aniso(16, eps=0.01)` is **faster** than the
+isotropic case — measured 7 cycles at mean V-cycle factor 0.032 to
+`1e-10` (vs 10 cycles / 0.085 at `eps=1`), because the relative strength
+test rejects the weak y-couplings and aggregation semicoarsens along
+x; on the nonsymmetric upwind convection-diffusion operator
+(`convection_diffusion_2d(16, 0.05, [1.0, 0.3])`, tol `1e-9`) plain
+restarted GMRES(30) takes 75 iterations where AMG-preconditioned
+GMRES(30) takes 6 (asserted at most a third, bounds with ~2x margin),
+and likewise on anisotropic Poisson at tol `1e-10` (105 plain vs 6
+preconditioned). Bounded E2 (EQ-23).
 
 ## Homogenisation, POD and model selection (pointers)
 
@@ -516,6 +651,7 @@ cargo test --locked -p physis-equations --lib dae -- --nocapture
 cargo test --locked -p physis-equations --test classification -- --nocapture
 cargo test --locked -p physis-equations --lib tensor -- --nocapture
 cargo test --locked -p physis-equations --lib fem -- --nocapture
+cargo test --locked -p physis-runtime --test session_loop -- --nocapture
 cargo test --locked -p physis-discir --lib integrators -- --nocapture
 cargo test --locked -p physis-discir --lib sparse -- --nocapture
 cargo test --locked -p physis-discir --lib dg -- --nocapture

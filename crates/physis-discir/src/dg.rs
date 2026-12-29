@@ -1,39 +1,72 @@
-//! One-dimensional discontinuous Galerkin method for linear advection.
+//! One-dimensional discontinuous Galerkin method for linear
+//! advection-diffusion.
 //!
-//! The equation is `u_t + a * u_x = 0` with a positive wave speed `a` on a
-//! periodic domain `[0, L]`. The domain is split into uniform elements of
-//! width `h = L / n_elements`. On every element the solution is represented
-//! nodally on the `Legendre-Gauss-Lobatto` (`LGL`) points (endpoints plus
-//! the interior roots of the derivative of the Legendre polynomial of the
-//! element degree). Degrees `1` through `4` are supported; the `LGL` nodes
-//! and weights are computed numerically (Newton iteration on Legendre
-//! polynomials) rather than tabulated.
+//! The equation is `u_t + a * u_x = nu * u_xx` on a periodic domain
+//! `[0, L]`, with wave speed `a >= 0` and diffusivity `nu >= 0`. The
+//! diffusivity defaults to `0` at construction (pure advection,
+//! `u_t + a * u_x = 0`) and is enabled with [`Dg1d::with_diffusivity`];
+//! when `nu == 0` the diffusion terms are skipped entirely, so the
+//! advection-only path is unchanged bit-for-bit. A zero wave speed is
+//! allowed for pure diffusion: construct with speed `0` and then apply
+//! `with_diffusivity(nu)` with `nu > 0`. The domain is split into
+//! uniform elements of width `h = L / n_elements`. On every element the
+//! solution is represented nodally on the `Legendre-Gauss-Lobatto`
+//! (`LGL`) points (endpoints plus the interior roots of the derivative
+//! of the Legendre polynomial of the element degree). Degrees `1`
+//! through `4` are supported; the `LGL` nodes and weights are computed
+//! numerically (Newton iteration on Legendre polynomials) rather than
+//! tabulated.
 //!
 //! Time integration uses the classical explicit `RK4` method. The step
-//! size follows a `CFL` restriction with the element degree squared in the
-//! denominator,
+//! size combines an advective restriction (element degree squared in
+//! the denominator) with a diffusive restriction,
 //!
 //! ```text
-//! dt = CFL * h / (a * degree^2),   CFL = 0.1.
+//! dt_adv  = CFL * h / (a * degree^2)          (a > 0)
+//! dt_diff = CFL * h^2 / (nu * (degree+1)^4)   (nu > 0)
+//! dt      = min(dt_adv, dt_diff),   CFL = 0.1.
 //! ```
+//!
+//! See [`Dg1d::stable_dt`] for the combined restriction.
 //!
 //! The semi-discrete scheme is the nodal weak form with a diagonal
 //! (lumped) mass matrix from `LGL` quadrature and an upwind numerical flux
-//! `a * u_upwind` at every interface; periodicity wraps the flux at the
-//! domain ends. For degree `p` and a smooth solution the `L2` error is
-//! `O(h^(p+1))` (with `RK4` contributing an `O(dt^4)` term).
+//! `a * u_upwind` at every interface for advection; periodicity wraps the
+//! fluxes at the domain ends. Diffusion uses the symmetric interior
+//! penalty Galerkin (SIPG) form: a volume term
+//! `nu * integral(grad phi_i . grad u)` and, at every interface, the
+//! symmetrized average-flux terms together with a penalty term
+//! `- tau * jump` (with the sign/orientation conventions documented on
+//! the right-hand-side routine), where the penalty coefficient is
+//! `tau = nu * sigma * degree^2 / h` with the documented constant
+//! `DIFFUSION_PENALTY_SIGMA` (= 10) for `sigma`. Because the `LGL` nodes
+//! include the element endpoints, interface traces are the nodal
+//! endpoint values and interface gradients use the endpoint rows of
+//! the differentiation matrix. For degree `p` and a smooth solution
+//! the advection `L2` error is `O(h^(p+1))` (with `RK4` contributing
+//! an `O(dt^4)` term); the SIPG diffusion discretization is likewise
+//! consistent of high order for smooth solutions.
 
 use std::f64::consts::PI;
 use std::fmt;
 
 /// CFL number used for the explicit time step,
-/// `dt = CFL * h / (speed * degree^2)`.
+/// `dt = CFL * h / (speed * degree^2)` (and, with diffusion,
+/// `CFL * h^2 / (nu * (degree+1)^4)`; see [`Dg1d::stable_dt`]).
 pub const CFL: f64 = 0.1;
+
+/// Penalty strength `sigma` in the SIPG diffusion penalty
+/// `tau = nu * sigma * degree^2 / h_e` at an interface. The value
+/// `10` is the documented constant used here; it must be large
+/// enough for the SIPG form to be coercive for the supported
+/// degrees `1..=4`.
+pub const DIFFUSION_PENALTY_SIGMA: f64 = 10.0;
 
 /// Error returned by [`Dg1d`] construction and helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DgError {
-    /// An input (element count, degree, domain length or wave speed) is
+    /// An input (element count, degree, domain length, wave speed or
+    /// diffusivity) is
     /// outside the supported range; the payload describes the problem.
     InvalidInput(String),
 }
@@ -143,7 +176,10 @@ fn differentiation_matrix(nodes: &[f64]) -> Vec<f64> {
 }
 
 /// One-dimensional discontinuous Galerkin solver for
-/// `u_t + a * u_x = 0` with `a > 0` on the periodic domain `[0, L]`.
+/// `u_t + a * u_x = nu * u_xx` with `a >= 0` and diffusivity `nu >= 0`
+/// (default `nu = 0`: pure advection) on the periodic domain `[0, L]`.
+/// Set `nu` with [`Dg1d::with_diffusivity`]; speed `0` with `nu > 0`
+/// is pure diffusion.
 ///
 /// The solution is stored element-major: `solution()[e * nodes + i]` is
 /// the value at node `i` of element `e`, where `nodes = degree + 1`.
@@ -153,6 +189,7 @@ pub struct Dg1d {
     degree: usize,
     length: f64,
     speed: f64,
+    nu: f64,
     h: f64,
     dt: f64,
     time: f64,
@@ -164,11 +201,23 @@ pub struct Dg1d {
 
 impl Dg1d {
     /// Create a solver with `n_elements` uniform elements on `[0, length]`,
-    /// polynomial `degree` in `1..=4`, and positive wave `speed` (the `a`
-    /// in `u_t + a * u_x = 0`).
+    /// polynomial `degree` in `1..=4`, and nonnegative wave `speed` (the
+    /// `a` in `u_t + a * u_x = nu * u_xx`). The diffusivity starts at
+    /// `nu = 0` (pure advection); call [`Dg1d::with_diffusivity`] to add
+    /// diffusion.
+    ///
+    /// Speed `0` is allowed (relaxed from the earlier advection-only
+    /// validation, which required a positive speed) for the
+    /// pure-diffusion path: construct with speed `0` and then apply
+    /// `with_diffusivity(nu)` with `nu > 0`. Without diffusion a
+    /// speed-`0` solver is stationary and its time step is infinite
+    /// (see [`Dg1d::stable_dt`]). Negative or non-finite speeds are
+    /// rejected.
     ///
     /// The solution starts at zero; call [`Dg1d::set_initial`] next. The
-    /// time step is `dt = CFL * h / (speed * degree^2)`.
+    /// (advective) time step is `dt = CFL * h / (speed * degree^2)`;
+    /// `with_diffusivity` replaces it by the combined restriction
+    /// [`Dg1d::stable_dt`]`(CFL)`.
     pub fn new(n_elements: usize, degree: usize, length: f64, speed: f64) -> Result<Self, DgError> {
         if n_elements == 0 {
             return Err(DgError::InvalidInput(
@@ -185,22 +234,27 @@ impl Dg1d {
                 "domain length must be positive and finite, got {length}"
             )));
         }
-        if !speed.is_finite() || speed <= 0.0 {
+        if !speed.is_finite() || speed < 0.0 {
             return Err(DgError::InvalidInput(format!(
-                "wave speed must be positive and finite, got {speed}"
+                "wave speed must be nonnegative and finite, got {speed}; use speed 0 only with with_diffusivity(nu > 0) for pure diffusion"
             )));
         }
         let (nodes_ref, weights_ref) = lgl_nodes_weights(degree);
         let diff_matrix = differentiation_matrix(&nodes_ref);
         let h = length / n_elements as f64;
         let degree_f = degree as f64;
-        let dt = CFL * h / (speed * degree_f * degree_f);
+        let dt = if speed > 0.0 {
+            CFL * h / (speed * degree_f * degree_f)
+        } else {
+            f64::INFINITY
+        };
         let n_nodes = nodes_ref.len();
         Ok(Self {
             n_elements,
             degree,
             length,
             speed,
+            nu: 0.0,
             h,
             dt,
             time: 0.0,
@@ -246,6 +300,71 @@ impl Dg1d {
         self.speed
     }
 
+    /// Diffusivity `nu` in `u_t + a * u_x = nu * u_xx` (0 by default:
+    /// pure advection).
+    pub fn nu(&self) -> f64 {
+        self.nu
+    }
+
+    /// Diffusivity `nu` (alias for [`Dg1d::nu`]).
+    pub fn diffusivity(&self) -> f64 {
+        self.nu
+    }
+
+    /// Builder: set the diffusivity `nu` (`nu >= 0`, finite) and
+    /// return the solver, with its time step updated to the combined
+    /// restriction [`Dg1d::stable_dt`]`(CFL)`.
+    ///
+    /// With `nu = 0` this returns an unchanged advection-only solver
+    /// (same time step, same right-hand side). With a solver
+    /// constructed at speed `0` and `nu > 0` the equation is pure
+    /// diffusion `u_t = nu * u_xx`, discretized with SIPG (see the
+    /// module documentation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DgError::InvalidInput`] if `nu` is negative or
+    /// non-finite.
+    pub fn with_diffusivity(mut self, nu: f64) -> Result<Self, DgError> {
+        if !nu.is_finite() || nu < 0.0 {
+            return Err(DgError::InvalidInput(format!(
+                "diffusivity nu must be finite and nonnegative, got {nu}"
+            )));
+        }
+        self.nu = nu;
+        self.dt = self.stable_dt(CFL);
+        Ok(self)
+    }
+
+    /// Combined explicit `RK4` step-size restriction for the given
+    /// `cfl` number: the minimum of the advective limit
+    /// `cfl * h / (a * degree^2)` (only when `a > 0`) and the diffusive
+    /// limit `cfl * h^2 / (nu * (degree+1)^4)` (only when `nu > 0`).
+    /// With `nu = 0` this is exactly the advective formula, so
+    /// `stable_dt(CFL) == dt()` for an advection-only solver.
+    ///
+    /// Returns `0.0` if `cfl` is not positive and finite. Returns
+    /// `f64::INFINITY` only for the stationary solver (speed `0` and
+    /// `nu = 0`), whose right-hand side is identically zero.
+    pub fn stable_dt(&self, cfl: f64) -> f64 {
+        if !cfl.is_finite() || cfl <= 0.0 {
+            return 0.0;
+        }
+        let degree_f = self.degree as f64;
+        let advective = if self.speed > 0.0 {
+            cfl * self.h / (self.speed * degree_f * degree_f)
+        } else {
+            f64::INFINITY
+        };
+        if self.nu <= 0.0 {
+            return advective;
+        }
+        let p_plus_one = degree_f + 1.0;
+        let diffusive =
+            cfl * self.h * self.h / (self.nu * p_plus_one * p_plus_one * p_plus_one * p_plus_one);
+        advective.min(diffusive)
+    }
+
     /// Element width `h = L / n_elements`.
     pub fn element_width(&self) -> f64 {
         self.h
@@ -256,7 +375,12 @@ impl Dg1d {
         self.h
     }
 
-    /// Fixed `RK4` time step, `CFL * h / (speed * degree^2)`.
+    /// Fixed `RK4` time step. For pure advection this is
+    /// `CFL * h / (speed * degree^2)`; after
+    /// [`Dg1d::with_diffusivity`] it is [`Dg1d::stable_dt`]`(CFL)`,
+    /// the minimum of the advective and diffusive restrictions.
+    /// It is infinite only for the stationary speed-`0`, `nu = 0`
+    /// solver.
     pub fn dt(&self) -> f64 {
         self.dt
     }
@@ -399,24 +523,89 @@ impl Dg1d {
 
     /// Semi-discrete right-hand side `du/dt` for a nodal state.
     ///
-    /// Weak form on element `e` with test function `l_i`, lumped mass
-    /// `W_i = (h / 2) w_i`, and upwind fluxes (speed is positive, so the
-    /// flux at the right interface is the element's own right trace and
-    /// at the left interface the left neighbour's right trace, wrapping
-    /// periodically):
+    /// Advection weak form on element `e` with test function `l_i`,
+    /// lumped mass `W_i = (h / 2) w_i`, and upwind fluxes (for
+    /// `a > 0` the flux at the right interface is the element's own
+    /// right trace and at the left interface the left neighbour's
+    /// right trace, wrapping periodically; for `a = 0` the whole
+    /// advective contribution is multiplied by `a` and vanishes):
     ///
     /// ```text
-    /// du_{e,i}/dt = (a / W_i) * (sum_k w_k D[k][i] u_{e,k}
+    /// du_{e,i}/dt|_adv = (a / W_i) * (sum_k w_k D[k][i] u_{e,k}
     ///                            + delta_{i,0}   * u_{e-1,p}
     ///                            - delta_{i,p}   * u_{e,p})
     /// ```
+    ///
+    /// Diffusion (only when `nu > 0`) adds the SIPG contribution
+    /// `-A(u, l_i) / W_i`, where `A` is the SIPG bilinear form for
+    /// `-nu * u_xx`: the volume term `nu * integral_e (l_i)_x u_x dx`
+    /// (evaluated with the `LGL` quadrature and the differentiation
+    /// matrix `D`, scaled by the physical factor `2 / h`) plus, at
+    /// each interface of element `e`, the symmetrized average-flux
+    /// and penalty terms. With traces taken from the nodal endpoint
+    /// values, jump `[u] = u^- - u^+` oriented left-minus-right,
+    /// physical average gradient `{u_x}` at the interface, and
+    /// penalty `tau = nu * DIFFUSION_PENALTY_SIGMA * degree^2 / h`,
+    /// the two faces of element `e` contribute (before dividing by
+    /// `W_i`):
+    ///
+    /// ```text
+    /// right face:  nu * {u_x}_R * delta_{i,p}
+    ///              + nu * (1/h) * D[p][i] * [u]_R
+    ///              - tau * [u]_R * delta_{i,p}
+    /// left face:   -nu * {u_x}_L * delta_{i,0}
+    ///              + nu * (1/h) * D[0][i] * [u]_L
+    ///              + tau * [u]_L * delta_{i,0}
+    /// ```
+    ///
+    /// where `(1/h) * D[p][i]` (resp. `D[0][i]`) is the averaged
+    /// physical gradient `{(l_i)_x}` at the face (only this element's
+    /// side contributes, halving the physical factor `2 / h`). When
+    /// `nu == 0` every diffusion term is skipped, so the result is
+    /// exactly the advection-only right-hand side.
     fn rhs(&self, state: &[f64]) -> Vec<f64> {
         let n = self.nodes_per_element();
         let mut out = vec![0.0; state.len()];
+        let has_diffusion = self.nu > 0.0;
+        // Reference-element gradients `(D u)_m` on every element;
+        // only needed for the diffusion volume/interface terms.
+        let mut grad_ref: Vec<f64> = Vec::new();
+        if has_diffusion {
+            grad_ref = vec![0.0; state.len()];
+            for e in 0..self.n_elements {
+                for m in 0..n {
+                    let mut sum = 0.0;
+                    for k in 0..n {
+                        sum += self.diff_matrix[m * n + k] * state[e * n + k];
+                    }
+                    grad_ref[e * n + m] = sum;
+                }
+            }
+        }
+        let degree_f = self.degree as f64;
+        let tau = if has_diffusion {
+            self.nu * DIFFUSION_PENALTY_SIGMA * degree_f * degree_f / self.h
+        } else {
+            0.0
+        };
         for e in 0..self.n_elements {
             let elem = &state[e * n..(e + 1) * n];
             let prev = if e == 0 { self.n_elements - 1 } else { e - 1 };
             let left_upwind = state[prev * n + (n - 1)];
+            // SIPG interface data for this element (diffusion only):
+            // jumps (left minus right trace) and physical average
+            // gradients `(ref_grad^- + ref_grad^+) / h` at both faces.
+            let (jump_right, jump_left, avg_grad_right, avg_grad_left) = if has_diffusion {
+                let next = if e + 1 == self.n_elements { 0 } else { e + 1 };
+                (
+                    elem[n - 1] - state[next * n],
+                    state[prev * n + (n - 1)] - elem[0],
+                    (grad_ref[e * n + (n - 1)] + grad_ref[next * n]) / self.h,
+                    (grad_ref[prev * n + (n - 1)] + grad_ref[e * n]) / self.h,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
             for i in 0..n {
                 let mut volume = 0.0;
                 for (k, (&w_k, &u_k)) in self.weights_ref.iter().zip(elem.iter()).enumerate() {
@@ -430,7 +619,32 @@ impl Dg1d {
                     bracket -= elem[n - 1];
                 }
                 let phys_weight = 0.5 * self.h * self.weights_ref[i];
-                out[e * n + i] = self.speed / phys_weight * bracket;
+                let mut value = self.speed / phys_weight * bracket;
+                if has_diffusion {
+                    // Volume stiffness integral `(l_i)_x . u_x` over
+                    // the element, by LGL quadrature: the physical
+                    // factor `2 / h` times `sum_m w_m D[m][i] (D u)_m`.
+                    let mut stiffness = 0.0;
+                    for m in 0..n {
+                        stiffness +=
+                            self.weights_ref[m] * self.diff_matrix[m * n + i] * grad_ref[e * n + m];
+                    }
+                    let volume_integral = (2.0 / self.h) * stiffness;
+                    let mut diffusion = -self.nu * volume_integral;
+                    // Symmetrization: average test gradient times jump.
+                    diffusion +=
+                        self.nu * (1.0 / self.h) * self.diff_matrix[(n - 1) * n + i] * jump_right;
+                    diffusion += self.nu * (1.0 / self.h) * self.diff_matrix[i] * jump_left;
+                    // Average flux and penalty at the (endpoint) traces.
+                    if i == n - 1 {
+                        diffusion += self.nu * avg_grad_right - tau * jump_right;
+                    }
+                    if i == 0 {
+                        diffusion += -self.nu * avg_grad_left + tau * jump_left;
+                    }
+                    value += diffusion / phys_weight;
+                }
+                out[e * n + i] = value;
             }
         }
         out
@@ -438,6 +652,14 @@ impl Dg1d {
 
     /// Advance by one classical `RK4` step of size `dt`.
     fn step_dt(&mut self, dt: f64) {
+        if !dt.is_finite() {
+            // Stationary solver (speed 0 and nu = 0): the right-hand
+            // side is identically zero and `step()` uses
+            // `dt = INFINITY`; advancing is a no-op in the state.
+            // (`run_until` with a finite target uses a finite
+            // shortened step and still advances the time.)
+            return;
+        }
         fn combine(base: &[f64], deriv: &[f64], scale: f64) -> Vec<f64> {
             base.iter()
                 .zip(deriv.iter())
@@ -457,7 +679,9 @@ impl Dg1d {
         self.time += dt;
     }
 
-    /// Advance one fixed `RK4` step of size [`Dg1d::dt`].
+    /// Advance one fixed `RK4` step of size [`Dg1d::dt`]. For the
+    /// stationary speed-`0`, `nu = 0` solver (`dt` infinite) this is
+    /// a no-op.
     pub fn step(&mut self) {
         self.step_dt(self.dt);
     }
@@ -499,6 +723,28 @@ mod tests {
     /// Sine wave of period `1` on `[0, 1]`.
     fn sine(x: f64) -> f64 {
         (TAU * x).sin()
+    }
+
+    /// `L2` norm of the numerical solution (its `l2_error` against 0).
+    fn l2_norm(solver: &Dg1d) -> f64 {
+        solver.l2_error(|_| 0.0)
+    }
+
+    /// Pure-diffusion (`speed = 0`) solver for the sine mode on
+    /// `[0, 1]`, run to `t` for this `nu`; returns solver and the
+    /// `L2` error against the analytic decaying sine
+    /// `exp(-nu * (2 pi)^2 * t) * sin(2 pi x)`.
+    fn pure_diffusion_sine(n_elements: usize, degree: usize, nu: f64, t: f64) -> (Dg1d, f64) {
+        let k = TAU;
+        let mut solver = Dg1d::new(n_elements, degree, 1.0, 0.0)
+            .expect("speed 0 with diffusion is valid")
+            .with_diffusivity(nu)
+            .expect("positive diffusivity is valid");
+        solver.set_initial(sine);
+        solver.run_until(t);
+        let decay = (-nu * k * k * t).exp();
+        let error = solver.l2_error(|x| decay * (k * x).sin());
+        (solver, error)
     }
 
     /// Advect the sine wave on `[0, 1]` at speed `1` for exactly one
@@ -571,10 +817,10 @@ mod tests {
             Dg1d::new(8, 2, f64::NAN, 1.0),
             Err(DgError::InvalidInput(_))
         ));
-        assert!(matches!(
-            Dg1d::new(8, 2, 1.0, 0.0),
-            Err(DgError::InvalidInput(_))
-        ));
+        // Speed 0 became legal with diffusion (relaxed validation):
+        // it is the pure-diffusion path via `with_diffusivity(nu > 0)`.
+        // Negative speed is still rejected below.
+        assert!(Dg1d::new(8, 2, 1.0, 0.0).is_ok());
         assert!(matches!(
             Dg1d::new(8, 2, 1.0, -2.0),
             Err(DgError::InvalidInput(_))
@@ -686,5 +932,146 @@ mod tests {
         assert!((solver.time() - solver.dt()).abs() < 1e-15);
         solver.run_until(0.01);
         assert!((solver.time() - 0.01).abs() < 1e-12);
+    }
+
+    #[test]
+    fn diffusion_builder_validation_and_stable_dt() {
+        let adv = Dg1d::new(16, 2, 1.0, 1.0).expect("valid solver");
+        assert!((adv.nu()).abs() < 1e-18);
+        assert!((adv.diffusivity()).abs() < 1e-18);
+        assert!((adv.stable_dt(CFL) - adv.dt()).abs() < 1e-18);
+        for bad in [-0.1, f64::NAN, f64::INFINITY] {
+            let result = Dg1d::new(16, 2, 1.0, 1.0)
+                .expect("valid solver")
+                .with_diffusivity(bad);
+            assert!(
+                matches!(result, Err(DgError::InvalidInput(_))),
+                "nu {bad} must be rejected"
+            );
+        }
+        let diff = Dg1d::new(16, 2, 1.0, 0.0)
+            .expect("speed 0 is the pure-diffusion path")
+            .with_diffusivity(0.1)
+            .expect("positive diffusivity is valid");
+        assert!((diff.nu() - 0.1).abs() < 1e-18);
+        assert!((diff.diffusivity() - 0.1).abs() < 1e-18);
+        // Diffusive limit CFL * h^2 / (nu * (p+1)^4), p = 2: (p+1)^4 = 81.
+        let h = diff.element_width();
+        let expected = CFL * h * h / (0.1 * 81.0);
+        let stable = diff.stable_dt(CFL);
+        println!("diffusive stable_dt = {stable:.6e}, expected {expected:.6e}");
+        assert!((stable - expected).abs() / expected < 1e-14);
+        assert!(stable < adv.stable_dt(CFL));
+        assert!((diff.dt() - stable).abs() < 1e-18);
+        assert!((diff.stable_dt(0.0)).abs() < 1e-18);
+        assert!((diff.stable_dt(-1.0)).abs() < 1e-18);
+        assert!((diff.stable_dt(f64::NAN)).abs() < 1e-18);
+    }
+
+    #[test]
+    fn zero_diffusivity_matches_advective_only_exactly() {
+        let mut plain = Dg1d::new(16, 2, 1.0, 1.0).expect("valid solver");
+        plain.set_initial(sine);
+        let mut zero_nu = Dg1d::new(16, 2, 1.0, 1.0)
+            .expect("valid solver")
+            .with_diffusivity(0.0)
+            .expect("zero diffusivity is valid");
+        zero_nu.set_initial(sine);
+        plain.run(120);
+        zero_nu.run(120);
+        assert_eq!(plain.solution(), zero_nu.solution());
+        assert!((plain.time() - zero_nu.time()).abs() < 1e-18);
+        assert!((plain.dt() - zero_nu.dt()).abs() < 1e-18);
+    }
+
+    #[test]
+    fn pure_diffusion_sine_decay_matches_analytic() {
+        let nu = 0.1;
+        let t_end = 1.0;
+        let (solver, error) = pure_diffusion_sine(16, 2, nu, t_end);
+        let decay = (-nu * TAU * TAU * t_end).exp();
+        let expected_norm = decay / 2.0f64.sqrt();
+        let norm = l2_norm(&solver);
+        let relative = (norm - expected_norm).abs() / expected_norm;
+        println!(
+            "pure diffusion p2 ne16 t=1: norm = {norm:.6e}, analytic = {expected_norm:.6e}, relative amplitude error = {relative:.3e}, L2 error = {error:.6e}"
+        );
+        assert!((solver.time() - t_end).abs() < 1e-9);
+        assert!(relative < 0.02, "relative amplitude error {relative}");
+        assert!(error < 1e-4, "L2 error {error} not below 1e-4");
+    }
+
+    #[test]
+    fn pure_diffusion_converges_under_refinement() {
+        let (_, err8) = pure_diffusion_sine(8, 2, 0.1, 1.0);
+        let (_, err16) = pure_diffusion_sine(16, 2, 0.1, 1.0);
+        let ratio = err8 / err16;
+        println!(
+            "pure diffusion t=1: ne8 error = {err8:.6e}, ne16 error = {err16:.6e}, ratio = {ratio:.3}"
+        );
+        assert!(err8 > err16, "err8 {err8} vs err16 {err16}");
+        assert!(ratio > 2.5, "ratio {ratio} not above 2.5");
+    }
+
+    #[test]
+    fn advection_diffusion_traveling_decaying_wave() {
+        let (nu, a, t_end) = (0.1, 1.0, 0.5);
+        let mut solver = Dg1d::new(32, 2, 1.0, a)
+            .expect("valid solver")
+            .with_diffusivity(nu)
+            .expect("positive diffusivity is valid");
+        solver.set_initial(sine);
+        solver.run_until(t_end);
+        let decay = (-nu * TAU * TAU * t_end).exp();
+        let error = solver.l2_error(|x| decay * (TAU * (x - a * t_end)).sin());
+        println!("advection-diffusion p2 ne32 t=0.5: L2 error = {error:.6e}");
+        assert!((solver.time() - t_end).abs() < 1e-9);
+        assert!(error < 1e-3, "L2 error {error} not below 1e-3");
+    }
+
+    #[test]
+    fn pure_diffusion_energy_is_nonincreasing() {
+        let mut solver = Dg1d::new(16, 2, 1.0, 0.0)
+            .expect("speed 0 is the pure-diffusion path")
+            .with_diffusivity(0.1)
+            .expect("positive diffusivity is valid");
+        solver.set_initial(|x| 2.0 + sine(x));
+        let integral_before = solver.total_integral();
+        let mut previous = l2_norm(&solver);
+        for step in 0..1000 {
+            solver.step();
+            let norm = l2_norm(&solver);
+            assert!(
+                norm <= previous * (1.0 + 1e-12),
+                "L2 norm increased at step {step}: {previous} -> {norm}"
+            );
+            previous = norm;
+        }
+        let integral_after = solver.total_integral();
+        let drift = (integral_after - integral_before).abs() / integral_before.abs();
+        println!(
+            "pure diffusion energy after 1000 steps: norm = {previous:.6e}, integral relative drift = {drift:.3e}"
+        );
+        assert!(drift < 1e-10, "integral relative drift {drift}");
+    }
+
+    #[test]
+    fn constant_state_preserved_with_diffusion() {
+        let mut solver = Dg1d::new(8, 3, 1.0, 0.0)
+            .expect("speed 0 is the pure-diffusion path")
+            .with_diffusivity(0.1)
+            .expect("positive diffusivity is valid");
+        solver.set_initial(|_| 3.25);
+        solver.run(200);
+        let max_deviation = solver
+            .solution()
+            .iter()
+            .map(|&u| (u - 3.25).abs())
+            .fold(0.0_f64, f64::max);
+        println!(
+            "constant state with diffusion max deviation after 200 steps = {max_deviation:.3e}"
+        );
+        assert!(max_deviation < 1e-12, "deviation {max_deviation}");
+        assert!((solver.total_integral() - 3.25).abs() < 1e-12);
     }
 }

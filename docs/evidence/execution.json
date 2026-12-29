@@ -182,6 +182,20 @@
       "limitations": "Requires an external ffmpeg on PATH; no compile-time or link-time ffmpeg dependency. Unavailable or failed encodes error without creating a fake output; video quality/playback not assessed. Process-level E1 only.",
       "owner": "H - Python, APIs and scientific data",
       "next_work": "General GUI-layer polish for video workflows."
+    },
+    {
+      "id": "EX-13",
+      "area": "Session-driven equation execution",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): eligible CPU equation programs execute through physis_runtime::Session (one internal equations step per committed session step, replica compensated clock synced after each commit) bitwise identical to a direct uninterrupted physis_equations::run — same step count, simulated time, max Courant and bitwise-equal final field values — on the fixed-step oscillator, a stability-limited heat_3d run, stiff auto-IMEX exchange and a global-Newton program, each with the session checkpoint attached (solver_id physis-equations, step/time/fields matching, rng_state 0); a 3-step split leg checkpointed from the session and resumed through the same driver matches the uninterrupted run to <1e-12 drift (session_loop)",
+      "formulation_doc": "docs/runtime.md",
+      "tests": [
+        "crates/physis-runtime/tests/session_loop.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-runtime --test session_loop",
+      "limitations": "Eligibility bounds only: programs with time-dependent terms, Auto selection with non-constant self-diffusion scale/coefficient, pointwise DAE laws (dae_pointwise non-empty), or any non-None tensor classification keep the direct single-call path (bitwise identical outcome, no session checkpoint attached); ineligible case asserted. Bitwise equivalence is claimed only for the eligible programs and paths tested.",
+      "owner": "D - Runtime and multiphysics coupling",
+      "next_work": "Widen eligibility (time-dependent terms via replica predictor handling; pointwise DAE re-projection); parallel/implicit session drivers."
     }
   ]
 }
