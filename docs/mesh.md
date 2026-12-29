@@ -1,10 +1,13 @@
-# Meshes: types, import, quality, repair, SDF meshing and refinement
+# Meshes: types, import, quality, repair, SDF meshing, refinement, cut cells and remeshing
 
 The `physis-mesh` crate is the shared mesh vocabulary for Physis: plain
 node/element index buffers, quality diagnostics, a small repair pass,
-file readers for OBJ/STL/Gmsh/STEP-points, signed-distance-field (SDF)
-constructive geometry with marching-tetrahedra surface extraction, and
-uniform tetrahedral/hexahedral refinement with before/after reports.
+file readers for OBJ/STL/Gmsh (2.2 and 4.1 ASCII)/STEP (points plus a
+brep-entity walker), signed-distance-field (SDF) constructive geometry
+with marching-tetrahedra surface extraction, uniform
+tetrahedral/hexahedral refinement with before/after reports, cut-cell
+volume fractions on structured grids, and Rivara longest-edge adaptive
+remeshing of tetrahedral meshes.
 It is dependency-free (standard library only) and works on in-memory
 text or bytes; callers own reading files from disk. The decision record
 is [ADR 0016](adr/0016-mesh-materials-crates.md).
@@ -47,8 +50,8 @@ box of the nodes, or `None` for an empty buffer.
 | --- | --- | --- | --- |
 | Wavefront OBJ | `io::read_obj` | `TriMesh` (surface) | `v` vertices and `f` faces only; face tokens may be plain or slash forms (`v`, `v/vt`, `v/vt/vn`, `v//vn`) and only the vertex part is used; polygons are fan-triangulated; indices are 1-based with negative relative indices understood; every other line (comments, `vt`, `vn`, groups, materials) is ignored. Extra vertex components (e.g. a homogeneous `w`) are ignored. |
 | STL | `io::read_stl` | `TriMesh` (surface) | ASCII and binary forms are auto-detected (binary: 80-byte header, little-endian `u32` triangle count at offset 80, 50 bytes per triangle; a size-matching binary file wins even if the header starts with `solid`). Vertices are welded by exact coordinate bits in both forms, so shared corners become shared nodes. Surface only — no volume is inferred. |
-| Gmsh 2.2 | `io::read_gmsh` | `TetMesh` (volume) | **Format 2.2 only, type-4 tetrahedra only.** Any other `$MeshFormat` version is `UnsupportedFormat`; element type 4 (4-node tetrahedron) is kept and type 15 (point) is ignored, and any other element type is `UnsupportedFormat`. Arbitrary node ids are remapped to 0-based positions in listed order and every element reference is validated. Gmsh 4.x (`.msh` v4) files are therefore rejected, not converted. |
-| STEP (ISO 10303-21 text) | `io::read_step_points` | `Vec<Point>` | **A `CARTESIAN_POINT` extractor only, not a STEP geometry kernel.** The coordinate triple following each `CARTESIAN_POINT` keyword is read in file order (integers, decimals and exponent forms); surfaces, solids, placements, units and every other entity are ignored. No brep evaluation, trimming or meshing is attempted. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
+| Gmsh 2.2 and 4.1 ASCII | `io::read_gmsh`, `io::read_gmsh41`, routed by `io::read_gmsh_any` | `TetMesh` (volume) | **Type-4 tetrahedra only.** 2.2 keeps type-4 elements and ignores type 15 (point); the 4.1 reader takes the entity-blocked Nodes/Elements sections, ASCII only (file type 0) — binary 4.1 (file type 1) is `UnsupportedFormat`. Any other version, a missing `$MeshFormat` section, or any non-4/15 element type is `UnsupportedFormat`. Arbitrary node ids are remapped to 0-based positions in listed order and every element reference is validated. |
+| STEP (ISO 10303-21 text) | `io::read_step_points` (all points); `io::read_step_brep_points` (brep walker) | `Vec<Point>`; `StepBrepPoints` | **Point collection only, not a STEP geometry kernel.** `read_step_points` reads every `CARTESIAN_POINT` coordinate triple in file order. `read_step_brep_points` walks MANIFOLD_SOLID_BREP entities and collects the `CARTESIAN_POINT`s reachable from them, listing entity types outside its known walker set. Neither evaluates surfaces, curves, placements or units, and no mesh is generated from STEP entities. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
 
 Crucially, OBJ and STL readers produce *surfaces*. Turning a surface
 into a volume mesh (closing it, tetrahedralising its interior) is not
@@ -237,6 +240,45 @@ precision on these fixtures and shrinks the longest edge by about
 40% per level on the single tet — it does not improve element *shape*
 beyond that, and repeated refinement of a poor tet keeps poor angles.
 
+## Cut-cell volume fractions
+
+`cutcell::cell_volume_fractions(sdf, min, cell_size, nx, ny, nz, subdiv)`
+estimates, for every cell of a regular axis-aligned grid, the fraction
+of the cell volume inside an SDF solid (negative field = inside). The
+estimate is midpoint quadrature: each cell is divided into
+`subdiv^3` equal subcells, the field is sampled once at every subcell
+centre, and the fraction is the share of centres inside. Subcells cut
+by the surface are misclassified by at most one subcell volume, so with
+the grid held fixed the absolute volume error decays as
+`O(area * cell_size / subdiv)` — `O(1 / subdiv)` — and a cell whose
+subcell centres all lie strictly on one side has an exact fraction of
+0 or 1. Measured check (test `sphere_volume_converges_with_subdiv`):
+a radius-0.5 sphere on a 6x6x6 grid of cell size 0.25 has total inside
+volume converging as `subdiv` goes 4 -> 8, with subdiv 8 within 0.6%
+of the analytic volume (test asserts `<= 3%` and strict improvement).
+Fractions are estimates for the structured grid they were sampled on;
+they are not a general immersed-boundary solver feature (boundary
+conditions, flux treatment and time integration on cut cells remain
+solver work).
+
+## Adaptive remeshing: Rivara longest-edge bisection
+
+`remesh::adapt_tets` adaptively refines a `TetMesh` by longest-edge
+bisection: each marked tetrahedron is bisected by its longest edge,
+the midpoint connected to the two opposite vertices. A midpoint on a
+shared edge would leave a hanging node in neighbours that keep the
+unsplit edge, so bisection propagates Rivara-style — every tetrahedron
+incident to the chosen edge is bisected by that same edge through a
+shared edge-keyed midpoint map, restoring conformity in one
+propagation step. Each step clears the pending flag of its target and
+of every tet it forces, so the loop terminates within `marked.len()`
+steps; a hard cap (`MAX_BISECTIONS`) guards pathological inputs and
+yields `RemeshError::NonConvergence`. Subtets are re-oriented to
+positive signed volume and degenerate subtets dropped. Scope: static
+adaptation of an existing tet mesh by marking — no error estimator, no
+coarsening, no moving-boundary remesh, and no smoothing; `repair`
+still handles weld/flip/remove (above).
+
 ## CLI: `physis mesh <file>`
 
 The CLI dispatches on the file extension (`.obj`, `.stl`, `.msh`,
@@ -266,16 +308,26 @@ presence).
 
 ## Relationship to `physis solid`
 
-The pre-existing `physis solid` command does **not** use `physis-mesh`.
-`crates/physis-cli/src/solid.rs` loads Gmsh 2.2 volumes with its own
-parser and OBJ/STL surfaces through `physis_sim::geometry::Mesh`, then
-fans a single closed star-shaped surface to its vertex mean, and refines
-with its own routine (shortest-diagonal octahedron split). That path is
-unchanged by this crate; `physis mesh` is an inspection command over
-`physis-mesh`, not a rerouting of `solid`. The two Gmsh parsers have
-different strictness (the `solid` parser additionally accepts
-point/edge/triangle boundary elements and requires the exact
-`2.2 0 8` format line); do not assume identical acceptance.
+The `physis solid` command now parses Gmsh volumes through this crate:
+`crates/physis-cli/src/solid.rs` calls `io::read_gmsh_any` (2.2 and
+4.1 ASCII). One documented strictness change came with that migration:
+the former in-file 2.2 parser tolerated line/triangle elements
+(types 1/2) as ignored boundaries; `read_gmsh_any` now rejects them as
+`UnsupportedFormat` naming the type.
+
+OBJ/STL surfaces in `solid` deliberately keep the legacy
+`physis_sim::geometry::Mesh` loaders instead of `io::read_obj` /
+`io::read_stl`: the star-shaped fan below depends on `Mesh` topology
+validation (finite vertices; degenerate, duplicate, non-manifold or
+inconsistently wound triangles; shell count) and on its reader
+semantics (weighted OBJ vertices divided by `w`, strictly convex
+planar polygon triangulation, signed-zero STL welding, strict ASCII
+facet structure). The `physis-mesh` `TriMesh` readers fan-triangulate
+without planarity checks, ignore OBJ weights and weld STL vertices by
+exact bits, so switching would change geometry and node counts that
+the solid tests pin. `physis mesh` remains an inspection command over
+`physis-mesh`; `solid`'s own refinement routine (shortest-diagonal
+octahedron split) is likewise unchanged.
 
 ## Errors: `MeshError` and `SdfError`
 
@@ -286,7 +338,7 @@ input lands in one of them — there is no best-effort fallback:
 | --- | --- |
 | `EmptyMesh` | No nodes or no elements (`validate`); no faces in an OBJ; no triangles in an STL; no surviving tetrahedra in a Gmsh file; empty point set for `bbox` |
 | `IndexOutOfBounds(i)` | An element or face index does not refer to a defined node (payload is the resolved 0-based index, or the magnitude for negative OBJ underflow); a Gmsh reference to an unlisted node id; zero in OBJ |
-| `UnsupportedFormat(s)` | Gmsh format version other than 2.2 (or no `$MeshFormat` section); a Gmsh element type other than 4 (kept) and 15 (ignored); STEP text with no `CARTESIAN_POINT` entities (message states full brep evaluation is unsupported) |
+| `UnsupportedFormat(s)` | Gmsh format version other than 2.2 / 4.1 ASCII (or no `$MeshFormat` section); binary Gmsh 4.1; a Gmsh element type other than 4 (kept) and 15 (ignored); STEP text with no `CARTESIAN_POINT` entities (message states full brep evaluation is unsupported) |
 | `InvalidInput(s)` | Structurally malformed input: bad numbers, truncated sections/files, duplicate Gmsh node ids, wrong coordinate counts, malformed `CARTESIAN_POINT` lists, truncated binary STL |
 
 `SdfError::InvalidParameter(s)` covers SDF validation and meshing:
@@ -308,10 +360,12 @@ responsibility — the crate explicitly does **not** provide:
   mesher, no advancing-front surface reconstruction, no sizing fields.
   You supply conforming tets/tris/hexes, or an SDF to extract a surface
   from; refinement only subdivides what already exists.
-- **Full STEP/CAD interchange.** STEP handling stops at
-  `CARTESIAN_POINT` extraction (see ADR 0016 on the deferred CAD-kernel
-  decision). No brep faces, solids, trimming curves or units are
-  evaluated, and no mesh is generated from STEP entities.
+- **Full STEP/CAD interchange.** STEP handling stops at point
+  collection: every `CARTESIAN_POINT`, plus the subset reachable from
+  `MANIFOLD_SOLID_BREP` entities via the brep walker (see ADR 0016 on
+  the deferred CAD-kernel decision). No brep faces, solids, trimming
+  curves or units are evaluated, and no mesh is generated from STEP
+  entities.
 - **Volume meshing of imported surfaces.** OBJ/STL import yields a
   surface; closing and tetrahedralising it is the caller's job (or the
   separate single-shell star-shaped fan in `physis solid`, with its own
@@ -327,11 +381,16 @@ responsibility — the crate explicitly does **not** provide:
   the sampling domain, and features at/below grid scale will be lost or
   aliased; convergence is resolution error (measured above), not exact
   geometry recovery.
-- **Cut cells and immersed boundaries as general features.** SDF
-  extraction gives a surface mesh; using it as an immersed/cut-cell
-  boundary in a solver is downstream work, not provided here.
-- **Dynamic remeshing.** Refinement is uniform and static; there is no
-  moving/deforming boundary remesh, grading, or error-driven adaptation.
+- **Cut cells and immersed boundaries as general features.** Cut-cell
+  volume *fractions* on structured grids are provided (above), and SDF
+  extraction gives a surface mesh; using either as an immersed boundary
+  in a solver (boundary conditions, fluxes, time integration) is
+  downstream work, not provided here.
+- **Dynamic remeshing beyond Rivara-on-tets.** Uniform refinement is
+  static, and `adapt_tets` adds marking-driven longest-edge bisection
+  of tetrahedral meshes (above). There is no moving/deforming boundary
+  remesh, coarsening, grading, or error-estimator-driven adaptation,
+  and hex/surface meshes are not adaptively remeshed.
 
 ## Reproduce
 
@@ -341,9 +400,11 @@ cargo test --locked -p physis-cli --test mesh_materials_cli
 cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj
 ```
 
-Sixty unit tests live in the crate modules (`mesh.rs`, `io.rs`,
-`quality.rs`, `repair.rs`, `sdf.rs`, `refine.rs`) and cover analytic
-volumes, format rejection, quality counts, repair fixtures, exact SDF
-values/CSG signs, the sphere convergence above, and volume-preserving
-refinement.
+Unit tests live in the crate modules (`mesh.rs`, `io.rs`,
+`quality.rs`, `repair.rs`, `sdf.rs`, `refine.rs`, `cutcell.rs`,
+`remesh.rs`) and cover analytic volumes, format rejection (including
+Gmsh 4.1 routing and binary rejection), quality counts, repair
+fixtures, exact SDF values/CSG signs, the sphere convergence above,
+volume-preserving refinement, cut-cell fraction convergence, and
+conforming Rivara adaptation.
 

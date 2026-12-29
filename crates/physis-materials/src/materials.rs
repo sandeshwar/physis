@@ -7,10 +7,11 @@
 //!
 //! Property values are nominal values at [`REFERENCE_TEMP_K`] (293.15 K,
 //! i.e. 20 degrees Celsius). [`MaterialRecord::property_at`] applies a
-//! linear-in-temperature model
+//! quadratic-in-temperature model
 //!
 //! ```text
-//! value(T) = value * (1 + temp_coeff_per_k * (T - REFERENCE_TEMP_K))
+//! value(T) = value * (1 + temp_coeff_per_k * (T - REFERENCE_TEMP_K)
+//!                     + temp_coeff2_per_k2 * (T - REFERENCE_TEMP_K)^2)
 //! ```
 //!
 //! and rejects temperatures outside the applicable range. The
@@ -114,11 +115,24 @@ pub struct Property {
     pub uncertainty: f64,
     /// Linear temperature coefficient in 1/K around the reference temperature.
     ///
-    /// The value at temperature `T` is
-    /// `value * (1 + temp_coeff_per_k * (T - REFERENCE_TEMP_K))`.
-    /// A coefficient of zero means the value is treated as temperature
+    /// The value at temperature `T` is `value * (1 + c1 * dT + c2 * dT^2)`
+    /// with `dT = T - REFERENCE_TEMP_K`, `c1 = temp_coeff_per_k`, and
+    /// `c2 = temp_coeff2_per_k2`.
+    ///
+    /// A zero linear coefficient removes the linear term; together with
+    /// a zero quadratic coefficient the value is treated as temperature
     /// independent within the applicable range.
     pub temp_coeff_per_k: f64,
+    /// Quadratic temperature coefficient in 1/K^2 around the reference
+    /// temperature.
+    ///
+    /// The value at temperature `T` includes the term
+    /// `temp_coeff2_per_k2 * (T - REFERENCE_TEMP_K)^2` alongside the
+    /// linear term. A coefficient of zero reduces the temperature model
+    /// to the linear one. Every builtin property currently carries a
+    /// quadratic coefficient of zero; the field exists so individual
+    /// records can model curvature without a format change.
+    pub temp_coeff2_per_k2: f64,
 }
 
 /// Errors produced by material record lookup, validation, and registries.
@@ -220,7 +234,10 @@ impl MaterialRecord {
             .find(|property| property.name == name)
     }
 
-    /// Value of a property at `temp_k` under the linear temperature model.
+    /// Value of a property at `temp_k` under the quadratic temperature
+    /// model `value * (1 + c1 * dT + c2 * dT^2)` with `dT = temp_k -
+    /// REFERENCE_TEMP_K`, `c1 = temp_coeff_per_k`, and
+    /// `c2 = temp_coeff2_per_k2`.
     ///
     /// Returns [`MaterialError::OutOfApplicableRange`] with `what` set to
     /// `temperature` when `temp_k` is outside the inclusive applicable
@@ -236,7 +253,9 @@ impl MaterialRecord {
         let property = self
             .property(name)
             .ok_or_else(|| MaterialError::NotFound(name.to_string()))?;
-        Ok(property.value * (1.0 + property.temp_coeff_per_k * (temp_k - REFERENCE_TEMP_K)))
+        let dt = temp_k - REFERENCE_TEMP_K;
+        Ok(property.value
+            * (1.0 + property.temp_coeff_per_k * dt + property.temp_coeff2_per_k2 * dt * dt))
     }
 
     /// Check that `temp_k` and `pressure_pa` both lie inside the inclusive
@@ -261,7 +280,8 @@ impl MaterialRecord {
     /// Requirements: a nonempty id (ignoring surrounding whitespace), a
     /// revision of at least 1, finite and ordered temperature and pressure
     /// ranges, finite property values, finite and nonnegative property
-    /// uncertainties, and finite temperature coefficients.
+    /// uncertainties, and finite linear and quadratic temperature
+    /// coefficients.
     ///
     /// # Errors
     ///
@@ -316,6 +336,12 @@ impl MaterialRecord {
                     property.name, property.temp_coeff_per_k
                 )));
             }
+            if !property.temp_coeff2_per_k2.is_finite() {
+                return Err(bad(format!(
+                    "property {} has a non-finite quadratic temperature coefficient {}",
+                    property.name, property.temp_coeff2_per_k2
+                )));
+            }
         }
         Ok(())
     }
@@ -342,12 +368,13 @@ fn prop(name: &str, value: f64, unit: &str, uncertainty: f64, temp_coeff_per_k: 
         unit: unit.to_string(),
         uncertainty,
         temp_coeff_per_k,
+        temp_coeff2_per_k2: 0.0,
     }
 }
 
 /// The builtin material library shipped with this crate.
 ///
-/// The library contains at least one material per [`MaterialClass`] (14
+/// The library contains at least one material per [`MaterialClass`] (20
 /// records in total), each at revision 1. Values are typical published
 /// handbook values nominal at [`REFERENCE_TEMP_K`]; the `source` field of
 /// each record names the kind of reference the values come from.
@@ -365,6 +392,9 @@ fn prop(name: &str, value: f64, unit: &str, uncertainty: f64, temp_coeff_per_k: 
 /// pressure. Every other property is treated as temperature
 /// independent inside its applicable range, which is a deliberate
 /// simplification of this dataset rather than a physical claim.
+/// Quadratic temperature coefficients (`temp_coeff2_per_k2`) are zero
+/// for every builtin property, so builtin records currently follow the
+/// linear model above.
 ///
 /// Applicable ranges are deliberately conservative statements of where
 /// the typical values remain representative. Pressure ranges for solids
@@ -656,6 +686,126 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             constitutive: "linear_elastic_isotropic".to_string(),
             notes: "Single-crystal silicon. Elastic stiffness is orientation dependent (roughly 130 GPa to 188 GPa between principal orientations); 170 GPa is a nominal mid value. Doping mainly affects thermal conductivity.".to_string(),
         },
+        MaterialRecord {
+            id: "stainless_steel_304".to_string(),
+            name: "Stainless steel 304".to_string(),
+            class: MaterialClass::Metal,
+            revision: 1,
+            source: "Callister and Rethwisch, Materials Science and Engineering: An Introduction, typical austenitic stainless steel (304) values; see also Ashby and Jones, Engineering Materials".to_string(),
+            properties: vec![
+                prop("density", 7900.0, "kg/m^3", 50.0, 0.0),
+                prop("youngs_modulus", 193.0e9, "Pa", 5.0e9, 0.0),
+                prop("poisson_ratio", 0.30, "-", 0.03, 0.0),
+                prop("thermal_conductivity", 16.0, "W/(m*K)", 1.0, 0.0),
+                prop("specific_heat", 500.0, "J/(kg*K)", 20.0, 0.0),
+            ],
+            min_temp_k: 200.0,
+            max_temp_k: 800.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 1.0e9,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Typical annealed austenitic stainless steel 304. The low thermal conductivity relative to carbon steel is characteristic of this alloy family; values vary somewhat with cold work and product form.".to_string(),
+        },
+        MaterialRecord {
+            id: "titanium_ti6al4v".to_string(),
+            name: "Titanium Ti-6Al-4V".to_string(),
+            class: MaterialClass::Metal,
+            revision: 1,
+            source: "Typical Ti-6Al-4V alloy values from metal handbooks such as Callister and Rethwisch, Materials Science and Engineering, and ASM handbook data for the alloy".to_string(),
+            properties: vec![
+                prop("density", 4430.0, "kg/m^3", 30.0, 0.0),
+                prop("youngs_modulus", 113.8e9, "Pa", 3.0e9, 0.0),
+                prop("poisson_ratio", 0.34, "-", 0.03, 0.0),
+                prop("thermal_conductivity", 6.7, "W/(m*K)", 0.5, 0.0),
+                prop("specific_heat", 526.0, "J/(kg*K)", 20.0, 0.0),
+            ],
+            min_temp_k: 200.0,
+            max_temp_k: 750.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 8.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Typical wrought Ti-6Al-4V (grade 5) titanium alloy. Low thermal conductivity and roughly half the modulus of steel are characteristic; upper bound stays below the range where oxidation and creep become significant in sustained service.".to_string(),
+        },
+        MaterialRecord {
+            id: "copper_c110".to_string(),
+            name: "Copper C110".to_string(),
+            class: MaterialClass::Metal,
+            revision: 1,
+            source: "Typical electrolytic tough pitch copper (UNS C11000) values from metal handbooks such as Callister and Rethwisch and the Copper Development Association".to_string(),
+            properties: vec![
+                prop("density", 8960.0, "kg/m^3", 50.0, 0.0),
+                prop("youngs_modulus", 115.0e9, "Pa", 5.0e9, 0.0),
+                prop("poisson_ratio", 0.34, "-", 0.03, 0.0),
+                prop("thermal_conductivity", 401.0, "W/(m*K)", 10.0, 0.0),
+                prop("specific_heat", 385.0, "J/(kg*K)", 10.0, 0.0),
+            ],
+            min_temp_k: 200.0,
+            max_temp_k: 600.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 5.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Typical oxygen-bearing high-conductivity copper (C11000). Annealed copper is soft and creeps readily, hence the conservative upper temperature bound; stiffness and conductivity vary modestly with cold work and impurities.".to_string(),
+        },
+        MaterialRecord {
+            id: "hdpe".to_string(),
+            name: "HDPE".to_string(),
+            class: MaterialClass::Polymer,
+            revision: 1,
+            source: "Typical high-density polyethylene values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
+            properties: vec![
+                prop("density", 950.0, "kg/m^3", 20.0, 0.0),
+                prop("youngs_modulus", 0.8e9, "Pa", 0.2e9, 0.0),
+                prop("poisson_ratio", 0.42, "-", 0.04, 0.0),
+                prop("thermal_conductivity", 0.45, "W/(m*K)", 0.05, 0.0),
+                prop("specific_heat", 1900.0, "J/(kg*K)", 100.0, 0.0),
+            ],
+            min_temp_k: 233.0,
+            max_temp_k: 350.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 1.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Short-term room-temperature stiffness only; HDPE is viscoelastic, creeps under sustained load, and softens well below its melting range around 400 K, which sets the conservative upper bound. Molecular weight and crystallinity shift the modulus noticeably.".to_string(),
+        },
+        MaterialRecord {
+            id: "polycarbonate".to_string(),
+            name: "Polycarbonate".to_string(),
+            class: MaterialClass::Polymer,
+            revision: 1,
+            source: "Typical polycarbonate values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
+            properties: vec![
+                prop("density", 1200.0, "kg/m^3", 20.0, 0.0),
+                prop("youngs_modulus", 2.3e9, "Pa", 0.3e9, 0.0),
+                prop("poisson_ratio", 0.37, "-", 0.03, 0.0),
+                prop("thermal_conductivity", 0.20, "W/(m*K)", 0.03, 0.0),
+                prop("specific_heat", 1200.0, "J/(kg*K)", 100.0, 0.0),
+            ],
+            min_temp_k: 233.0,
+            max_temp_k: 390.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 1.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Amorphous engineering thermoplastic. Short-term stiffness only; polycarbonate creeps under sustained load and approaches its glass transition around 420 K above the stated upper bound. Impact toughness is not represented by these scalar values.".to_string(),
+        },
+        MaterialRecord {
+            id: "basalt".to_string(),
+            name: "Basalt".to_string(),
+            class: MaterialClass::Rock,
+            revision: 1,
+            source: "Typical basalt values from rock mechanics and engineering geology handbooks; intact-specimen properties".to_string(),
+            properties: vec![
+                prop("density", 2900.0, "kg/m^3", 100.0, 0.0),
+                prop("youngs_modulus", 60.0e9, "Pa", 15.0e9, 0.0),
+                prop("poisson_ratio", 0.25, "-", 0.05, 0.0),
+                prop("thermal_conductivity", 1.8, "W/(m*K)", 0.3, 0.0),
+                prop("specific_heat", 840.0, "J/(kg*K)", 80.0, 0.0),
+            ],
+            min_temp_k: 233.0,
+            max_temp_k: 800.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 5.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "Intact rock specimen values for a dense fine-grained basalt. Vesicular varieties are lighter and more compliant, and jointed rock masses are far more compliant than intact specimens and are not represented here.".to_string(),
+        },
     ]
 }
 
@@ -674,7 +824,7 @@ mod tests {
     #[test]
     fn every_class_is_present_in_builtin_library() {
         let library = builtin_library();
-        assert!(library.len() >= 13);
+        assert_eq!(library.len(), 20);
         let all_classes = [
             MaterialClass::Metal,
             MaterialClass::Concrete,
@@ -710,6 +860,87 @@ mod tests {
             assert!(ids.insert(record.id.clone()), "duplicate id {}", record.id);
         }
         assert_eq!(ids.len(), library.len());
+    }
+
+    #[test]
+    fn builtin_library_has_twenty_records_including_new_additions() {
+        let library = builtin_library();
+        assert_eq!(library.len(), 20);
+        for id in [
+            "stainless_steel_304",
+            "titanium_ti6al4v",
+            "copper_c110",
+            "hdpe",
+            "polycarbonate",
+            "basalt",
+        ] {
+            let record = by_id(id);
+            record.validate().unwrap();
+            assert_eq!(record.revision, 1);
+            record.validate_at(REFERENCE_TEMP_K, 101_325.0).unwrap();
+        }
+        // Spot-check the headline values of the new records.
+        let stainless = by_id("stainless_steel_304");
+        assert_eq!(stainless.class, MaterialClass::Metal);
+        assert_eq!(stainless.property("density").unwrap().value, 7900.0);
+        assert_eq!(stainless.property("youngs_modulus").unwrap().value, 193.0e9);
+        assert_eq!(
+            stainless.property("thermal_conductivity").unwrap().value,
+            16.0
+        );
+        let titanium = by_id("titanium_ti6al4v");
+        assert_eq!(titanium.class, MaterialClass::Metal);
+        assert_eq!(titanium.property("density").unwrap().value, 4430.0);
+        assert_eq!(titanium.property("youngs_modulus").unwrap().value, 113.8e9);
+        assert_eq!(titanium.property("specific_heat").unwrap().value, 526.0);
+        let copper = by_id("copper_c110");
+        assert_eq!(copper.class, MaterialClass::Metal);
+        assert_eq!(copper.property("density").unwrap().value, 8960.0);
+        assert_eq!(
+            copper.property("thermal_conductivity").unwrap().value,
+            401.0
+        );
+        let hdpe = by_id("hdpe");
+        assert_eq!(hdpe.class, MaterialClass::Polymer);
+        assert_eq!(hdpe.property("density").unwrap().value, 950.0);
+        assert_eq!(hdpe.property("youngs_modulus").unwrap().value, 0.8e9);
+        let polycarbonate = by_id("polycarbonate");
+        assert_eq!(polycarbonate.class, MaterialClass::Polymer);
+        assert_eq!(polycarbonate.property("density").unwrap().value, 1200.0);
+        assert_eq!(
+            polycarbonate.property("youngs_modulus").unwrap().value,
+            2.3e9
+        );
+        let basalt = by_id("basalt");
+        assert_eq!(basalt.class, MaterialClass::Rock);
+        assert_eq!(basalt.property("density").unwrap().value, 2900.0);
+        assert_eq!(basalt.property("youngs_modulus").unwrap().value, 60.0e9);
+        assert_eq!(basalt.property("poisson_ratio").unwrap().value, 0.25);
+    }
+
+    #[test]
+    fn quadratic_temperature_model_matches_closed_form_at_reference_plus_100k() {
+        let mut steel = by_id("structural_steel");
+        let density = steel
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "density")
+            .unwrap();
+        density.temp_coeff_per_k = 1.0e-4;
+        density.temp_coeff2_per_k2 = -5.0e-7;
+        let value = density.value;
+        let c1 = density.temp_coeff_per_k;
+        let c2 = density.temp_coeff2_per_k2;
+        // Closed form at dT = 100 K: value * (1 + c1*100 + c2*100^2).
+        let dt = 100.0_f64;
+        let expected = value * (1.0 + c1 * dt + c2 * dt * dt);
+        let linear_only = value * (1.0 + c1 * dt);
+        let got = steel.property_at("density", REFERENCE_TEMP_K + dt).unwrap();
+        assert!(
+            (got - expected).abs() <= 1.0e-9 * expected.abs(),
+            "quadratic model: got {got}, expected {expected}"
+        );
+        assert_ne!(got, linear_only);
     }
 
     #[test]
@@ -872,6 +1103,11 @@ mod tests {
                         record.id, property.name
                     );
                 }
+                assert_eq!(
+                    property.temp_coeff2_per_k2, 0.0,
+                    "{} {} carries an unexpected quadratic temperature coefficient",
+                    record.id, property.name
+                );
             }
         }
     }
@@ -924,6 +1160,13 @@ mod tests {
 
         let mut record = steel.clone();
         record.properties[0].temp_coeff_per_k = f64::INFINITY;
+        assert!(matches!(
+            record.validate(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+
+        let mut record = steel.clone();
+        record.properties[0].temp_coeff2_per_k2 = f64::NAN;
         assert!(matches!(
             record.validate(),
             Err(MaterialError::InvalidRecord(_))

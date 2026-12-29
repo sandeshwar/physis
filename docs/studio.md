@@ -64,3 +64,14 @@ is missing, and command timing and contact counts remain blank.
 Run `python3 examples/simulation/test_studio.py` after a release build
 to test command validation, body ID ordering, origin checks and replay
 data from the actual CLI.
+
+## Library visualisation primitives (not the studio editor)
+
+The studio above is the interactive editor/replay for collision
+scenes. Separately, `physis-io` provides library-level visualisation
+primitives over plain fields — volume ray marching, streamlines,
+axis sections and uncertainty overlays — plus scientific dataset
+export (XDMF subset, Zarr-like store, `.npy`; HDF5/NetCDF report
+`UnsupportedBackend`). Those are pure computations on slices with no
+window and no video export; see
+[visualisation primitives and dataset formats](visualization.md).

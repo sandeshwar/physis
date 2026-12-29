@@ -28,9 +28,9 @@
         "crates/physis-ffi/tests/c_abi.rs"
       ],
       "reproduce": "cargo test --locked -p physis-cli --test export && cargo test --locked -p physis-ffi --test c_abi",
-      "limitations": "Offline inspection and local bindings are available; a common simulation session and portable restart format remain planned. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
+      "limitations": "Offline inspection and local bindings are available; the shared simulation session/checkpoint landed at library level (physis-runtime; simulate extraction complete, no cross-crate by-path sharing), with resume --model equation continuation (fixed-timestep exactness only) and the Python Model/Plan API; the Session stepper still does not drive the CLI run loop. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
       "owner": "H - Python, APIs and scientific data",
-      "next_work": "A common simulation session and portable restart format remain planned."
+      "next_work": "Drive the CLI run loop from the runtime Session (Phase 1 remaining item); generalise resume --model beyond fixed-timestep exactness."
     },
     {
       "id": "EX-03",
@@ -49,6 +49,109 @@
       "limitations": "The learned operator is a CPU reference, not a general accelerator, accepted only in the four documented fixed regimes (2D diffusion 32x32 Neumann; 2D advection-diffusion 32x32 periodic; 3D advection-diffusion 16x16x16 periodic; 3D Taylor-Green advection-diffusion 16x16x16 periodic) under the documented lattice, state [0.5, 1.5], smoothness, uniform diffusivity 1e-3 m2/s, trained coarse step and velocity conditions. Outside those regimes the CLI falls back to the FVM reference. error_bound does not tune the operator or its regime acceptance, but it is not inert: the CLI compares each surrogate step against the FVM reference and discards the surrogate run, falling back before export, if the relative L2 error exceeds error_bound (crates/physis-cli/src/simulate.rs, a_violated_error_bound_falls_back_before_export). Check error and fallback behaviour within the documented parameter range before using a surrogate in a coupled run.",
       "owner": "B - Numerical algorithms and linear algebra",
       "next_work": "Check error and fallback behavior within the documented parameter range before using a surrogate in a coupled run; a general homogenisation, dynamic model-selection or ML pipeline remains planned (Phase 14)."
+    },
+    {
+      "id": "EX-04",
+      "area": "Coupling graph and rollback",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed (coupling)",
+      "formulation_doc": "docs/runtime.md",
+      "tests": [
+        "crates/physis-runtime/src/coupling.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-runtime coupling",
+      "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
+      "owner": "D - Runtime and multiphysics coupling",
+      "next_work": "Parallel and implicit exchange drivers; scenario adoption."
+    },
+    {
+      "id": "EX-05",
+      "area": "Domain extension registry",
+      "evidence_level": "E1",
+      "level_scope": "E1: registration, dispatch by domain id (check/run), DuplicateDomain/UnknownDomain rejection and ExtensionFailed pass-through functionally tested (registry)",
+      "formulation_doc": "docs/runtime.md",
+      "tests": [
+        "crates/physis-runtime/src/registry.rs",
+        "crates/physis-runtime/tests/registry.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-runtime --test registry",
+      "limitations": "In-process trait registry only: no dlopen, plugin ABI or dynamic loading anywhere in the workspace — extensions are Rust code linked into the binary. The Phase 15 acceptance (independent contributor adds a domain) is demonstrated only at this in-process level.",
+      "owner": "D - Runtime and multiphysics coupling",
+      "next_work": "Extension-authoring guide; dynamic loading remains absent unless separately designed."
+    },
+    {
+      "id": "EX-06",
+      "area": "Distributed halo exchange",
+      "evidence_level": "E1",
+      "level_scope": "E1: 1D decomposition with scoped-thread one-cell halo ring reproduces the serial periodic stencil bitwise on tested configurations (halo); weak/strong scaling efficiency formulas and measurement helper (scaling); MPI/multi-GPU adapters report BackendUnavailable (adapter)",
+      "formulation_doc": "docs/distributed.md",
+      "tests": [
+        "crates/physis-distributed/src/halo.rs",
+        "crates/physis-distributed/src/scaling.rs",
+        "crates/physis-distributed/src/adapter.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-distributed",
+      "limitations": "1D periodic one-cell halos over std threads in one process. MPI and multi-GPU are explicitly unavailable (no MPI library linked; BackendUnavailable, never a silent stub). Scaling entries are formulas/bookkeeping, not measured cluster claims. Complements the physis-discir process workers; neither is multi-node execution.",
+      "owner": "F - CPU, GPU and distributed computing",
+      "next_work": "MPI transport under the same domain layer; measured scaling campaigns on target hardware."
+    },
+    {
+      "id": "EX-07",
+      "area": "Scientific dataset formats",
+      "evidence_level": "E1",
+      "level_scope": "E1: XDMF sidecar plus raw f64 binaries, Zarr-like directory store (zarr.json/.zarray/single whole-array .npy chunk) and .npy subset write/read round-trips on tested fields; payload-length mismatch rejected before any filesystem write (formats)",
+      "formulation_doc": "docs/visualization.md",
+      "tests": [
+        "crates/physis-io/src/formats.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-io --lib formats",
+      "limitations": "Documented subsets: XDMF emits no coordinates (FieldData carries none); Zarr store has no chunk splitting, compression or sharding. HDF5/NetCDF writers return UnsupportedBackend and create no file (no library linked; never faked under .h5/.nc names). PETSc/SUNDIALS/FMI/MPI adapters out of scope here.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Optional-feature HDF5 backend with golden-file reference case per the stated version policy."
+    },
+    {
+      "id": "EX-08",
+      "area": "Visualisation primitives",
+      "evidence_level": "E1",
+      "level_scope": "E1: raymarched uniform-density centre pixel matches the analytic transmittance to the 6 printed decimals (asserted tolerance in viz tests); streamlines, axis sections and uncertainty-overlay fixtures (viz)",
+      "formulation_doc": "docs/visualization.md",
+      "tests": [
+        "crates/physis-io/src/viz.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-io --lib viz",
+      "limitations": "Library primitives on plain slices: unit-box emission-absorption ray marching, 2D streamlines on the unit square, exact index sections, caller-supplied uncertainty fields. No interactive viewer, 3D streamlines or video export; the studio editor is unchanged.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Transfer functions, 3D tracing, large-field performance study."
+    },
+    {
+      "id": "EX-09",
+      "area": "Scientific study commands",
+      "evidence_level": "E1",
+      "level_scope": "E1: verify/converge/uncertainty/validate/benchmark/inspect plus compile --explain CLI functional tests including equation-only restrictions, seeded uncertainty and exit-status-2 user errors (study_commands)",
+      "formulation_doc": "docs/validation.md",
+      "tests": [
+        "crates/physis-cli/src/study.rs",
+        "crates/physis-cli/tests/study_commands.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+      "limitations": "Run-based studies support compiled equation programs only (exit 2 otherwise); uncertainty perturbs plain-numeric-literal initial values only (compound expressions rejected explicitly); converge observable defaults to the first declared field mean and needs at least three grids for an order fit; benchmark prints recorded baselines and only the scientific suite exists.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Study support for non-equation lowerings; committed study datasets."
+    },
+    {
+      "id": "EX-10",
+      "area": "Python Model/Plan API",
+      "evidence_level": "E1",
+      "level_scope": "E1: Model/Plan/Result object layer with load/check/run, run_source with duration override, checkpoint_info and JSON-only Result.export functionally tested (21 Python tests) over FFI physis_run_source/physis_run_source_with_duration (test_physis, ffi)",
+      "formulation_doc": "docs/runtime.md",
+      "tests": [
+        "bindings/python/test_physis.py",
+        "crates/physis-ffi/src/ffi.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-ffi && (cd bindings/python && PYTHONPATH=. python3 -m unittest test_physis)",
+      "limitations": "ctypes CPU path over the C ABI. Duration override rewrites the model solve horizon before lowering (not a second integrator); non-finite durations rejected. Result.export writes JSON only (.h5/.nc raise ValueError honestly). No notebook/Jupyter integration.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Array-facing API once an HDF5-class backend exists; notebook integration."
     }
   ]
 }

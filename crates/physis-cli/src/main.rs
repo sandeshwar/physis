@@ -21,8 +21,9 @@ mod gpu_equations;
 pub use physis_runtime::lower;
 mod profile;
 mod region;
-mod simulate;
+pub use physis_runtime::simulate;
 mod solid;
+mod study;
 mod upscale;
 
 #[derive(Debug, Parser)]
@@ -65,6 +66,12 @@ enum Command {
         /// Restrict a 3D equation system to a closed OBJ or STL solid in metres
         #[arg(long, value_name = "PATH")]
         region_mesh: Option<PathBuf>,
+        /// After the plan, explain the declared fields, laws and
+        /// solve clauses (and, for equation systems, the compiled
+        /// per-field operators and integrator). Default output is
+        /// unchanged when this flag is absent.
+        #[arg(long)]
+        explain: bool,
     },
     /// Reformat a Physis module
     Fmt {
@@ -156,14 +163,115 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         checkpoint_out: Option<PathBuf>,
     },
-    /// Validate and inspect a checkpoint written by `run --checkpoint-out`
+    /// Validate and inspect a checkpoint written by `run --checkpoint-out`, or
+    /// continue an equation run from it with `--model`
     ///
-    /// This validates and reports the checkpoint only; it does not
-    /// re-run or continue the simulation. Solver-specific continuation
-    /// uses the physis-runtime library.
+    /// Without --model this validates and reports the checkpoint only; it
+    /// does not re-run or continue the simulation, and solver-specific
+    /// continuation without a model uses the physis-runtime library
+    /// (`Checkpoint::from_json` plus a session).
+    ///
+    /// With --model, the checkpoint must have solver_id `physis-equations`.
+    /// The model is compiled fresh, its declared total_steps (exact for
+    /// fixed-timestep programs) is compared with the checkpoint step, and
+    /// the per-field checkpoint values (excluding the synthetic `values`
+    /// entry) seed a continuation at the checkpoint time for the remaining
+    /// steps to the model horizon: a checkpoint step equal to total_steps
+    /// reports already complete and exits 0 without running, and a step
+    /// past total_steps is an error (exit 2). --json prints the same JSON
+    /// report as `run --json` for the continuation leg and requires --model.
     Resume {
         /// Path to the checkpoint JSON file
         file: PathBuf,
+        /// Compile this Physis equation model and continue the checkpointed
+        /// run from the checkpoint fields to the model horizon
+        #[arg(long, value_name = "PATH")]
+        model: Option<PathBuf>,
+        /// Print the continuation report as one JSON object (requires --model)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parse, check and compile a module without stepping, and print
+    /// declaration counts (fields, laws, solve clauses)
+    ///
+    /// Exits nonzero when parsing, checking or lowering fails.
+    Verify {
+        /// Path to the Physis module to verify
+        file: PathBuf,
+    },
+    /// Grid-refinement study for an equation program: run at each
+    /// --grids count, report the observable error proxy against the
+    /// finest grid and fit an observed order where determined
+    ///
+    /// Only compiled equation programs are supported; the observable
+    /// defaults to the first declared field mean. A fitted order
+    /// needs at least three grids (two positive error proxies).
+    Converge {
+        /// Path to the Physis module to run
+        file: PathBuf,
+        /// Comma-separated cells per axis, e.g. 4,8,16
+        #[arg(long)]
+        grids: String,
+        /// Field whose final mean is the observable (default: first declared field)
+        #[arg(long)]
+        observable: Option<String>,
+    },
+    /// Monte Carlo uncertainty study for an equation program
+    ///
+    /// --param NAME=VALUE±SIGMA perturbs the named field by rewriting
+    /// its plain numeric literal initial value (for example 1<m>) in
+    /// the AST for each seeded Gaussian sample, then re-lowers and
+    /// re-runs the model. Fields whose initial value is a compound
+    /// expression are rejected explicitly. The observable defaults
+    /// to the perturbed field.
+    Uncertainty {
+        /// Path to the Physis module to run
+        file: PathBuf,
+        /// Parameter to perturb, as NAME=VALUE±SIGMA
+        #[arg(long, value_name = "NAME=VALUE±SIGMA")]
+        param: String,
+        /// Number of Monte Carlo samples
+        #[arg(long, default_value_t = 16)]
+        samples: usize,
+        /// Seed for the Gaussian draws
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Field whose final mean is summarized (default: the perturbed field)
+        #[arg(long)]
+        observable: Option<String>,
+    },
+    /// Compare an equation program against measurements in a CSV dataset
+    ///
+    /// The dataset has the header field,value,uncertainty and one
+    /// row per measurement; each row prediction is the final mean
+    /// of the row field from one run of the model.
+    Validate {
+        /// Path to the Physis module to run
+        file: PathBuf,
+        /// CSV dataset with columns field,value,uncertainty
+        #[arg(long, value_name = "PATH")]
+        dataset: PathBuf,
+        /// Require every dataset row to name this field
+        #[arg(long)]
+        observable: Option<String>,
+    },
+    /// Print the recorded scientific benchmark baselines from
+    /// docs/benchmarks.json (found by walking up from the current
+    /// directory); --check also runs the xtask bench check and
+    /// propagates its exit code
+    Benchmark {
+        /// Benchmark suite (only 'scientific' is available)
+        #[arg(long, default_value = "scientific")]
+        suite: String,
+        /// Also run cargo run --release -p xtask -- bench --check
+        #[arg(long)]
+        check: bool,
+    },
+    /// Inspect a checkpoint JSON, a JSON run report, or a Zarr
+    /// directory (a directory containing zarr.json)
+    Inspect {
+        /// Checkpoint or report JSON file, or Zarr directory
+        target: PathBuf,
     },
     /// Inspect a mesh file and report its quality diagnostics
     ///
@@ -213,7 +321,8 @@ fn main() -> ExitCode {
             file,
             grid,
             region_mesh,
-        } => compile(file, *grid, region_mesh.as_deref()),
+            explain,
+        } => compile(file, *grid, region_mesh.as_deref(), *explain),
         Command::Fmt { file, check } => fmt(file, *check),
         Command::Run {
             file,
@@ -290,7 +399,27 @@ fn main() -> ExitCode {
                 },
             )
         }
-        Command::Resume { file } => resume(file),
+        Command::Resume { file, model, json } => resume(file, model.as_deref(), *json),
+        Command::Verify { file } => study::verify(file),
+        Command::Converge {
+            file,
+            grids,
+            observable,
+        } => study::converge(file, grids, observable.as_deref()),
+        Command::Uncertainty {
+            file,
+            param,
+            samples,
+            seed,
+            observable,
+        } => study::uncertainty(file, param, *samples, *seed, observable.as_deref()),
+        Command::Validate {
+            file,
+            dataset,
+            observable,
+        } => study::validate(file, dataset, observable.as_deref()),
+        Command::Benchmark { suite, check } => study::benchmark(suite, *check),
+        Command::Inspect { target } => study::inspect_target(target),
         Command::Mesh { file } => mesh_report(file),
         Command::Materials { command } => materials_command(command),
         Command::Completions { shell } => completions(*shell),
@@ -298,12 +427,20 @@ fn main() -> ExitCode {
     ExitCode::from(status)
 }
 
-/// Validates a checkpoint file and prints its contents.
+/// Validate a checkpoint file and report it, or continue its equation
+/// run when a model is supplied.
 ///
-/// This is restart validation/inspection only: it does not re-run or
-/// continue the simulation. Solver-specific continuation uses the
-/// physis-runtime library (`Checkpoint::from_json` plus a session).
-fn resume(path: &Path) -> u8 {
+/// Bare form is restart validation/inspection only: it does not re-run
+/// or continue the simulation. Solver-specific continuation without a
+/// model uses the physis-runtime library (`Checkpoint::from_json` plus
+/// a session).
+///
+/// With `model`, the checkpoint must come from `physis-equations`, the
+/// model is compiled fresh at its default grid, and the per-field
+/// checkpoint values (excluding the synthetic `values` entry) seed a
+/// continuation at the checkpoint time for the remaining nominal steps
+/// to the model horizon. Model/checkpoint mismatches exit with status 2.
+fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -318,15 +455,119 @@ fn resume(path: &Path) -> u8 {
             return 1;
         }
     };
-    println!("solver_id: {}", checkpoint.solver_id);
-    println!("format_version: {}", checkpoint.format_version);
-    println!("step: {}", checkpoint.step);
-    println!("time: {}", checkpoint.time);
-    println!("rng_state: {}", checkpoint.rng_state);
-    for (name, values) in &checkpoint.fields {
-        println!("field {name}: {} values", values.len());
+    let Some(model_path) = model else {
+        if json {
+            eprintln!(
+                "error: --json requires --model <file.phys>; bare resume only validates and reports a checkpoint"
+            );
+            return 2;
+        }
+        println!("solver_id: {}", checkpoint.solver_id);
+        println!("format_version: {}", checkpoint.format_version);
+        println!("step: {}", checkpoint.step);
+        println!("time: {}", checkpoint.time);
+        println!("rng_state: {}", checkpoint.rng_state);
+        for (name, values) in &checkpoint.fields {
+            println!("field {name}: {} values", values.len());
+        }
+        println!("pending_events: {}", checkpoint.pending_events.len());
+        return 0;
+    };
+    if checkpoint.solver_id != "physis-equations" {
+        eprintln!(
+            "error: checkpoint solver_id '{}' is not 'physis-equations'; --model resume only supports physis-equations checkpoints",
+            checkpoint.solver_id
+        );
+        return 2;
     }
-    println!("pending_events: {}", checkpoint.pending_events.len());
+    let per_field: Vec<(String, Vec<f64>)> = checkpoint
+        .fields
+        .iter()
+        .filter(|(name, _)| name != "values")
+        .cloned()
+        .collect();
+    if per_field.is_empty() {
+        eprintln!(
+            "error: checkpoint {} has no per-field values to resume from (only the synthetic 'values' entry, or none); cannot continue with --model {}",
+            path.display(),
+            model_path.display()
+        );
+        return 2;
+    }
+    let config = match checked_config(model_path, None, false, None) {
+        Ok(Program::Experiment(_)) => {
+            eprintln!(
+                "error: --model {} is an experiment module, not a compiled equation program",
+                model_path.display()
+            );
+            return 2;
+        }
+        Ok(Program::Solver(config)) => *config,
+        Err(status) => return status,
+    };
+    let lower::Config::Equations(eq_config) = &config else {
+        eprintln!(
+            "error: --model {} lowers to {}, not a compiled equation program; resume --model only supports equation programs",
+            model_path.display(),
+            config_kind(&config)
+        );
+        return 2;
+    };
+    let total_steps = eq_config.program.total_steps();
+    if checkpoint.step > total_steps as u64 {
+        eprintln!(
+            "error: checkpoint step {} is already past horizon: model {} has total_steps {total_steps}",
+            checkpoint.step,
+            model_path.display()
+        );
+        return 2;
+    }
+    if checkpoint.step == total_steps as u64 {
+        println!(
+            "already complete: checkpoint is at step {} of {total_steps} (time {}); nothing to run",
+            checkpoint.step, checkpoint.time
+        );
+        return 0;
+    }
+    let remaining_steps =
+        usize::try_from(total_steps as u64 - checkpoint.step).unwrap_or(usize::MAX);
+    let started = Instant::now();
+    let result = match physis_equations::run_with_initial_at(
+        &eq_config.program,
+        &per_field,
+        checkpoint.time,
+        Some(remaining_steps),
+        |_, _, _| Ok(()),
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    let ran_steps = result.steps;
+    let mut outcome = match simulate::equations::summarize(eq_config, result, "cpu".into()) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    outcome.elapsed = started.elapsed();
+    if json {
+        print!("{}", simulate::to_json(&outcome, &config));
+    } else {
+        println!("resumed from step: {}", checkpoint.step);
+        println!("resumed from time: {}", checkpoint.time);
+        println!("ran steps: {ran_steps}");
+        println!(
+            "{}",
+            simulate::Report {
+                outcome: &outcome,
+                config: &config
+            }
+        );
+    }
     0
 }
 
@@ -681,14 +922,28 @@ fn checked_config(
     Ok(Program::Solver(Box::new(config)))
 }
 
-fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>) -> u8 {
+fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>, explain: bool) -> u8 {
     let config = match checked_config(path, grid, false, region_mesh) {
         Ok(Program::Experiment(plan)) => {
             print!("{plan}");
+            if explain {
+                for line in study::explain_lines(&study::parse_items_lenient(path), None) {
+                    println!("{line}");
+                }
+            }
             return 0;
         }
         Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
+    };
+    let explanation = if explain {
+        let equations = match &config {
+            lower::Config::Equations(config) => Some(config.as_ref()),
+            _ => None,
+        };
+        study::explain_lines(&study::parse_items_lenient(path), equations)
+    } else {
+        Vec::new()
     };
     match &config {
         lower::Config::Equations(config) => print!("{}", config.program),
@@ -698,6 +953,9 @@ fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>) -> u8 {
                 println!("note: {note}");
             }
         }
+    }
+    for line in &explanation {
+        println!("{line}");
     }
     0
 }

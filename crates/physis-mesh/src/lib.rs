@@ -17,10 +17,12 @@
 //! index; call `validate` on a mesh to check that it is non-empty and that
 //! every element index is in range before handing it to a consumer.
 
+pub mod cutcell;
 pub mod io;
 pub mod mesh;
 pub mod quality;
 pub mod refine;
+pub mod remesh;
 pub mod repair;
 pub mod sdf;
 

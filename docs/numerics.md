@@ -249,6 +249,43 @@ error `< 1e-9`); at tolerance `1e-10` on `poisson2d(16)`, SSOR takes 21
 iterations vs 58 for Jacobi (= identity there, as the test explains).
 Bounded E2 (EQ-14).
 
+## Homogenisation, POD and model selection (pointers)
+
+Three library-level multiscale pieces live outside `physis-equations`
+and `physis-discir`; they are recorded here as pointers (the
+detail lives in their module docs) because they consume the
+numerics above:
+
+- **Laminate homogenisation bounds** (`physis_scale::homogenization`):
+  a layered composite's effective conductivity is the
+  thickness-weighted arithmetic mean parallel to the layers and the
+  harmonic mean across them — exact closed forms, checked to `1e-12`
+  against hand values (e.g. equal layers `k = 1, 3` give parallel
+  2.0, series 1.5). `effective_conductivity_2d` solves the same
+  physics numerically on a cell-centred grid (harmonic face
+  conductivities, Dirichlet left/right, insulated top/bottom) and
+  reproduces the laminate identities to solver tolerance. Evidence:
+  bounded E2 (EQ-17) for the laminate identities; the 2D cell problem
+  is a solver check, not a general homogenisation theory.
+- **Proper orthogonal decomposition** (`physis_scale::pod`, method of
+  snapshots): covariance `C = (1/m) S^T S` over a snapshot ensemble,
+  eigendecomposed with the dense Jacobi solver
+  (`physis_equations::eigen::symmetric_eigen`, EQ-09) — no new
+  eigensolver. Modes are renormalised and sign-fixed; projection /
+  reconstruction and the `energy_captured` truncation fraction are
+  the evaluated quantities, with an exactly rank-1 ensemble reporting
+  rank 1 even at requested energy fraction 1 (relative eigenvalue
+  floor `1e-12`).
+- **Surrogate fidelity selection** (`physis_surrogate::selection`):
+  the pure policy that picks the next step's fidelity
+  (`Fidelity::Surrogate` vs `Fidelity::Fvm`) from three observations
+  — in-regime (always FVM outside), last-step relative error vs the
+  caller's bound (inclusive), and a three-consecutive-over-bound
+  hysteresis before falling back inside the regime. The full truth
+  table, including the non-finite-observation reading, is in the
+  module doc; the runtime that feeds it observations is the
+  `physis run` surrogate path, not this policy module.
+
 ## Reproduce
 
 ```sh

@@ -35,9 +35,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod formats;
 pub mod heatmap;
 pub mod png;
 pub mod pvd;
+pub mod viz;
 pub mod vti;
 
 pub use heatmap::{HeatmapOptions, RAMP, ramp_color, render_heatmap};

@@ -49,31 +49,42 @@ fallback).
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-equations` | Compile and integrate scalar and vector evolution laws and couple thermal fields | `core`, `syntax`, `physir` | yes |
 | `physis-sim` | Geometry and simulation models | `discir` | yes, for `experiment` files and `physis simulate` |
-| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, `mesh`, `materials`, optional `surrogate` | yes |
+| `physis-cli` | Driver for checking, compiling, formatting, execution, study commands and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, `mesh`, `materials`, `runtime`, `validation`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D/3D transport, 2D/3D adaptive brick stepping, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow, the 2D/3D `--tiles` brick layouts and the 2D/3D `--amr` brick stepping; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
-| `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D) | `space` | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom and the `--zoom-runtime` unsteady runtime |
-| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields | `discir` | yes, for export |
-| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_version`) and Python host | `core`, `syntax`, `physir`, `equations`, `discir`, `reaction`, `mpm` | no (separate CPU-only embed path) |
+| `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D); laminate homogenisation bounds with a 2D cell problem, and POD by method of snapshots (eigenvalues from `physis-equations`) | `space`, `equations` (POD) | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom and the `--zoom-runtime` unsteady runtime; homogenisation/POD are library-level |
+| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields; XDMF-subset, Zarr-like store and `.npy` dataset exporters (HDF5/NetCDF report `UnsupportedBackend`); visualisation primitives (ray marching, streamlines, sections, uncertainty overlays) — see [visualization](visualization.md) | `discir` | yes, for VTK/PNG export; formats/viz are library-level (the Zarr store is readable by `physis inspect`) |
+| `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_run_source`, `physis_run_source_with_duration`, `physis_version`) and Python host; re-exports `physis_runtime::{lower, simulate}` so the embedded report is the CLI's report via an ordinary dependency | `core`, `syntax`, `physir`, `equations`, `discir`, `reaction`, `mpm`, `runtime` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube, including the prescribed Taylor–Green non-uniform velocity |
-| `physis-runtime` | Shared simulation session lifecycle and checkpoint/restart: clock, step count, pending events, serializable RNG stream, commit-on-success stepping with rollback of rejected steps (see [runtime](runtime.md), ADR 0015) | `core` | yes, as shared lowering (`lower`/`constitutive`) for CLI and FFI, and for CLI `run --checkpoint-out` / `resume` checkpoints; the `Session` stepper does not yet drive the CLI run loop |
-| `physis-mesh` | Mesh types, quality diagnostics and repair (weld/flip/remove), OBJ/STL/Gmsh 2.2 import and STEP `CARTESIAN_POINT` extraction, SDF primitives+CSG with marching-tetrahedra meshing, and tet/hex refinement with volume-preserving reports (see [mesh](mesh.md), ADR 0016) | nothing (std only) | no for `physis run`; yes via the `physis mesh` inspection command. The `physis solid` path does not use it: `crates/physis-cli/src/solid.rs` keeps its own Gmsh parser, `physis-sim` surface loading and refinement |
-| `physis-materials` | Versioned material records (source, uncertainty, applicable T/P ranges, constitutive label, notes), 14-record builtin library covering all 13 classes, format-v1 JSON registry with record-revision bumping, and material-assignment provenance validation (see [materials](materials.md), ADR 0016) | nothing (std only) | no for `physis run` (no solver consumes assignments yet); yes via the `physis materials list/show` inspection commands |
+| `physis-runtime` | Shared lowering (`lower`/`constitutive`), the `simulate` CPU driver with its `equations` reporting submodule, simulation session lifecycle and checkpoint/restart (clock, step count, pending events, serializable RNG stream, commit-on-success stepping with rollback of rejected steps), the Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry (see [runtime](runtime.md), ADR 0015) | `core`, `discir`, `equations`, `mpm`, `reaction`, `syntax` (optional `surrogate`) | yes, as the shared lowering and simulation driver for CLI and FFI, and for CLI `run --checkpoint-out` / `resume` checkpoints; the `Session` stepper does not yet drive the CLI run loop. Not on the run path as a solver: `Session`, coupling and registry are library-level |
+| `physis-mesh` | Mesh types, quality diagnostics and repair (weld/flip/remove), OBJ/STL import, Gmsh 2.2 and 4.1 ASCII import (`read_gmsh_any`), STEP `CARTESIAN_POINT` extraction plus a `MANIFOLD_SOLID_BREP` walker, SDF primitives+CSG with marching-tetrahedra meshing, tet/hex refinement with volume-preserving reports, structured-grid cut-cell volume fractions, and Rivara longest-edge adaptive tet remeshing (see [mesh](mesh.md), ADR 0016) | nothing (std only) | no for `physis run`; yes via the `physis mesh` inspection command. The `physis solid` Gmsh path uses it (`read_gmsh_any`); `solid` OBJ/STL loading deliberately stays on the legacy `physis-sim` loaders (documented in [mesh](mesh.md)) |
+| `physis-materials` | Versioned material records (source, uncertainty, applicable T/P ranges, constitutive label, notes), 20-record builtin library covering all 13 classes, quadratic-in-T property model (quadratic coefficient zero for every builtin property), format-v1 JSON registry with record-revision bumping (pre-quadratic files still parse), and material-assignment provenance validation (see [materials](materials.md), ADR 0016) | nothing (std only) | no for `physis run` (no solver consumes assignments yet); yes via the `physis materials list/show` inspection commands |
+| `physis-validation` | Convergence-order fit, finite-difference Jacobian and simplified Morris screening, seeded Monte Carlo with first-order Sobol indices, and experiment comparison (bias/RMSE/coverage/chi-squared) — see [validation](validation.md) | `core` | no for `physis run`; yes via the CLI study commands (`verify`/`converge`/`uncertainty`/`validate`/`benchmark`/`inspect`, `compile --explain`), which are not the run path. Run-based studies support compiled equation programs only |
+| `physis-distributed` | Transport-agnostic domain layer: 1D decomposition with scoped-thread one-cell halo exchange (bitwise vs serial), weak/strong scaling-efficiency formulas and a measurement helper, and backend adapters (working thread transport; MPI/multi-GPU report `BackendUnavailable`) — see [distributed](distributed.md) | nothing (std only) | no (library-level; complements the `physis-discir` process workers, neither is multi-node execution) |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that
-record: `physis-cli` links `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm` and (by default)
+record: `physis-cli` links `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, `mesh`, `materials`, `runtime`, `validation` and (by default)
 `surrogate`; `physis-discir` links `physis-space` for its brick decomposition,
 and `physis-reaction` links it for the spatial SSA; `physis-scale`, `physis-io`
-and `physis-surrogate` hang off `discir` or `space`. The dependency direction is
-still the pipeline direction, with one transitional exception: `lower` and
-`constitutive` now live in `physis-runtime` (shared by CLI and FFI), while
-`physis-ffi` still compiles `physis-cli/src/simulate.rs` *by path*
-(`#[path = …]` in `crates/physis-ffi/src/lib.rs`) so the embedded report is
-the CLI's report, not a reimplementation.
+and `physis-surrogate` hang off `discir` or `space`, and `physis-scale` also
+links `equations` for the POD eigensolver. The dependency direction is
+still the pipeline direction, and the former transitional exception is
+gone: `lower`, `constitutive` and the `simulate` driver (with its
+`equations` reporting submodule) now live in `physis-runtime`, which
+hosts the shared lowering/simulation for both the CLI and `physis-ffi`
+as an ordinary dependency — neither crate compiles the other's source
+by path any more, so the embedded FFI report is the CLI's report by
+construction, not by source sharing. (Inside `physis-runtime`,
+`simulate.rs` still includes its sibling `equations.rs` with one
+`#[path = "equations.rs"]` submodule attribute, and `physis-discir`
+has one pre-existing intra-crate `#[path]` in `flow3d`; neither is
+cross-crate sharing.) `physis-validation` (via `physis-core`) and
+`physis-distributed` (std only) sit beside the pipeline: validation
+feeds the CLI study commands, distributed is not on the run path.
 
 ## Stage 1: source → `physis-syntax`
 
@@ -129,7 +140,8 @@ scheme conserves anything. That guarantee is built in the next two stages.
 ## Stage 3: `physis-cli` — lowering to a configuration
 
 Both `physis compile` and `physis run` parse, check and call
-`lower::lower_with_grid(&items, grid)` in `crates/physis-cli/src/lower.rs`.
+`lower::lower_with_grid(&items, grid)` (`physis-runtime`, re-exported by
+the CLI as `crate::lower`).
 Only `run` advances the result in time.
 
 ```rust
@@ -1176,20 +1188,29 @@ remain crate-level.
 
 Writes VTK XML `ImageData` (`.vti`) for `Scalar2D`/`Scalar3D`, multi-array
 frames for `Vector3D`/`Vector2D`, a `.pvd` series index and PNG heatmaps.
-The CLI uses these writers for field exports.
+The CLI uses these writers for field exports. The `formats` module adds
+XDMF-subset, Zarr-like-store and `.npy` dataset exporters (HDF5/NetCDF
+report `UnsupportedBackend`), and `viz` adds ray marching, streamlines,
+sections and uncertainty overlays over plain fields; see
+[visualization](visualization.md).
 
 ### `physis-ffi`
 
-Three C entry points declared in `bindings/include/physis.h`, with panics caught
+C entry points declared in `bindings/include/physis.h`, with panics caught
 at the boundary. `physis_check` returns each diagnostic's message, severity and
 1-based `line`/`column`, so a host can reproduce `physis check`'s
-`path:line:column: severity: message` output. `physis_run_file` writes the same
-JSON as `physis run --json`
-by compiling the CLI's `lower.rs` and `simulate.rs` into the FFI crate. The host
+`path:line:column: severity: message` output. `physis_run_file`,
+`physis_run_source` and `physis_run_source_with_duration` write the same
+JSON as `physis run --json` by calling the shared `physis-runtime`
+lowering and simulation driver (an ordinary dependency, re-exported at
+this crate's root — no source is compiled by path); the duration entry
+point overrides the solve horizon before lowering. The host
 path is CPU-only: the crate does not depend on `physis-gpu`, so the report's
 `backend` field always reads `"cpu"`, including for a module whose `physis run`
-default (`auto`) would resolve a GPU adapter. The Python binding under
-`bindings/python` loads the same library.
+default (`auto`) would resolve a GPU adapter. `physis_version` returns the
+crate version string. The Python binding under
+`bindings/python` loads the same library (`run_source`, `Model`/`Plan`/
+`Result`; see [runtime](runtime.md#python-and-ffi-entry-points)).
 
 ### `physis-mpm`
 

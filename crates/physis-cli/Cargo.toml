@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = ["surrogate"]
-surrogate = ["dep:physis-surrogate"]
+surrogate = ["dep:physis-surrogate", "physis-runtime/surrogate"]
 
 [dependencies]
 clap.workspace = true
@@ -30,6 +30,7 @@ physis-scale.workspace = true
 physis-syntax.workspace = true
 physis-physir.workspace = true
 physis-runtime.workspace = true
+physis-validation.workspace = true
 physis-surrogate = { workspace = true, optional = true }
 
 [lints]

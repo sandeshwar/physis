@@ -204,9 +204,9 @@
         "crates/physis-cli/tests/mesh_materials_cli.rs"
       ],
       "reproduce": "cargo test --locked -p physis-mesh && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
-      "limitations": "STEP handling is a CARTESIAN_POINT extractor only, not a brep kernel; Gmsh support is format 2.2 type-4 tetrahedra only (other versions/element types rejected UnsupportedFormat); OBJ/STL import is surface-only. No general unstructured/hybrid mesh generation, smoothing or intersection repair; repair is weld/flip/remove/compact only.",
+      "limitations": "STEP handling collects CARTESIAN_POINT triples plus the subset reachable from MANIFOLD_SOLID_BREP entities (brep walker); it is not a brep kernel (no surface/curve evaluation or meshing from STEP). Gmsh support is 2.2 and 4.1 ASCII type-4 tetrahedra via read_gmsh_any (binary 4.1 and other element types rejected UnsupportedFormat); OBJ/STL import is surface-only. Cut-cell fractions are structured-grid midpoint-quadrature estimates, not a general immersed-boundary solver feature; Rivara remeshing is marking-driven tet bisection only (no coarsening/error estimator/moving boundaries). No general unstructured/hybrid mesh generation, smoothing or intersection repair; repair is weld/flip/remove/compact only. physis solid Gmsh volumes now parse via physis-mesh (former tolerated element types 1/2 now rejected); its OBJ/STL legacy physis-sim loaders are deliberately retained.",
       "owner": "C - Geometry, mesh generation and materials",
-      "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general unstructured/hybrid mesh generation; dynamic remeshing; consolidating the separate physis solid Gmsh parser onto this vocabulary."
+      "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general mesh generation and dynamic remeshing beyond Rivara-on-tets."
     },
     {
       "id": "PM-14",
@@ -227,7 +227,7 @@
       "id": "PM-15",
       "area": "Versioned materials library",
       "evidence_level": "E1",
-      "level_scope": "functional checks only: 14 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; linear-T model pinned exactly for water and air density; format-v1 registry JSON round-trip with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
+      "level_scope": "functional checks only: 20 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; quadratic-T model (temp_coeff2_per_k2 zero for every builtin property) with linear coefficients pinned exactly for water and air density; format-v1 registry JSON round-trip (writer always emits temp_coeff2_per_k2; parser accepts its omission as zero, format stays v1) with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
       "formulation_doc": "docs/materials.md",
       "tests": [
         "crates/physis-materials/src/materials.rs",
@@ -236,9 +236,167 @@
         "crates/physis-cli/tests/mesh_materials_cli.rs"
       ],
       "reproduce": "cargo test --locked -p physis-materials && cargo run --locked -p physis-cli -- materials list && cargo run --locked -p physis-cli -- materials show structural_steel",
-      "limitations": "Handbook nominal values with typical-spread uncertainties, not certified design data and not measurement-validated (no E4/E5 claim). T-dependence is a single linear coefficient per property, zero for every builtin property except water/air density; no pressure-dependence model beyond applicable-range checks.",
+      "limitations": "Handbook nominal values with typical-spread uncertainties, not certified design data and not measurement-validated (no E4/E5 claim). T-dependence is quadratic per property, but the quadratic coefficient is zero for every builtin property (nonzero linear coefficients only for water/air density); no pressure-dependence model beyond applicable-range checks.",
       "owner": "C - Geometry, mesh generation and materials",
-      "next_work": "Richer temperature/pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection."
+      "next_work": "Data-backed nonzero quadratic temperature coefficients, pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection."
+    },
+    {
+      "id": "PM-16",
+      "area": "Molecular dynamics",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): NVE argon-like Lennard-Jones fixture measured relative energy drift 3.3e-5 over 2000 steps (asserted <1e-4), momentum relative drift <1e-12, minimum-image pair forces, velocity-Verlet integration (md)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/md.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib md -- --nocapture",
+      "limitations": "Truncated-and-shifted LJ (2.5 sigma default) with the unshifted force truncated at the cutoff; direct O(n^2) summation, no neighbour lists, Ewald electrostatics, constraints or free-energy machinery; cutoff must not exceed half the shortest box length for minimum image to be meaningful.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Neighbour lists and Ewald electrostatics; thermostats/barostats."
+    },
+    {
+      "id": "PM-17",
+      "area": "Quantum wavepacket propagation",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): split-step Fourier (Strang) TDSE norm drift measured 8e-14 over the tested propagation; harmonic-oscillator half-period sign flip reproduced to 1e-6; exact particle-in-a-box and harmonic spectra (quantum)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/quantum.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib quantum -- --nocapture",
+      "limitations": "1D single-particle periodic box only; no multi-particle, higher-dimensional or self-consistent-field physics. FFT negative-frequency wrap-around follows the documented grid convention.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Higher-dimensional propagation; interacting multi-particle cases."
+    },
+    {
+      "id": "PM-18",
+      "area": "Astrophysical reference models",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 sinc profile/first zero pi and n=3 first zero 6.89684862 reproduced to ~1e-8 relative in printed fixtures (assertions deliberately looser, <1%/<2%); Schwarzschild perihelion precession within 0.42% of the first-order formula on the tested configuration (astro)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/astro.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib astro -- --nocapture",
+      "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate. No stellar evolution, galactic dynamics or cosmology.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Reviewed astrophysical-fluids and stellar-structure spikes."
+    },
+    {
+      "id": "PM-19",
+      "area": "Radiation exchange and equations of state",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): blackbody emissive power, Wien displacement and two-surface enclosure net exchange against analytic values (radiation); van der Waals critical point for CO2 Tc=303.78 K vs 304.1 K experiment (within 0.2%; asserted <2%) and Pc=7.394e6 Pa (eos)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/radiation.rs",
+        "crates/physis-sim/src/eos.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib radiation --lib eos -- --nocapture",
+      "limitations": "Exchange formula assumes the F12=1 equal-area two-surface enclosure (the stored view factor is validated/reported but does not rescale the formula; no third reradiating surface). Van der Waals agreement follows the fitted a/b per gas, not a universal prediction.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Multi-surface radiosity enclosure form; per-fluid fitted-parameter datasets."
+    },
+    {
+      "id": "PM-20",
+      "area": "Thermoelasticity and electromagnetic induction",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): free thermal strain alpha*dT and fully constrained stress/force -E*alpha*dT (thermoelastic); Faraday/Lenz EMF (incl. N-turn and mutual), solenoid inductance mu0*N^2*A/l, reluctance/flux and 1/2*L*I^2 hand values (induction)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/thermoelastic.rs",
+        "crates/physis-sim/src/induction.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib thermoelastic --lib induction -- --nocapture",
+      "limitations": "Uniform uniaxial bar (no thermal gradients, bending or plasticity) and lumped magnetic circuits (no eddy currents or distributed fields). MU0 in induction is the CODATA approximate 1.25663706127e-6, differing in the last shown digits from em::MU_0's exact derived value, as documented.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Graded/coupled thermoelastic cases; induction-diffusion coupling."
+    },
+    {
+      "id": "PM-21",
+      "area": "Polarisation and radiative transfer",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Jones rotation/polarizer intensities, polarized Fresnel s/p reflectance-transmittance and two-stream hemispheric reflect/transmit against analytic cases (polarization)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/polarization.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib polarization -- --nocapture",
+      "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a hemispheric approximation, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Stokes-vector handling for partially polarized light; multi-stream transfer."
+    },
+    {
+      "id": "PM-22",
+      "area": "Earth, atmosphere and ocean models",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Darcy flux and confined-aquifer 1D head solve with face fluxes, wave1d analytic cases (earth); emission temperature, dry adiabatic lapse rate and potential temperature closed forms (atmosphere); M2/S2/N2/K1/O1 harmonic constituent sums (ocean)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/earth.rs",
+        "crates/physis-sim/src/atmosphere.rs",
+        "crates/physis-sim/src/ocean.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib earth --lib atmosphere --lib ocean -- --nocapture",
+      "limitations": "Confined saturated 1D aquifer only; atmosphere relations are stateless analytic endmembers (the integrating weather module is separate, with its own constants); tides are equilibrium harmonics at zero phase — local amplitudes/phases for a real port come from observation.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Heterogeneous/unconfined groundwater; gauged tidal constituent fits."
+    },
+    {
+      "id": "PM-23",
+      "area": "Flight attitude dynamics",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): quaternion kinematics coupled to body-frame Euler equations with diagonal inertia, RK4 propagation, torque-free fixture checks (aero6dof)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/aero6dof.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib aero6dof -- --nocapture",
+      "limitations": "Attitude propagation only: torque is a caller-supplied body-frame input; no gravity, aerodynamics, control or translational dynamics, so this is not a flight model.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Coupled translational 6-DOF with aerodynamic/gravity models."
+    },
+    {
+      "id": "PM-24",
+      "area": "Orbital perturbations",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): first-order secular J2 nodal regression and apsidal precession against closed forms; ISS-like orbit measured -5.02 deg/day nodal rate (asserted within 20% of -5 deg/day) (perturbations)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/perturbations.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib perturbations -- --nocapture",
+      "limitations": "Secular rates only: no short-periodic terms, drag or third-body perturbations. Point-mass orbits live in orbit.rs; relativistic precession in astro.rs.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Higher-order zonal and short-periodic terms."
+    },
+    {
+      "id": "PM-25",
+      "area": "Ecology population dynamics",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Lotka-Volterra coexistence equilibrium (gamma/delta, alpha/beta) and linearised period 2pi/sqrt(alpha*gamma) near equilibrium, logistic-growth closed form, classic RK4 integration (ecology)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/ecology.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib ecology -- --nocapture",
+      "limitations": "Lotka-Volterra cycles are conservative and neutrally stable with amplitude-dependent period far from equilibrium (RK4 phase error accumulates); no stochasticity, age structure or spatial dynamics.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Stochastic and age-structured populations."
+    },
+    {
+      "id": "PM-26",
+      "area": "Integrated environment scenarios",
+      "evidence_level": "E1",
+      "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios)",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/scenarios.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib scenarios -- --nocapture",
+      "limitations": "Deliberately reduced toy couplings: 1-4 state variables, prescribed forcing, hand-set constant parameters, SI units. Not validated forecasts — predictive use requires measured boundary conditions, calibrated parameters, convergence studies and observation comparison. Scenario couplings are bespoke code, not executions of the physis-runtime coupling graph.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Gauged scenario datasets; adoption of the runtime coupling graph by scenarios."
     }
   ]
 }

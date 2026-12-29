@@ -6,7 +6,7 @@ Physis is a declarative, physics-native language for describing domains,
 materials, fields, conservation laws, reactions, multiphysics couplings and
 solver strategy in math-aligned syntax, with the long-term goal of a compiler
 that checks dimensions, topological form, frame and conservation before
-generating numerical code. The current tree is a 19-member workspace (18
+generating numerical code. The current tree is a 21-member workspace (20
 crates in `crates/` plus `xtask`) that runs a vertical slice end to end:
 **Stage 1 (syntax, typed PhysIR and the checker) is done**, much of
 **Stages 2–3 (lowering and library-level solvers) is implemented across the
@@ -97,7 +97,42 @@ listed below.
   ranges (not certified design data), a format-v1 JSON registry with
   revision bumping, and assignment provenance validation. Evidence
   entries PM-13..PM-15 (39 total) and three capability-matrix rows
-  (32 areas) record the bounded claims; `physis solid` is unchanged.
+  (32 areas) record the bounded claims; `physis solid` is unchanged
+  at that point (its Gmsh volumes have since migrated onto
+  `physis-mesh`; see the Waves 5-12 bullet below).
+- Waves 5-12 slices (library-level unless stated; each under its
+  exploratory wave — see `docs/scientific-roadmap.md`): `physis-runtime`
+  gained the `simulate` driver (extraction complete, no cross-crate
+  by-path sharing), a Jacobi coupling graph with conservative 1D remap
+  and all-or-nothing rollback, and an in-process domain-extension
+  registry trait; `physis resume --model` continues equation runs from
+  checkpoint fields (fixed-timestep exactness only). Added the
+  `physis-validation` crate (convergence fit, FD Jacobian + Morris,
+  Monte Carlo/Sobol UQ, experiment compare) behind the CLI study
+  commands `verify`/`converge`/`uncertainty`/`validate`/`benchmark`/
+  `inspect` and `compile --explain`; the `physis-distributed` crate
+  (thread halo exchange bitwise vs serial, scaling metrics, MPI and
+  multi-GPU explicitly `BackendUnavailable`); `physis-io` XDMF/Zarr/
+  npy dataset formats (HDF5/NetCDF return `UnsupportedBackend`) and
+  visualisation primitives (ray marching, streamlines, sections,
+  uncertainty overlays); `physis-sim` domain modules (radiation
+  enclosure, van der Waals EOS with the CO2 critical point within 0.2%,
+  thermoelasticity, induction, Jones/Fresnel/two-stream, Darcy
+  groundwater + seismic wave1d, atmosphere, tides, aero6dof attitude,
+  J2 perturbations, ecology) plus eight reduced coupled scenarios with
+  balance checks (reduced models, not validated forecasts), Lennard-
+  Jones molecular dynamics (NVE drift 3.3e-5 over 2000 steps) and TDSE
+  split-step FFT quantum propagation (norm drift 8e-14), and astro
+  reference models (N-body binary, Lane-Emden zeros, Schwarzschild
+  precession 0.42%); `physis-mesh` Gmsh 4.1 ASCII, STEP brep walker,
+  cut-cell fractions and Rivara remeshing; `physis-materials` 20-record
+  quadratic-T v2 with backward-compatible JSON; laminate
+  homogenisation with POD and surrogate fidelity selection; and the
+  Python `Model`/`Plan`/`Result` API over FFI
+  `run_source`/`run_source_with_duration`. Evidence registry and
+  capability matrix grew to 60 entries / 53 areas (EQ-15..17,
+  PM-16..26, EX-04..10; bounded E2 where analytic/balance tests exist,
+  E1 for registry/formats/Python/study/distributed gates; no E4/E5).
 
 ## 0.2.1 — 2026-12-26
 

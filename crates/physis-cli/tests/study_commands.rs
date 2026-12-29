@@ -1,0 +1,353 @@
+//! End-to-end tests for the study commands: verify, converge,
+//! uncertainty, validate, benchmark, inspect and compile --explain.
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, path::PathBuf};
+
+fn temp_path(tag: &str, extension: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "physis-study-{tag}-{}-{nanos}.{extension}",
+        std::process::id()
+    ))
+}
+
+fn example(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/equations")
+        .join(name)
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn invoke(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_physis"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn arg_of(path: &std::path::Path) -> String {
+    path.to_str().expect("temp path is UTF-8").to_owned()
+}
+
+#[test]
+fn verify_oscillator_reports_counts() {
+    let file = example("oscillator.phys");
+    let out = invoke(&["verify", &arg_of(&file)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    for needle in [
+        "fields: 2",
+        "laws: 1",
+        "solve_clauses: 1",
+        "compiled_fields: 2",
+    ] {
+        assert!(
+            report.contains(needle),
+            "verify report missing {needle:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn verify_broken_module_fails() {
+    let file = temp_path("broken", "phys");
+    fs::write(&file, "field broken").unwrap();
+    let out = invoke(&["verify", &arg_of(&file)]);
+    assert!(!out.status.success(), "broken module unexpectedly verified");
+    assert!(stderr(&out).contains("error"), "{}", stderr(&out));
+    let _ = fs::remove_file(&file);
+}
+
+#[test]
+fn compile_explain_adds_lines_without_changing_default() {
+    let file = example("oscillator.phys");
+    let plain = invoke(&["compile", &arg_of(&file)]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let plain_out = stdout(&plain);
+    assert!(!plain_out.contains("explain:"), "{plain_out}");
+    let explained = invoke(&["compile", &arg_of(&file), "--explain"]);
+    assert!(explained.status.success(), "{}", stderr(&explained));
+    let explained_out = stdout(&explained);
+    assert!(
+        explained_out.starts_with(&plain_out),
+        "explain output must extend the default plan: {explained_out}"
+    );
+    for needle in [
+        "explain:",
+        "field displacement: unit m, operators: source",
+        "field speed: unit m/s, operators: source",
+        "law Motion: 2 statement(s)",
+        "solve Swing: timestep=fixed",
+    ] {
+        assert!(
+            explained_out.contains(needle),
+            "explain output missing {needle:?}: {explained_out}"
+        );
+    }
+}
+
+#[test]
+fn converge_heat3d_fits_an_order() {
+    let file = example("heat_3d.phys");
+    let out = invoke(&[
+        "converge",
+        &arg_of(&file),
+        "--grids",
+        "4,8,16",
+        "--observable",
+        "temp",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("observable: temp"), "{report}");
+    assert!(report.contains("(finest)"), "{report}");
+    assert!(report.contains("fitted_order: "), "{report}");
+    assert!(!report.contains("unavailable"), "{report}");
+}
+
+#[test]
+fn converge_two_grids_reports_unavailable_order() {
+    let file = example("oscillator.phys");
+    let out = invoke(&["converge", &arg_of(&file), "--grids", "4,8"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("observable: displacement"), "{report}");
+    assert!(report.contains("fitted_order: unavailable"), "{report}");
+}
+
+#[test]
+fn converge_rejects_a_single_grid() {
+    let file = example("oscillator.phys");
+    let out = invoke(&["converge", &arg_of(&file), "--grids", "4"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+#[test]
+fn uncertainty_oscillator_prints_stats() {
+    let file = example("oscillator.phys");
+    let out = invoke(&[
+        "uncertainty",
+        &arg_of(&file),
+        "--param",
+        "displacement=1±0.01",
+        "--samples",
+        "8",
+        "--seed",
+        "42",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    for needle in [
+        "observable: displacement",
+        "samples: 8",
+        "mean:",
+        "std:",
+        "q0.5:",
+    ] {
+        assert!(
+            report.contains(needle),
+            "uncertainty report missing {needle:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn uncertainty_rejects_compound_initial_value() {
+    let file = example("heat_3d.phys");
+    let out = invoke(&[
+        "uncertainty",
+        &arg_of(&file),
+        "--param",
+        "temp=300±1",
+        "--samples",
+        "2",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("plain numeric literal"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn validate_with_temp_csv_prints_coverage() {
+    let file = example("oscillator.phys");
+    let csv = temp_path("dataset", "csv");
+    fs::write(
+        &csv,
+        "field,value,uncertainty
+displacement,0.0,0.001
+",
+    )
+    .unwrap();
+    let out = invoke(&["validate", &arg_of(&file), "--dataset", &arg_of(&csv)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("n: 1"), "{report}");
+    assert!(report.contains("coverage: "), "{report}");
+    let _ = fs::remove_file(&csv);
+}
+
+#[test]
+fn validate_rejects_bad_csv() {
+    let file = example("oscillator.phys");
+    let csv = temp_path("bad-dataset", "csv");
+    fs::write(&csv, "nope\n").unwrap();
+    let out = invoke(&["validate", &arg_of(&file), "--dataset", &arg_of(&csv)]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("field,value,uncertainty"),
+        "{}",
+        stderr(&out)
+    );
+    let _ = fs::remove_file(&csv);
+}
+
+#[test]
+fn inspect_checkpoint_report_and_garbage() {
+    let file = example("oscillator.phys");
+    let checkpoint = temp_path("inspect-checkpoint", "json");
+    let _ = fs::remove_file(&checkpoint);
+    let out = invoke(&[
+        "run",
+        &arg_of(&file),
+        "--steps",
+        "3",
+        "--checkpoint-out",
+        &arg_of(&checkpoint),
+    ]);
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    let out = invoke(&["inspect", &arg_of(&checkpoint)]);
+    assert!(
+        out.status.success(),
+        "inspect checkpoint failed: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("solver_id: physis-equations"),
+        "{}",
+        stdout(&out)
+    );
+    let _ = fs::remove_file(&checkpoint);
+
+    let out = invoke(&["run", &arg_of(&file), "--steps", "3", "--json"]);
+    assert!(out.status.success(), "run --json failed: {}", stderr(&out));
+    let report_file = temp_path("inspect-report", "json");
+    fs::write(&report_file, stdout(&out)).unwrap();
+    let out = invoke(&["inspect", &arg_of(&report_file)]);
+    assert!(
+        out.status.success(),
+        "inspect report failed: {}",
+        stderr(&out)
+    );
+    let report = stdout(&out);
+    assert!(report.contains("backend: "), "{report}");
+    assert!(report.contains("grid: "), "{report}");
+    let _ = fs::remove_file(&report_file);
+
+    let garbage = temp_path("inspect-garbage", "txt");
+    fs::write(&garbage, "hello").unwrap();
+    let out = invoke(&["inspect", &arg_of(&garbage)]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("unsupported inspect target"),
+        "{}",
+        stderr(&out)
+    );
+    let _ = fs::remove_file(&garbage);
+}
+
+#[test]
+fn inspect_zarr_directory_lists_arrays() {
+    let dir = temp_path("inspect-zarr", "zarr");
+    let array_dir = dir.join("temperature");
+    fs::create_dir_all(&array_dir).unwrap();
+    fs::write(dir.join("zarr.json"), r#"{"zarr_format":2}"#).unwrap();
+    fs::write(
+        array_dir.join(".zarray"),
+        r#"{"shape":[2, 3],"dtype":"<f8","chunks":[2, 3]}"#,
+    )
+    .unwrap();
+    let out = invoke(&["inspect", &arg_of(&dir)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("arrays: 1"), "{report}");
+    assert!(
+        report.contains("array temperature: shape [2, 3]"),
+        "{report}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn benchmark_scientific_from_repo_root() {
+    let out = Command::new(env!("CARGO_BIN_EXE_physis"))
+        .args(["benchmark", "--suite", "scientific"])
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("metrics: "), "{report}");
+    assert!(report.contains("metric advection_2d_order: "), "{report}");
+}
+
+#[test]
+fn benchmark_rejects_unknown_suite() {
+    let out = invoke(&["benchmark", "--suite", "bogus"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
+#[test]
+fn help_and_completions_document_study_commands() {
+    let out = invoke(&["--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = stdout(&out);
+    for needle in [
+        "verify",
+        "converge",
+        "uncertainty",
+        "validate",
+        "benchmark",
+        "inspect",
+    ] {
+        assert!(
+            help.contains(needle),
+            "top-level help missing {needle:?}: {help}"
+        );
+    }
+    let out = invoke(&["uncertainty", "--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("plain numeric literal"),
+        "{}",
+        stdout(&out)
+    );
+    let out = invoke(&["validate", "--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("field,value,uncertainty"),
+        "{}",
+        stdout(&out)
+    );
+    let out = invoke(&["completions", "bash"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("converge"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("uncertainty"), "{}", stdout(&out));
+}

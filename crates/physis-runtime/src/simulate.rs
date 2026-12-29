@@ -2,14 +2,14 @@
 //! rendering the run report.
 //!
 //! The CPU path is the `physis-discir` reference solver. The GPU path runs the
-//! same flux-form thermal step on Metal in double-single (see `crate::gpu` and
+//! same flux-form thermal step on Metal in double-single (see the `physis` binary's GPU module and
 //! `physis_gpu::DsTransportSolver`), reads the field back at census intervals
 //! and accumulates the conservation totals in `f64` on the host.
 
 #![allow(unexpected_cfgs)]
 
 #[path = "equations.rs"]
-pub(crate) mod equations;
+pub mod equations;
 
 use std::fmt;
 use std::time::Duration;
@@ -93,7 +93,7 @@ pub const FLOW_SPLIT: &str = "momentum prediction (advection, viscosity, buoyanc
      pressure projection -> energy advection-diffusion with the projected velocity";
 
 /// Refuse a stalled or non-finite step before entering another solver iteration.
-pub(crate) fn advance_time(time: f64, dt: f64, horizon: f64) -> Result<f64, String> {
+pub fn advance_time(time: f64, dt: f64, horizon: f64) -> Result<f64, String> {
     let next = time + dt;
     if !next.is_finite() || next <= time {
         return Err(format!(
@@ -154,7 +154,7 @@ pub struct Outcome {
     pub mpm: Option<MpmOutcome>,
     /// Final-count statistics and ledger, for a stochastic population run.
     pub population: Option<PopulationOutcome>,
-    pub(crate) equations: Option<equations::Report>,
+    pub equations: Option<equations::Report>,
     /// How a declared `surrogate` clause was resolved.
     pub surrogate: Option<SurrogateOutcome>,
     /// Final scalar field of the run, when the solver can export one.
@@ -1318,7 +1318,7 @@ fn execute_population(config: &PopulationConfig) -> Result<Outcome, String> {
 /// # Errors
 ///
 /// Returns a message when the request is not a positive finite number.
-pub(crate) fn clamp_coupled_dt(
+pub fn clamp_coupled_dt(
     flow: &IncompressibleFlow,
     thermal: &AdvectionDiffusion,
     cfl: &CflControl,
@@ -1346,7 +1346,7 @@ pub(crate) fn clamp_coupled_dt(
 /// # Errors
 ///
 /// Returns a message when the request is not a positive finite number.
-pub(crate) fn clamp_coupled_dt3d(
+pub fn clamp_coupled_dt3d(
     flow: &IncompressibleFlow3D,
     thermal: &AdvectionDiffusion3D,
     cfl: &CflControl3D,
@@ -1373,7 +1373,7 @@ pub(crate) fn clamp_coupled_dt3d(
 /// The momentum step is pluggable through [`CoupledFlow`]; the energy step is
 /// pluggable here so the GPU path can reuse the same loop, step clamp, body
 /// bookkeeping and conservation ledger.
-pub(crate) trait CoupledThermal {
+pub trait CoupledThermal {
     /// Backend label printed in the report, e.g. `cpu` or `gpu (metal)`.
     fn backend(&self) -> String;
     /// The current temperature field on the host.
@@ -1407,7 +1407,7 @@ pub(crate) trait CoupledThermal {
 /// the same step into [`IncompressibleFlow::predict_velocity`], a device
 /// [`physis_gpu::PressureProjection`] and the velocity update, so the coupled
 /// loop itself — step clamp, body bookkeeping and energy ledger — is shared.
-pub(crate) trait CoupledFlow {
+pub trait CoupledFlow {
     /// Advances the momentum equations by one projected step and reports the
     /// same diagnostics a host [`IncompressibleFlow::step`] would.
     fn advance(
@@ -1422,7 +1422,7 @@ pub(crate) trait CoupledFlow {
 }
 
 /// The host momentum step: prediction and IC(0) pressure projection together.
-pub(crate) struct HostFlow;
+pub struct HostFlow;
 
 impl CoupledFlow for HostFlow {
     fn advance(
@@ -1632,7 +1632,7 @@ fn execute_flow(
 
 /// Runs the coupled thermal–flow configuration with a pluggable momentum step
 /// and a pluggable energy step.
-pub(crate) fn execute_coupled<T, F, S>(
+pub fn execute_coupled<T, F, S>(
     config: &FlowThermalConfig,
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
@@ -2019,7 +2019,7 @@ fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, S
 
 /// Total force on the sphere from a declared uniform interface traction:
 /// `traction × 4πR²`, in N.
-pub(crate) fn traction_force_3d(config: &FlowThermal3DConfig) -> Option<[f64; 3]> {
+pub fn traction_force_3d(config: &FlowThermal3DConfig) -> Option<[f64; 3]> {
     config.body_traction.map(|traction| {
         let area = 4.0 * std::f64::consts::PI * config.sphere_radius.powi(2);
         [traction[0] * area, traction[1] * area, traction[2] * area]
@@ -2042,7 +2042,7 @@ fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
 
 /// Rebuilds the piecewise volumetric heat capacity and thermal diffusivity for
 /// the moving 3D body, so the material rasterisation follows it.
-pub(crate) fn phase_fields_3d(
+pub fn phase_fields_3d(
     config: &FlowThermal3DConfig,
     region: &Region3D,
 ) -> (HeatCapacity3D, Scalar3D) {
@@ -2068,7 +2068,7 @@ pub(crate) fn phase_fields_3d(
 }
 
 /// Turns a 3D conservation report into the shared report type.
-pub(crate) fn conservation_3d(
+pub fn conservation_3d(
     config: &FlowThermal3DConfig,
     report: physis_discir::ConservationReport3D,
 ) -> ConservationReport {
@@ -2493,17 +2493,17 @@ fn execute_flow3d_free(
 
 /// Vertical velocity in the column of fluid above the body.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Plume {
+pub struct Plume {
     /// Mean cell-centred upward velocity over the whole column, m/s.
-    pub(crate) mean: f64,
+    pub mean: f64,
     /// Number of cells in the column.
-    pub(crate) cells: usize,
+    pub cells: usize,
     /// Fastest cell-centred upward velocity in the column, m/s.
-    pub(crate) peak: f64,
+    pub peak: f64,
     /// Distance of the peak from the body's axis, in m.
-    pub(crate) peak_offset: f64,
+    pub peak_offset: f64,
     /// Mean upward velocity over the column's outer band at the peak's row.
-    pub(crate) edge: f64,
+    pub edge: f64,
 }
 
 /// Measures the column of fluid above the body: `|x - x_c| < 2R` and
@@ -2577,7 +2577,7 @@ fn plume_profile(
 /// Measures the 3D column of fluid above the body:
 /// `|x - x_c| < 2R`, `|z - z_c| < 2R` and `1R < y - y_c < 4R`, mirroring the
 /// 2D plume column and its return-flow edge band.
-pub(crate) fn plume_profile3d(
+pub fn plume_profile3d(
     flow: &IncompressibleFlow3D,
     sphere: &Region3D,
     centre: [f64; 3],
@@ -3825,7 +3825,7 @@ pub fn execute_amr(
 }
 
 /// Prepared inputs for one 2D adaptive conduction run.
-pub(crate) struct AmrSetup {
+pub struct AmrSetup {
     pub amr_config: AmrConfig,
     pub intervals: u32,
     pub coarse_dt: f64,
@@ -3846,7 +3846,7 @@ pub(crate) struct AmrSetup {
 /// Returns a message when the grid does not decompose into square bricks of
 /// the base brick side, when the maximum level is outside the patch's range,
 /// or when the CFL control rejects the step.
-pub(crate) fn amr_setup(
+pub fn amr_setup(
     config: &ThermalConfig,
     max_level: u8,
     step_cap: Option<u32>,
@@ -4018,7 +4018,7 @@ pub fn execute_amr3d(
 /// Shared setup for a 3D adaptive conduction run: brick decomposition, coarse
 /// interval and the grid-averaged scalar model. The CPU and device adaptive
 /// drivers both start from these numbers.
-pub(crate) struct Amr3dSetup {
+pub struct Amr3dSetup {
     pub amr_config: AmrConfig3D,
     pub intervals: u32,
     pub coarse_dt: f64,
@@ -4039,7 +4039,7 @@ pub(crate) struct Amr3dSetup {
 /// Returns a message when the grid does not decompose into cubic bricks of the
 /// base brick side, when the maximum level is outside the patch's range, or
 /// when the CFL control rejects the step.
-pub(crate) fn amr3d_setup(
+pub fn amr3d_setup(
     config: &Thermal3DConfig,
     max_level: u8,
     step_cap: Option<u32>,
@@ -5990,11 +5990,11 @@ fn ledger_closes(
 }
 
 /// Sums the per-cell concentration fields into total moles per species.
-pub(crate) fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
+pub fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
     state.iter().map(Scalar2D::volume_integral).collect()
 }
 
-pub(crate) fn supplied_element_content(
+pub fn supplied_element_content(
     formula: &Formula,
     supplied: f64,
 ) -> std::collections::BTreeMap<String, f64> {
@@ -6201,7 +6201,7 @@ fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
     change
 }
 
-pub(crate) fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
+pub fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64) {
     let mut min = f64::INFINITY;
     let mut total = KahanSum::new();
     let mut count = 0;
@@ -6219,7 +6219,7 @@ pub(crate) fn tissue_statistics(state: &Scalar2D, region: &Region) -> (f64, f64)
     (min, mean)
 }
 
-pub(crate) fn penetration_depth(state: &Scalar2D, wall_value: f64) -> f64 {
+pub fn penetration_depth(state: &Scalar2D, wall_value: f64) -> f64 {
     let grid = state.grid();
     let target = wall_value / std::f64::consts::E;
     let mut previous = column_mean(state, 0);
@@ -6259,7 +6259,7 @@ fn mean_temperature(temperature: &Scalar2D, region: &Region) -> f64 {
     total.value() / count as f64
 }
 
-pub(crate) fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
+pub fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f64 {
     let count = region.count();
     if count == 0 {
         return f64::NAN;

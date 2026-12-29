@@ -6,12 +6,17 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Deterministic runtime sessions and checkpoints for Physis"
 
+[features]
+default = ["surrogate"]
+surrogate = ["dep:physis-surrogate"]
+
 [dependencies]
 physis-core.workspace = true
 physis-discir.workspace = true
 physis-equations.workspace = true
 physis-mpm.workspace = true
 physis-reaction.workspace = true
+physis-surrogate = { workspace = true, optional = true }
 physis-syntax.workspace = true
 
 [lints]

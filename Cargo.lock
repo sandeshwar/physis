@@ -748,6 +748,7 @@ dependencies = [
  "physis-sim",
  "physis-surrogate",
  "physis-syntax",
+ "physis-validation",
 ]
 
 [[package]]
@@ -761,6 +762,10 @@ dependencies = [
  "physis-core",
  "physis-space",
 ]
+
+[[package]]
+name = "physis-distributed"
+version = "0.2.1"
 
 [[package]]
 name = "physis-equations"
@@ -841,6 +846,7 @@ dependencies = [
  "physis-equations",
  "physis-mpm",
  "physis-reaction",
+ "physis-surrogate",
  "physis-syntax",
 ]
 
@@ -848,6 +854,7 @@ dependencies = [
 name = "physis-scale"
 version = "0.2.1"
 dependencies = [
+ "physis-equations",
  "physis-space",
 ]
 
@@ -872,6 +879,13 @@ dependencies = [
 [[package]]
 name = "physis-syntax"
 version = "0.2.1"
+
+[[package]]
+name = "physis-validation"
+version = "0.2.1"
+dependencies = [
+ "physis-core",
+]
 
 [[package]]
 name = "pin-project-lite"

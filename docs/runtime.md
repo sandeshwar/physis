@@ -160,29 +160,144 @@ let mut session = Session::restore(&stepper, &cp, rebuild)?;
 session.step(&stepper, dt)?;
 ```
 
+## Coupling graph: Jacobi exchange with all-or-nothing rollback
+
+`physis_runtime::coupling` generalises the single-session contract to
+several participants. A participant is any solver that can advance its
+own state by a small step, consume exchange fields produced by other
+participants, offer new exchange fields, and snapshot/restore its full
+state through named fields (`checkpoint_fields` / `restore_fields` —
+the same representation as this crate's checkpoints).
+
+`run_exchange` performs Jacobi-style exchange rounds: in each round
+every participant subcycles against the exchange fields collected at
+the end of the previous round (empty in the first round), so the
+exchange slice seen by every step in a round is frozen for the whole
+round. Outputs produced during a round are collected (filtered to the
+requested exchange fields, latest value per name) and become the next
+round's inputs. Exchange fields form one flat namespace shared by all
+participants, so participants should namespace their field names
+(e.g. `a.temp`, `b.temp`). A one-dimensional conservative remapping
+helper moves a field between two participants' grids while preserving
+the total.
+
+Rollback is all-or-nothing per round: at the start of every round all
+participants are snapshotted; if any participant step fails during the
+round, every participant is restored from its pre-round snapshot and
+the failure is returned. Earlier successful rounds stay committed; a
+failed round leaves no trace in any participant whose snapshot/restore
+round-trips its full continuation state. If a restore itself fails,
+all remaining restores are still attempted and the extra failures are
+appended to the returned message.
+
+Scope limits: the driver does not schedule work in parallel, perform
+implicit (simultaneous) coupling solves, or remap fields in higher
+dimensions. This is a library-level graph: the scenario couplings in
+`physis-sim` are still bespoke code per scenario (see
+[domains](domains.md)),
+not executions of this graph.
+
+## Domain extension registry (in-process only)
+
+`physis_runtime::registry` is the in-process domain-extension
+interface. A contributor adds a domain without touching core dispatch
+by (1) implementing `DomainExtension` (`domain_id`, `describe`,
+`check_source`, `run_source`) for a new type, (2) boxing it and
+registering it in a `DomainRegistry`, and (3) letting callers dispatch
+by domain id via `DomainRegistry::check` / `run`.
+
+There is **no dynamic plugin loading**: no `dlopen`, no plugin ABI, no
+runtime code loading anywhere in this workspace. An extension is
+ordinary Rust code linked into the same binary. Registration conflicts
+are `RegistryError::DuplicateDomain`; dispatch to an unregistered id is
+`RegistryError::UnknownDomain`; domain-level failures should be
+reported as `RegistryError::ExtensionFailed` (via `RegistryError::failed`
+so the domain id is filled in) and pass through dispatch unchanged.
+
+## Python and FFI entry points
+
+The simulation driver (`simulate`, with its `equations` reporting
+submodule) now lives in `physis-runtime`; both the CLI and `physis-ffi`
+depend on it normally (see Scope below). `physis-ffi` re-exports
+`physis_runtime::lower` and `physis_runtime::simulate` at its crate
+root. The C ABI gained source-string entry points alongside
+`physis_run_file`:
+
+- `physis_run_source(source, …)` runs source text through `physis check`
+  and the shared lowering, emitting the same JSON report as the CLI.
+- `physis_run_source_with_duration(source, duration_seconds, …)` runs
+  with the solve horizon overridden (a NaN/infinite duration is
+  rejected); duration `0` or negative means the model's own horizon.
+
+The Python binding (`bindings/python/physis`) exposes this as
+`check(source)`, `run_file(path)`, `run_source(source, duration=None)`,
+`checkpoint_info(path)`, and a small object layer:
+`load(source_or_path)` / `Model(source)` with `Model.check()`,
+`Plan(model).run(duration=…)` returning a `Result` with `.json`,
+`.conservation` (the report's `*_drift` fields, or `None`), and
+`.validation_status`. `Result.export(path)` writes JSON only;
+`.h5`/`.hdf5`/`.nc` paths raise `ValueError` honestly (no HDF5/NetCDF
+backend is linked — see [visualization](visualization.md)). The
+duration override rewrites the model's solve horizon before lowering;
+it is not a second integration mode.
+
+## `resume --model` continuation semantics
+
+Bare `physis resume <checkpoint>` validates and reports a checkpoint
+only; it does not continue a run (see Scope). With `--model <file.phys>`
+it continues an equation run:
+
+- The checkpoint must carry `solver_id` `physis-equations` and per-field
+  values beyond the synthetic `values` entry; anything else is rejected
+  (exit 2).
+- The model is compiled fresh at its default grid. The program's
+  declared `total_steps` is compared with the checkpoint `step`: a
+  checkpoint step equal to `total_steps` reports already complete and
+  exits 0 without running; a step past `total_steps` is an error
+  (exit 2).
+- The per-field checkpoint values seed a continuation at the
+  checkpoint time for the remaining steps to the model horizon,
+  through the equations program's initial values — **not** through a
+  runtime `Session`. The `Session` stepper still does not drive the CLI
+  run loop (Phase 1's remaining item).
+- **Fixed-timestep exactness caveat:** `total_steps` is exact only for
+  fixed-timestep programs, so split-run exactness (interrupted +
+  resumed == uninterrupted, drift 0 on the tested oscillator) is
+  claimed only there. For programs whose step count is not fixed in
+  advance, the remaining-step arithmetic is nominal, not exact.
+- `--json` prints the same JSON report as `run --json` for the
+  continuation leg and requires `--model`.
+
 ## Scope: what this does not change yet
 
 This crate is deliberately only the shared lifecycle. Three limitations are
 part of the current design, not oversights:
 
-- **The FFI still includes one CLI module by path.** Wave 2 extraction moved
-  `lower` and `constitutive` into `physis-runtime`, which both the CLI and
-  `physis-ffi` depend on, so the FFI no longer `#[path]`-includes the
-  lowering. `physis-ffi` still compiles the CLI's `simulate.rs` via
-  `#[path = "..."]` (transitional, so the embedded report stays identical to
-  the CLI report; see the Relationship-to-CLI section in
-  `crates/physis-ffi/src/lib.rs`). Removing that last by-path include is the
-  remaining Phase 1 migration
-  ([roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
+- **Simulation extraction is complete; no cross-crate by-path sharing
+  remains.** `lower`/`constitutive` moved in Wave 2, and `simulate`
+  (with its `equations` reporting submodule) has since moved into
+  `physis-runtime` as well: `physis-ffi` re-exports
+  `physis_runtime::simulate` and `physis-cli` does the same, so neither
+  compiles the other's source by path. Inside `physis-runtime`,
+  `simulate.rs` still pulls in its sibling `equations.rs` with one
+  `#[path = "equations.rs"]` submodule attribute — module organisation
+  inside one crate, not cross-crate source sharing (the unrelated
+  pre-existing `#[path]` in `physis-discir`'s `flow3d` is likewise
+  intra-crate). The remaining Phase 1 item is not extraction but
+  drive: the runtime `Session` stepper does not yet drive the CLI
+  `run` loop ([roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
 - **CLI checkpoint-out/resume have landed; the Session still does not drive
   the CLI loop.** `physis run --checkpoint-out <path>` writes a v1 checkpoint
   after a successful run (equation programs only; other run kinds are
-  rejected), `physis resume <path>` validates and reports a checkpoint, and
-  Python `checkpoint_info(path)` inspects the same format (stdlib `json`,
-  no FFI call). Honest bounds: `resume` does **not** continue a simulation —
-  solver continuation uses the library `Session`/`Checkpoint` API — and the
-  `Session` stepper does not yet drive the CLI `run` loop; `--checkpoint-out`
-  is written from the completed equation run's outcome.
+  rejected), and Python `checkpoint_info(path)` inspects the same format
+  (stdlib `json`, no FFI call). Bare `physis resume <path>` validates and
+  reports a checkpoint only — it does not continue a simulation; with
+  `--model` it continues an equation run from the checkpoint fields
+  (see `resume --model` continuation semantics above), through the
+  equations program's initial values rather than a `Session`. Solver-
+  specific continuation without a model uses the library
+  `Session`/`Checkpoint` API (`Checkpoint::from_json` plus a session).
+  `--checkpoint-out` is written from the completed equation run's outcome.
 - **No portable cross-solver state.** A checkpoint carries the clock, step
   count, pending events, RNG state and the solver's declared named fields
   (each a `Vec<f64>`) — nothing else. There is no claim that one solver's checkpoint can

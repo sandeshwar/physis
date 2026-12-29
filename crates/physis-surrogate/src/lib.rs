@@ -91,6 +91,7 @@ pub mod regime;
 pub mod regime3d;
 pub mod runtime;
 pub mod runtime3d;
+pub mod selection;
 pub mod spectral;
 pub mod train;
 pub mod train3d;

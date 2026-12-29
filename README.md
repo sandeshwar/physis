@@ -592,10 +592,24 @@ diagnostics carry the offending expression's source span.
 - [Architecture](docs/architecture.md): the crate map, the equation compiler and specialized paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
-- [Evidence registry](docs/evidence-registry.json): machine-readable Wave-1
-  registry (27 entries + 8 constants) behind the capability matrix, generated
-  from `docs/evidence/*.json` and validated by `scripts/check-evidence.py`;
-  see `docs/evidence/README.md`.
+- [Evidence registry](docs/evidence-registry.json): machine-readable
+  evidence registry (60 entries + 8 constants; 53 capability areas)
+  behind the capability matrix, generated from `docs/evidence/*.json`
+  and validated by `scripts/check-evidence.py`; see
+  `docs/evidence/README.md`.
+- [Validation studies](docs/validation.md): convergence, sensitivity,
+  uncertainty and experiment-comparison APIs and the `physis` study
+  commands (`verify`/`converge`/`uncertainty`/`validate`/`benchmark`/
+  `inspect`, `compile --explain`).
+- [Distributed execution](docs/distributed.md): halo exchange, scaling
+  metrics, and the explicitly unavailable MPI/multi-GPU backends.
+- [Physics domains](docs/domains.md): radiation/EOS, thermoelasticity,
+  induction, polarisation, Earth/atmosphere/ocean, flight attitude,
+  orbital perturbations, ecology, reduced scenarios, MD, quantum and
+  astro reference models.
+- [Visualisation and dataset formats](docs/visualization.md): ray
+  marching, streamlines, sections, uncertainty overlays; XDMF/Zarr/npy
+  export with HDF5/NetCDF honestly unavailable.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
 - [Changelog](CHANGELOG.md): what each release contains and the commits behind
@@ -609,7 +623,7 @@ failure.
 
 ## Crates
 
-Seventeen library crates, the `physis-cli` driver and the `xtask` task runner:
+Eighteen library crates, the `physis-cli` driver and the `xtask` task runner (20 crates in `crates/` plus `xtask` = 21 workspace members):
 
 | Crate | Role |
 | --- | --- |
@@ -622,15 +636,17 @@ Seventeen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-gpu` | `wgpu`/Metal dense stencil, scalar waves, compiled uniform diffusion, double-single transport, momentum-prediction and pressure-projection steps; supplies the 2D and 3D thermal steps (conduction-only or coupled), the coupled 2D momentum prediction and pressure projection and reaction diffusion step at ≥ 65,536 cells, the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells with a geometric V-cycle and device-resident 3D velocity for `physis run --backend gpu` |
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA in 2D and 3D with permeable walls, spatial 3D tau-leaping, 1D reaction–diffusion bridge; supplies the 2D tissue network and the 3D spatial solver for `physis run` |
-| `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D) |
-| `physis-io` | VTK `.vti` and `.pvd` series plus PNG field export |
-| `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file` entry points that emit the CLI's JSON |
+| `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D); laminate homogenisation bounds and POD by method of snapshots |
+| `physis-io` | VTK `.vti` and `.pvd` series plus PNG field export; XDMF-subset, Zarr-like store and `.npy` dataset exporters (HDF5/NetCDF `UnsupportedBackend`) and visualisation primitives (ray marching, streamlines, sections, uncertainty) — see [visualization](docs/visualization.md) |
+| `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file`/`run_source`/`run_source_with_duration` entry points over the shared `physis-runtime` driver that emit the CLI's JSON |
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
-| `physis-runtime` | Shared simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps); library-level API, not yet on the CLI run path |
-| `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL/Gmsh 2.2 import plus STEP point extraction, SDF/CSG marching-tetrahedra meshing and tet/hex refinement (see [mesh](docs/mesh.md)) |
-| `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 14-record builtin library, format-v1 JSON registry and assignment provenance validation (see [materials](docs/materials.md)) |
-| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`, `simulate`, `mesh`, `materials`) |
+| `physis-runtime` | Shared lowering (`lower`/`constitutive`) and `simulate` driver used by CLI and FFI, simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps), Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry; the `Session` stepper does not yet drive the CLI run loop |
+| `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL import, Gmsh 2.2/4.1 ASCII import plus STEP point extraction and brep walker, SDF/CSG marching-tetrahedra meshing, tet/hex refinement, cut-cell volume fractions and Rivara remeshing (see [mesh](docs/mesh.md)) |
+| `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 20-record builtin library with a quadratic-T model, format-v1 JSON registry (pre-quadratic files still parse) and assignment provenance validation (see [materials](docs/materials.md)) |
+| `physis-validation` | Convergence-order fits, finite-difference Jacobians and Morris screening, seeded Monte Carlo/Sobol uncertainty quantification, and experiment comparison — behind the `physis` study commands (see [validation](docs/validation.md)) |
+| `physis-distributed` | Domain decomposition with thread halo exchange (bitwise vs serial), scaling-efficiency formulas, and backend adapters (MPI/multi-GPU explicitly unavailable) — see [distributed](docs/distributed.md) |
+| `physis-cli` | The `physis` driver (`check`, `compile` incl. `--explain`, `fmt`, `run`, `simulate`, `verify`, `converge`, `uncertainty`, `validate`, `benchmark`, `inspect`, `resume`, `mesh`, `materials`) |
 | `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
 ## Development checks

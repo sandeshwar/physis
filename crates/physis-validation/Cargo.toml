@@ -1,0 +1,13 @@
+[package]
+name = "physis-validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Convergence, sensitivity, uncertainty quantification and experiment comparison for Physis"
+
+[dependencies]
+physis-core.workspace = true
+
+[lints]
+workspace = true

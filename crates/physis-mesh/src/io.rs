@@ -11,17 +11,22 @@
 //!   binary STL (80-byte header, little-endian uint32 triangle count at
 //!   offset 80, 50 bytes per triangle). Vertices are welded by exact
 //!   coordinates, so shared corners become shared nodes.
-//! - Gmsh mesh format 2.2 only: the Nodes and Elements sections, keeping
+//! - Gmsh mesh format 2.2 (read_gmsh) and 4.1 ASCII (read_gmsh41), routed
+//!   together by read_gmsh_any: the Nodes and Elements sections, keeping
 //!   4-node tetrahedral elements (type 4) and ignoring point elements
 //!   (type 15). Arbitrary node ids are remapped to 0-based positions.
-//! - STEP (ISO 10303-21 text): a CARTESIAN_POINT extractor only; see the
-//!   read_step_points documentation.
+//!   Binary Gmsh 4.1 is rejected as UnsupportedFormat.
+//! - STEP (ISO 10303-21 text): a CARTESIAN_POINT extractor (read_step_points)
+//!   plus a brep-entity walker (read_step_brep_points) that collects the
+//!   CARTESIAN_POINTs reachable from MANIFOLD_SOLID_BREP entities and lists
+//!   entity types outside its known walker set. Neither evaluates STEP
+//!   geometry (surfaces, curves, placements are not interpreted).
 //!
 //! Everything here is std-only and works on in-memory text or bytes; callers
 //! own reading files from disk.
 
 use crate::mesh::{MeshError, Point, TetMesh, TriMesh};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn invalid_input(message: String) -> MeshError {
     MeshError::InvalidInput(message)
@@ -344,6 +349,8 @@ fn gmsh_node_error(node_id: i64) -> MeshError {
 /// IndexOutOfBounds for a reference to an unlisted node id, EmptyMesh when
 /// no tetrahedral elements survive, and InvalidInput for malformed or
 /// truncated sections.
+///
+/// Use read_gmsh_any to also accept Gmsh 4.1 ASCII input.
 pub fn read_gmsh(text: &str) -> Result<TetMesh, MeshError> {
     let lines: Vec<&str> = text.lines().collect();
     let mut version: Option<String> = None;
@@ -528,6 +535,328 @@ pub fn read_gmsh(text: &str) -> Result<TetMesh, MeshError> {
     Ok(TetMesh { nodes, tets })
 }
 
+fn peek_gmsh_format_tokens(text: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut scan = 0;
+    while let Some(line) = next_nonempty_line(&lines, &mut scan) {
+        if line.trim() == "$MeshFormat" {
+            let format_line = next_nonempty_line(&lines, &mut scan)?;
+            return Some(format_line.split_whitespace().map(str::to_string).collect());
+        }
+    }
+    None
+}
+
+/// Read a Gmsh 4.1 ASCII tetrahedral mesh from text.
+///
+/// Only the ASCII form (MeshFormat file type 0) is supported; binary 4.1
+/// (file type 1) is rejected as UnsupportedFormat, as is any format
+/// version other than 4.1. The entity-blocked Nodes and Elements
+/// sections are parsed (node tags remapped to 0-based positions in listed
+/// order, every element node reference validated); PhysicalNames,
+/// Entities, Periodic and any other sections are skipped to their
+/// matching End marker. Element type 4 (4-node tetrahedron) is kept and
+/// type 15 (point) is ignored; any other element type is
+/// UnsupportedFormat naming the type. Declared header totals (node and
+/// element counts) must match the blocks that follow.
+///
+/// Errors: UnsupportedFormat for the version, binary form or an element
+/// type, IndexOutOfBounds for a reference to an unlisted node id,
+/// EmptyMesh when no tetrahedral elements survive, and InvalidInput for
+/// malformed or truncated sections.
+pub fn read_gmsh41(text: &str) -> Result<TetMesh, MeshError> {
+    let Some(format_tokens) = peek_gmsh_format_tokens(text) else {
+        return Err(MeshError::UnsupportedFormat(
+            "Gmsh file has no MeshFormat section; only Gmsh 4.1 ASCII is supported by read_gmsh41"
+                .to_string(),
+        ));
+    };
+    if format_tokens.len() < 3 {
+        return Err(invalid_input(
+            "Gmsh 4.1 MeshFormat line must hold a version, a file type and a size".to_string(),
+        ));
+    }
+    if format_tokens[0] != "4.1" {
+        return Err(MeshError::UnsupportedFormat(format!(
+            "unsupported Gmsh format version {}; read_gmsh41 expects 4.1 (use read_gmsh_any to route 2.2 and 4.1)",
+            format_tokens[0]
+        )));
+    }
+    match format_tokens[1].as_str() {
+        "0" => {}
+        "1" => {
+            return Err(MeshError::UnsupportedFormat(
+                "binary Gmsh 4.1 (MeshFormat file type 1) is not supported; re-export as ASCII Gmsh 4.1 (file type 0)"
+                    .to_string(),
+            ));
+        }
+        other => {
+            return Err(invalid_input(format!(
+                "invalid Gmsh 4.1 MeshFormat file type '{other}', expected 0 (ASCII) or 1 (binary)"
+            )));
+        }
+    }
+    format_tokens[2].parse::<usize>().map_err(|_| {
+        invalid_input(format!(
+            "invalid Gmsh 4.1 MeshFormat size '{}'",
+            format_tokens[2]
+        ))
+    })?;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut nodes: Vec<Point> = Vec::new();
+    let mut index_by_id: HashMap<i64, usize> = HashMap::new();
+    let mut raw_tets: Vec<[i64; 4]> = Vec::new();
+    let mut point_node_ids: Vec<i64> = Vec::new();
+    let mut seen_nodes = false;
+    let mut seen_elements = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        index += 1;
+        if trimmed.is_empty() || !trimmed.starts_with('$') || trimmed.starts_with("$End") {
+            continue;
+        }
+        let section = trimmed;
+        let body = gmsh41_section_body(&lines, &mut index, section)?;
+        match section {
+            "$Nodes" => {
+                seen_nodes = true;
+                parse_gmsh41_nodes(&body, &mut nodes, &mut index_by_id)?;
+            }
+            "$Elements" => {
+                seen_elements = true;
+                parse_gmsh41_elements(&body, &mut raw_tets, &mut point_node_ids)?;
+            }
+            _ => {}
+        }
+    }
+    if !seen_nodes || !seen_elements {
+        return Err(invalid_input(format!(
+            "Gmsh 4.1 file is missing a required section (Nodes present: {seen_nodes}, Elements present: {seen_elements})"
+        )));
+    }
+    for node_id in &point_node_ids {
+        if !index_by_id.contains_key(node_id) {
+            return Err(gmsh_node_error(*node_id));
+        }
+    }
+    let mut tets: Vec<[usize; 4]> = Vec::with_capacity(raw_tets.len());
+    for raw in &raw_tets {
+        let mut tet: [usize; 4] = [0; 4];
+        for (slot, node_id) in raw.iter().enumerate() {
+            match index_by_id.get(node_id) {
+                Some(&resolved) => tet[slot] = resolved,
+                None => return Err(gmsh_node_error(*node_id)),
+            }
+        }
+        tets.push(tet);
+    }
+    if tets.is_empty() {
+        return Err(MeshError::EmptyMesh);
+    }
+    Ok(TetMesh { nodes, tets })
+}
+
+/// Read a Gmsh tetrahedral mesh from text, routing on the MeshFormat
+/// version: 2.2 goes to read_gmsh and 4.1 (ASCII only) to read_gmsh41.
+/// Any other version, a missing MeshFormat section, or a binary 4.1 file
+/// is UnsupportedFormat.
+pub fn read_gmsh_any(text: &str) -> Result<TetMesh, MeshError> {
+    match peek_gmsh_format_tokens(text).and_then(|tokens| tokens.first().cloned()) {
+        Some(version) if version == "2.2" => read_gmsh(text),
+        Some(version) if version == "4.1" => read_gmsh41(text),
+        Some(version) => Err(MeshError::UnsupportedFormat(format!(
+            "unsupported Gmsh format version {version}; only 2.2 and 4.1 ASCII are supported"
+        ))),
+        None => Err(MeshError::UnsupportedFormat(
+            "Gmsh file has no MeshFormat section; only Gmsh 2.2 and 4.1 ASCII are supported"
+                .to_string(),
+        )),
+    }
+}
+
+fn gmsh41_section_body<'a>(
+    lines: &[&'a str],
+    index: &mut usize,
+    section: &str,
+) -> Result<Vec<&'a str>, MeshError> {
+    let end_marker = format!("$End{}", &section[1..]);
+    let mut body = Vec::new();
+    while *index < lines.len() {
+        let line = lines[*index];
+        *index += 1;
+        if line.trim() == end_marker {
+            return Ok(body);
+        }
+        body.push(line);
+    }
+    Err(invalid_input(format!(
+        "truncated Gmsh section {section}: missing closing {end_marker}"
+    )))
+}
+
+fn gmsh41_tokens<'a>(body: &[&'a str]) -> Vec<&'a str> {
+    body.iter()
+        .flat_map(|line| line.split_whitespace())
+        .collect()
+}
+
+fn gmsh41_next<'a>(
+    tokens: &[&'a str],
+    pos: &mut usize,
+    context: &str,
+) -> Result<&'a str, MeshError> {
+    let token = tokens
+        .get(*pos)
+        .copied()
+        .ok_or_else(|| invalid_input(format!("truncated Gmsh 4.1 {context} section")))?;
+    *pos += 1;
+    Ok(token)
+}
+
+fn gmsh41_usize(tokens: &[&str], pos: &mut usize, context: &str) -> Result<usize, MeshError> {
+    let token = gmsh41_next(tokens, pos, context)?;
+    token
+        .parse::<usize>()
+        .map_err(|_| invalid_input(format!("invalid Gmsh 4.1 {context} value '{token}'")))
+}
+
+fn gmsh41_i64(tokens: &[&str], pos: &mut usize, context: &str) -> Result<i64, MeshError> {
+    let token = gmsh41_next(tokens, pos, context)?;
+    token
+        .parse::<i64>()
+        .map_err(|_| invalid_input(format!("invalid Gmsh 4.1 {context} value '{token}'")))
+}
+
+fn parse_gmsh41_nodes(
+    body: &[&str],
+    nodes: &mut Vec<Point>,
+    index_by_id: &mut HashMap<i64, usize>,
+) -> Result<(), MeshError> {
+    let tokens = gmsh41_tokens(body);
+    let mut pos = 0;
+    let num_entity_blocks = gmsh41_usize(&tokens, &mut pos, "Nodes header")?;
+    let num_nodes_declared = gmsh41_usize(&tokens, &mut pos, "Nodes header")?;
+    gmsh41_usize(&tokens, &mut pos, "Nodes header")?;
+    gmsh41_usize(&tokens, &mut pos, "Nodes header")?;
+    let mut parsed = 0usize;
+    for _ in 0..num_entity_blocks {
+        let entity_dim = gmsh41_usize(&tokens, &mut pos, "Nodes entity block")?;
+        gmsh41_i64(&tokens, &mut pos, "Nodes entity block")?;
+        let parametric = gmsh41_usize(&tokens, &mut pos, "Nodes entity block")?;
+        let count = gmsh41_usize(&tokens, &mut pos, "Nodes entity block")?;
+        if parametric > 1 {
+            return Err(invalid_input(format!(
+                "invalid Gmsh 4.1 Nodes parametric flag {parametric}, expected 0 or 1"
+            )));
+        }
+        let mut tags: Vec<i64> = Vec::with_capacity(count);
+        for _ in 0..count {
+            tags.push(gmsh41_i64(&tokens, &mut pos, "Nodes node tag")?);
+        }
+        if parametric == 1 {
+            // Parametric coordinates follow the node tags: one coordinate
+            // per entity dimension per node. They are not node positions,
+            // so they are consumed and discarded.
+            let skip = count
+                .checked_mul(entity_dim)
+                .ok_or_else(|| invalid_input("Gmsh 4.1 Nodes block size overflows".to_string()))?;
+            for _ in 0..skip {
+                let token = gmsh41_next(&tokens, &mut pos, "Nodes parametric coordinates")?;
+                parse_f64(token, "Gmsh 4.1 parametric coordinate")?;
+            }
+        }
+        for node_id in tags {
+            let point: Point = [
+                parse_f64(
+                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
+                    "Gmsh 4.1 node",
+                )?,
+                parse_f64(
+                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
+                    "Gmsh 4.1 node",
+                )?,
+                parse_f64(
+                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
+                    "Gmsh 4.1 node",
+                )?,
+            ];
+            if index_by_id.contains_key(&node_id) {
+                return Err(invalid_input(format!("duplicate Gmsh node id {node_id}")));
+            }
+            index_by_id.insert(node_id, nodes.len());
+            nodes.push(point);
+            parsed += 1;
+        }
+    }
+    if parsed != num_nodes_declared {
+        return Err(invalid_input(format!(
+            "Gmsh 4.1 Nodes header declares {num_nodes_declared} nodes but its entity blocks contain {parsed}"
+        )));
+    }
+    if pos != tokens.len() {
+        return Err(invalid_input(format!(
+            "Gmsh 4.1 Nodes section has {} unexpected trailing token(s)",
+            tokens.len() - pos
+        )));
+    }
+    Ok(())
+}
+
+fn parse_gmsh41_elements(
+    body: &[&str],
+    raw_tets: &mut Vec<[i64; 4]>,
+    point_node_ids: &mut Vec<i64>,
+) -> Result<(), MeshError> {
+    let tokens = gmsh41_tokens(body);
+    let mut pos = 0;
+    let num_entity_blocks = gmsh41_usize(&tokens, &mut pos, "Elements header")?;
+    let num_elements_declared = gmsh41_usize(&tokens, &mut pos, "Elements header")?;
+    gmsh41_usize(&tokens, &mut pos, "Elements header")?;
+    gmsh41_usize(&tokens, &mut pos, "Elements header")?;
+    let mut parsed = 0usize;
+    for _ in 0..num_entity_blocks {
+        gmsh41_usize(&tokens, &mut pos, "Elements entity block")?;
+        gmsh41_i64(&tokens, &mut pos, "Elements entity block")?;
+        let element_type = gmsh41_i64(&tokens, &mut pos, "Elements entity block")?;
+        let count = gmsh41_usize(&tokens, &mut pos, "Elements entity block")?;
+        let nodes_per_element = match element_type {
+            4 => 4,
+            15 => 1,
+            other => {
+                return Err(MeshError::UnsupportedFormat(format!(
+                    "unsupported Gmsh element type {other}; only type 4 (4-node tetrahedral) and type 15 (point) are supported"
+                )));
+            }
+        };
+        for _ in 0..count {
+            gmsh41_i64(&tokens, &mut pos, "Elements element tag")?;
+            let mut refs: [i64; 4] = [0; 4];
+            for slot in refs.iter_mut().take(nodes_per_element) {
+                *slot = gmsh41_i64(&tokens, &mut pos, "Elements node tag")?;
+            }
+            if element_type == 4 {
+                raw_tets.push(refs);
+            } else {
+                point_node_ids.push(refs[0]);
+            }
+            parsed += 1;
+        }
+    }
+    if parsed != num_elements_declared {
+        return Err(invalid_input(format!(
+            "Gmsh 4.1 Elements header declares {num_elements_declared} elements but its entity blocks contain {parsed}"
+        )));
+    }
+    if pos != tokens.len() {
+        return Err(invalid_input(format!(
+            "Gmsh 4.1 Elements section has {} unexpected trailing token(s)",
+            tokens.len() - pos
+        )));
+    }
+    Ok(())
+}
+
 fn find_keyword(bytes: &[u8], keyword: &[u8], from: usize) -> Option<usize> {
     if keyword.is_empty() || bytes.len() < keyword.len() || from > bytes.len() - keyword.len() {
         return None;
@@ -594,6 +923,293 @@ pub fn read_step_points(text: &str) -> Result<Vec<Point>, MeshError> {
         ));
     }
     Ok(points)
+}
+
+/// CARTESIAN_POINT coordinates collected by read_step_brep_points, plus
+/// the entity types encountered during the walk that are outside the
+/// walker known set (sorted, unique). See read_step_brep_points.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepBrepPoints {
+    /// Coordinates of every CARTESIAN_POINT entity reached, in
+    /// depth-first encounter order; each entity contributes at most once.
+    pub points: Vec<Point>,
+    /// Sorted unique entity type names encountered during the walk that
+    /// are not in the known walker set. Empty in the documented fallback
+    /// (no MANIFOLD_SOLID_BREP present), where no walk takes place.
+    pub unsupported_entities: Vec<String>,
+}
+
+/// Entity types the STEP brep walker understands structurally. Types
+/// outside this set are still walked through (their referenced entities
+/// are visited) but are also reported in StepBrepPoints::unsupported_entities.
+const STEP_BREP_KNOWN_TYPES: &[&str] = &[
+    "MANIFOLD_SOLID_BREP",
+    "CLOSED_SHELL",
+    "ADVANCED_FACE",
+    "FACE_BOUND",
+    "EDGE_LOOP",
+    "ORIENTED_EDGE",
+    "EDGE_CURVE",
+    "VERTEX_POINT",
+    "CARTESIAN_POINT",
+    "AXIS2_PLACEMENT_3D",
+    "PLANE",
+    "CIRCLE",
+    "LINE",
+];
+
+/// Maximum entity-reference depth followed from a MANIFOLD_SOLID_BREP
+/// root; references deeper than this are not expanded.
+const STEP_BREP_MAX_DEPTH: usize = 64;
+
+/// Walk a STEP (ISO 10303-21) brep entity graph and collect points.
+///
+/// Entity statements of the form #id = TYPE(args); are parsed into an
+/// id-to-(type, raw args) map (statements may wrap across lines; quoted
+/// strings are not scanned for references). Starting from every
+/// MANIFOLD_SOLID_BREP entity, referenced entity ids are followed
+/// recursively (depth-first, in argument order, cycle-safe via a visited
+/// set, at most 64 edges deep). Every CARTESIAN_POINT reached contributes
+/// its coordinate triple once, in encounter order. Entity types
+/// encountered that are not in the known walker set (MANIFOLD_SOLID_BREP,
+/// CLOSED_SHELL, ADVANCED_FACE, FACE_BOUND, EDGE_LOOP, ORIENTED_EDGE,
+/// EDGE_CURVE, VERTEX_POINT, CARTESIAN_POINT, AXIS2_PLACEMENT_3D, PLANE,
+/// CIRCLE, LINE) are reported sorted and unique in unsupported_entities;
+/// the walk still continues through them. This is an entity-graph walk,
+/// not STEP geometry evaluation: surface/curve/placement arguments are
+/// not interpreted geometrically. References to undefined entity ids are
+/// ignored.
+///
+/// Fallback: when no MANIFOLD_SOLID_BREP entity is present, every
+/// CARTESIAN_POINT in file order is returned (the read_step_points
+/// extractor behavior) and unsupported_entities is empty.
+///
+/// Errors: UnsupportedFormat when no CARTESIAN_POINT is reachable (or
+/// present, in the fallback), and InvalidInput for a malformed entity
+/// statement, a duplicate entity id, or a malformed coordinate list.
+pub fn read_step_brep_points(text: &str) -> Result<StepBrepPoints, MeshError> {
+    let mut entities: Vec<(u64, StepEntityRecord)> = Vec::new();
+    let mut index_by_id: HashMap<u64, usize> = HashMap::new();
+    for statement in step_statements(text) {
+        let statement = statement.trim();
+        if !statement.starts_with('#') {
+            continue;
+        }
+        let (id, entity) = parse_step_entity(statement)?;
+        if index_by_id.contains_key(&id) {
+            return Err(invalid_input(format!("duplicate STEP entity id #{id}")));
+        }
+        index_by_id.insert(id, entities.len());
+        entities.push((id, entity));
+    }
+    let roots: Vec<u64> = entities
+        .iter()
+        .filter(|(_, entity)| entity.entity_type == "MANIFOLD_SOLID_BREP")
+        .map(|(id, _)| *id)
+        .collect();
+    if roots.is_empty() {
+        let mut points = Vec::new();
+        for (_, entity) in &entities {
+            if entity.entity_type == "CARTESIAN_POINT" {
+                points.push(parse_step_cartesian_point(&entity.args)?);
+            }
+        }
+        if points.is_empty() {
+            return Err(MeshError::UnsupportedFormat(
+                "no CARTESIAN_POINT entities found and no MANIFOLD_SOLID_BREP to walk; full STEP brep evaluation is unsupported"
+                    .to_string(),
+            ));
+        }
+        return Ok(StepBrepPoints {
+            points,
+            unsupported_entities: Vec::new(),
+        });
+    }
+    let mut points: Vec<Point> = Vec::new();
+    let mut unsupported: BTreeSet<String> = BTreeSet::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut stack: Vec<(u64, usize)> = roots.iter().rev().map(|&id| (id, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(&entity_index) = index_by_id.get(&id) else {
+            continue;
+        };
+        let entity = &entities[entity_index].1;
+        if !STEP_BREP_KNOWN_TYPES.contains(&entity.entity_type.as_str()) {
+            unsupported.insert(entity.entity_type.clone());
+        }
+        if entity.entity_type == "CARTESIAN_POINT" {
+            points.push(parse_step_cartesian_point(&entity.args)?);
+        }
+        if depth < STEP_BREP_MAX_DEPTH {
+            for reference in step_entity_refs(&entity.args).into_iter().rev() {
+                if index_by_id.contains_key(&reference) {
+                    stack.push((reference, depth + 1));
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        return Err(MeshError::UnsupportedFormat(
+            "no CARTESIAN_POINT entities reachable from any MANIFOLD_SOLID_BREP; full STEP brep evaluation is unsupported and only CARTESIAN_POINT extraction is implemented"
+                .to_string(),
+        ));
+    }
+    Ok(StepBrepPoints {
+        points,
+        unsupported_entities: unsupported.into_iter().collect(),
+    })
+}
+
+struct StepEntityRecord {
+    entity_type: String,
+    args: String,
+}
+
+/// Split STEP text into statements at semicolons that appear outside
+/// single-quoted strings (a doubled quote inside a string is an escaped
+/// quote and does not end it). Comments are not treated specially.
+fn step_statements(text: &str) -> Vec<String> {
+    const QUOTE: char = '\u{27}';
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            current.push(ch);
+            if ch == QUOTE {
+                if chars.peek() == Some(&QUOTE) {
+                    current.push(chars.next().unwrap_or(QUOTE));
+                } else {
+                    in_quote = false;
+                }
+            }
+        } else if ch == QUOTE {
+            in_quote = true;
+            current.push(ch);
+        } else if ch == ';' {
+            statements.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() {
+        statements.push(current);
+    }
+    statements
+}
+
+fn parse_step_entity(statement: &str) -> Result<(u64, StepEntityRecord), MeshError> {
+    let malformed = |detail: &str| {
+        invalid_input(format!(
+            "malformed STEP entity statement '{statement}': {detail}"
+        ))
+    };
+    let rest = &statement[1..];
+    let digit_end = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .ok_or_else(|| malformed("missing entity id"))?;
+    if digit_end == 0 {
+        return Err(malformed("missing entity id"));
+    }
+    let id: u64 = rest[..digit_end]
+        .parse()
+        .map_err(|_| malformed("invalid entity id"))?;
+    let after_id = rest[digit_end..].trim_start();
+    let after_equals = after_id
+        .strip_prefix('=')
+        .ok_or_else(|| malformed("missing '='"))?
+        .trim_start();
+    let type_end = after_equals
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(after_equals.len());
+    if type_end == 0 {
+        return Err(malformed("missing entity type"));
+    }
+    let entity_type = after_equals[..type_end].to_ascii_uppercase();
+    let arg_text = &after_equals[type_end..];
+    let open = arg_text
+        .find('(')
+        .ok_or_else(|| malformed("missing argument list"))?;
+    let close = arg_text
+        .rfind(')')
+        .ok_or_else(|| malformed("argument list is not closed"))?;
+    if close < open {
+        return Err(malformed("argument list is not closed"));
+    }
+    Ok((
+        id,
+        StepEntityRecord {
+            entity_type,
+            args: arg_text[open + 1..close].to_string(),
+        },
+    ))
+}
+
+/// Entity ids referenced from raw STEP arguments, in order of
+/// appearance, ignoring #-sequences inside single-quoted strings.
+fn step_entity_refs(args: &str) -> Vec<u64> {
+    const QUOTE: char = '\u{27}';
+    let mut refs = Vec::new();
+    let mut chars = args.chars().peekable();
+    let mut in_quote = false;
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            if ch == QUOTE {
+                if chars.peek() == Some(&QUOTE) {
+                    chars.next();
+                } else {
+                    in_quote = false;
+                }
+            }
+        } else if ch == QUOTE {
+            in_quote = true;
+        } else if ch == '#' {
+            let mut digits = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(chars.next().unwrap_or('0'));
+                } else {
+                    break;
+                }
+            }
+            if let Ok(id) = digits.parse::<u64>() {
+                refs.push(id);
+            }
+        }
+    }
+    refs
+}
+
+fn parse_step_cartesian_point(args: &str) -> Result<Point, MeshError> {
+    let invalid = |detail: &str| {
+        invalid_input(format!(
+            "malformed STEP CARTESIAN_POINT arguments '{args}': {detail}"
+        ))
+    };
+    let open = args
+        .find('(')
+        .ok_or_else(|| invalid("coordinate list is missing"))?;
+    let close = args[open + 1..]
+        .find(')')
+        .map(|relative| open + 1 + relative)
+        .ok_or_else(|| invalid("coordinate list is not closed"))?;
+    let inner = &args[open + 1..close];
+    let coords: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if coords.len() != 3 {
+        return Err(invalid(&format!(
+            "expected 3 coordinates, found {}",
+            coords.len()
+        )));
+    }
+    Ok([
+        parse_f64(coords[0], "STEP CARTESIAN_POINT")?,
+        parse_f64(coords[1], "STEP CARTESIAN_POINT")?,
+        parse_f64(coords[2], "STEP CARTESIAN_POINT")?,
+    ])
 }
 
 /// Axis-aligned bounding box of a point set, as (minimum, maximum) corners.
@@ -882,6 +1498,168 @@ ENDSEC;
         )
         .unwrap_err();
         assert!(matches!(error, MeshError::UnsupportedFormat(_)));
+    }
+
+    // --- Gmsh 4.1 ---
+
+    const GMSH_41_SINGLE_TET: &str = r#"$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+1
+3 1 tet
+$EndPhysicalNames
+$Entities
+0 0 1 1
+1 0 0 0 1 1 1 0
+$EndEntities
+$Nodes
+2 4 10 42
+3 1 0 2
+10 20
+0 0 0
+1 0 0
+3 2 0 2
+30 42
+0 1 0
+0 0 1
+$EndNodes
+$Elements
+2 2 1 8
+3 1 4 1
+7 10 20 30 42
+0 1 15 1
+8 10
+$EndElements
+"#;
+
+    #[test]
+    fn gmsh_41_single_tet_split_across_entity_blocks() {
+        let mesh = read_gmsh41(GMSH_41_SINGLE_TET).expect("Gmsh 4.1 tet should parse");
+        assert_eq!(
+            mesh.nodes,
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        );
+        assert_eq!(mesh.tets, [[0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn gmsh_41_binary_header_is_rejected() {
+        let text = "$MeshFormat\n4.1 1 8\n$EndMeshFormat\n";
+        let error = read_gmsh41(text).unwrap_err();
+        assert!(matches!(error, MeshError::UnsupportedFormat(_)));
+        assert!(error.to_string().contains("binary"), "{error}");
+    }
+
+    #[test]
+    fn gmsh_41_unsupported_element_type_is_named() {
+        let text = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 2 10 20\n3 1 0 2\n10 20\n0 0 0\n1 0 0\n$EndNodes\n$Elements\n1 1 7 7\n3 1 2 1\n7 10 20\n$EndElements\n";
+        let error = read_gmsh41(text).unwrap_err();
+        assert!(matches!(error, MeshError::UnsupportedFormat(_)));
+        assert!(error.to_string().contains("element type 2"), "{error}");
+    }
+
+    #[test]
+    fn gmsh_41_without_tets_is_empty_mesh() {
+        let text = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 1 10 10\n0 1 0 1\n10\n0 0 0\n$EndNodes\n$Elements\n1 1 8 8\n0 1 15 1\n8 10\n$EndElements\n";
+        let error = read_gmsh41(text).unwrap_err();
+        assert!(matches!(error, MeshError::EmptyMesh));
+    }
+
+    #[test]
+    fn gmsh_41_unknown_node_reference_is_out_of_bounds() {
+        let text = GMSH_41_SINGLE_TET.replace("7 10 20 30 42", "7 10 20 30 99");
+        let error = read_gmsh41(&text).unwrap_err();
+        assert!(matches!(error, MeshError::IndexOutOfBounds(_)));
+    }
+
+    #[test]
+    fn gmsh_any_routes_22_and_41_and_rejects_other_versions() {
+        let mesh22 = read_gmsh_any(GMSH_22_SINGLE_TET).expect("2.2 via any should parse");
+        assert_eq!(mesh22.tets, [[0, 1, 2, 3]]);
+        let mesh41 = read_gmsh_any(GMSH_41_SINGLE_TET).expect("4.1 via any should parse");
+        assert_eq!(mesh41.tets, [[0, 1, 2, 3]]);
+        let error = read_gmsh_any("$MeshFormat\n4.2 0 8\n$EndMeshFormat\n").unwrap_err();
+        assert!(matches!(error, MeshError::UnsupportedFormat(_)));
+        assert!(error.to_string().contains("4.2"), "{error}");
+    }
+
+    // --- STEP brep walker ---
+
+    fn step_brep_fixture(with_unknown: bool) -> String {
+        let coords = ["(0.,0.,0.)", "(1.,0.,0.)", "(0.,1.,0.)", "(0.,0.,1.)"];
+        let mut text = String::from(
+            "ISO-10303-21;\nDATA;\n#1 = MANIFOLD_SOLID_BREP('',#2);\n#2 = CLOSED_SHELL('',(#3));\n#3 = ADVANCED_FACE('',(#4),#60,.T.);\n#4 = FACE_BOUND('',#5,.T.);\n",
+        );
+        if with_unknown {
+            text.push_str("#5 = EDGE_LOOP('',(#10,#11,#99,#13));\n#99 = FOO_BAR('',#12);\n");
+        } else {
+            text.push_str("#5 = EDGE_LOOP('',(#10,#11,#12,#13));\n");
+        }
+        for (i, coord) in coords.iter().enumerate() {
+            text.push_str(&format!(
+                "#{0} = ORIENTED_EDGE('',*,*,#{1},.T.);\n",
+                10 + i,
+                20 + i
+            ));
+            text.push_str(&format!(
+                "#{0} = EDGE_CURVE('',#{1},#50,#50);\n",
+                20 + i,
+                30 + i
+            ));
+            text.push_str(&format!("#{0} = VERTEX_POINT('',#{1});\n", 30 + i, 40 + i));
+            text.push_str(&format!("#{0} = CARTESIAN_POINT('',{1});\n", 40 + i, coord));
+        }
+        text.push_str("#50 = LINE('',#40,#40);\n#60 = PLANE('',#61);\n#61 = AXIS2_PLACEMENT_3D('',#40);\nENDSEC;\n");
+        text
+    }
+
+    #[test]
+    fn step_brep_chain_collects_four_points() {
+        let result =
+            read_step_brep_points(&step_brep_fixture(false)).expect("brep walk should parse");
+        assert_eq!(
+            result.points,
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        );
+        assert!(
+            result.unsupported_entities.is_empty(),
+            "{:?}",
+            result.unsupported_entities
+        );
+    }
+
+    #[test]
+    fn step_brep_unknown_entity_type_is_listed_and_walked_through() {
+        let result =
+            read_step_brep_points(&step_brep_fixture(true)).expect("brep walk should parse");
+        assert_eq!(result.points.len(), 4);
+        assert_eq!(result.unsupported_entities, ["FOO_BAR"]);
+    }
+
+    #[test]
+    fn step_brep_without_reachable_points_is_unsupported() {
+        let text = "DATA;\n#1 = MANIFOLD_SOLID_BREP('',#2);\n#2 = CLOSED_SHELL('',());\n";
+        let error = read_step_brep_points(text).unwrap_err();
+        assert!(matches!(error, MeshError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn step_brep_fallback_without_solid_collects_all_points() {
+        let text = "DATA;\n#1 = DIRECTION('',(0.,0.,1.));\n#2 = CARTESIAN_POINT('',(1.,2.,3.));\n#3 = CARTESIAN_POINT('',(4.,5.,6.));\n";
+        let result = read_step_brep_points(text).expect("fallback should parse");
+        assert_eq!(result.points, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert!(result.unsupported_entities.is_empty());
     }
 
     #[test]

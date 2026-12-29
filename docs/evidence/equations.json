@@ -63,7 +63,7 @@
       "reproduce": "cargo test --locked -p physis-equations --test overlap && cargo test --locked -p physis-mpm --test coupling3d",
       "limitations": "Overlap requires same-dimension axis-aligned boxes with positive shared area/volume, a temp field on each side, and constant capacities/conductance; a partially covered cell still uses its whole heat capacity and touching faces alone transfer nothing. Non-uniform-field accuracy under refinement is not asserted. The coupling3d MPM-fluid transfer is formulated in docs/architecture.md, not in grid-exchange.md.",
       "owner": "D - Runtime and multiphysics coupling",
-      "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a general interaction graph with rollback for coupled exchanges."
+      "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a library-level coupling graph with rollback now exists in physis-runtime (coupling) — next: parallel/implicit exchange drivers and scenario adoption."
     },
     {
       "id": "EQ-05",
@@ -192,6 +192,53 @@
       "limitations": "Library-level API in physis-discir, not .phys syntax. PCG requires SPD matrices (caller obligation); Gershgorin enclosures are spectral bounds, not condition-number estimates, and diagonal dominance is the documented weak sense. No direct solver, GMRES, or algebraic multigrid in this module (discir multigrid pressure path is separate); dense helpers suit modest sizes.",
       "owner": "B - Numerical algorithms and linear algebra",
       "next_work": "Condition-number estimation, GMRES/direct solvers, algebraic multigrid beyond the geometric multigrid pressure path, larger-scale sparse verification."
+    },
+    {
+      "id": "EQ-15",
+      "area": "Convergence, sensitivity and uncertainty",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): observed-order log-log least-squares fit reproduces analytic orders on controlled error sequences; finite-difference Jacobian matches analytic derivatives on tested models; simplified Morris screening and first-order Saltelli pick-freeze Sobol indices on tested model functions (convergence, sensitivity, uq)",
+      "formulation_doc": "docs/validation.md",
+      "tests": [
+        "crates/physis-validation/src/convergence.rs",
+        "crates/physis-validation/src/sensitivity.rs",
+        "crates/physis-validation/src/uq.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-validation convergence && cargo test --locked -p physis-validation sensitivity && cargo test --locked -p physis-validation uq",
+      "limitations": "Mechanisms over caller-supplied observables: the fit trusts the caller's measured errors, the FD step choice is the caller's, Sobol is first-order pick-freeze only and Morris here is a simplified screening. No campaign-level uncertainty claim (no E4) follows from these tools existing.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Committed refinement-study and UQ datasets per solver, with provenance."
+    },
+    {
+      "id": "EQ-16",
+      "area": "Experimental validation comparison",
+      "evidence_level": "E1",
+      "level_scope": "E1: bias/RMSE/coverage/chi-squared-per-degree-of-freedom arithmetic verified on synthetic labelled measurements with stated uncertainties (experiment); CLI validate path tested end-to-end on a fixture dataset (study_commands)",
+      "formulation_doc": "docs/validation.md",
+      "tests": [
+        "crates/physis-validation/src/experiment.rs",
+        "crates/physis-cli/tests/study_commands.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-validation experiment && cargo test --locked -p physis-cli --test study_commands",
+      "limitations": "No real measurement campaign is cited; synthetic fixtures verify arithmetic and plumbing only. No E4 claim without measurement datasets with documented provenance.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Committed measurement datasets with uncertainty budgets per regime."
+    },
+    {
+      "id": "EQ-17",
+      "area": "Homogenisation, POD and model selection",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): laminate parallel (arithmetic) / series (harmonic) identities to 1e-12 on hand values and the 2D cell problem reproducing them to solver tolerance (homogenization); POD method-of-snapshots energy truncation and rank-1 exactness via the physis-equations Jacobi eigensolver (pod); fidelity-selection priority truth table including three-step hysteresis (selection)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-scale/src/homogenization.rs",
+        "crates/physis-scale/src/pod.rs",
+        "crates/physis-surrogate/src/selection.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-scale homogenization && cargo test --locked -p physis-scale pod && cargo test --locked -p physis-surrogate selection",
+      "limitations": "Laminate closed forms are exact only for layered media; POD truncation is snapshot-ensemble energy, not an error bound for unseen regimes; the selection policy owns no state (the runtime feeds it observations). Library APIs, not .phys syntax.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "General microstructures, held-out snapshot validation, selection driven by measured error estimators."
     }
   ]
 }

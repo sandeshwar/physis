@@ -8,6 +8,13 @@
 //! in any order, but rejects unknown, missing, or duplicate keys,
 //! malformed or non-finite numbers, and any format_version other than
 //! REGISTRY_FORMAT_VERSION with a MaterialError.
+//!
+//! The format version remains 1. Property objects now also carry
+//! temp_coeff2_per_k2, which the writer always emits. For backward
+//! compatibility the parser accepts a missing temp_coeff2_per_k2 key
+//! and defaults it to 0.0, so registries written before the quadratic
+//! coefficient was added (which have no such key) still parse; every
+//! other property key remains required.
 
 use crate::materials::{MaterialClass, MaterialError, MaterialRecord, Property, builtin_library};
 
@@ -94,7 +101,7 @@ impl MaterialLibrary {
 
     /// Serialize to the fixed-shape compact JSON document:
     ///
-    /// {"format_version":1,"materials":[{"id":"...","name":"...","class":"metal","revision":1,"source":"...","properties":[{"name":"density","value":7850.0,"unit":"kg/m^3","uncertainty":0.0,"temp_coeff_per_k":0.0}],"min_temp_k":200.0,"max_temp_k":800.0,"min_pressure_pa":0.0,"max_pressure_pa":200000000.0,"constitutive":"...","notes":"..."}]}
+    /// {"format_version":1,"materials":[{"id":"...","name":"...","class":"metal","revision":1,"source":"...","properties":[{"name":"density","value":7850.0,"unit":"kg/m^3","uncertainty":0.0,"temp_coeff_per_k":0.0,"temp_coeff2_per_k2":0.0}],"min_temp_k":200.0,"max_temp_k":800.0,"min_pressure_pa":0.0,"max_pressure_pa":200000000.0,"constitutive":"...","notes":"..."}]}
     ///
     /// Keys are written in exactly that order, records in id order, and
     /// floats with the Rust Display representation (shortest round-trip
@@ -135,6 +142,8 @@ impl MaterialLibrary {
                 out.push_str(&property.uncertainty.to_string());
                 out.push_str(",\"temp_coeff_per_k\":");
                 out.push_str(&property.temp_coeff_per_k.to_string());
+                out.push_str(",\"temp_coeff2_per_k2\":");
+                out.push_str(&property.temp_coeff2_per_k2.to_string());
                 out.push('}');
             }
             out.push_str("],\"min_temp_k\":");
@@ -158,7 +167,11 @@ impl MaterialLibrary {
     /// Parse a library from JSON in the shape written by to_json.
     ///
     /// JSON whitespace between tokens and object keys in any order are
-    /// tolerated. Unknown, missing, or duplicate keys, malformed or
+    /// tolerated. With one backward-compatibility exception: a
+    /// property may omit temp_coeff2_per_k2 (as in registries written
+    /// before the quadratic coefficient existed), in which case it
+    /// defaults to 0.0. Unknown, missing (other than that key), or
+    /// duplicate keys, malformed or
     /// non-finite numbers, trailing characters, and unknown material
     /// classes are rejected with MaterialError::InvalidRecord; a
     /// format_version other than REGISTRY_FORMAT_VERSION yields
@@ -699,6 +712,7 @@ impl<'a> Scanner<'a> {
         let mut unit: Option<String> = None;
         let mut uncertainty: Option<f64> = None;
         let mut temp_coeff_per_k: Option<f64> = None;
+        let mut temp_coeff2_per_k2: Option<f64> = None;
         if !self.eat(b'}') {
             loop {
                 let key = self.parse_string()?;
@@ -739,6 +753,15 @@ impl<'a> Scanner<'a> {
                         let context = format!("{ctx}.temp_coeff_per_k");
                         temp_coeff_per_k = Some(self.parse_f64(&context)?);
                     }
+                    "temp_coeff2_per_k2" => {
+                        if temp_coeff2_per_k2.is_some() {
+                            return Err(invalid(format!(
+                                "duplicate key 'temp_coeff2_per_k2' in {ctx}"
+                            )));
+                        }
+                        let context = format!("{ctx}.temp_coeff2_per_k2");
+                        temp_coeff2_per_k2 = Some(self.parse_f64(&context)?);
+                    }
                     other => {
                         return Err(invalid(format!("unknown key '{other}' in {ctx}")));
                     }
@@ -759,6 +782,10 @@ impl<'a> Scanner<'a> {
             unit: unit.ok_or_else(|| missing("unit"))?,
             uncertainty: uncertainty.ok_or_else(|| missing("uncertainty"))?,
             temp_coeff_per_k: temp_coeff_per_k.ok_or_else(|| missing("temp_coeff_per_k"))?,
+            // Backward compatibility: registries written before the
+            // quadratic coefficient existed have no temp_coeff2_per_k2
+            // key; default it to the linear-only model.
+            temp_coeff2_per_k2: temp_coeff2_per_k2.unwrap_or(0.0),
         })
     }
 }
@@ -825,6 +852,57 @@ mod tests {
             MaterialLibrary::from_json(&json).expect("round-trip parses"),
             original
         );
+    }
+
+    #[test]
+    fn builtin_round_trip_is_exact_and_emits_quadratic_coeff() {
+        let library = MaterialLibrary::builtin().expect("builtin library constructs");
+        assert_eq!(library.len(), 20);
+        let json = library.to_json();
+        assert!(
+            json.contains("\"temp_coeff2_per_k2\":0"),
+            "writer emits temp_coeff2_per_k2: {json}"
+        );
+        assert_eq!(
+            MaterialLibrary::from_json(&json).expect("builtin round-trip parses"),
+            library
+        );
+    }
+
+    #[test]
+    fn missing_quadratic_coeff_defaults_to_zero_backward_compatible() {
+        let mut records = builtin_library();
+        records[0].properties[0].temp_coeff2_per_k2 = 1.0e-6;
+        records[1].properties[0].temp_coeff2_per_k2 = -2.0e-6;
+        let original =
+            MaterialLibrary::new(records.clone()).expect("library with quadratic coeffs builds");
+        let json = original.to_json();
+        assert!(json.contains("\"temp_coeff2_per_k2\""), "{json}");
+        // Textually remove every ,"temp_coeff2_per_k2":<value> entry
+        // (it is the last key the writer emits in a property object, so
+        // the value runs up to the closing brace), simulating a
+        // registry written before the quadratic coefficient existed.
+        let marker = ",\"temp_coeff2_per_k2\":";
+        let mut stripped = json.clone();
+        while let Some(start) = stripped.find(marker) {
+            let after_marker = &stripped[start + marker.len()..];
+            let end =
+                start + marker.len() + after_marker.find('}').expect("property object closes");
+            stripped.replace_range(start..end, "");
+        }
+        assert!(!stripped.contains("temp_coeff2_per_k2"), "{stripped}");
+        let parsed = MaterialLibrary::from_json(&stripped)
+            .expect("pre-quadratic-coefficient registry parses");
+        let mut expected_records = records;
+        for record in &mut expected_records {
+            for property in &mut record.properties {
+                property.temp_coeff2_per_k2 = 0.0;
+            }
+        }
+        let expected =
+            MaterialLibrary::new(expected_records).expect("zeroed-coefficient library builds");
+        assert_eq!(parsed, expected);
+        assert_ne!(parsed, original);
     }
 
     #[test]

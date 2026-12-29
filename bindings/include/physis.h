@@ -40,7 +40,7 @@ typedef struct physis_diagnostics {
     int status;
 } physis_diagnostics;
 
-/* Status codes returned by physis_check and physis_run_file. */
+/* Status codes returned by physis_check, physis_run_file and physis_run_source. */
 enum physis_status {
     PHYSIS_OK = 0,
     /* At least one error-severity diagnostic (equivalent to `physis check`
@@ -104,6 +104,44 @@ void physis_diagnostics_free(physis_diagnostics *diagnostics);
  * the JSON `notes` array.
  */
 int physis_run_file(const char *path, char *json_out, size_t *json_len);
+
+/*
+ * Runs the module held in memory at `source` and writes the same JSON object
+ * that `physis run --json` prints into `json_out`.
+ *
+ * `source` is a NUL-terminated UTF-8 string (unlike physis_check, which takes
+ * an explicit byte length). The host path always runs the reference CPU
+ * solver, so the report's `backend` field reads "cpu".
+ *
+ * `json_cap` is the capacity of `json_out` in bytes on entry and `*json_len`
+ * holds the required size in bytes on return; both counts include the
+ * terminating NUL. To query the size, pass json_out = NULL and json_cap = 0
+ * with a valid json_len: the call writes the requirement to *json_len and
+ * returns PHYSIS_ERROR_BUFFER_TOO_SMALL. A too small buffer is not written
+ * and likewise returns PHYSIS_ERROR_BUFFER_TOO_SMALL. A size query runs the
+ * full simulation. Allow extra space on retry because the length of
+ * elapsed_seconds may vary. A null `json_len` is PHYSIS_ERROR_INVALID_ARGUMENT.
+ *
+ * Notes that `physis run` prints to stderr are not printed; they are part of
+ * the JSON `notes` array.
+ */
+int physis_run_source(const char *source, char *json_out, size_t json_cap,
+                      size_t *json_len);
+
+/*
+ * Runs the module held in memory at `source` with its solve horizon
+ * overridden to `duration_seconds`, writing the `physis run --json` report
+ * into `json_out`. Buffer semantics are identical to physis_run_source.
+ *
+ * A duration_seconds of zero or less means "use the model's own solve
+ * horizon" and is the same as calling physis_run_source. NaN or infinite
+ * durations return PHYSIS_ERROR_INVALID_ARGUMENT. A positive duration
+ * replaces the horizon of every `solve` declaration before lowering, so it
+ * applies to every solver path.
+ */
+int physis_run_source_with_duration(const char *source, double duration_seconds,
+                                    char *json_out, size_t json_cap,
+                                    size_t *json_len);
 
 #ifdef __cplusplus
 } /* extern "C" */

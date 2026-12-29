@@ -300,7 +300,7 @@
           "id": "EQ-04",
           "level_scope": "E2 (bounded) for overlap: analytic exponential exchange rates and energy conservation asserted to ~2e-10 relative (uniform fields, partial cell, hot/cold patch, stiff and zero-conductance limits) across nonmatching 2D/3D grid pairings; no grid-convergence order claimed for non-uniform fields. coupling3d particle transfer asserted against Stokes/Schiller-Naumann terminal velocity within 10% (measured 0.15%) with momentum-ledger closure <1e-10.",
           "limitations": "Overlap requires same-dimension axis-aligned boxes with positive shared area/volume, a temp field on each side, and constant capacities/conductance; a partially covered cell still uses its whole heat capacity and touching faces alone transfer nothing. Non-uniform-field accuracy under refinement is not asserted. The coupling3d MPM-fluid transfer is formulated in docs/architecture.md, not in grid-exchange.md.",
-          "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a general interaction graph with rollback for coupled exchanges.",
+          "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a library-level coupling graph with rollback now exists in physis-runtime (coupling) \u2014 next: parallel/implicit exchange drivers and scenario adoption.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-equations --test overlap && cargo test --locked -p physis-mpm --test coupling3d",
           "tests": [
@@ -454,6 +454,53 @@
           "tests": [
             "crates/physis-discir/src/sparse.rs"
           ]
+        },
+        {
+          "area": "Convergence, sensitivity and uncertainty",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/validation.md",
+          "id": "EQ-15",
+          "level_scope": "E2 (bounded): observed-order log-log least-squares fit reproduces analytic orders on controlled error sequences; finite-difference Jacobian matches analytic derivatives on tested models; simplified Morris screening and first-order Saltelli pick-freeze Sobol indices on tested model functions (convergence, sensitivity, uq)",
+          "limitations": "Mechanisms over caller-supplied observables: the fit trusts the caller's measured errors, the FD step choice is the caller's, Sobol is first-order pick-freeze only and Morris here is a simplified screening. No campaign-level uncertainty claim (no E4) follows from these tools existing.",
+          "next_work": "Committed refinement-study and UQ datasets per solver, with provenance.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-validation convergence && cargo test --locked -p physis-validation sensitivity && cargo test --locked -p physis-validation uq",
+          "tests": [
+            "crates/physis-validation/src/convergence.rs",
+            "crates/physis-validation/src/sensitivity.rs",
+            "crates/physis-validation/src/uq.rs"
+          ]
+        },
+        {
+          "area": "Experimental validation comparison",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/validation.md",
+          "id": "EQ-16",
+          "level_scope": "E1: bias/RMSE/coverage/chi-squared-per-degree-of-freedom arithmetic verified on synthetic labelled measurements with stated uncertainties (experiment); CLI validate path tested end-to-end on a fixture dataset (study_commands)",
+          "limitations": "No real measurement campaign is cited; synthetic fixtures verify arithmetic and plumbing only. No E4 claim without measurement datasets with documented provenance.",
+          "next_work": "Committed measurement datasets with uncertainty budgets per regime.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-validation experiment && cargo test --locked -p physis-cli --test study_commands",
+          "tests": [
+            "crates/physis-validation/src/experiment.rs",
+            "crates/physis-cli/tests/study_commands.rs"
+          ]
+        },
+        {
+          "area": "Homogenisation, POD and model selection",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-17",
+          "level_scope": "E2 (bounded): laminate parallel (arithmetic) / series (harmonic) identities to 1e-12 on hand values and the 2D cell problem reproducing them to solver tolerance (homogenization); POD method-of-snapshots energy truncation and rank-1 exactness via the physis-equations Jacobi eigensolver (pod); fidelity-selection priority truth table including three-step hysteresis (selection)",
+          "limitations": "Laminate closed forms are exact only for layered media; POD truncation is snapshot-ensemble energy, not an error bound for unseen regimes; the selection policy owns no state (the runtime feeds it observations). Library APIs, not .phys syntax.",
+          "next_work": "General microstructures, held-out snapshot validation, selection driven by measured error estimators.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-scale homogenization && cargo test --locked -p physis-scale pod && cargo test --locked -p physis-surrogate selection",
+          "tests": [
+            "crates/physis-scale/src/homogenization.rs",
+            "crates/physis-scale/src/pod.rs",
+            "crates/physis-surrogate/src/selection.rs"
+          ]
         }
       ],
       "revision": "d48b05e",
@@ -482,8 +529,8 @@
           "formulation_doc": "docs/reference/json.md",
           "id": "EX-02",
           "level_scope": "E1: functional round-trip and ABI tests (export, c_abi) for offline inspection and local bindings; no numerical-accuracy claim for inspection formats",
-          "limitations": "Offline inspection and local bindings are available; a common simulation session and portable restart format remain planned. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
-          "next_work": "A common simulation session and portable restart format remain planned.",
+          "limitations": "Offline inspection and local bindings are available; the shared simulation session/checkpoint landed at library level (physis-runtime; simulate extraction complete, no cross-crate by-path sharing), with resume --model equation continuation (fixed-timestep exactness only) and the Python Model/Plan API; the Session stepper still does not drive the CLI run loop. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
+          "next_work": "Drive the CLI run loop from the runtime Session (Phase 1 remaining item); generalise resume --model beyond fixed-timestep exactness.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-cli --test export && cargo test --locked -p physis-ffi --test c_abi",
           "tests": [
@@ -507,6 +554,109 @@
             "crates/physis-surrogate/tests/acceptance.rs",
             "crates/physis-surrogate/tests/three_d.rs",
             "crates/physis-cli/tests/acceptance.rs"
+          ]
+        },
+        {
+          "area": "Coupling graph and rollback",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/runtime.md",
+          "id": "EX-04",
+          "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed (coupling)",
+          "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
+          "next_work": "Parallel and implicit exchange drivers; scenario adoption.",
+          "owner": "D - Runtime and multiphysics coupling",
+          "reproduce": "cargo test --locked -p physis-runtime coupling",
+          "tests": [
+            "crates/physis-runtime/src/coupling.rs"
+          ]
+        },
+        {
+          "area": "Domain extension registry",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/runtime.md",
+          "id": "EX-05",
+          "level_scope": "E1: registration, dispatch by domain id (check/run), DuplicateDomain/UnknownDomain rejection and ExtensionFailed pass-through functionally tested (registry)",
+          "limitations": "In-process trait registry only: no dlopen, plugin ABI or dynamic loading anywhere in the workspace \u2014 extensions are Rust code linked into the binary. The Phase 15 acceptance (independent contributor adds a domain) is demonstrated only at this in-process level.",
+          "next_work": "Extension-authoring guide; dynamic loading remains absent unless separately designed.",
+          "owner": "D - Runtime and multiphysics coupling",
+          "reproduce": "cargo test --locked -p physis-runtime --test registry",
+          "tests": [
+            "crates/physis-runtime/src/registry.rs",
+            "crates/physis-runtime/tests/registry.rs"
+          ]
+        },
+        {
+          "area": "Distributed halo exchange",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/distributed.md",
+          "id": "EX-06",
+          "level_scope": "E1: 1D decomposition with scoped-thread one-cell halo ring reproduces the serial periodic stencil bitwise on tested configurations (halo); weak/strong scaling efficiency formulas and measurement helper (scaling); MPI/multi-GPU adapters report BackendUnavailable (adapter)",
+          "limitations": "1D periodic one-cell halos over std threads in one process. MPI and multi-GPU are explicitly unavailable (no MPI library linked; BackendUnavailable, never a silent stub). Scaling entries are formulas/bookkeeping, not measured cluster claims. Complements the physis-discir process workers; neither is multi-node execution.",
+          "next_work": "MPI transport under the same domain layer; measured scaling campaigns on target hardware.",
+          "owner": "F - CPU, GPU and distributed computing",
+          "reproduce": "cargo test --locked -p physis-distributed",
+          "tests": [
+            "crates/physis-distributed/src/halo.rs",
+            "crates/physis-distributed/src/scaling.rs",
+            "crates/physis-distributed/src/adapter.rs"
+          ]
+        },
+        {
+          "area": "Scientific dataset formats",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/visualization.md",
+          "id": "EX-07",
+          "level_scope": "E1: XDMF sidecar plus raw f64 binaries, Zarr-like directory store (zarr.json/.zarray/single whole-array .npy chunk) and .npy subset write/read round-trips on tested fields; payload-length mismatch rejected before any filesystem write (formats)",
+          "limitations": "Documented subsets: XDMF emits no coordinates (FieldData carries none); Zarr store has no chunk splitting, compression or sharding. HDF5/NetCDF writers return UnsupportedBackend and create no file (no library linked; never faked under .h5/.nc names). PETSc/SUNDIALS/FMI/MPI adapters out of scope here.",
+          "next_work": "Optional-feature HDF5 backend with golden-file reference case per the stated version policy.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-io --lib formats",
+          "tests": [
+            "crates/physis-io/src/formats.rs"
+          ]
+        },
+        {
+          "area": "Visualisation primitives",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/visualization.md",
+          "id": "EX-08",
+          "level_scope": "E1: raymarched uniform-density centre pixel matches the analytic transmittance to the 6 printed decimals (asserted tolerance in viz tests); streamlines, axis sections and uncertainty-overlay fixtures (viz)",
+          "limitations": "Library primitives on plain slices: unit-box emission-absorption ray marching, 2D streamlines on the unit square, exact index sections, caller-supplied uncertainty fields. No interactive viewer, 3D streamlines or video export; the studio editor is unchanged.",
+          "next_work": "Transfer functions, 3D tracing, large-field performance study.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-io --lib viz",
+          "tests": [
+            "crates/physis-io/src/viz.rs"
+          ]
+        },
+        {
+          "area": "Scientific study commands",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/validation.md",
+          "id": "EX-09",
+          "level_scope": "E1: verify/converge/uncertainty/validate/benchmark/inspect plus compile --explain CLI functional tests including equation-only restrictions, seeded uncertainty and exit-status-2 user errors (study_commands)",
+          "limitations": "Run-based studies support compiled equation programs only (exit 2 otherwise); uncertainty perturbs plain-numeric-literal initial values only (compound expressions rejected explicitly); converge observable defaults to the first declared field mean and needs at least three grids for an order fit; benchmark prints recorded baselines and only the scientific suite exists.",
+          "next_work": "Study support for non-equation lowerings; committed study datasets.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+          "tests": [
+            "crates/physis-cli/src/study.rs",
+            "crates/physis-cli/tests/study_commands.rs"
+          ]
+        },
+        {
+          "area": "Python Model/Plan API",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/runtime.md",
+          "id": "EX-10",
+          "level_scope": "E1: Model/Plan/Result object layer with load/check/run, run_source with duration override, checkpoint_info and JSON-only Result.export functionally tested (21 Python tests) over FFI physis_run_source/physis_run_source_with_duration (test_physis, ffi)",
+          "limitations": "ctypes CPU path over the C ABI. Duration override rewrites the model solve horizon before lowering (not a second integrator); non-finite durations rejected. Result.export writes JSON only (.h5/.nc raise ValueError honestly). No notebook/Jupyter integration.",
+          "next_work": "Array-facing API once an HDF5-class backend exists; notebook integration.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-ffi && (cd bindings/python && PYTHONPATH=. python3 -m unittest test_physis)",
+          "tests": [
+            "bindings/python/test_physis.py",
+            "crates/physis-ffi/src/ffi.rs"
           ]
         }
       ],
@@ -708,8 +858,8 @@
           "formulation_doc": "docs/mesh.md",
           "id": "PM-13",
           "level_scope": "analytic tet/surface volumes (right tet 1/6 and regular tet 1/(6*sqrt(2)) to <1e-12), quality counts for degenerate/inverted/boundary/non-manifold elements, repair (weld/flip/remove/compact) to correct positive volumes, and refinement preserving volume to <1e-12 relative with single-tet max edge 1.4142135624 -> 0.8660254038 (mesh, io, quality, repair, refine); physis mesh CLI functional and rejection tests; bounded to the stated fixtures, no general meshing claim",
-          "limitations": "STEP handling is a CARTESIAN_POINT extractor only, not a brep kernel; Gmsh support is format 2.2 type-4 tetrahedra only (other versions/element types rejected UnsupportedFormat); OBJ/STL import is surface-only. No general unstructured/hybrid mesh generation, smoothing or intersection repair; repair is weld/flip/remove/compact only.",
-          "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general unstructured/hybrid mesh generation; dynamic remeshing; consolidating the separate physis solid Gmsh parser onto this vocabulary.",
+          "limitations": "STEP handling collects CARTESIAN_POINT triples plus the subset reachable from MANIFOLD_SOLID_BREP entities (brep walker); it is not a brep kernel (no surface/curve evaluation or meshing from STEP). Gmsh support is 2.2 and 4.1 ASCII type-4 tetrahedra via read_gmsh_any (binary 4.1 and other element types rejected UnsupportedFormat); OBJ/STL import is surface-only. Cut-cell fractions are structured-grid midpoint-quadrature estimates, not a general immersed-boundary solver feature; Rivara remeshing is marking-driven tet bisection only (no coarsening/error estimator/moving boundaries). No general unstructured/hybrid mesh generation, smoothing or intersection repair; repair is weld/flip/remove/compact only. physis solid Gmsh volumes now parse via physis-mesh (former tolerated element types 1/2 now rejected); its OBJ/STL legacy physis-sim loaders are deliberately retained.",
+          "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general mesh generation and dynamic remeshing beyond Rivara-on-tets.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
           "tests": [
@@ -741,9 +891,9 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/materials.md",
           "id": "PM-15",
-          "level_scope": "functional checks only: 14 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; linear-T model pinned exactly for water and air density; format-v1 registry JSON round-trip with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
-          "limitations": "Handbook nominal values with typical-spread uncertainties, not certified design data and not measurement-validated (no E4/E5 claim). T-dependence is a single linear coefficient per property, zero for every builtin property except water/air density; no pressure-dependence model beyond applicable-range checks.",
-          "next_work": "Richer temperature/pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection.",
+          "level_scope": "functional checks only: 20 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; quadratic-T model (temp_coeff2_per_k2 zero for every builtin property) with linear coefficients pinned exactly for water and air density; format-v1 registry JSON round-trip (writer always emits temp_coeff2_per_k2; parser accepts its omission as zero, format stays v1) with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
+          "limitations": "Handbook nominal values with typical-spread uncertainties, not certified design data and not measurement-validated (no E4/E5 claim). T-dependence is quadratic per property, but the quadratic coefficient is zero for every builtin property (nonzero linear coefficients only for water/air density); no pressure-dependence model beyond applicable-range checks.",
+          "next_work": "Data-backed nonzero quadratic temperature coefficients, pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-materials && cargo run --locked -p physis-cli -- materials list && cargo run --locked -p physis-cli -- materials show structural_steel",
           "tests": [
@@ -751,6 +901,164 @@
             "crates/physis-materials/src/registry.rs",
             "crates/physis-materials/src/assignment.rs",
             "crates/physis-cli/tests/mesh_materials_cli.rs"
+          ]
+        },
+        {
+          "area": "Molecular dynamics",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-16",
+          "level_scope": "E2 (bounded): NVE argon-like Lennard-Jones fixture measured relative energy drift 3.3e-5 over 2000 steps (asserted <1e-4), momentum relative drift <1e-12, minimum-image pair forces, velocity-Verlet integration (md)",
+          "limitations": "Truncated-and-shifted LJ (2.5 sigma default) with the unshifted force truncated at the cutoff; direct O(n^2) summation, no neighbour lists, Ewald electrostatics, constraints or free-energy machinery; cutoff must not exceed half the shortest box length for minimum image to be meaningful.",
+          "next_work": "Neighbour lists and Ewald electrostatics; thermostats/barostats.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib md -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/md.rs"
+          ]
+        },
+        {
+          "area": "Quantum wavepacket propagation",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-17",
+          "level_scope": "E2 (bounded): split-step Fourier (Strang) TDSE norm drift measured 8e-14 over the tested propagation; harmonic-oscillator half-period sign flip reproduced to 1e-6; exact particle-in-a-box and harmonic spectra (quantum)",
+          "limitations": "1D single-particle periodic box only; no multi-particle, higher-dimensional or self-consistent-field physics. FFT negative-frequency wrap-around follows the documented grid convention.",
+          "next_work": "Higher-dimensional propagation; interacting multi-particle cases.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib quantum -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/quantum.rs"
+          ]
+        },
+        {
+          "area": "Astrophysical reference models",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-18",
+          "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 sinc profile/first zero pi and n=3 first zero 6.89684862 reproduced to ~1e-8 relative in printed fixtures (assertions deliberately looser, <1%/<2%); Schwarzschild perihelion precession within 0.42% of the first-order formula on the tested configuration (astro)",
+          "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate. No stellar evolution, galactic dynamics or cosmology.",
+          "next_work": "Reviewed astrophysical-fluids and stellar-structure spikes.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib astro -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/astro.rs"
+          ]
+        },
+        {
+          "area": "Radiation exchange and equations of state",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-19",
+          "level_scope": "E2 (bounded): blackbody emissive power, Wien displacement and two-surface enclosure net exchange against analytic values (radiation); van der Waals critical point for CO2 Tc=303.78 K vs 304.1 K experiment (within 0.2%; asserted <2%) and Pc=7.394e6 Pa (eos)",
+          "limitations": "Exchange formula assumes the F12=1 equal-area two-surface enclosure (the stored view factor is validated/reported but does not rescale the formula; no third reradiating surface). Van der Waals agreement follows the fitted a/b per gas, not a universal prediction.",
+          "next_work": "Multi-surface radiosity enclosure form; per-fluid fitted-parameter datasets.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib radiation --lib eos -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/radiation.rs",
+            "crates/physis-sim/src/eos.rs"
+          ]
+        },
+        {
+          "area": "Thermoelasticity and electromagnetic induction",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-20",
+          "level_scope": "E2 (bounded): free thermal strain alpha*dT and fully constrained stress/force -E*alpha*dT (thermoelastic); Faraday/Lenz EMF (incl. N-turn and mutual), solenoid inductance mu0*N^2*A/l, reluctance/flux and 1/2*L*I^2 hand values (induction)",
+          "limitations": "Uniform uniaxial bar (no thermal gradients, bending or plasticity) and lumped magnetic circuits (no eddy currents or distributed fields). MU0 in induction is the CODATA approximate 1.25663706127e-6, differing in the last shown digits from em::MU_0's exact derived value, as documented.",
+          "next_work": "Graded/coupled thermoelastic cases; induction-diffusion coupling.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib thermoelastic --lib induction -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/thermoelastic.rs",
+            "crates/physis-sim/src/induction.rs"
+          ]
+        },
+        {
+          "area": "Polarisation and radiative transfer",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-21",
+          "level_scope": "E2 (bounded): Jones rotation/polarizer intensities, polarized Fresnel s/p reflectance-transmittance and two-stream hemispheric reflect/transmit against analytic cases (polarization)",
+          "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a hemispheric approximation, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
+          "next_work": "Stokes-vector handling for partially polarized light; multi-stream transfer.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib polarization -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/polarization.rs"
+          ]
+        },
+        {
+          "area": "Earth, atmosphere and ocean models",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-22",
+          "level_scope": "E2 (bounded): Darcy flux and confined-aquifer 1D head solve with face fluxes, wave1d analytic cases (earth); emission temperature, dry adiabatic lapse rate and potential temperature closed forms (atmosphere); M2/S2/N2/K1/O1 harmonic constituent sums (ocean)",
+          "limitations": "Confined saturated 1D aquifer only; atmosphere relations are stateless analytic endmembers (the integrating weather module is separate, with its own constants); tides are equilibrium harmonics at zero phase \u2014 local amplitudes/phases for a real port come from observation.",
+          "next_work": "Heterogeneous/unconfined groundwater; gauged tidal constituent fits.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib earth --lib atmosphere --lib ocean -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/earth.rs",
+            "crates/physis-sim/src/atmosphere.rs",
+            "crates/physis-sim/src/ocean.rs"
+          ]
+        },
+        {
+          "area": "Flight attitude dynamics",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-23",
+          "level_scope": "E2 (bounded): quaternion kinematics coupled to body-frame Euler equations with diagonal inertia, RK4 propagation, torque-free fixture checks (aero6dof)",
+          "limitations": "Attitude propagation only: torque is a caller-supplied body-frame input; no gravity, aerodynamics, control or translational dynamics, so this is not a flight model.",
+          "next_work": "Coupled translational 6-DOF with aerodynamic/gravity models.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib aero6dof -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/aero6dof.rs"
+          ]
+        },
+        {
+          "area": "Orbital perturbations",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-24",
+          "level_scope": "E2 (bounded): first-order secular J2 nodal regression and apsidal precession against closed forms; ISS-like orbit measured -5.02 deg/day nodal rate (asserted within 20% of -5 deg/day) (perturbations)",
+          "limitations": "Secular rates only: no short-periodic terms, drag or third-body perturbations. Point-mass orbits live in orbit.rs; relativistic precession in astro.rs.",
+          "next_work": "Higher-order zonal and short-periodic terms.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib perturbations -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/perturbations.rs"
+          ]
+        },
+        {
+          "area": "Ecology population dynamics",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-25",
+          "level_scope": "E2 (bounded): Lotka-Volterra coexistence equilibrium (gamma/delta, alpha/beta) and linearised period 2pi/sqrt(alpha*gamma) near equilibrium, logistic-growth closed form, classic RK4 integration (ecology)",
+          "limitations": "Lotka-Volterra cycles are conservative and neutrally stable with amplitude-dependent period far from equilibrium (RK4 phase error accumulates); no stochasticity, age structure or spatial dynamics.",
+          "next_work": "Stochastic and age-structured populations.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib ecology -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/ecology.rs"
+          ]
+        },
+        {
+          "area": "Integrated environment scenarios",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-26",
+          "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios)",
+          "limitations": "Deliberately reduced toy couplings: 1-4 state variables, prescribed forcing, hand-set constant parameters, SI units. Not validated forecasts \u2014 predictive use requires measured boundary conditions, calibrated parameters, convergence studies and observation comparison. Scenario couplings are bespoke code, not executions of the physis-runtime coupling graph.",
+          "next_work": "Gauged scenario datasets; adoption of the runtime coupling graph by scenarios.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib scenarios -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/scenarios.rs"
           ]
         }
       ],

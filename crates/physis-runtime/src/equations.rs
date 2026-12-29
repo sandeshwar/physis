@@ -1,4 +1,4 @@
-//! Adapters between reusable equation programs and the CLI/FFI reporting layer.
+//! Adapters between reusable equation programs and the runtime reporting layer.
 use std::fmt::{self, Write};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use super::{FinalField, FrameSink, Outcome, json_number, json_string};
 use crate::lower::EquationConfig;
 
 #[derive(Debug)]
-pub(crate) struct Report {
+pub struct Report {
     integrator: physis_equations::Integrator,
     fields: Vec<Summary>,
     /// Final values for `--checkpoint-out`: a `values` entry mirroring
@@ -19,7 +19,7 @@ pub(crate) struct Report {
 
 impl Report {
     /// The final field values carried for checkpoint writing.
-    pub(crate) fn checkpoint_fields(&self) -> &[(String, Vec<f64>)] {
+    pub fn checkpoint_fields(&self) -> &[(String, Vec<f64>)] {
         &self.final_values
     }
 }
@@ -33,7 +33,7 @@ struct Summary {
     integral: f64,
 }
 
-pub(crate) fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
+pub fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
     let g = config.program.grid();
     let name = config.program.fields()[config.output].name.clone();
     let [nx, ny, nz] = g.shape;
@@ -71,7 +71,7 @@ pub(super) fn execute(
     summarize(config, result, "cpu".into())
 }
 
-pub(crate) fn summarize(
+pub fn summarize(
     config: &EquationConfig,
     result: physis_equations::Solution,
     backend: String,

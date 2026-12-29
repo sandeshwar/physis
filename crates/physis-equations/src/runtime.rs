@@ -770,8 +770,79 @@ pub fn run<F>(program: &Program, cap: Option<u32>, observe: F) -> Result<Solutio
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
-    let mut result = initialize(program, 0., None)?;
-    if cap != Some(0) {
+    run_core(program, None, 0., cap.map(|cap| cap as usize), observe)
+}
+
+/// Advance the coupled program from replacement initial field values.
+///
+/// `initial` maps a declared field name to a complete x-fastest cell array
+/// replacing that field's declared initial expression; fields not named
+/// keep their declared initial values. The clock starts at 0, exactly as
+/// in [`run`], so use [`run_with_initial_at`] to continue a checkpoint at
+/// its absolute time (where the final clipped step and any time-dependent
+/// terms align with an uninterrupted run). `steps_to_run` is a step cap in
+/// the sense of [`run`]: `Some(n)` takes at most `n` steps and never steps
+/// past the program duration, `Some(0)` returns just the (replaced) initial
+/// state, and `None` runs to the program duration. Counts above `u32::MAX`
+/// saturate to that cap. The returned `steps`/`time` count this leg only.
+///
+/// # Errors
+///
+/// Rejects an unknown or duplicate field name, a replacement array whose
+/// length differs from the grid cell count, or a non-finite replacement
+/// value, plus every failure of [`run`].
+pub fn run_with_initial<F>(
+    program: &Program,
+    initial: &[(String, Vec<f64>)],
+    steps_to_run: Option<usize>,
+    observe: F,
+) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    run_with_initial_at(program, initial, 0., steps_to_run, observe)
+}
+
+/// Advance the coupled program from replacement initial field values at an
+/// absolute start time in seconds. This is [`run_with_initial`] with the
+/// clock seeded at `start_time`, for checkpoint continuation: stepping
+/// then follows the same dt sequence (including a final step clipped to
+/// the remaining duration) and evaluates time-dependent terms at the same
+/// absolute times as the uninterrupted run that produced the checkpoint.
+/// `start_time` must lie within the program duration, as in initialization.
+///
+/// # Errors
+///
+/// As [`run_with_initial`], and rejects a start time outside the duration.
+pub fn run_with_initial_at<F>(
+    program: &Program,
+    initial: &[(String, Vec<f64>)],
+    start_time: f64,
+    steps_to_run: Option<usize>,
+    observe: F,
+) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    run_core(program, Some(initial), start_time, steps_to_run, observe)
+}
+
+fn run_core<F>(
+    program: &Program,
+    initial: Option<&[(String, Vec<f64>)]>,
+    start_time: f64,
+    steps_to_run: Option<usize>,
+    observe: F,
+) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    let mut result = match initial {
+        Some(initial) => initialize_with_overrides(program, start_time, initial)?,
+        None => initialize(program, start_time, None)?,
+    };
+    if steps_to_run != Some(0) {
+        let cap = steps_to_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let mut work = Workspace::new(program, &result);
         advance(
             program,
@@ -783,6 +854,122 @@ where
         )?;
     }
     Ok(result)
+}
+
+/// Build the initial state at `time`, replacing named fields with complete
+/// cell arrays. Replacement goes through the imported-state path so masked
+/// cells and initial integrals follow the same rules as any imported state.
+fn initialize_with_overrides(
+    program: &Program,
+    time: f64,
+    initial: &[(String, Vec<f64>)],
+) -> Result<Solution, String> {
+    if initial.is_empty() {
+        return initialize(program, time, None);
+    }
+    let cells = program
+        .grid
+        .shape
+        .iter()
+        .try_fold(1usize, |n, &m| n.checked_mul(m))
+        .ok_or("grid cell count overflows")?;
+    let declared = program
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>();
+    let mut values = initialize(program, time, None)?.values;
+    let mut seen: Vec<&str> = Vec::with_capacity(initial.len());
+    for (name, replacement) in initial {
+        if seen.contains(&name.as_str()) {
+            return Err(format!("duplicate initial field '{name}'"));
+        }
+        seen.push(name);
+        let Some(id) = program.fields.iter().position(|f| &f.name == name) else {
+            return Err(format!(
+                "unknown initial field '{name}' (declared fields: {})",
+                declared.join(", ")
+            ));
+        };
+        if replacement.len() != cells {
+            return Err(format!(
+                "initial field '{name}' has {} values but the program grid has {cells} cells",
+                replacement.len()
+            ));
+        }
+        if replacement.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "initial field '{name}' contains a non-finite value"
+            ));
+        }
+        values[id] = replacement.clone();
+    }
+    initialize(program, time, Some(values))
+}
+
+/// The timestep ceiling a run starts from: an explicit `max_dt`, else a
+/// hundredth of the duration when time-dependent or implicit terms need
+/// temporal resolution, else the whole duration. [`Workspace::new`] and
+/// [`total_steps`] share this helper so their step counts cannot drift.
+fn timestep_ceiling(program: &Program, time_resolution: bool, imex: bool) -> f64 {
+    program.max_dt.unwrap_or(if time_resolution || imex {
+        (program.duration / 100.0).max(f64::from_bits(1))
+    } else {
+        program.duration
+    })
+}
+
+/// Steps needed to cover `duration` with a constant step of `dt` (the final
+/// step clipped to the remainder), replicating the clock rounding and end
+/// snap of `advance` for a constant dt sequence. Very large nominal counts
+/// use the plain `duration / dt` ceiling instead of simulating the clock.
+fn nominal_step_count(duration: f64, dt: f64) -> usize {
+    if !duration.is_finite() || duration <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+        return 0;
+    }
+    if duration / dt > 10_000_000.0 {
+        return (duration / dt).ceil() as usize;
+    }
+    let snap = 8.0 * f64::EPSILON * duration;
+    let mut time = 0.0;
+    let mut clock_error = 0.0;
+    let mut steps = 0usize;
+    while time < duration {
+        let remaining = duration - time;
+        let step = dt.min(remaining);
+        let next = if remaining - step <= snap {
+            duration
+        } else {
+            time + (step - clock_error)
+        };
+        if next <= time {
+            return steps + 1;
+        }
+        clock_error = (next - time) - (step - clock_error);
+        time = next;
+        steps += 1;
+    }
+    steps
+}
+
+/// The number of steps a run of this program takes at its nominal timestep
+/// ([`timestep_ceiling`]). For a fixed-timestep program every step uses
+/// that timestep (the last clipped to the horizon), so this is the exact
+/// step count of [`run`]. For a stability-limited program the advancing
+/// step can be smaller than the ceiling, so this is the nominal ceiling
+/// count and a run may take more, smaller steps. The integrator is
+/// selected against the declared initial state, as at run time.
+pub fn total_steps(program: &Program) -> usize {
+    let (_, time_resolution) = Rates::new(program);
+    let imex = match initialize(program, 0., None) {
+        Ok(solution) => solution.integrator != Integrator::Explicit,
+        Err(_) => matches!(
+            program.integrator,
+            Integrator::Imex | Integrator::Newton | Integrator::GlobalNewton
+        ),
+    };
+    let dt = timestep_ceiling(program, time_resolution, imex);
+    nominal_step_count(program.duration, dt)
 }
 
 // Retain the spatial operator and stage buffers across exchange intervals.
@@ -835,11 +1022,7 @@ impl Workspace {
         // A stable step can still skip a time-dependent forcing entirely. Without
         // an explicit dt resolve changing sources or time-dependent coefficients
         // with at least 100 intervals.
-        let ceiling = program.max_dt.unwrap_or(if time_resolution || imex {
-            (program.duration / 100.0).max(f64::from_bits(1))
-        } else {
-            program.duration
-        });
+        let ceiling = timestep_ceiling(program, time_resolution, imex);
 
         Self {
             operator,
@@ -1250,6 +1433,69 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error, "sink closed");
+    }
+
+    #[test]
+    fn initial_override_and_continuation_match_uninterrupted() {
+        let mut p = plan([1, 1, 1], Const(0.0));
+        p.equations[0].source = Time;
+        p.duration = 1.0;
+        p.max_dt = Some(0.3);
+        p.fixed_dt = true;
+        let full = solve(&p);
+        assert_eq!((full.steps, full.time), (4, 1.0));
+        assert_eq!(p.total_steps(), 4);
+        assert_eq!(total_steps(&p), 4);
+        assert_eq!(p.field_names().collect::<Vec<_>>(), vec!["u"]);
+
+        let first = run(&p, Some(2), |_, _, _| Ok(())).unwrap();
+        assert_eq!((first.steps, first.time), (2, 0.6));
+        let seeded = [("u".to_owned(), first.values[0].clone())];
+        let zero = run_with_initial_at(&p, &seeded, first.time, Some(0), |_, _, _| {
+            panic!("observed despite zero steps")
+        })
+        .unwrap();
+        assert_eq!((zero.steps, zero.time), (0, 0.6));
+        assert_eq!(zero.values, first.values);
+        assert_eq!(zero.initial_integrals, vec![first.values[0][0]]);
+
+        let continued =
+            run_with_initial_at(&p, &seeded, first.time, Some(2), |_, _, _| Ok(())).unwrap();
+        assert_eq!((continued.steps, continued.time), (2, 1.0));
+        let drift = (continued.values[0][0] - full.values[0][0]).abs();
+        assert!(drift < 1e-12, "split drift {drift:e}");
+
+        let one = run_with_initial(
+            &p,
+            &[("u".to_owned(), vec![0.0])],
+            Some(1),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((one.steps, one.time), (1, 0.3));
+
+        let unknown =
+            run_with_initial(
+                &p,
+                &[("nope".to_owned(), vec![0.0])],
+                None,
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            unknown.contains("unknown initial field 'nope'"),
+            "{unknown}"
+        );
+        let short = run_with_initial(&p, &[("u".to_owned(), vec![0.0, 0.0])], None, |_, _, _| {
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(short.contains("initial field 'u' has 2 values"), "{short}");
+
+        let mut decimal = plan([1, 1, 1], Const(0.0));
+        decimal.duration = 3.0;
+        decimal.max_dt = Some(0.01);
+        assert_eq!(decimal.total_steps(), 300);
     }
 
     #[test]

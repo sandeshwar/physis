@@ -35,7 +35,9 @@ pub use uniform::{UniformComponent, UniformDiffusion, UniformSystem};
 
 pub use compile::compile;
 use physis_syntax::Span;
-pub use runtime::{TetSolution, run, run_tetrahedral};
+pub use runtime::{
+    TetSolution, run, run_tetrahedral, run_with_initial, run_with_initial_at, total_steps,
+};
 
 /// A compilation failure anchored to an expression or declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,8 +187,17 @@ impl Program {
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
+    /// Declared field names in declaration order.
+    pub fn field_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.fields.iter().map(|f| f.name.as_str())
+    }
     pub fn duration(&self) -> f64 {
         self.duration
+    }
+    /// Steps in a run at the program's nominal timestep; exact for
+    /// fixed-timestep programs. See [`total_steps`].
+    pub fn total_steps(&self) -> usize {
+        total_steps(self)
     }
     /// Source equations in normalized form with field indices resolved.
     pub fn equations(&self) -> &[Equation] {

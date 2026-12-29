@@ -2,7 +2,7 @@
 use crate::{Program, checked_config, lower::Config};
 use physis_sim::geometry::Mesh;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ const MAX_TETS: usize = 2_000_000;
 pub(super) struct Args {
     /// Module with one 3D, insulated, constant-coefficient scalar diffusion law
     file: PathBuf,
-    /// Gmsh 2.2 ASCII tetrahedra, or star-shaped OBJ/STL in metres
+    /// Gmsh 2.2/4.1 ASCII tetrahedra, or star-shaped OBJ/STL in metres
     mesh: PathBuf,
     /// Split every tetrahedron into eight children per round
     #[arg(long, default_value_t = 0)]
@@ -90,6 +90,16 @@ impl Volume {
         {
             return Self::gmsh(&fs::read_to_string(path).map_err(|e| e.to_string())?);
         }
+        // OBJ/STL deliberately keep using physis-sim Mesh loading rather
+        // than physis-mesh::io::{read_obj, read_stl}: the fan below depends
+        // on Mesh topology validation (finite vertices; degenerate,
+        // duplicate, non-manifold or inconsistently wound triangles;
+        // shell_count) and on its readers (weighted OBJ vertices divided
+        // by w, strictly convex planar polygon triangulation, signed-zero
+        // STL welding, strict ASCII facet structure). The physis-mesh
+        // TriMesh readers fan-triangulate without planarity checks, ignore
+        // OBJ weights and weld STL vertices by exact bits, so switching
+        // would change geometry and node counts that the solid tests pin.
         let mesh = Mesh::load(path)?;
         if mesh.shell_count()? != 1 {
             return Err("surface fan requires exactly one closed shell; supply a tetrahedral .msh for holes or separate solids".into());
@@ -118,95 +128,20 @@ impl Volume {
     }
 
     fn gmsh(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
-        const BAD: &str = "expected a Gmsh 2.2 ASCII tetrahedral mesh";
-        if lines.next() != Some("$MeshFormat")
-            || lines.next() != Some("2.2 0 8")
-            || lines.next() != Some("$EndMeshFormat")
-        {
-            return Err(BAD.into());
+        // Gmsh volumes are parsed by physis-mesh: 2.2 via read_gmsh and
+        // 4.1 ASCII via read_gmsh41, routed by read_gmsh_any. The former
+        // in-file 2.2 parser also tolerated line/triangle elements
+        // (types 1/2) as ignored boundaries; read_gmsh_any rejects them
+        // as UnsupportedFormat naming the type.
+        let mesh = physis_mesh::io::read_gmsh_any(text)
+            .map_err(|e| format!("expected a Gmsh 2.2/4.1 ASCII tetrahedral mesh: {e}"))?;
+        if mesh.tets.len() > MAX_TETS {
+            return Err("too many tetrahedra".into());
         }
-        let mut nodes = Vec::new();
-        let mut cells = Vec::new();
-        let mut ids = HashMap::new();
-        let mut seen = HashSet::new();
-        let mut elements = false;
-        while let Some(section) = lines.next() {
-            let count: usize = lines.next().ok_or(BAD)?.parse().map_err(|_| BAD)?;
-            if count > MAX_TETS * 5 {
-                return Err("mesh section is too large".into());
-            }
-            match section {
-                "$PhysicalNames" | "$Comments" => {
-                    for _ in 0..count {
-                        lines.next().ok_or(BAD)?;
-                    }
-                }
-                "$Nodes" if nodes.is_empty() && !elements => {
-                    for _ in 0..count {
-                        let mut row = lines.next().ok_or(BAD)?.split_whitespace();
-                        let id: usize = row.next().ok_or(BAD)?.parse().map_err(|_| BAD)?;
-                        if id == 0 || ids.insert(id, nodes.len()).is_some() {
-                            return Err("invalid or duplicate node id".into());
-                        }
-                        let mut p = [0.; 3];
-                        for x in &mut p {
-                            *x = row.next().ok_or(BAD)?.parse().map_err(|_| BAD)?;
-                        }
-                        if row.next().is_some() {
-                            return Err(BAD.into());
-                        }
-                        nodes.push(p);
-                    }
-                }
-                "$Elements" if !nodes.is_empty() && !elements => {
-                    elements = true;
-                    for _ in 0..count {
-                        let mut row = lines
-                            .next()
-                            .ok_or(BAD)?
-                            .split_whitespace()
-                            .map(|s| s.parse::<usize>().map_err(|_| BAD));
-                        let id = row.next().ok_or(BAD)??;
-                        if id == 0 || !seen.insert(id) {
-                            return Err("invalid or duplicate element id".into());
-                        }
-                        let kind = row.next().ok_or(BAD)??;
-                        let n=match kind {
-                            15=>1,1=>2,2=>3,4=>4,
-                            _=>return Err("only linear tetrahedra and point/edge/triangle boundaries are supported".into()),
-                        };
-                        let tags = row.next().ok_or(BAD)??;
-                        for _ in 0..tags {
-                            row.next().ok_or(BAD)??;
-                        }
-                        let mut cell = [0; 4];
-                        for j in &mut cell[..n] {
-                            *j = *ids
-                                .get(&row.next().ok_or(BAD)??)
-                                .ok_or("unknown mesh node")?;
-                        }
-                        if row.next().is_some() {
-                            return Err(BAD.into());
-                        }
-                        if kind == 4 {
-                            if cells.len() >= MAX_TETS {
-                                return Err("too many tetrahedra".into());
-                            }
-                            cells.push(cell);
-                        }
-                    }
-                }
-                _ => return Err(format!("unsupported or repeated section {section}")),
-            }
-            if lines.next().ok_or(BAD)? != format!("$End{}", &section[1..]) {
-                return Err(BAD.into());
-            }
-        }
-        if cells.is_empty() {
-            return Err("missing tetrahedra".into());
-        }
-        Ok(Self { nodes, cells })
+        Ok(Self {
+            nodes: mesh.nodes,
+            cells: mesh.tets,
+        })
     }
 
     fn refine(&mut self) -> Result<(), String> {
