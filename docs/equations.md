@@ -215,7 +215,12 @@ Pointwise algebraic laws are inside it: explicit forms are eliminated by
 substitution and nonlinear pointwise laws are solved in-loop by per-cell
 Newton iteration (see [numerics](numerics.md#dae-and-tensor-classification-in-the-phys-equation-compiler)). Models with
 bodies, populations, reaction networks or interfaces use the existing
-specialized paths.
+specialized paths. Tensor-classified models are reachable through the
+CLI: isotropic and thermoelastic (frozen-temperature) elasticity programs
+run via `physis run` to completion, while a non-dispatchable `TensorLaw`
+program exits 2 with the runtime's explicit not-executed error instead of
+any lowering panic (see [numerics](numerics.md#dae-and-tensor-classification-in-the-phys-equation-compiler) and
+`crates/physis-cli/tests/classification_cli.rs`).
 
 ### Choosing a time integrator
 

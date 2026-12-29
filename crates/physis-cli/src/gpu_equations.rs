@@ -1,7 +1,8 @@
 //! Graphics-dependent execution stays separate from the CPU-only FFI.
 use crate::lower::EquationConfig;
-use crate::simulate::{FrameSink, Outcome, equations};
+use crate::simulate::{FrameSink, Outcome};
 use physis_gpu::{Device, DiffusionRow, DiffusionStepper};
+use physis_runtime::equations;
 
 pub(crate) fn execute(
     config: &EquationConfig,

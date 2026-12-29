@@ -112,6 +112,32 @@ impl Elasticity2d {
         }
     }
 
+    /// Replace the displacement by per-node values in x-fastest order
+    /// (the carry-over counterpart of [`displacement`], for seeding a
+    /// simulator from a previously produced state). The velocity is
+    /// unchanged. Panics if `u.len() != nx * ny`.
+    pub fn set_displacement_values(&mut self, u: &[[f64; 2]]) {
+        assert_eq!(
+            u.len(),
+            self.nx * self.ny,
+            "displacement must have one value per node (nx * ny)"
+        );
+        self.u.copy_from_slice(u);
+    }
+
+    /// Replace the velocity by per-node values in x-fastest order
+    /// (the carry-over counterpart of [`velocity`], for seeding a
+    /// simulator from a previously produced state without altering
+    /// the displacement). Panics if `v.len() != nx * ny`.
+    pub fn set_velocity_values(&mut self, v: &[[f64; 2]]) {
+        assert_eq!(
+            v.len(),
+            self.nx * self.ny,
+            "velocity must have one value per node (nx * ny)"
+        );
+        self.v.copy_from_slice(v);
+    }
+
     /// Displacements in x-fastest order.
     pub fn displacement(&self) -> &[[f64; 2]] {
         &self.u

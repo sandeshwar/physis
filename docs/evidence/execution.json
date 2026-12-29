@@ -54,15 +54,16 @@
       "id": "EX-04",
       "area": "Coupling graph and rollback",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed (coupling)",
+      "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling)",
       "formulation_doc": "docs/runtime.md",
       "tests": [
-        "crates/physis-runtime/src/coupling.rs"
+        "crates/physis-runtime/src/coupling.rs",
+        "crates/physis-runtime/tests/coupling_adoption.rs"
       ],
       "reproduce": "cargo test --locked -p physis-runtime coupling",
-      "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
+      "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). Adoption proved for the overlapping-grid heat-exchange pair only; other physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
       "owner": "D - Runtime and multiphysics coupling",
-      "next_work": "Parallel and implicit exchange drivers; scenario adoption."
+      "next_work": "Scenario adoption beyond grid exchange; parallel and implicit exchange drivers."
     },
     {
       "id": "EX-05",
@@ -187,15 +188,15 @@
       "id": "EX-13",
       "area": "Session-driven equation execution",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): eligible CPU equation programs execute through physis_runtime::Session (one internal equations step per committed session step, replica compensated clock synced after each commit) bitwise identical to a direct uninterrupted physis_equations::run — same step count, simulated time, max Courant and bitwise-equal final field values — on the fixed-step oscillator, a stability-limited heat_3d run, stiff auto-IMEX exchange and a global-Newton program, each with the session checkpoint attached (solver_id physis-equations, step/time/fields matching, rng_state 0); a 3-step split leg checkpointed from the session and resumed through the same driver matches the uninterrupted run to <1e-12 drift (session_loop)",
+      "level_scope": "E2 (bounded): CPU equation programs execute through physis_runtime::Session (one internal equations step per committed session step, replica compensated clock synced after each commit); bitwise identical to a direct uninterrupted physis_equations::run (same step count, simulated time, max Courant, bitwise-equal final fields, session checkpoint attached with rng_state 0) on the fixed-step oscillator, stability-limited heat_3d, stiff auto-IMEX exchange, global-Newton, time-dependent-term, Auto non-constant-diffusion (integrator pinning) and isotropic/thermoelastic tensor (Elasticity2d stepper branch) programs; pointwise-DAE programs eligible at tolerance level (<1e-12 drift, measured 1.9e-13, steps/time/Courant exact, not bitwise); 3-step split leg checkpointed from the session and resumed through the same driver matches the uninterrupted run to <1e-12 drift (session_loop)",
       "formulation_doc": "docs/runtime.md",
       "tests": [
         "crates/physis-runtime/tests/session_loop.rs"
       ],
       "reproduce": "cargo test --locked -p physis-runtime --test session_loop",
-      "limitations": "Eligibility bounds only: programs with time-dependent terms, Auto selection with non-constant self-diffusion scale/coefficient, pointwise DAE laws (dae_pointwise non-empty), or any non-None tensor classification keep the direct single-call path (bitwise identical outcome, no session checkpoint attached); ineligible case asserted. Bitwise equivalence is claimed only for the eligible programs and paths tested.",
+      "limitations": "Extended eligibility as in level_scope; remaining direct-path fallbacks: TensorLaw programs (direct path reports the explicit not-executed error verbatim; via CLI exit 2, no lowering panic) and programs whose runtime probe rejects a full-field override chunk (bitwise identical outcome, no session checkpoint attached). Bitwise equivalence claimed only for the eligible categories tested; pointwise DAE is tolerance-level only.",
       "owner": "D - Runtime and multiphysics coupling",
-      "next_work": "Widen eligibility (time-dependent terms via replica predictor handling; pointwise DAE re-projection); parallel/implicit session drivers."
+      "next_work": "Parallel/implicit session drivers; further eligibility widening only where equivalence can be proved per category."
     }
   ]
 }

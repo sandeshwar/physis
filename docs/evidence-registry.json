@@ -521,14 +521,15 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-19",
-          "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification)",
-          "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime.",
+          "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification); CLI reachability: isotropic and thermoelastic .phys programs run via physis run to exit 0 and TensorLaw programs exit 2 with the explicit runtime error and no lowering panic (classification_cli)",
+          "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime; via the CLI they exit 2 with that error while isotropic/thermoelastic programs exit 0.",
           "next_work": "Coupled thermal evolution in thermoelastic dispatch; tensor execution beyond the isotropic/thermoelastic patterns, boundaries and anisotropy.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
           "tests": [
             "crates/physis-equations/tests/classification.rs",
-            "crates/physis-equations/src/tensor.rs"
+            "crates/physis-equations/src/tensor.rs",
+            "crates/physis-cli/tests/classification_cli.rs"
           ]
         },
         {
@@ -538,7 +539,7 @@
           "id": "EQ-20",
           "level_scope": "E2 (bounded): 1D nodal LGL periodic advection-diffusion, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5; SIPG diffusion via with_diffusivity (penalty sigma=10, combined stable_dt min(CFL*h/(a*p^2), CFL*h^2/(nu*(p+1)^4))): pure-diffusion sine amplitude error 8.2e-5 at t=1 with refinement ratio 15.2, advection-diffusion traveling wave L2 1.2e-6, nu=0 bitwise identical to advection-only (dg)",
           "limitations": "1D periodic linear advection-diffusion, degrees 1-4, explicit RK4 under the combined advective/diffusive stable_dt. No multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
-          "next_work": "Multi-dimensional DG; DG selection in the equation compiler.",
+          "next_work": "3D DG; DG selection in the equation compiler (2D tensor-product DG landed separately, EQ-26).",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg",
           "tests": [
@@ -564,9 +565,9 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-22",
-          "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC (picflip)",
-          "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); no density/pressure equation of state, surface tension, or solid geometry beyond rectangular walls. Gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction on tested fields).",
-          "next_work": "Density/pressure physics (equation of state, free surface) and wider boundary geometry for a faithful FLIP/APIC solver.",
+          "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC; opt-in free-surface pressure (off by default): packed liquid-cell CG with homogeneous Dirichlet phi=0 half-cell faces (coefficient 2, no mean subtraction when a Dirichlet face is present, fully-liquid case identical to the default operator), static pool bounded and slosh rises/bounded; opt-in vorticity confinement (off by default, epsilon=0): Fedkiw force eps*h*w*(Ny,-Nx) applied before projection, confined retained KE measured ~35x the unconfined baseline at eps=2 (asserted >1.2x and < initial; flipped sign would dissipate faster, verifying the Fedkiw sign) (picflip)",
+          "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); free-surface mode and vorticity confinement are opt-in (both off by default, default pipeline unchanged when disabled). No surface tension/multiphase physics, density/pressure equation of state, or solid geometry beyond rectangular walls; gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction, bounded pool/slosh and confinement retention on tested fields).",
+          "next_work": "Multiphase surface tension, density/pressure physics (equation of state) and wider boundary geometry for a faithful FLIP/APIC solver.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib picflip",
           "tests": [
@@ -599,6 +600,34 @@
           "reproduce": "cargo test --locked -p physis-equations --lib fem_elastic",
           "tests": [
             "crates/physis-equations/src/fem_elastic.rs"
+          ]
+        },
+        {
+          "area": "Quadratic (P2) finite elements",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-25",
+          "level_scope": "E2 (bounded): P2 (10-node quadratic tetrahedral) Poisson -div(k grad u)=f by lift of a P1 TetMesh (vertices + deduplicated edge midpoints in fixed local order), barycentric shape functions Ni=Li(2Li-1), Nij=4LiLj, exact degree-2 four-point tetrahedron quadrature for the stiffness integrand, Dirichlet elimination on all P2 nodes, Jacobi-PCG tol 1e-12; manufactured L2 strictly decreasing with err2/err4=7.38 over one h halving (measured order ~3, asserted >5), P1/P2 same-quadrature error ratio 7.06 at n=4 (asserted >3), quadrature exactness to degree 2 and partition of unity asserted (fem_p2 in-module tests)",
+          "limitations": "Scalar P2 Poisson only, Dirichlet conditions only, on an existing P1 TetMesh lift; no general weak-form compiler, Neumann/mixed conditions, vector problems, or higher order; library API, not .phys syntax.",
+          "next_work": "General variational forms beyond P1/P2 Poisson + elasticity; Neumann/mixed conditions and higher order.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib fem_p2",
+          "tests": [
+            "crates/physis-equations/src/fem_p2.rs"
+          ]
+        },
+        {
+          "area": "2D discontinuous Galerkin",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-26",
+          "level_scope": "E2 (bounded): 2D tensor-product nodal LGL periodic advection-diffusion on uniform rectangles, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined advective/diffusive stable_dt, CFL=0.1, RK4, nu=0 diffusion terms skipped); degree-2 diagonal advection over one period: L2 refinement ratios 8.98/8.30 at ne=6/12/24 (order ~3), pure-diffusion relative amplitude error 1.3e-4, advection-diffusion traveling decaying wave, integral conserved, constant preserved, nu=0 bitwise advection-only (dg2d)",
+          "limitations": "2D periodic linear advection-diffusion on uniform rectangles, degrees 1-3, explicit RK4; LGL helpers duplicated locally because the 1D dg module helpers are private. No 3D, unstructured or non-periodic support; library API, not compiler-selected.",
+          "next_work": "3D DG; DG selection in the equation compiler.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib dg2d",
+          "tests": [
+            "crates/physis-discir/src/dg2d.rs"
           ]
         }
       ],
@@ -660,13 +689,14 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/runtime.md",
           "id": "EX-04",
-          "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed (coupling)",
-          "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
-          "next_work": "Parallel and implicit exchange drivers; scenario adoption.",
+          "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling)",
+          "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). Adoption proved for the overlapping-grid heat-exchange pair only; other physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
+          "next_work": "Scenario adoption beyond grid exchange; parallel and implicit exchange drivers.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime coupling",
           "tests": [
-            "crates/physis-runtime/src/coupling.rs"
+            "crates/physis-runtime/src/coupling.rs",
+            "crates/physis-runtime/tests/coupling_adoption.rs"
           ]
         },
         {
@@ -793,9 +823,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/runtime.md",
           "id": "EX-13",
-          "level_scope": "E2 (bounded): eligible CPU equation programs execute through physis_runtime::Session (one internal equations step per committed session step, replica compensated clock synced after each commit) bitwise identical to a direct uninterrupted physis_equations::run \u2014 same step count, simulated time, max Courant and bitwise-equal final field values \u2014 on the fixed-step oscillator, a stability-limited heat_3d run, stiff auto-IMEX exchange and a global-Newton program, each with the session checkpoint attached (solver_id physis-equations, step/time/fields matching, rng_state 0); a 3-step split leg checkpointed from the session and resumed through the same driver matches the uninterrupted run to <1e-12 drift (session_loop)",
-          "limitations": "Eligibility bounds only: programs with time-dependent terms, Auto selection with non-constant self-diffusion scale/coefficient, pointwise DAE laws (dae_pointwise non-empty), or any non-None tensor classification keep the direct single-call path (bitwise identical outcome, no session checkpoint attached); ineligible case asserted. Bitwise equivalence is claimed only for the eligible programs and paths tested.",
-          "next_work": "Widen eligibility (time-dependent terms via replica predictor handling; pointwise DAE re-projection); parallel/implicit session drivers.",
+          "level_scope": "E2 (bounded): CPU equation programs execute through physis_runtime::Session (one internal equations step per committed session step, replica compensated clock synced after each commit); bitwise identical to a direct uninterrupted physis_equations::run (same step count, simulated time, max Courant, bitwise-equal final fields, session checkpoint attached with rng_state 0) on the fixed-step oscillator, stability-limited heat_3d, stiff auto-IMEX exchange, global-Newton, time-dependent-term, Auto non-constant-diffusion (integrator pinning) and isotropic/thermoelastic tensor (Elasticity2d stepper branch) programs; pointwise-DAE programs eligible at tolerance level (<1e-12 drift, measured 1.9e-13, steps/time/Courant exact, not bitwise); 3-step split leg checkpointed from the session and resumed through the same driver matches the uninterrupted run to <1e-12 drift (session_loop)",
+          "limitations": "Extended eligibility as in level_scope; remaining direct-path fallbacks: TensorLaw programs (direct path reports the explicit not-executed error verbatim; via CLI exit 2, no lowering panic) and programs whose runtime probe rejects a full-field override chunk (bitwise identical outcome, no session checkpoint attached). Bitwise equivalence claimed only for the eligible categories tested; pointwise DAE is tolerance-level only.",
+          "next_work": "Parallel/implicit session drivers; further eligibility widening only where equivalence can be proved per category.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime --test session_loop",
           "tests": [

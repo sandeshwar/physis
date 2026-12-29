@@ -536,7 +536,7 @@ fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
     // `run` (see `physis_runtime::equations::execute_from_state`):
     // one committed session step per internal equations step, with
     // the leg's accepted-step count named if a step is rejected.
-    let mut outcome = match simulate::equations::execute_from_state(
+    let mut outcome = match physis_runtime::equations::execute_from_state(
         eq_config,
         &per_field,
         checkpoint.time,

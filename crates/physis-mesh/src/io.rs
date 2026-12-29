@@ -7,10 +7,15 @@
 //!   (v, v/vt, v/vt/vn, v//vn). Polygons are fan-triangulated. Indices are
 //!   1-based, with negative relative indices understood. All other lines
 //!   (comments, vt, vn, o, g, s, materials, ...) are ignored.
+//!   A vertex line may carry a fourth homogeneous weight component w;
+//!   the stored coordinates are then x/w, y/w, z/w, and w must be finite
+//!   and nonzero. Inline `#` comments are stripped.
 //! - STL: ASCII STL (solid / facet / outer loop / vertex / endloop) and
 //!   binary STL (80-byte header, little-endian uint32 triangle count at
 //!   offset 80, 50 bytes per triangle). Vertices are welded by exact
-//!   coordinates, so shared corners become shared nodes.
+//!   coordinates, identifying -0.0 with 0.0, so shared corners become
+//!   shared nodes. Facet normals (ASCII facet lines and the binary
+//!   normal record) must be finite.
 //! - Gmsh mesh format 2.2 (read_gmsh) and 4.1 ASCII (read_gmsh41), routed
 //!   together by read_gmsh_any: the Nodes and Elements sections, keeping
 //!   4-node tetrahedral elements (type 4) and ignoring point elements
@@ -64,11 +69,14 @@ fn resolve_obj_index(raw: i64, node_count: usize) -> Result<usize, MeshError> {
 
 /// Read a Wavefront OBJ mesh from text.
 ///
-/// Vertex lines contribute three coordinates each (any extra components,
-/// such as a homogeneous w, are ignored). Face lines may name polygons of
-/// any size; each polygon is fan-triangulated around its first vertex.
-/// Face tokens may be in plain or slash form; only the part before the
-/// first slash is the vertex index.
+/// Vertex lines contribute three coordinates each, optionally followed by
+/// a homogeneous weight w: when present (and finite and nonzero, as the
+/// legacy physis-sim reader requires) the stored point is (x, y, z) / w.
+/// More than four tokens on a vertex line is InvalidInput. Face lines may
+/// name polygons of any size; each polygon is fan-triangulated around its
+/// first vertex. Face tokens may be in plain or slash form; only the part
+/// before the first slash is the vertex index. Trailing `#` comments are
+/// stripped from every line before tokenizing.
 ///
 /// Errors: EmptyMesh when the text defines no faces, IndexOutOfBounds for
 /// a face index that does not refer to an already-defined vertex, and
@@ -77,7 +85,7 @@ pub fn read_obj(text: &str) -> Result<TriMesh, MeshError> {
     let mut nodes: Vec<Point> = Vec::new();
     let mut tris: Vec<[usize; 3]> = Vec::new();
     for (line_number, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
+        let line = raw_line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -87,7 +95,7 @@ pub fn read_obj(text: &str) -> Result<TriMesh, MeshError> {
         };
         match kind {
             "v" => {
-                let tokens: Vec<&str> = parts.take(3).collect();
+                let tokens: Vec<&str> = parts.collect();
                 if tokens.len() < 3 {
                     return Err(invalid_input(format!(
                         "OBJ vertex on line {} has {} coordinate(s), expected 3",
@@ -95,9 +103,26 @@ pub fn read_obj(text: &str) -> Result<TriMesh, MeshError> {
                         tokens.len()
                     )));
                 }
+                if tokens.len() > 4 {
+                    return Err(invalid_input(format!(
+                        "OBJ vertex on line {} has {} token(s), expected 3 coordinates and an optional weight",
+                        line_number + 1,
+                        tokens.len()
+                    )));
+                }
                 let mut point: Point = [0.0; 3];
-                for (slot, token) in tokens.iter().enumerate() {
+                for (slot, token) in tokens.iter().take(3).enumerate() {
                     point[slot] = parse_f64(token, "OBJ vertex")?;
+                }
+                if let Some(weight) = tokens.get(3) {
+                    let w = parse_f64(weight, "OBJ vertex weight")?;
+                    if !w.is_finite() || w == 0.0 {
+                        return Err(invalid_input(format!(
+                            "OBJ vertex on line {} has invalid weight '{weight}', expected a finite nonzero weight",
+                            line_number + 1
+                        )));
+                    }
+                    point = point.map(|x| x / w);
                 }
                 nodes.push(point);
             }
@@ -139,7 +164,17 @@ fn weld_vertex(
     index_by_bits: &mut HashMap<(u64, u64, u64), usize>,
     point: Point,
 ) -> usize {
-    let key = (point[0].to_bits(), point[1].to_bits(), point[2].to_bits());
+    // Identify -0.0 with 0.0 (as the legacy physis-sim STL reader does):
+    // generators routinely emit -0.0 for some occurrences of a corner that
+    // other facets spell 0.0, and those occurrences are the same vertex.
+    let key_bit = |x: f64| {
+        if x == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            x.to_bits()
+        }
+    };
+    let key = (key_bit(point[0]), key_bit(point[1]), key_bit(point[2]));
     if let Some(&existing) = index_by_bits.get(&key) {
         return existing;
     }
@@ -178,6 +213,16 @@ fn parse_binary_stl(bytes: &[u8], triangle_count: usize) -> Result<TriMesh, Mesh
     let mut tris: Vec<[usize; 3]> = Vec::with_capacity(triangle_count);
     for triangle in 0..triangle_count {
         let base = 84 + triangle * 50;
+        // The legacy reader rejects a non-finite binary facet normal even
+        // though TriMesh stores no normals; preserve that check here so
+        // callers migrating from it keep the same accept/reject decision.
+        let normal_is_finite =
+            (0..3).all(|corner| read_f32_le(bytes, base + corner * 4).is_finite());
+        if !normal_is_finite {
+            return Err(invalid_input(format!(
+                "binary STL triangle {triangle} has a non-finite normal"
+            )));
+        }
         let mut tri: [usize; 3] = [0; 3];
         for (corner, slot) in tri.iter_mut().enumerate() {
             let offset = base + 12 + corner * 12;
@@ -220,6 +265,28 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<TriMesh, MeshError> {
                 parse_f64(tokens[2], "ASCII STL vertex")?,
                 parse_f64(tokens[3], "ASCII STL vertex")?,
             ]);
+        } else if first.eq_ignore_ascii_case("facet")
+            && tokens
+                .get(1)
+                .is_some_and(|token| token.eq_ignore_ascii_case("normal"))
+        {
+            // TriMesh stores no normals, but the legacy reader required
+            // finite facet-normal coordinates; keep rejecting malformed
+            // or non-finite normals here instead of silently dropping them.
+            if tokens.len() < 5 {
+                return Err(invalid_input(format!(
+                    "ASCII STL facet normal line has {} token(s), expected a facet normal keyword and 3 coordinates",
+                    tokens.len()
+                )));
+            }
+            for token in &tokens[2..5] {
+                let value = parse_f64(token, "ASCII STL facet normal")?;
+                if !value.is_finite() {
+                    return Err(invalid_input(format!(
+                        "ASCII STL facet normal has a non-finite component '{token}'"
+                    )));
+                }
+            }
         } else if first.eq_ignore_ascii_case("endfacet") {
             if facet.len() != 3 {
                 return Err(invalid_input(format!(
@@ -266,7 +333,10 @@ fn starts_with_solid(bytes: &[u8]) -> bool {
 /// start with the word solid. A non-ASCII input whose declared size
 /// exceeds the available bytes is reported as truncated. ASCII detection:
 /// otherwise, input whose first word is solid is parsed as ASCII STL.
-/// Vertices are welded by exact coordinate bits in both forms.
+/// Vertices are welded by exact coordinate bits in both forms, except
+/// that -0.0 and 0.0 are identified. Facet normals must be finite: an
+/// ASCII `facet normal` line with a missing or non-finite component and
+/// a binary record with a non-finite normal are both InvalidInput.
 ///
 /// Errors: EmptyMesh for a well-formed STL with no triangles,
 /// InvalidInput for truncated or malformed input.
@@ -1303,6 +1373,46 @@ v 1 0 0
     }
 
     #[test]
+    fn obj_weighted_vertices_are_divided_by_weight() {
+        // Legacy physis-sim OBJ semantics: a fourth vertex component is a
+        // homogeneous weight and the stored point is (x, y, z) / w.
+        let text = "v 0 0 0 1
+v 2 0 0 2 # scaled x2 with weight 2
+v 0 4 0 4
+f 1 2 3 # inline comment after a face
+";
+        let mesh = read_obj(text).expect("weighted OBJ should parse");
+        assert_eq!(
+            mesh.nodes,
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+        assert_eq!(mesh.tris, [[0, 1, 2]]);
+    }
+
+    #[test]
+    fn obj_zero_or_nonfinite_weight_is_invalid() {
+        for weight in ["0", "-0.0", "inf", "nan"] {
+            let text = format!("v 0 0 0 {weight}\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+            let error = read_obj(&text).unwrap_err();
+            assert!(
+                matches!(error, MeshError::InvalidInput(_)),
+                "weight {weight}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn obj_vertex_with_extra_tokens_is_invalid() {
+        let text = "v 0 0 0 1 2
+v 1 0 0
+v 0 1 0
+f 1 2 3
+";
+        let error = read_obj(text).unwrap_err();
+        assert!(matches!(error, MeshError::InvalidInput(_)));
+    }
+
+    #[test]
     fn ascii_stl_single_triangle_is_welded() {
         let text = r#"solid tri
   facet normal 0 0 1
@@ -1350,6 +1460,46 @@ endsolid tri
         assert_eq!(mesh.tris, [[0, 1, 2], [1, 3, 2]]);
     }
 
+    #[test]
+    fn ascii_stl_signed_zero_vertices_weld() {
+        // The legacy physis-sim reader welds -0.0 with 0.0; a corner
+        // spelled -0.0 in one facet and 0.0 in another is one node.
+        let text = "solid pair
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+      vertex 0 1 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex -0.0 -0.0 -0.0
+      vertex 0 1 0
+      vertex 1 1 0
+    endloop
+  endfacet
+endsolid pair
+";
+        let mesh = read_stl(text.as_bytes()).expect("signed-zero STL should parse");
+        assert_eq!(mesh.nodes.len(), 4);
+        assert_eq!(mesh.tris, [[0, 1, 2], [0, 2, 3]]);
+    }
+
+    #[test]
+    fn ascii_stl_nonfinite_normal_is_invalid() {
+        for normal in ["nan 0 1", "0 inf 1", "0 0 -inf"] {
+            let text = format!(
+                "solid tri\n  facet normal {normal}\n    outer loop\n      vertex 0 0 0\n      vertex 1 0 0\n      vertex 0 1 0\n    endloop\n  endfacet\nendsolid tri\n"
+            );
+            let error = read_stl(text.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, MeshError::InvalidInput(_)),
+                "normal {normal}: {error:?}"
+            );
+        }
+    }
+
     fn binary_stl_one_triangle() -> Vec<u8> {
         let mut bytes = vec![0u8; 80];
         bytes.extend_from_slice(&1u32.to_le_bytes());
@@ -1359,6 +1509,32 @@ endsolid tri
         }
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn binary_stl_nonfinite_normal_is_invalid() {
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        let numbers: [f32; 12] = [
+            f32::NAN,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ];
+        for number in numbers {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        let error = read_stl(&bytes).unwrap_err();
+        assert!(matches!(error, MeshError::InvalidInput(_)), "{error:?}");
     }
 
     #[test]

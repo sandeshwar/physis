@@ -52,6 +52,7 @@ pub mod amr3d;
 pub mod case;
 pub mod conservation;
 pub mod dg;
+pub mod dg2d;
 pub mod field;
 pub mod field3d;
 pub mod flow;

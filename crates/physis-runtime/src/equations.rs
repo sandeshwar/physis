@@ -4,52 +4,71 @@
 //! `execute_from_state` used by `resume --model`) advances through
 //! [`Session`] with commit/rollback semantics: [`EquationStepper`]
 //! advances the accepted [`EquationState`] by exactly one internal
-//! equations step via `run_with_initial_at(.., Some(1))`, so a rejected
-//! step leaves the accepted state, step count, clock and RNG stream
-//! untouched and the failure is reported with the accepted-step count.
+//! step, so a rejected step leaves the accepted state, step count,
+//! clock and RNG stream untouched and the failure is reported with
+//! the accepted-step count. Scalar/vector programs step via the
+//! equations runtime's seeded-clock chunk call
+//! (`run_with_initial_at_seeded(.., Some(1))`); isotropic- and
+//! thermoelasticity programs step directly through
+//! `physis_equations::tensor::Elasticity2d` seeded from the carried
+//! state, bypassing the runtime's override rejection.
 //!
 //! # Equivalence with a direct uninterrupted run
 //!
 //! Chunking a run into one-step legs re-runs the equations runtime's
-//! initialization per step, which resets its compensated clock
-//! (`clock_error`) and re-selects the integrator from the current
-//! state. [`EquationState`] therefore carries a replica of the
-//! direct run's compensated clock (time plus clock error) and updates
-//! it with the same rounding recurrence the runtime uses, which makes
-//! the sequence of internal step sizes - and hence the produced
-//! values, step count, final time and max Courant - identical to the
-//! uninterrupted run for eligible programs. Eligibility
-//! ([`session_eligible`] in spirit, enforced in `execute`) requires:
+//! initialization per step. Three carried replicas make the chunked
+//! sequence identical to the uninterrupted run for eligible
+//! programs:
 //!
-//! - no `Scalar::Time` term anywhere (initial expressions, sources,
-//!   scales, coefficients, velocities): a chunk evaluates its second
-//!   stage at the uncompensated predicted time, which differs from
-//!   the direct predicted time by rounding for time-dependent terms;
-//! - state-independent integrator selection: automatic selection with
-//!   a self-diffusion term whose scale or coefficient is not constant
-//!   could switch methods mid-run when re-selected per chunk;
-//! - no pointwise-algebraic (DAE) projection: re-projecting the
-//!   accepted state at every chunk start could perturb it;
-//! - initial-value overrides accepted by the runtime (isotropic
-//!   elasticity and tensor-law programs reject overrides and keep
-//!   the direct path).
+//! - compensated clock: [`EquationState`] carries the direct run's
+//!   clock error and end-snap threshold across chunks and seeds each
+//!   chunk's runtime clock with them (`run_with_initial_at_seeded`),
+//!   so internal step sizes and stage times - including second
+//!   stages that read `Scalar::Time` - match the direct run
+//!   bit-for-bit. The elasticity dispatch advances a plain elapsed
+//!   sum instead; the tensor branch reproduces that recurrence
+//!   chunk-by-chunk, which is likewise bit-exact.
+//! - integrator pinning: automatic selection runs once, at leg
+//!   initialization, exactly as in a direct run; every later chunk
+//!   forces that recorded choice (`Program::with_integrator`), so a
+//!   state-dependent self-diffusion bound cannot switch methods
+//!   mid-run when a chunk re-selects.
+//! - pointwise DAE projection: the accepted state already lies on
+//!   the algebraic manifold at the chunk start time (the previous
+//!   step re-solved there), so the per-chunk Newton re-projection
+//!   converges on its first residual check without perturbing the
+//!   values. Bitwise identity is not claimed for pointwise-DAE
+//!   programs: the direct run's persistent stage workspace guesses
+//!   each stage solve from the previous accepted state while a fresh
+//!   chunk workspace guesses from the current one, and the scaled
+//!   Newton termination (1e-12) lets the converged iterates differ
+//!   at that level. Equivalence for those programs is therefore
+//!   tolerance-level (< 1e-12 drift, steps/time/Courant exact),
+//!   asserted in `tests/session_loop.rs`; every other eligible
+//!   category above is bit-for-bit.
 //!
-//! Programs outside these bounds keep the direct single-call path
-//! bit-for-bit. The stepper ignores the magnitude of the `dt` passed
-//! to `advance` (the equations runtime chooses its internal step);
-//! drivers pass the replica step size and reconcile the session
-//! clock with [`Session::sync_clock`] after every committed step (see
+//! Remaining restriction: non-dispatchable tensor-law programs
+//! ([`TensorClassification::TensorLaw`]) stay ineligible - the direct
+//! path reports the runtime's explicit not-executed error exactly as
+//! before, and the session loop never masks it. Programs whose
+//! runtime probe rejects a full-field override chunk (see
+//! `session_eligible`) likewise keep the direct path bit-for-bit.
+//! The stepper ignores the magnitude of the `dt` passed to `advance`
+//! (the equations runtime chooses its internal step); drivers pass
+//! the replica step size and reconcile the session clock with
+//! [`Session::sync_clock`] after every committed step (see
 //! [`drive_session`]). The deterministic equations stepper consumes
 //! no randomness, so the session RNG stream is preserved by
 //! construction, including across rejected steps.
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 use std::time::Duration;
 
 use physis_discir::{Grid2D, Grid3D, KahanSum, Location, Location3D, Scalar2D, Scalar3D};
-use physis_equations::{Integrator, Scalar, TensorClassification, Term};
+use physis_equations::{ElasticityDispatch, Integrator, TensorClassification};
 
-use super::{FinalField, FrameSink, Outcome, json_number, json_string};
 use crate::lower::EquationConfig;
+use crate::simulate::{FinalField, FrameSink, Outcome, json_number, json_string};
 use crate::{Checkpoint, Session, SimpleRng, StepError, Stepper};
 
 #[derive(Debug)]
@@ -144,6 +163,14 @@ impl EquationState {
         initial: &[(String, Vec<f64>)],
         start_time: f64,
     ) -> Result<Self, String> {
+        // Elasticity-dispatch programs reject initial overrides in
+        // the equations runtime; build the carried state directly
+        // from the declared initial solution with named fields
+        // replaced (the tensor stepper then advances it through
+        // `tensor::Elasticity2d` seeded from this state).
+        if let Some(dispatch) = physis_equations::elasticity_dispatch(program) {
+            return Self::from_elasticity_fields(program, &dispatch, initial, start_time);
+        }
         Ok(Self::from_solution(
             program,
             physis_equations::run_with_initial_at(
@@ -154,6 +181,74 @@ impl EquationState {
                 |_, _, _| Ok(()),
             )?,
         ))
+    }
+
+    fn from_elasticity_fields(
+        program: &physis_equations::Program,
+        _dispatch: &ElasticityDispatch,
+        initial: &[(String, Vec<f64>)],
+        start_time: f64,
+    ) -> Result<Self, String> {
+        // The empty-override probe validates the start time and
+        // yields the declared initial values and field lengths.
+        let base =
+            physis_equations::run_with_initial_at(program, &[], start_time, Some(0), |_, _, _| {
+                Ok(())
+            })?;
+        let declared: Vec<&str> = program.fields().iter().map(|f| f.name.as_str()).collect();
+        let mut values = base.values.clone();
+        let mut seen: Vec<&str> = Vec::with_capacity(initial.len());
+        for (name, replacement) in initial {
+            if seen.contains(&name.as_str()) {
+                return Err(format!("duplicate initial field '{name}'"));
+            }
+            seen.push(name);
+            let Some(id) = program.fields().iter().position(|f| &f.name == name) else {
+                return Err(format!(
+                    "unknown initial field '{name}' (declared fields: {})",
+                    declared.join(", ")
+                ));
+            };
+            if replacement.len() != values[id].len() {
+                return Err(format!(
+                    "initial field '{name}' has {} values but the declared field has {} values",
+                    replacement.len(),
+                    values[id].len()
+                ));
+            }
+            if replacement.iter().any(|v| !v.is_finite()) {
+                return Err(format!(
+                    "initial field '{name}' contains a non-finite value"
+                ));
+            }
+            values[id] = replacement.clone();
+        }
+        // Initial integrals with the elasticity dispatch's formula
+        // (see `run_elasticity` in the equations runtime).
+        let grid = program.grid();
+        let volume: f64 = grid.spacing.iter().product();
+        let cells: usize = grid.shape.iter().product();
+        let initial_integrals: Vec<f64> = values
+            .iter()
+            .map(|field_values| {
+                if field_values.is_empty() {
+                    0.0
+                } else {
+                    field_values.iter().sum::<f64>() * volume * cells as f64
+                        / field_values.len() as f64
+                }
+            })
+            .collect();
+        Ok(Self {
+            fields: values,
+            time: start_time,
+            initial_integrals,
+            integrator: base.integrator,
+            max_courant: base.max_courant,
+            clock_error: 0.0,
+            snap: 8.0 * f64::EPSILON * (program.duration() - start_time),
+            ceiling: None,
+        })
     }
 
     fn from_solution(
@@ -206,6 +301,131 @@ impl<'a> EquationStepper<'a> {
     }
 }
 
+/// The program view for one scalar chunk leg: automatic integrator
+/// selection is pinned to the choice recorded in `state` at leg
+/// initialization (exactly the direct run's single selection), so a
+/// state-dependent self-diffusion bound cannot switch methods when
+/// a chunk would otherwise re-select from the current state.
+fn chunk_program<'a>(
+    program: &'a physis_equations::Program,
+    state: &EquationState,
+) -> Cow<'a, physis_equations::Program> {
+    if program.integrator() == Integrator::Auto {
+        Cow::Owned(program.clone().with_integrator(state.integrator))
+    } else {
+        Cow::Borrowed(program)
+    }
+}
+
+/// Advance one elasticity-dispatch step in `state` through
+/// `tensor::Elasticity2d` seeded from the carried fields,
+/// reproducing the direct dispatch's per-step rebuild and plain
+/// elapsed-sum clock bit-for-bit (see `run_elasticity` in the
+/// equations runtime). The temperature field, when present, is
+/// seeded from the carried values and held frozen, as in dispatch.
+fn advance_elasticity(
+    program: &physis_equations::Program,
+    dispatch: &ElasticityDispatch,
+    state: &mut EquationState,
+    duration: f64,
+) -> Result<(), StepError> {
+    let start = state.time;
+    let remaining = duration - start;
+    let grid = program.grid();
+    let (nx, ny) = (grid.shape[0], grid.shape[1]);
+    let cells = nx * ny;
+    let pairs = |index: usize, expected: usize| -> Result<Vec<[f64; 2]>, StepError> {
+        let values = &state.fields[index];
+        if values.len() != expected {
+            return Err(StepError::Rejected(format!(
+                "elasticity state field {} has {} values, expected {expected}",
+                program.fields()[index].name,
+                values.len()
+            )));
+        }
+        Ok(values.chunks_exact(2).map(|p| [p[0], p[1]]).collect())
+    };
+    let displacement = pairs(dispatch.displacement, 2 * cells)?;
+    let velocity = dispatch
+        .velocity
+        .map(|index| pairs(index, 2 * cells))
+        .transpose()?;
+    if state.fields[dispatch.stress].len() != 3 * cells {
+        return Err(StepError::Rejected(format!(
+            "elasticity state field {} has {} values, expected {}",
+            program.fields()[dispatch.stress].name,
+            state.fields[dispatch.stress].len(),
+            3 * cells
+        )));
+    }
+    if let Some(index) = dispatch.temperature
+        && state.fields[index].len() != cells
+    {
+        return Err(StepError::Rejected(format!(
+            "elasticity state field {} has {} values, expected {cells}",
+            program.fields()[index].name,
+            state.fields[index].len()
+        )));
+    }
+    let h = dispatch.dt.min(remaining);
+    if !(h.is_finite() && h > 0.0) {
+        return Err(StepError::Rejected(format!(
+            "elasticity step did not advance time from {start} (dt {h})"
+        )));
+    }
+    let mut sim = physis_equations::tensor::Elasticity2d::new(
+        nx,
+        ny,
+        grid.spacing[0],
+        grid.spacing[1],
+        dispatch.rho,
+        dispatch.lambda,
+        dispatch.mu,
+    );
+    sim.set_displacement_values(&displacement);
+    if let Some(velocity) = &velocity {
+        sim.set_velocity_values(velocity);
+    }
+    if let Some(index) = dispatch.temperature {
+        sim.set_thermal_expansion(dispatch.alpha, dispatch.t_ref);
+        sim.set_temperature(&state.fields[index]);
+    }
+    let stable = sim.stable_dt();
+    sim.step(h);
+    state.fields[dispatch.displacement] = sim
+        .displacement()
+        .iter()
+        .flat_map(|u| [u[0], u[1]])
+        .collect();
+    if let Some(index) = dispatch.velocity {
+        state.fields[index] = sim.velocity().iter().flat_map(|v| [v[0], v[1]]).collect();
+    }
+    let mut stress = Vec::with_capacity(3 * cells);
+    for j in 0..ny {
+        for i in 0..nx {
+            let s = sim.stress(i, j);
+            stress.extend([s[0][0], s[1][1], s[0][1]]);
+        }
+    }
+    state.fields[dispatch.stress] = stress;
+    // The direct dispatch accumulates a plain elapsed sum from the
+    // leg start; carried chunk starts reproduce that recurrence.
+    let next_time = if h >= remaining { duration } else { start + h };
+    if next_time <= start {
+        return Err(StepError::Rejected(format!(
+            "elasticity step did not advance time from {start} (dt {h})"
+        )));
+    }
+    state.time = next_time;
+    let courant = if stable > 0.0 {
+        dispatch.dt / stable
+    } else {
+        0.0
+    };
+    state.max_courant = state.max_courant.max(courant);
+    Ok(())
+}
+
 impl Stepper<EquationState> for EquationStepper<'_> {
     fn solver_id(&self) -> &str {
         "physis-equations"
@@ -221,14 +441,21 @@ impl Stepper<EquationState> for EquationStepper<'_> {
         if state.time >= self.program.duration() {
             return 0.0;
         }
-        match physis_equations::run_with_initial_at(
-            self.program,
+        if let Some(dispatch) = physis_equations::elasticity_dispatch(self.program) {
+            let h = dispatch.dt.min(self.program.duration() - state.time);
+            return if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        }
+        let chunk = chunk_program(self.program, state);
+        match physis_equations::run_with_initial_at_seeded(
+            &chunk,
             &state.named_fields(self.program),
             state.time,
+            state.clock_error,
+            state.snap,
             Some(1),
             |_, _, _| Ok(()),
         ) {
-            Ok(result) if result.steps > 0 => (result.time - state.time).max(0.0),
+            Ok((result, _)) if result.steps > 0 => (result.time - state.time).max(0.0),
             _ => 0.0,
         }
     }
@@ -267,10 +494,19 @@ impl Stepper<EquationState> for EquationStepper<'_> {
                 "equation state is already at the program horizon".into(),
             ));
         }
-        let result = physis_equations::run_with_initial_at(
-            program,
+        // Elasticity dispatch programs reject initial overrides in
+        // the equations runtime; step them directly through the
+        // tensor library from the carried state instead.
+        if let Some(dispatch) = physis_equations::elasticity_dispatch(program) {
+            return advance_elasticity(program, &dispatch, state, duration);
+        }
+        let chunk = chunk_program(program, state);
+        let (result, final_clock_error) = physis_equations::run_with_initial_at_seeded(
+            &chunk,
             &state.named_fields(program),
             start,
+            state.clock_error,
+            state.snap,
             Some(1),
             |_, _, _| Ok(()),
         )
@@ -286,26 +522,22 @@ impl Stepper<EquationState> for EquationStepper<'_> {
                 state.integrator, result.integrator
             )));
         }
+        // The seeded chunk clock starts from the carried replica, so
+        // its internal times (and stage times) are the direct run's;
+        // adopt them directly and carry the returned clock error.
         let remaining = duration - start;
         let (next_time, dt_used) = if result.time >= duration {
             (duration, remaining)
         } else if let Some(ceiling) = state.ceiling {
             let assumed = ceiling.min(remaining);
-            if result.time == start + assumed {
-                let next = if remaining - assumed <= state.snap {
-                    duration
-                } else {
-                    start + (assumed - state.clock_error)
-                };
-                (next, assumed)
+            if result.time == start + (assumed - state.clock_error) {
+                (result.time, assumed)
             } else {
                 state.ceiling = None;
-                let estimated = result.time - start;
-                (start + (estimated - state.clock_error), estimated)
+                (result.time, (result.time - start) + state.clock_error)
             }
         } else {
-            let estimated = result.time - start;
-            (start + (estimated - state.clock_error), estimated)
+            (result.time, (result.time - start) + state.clock_error)
         };
         if next_time <= start {
             return Err(StepError::Rejected(format!(
@@ -315,7 +547,7 @@ impl Stepper<EquationState> for EquationStepper<'_> {
         if state.ceiling.is_none() && result.time < duration {
             state.ceiling = Some(dt_used);
         }
-        state.clock_error = (next_time - start) - (dt_used - state.clock_error);
+        state.clock_error = final_clock_error;
         state.fields = result.values;
         state.time = next_time;
         state.max_courant = state.max_courant.max(result.max_courant);
@@ -413,97 +645,48 @@ fn attach_session_checkpoint(
         .checkpoint = Some(checkpoint);
 }
 
-fn contains_time(expr: &Scalar) -> bool {
-    match expr {
-        Scalar::Time => true,
-        Scalar::Const(_) | Scalar::Field(_) | Scalar::Coord(_) => false,
-        Scalar::Neg(x)
-        | Scalar::Abs(x)
-        | Scalar::Sin(x)
-        | Scalar::Cos(x)
-        | Scalar::Exp(x)
-        | Scalar::Ln(x)
-        | Scalar::Sqrt(x)
-        | Scalar::Pow(x, _) => contains_time(x),
-        Scalar::Add(a, b)
-        | Scalar::Sub(a, b)
-        | Scalar::Mul(a, b)
-        | Scalar::Div(a, b)
-        | Scalar::Min(a, b)
-        | Scalar::Max(a, b) => contains_time(a) || contains_time(b),
-    }
-}
-
 /// Whether `program` may advance through the session-chunked path
 /// with results identical to a direct run (see the module docs).
+///
+/// Time-dependent terms, automatic integrator selection with a
+/// state-dependent diffusion bound, and pointwise-algebraic (DAE)
+/// programs are all eligible: the seeded compensated clock, the
+/// pinned integrator and the idempotent re-projection carry the
+/// direct run's numerics across chunks. Isotropic- and
+/// thermoelasticity programs step through the tensor branch and are
+/// likewise eligible. The remaining exclusions are empirical: a
+/// non-dispatchable tensor-law program keeps the direct path (whose
+/// explicit not-executed error must surface verbatim), as does any
+/// program whose initialization probe rejects a full-field override
+/// chunk.
 fn session_eligible(program: &physis_equations::Program) -> bool {
-    if !matches!(program.tensor_classification(), TensorClassification::None) {
-        return false;
-    }
-    if !program.dae_pointwise().is_empty() {
-        return false;
-    }
-    if program
-        .fields()
-        .iter()
-        .any(|field| contains_time(&field.initial))
-    {
-        return false;
-    }
-    for eq in program.equations() {
-        if contains_time(&eq.source) {
-            return false;
+    match program.tensor_classification() {
+        TensorClassification::TensorLaw { .. } => false,
+        TensorClassification::IsotropicElasticity2d { .. }
+        | TensorClassification::ThermoElastic2d { .. } => {
+            // The tensor branch steps from carried state; eligibility
+            // only needs the declared initial state to build.
+            physis_equations::run_with_initial_at(program, &[], 0.0, Some(0), |_, _, _| Ok(()))
+                .is_ok()
         }
-        for term in &eq.terms {
-            let reads_time = match term {
-                Term::Diffusion {
-                    scale, coefficient, ..
-                } => contains_time(scale) || contains_time(coefficient),
-                Term::Advection {
-                    scale, velocity, ..
-                } => contains_time(scale) || velocity.iter().any(contains_time),
-            };
-            if reads_time {
+        TensorClassification::None => {
+            // Empirical bounds check: the runtime must accept a
+            // full-field override chunk at the initial state.
+            let Ok(initial) =
+                physis_equations::run_with_initial_at(program, &[], 0.0, Some(0), |_, _, _| Ok(()))
+            else {
                 return false;
-            }
+            };
+            let named: Vec<(String, Vec<f64>)> = program
+                .fields()
+                .iter()
+                .zip(&initial.values)
+                .map(|(field, values)| (field.name.clone(), values.clone()))
+                .collect();
+            physis_equations::run_with_initial_at(program, &named, 0.0, Some(0), |_, _, _| Ok(()))
+                .is_ok()
         }
     }
-    if program.integrator() == Integrator::Auto {
-        // Automatic selection re-evaluates the self-diffusion bound
-        // from the current state at every chunk; only a constant
-        // scale*coefficient bound keeps the selection (and hence the
-        // numerics) identical to the direct run's single selection.
-        for eq in program.equations() {
-            for term in &eq.terms {
-                if let Term::Diffusion {
-                    scale,
-                    coefficient,
-                    field,
-                } = term
-                    && *field == eq.field
-                    && !(matches!(scale, Scalar::Const(_))
-                        && matches!(coefficient, Scalar::Const(_)))
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    // Empirical bounds check: the runtime must accept a full-field
-    // override chunk (isotropic elasticity and tensor-law programs
-    // reject overrides and keep the direct path).
-    let Ok(initial) =
-        physis_equations::run_with_initial_at(program, &[], 0.0, Some(0), |_, _, _| Ok(()))
-    else {
-        return false;
-    };
-    let named: Vec<(String, Vec<f64>)> = program
-        .fields()
-        .iter()
-        .zip(&initial.values)
-        .map(|(field, values)| (field.name.clone(), values.clone()))
-        .collect();
-    physis_equations::run_with_initial_at(program, &named, 0.0, Some(0), |_, _, _| Ok(())).is_ok()
 }
 
 pub fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
@@ -530,7 +713,7 @@ pub fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, Stri
     }
 }
 
-pub(super) fn execute(
+pub(crate) fn execute(
     config: &EquationConfig,
     cap: Option<u32>,
     sink: &mut dyn FrameSink,
@@ -577,7 +760,7 @@ pub fn execute_from_state(
         );
         session.sync_clock(start_time);
         let cap = steps_to_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        let mut no_frames = super::NoFrames;
+        let mut no_frames = crate::simulate::NoFrames;
         drive_session(config, &mut session, &stepper, cap, &mut no_frames)?;
         let mut outcome = summarize(config, solution_from_session(&session), "cpu".into())?;
         attach_session_checkpoint(config, &session, &mut outcome);
@@ -656,7 +839,7 @@ pub fn summarize(
     })
 }
 
-pub(super) fn report(
+pub(crate) fn report(
     f: &mut fmt::Formatter<'_>,
     config: &EquationConfig,
     outcome: &Outcome,
@@ -696,7 +879,7 @@ pub(super) fn report(
     Ok(())
 }
 
-pub(super) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome) {
+pub(crate) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome) {
     let p = &config.program;
     let g = p.grid();
     let report = outcome.equations.as_ref().expect("equation results");
@@ -891,24 +1074,24 @@ mod tests {
     }
 
     #[test]
-    fn contains_time_detects_nested_time() {
-        assert!(contains_time(&Scalar::Time));
-        assert!(contains_time(&Scalar::Mul(
-            Box::new(Scalar::Const(2.0)),
-            Box::new(Scalar::Time)
-        )));
-        assert!(!contains_time(&Scalar::Add(
-            Box::new(Scalar::Field(0)),
-            Box::new(Scalar::Const(1.0))
-        )));
+    fn time_dependent_program_is_session_eligible() {
+        // The seeded compensated clock carries stage times across
+        // chunks, so explicit time forcing keeps the direct numerics.
+        let source = concat!(
+            "domain P : Volume2D<m> [box: (0..1, 0..1)]\n",
+            "field y : Scalar<1> @Cell over P = 1<1>\n",
+            "law Decay() over P { \u{2202}y/\u{2202}t == -y / 1<s> + (t / 1<s>) / 1<s> }\n",
+            "solve Run for 1<s> { timestep: fixed(dt: 1<ms>) }",
+        );
+        let config = config_from(source, Some(2));
+        assert!(session_eligible(&config.program));
     }
 
     #[test]
-    fn auto_selection_with_state_dependent_coefficient_stays_direct() {
-        // Automatic integrator selection with a self-diffusion
-        // coefficient depending on the evolved field could switch
-        // methods when re-selected per chunk, so the program is not
-        // session-eligible.
+    fn auto_selection_with_state_dependent_coefficient_is_session_eligible() {
+        // Automatic selection runs once at leg initialization and is
+        // pinned for later chunks, so a state-dependent coefficient
+        // cannot switch methods mid-run.
         let source = concat!(
             "domain P : Volume2D<m> [box: (0..1, 0..1)]\n",
             "field temp : Scalar<K> @Cell over P = 300<K>\n",
@@ -916,6 +1099,6 @@ mod tests {
             "solve Relax for 0.1<s> { integrator: auto }",
         );
         let config = config_from(source, Some(3));
-        assert!(!session_eligible(&config.program));
+        assert!(session_eligible(&config.program));
     }
 }

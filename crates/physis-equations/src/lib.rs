@@ -26,6 +26,7 @@ pub mod eigen;
 mod expr;
 pub mod fem;
 pub mod fem_elastic;
+pub mod fem_p2;
 mod normalize;
 pub mod optimize;
 mod runtime;
@@ -38,9 +39,11 @@ pub use compile::compile;
 pub use fem_elastic::{
     ElasticityParams, FemElasticError, l2_error, solve_elasticity, strain_energy,
 };
+pub use fem_p2::{FemP2Error, P2Mesh, l2_error_p2, lift_to_p2, solve_poisson_p2};
 use physis_syntax::Span;
 pub use runtime::{
-    TetSolution, run, run_tetrahedral, run_with_initial, run_with_initial_at, total_steps,
+    ElasticityDispatch, TetSolution, elasticity_dispatch, run, run_tetrahedral, run_with_initial,
+    run_with_initial_at, run_with_initial_at_seeded, total_steps,
 };
 
 /// A compilation failure anchored to an expression or declaration.

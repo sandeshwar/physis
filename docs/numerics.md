@@ -191,7 +191,11 @@ with the honest run error. Bounded E2 (EQ-19).
 laws are not handled by the compiler — they are the library DAE
 solver's job (EQ-06), and the compiler says so at the law span. Tensor
 execution exists only for the isotropic 2D pattern and its
-frozen-temperature thermoelastic variant above; `TensorLaw` programs,
+frozen-temperature thermoelastic variant above; both now reach execution
+through the CLI (`physis run` on an isotropic/thermoelastic `.phys` file
+exits 0, while a `TensorLaw` program exits 2 with the runtime's explicit
+not-executed error — lowering no longer panics on tensor input;
+`crates/physis-cli/tests/classification_cli.rs`). `TensorLaw` programs,
 coordinate-dependent displacement or nonzero-velocity initialisations,
 coupled thermal evolution, boundaries, anisotropy and 3D are not
 executed from `.phys` today.
@@ -253,6 +257,43 @@ Eligible CPU equation runs are driven by the runtime `Session`
 (one internal equations step per committed session step, bitwise-equal
 to the direct run); see [runtime](runtime.md#session-driven-equation-execution)
 for the eligibility bounds and restrictions.
+
+## Quadratic finite elements (P2 Poisson, library)
+
+Module: [`fem_p2.rs`](../crates/physis-equations/src/fem_p2.rs)  
+API: `P2Mesh`, `lift_to_p2(mesh)`, `solve_poisson_p2(mesh, k, f, dirichlet)`,
+`l2_error_p2(mesh, nodal, exact)`; tests are the in-module tests in that file.
+
+Formulation: weak form of `-div(k grad u) = f` with 10-node quadratic
+(P2) tetrahedra: each P1 tetrahedron is lifted by adding edge-midpoint
+nodes (local ordering fixed everywhere: vertices `0..4`, then edge
+midpoints for edges `(0,1)`, `(1,2)`, `(2,0)`, `(0,3)`, `(1,3)`, `(2,3)`,
+shared midpoints deduplicated). Vertex shape functions are
+`Ni = Li(2Li - 1)` and edge shape functions `Nij = 4LiLj` in barycentric
+coordinates, with physical gradients by the chain rule from the constant
+barycentric gradients of the affine tet map. Element integrals use the
+four-point degree-2 tetrahedral rule (barycentric permutations of
+`(alpha, beta, beta, beta)`, `alpha = 0.5854101966249685`,
+`beta = 0.1381966011250105`, weight `1/4` of the element volume), which
+integrates the constant-coefficient P2 stiffness integrand exactly.
+Dirichlet conditions are applied by elimination on all P2 nodes including
+edge midpoints; the free system solves by Jacobi-PCG (relative tolerance
+`1e-12`, at most `10*n_free` iterations; CSR assembly is local to the
+module, following `fem.rs`).
+
+Limits: scalar Poisson only, Dirichlet only, on an existing P1 `TetMesh`
+lifted to P2 — no general weak-form compiler layer, Neumann/mixed
+conditions, vector problems, or higher order. Library API, not `.phys`
+syntax.
+
+Evidence: manufactured-solution L2 errors strictly decrease under
+refinement with `err2/err4 = 7.38` over one `h` halving (measured order
+~3, the P2 rate; the test asserts the ratio exceeds 5); at `n = 4` the P2
+error measured with the same quadrature integral as P1 is over 7x
+smaller (P1/P2 ratio 7.06; the test asserts it exceeds 3); quadrature
+exactness to degree 2, partition of unity, edge-midpoint deduplication,
+constant-boundary preservation, and mesh/element rejection are asserted.
+Bounded E2 (EQ-25).
 
 ## Eigenproblems and optimisation
 
@@ -458,6 +499,55 @@ energy is nonincreasing. Element/degree/time-step/diffusivity
 validation, the combined `stable_dt`, and LGL node/weight checks
 (weights sum to 2, analytic p2/p3 nodes) are asserted. Bounded E2 (EQ-20).
 
+## Discontinuous Galerkin (2D tensor-product nodal LGL periodic advection-diffusion)
+
+Module: [`dg2d.rs`](../crates/physis-discir/src/dg2d.rs)  
+API: `Dg2d::new(n_elements_x, n_elements_y, degree, length_x, length_y,
+velocity, nu)` (degrees 1-3, positive lengths, finite velocity of either
+sign, `nu >= 0`), `with_diffusivity(nu)`, `set_initial`,
+`step`/`run`/`run_until`, `stable_dt(cfl)`, `solution`, `total_integral`,
+`l2_error`, `lgl_nodes`/`lgl_weights`.
+
+Formulation: linear advection-diffusion `u_t + a*u_x + b*u_y = nu*(u_xx +
+u_yy)` on the periodic rectangle `[0, Lx] x [0, Ly]`, split into uniform
+rectangular elements. The solution is nodal on the tensor product of
+one-dimensional Legendre-Gauss-Lobatto node sets (`(p+1) x (p+1)` nodes per
+element); the semi-discrete scheme is the nodal weak form with a diagonal
+(lumped) mass matrix from tensor-product LGL quadrature and an upwind
+numerical flux on every face, split by the sign of the normal velocity
+component, wrapping periodically. Diffusion (`nu > 0`) uses the symmetric
+interior penalty Galerkin (**SIPG**) form: a volume term
+`nu * integral(grad phi . grad u)` per element plus symmetrised
+average-flux face terms and penalties `tau_x = nu*sigma*p^2/hx`,
+`tau_y = nu*sigma*p^2/hy` with `DIFFUSION_PENALTY_SIGMA = 10` (as in the 1D
+solver); with `nu = 0` every diffusion term is skipped. Time integration
+is classical RK4 with `dt = min(CFL*h/((|a|+|b|)*(p+1)^2),
+CFL*h^2/(nu*(p+1)^4))` (`CFL = 0.1`, each term present only when its
+coefficient is positive). For degree `p` and a smooth solution the
+advection L2 error is `O(h^(p+1))`; the scheme conserves the total
+integral on the periodic domain and preserves constant states.
+
+**Duplicated LGL helpers.** The LGL helpers in `dg.rs`
+(`legendre_and_derivative`, `lgl_nodes_weights`, `differentiation_matrix`)
+are private to that module, so the minimal LGL computation (Legendre
+recurrence, Newton iteration for interior nodes, barycentric
+differentiation matrix, following the same formulas) is duplicated
+locally in `dg2d.rs`. The duplication is documented at the top of the
+module; sharing them would require widening the 1D module's private API.
+
+Limits: 2D periodic linear advection-diffusion on uniform rectangles,
+degrees 1-3, explicit RK4 under the combined CFL above. No unstructured
+or non-periodic elements and no 3D variant; library API, not
+compiler-selected.
+
+Evidence: degree-2 diagonal advection over one period gives L2 errors at
+`ne = 6/12/24` elements per direction with refinement ratios 8.98 and
+8.30 (measured order ~3 = `p+1`); pure diffusion matches the analytic
+decay to relative error `1.3e-4`; an advection-diffusion travelling
+decaying wave, integral conservation, constant-state preservation, and
+`nu = 0` bitwise matching the advection-only path are asserted.
+Bounded E2 (EQ-26).
+
 ## Fourier spectral methods (1D periodic)
 
 Module: [`spectral.rs`](../crates/physis-discir/src/spectral.rs)  
@@ -528,6 +618,44 @@ amplifies divergent grid noise and blows up over a few hundred steps
 (measured retained energy ~`1e33` in the module's vigorous fixture)
 — that is the documented consequence of switching the projection off,
 not of the default path.
+
+**Free-surface pressure (opt-in, off by default).**
+`with_free_surface(..., true)` / `set_free_surface(true)` restricts the
+pressure solve to liquid cells (cells containing at least one particle):
+liquid-liquid faces keep the standard 5-point stencil, domain walls keep
+homogeneous Neumann conditions, and a liquid cell next to an air cell (a
+free-surface cell, `is_free_surface_cell`) gets a homogeneous Dirichlet
+condition `phi = 0` on the shared face half a cell from the cell centre
+(air-side ghost pressure `-phi_liquid`, so that face contributes
+coefficient `2` to the diagonal and a face gradient of `-2*phi/dx`; air
+cells carry no pressure unknown and air-air faces are not corrected).
+Unknowns are packed over liquid cells only and solved by CG with the
+default solve tolerance; with any Dirichlet face present the packed
+system is non-singular, so no mean subtraction is applied (mean
+subtraction is kept only for the fully-liquid Neumann case, which then
+is identical to the default operator). With free-surface mode disabled
+the pressure path is unchanged. There is still no surface tension and no
+multiphase physics: "air" is simply the absence of particles and the
+Dirichlet face is a modelling choice for the free surface, not a
+tracked interface.
+
+**Vorticity confinement (opt-in, off by default).**
+`set_vorticity_confinement(epsilon)` with `epsilon > 0` (default `0`,
+off) adds the Fedkiw et al. force `f = epsilon*h*(N x omega)` with
+`h = dx`, `N = grad|omega|/|grad|omega||`, `omega = (0, 0, omega_z)`, i.e.
+`f = epsilon*h*omega*(N_y, -N_x)`: along `N` rotated by the sign of
+`omega`, perpendicular to `grad|omega|`, feeding energy back into vortices
+instead of letting numerical dissipation remove it. It is applied after
+the other grid forces and before the pressure projection (which then
+removes any divergence it introduces). Evidence: in the gentle-vortex
+fixture (blend 0.5, 300 steps) confinement at `epsilon = 2` retains
+measured ~35x the unconfined retained kinetic energy (still only ~2% of
+initial, so no net energy gain at that strength; the test asserts
+confined > 1.2x unconfined and confined < initial) — a flipped sign would
+dissipate faster than baseline, so the measurement also verifies the
+Fedkiw sign. Free-surface evidence: a static pool stays bounded and a
+sloshing tank rises and stays bounded under the packed Dirichlet-half-cell
+solve (in-module tests).
 
 Evidence (qualitative/functional, not a PDE verification case): uniform
 translation is exact for both pure PIC and pure FLIP (divergence `< 1e-12`
@@ -655,6 +783,9 @@ cargo test --locked -p physis-runtime --test session_loop -- --nocapture
 cargo test --locked -p physis-discir --lib integrators -- --nocapture
 cargo test --locked -p physis-discir --lib sparse -- --nocapture
 cargo test --locked -p physis-discir --lib dg -- --nocapture
+cargo test --locked -p physis-discir --lib dg2d -- --nocapture
+cargo test --locked -p physis-equations --lib fem_p2 -- --nocapture
+cargo test --locked -p physis-cli --test classification_cli -- --nocapture
 cargo test --locked -p physis-discir --lib spectral -- --nocapture
 cargo test --locked -p physis-discir --lib picflip -- --nocapture
 cargo test --locked -p physis-discir --lib amg -- --nocapture

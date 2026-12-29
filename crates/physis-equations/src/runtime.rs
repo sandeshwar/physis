@@ -830,6 +830,111 @@ where
     run_core(program, Some(initial), start_time, steps_to_run, observe)
 }
 
+/// Advance from replacement initial field values at an absolute start
+/// time with the compensated-clock state seeded to `clock_error` and
+/// the end-snap threshold seeded to `snap`, returning the leg's
+/// solution together with its final compensated-clock error.
+///
+/// This is the chunked-driving counterpart of
+/// [`run_with_initial_at`]: a driver that advances a program one
+/// internal step per call (for example a session loop with
+/// commit/rollback semantics) seeds each leg with the clock replica
+/// carried across legs, so internal step sizes and stage times match
+/// an uninterrupted run bit-for-bit, including for time-dependent
+/// terms. Passing `clock_error = 0.0` and
+/// `snap = 8 * f64::EPSILON * (duration - start_time)` reproduces
+/// [`run_with_initial_at`] exactly. For elasticity-dispatch programs
+/// the returned clock error is `0.0` (that dispatch advances a plain
+/// elapsed sum); seeded chunk drivers step those programs through
+/// [`crate::tensor::Elasticity2d`] directly instead.
+///
+/// # Errors
+///
+/// As [`run_with_initial_at`].
+pub fn run_with_initial_at_seeded<F>(
+    program: &Program,
+    initial: &[(String, Vec<f64>)],
+    start_time: f64,
+    clock_error: f64,
+    snap: f64,
+    steps_to_run: Option<usize>,
+    observe: F,
+) -> Result<(Solution, f64), String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    run_core_seeded(
+        program,
+        Some(initial),
+        start_time,
+        steps_to_run,
+        observe,
+        clock_error,
+        snap,
+    )
+}
+
+/// Resolved dispatch parameters for an isotropic- or
+/// thermoelasticity program (see [`TensorClassification`]): the
+/// [`crate::tensor::Elasticity2d`] material parameters, the field
+/// indices of the displacement, velocity, stress and (for
+/// thermoelasticity) temperature entries in `Program::fields` order,
+/// and the resolved mechanical step size. Chunked drivers that
+/// advance such programs one step at a time from carried state use
+/// this to seed `Elasticity2d` from the state instead of re-running
+/// the declared initial displacement: the state carries
+/// displacement/velocity/stress (and the frozen temperature) across
+/// legs, exactly as the direct dispatch rebuilds them per step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElasticityDispatch {
+    pub lambda: f64,
+    pub mu: f64,
+    pub rho: f64,
+    /// Linear thermal expansion coefficient (0 for plain isotropic).
+    pub alpha: f64,
+    /// Stress-free reference temperature.
+    pub t_ref: f64,
+    /// Index of the flattened `[ux, uy]` displacement field.
+    pub displacement: usize,
+    /// Index of the flattened `[sxx, syy, sxy]` stress field.
+    pub stress: usize,
+    /// Index of the flattened `[vx, vy]` velocity field, if declared.
+    pub velocity: Option<usize>,
+    /// Index of the frozen scalar temperature field, if thermoelastic.
+    pub temperature: Option<usize>,
+    /// Mechanical step size: the program's `max_dt` when set and
+    /// positive-finite, else half the library stable step (mirroring
+    /// the direct dispatch in `run_elasticity`).
+    pub dt: f64,
+}
+
+/// The [`ElasticityDispatch`] for `program`, when it classifies as
+/// isotropic or thermoelasticity and would dispatch to
+/// [`crate::tensor::Elasticity2d`] in [`run`]; `None` otherwise.
+pub fn elasticity_dispatch(program: &Program) -> Option<ElasticityDispatch> {
+    let spec = program.elasticity.as_ref()?;
+    let grid = &program.grid;
+    // Mirror Elasticity2d::stable_dt without allocating a simulator.
+    let stable = 0.5 * grid.spacing[0].min(grid.spacing[1])
+        / ((spec.lambda + 2.0 * spec.mu) / spec.rho).sqrt();
+    let dt = program
+        .max_dt
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.5 * stable);
+    Some(ElasticityDispatch {
+        lambda: spec.lambda,
+        mu: spec.mu,
+        rho: spec.rho,
+        alpha: spec.alpha,
+        t_ref: spec.t_ref,
+        displacement: spec.displacement,
+        stress: spec.stress,
+        velocity: spec.velocity,
+        temperature: spec.temperature,
+        dt,
+    })
+}
+
 /// Evaluate every pointwise algebraic residual at one cell.
 fn pointwise_residuals(
     program: &Program,
@@ -1008,6 +1113,31 @@ fn run_core<F>(
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
+    let snap = 8.0 * f64::EPSILON * (program.duration - start_time);
+    run_core_seeded(
+        program,
+        initial,
+        start_time,
+        steps_to_run,
+        observe,
+        0.0,
+        snap,
+    )
+    .map(|(solution, _)| solution)
+}
+
+fn run_core_seeded<F>(
+    program: &Program,
+    initial: Option<&[(String, Vec<f64>)]>,
+    start_time: f64,
+    steps_to_run: Option<usize>,
+    observe: F,
+    clock_error: f64,
+    snap: f64,
+) -> Result<(Solution, f64), String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
     // Tensor classification dispatch: isotropic and thermoelasticity
     // delegate to the tensor library; other tensor laws are honestly not
     // executed by this finite-volume runtime.
@@ -1015,7 +1145,10 @@ where
         if initial.is_some_and(|i| !i.is_empty()) {
             return Err("initial overrides are not supported for isotropic elasticity tensor programs (including thermoelastic dispatch, where the temperature field is frozen at its declared initial values); use the physis_equations::tensor::Elasticity2d library API directly".to_owned());
         }
-        return run_elasticity(program, spec, start_time, steps_to_run, observe);
+        return Ok((
+            run_elasticity(program, spec, start_time, steps_to_run, observe)?,
+            0.0,
+        ));
     }
     if matches!(
         program.tensor_classification,
@@ -1030,19 +1163,22 @@ where
     // Consistent initialization: project the algebraic components onto
     // their pointwise constraints at the start time.
     solve_pointwise_algebraic(program, &mut result.values, start_time)?;
+    let mut final_clock_error = clock_error;
     if steps_to_run != Some(0) {
         let cap = steps_to_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let mut work = Workspace::new(program, &result);
-        advance(
+        final_clock_error = advance_seeded(
             program,
             &mut result,
             program.duration,
             cap,
             observe,
             &mut work,
+            clock_error,
+            snap,
         )?;
     }
-    Ok(result)
+    Ok((result, final_clock_error))
 }
 
 /// Execute an isotropic- or thermoelasticity program with
@@ -1374,9 +1510,33 @@ pub(super) fn advance<F>(
     result: &mut Solution,
     end: f64,
     cap: Option<u32>,
-    mut observe: F,
+    observe: F,
     work: &mut Workspace,
 ) -> Result<(), String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    // Large imported absolute times must not turn a sub-ULP step into a
+    // jump over the entire requested exchange interval.
+    let snap = 8.0 * f64::EPSILON * (end - result.time);
+    advance_seeded(program, result, end, cap, observe, work, 0.0, snap).map(|_| ())
+}
+
+/// [`advance`] with the compensated clock seeded to `clock_error`
+/// and the end-snap threshold seeded to `snap`; returns the final
+/// compensated-clock error so a chunked driver can carry the replica
+/// clock across legs bit-exactly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn advance_seeded<F>(
+    program: &Program,
+    result: &mut Solution,
+    end: f64,
+    cap: Option<u32>,
+    mut observe: F,
+    work: &mut Workspace,
+    clock_error_seed: f64,
+    snap: f64,
+) -> Result<f64, String>
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
@@ -1399,10 +1559,9 @@ where
     };
     // Compensate for rounding when adding many small steps to the clock.
     // Update the correction only after the predictor has been accepted.
-    let mut clock_error = 0.0;
-    // Large imported absolute times must not turn a sub-ULP step into a
-    // jump over the entire requested exchange interval.
-    let snap = 8.0 * f64::EPSILON * (end - result.time);
+    // A seeded leg starts from the carried replica correction so its
+    // stage times match the uninterrupted run's.
+    let mut clock_error = clock_error_seed;
     // Stage values must satisfy the pointwise algebraic constraints
     // before any right-hand side reads them (also covers callers that
     // reach `advance` without going through `run_core` initialization).
@@ -1503,7 +1662,7 @@ where
         result.steps += 1;
         observe(result.steps, result.time, &result.values)?;
     }
-    Ok(())
+    Ok(clock_error)
 }
 
 #[cfg(test)]

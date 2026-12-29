@@ -733,10 +733,35 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
             declaration: "equations".into(),
             detail: e.message,
         })?;
+        // Tensor-classified programs carry no scalar evolution equation
+        // (`Program::evolved` is empty): isotropic/thermoelastic programs
+        // dispatch to `tensor::Elasticity2d` in the equations runtime and
+        // non-dispatchable `TensorLaw` programs surface that runtime's
+        // explicit not-executed error there. Route all three to the
+        // equations path instead of panicking on user input; the output
+        // index is the dispatch displacement field when available, else
+        // the first declared field (never used on the TensorLaw error
+        // path, which fails before any frame or summary is built).
         let output = program
             .evolved()
             .next()
-            .expect("compiler requires an equation");
+            .or_else(|| match program.tensor_classification() {
+                physis_equations::TensorClassification::IsotropicElasticity2d { .. }
+                | physis_equations::TensorClassification::ThermoElastic2d { .. } => {
+                    physis_equations::elasticity_dispatch(&program)
+                        .map(|dispatch| dispatch.displacement)
+                }
+                physis_equations::TensorClassification::TensorLaw { .. } => {
+                    (!program.fields().is_empty()).then_some(0)
+                }
+                physis_equations::TensorClassification::None => None,
+            })
+            .ok_or_else(|| {
+                LowerError::new(
+                    "equations",
+                    "compiler requires an equation: no evolving field and no tensor dispatch",
+                )
+            })?;
         return Ok(Config::Equations(Box::new(EquationConfig {
             program,
             output,

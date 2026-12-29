@@ -315,17 +315,24 @@ the former in-file 2.2 parser tolerated line/triangle elements
 (types 1/2) as ignored boundaries; `read_gmsh_any` now rejects them as
 `UnsupportedFormat` naming the type.
 
-OBJ/STL surfaces in `solid` deliberately keep the legacy
-`physis_sim::geometry::Mesh` loaders instead of `io::read_obj` /
-`io::read_stl`: the star-shaped fan below depends on `Mesh` topology
-validation (finite vertices; degenerate, duplicate, non-manifold or
-inconsistently wound triangles; shell count) and on its reader
-semantics (weighted OBJ vertices divided by `w`, strictly convex
-planar polygon triangulation, signed-zero STL welding, strict ASCII
-facet structure). The `physis-mesh` `TriMesh` readers fan-triangulate
-without planarity checks, ignore OBJ weights and weld STL vertices by
-exact bits, so switching would change geometry and node counts that
-the solid tests pin. `physis mesh` remains an inspection command over
+OBJ/STL surfaces in `solid` have now migrated to the same readers
+(`crates/physis-cli/src/solid.rs` calls `io::read_obj` / `io::read_stl`),
+with a validation layer that preserves the legacy
+`physis_sim::geometry::Mesh` reader semantics and the geometry the solid
+tests pin: `Mesh::new` supplies the topology validation the legacy load
+path applied after reading (finite vertices, no degenerate triangles;
+duplicate, non-manifold or inconsistently wound triangles and shell
+count run in `shell_count`); format-level strictness lives in the shared
+readers (`read_obj` divides weighted vertices by `w`; `read_stl` welds
+signed zero and rejects non-finite facet normals, ASCII and binary); and
+`validate_obj_faces` re-applies the one legacy OBJ rule needing the
+pre-triangulation polygon grouping — faces with more than three vertices
+must be planar and strictly convex, with legacy error strings. The
+equivalence is pinned end-to-end (identical volumes and node/tet counts
+on the bar/cross/prism/cube fixtures, weighted-OBJ and signed-zero-STL
+cases, and the legacy rejection decisions) in
+`crates/physis-cli/tests/solid_mesh_equivalence.rs` alongside the
+existing `solid` suites. `physis mesh` remains an inspection command over
 `physis-mesh`; `solid`'s own refinement routine (shortest-diagonal
 octahedron split) is likewise unchanged.
 

@@ -70,7 +70,6 @@ use crate::material::Material;
 /// Cell index `(i, j, k)` on a 3D grid.
 type CellIndex = (isize, isize, isize);
 
-#[path = "flow3d_body.rs"]
 mod body;
 
 pub use body::{

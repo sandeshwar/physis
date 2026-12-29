@@ -16,6 +16,24 @@ listed below.
 
 ## Unreleased
 
+- Depth integration round 2: Session eligibility extended (time-dependent
+  terms bitwise via the seeded clock, Auto non-constant diffusion bitwise
+  via integrator pinning, isotropic/thermoelastic tensor bitwise via the
+  `Elasticity2d` stepper branch, pointwise DAE tolerance-level at <1e-12
+  measured drift 1.9e-13; `TensorLaw` keeps the direct explicit-error
+  fallback); tensor-classified `.phys` programs now reach the equations
+  path through runtime lowering instead of panicking (`physis run` exits 0
+  for isotropic/thermoelastic, exit 2 for `TensorLaw`;
+  `crates/physis-cli/tests/classification_cli.rs`); 2D tensor-product DG
+  (`dg2d.rs`, EQ-26) and P2 quadratic Poisson FEM (`fem_p2.rs`, EQ-25)
+  library slices; PIC/FLIP opt-in free-surface pressure (Dirichlet
+  half-cell packed CG, off by default) and opt-in Fedkiw vorticity
+  confinement (off by default, ~35x retained KE vs baseline measured);
+  `GridExchangeParticipant` adoption of the legacy overlapping-grid heat
+  exchange (matches `HeatExchange` to <1e-9 K asserted, bitwise rollback);
+  solid OBJ+STL migrated onto `physis-mesh` with a validation layer
+  (fixtures identical); evidence registry grown to 72 entries / 65 areas
+  (see `docs/numerics.md`, `docs/runtime.md`, `docs/scientific-roadmap.md`).
 - Depth integration (roadmap items 1/2/4): test count re-pinned at 2314
   listed (2265 + 49 new, 2313 non-ignored); PIC/FLIP incompressible pressure
   projection on by default in `PicFlip2d::new` (`with_projection(false)`

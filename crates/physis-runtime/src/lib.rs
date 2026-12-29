@@ -20,6 +20,7 @@
 pub mod checkpoint;
 pub mod constitutive;
 pub mod coupling;
+pub mod equations;
 pub mod lower;
 pub mod registry;
 pub mod session;

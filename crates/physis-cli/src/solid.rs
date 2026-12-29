@@ -90,17 +90,11 @@ impl Volume {
         {
             return Self::gmsh(&fs::read_to_string(path).map_err(|e| e.to_string())?);
         }
-        // OBJ/STL deliberately keep using physis-sim Mesh loading rather
-        // than physis-mesh::io::{read_obj, read_stl}: the fan below depends
-        // on Mesh topology validation (finite vertices; degenerate,
-        // duplicate, non-manifold or inconsistently wound triangles;
-        // shell_count) and on its readers (weighted OBJ vertices divided
-        // by w, strictly convex planar polygon triangulation, signed-zero
-        // STL welding, strict ASCII facet structure). The physis-mesh
-        // TriMesh readers fan-triangulate without planarity checks, ignore
-        // OBJ weights and weld STL vertices by exact bits, so switching
-        // would change geometry and node counts that the solid tests pin.
-        let mesh = Mesh::load(path)?;
+        // OBJ/STL surfaces are parsed by physis-mesh::io and validated by
+        // physis-sim Mesh (see load_surface_mesh): Mesh::new plus the
+        // shell_count/star-shaped checks here apply the same validation
+        // the former Mesh::load path applied.
+        let mesh = load_surface_mesh(path)?;
         if mesh.shell_count()? != 1 {
             return Err("surface fan requires exactly one closed shell; supply a tetrahedral .msh for holes or separate solids".into());
         }
@@ -190,4 +184,153 @@ impl Volume {
         self.cells = children;
         Ok(())
     }
+}
+
+/// Parse an OBJ/STL surface with physis-mesh::io and build the validated
+/// physis-sim Mesh the fan above consumes.
+///
+/// Mesh::new supplies the validation the legacy Mesh::load path applied
+/// after reading: finite vertices, no degenerate triangles (the topology
+/// checks - duplicate, non-manifold or inconsistently wound triangles -
+/// run in shell_count). Format-level legacy strictness that a bare
+/// TriMesh cannot express lives in the shared readers: weighted OBJ
+/// vertices are divided by w in read_obj, and read_stl welds signed zero
+/// and rejects non-finite facet normals (ASCII and binary). The one
+/// legacy OBJ rule that needs the pre-triangulation polygon grouping is
+/// re-applied by validate_obj_faces: faces with more than three vertices
+/// must be planar and strictly convex, as the legacy fan required.
+fn load_surface_mesh(path: &Path) -> Result<Mesh, String> {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let tri = match extension.as_str() {
+        "obj" => {
+            let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let tri = physis_mesh::io::read_obj(&text).map_err(|e| e.to_string())?;
+            validate_obj_faces(&text, &tri.nodes)?;
+            tri
+        }
+        "stl" => {
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            physis_mesh::io::read_stl(&bytes).map_err(|e| e.to_string())?
+        }
+        _ => return Err("expected an .obj or .stl mesh".into()),
+    };
+    Mesh::new(tri.nodes, tri.tris)
+}
+
+/// Re-apply the legacy physis-sim OBJ reader restrictions that must hold
+/// before fan triangulation but that the shared TriMesh reader does not
+/// express: only v/f/vt/vn/g/o/s/mtllib/usemtl directives, face tokens
+/// whose slash parts are empty or nonzero indices, and - for faces with
+/// more than three vertices - planarity and strict convexity of the
+/// polygon. read_obj has already resolved and bounds-checked every
+/// index, so resolution here only recovers the original polygon grouping
+/// (against the weight-divided nodes) for the planarity/convexity check;
+/// error strings match the legacy reader.
+fn validate_obj_faces(text: &str, nodes: &[Point]) -> Result<(), String> {
+    let mut vertex_count = 0usize;
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(kind) = words.next() else {
+            continue;
+        };
+        let fail = |msg: &str| format!("OBJ line {}: {msg}", line_no + 1);
+        match kind {
+            "v" => vertex_count += 1,
+            "vt" | "vn" | "g" | "o" | "s" | "mtllib" | "usemtl" => {}
+            "f" => {
+                let mut face = Vec::new();
+                for token in words {
+                    let mut parts = token.split('/');
+                    let first = parts.next().unwrap_or_default();
+                    let rest: Vec<&str> = parts.collect();
+                    if rest.len() > 2
+                        || rest.last() == Some(&"")
+                        || rest
+                            .iter()
+                            .any(|x| !x.is_empty() && x.parse::<isize>().unwrap_or(0) == 0)
+                    {
+                        return Err(fail("invalid face reference"));
+                    }
+                    let raw: i64 = first.parse().map_err(|_| fail("invalid vertex index"))?;
+                    let index = if raw < 0 {
+                        vertex_count.checked_sub(raw.unsigned_abs() as usize)
+                    } else if raw > 0 {
+                        (raw as usize).checked_sub(1)
+                    } else {
+                        None
+                    };
+                    let Some(index) = index.filter(|&i| i < vertex_count) else {
+                        return Err(fail("vertex index out of range"));
+                    };
+                    face.push(index);
+                }
+                if face.len() < 3 {
+                    return Err(fail("a face needs three or more vertices"));
+                }
+                if face.len() > 3 {
+                    validate_obj_polygon(nodes, &face).map_err(&fail)?;
+                }
+            }
+            other => return Err(fail(&format!("unsupported OBJ directive {other}"))),
+        }
+    }
+    Ok(())
+}
+
+/// The legacy triangulate() polygon gate: the normal through the first
+/// three corners must be non-degenerate, every corner must lie in that
+/// plane, and every other corner must lie strictly inside each edge.
+fn validate_obj_polygon(nodes: &[Point], face: &[usize]) -> Result<(), &'static str> {
+    let a = nodes[face[0]];
+    let normal =
+        unit(cross(sub(nodes[face[1]], a), sub(nodes[face[2]], a))).ok_or("degenerate face")?;
+    let span = face
+        .iter()
+        .map(|&i| norm(sub(nodes[i], a)))
+        .fold(0., f64::max);
+    for (i, &idx) in face.iter().enumerate() {
+        let b = nodes[idx];
+        if dot(normal, sub(b, a)).abs() > 1e-10 * span {
+            return Err("non-planar face, triangulate before export");
+        }
+        let next = (i + 1) % face.len();
+        let e = sub(nodes[face[next]], b);
+        for (j, &vertex) in face.iter().enumerate() {
+            if i != j && j != next && dot(cross(e, sub(nodes[vertex], b)), normal) <= 0. {
+                return Err("expected strictly convex face, triangulate before export");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sub(a: Point, b: Point) -> Point {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(v: Point) -> f64 {
+    dot(v, v).sqrt()
+}
+fn unit(v: Point) -> Option<Point> {
+    let scale = v.into_iter().map(f64::abs).fold(0., f64::max);
+    if v.iter().any(|x| !x.is_finite()) || scale == 0. {
+        return None;
+    }
+    let scaled = v.map(|x| x / scale);
+    let length = norm(scaled);
+    Some(scaled.map(|x| x / length))
 }

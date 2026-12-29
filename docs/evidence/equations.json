@@ -258,14 +258,15 @@
       "id": "EQ-19",
       "area": "Tensor law classification and elasticity dispatch",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification)",
+      "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification); CLI reachability: isotropic and thermoelastic .phys programs run via physis run to exit 0 and TensorLaw programs exit 2 with the explicit runtime error and no lowering panic (classification_cli)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/tests/classification.rs",
-        "crates/physis-equations/src/tensor.rs"
+        "crates/physis-equations/src/tensor.rs",
+        "crates/physis-cli/tests/classification_cli.rs"
       ],
       "reproduce": "cargo test --locked -p physis-equations --test classification",
-      "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime.",
+      "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime; via the CLI they exit 2 with that error while isotropic/thermoelastic programs exit 0.",
       "owner": "A - Programming language and mathematical compiler",
       "next_work": "Coupled thermal evolution in thermoelastic dispatch; tensor execution beyond the isotropic/thermoelastic patterns, boundaries and anisotropy."
     },
@@ -281,7 +282,7 @@
       "reproduce": "cargo test --locked -p physis-discir --lib dg",
       "limitations": "1D periodic linear advection-diffusion, degrees 1-4, explicit RK4 under the combined advective/diffusive stable_dt. No multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
       "owner": "B - Numerical algorithms and linear algebra",
-      "next_work": "Multi-dimensional DG; DG selection in the equation compiler."
+      "next_work": "3D DG; DG selection in the equation compiler (2D tensor-product DG landed separately, EQ-26)."
     },
     {
       "id": "EQ-21",
@@ -301,15 +302,15 @@
       "id": "EQ-22",
       "area": "PIC/FLIP particle-grid methods",
       "evidence_level": "E1",
-      "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC (picflip)",
+      "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC; opt-in free-surface pressure (off by default): packed liquid-cell CG with homogeneous Dirichlet phi=0 half-cell faces (coefficient 2, no mean subtraction when a Dirichlet face is present, fully-liquid case identical to the default operator), static pool bounded and slosh rises/bounded; opt-in vorticity confinement (off by default, epsilon=0): Fedkiw force eps*h*w*(Ny,-Nx) applied before projection, confined retained KE measured ~35x the unconfined baseline at eps=2 (asserted >1.2x and < initial; flipped sign would dissipate faster, verifying the Fedkiw sign) (picflip)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-discir/src/picflip.rs"
       ],
       "reproduce": "cargo test --locked -p physis-discir --lib picflip",
-      "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); no density/pressure equation of state, surface tension, or solid geometry beyond rectangular walls. Gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction on tested fields).",
+      "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); free-surface mode and vorticity confinement are opt-in (both off by default, default pipeline unchanged when disabled). No surface tension/multiphase physics, density/pressure equation of state, or solid geometry beyond rectangular walls; gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction, bounded pool/slosh and confinement retention on tested fields).",
       "owner": "B - Numerical algorithms and linear algebra",
-      "next_work": "Density/pressure physics (equation of state, free surface) and wider boundary geometry for a faithful FLIP/APIC solver."
+      "next_work": "Multiphase surface tension, density/pressure physics (equation of state) and wider boundary geometry for a faithful FLIP/APIC solver."
     },
     {
       "id": "EQ-23",
@@ -338,6 +339,34 @@
       "limitations": "Static isotropic P1 vector elasticity only, Dirichlet conditions prescribed for all three components at a node; lumped load quadrature. No general weak-form compiler, Neumann/traction conditions, plasticity, finite deformation, or higher-order elements; library API, not .phys syntax.",
       "owner": "B - Numerical algorithms and linear algebra",
       "next_work": "General variational forms beyond P1 Poisson + elasticity; Neumann/traction conditions and higher order."
+    },
+    {
+      "id": "EQ-25",
+      "area": "Quadratic (P2) finite elements",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): P2 (10-node quadratic tetrahedral) Poisson -div(k grad u)=f by lift of a P1 TetMesh (vertices + deduplicated edge midpoints in fixed local order), barycentric shape functions Ni=Li(2Li-1), Nij=4LiLj, exact degree-2 four-point tetrahedron quadrature for the stiffness integrand, Dirichlet elimination on all P2 nodes, Jacobi-PCG tol 1e-12; manufactured L2 strictly decreasing with err2/err4=7.38 over one h halving (measured order ~3, asserted >5), P1/P2 same-quadrature error ratio 7.06 at n=4 (asserted >3), quadrature exactness to degree 2 and partition of unity asserted (fem_p2 in-module tests)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-equations/src/fem_p2.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --lib fem_p2",
+      "limitations": "Scalar P2 Poisson only, Dirichlet conditions only, on an existing P1 TetMesh lift; no general weak-form compiler, Neumann/mixed conditions, vector problems, or higher order; library API, not .phys syntax.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "General variational forms beyond P1/P2 Poisson + elasticity; Neumann/mixed conditions and higher order."
+    },
+    {
+      "id": "EQ-26",
+      "area": "2D discontinuous Galerkin",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): 2D tensor-product nodal LGL periodic advection-diffusion on uniform rectangles, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined advective/diffusive stable_dt, CFL=0.1, RK4, nu=0 diffusion terms skipped); degree-2 diagonal advection over one period: L2 refinement ratios 8.98/8.30 at ne=6/12/24 (order ~3), pure-diffusion relative amplitude error 1.3e-4, advection-diffusion traveling decaying wave, integral conserved, constant preserved, nu=0 bitwise advection-only (dg2d)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/dg2d.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib dg2d",
+      "limitations": "2D periodic linear advection-diffusion on uniform rectangles, degrees 1-3, explicit RK4; LGL helpers duplicated locally because the 1D dg module helpers are private. No 3D, unstructured or non-periodic support; library API, not compiler-selected.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "3D DG; DG selection in the equation compiler."
     }
   ]
 }

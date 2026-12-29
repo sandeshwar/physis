@@ -8,9 +8,6 @@
 
 #![allow(unexpected_cfgs)]
 
-#[path = "equations.rs"]
-pub mod equations;
-
 use std::fmt;
 use std::time::Duration;
 
@@ -154,7 +151,7 @@ pub struct Outcome {
     pub mpm: Option<MpmOutcome>,
     /// Final-count statistics and ledger, for a stochastic population run.
     pub population: Option<PopulationOutcome>,
-    pub equations: Option<equations::Report>,
+    pub equations: Option<crate::equations::Report>,
     /// How a declared `surrogate` clause was resolved.
     pub surrogate: Option<SurrogateOutcome>,
     /// Final scalar field of the run, when the solver can export one.
@@ -1078,7 +1075,7 @@ pub fn execute_with_sink_engine_diffusion(
         Config::Thermal3D(config) => execute_thermal3d(config, step_cap, sink),
         Config::Flow(config) => execute_flow(config, step_cap, sink),
         Config::Flow3D(config) => execute_flow3d(config, step_cap, sink),
-        Config::Equations(config) => equations::execute(config, step_cap, sink),
+        Config::Equations(config) => crate::equations::execute(config, step_cap, sink),
         Config::Channel(config) => execute_channel(config, step_cap),
         Config::Reaction(config) => execute_reaction(config, step_cap, sink),
         Config::ReactionSpatial3D(config) => execute_reaction_spatial3d(
@@ -6320,7 +6317,7 @@ impl fmt::Display for Report<'_> {
             Config::Thermal3D(config) => self.fmt_thermal3d(f, config),
             Config::Flow(config) => self.fmt_flow(f, config),
             Config::Flow3D(config) => self.fmt_flow3d(f, config),
-            Config::Equations(config) => equations::report(f, config, self.outcome),
+            Config::Equations(config) => crate::equations::report(f, config, self.outcome),
             Config::Channel(config) => self.fmt_channel(f, config),
             Config::Reaction(config) => self.fmt_reaction(f, config),
             Config::ReactionSpatial3D(config) => self.fmt_reaction_spatial3d(f, config),
@@ -8113,7 +8110,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
         json_number(outcome.elapsed.as_secs_f64())
     ));
     match config {
-        Config::Equations(config) => equations::json(&mut out, config, outcome),
+        Config::Equations(config) => crate::equations::json(&mut out, config, outcome),
         Config::Thermal3D(config) => {
             out.push_str(&format!(
                 "  \"mass_drift\": {},\n",
@@ -8896,7 +8893,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
     out
 }
 
-fn json_number(value: f64) -> String {
+pub(crate) fn json_number(value: f64) -> String {
     if value.is_finite() {
         format!("{value:?}")
     } else {
@@ -8904,7 +8901,7 @@ fn json_number(value: f64) -> String {
     }
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
         match ch {

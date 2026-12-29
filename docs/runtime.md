@@ -182,7 +182,8 @@ has always written).
 **Bitwise equivalence (bounded).** For eligible programs the
 session-driven outcome is identical to a direct uninterrupted
 `physis_equations::run`: same step count, simulated time and maximum
-Courant, and bitwise-equal final field values. The tests in
+Courant, and bitwise-equal final field values — with one tolerance-level
+exception, pointwise-DAE programs (see eligibility below). The tests in
 `crates/physis-runtime/tests/session_loop.rs` cover a fixed-step
 oscillator, a stability-limited 3D heat run (tightened Courant target,
 small grid, many internal steps), a stiff exchange run under automatic
@@ -193,23 +194,49 @@ fields). A split run (3-step leg, checkpoint, resumed leg through the
 same driver) matches the uninterrupted run to `< 1e-12` drift on the
 tested oscillator.
 
-**Eligibility restrictions.** Programs outside these bounds keep the
-direct single-call path bit-for-bit (identical outcome, but no session
-checkpoint is attached):
+**Eligibility (extended).** The eligible set now covers every category
+below; per-category equivalence with the direct uninterrupted run is:
 
-- any time-dependent term (`Scalar::Time` in an initial expression,
-  source, diffusion scale/coefficient, or advection scale/velocity) — a
-  chunk's second stage evaluates at the uncompensated predicted time,
-  which differs from the direct predicted time by rounding;
-- automatic integrator selection with a self-diffusion term whose scale
-  or coefficient is not constant — per-chunk re-selection could switch
-  methods mid-run (the tested ineligible case);
-- pointwise-algebraic (DAE) programs (`Program::dae_pointwise()`
-  non-empty) — re-projecting the accepted state at every chunk start
-  could perturb it;
-- tensor-classified programs (any non-`None` `TensorClassification`,
-  including isotropic/thermoelastic dispatch, which also reject
-  initial-value overrides).
+- ordinary fixed-step / stability-limited / stiff / global-Newton
+  programs — bitwise identical (the cases tested when the session loop
+  first landed);
+- time-dependent terms (`Scalar::Time` in an initial expression, source,
+  diffusion scale/coefficient, or advection scale/velocity) — bitwise
+  identical via the seeded compensated clock: each chunk's runtime clock
+  is seeded with the carried clock error and end-snap threshold, so
+  internal step sizes and stage times (including second stages reading
+  `Scalar::Time`) match the direct run bit-for-bit;
+- automatic integrator selection with a non-constant self-diffusion
+  scale/coefficient — bitwise identical via integrator pinning: `auto`
+  selection runs once at leg initialisation and every later chunk forces
+  that recorded choice, so a state-dependent diffusion bound cannot
+  switch methods mid-run;
+- isotropic- and thermoelasticity tensor programs — bitwise identical
+  via the stepper's `tensor::Elasticity2d` branch, which steps directly
+  through the tensor library seeded from the carried state (bypassing the
+  runtime's initial-override rejection) and reproduces the direct
+  dispatch's plain elapsed-sum clock chunk-by-chunk;
+- pointwise-algebraic (DAE) programs — eligible at tolerance level, not
+  bitwise: the accepted state already lies on the algebraic manifold, so
+  the per-chunk Newton re-projection converges on its first residual
+  check, but the direct run's persistent stage workspace guesses each
+  stage solve from the previous accepted state while a fresh chunk
+  guesses from the current one, and the scaled Newton termination
+  (`1e-12`) lets converged iterates differ at that level. Equivalence
+  claimed: `< 1e-12` drift (measured `1.9e-13`) with steps, time and
+  Courant exact, asserted in `tests/session_loop.rs`.
+
+Two explicit fallbacks remain outside the session path (direct
+single-call outcome, no session checkpoint attached): `TensorLaw`
+programs (`TensorClassification::TensorLaw`), whose direct path reports
+the equations runtime's explicit not-executed error verbatim, and any
+program whose runtime probe rejects a full-field override chunk. Tensor
+programs are nevertheless reachable through the CLI: runtime lowering
+routes tensor-classified `.phys` sources to the equations path (the
+dispatch displacement field is the default output), so isotropic and
+thermoelastic programs run to completion via `physis run` (exit 0) and
+`TensorLaw` programs surface the explicit error (exit 2) instead of a
+lowering panic (`crates/physis-cli/tests/classification_cli.rs`).
 
 **Checkpoint-out from the session.** When a run is session-driven,
 `run --checkpoint-out` writes the `Session` checkpoint itself
@@ -253,10 +280,31 @@ appended to the returned message.
 
 Scope limits: the driver does not schedule work in parallel, perform
 implicit (simultaneous) coupling solves, or remap fields in higher
-dimensions. This is a library-level graph: the scenario couplings in
+dimensions. This is a library-level graph: most scenario couplings in
 `physis-sim` are still bespoke code per scenario (see
-[domains](domains.md)),
-not executions of this graph.
+[domains](domains.md)), with one adoption proved (next paragraph).
+
+**Adoption: overlapping-grid heat exchange.** The
+`GridExchangeParticipant` adapters in this module reproduce the legacy
+overlapping-grid heat exchange of `physis_equations::coupling`
+(`HeatExchange::overlap`, the exact exponential pair generator in
+`crates/physis-equations/src/coupling/overlap.rs`) when driven through
+`run_exchange` (`crates/physis-runtime/tests/coupling_adoption.rs`): on
+the documented uniform-field scenario (12x12 and 19x19 grids, capacities
+1000/2000, conductance 1000, 20 frames over 1 s from 320 K / 290 K) the
+adapter finals match the legacy plan to `< 1e-9` K (asserted; measured
+differences at the `5.7e-14` K level), hit the analytic uniform-field
+means, conserve the capacity-weighted energy to `< 1e-12` relative, and
+roll back bitwise: an injected mid-round participant failure restores
+both adapters to their exact pre-round temperatures. Dimension
+translation, stated honestly: the legacy programs are 2D and the adapter
+is 1D (cell edges), and the legacy intra-program diffusion is an
+RK-integrated periodic discretisation while the adapter diffusion is one
+explicit finite-volume step — the test therefore isolates the exchange
+operator with spatially uniform fields (diffusion flux identically zero
+in both paths, exchange preserves uniformity under this scenario's full
+coverage), so every cell value is directly comparable. The reference
+numbers come from the real legacy public API, not a transcribed copy.
 
 ## Domain extension registry (in-process only)
 
