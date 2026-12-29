@@ -42,7 +42,7 @@ fn drag_matches_quadratic_decay_relative_to_moving_water() {
 #[test]
 fn archimedes_force_and_terminal_speed_match_closed_forms() {
     for density in [1000., 1050.] {
-        let acceleration = 9.81 * (1025. / density - 1.);
+        let acceleration = 9.80665 * (1025. / density - 1.);
         let mut species = Species {
             density,
             drag_coefficient: 0.,

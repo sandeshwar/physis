@@ -3,8 +3,10 @@
 Every performance and accuracy claim in this repository is a measurement. The
 `xtask bench` suite re-measures the ones that would otherwise regress silently
 and compares them with the committed baseline in
-[`benchmarks.json`](benchmarks.json). CI runs the check on macOS, where the
-timing numbers are meaningful.
+[`benchmarks.json`](benchmarks.json). CI runs the check on GitHub-hosted
+macOS (`macos-latest`, which is not the Apple M4 Max baseline machine): the
+deterministic CPU metrics are guarded there, while the GPU throughput
+metrics are masked/skipped (see Masked GPU metrics below).
 
 ```sh
 # Measure and print the metrics as JSON.
@@ -236,7 +238,14 @@ stdout:
 
 - `fmt, clippy, test` on macOS, Ubuntu and Windows. GPU tests skip cleanly when
   no adapter is present (`device_or_skip` in `crates/physis-gpu/tests`).
+- Evidence registry check on Ubuntu only:
+  `python3 scripts/check-evidence.py --check --check-matrix --check-registry`
+  (the freshness flag fails if `docs/evidence-registry.json` is missing or
+  stale relative to the slices in `docs/evidence/`).
 - `benchmark baseline` on macOS only: builds `physis-cli` in release mode (the
   tissue fixture runs through it) and runs
   `cargo run --release -p xtask -- bench --check`. Timing on other runners is
-  meaningless, so it is not attempted there.
+  meaningless, so it is not attempted there; and because `macos-latest` is
+  not the M4 Max baseline machine, both GPU throughput metrics are
+  masked/skipped in CI while the deterministic CPU metrics (plus
+  `tau_leap_speedup`) are still guarded.

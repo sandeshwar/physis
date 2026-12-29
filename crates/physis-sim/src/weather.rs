@@ -43,7 +43,8 @@ use physis_discir::KahanSum;
 use physis_discir::flow::IncompressibleFlow;
 use physis_discir::flow3d::IncompressibleFlow3D;
 
-const G: f64 = 9.81;
+// Defined standard gravity: 9.80665 m/s^2 exact by definition.
+const G: f64 = 9.80665;
 const CP: f64 = 1004.0;
 const LATENT: f64 = 2.5e6;
 const DENSITY: f64 = 1.2;

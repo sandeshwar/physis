@@ -1,0 +1,115 @@
+{
+  "slice": "engineering",
+  "revision": "d48b05e",
+  "audit_note": "Read-only audit at HEAD d48b05e (2026-12-29): file reads and cheap greps/git ls-files only; cargo test/build/clippy/fmt not run in that audit (build lock held by a finishing verification process), so results are reused from docs/reproducibility.md (recorded measured run 2026-12-25 at 64bc4f2) and docs/claims-audit.md (278 verified / 0 stale / 17 unguarded / 32 excluded / 327 total). No full-suite pass is claimed at HEAD: the test count is a --list enumeration only, and the full run was interrupted in that audit. CI reality was checked against the tree: no .github/workflows exists at d48b05e despite documentation claims (see EN-06). Update from the Wave-1 independent review (2026-12-29, docs/reviews/wave1-execution-engineering.md): only the cheap gates python3 scripts/check-evidence.py --check --check-matrix and cargo fmt --all --check were re-run, both passing on the working tree; clippy, the full test suite, bench --check and fresh-build were not re-run, per review scope. All entries are E1 because they evidence functional process gates (scripts, pins, audits that can fail a build), not numerical verification of physics results reproduced in this audit.",
+  "entries": [
+    {
+      "id": "EN-01",
+      "area": "Locked clean builds and toolchain pin",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: a scripted cold-copy build with --locked and an empty target directory exists and is documented; this audit reuses the recorded run and does not re-run it, so it is not numerical verification at HEAD.",
+      "formulation_doc": "docs/reproducibility.md",
+      "tests": [
+        "scripts/fresh-build.sh",
+        "rust-toolchain.toml",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "reproduce": "scripts/fresh-build.sh",
+      "limitations": "rust-toolchain.toml pins channel 1.95.0 with rustfmt and clippy components; Cargo.toml sets rust-version 1.95, edition 2024, resolver 2, members crates/* plus xtask; Cargo.lock is tracked. scripts/fresh-build.sh copies tracked plus untracked-not-ignored files into a temp tree (no .git/, no target/), sets CARGO_TARGET_DIR to the copy and CARGO_INCREMENTAL=0, and stages cargo build --workspace --locked and cargo test --workspace --locked. The measured run recorded in docs/reproducibility.md is from 2026-12-25 at 64bc4f2 (348 files, 805 tests passed, 1222.55 s, 28 stages, Apple M4 Max) and predates HEAD d48b05e and the current 1777-test list, so it does not prove the current tree builds clean; it was not re-run in this audit. The cargo registry cache is reused (first run on a new machine needs network once); clippy/fmt stages in the script carry no --locked flag.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Re-run scripts/fresh-build.sh at HEAD and refresh the measured-run table in docs/reproducibility.md (commit, test count, timings); until then cite the recorded run as historical, not current."
+    },
+    {
+      "id": "EN-02",
+      "area": "fmt and clippy strict gates",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: warnings-denied clippy and fmt --check are scripted stages that exit non-zero on violation; not a numerical check. fmt --check was re-run in the Wave-1 review and passed; clippy was not re-run there.",
+      "formulation_doc": "docs/reproducibility.md",
+      "tests": [
+        "scripts/fresh-build.sh",
+        "rust-toolchain.toml",
+        "Cargo.toml"
+      ],
+      "reproduce": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
+      "limitations": "scripts/fresh-build.sh stages cargo clippy --workspace --all-targets -- -D warnings and cargo fmt --all --check; rust-toolchain.toml installs rustfmt and clippy with the pinned 1.95.0 toolchain; Cargo.toml workspace.lints.rust forbids unsafe_code. Recorded clean in the pre-HEAD measured run in docs/reproducibility.md and as claims-audit row R19 (verified). cargo fmt --all --check was re-run in the Wave-1 review (2026-12-29) on the working tree and passed; clippy was not re-run (review scope excludes it as too slow), so clippy cleanliness at HEAD remains reused recorded evidence, not fresh evidence. Until the Wave-1 CI workflow (EN-06) has its first green GitHub run, these gates bite locally via scripts/fresh-build.sh rather than on every push.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Confirm the fmt/clippy stages pass on the first CI run (EN-06) so the gate runs on every push, not only on demand."
+    },
+    {
+      "id": "EN-03",
+      "area": "Workspace test suite enumeration (no full-pass claim at HEAD)",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: the suite is enumerable and scripted as a --locked stage; enumeration is not passage, and no full run completed in this audit, so this is explicitly not E2.",
+      "formulation_doc": "docs/claims-audit.md",
+      "tests": [
+        "scripts/fresh-build.sh",
+        "Cargo.toml"
+      ],
+      "reproduce": "cargo test --workspace --locked -- --list",
+      "limitations": "Per claims-audit rows R18/A01: cargo test --workspace -- --list measured 2026-12-29 lists 1777 tests (1733 library/integration + 44 doctests; one ignored cylinder refinement gives 1776 non-ignored). The full run was interrupted in this audit: claims-audit A01 records a full --no-fail-fast run cut short after 79 binaries (498 passed, 1 failed on the known README GPU pin, 1 ignored). No full-suite pass at HEAD is claimed. GPU tests skip cleanly without an adapter (device_or_skip in crates/physis-gpu/tests), so effective counts are machine-dependent. The 805-test figure in docs/reproducibility.md measured run is historical (64bc4f2).",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Complete a full cargo test --workspace --locked run at HEAD, resolve the recorded README GPU-pin failure, and record pass/fail/ignored counts before upgrading this entry beyond E1."
+    },
+    {
+      "id": "EN-04",
+      "area": "Benchmark baselines guarded by xtask bench --check",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: a committed baseline plus a --check command that exits non-zero on band breach; the guard mechanism is evidenced, band values themselves are in the benchmarks slice, and the check was not re-run in this audit.",
+      "formulation_doc": "docs/benchmarks.md",
+      "tests": [
+        "xtask/src/main.rs",
+        "docs/benchmarks.json",
+        "scripts/fresh-build.sh"
+      ],
+      "reproduce": "cargo run --release -p xtask -- bench --check",
+      "limitations": "docs/benchmarks.json (schema 1, commit 15e02cc91cc6ff74d8a27fbe961f174c583862b9, measured_at_unix 1798221548, adapter Apple M4 Max) holds 18 metrics with a mandatory --reason on --save in xtask/src/main.rs; bands include ORDER_BAND 0.2, DRIFT_FACTOR with DRIFT_FLOOR 1e-12, THROUGHPUT_BAND 0.30. scripts/fresh-build.sh runs a debug cargo run -p xtask -- bench --check, in which gpu_f32_throughput, coupled3d_gpu_throughput and tau_leap_speedup are skipped (release-only; also masked when no adapter or a different adapter is present). The end-to-end GPU speedup tables in docs/benchmarks.md are timing-dependent measurements and are NOT guarded by bench --check except for coupled3d_gpu_throughput; scripts/check-claims.sh covers only the deterministic CPU baselines B01-B06 and B17-B21. Baseline predates HEAD and was not re-measured in this audit.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Re-run the release bench check at HEAD on the baseline machine and refresh docs/benchmarks.json with --save --reason if metrics legitimately moved."
+    },
+    {
+      "id": "EN-05",
+      "area": "Claims audit and check-claims.sh drift guard",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: a scripted doc-vs-tree comparison that fails on drift; it guards documented values against the tree, not the independent truth of those values.",
+      "formulation_doc": "docs/claims-audit.md",
+      "tests": [
+        "scripts/check-claims.sh",
+        "docs/claims-audit.md"
+      ],
+      "reproduce": "scripts/check-claims.sh",
+      "limitations": "Audit totals at HEAD: 278 verified, 0 stale, 17 unguarded, 32 excluded, 327 total. scripts/check-claims.sh covers only the verified subset with a cheap deterministic printed reproduction (174 check_sed invocations in the script as read) and reads expected values from the Documented value column of docs/claims-audit.md, so editing an audited value changes the expectation: it catches doc-vs-tree drift, including a wrong edit to the audit table, but it is not an independent oracle. The 17 unguarded rows (G13, G14, G16, G17, G23, D02, D06, D07, D18, P19, H05, H07, H08, Q21, A06, A07, A19) and 32 excluded (timing/hardware-dependent) rows are intentionally not checked. Not re-run in this audit.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Give each of the 17 unguarded rows a fixture or reproduction, or delete the row at the next audit, per docs/claims-audit.md; do not carry unguarded rows forward as verified."
+    },
+    {
+      "id": "EN-06",
+      "area": "CI matrix: fmt/clippy/test on macOS/Ubuntu/Windows; release bench on macOS",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: the workflow file implements the documented matrix; the audit finding (no workflow at d48b05e) is superseded by adding .github/workflows/ci.yml in this Wave-1 working tree. A green GitHub run is still required to prove the matrix executes; until the first push runs it, this evidences the gate definition, not a passed run.",
+      "formulation_doc": "docs/benchmarks.md",
+      "tests": [
+        ".github/workflows/ci.yml",
+        "scripts/fresh-build.sh"
+      ],
+      "reproduce": "cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace --locked (check job, macos-latest/ubuntu-latest/windows-latest); python3 scripts/check-evidence.py --check --check-matrix (Ubuntu job only); cargo build --release -p physis-cli && cargo run --release -p xtask -- bench --check (bench job, macos-latest)",
+      "limitations": "At d48b05e no .github directory existed (verified by git ls-files in this audit) although docs/benchmarks.md, docs/reproducibility.md and README.md claimed a CI matrix. Wave 1 adds .github/workflows/ci.yml implementing the documented matrix: fmt --check, clippy -D warnings and cargo test --workspace --locked on macos-latest/ubuntu-latest/windows-latest, the evidence-registry check on Ubuntu, and a release physis-cli build plus xtask bench --check on macOS. The workflow has not yet run on GitHub runners in this audit, so claims that pushes are gated remain unproven until the first successful Actions run; local enforcement remains scripts/fresh-build.sh and scripts/check-claims.sh (neither is a CI step: CI replicates fresh-build's core stages, and check-claims.sh stays local-only, as no document claims it runs in CI). Two scope caveats: (1) the evidence-registry step is documented in docs/capability-matrix.md and docs/scientific-roadmap.md, not in the CI sections of docs/benchmarks.md or docs/reproducibility.md, so those two pages' CI lists are incomplete (doc fix outside this slice's edit scope); (2) GitHub-hosted macos-latest is not the Apple M4 Max baseline machine in docs/benchmarks.json, so per the masked-metrics rule in docs/benchmarks.md the GPU throughput metrics (gpu_f32_throughput, coupled3d_gpu_throughput) will be skipped/masked in CI and the macOS bench job guards the deterministic CPU metrics plus tau_leap_speedup, not M4 GPU throughput. Full workspace tests in debug are slow (measured partial run: 79 binaries in ~27 min on a shared machine), hence the 180-minute job timeout.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Push and confirm the first green Actions run on all three OS jobs plus the macOS bench job; record the run link/date here and in docs/reproducibility.md, then treat the CI claims in README.md/docs/benchmarks.md as evidenced."
+    },
+    {
+      "id": "EN-07",
+      "area": "docs_snippets docs-as-tests guard",
+      "evidence_level": "E1",
+      "level_scope": "E1 process gate: a cargo test target that executes documented commands and fails when CLI output drifts from documented blocks; functional/doc-drift evidence, not numerical verification, and not re-run in this audit.",
+      "formulation_doc": "docs/quickstart.md",
+      "tests": [
+        "crates/physis-cli/tests/docs_snippets.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-cli --test docs_snippets -- --nocapture",
+      "limitations": "crates/physis-cli/tests/docs_snippets.rs pins documented check/run reports from README.md, docs/quickstart.md, docs/architecture.md and examples/README.md (e.g. documented_check_commands_match_cli, quickstart_run_report_matches_cli, architecture_outputs_match_cli, tiled_conduction_run_matches_cli, mpm_*_run_matches_docs), as itemised throughout docs/claims-audit.md. GPU variants (gpu_coupled_run_outputs_match_cli, gpu_3d_thermal_run_outputs_match_cli, tiled_gpu_conduction_run_matches_cli, gpu_tiled_and_adaptive_benchmark_layouts_match_cli) skip without an adapter and therefore verify nothing on headless machines. Coverage is partial: the 17 unguarded claims-audit rows have no such pin (EN-05). Not re-run in this audit.",
+      "owner": "J - Independent review, integration and release engineering",
+      "next_work": "Extend docs_snippets (or companion fixtures) to cover the 17 unguarded claims, and run this target in CI on a machine with a GPU adapter if GPU pins are to count as evidence."
+    }
+  ]
+}

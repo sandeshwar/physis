@@ -127,13 +127,13 @@ to create a standalone replay of the bridge, dam break and pressure wave.
   local-CFL steps. Momentum is integrated with Boussinesq buoyancy, Brinkman
   no-slip on the body and a pressure projection, and the energy equation is
   advected by the projected velocity. The run reports zero relative energy and
-  mass drift and ends at 598.9964179535083 K in the sphere and
-  293.1517366517634 K in the water, with the plume reaching
-  0.0007926734404617748 m/s above the body. `--backend gpu` runs the same
+  mass drift and ends at 598.9964179614548 K in the sphere and
+  293.15173665174956 K in the water, with the plume reaching
+  0.0007924005598230926 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
   (metal)`, energy drift `1.9073486328125e-6 J` (relative
-  `3.8889967949484136e-16`), sphere `598.9964179535209 K`, water
-  `293.1517366517635 K`, and a plume peak of `0.0007926734403478766 m/s`. The
+  `3.8889967949484136e-16`), sphere `598.9964179614605 K`, water
+  `293.1517366517497 K`, and a plume peak of `0.0007924005597212931 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device momentum path is dispatch-bound and 1.8× slower. From 256×256 the
@@ -152,12 +152,12 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727549739527
-peak upward velocity above sphere: 0.0007926734403478766 m/s (0.75 R off the axis)
+max CFL: 0.015210195555141142
+peak upward velocity above sphere: 0.0007924005597212931 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179535209 K
-water mean temperature: 293.1517366517635 K
+sphere mean temperature: 598.9964179614605 K
+water mean temperature: 293.1517366517497 K
 ```
 
 - `physis run examples/tissue_oxygen_2d.phys --backend cpu` runs the
@@ -203,7 +203,7 @@ water mean temperature: 293.1517366517635 K
   (release, 3.4×); at 48³ (110,592 cells) the 3D step is still dispatch-bound
   and 1.8× slower on the device (0.038 s against 0.021 s). An explicit `--grid` on the 3D module runs the coupled 3D flow
   instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
-  steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
+  steps to 599.5167872880277 K sphere and 293.15005434316697 K water with
   zero drift on the CPU. `--backend gpu` runs the device momentum prediction,
   Brinkman penalization, pressure projection and coupled thermal
   advection–diffusion at that size, agreeing with the CPU, while below 32,768
@@ -341,13 +341,13 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **1170 tests** (1136 library/integration plus
-  34 doctests; one ignored cylinder refinement), with every non-ignored test
-  passing. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **1777 tests** (1733
+  library/integration plus 44 doctests; one ignored cylinder refinement), so
+  1776 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
-  The [reproducibility page](docs/reproducibility.md) records the clean-checkout
-  run that measures this count.
+  The [reproducibility page](docs/reproducibility.md) records clean-checkout
+  runs of these checks.
 - `physis-mpm` implements the 3D material point method with neo-Hookean
   elasticity, quadratic B-spline transfer, J2 plasticity, scalar damage with
   fracture energy accounting and the combined plastic-damage model
@@ -383,7 +383,8 @@ and `vel`/`omega` release a 2D body; and a population lowers to a Gillespie
 birth–death run (`examples/population_growth.phys`). `physis-mpm` combines J2
 plasticity with scalar damage, couples elastic, plastic, damaging and
 plastic-damage bodies to a 3D flow, and exposes resampling. The claims audit
-is refreshed to 278 verified rows, and the workspace test count is 1170.
+is refreshed to 278 verified rows, and the workspace lists 1777 tests (1776
+non-ignored).
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
@@ -591,6 +592,10 @@ diagnostics carry the offending expression's source span.
 - [Architecture](docs/architecture.md): the crate map, the equation compiler and specialized paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
+- [Evidence registry](docs/evidence-registry.json): machine-readable Wave-1
+  registry (27 entries + 8 constants) behind the capability matrix, generated
+  from `docs/evidence/*.json` and validated by `scripts/check-evidence.py`;
+  see `docs/evidence/README.md`.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
 - [Changelog](CHANGELOG.md): what each release contains and the commits behind
@@ -622,6 +627,7 @@ Fourteen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file` entry points that emit the CLI's JSON |
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
+| `physis-runtime` | Shared simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps); library-level API, not yet on the CLI run path |
 | `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`, `simulate`) |
 | `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
@@ -637,5 +643,9 @@ cargo run --release -p xtask -- bench --check
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
 clippy). CI runs the format, clippy and test commands on macOS, Ubuntu and
-Windows, and the benchmark baseline check on macOS, where the GPU timing is
-meaningful.
+Windows, and the benchmark baseline check on macOS. On GitHub-hosted
+`macos-latest` — which is not the Apple M4 Max baseline machine — the GPU
+throughput metrics are masked/skipped, so the deterministic CPU metrics are
+the guard there (see `docs/benchmarks.md`, Masked GPU metrics); an Ubuntu
+step additionally runs the evidence-registry freshness check
+(`scripts/check-evidence.py --check --check-matrix --check-registry`).

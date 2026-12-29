@@ -112,12 +112,16 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727533686323
+max CFL: 0.015210195539119353
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964179535083 K
-water mean temperature: 293.1517366517634 K
+sphere mean temperature: 598.9964179614548 K
+water mean temperature: 293.15173665174956 K
 ```
+
+The CFL and mean temperatures above are re-pinned for the standard-gravity
+migration (`g = 9.81` -> `9.80665`), verified with the release CPU binary;
+the rest of this ADR's measurement tables are the original record.
 
 The coupled path has since moved to the device: `physis run
 examples/hot_sphere_2d.phys --backend gpu` now reports `backend: gpu (metal)`,

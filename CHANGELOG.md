@@ -6,7 +6,7 @@ Physis is a declarative, physics-native language for describing domains,
 materials, fields, conservation laws, reactions, multiphysics couplings and
 solver strategy in math-aligned syntax, with the long-term goal of a compiler
 that checks dimensions, topological form, frame and conservation before
-generating numerical code. The current tree is a 16-member workspace (15
+generating numerical code. The current tree is a 17-member workspace (16
 crates in `crates/` plus `xtask`) that runs a vertical slice end to end:
 **Stage 1 (syntax, typed PhysIR and the checker) is done**, much of
 **Stages 2–3 (lowering and library-level solvers) is implemented across the
@@ -28,6 +28,59 @@ listed below.
   pressure residuals. CPU projection still requires convergence.
 - Separated the cubic Taylor–Green accuracy checks from the spatial convergence
   study and refreshed example outputs for the current solvers.
+- The workspace test count has grown with this Unreleased work; the current
+  listed count is recorded in `README.md`.
+- Wave 1 (roadmap Phase 0): added a machine-readable evidence registry
+  (`docs/evidence-registry.json`, slices in `docs/evidence/`; 27 entries
+  covering every capability-matrix row plus engineering gates, and an
+  8-constant registry with sources, uncertainties and code sites),
+  validated by `scripts/check-evidence.py` (`--check --check-matrix`,
+  plus `--check-registry` freshness gate in CI) and wired into
+  `.github/workflows/ci.yml`. Production gravity migrated from `9.81` to
+  the defined standard gravity `9.80665` at all 10 sites (CONST-01;
+  −0.034% deviation removed), with affected test pins and documented
+  numbers re-pinned. Every registry entry then received an independent
+  review pass (`docs/reviews/wave1-*.md`) separate from its author;
+  overstated scopes were corrected (notably the E3 cavity claim now
+  covers only Ghia and de Vahl Davis). The capability matrix carries
+  E1–E3 evidence levels (no E4/E5 claimed) and the roadmap gained a
+  per-phase status table with Waves 1–3 committed. First green GitHub
+  CI run remains pending the push.
+- Wave 2 (roadmap Phase 1): added the shared `physis-runtime` crate
+  (`crates/physis-runtime`): a solver `Session` lifecycle
+  (commit-on-success stepping via a `Stepper` trait, rollback of rejected
+  steps including the RNG stream, pending events, owned clock/step count)
+  and a versioned `Checkpoint` JSON format (v1) preserving step/time,
+  declared fields, RNG state and pending events, with explicit rejection
+  of incompatible restarts. Acceptance tests show interrupted and
+  uninterrupted runs agree exactly, including restart at a coupled
+  exchange boundary. Wave 2 extraction has since landed: `lower`/`constitutive` moved
+  from the CLI into `physis-runtime` (FFI no longer `#[path]`-includes the
+  lowering; `simulate.rs` remains by-path transitional in `physis-ffi`),
+  `physis run --checkpoint-out` writes checkpoints for equation programs,
+  `physis resume` validates/inspects a checkpoint (it does not continue a
+  run), and Python gained `checkpoint_info`; the runtime `Session` does not
+  yet drive the CLI run loop. See `docs/runtime.md` and ADR 0015.
+  Added `.github/workflows/ci.yml` (fmt/clippy/test on macOS/Ubuntu/Windows;
+  release bench check on macOS) implementing the previously documented but
+  absent CI matrix — unproven until its first GitHub run. Refreshed drifted
+  GPU run pins and claims-audit totals (278 verified / 327 rows).
+
+- Wave 3 (roadmap Phases 2-3): added library-level numerical modules in
+  `physis-equations` (semi-explicit index-1 DAE solver, 2D periodic tensor
+  elasticity, P1 weak-form Poisson FEM, dense symmetric Jacobi eigensolver +
+  BFGS optimisation, stochastic Euler-Maruyama/Milstein) and in
+  `physis-discir` (BDF2/velocity-Verlet/RK45 integrators, D2Q9 lattice
+  Boltzmann, fixed-particle SPH kernel/heat diffusion, CSR-PCG sparse
+  algebra with Gershgorin diagnostics), documented in `docs/numerics.md`
+  with honest applicability limits and measured test evidence (BDF2 order
+  ~2.0, FEM L2 order ~2.0, tensor shear-period error 2.61% -> 0.16%, LBM
+  Poiseuille centreline -0.3%, SPH lattice density +0.09%, SSOR 21 vs Jacobi
+  58 PCG iterations). These are Rust library APIs, not new `.phys` syntax.
+  The evidence registry grew from 27 to 36 entries (EQ-06..EQ-14) with
+  matching capability-matrix rows; bounded E2 where analytic/convergence
+  tests exist, E1 for stochastic moments and the fixed-particle SPH slice,
+  and no E4/E5 claimed.
 
 ## 0.2.1 — 2026-12-26
 
@@ -144,7 +197,7 @@ MPM plastic-damage and coupling, and the validation wave.
 
 ### Behaviour changes
 
-- The workspace test count is **1107** (1073 library/integration + 34
+- The workspace test count is **1107** (at 0.2.1; 1073 library/integration + 34
   doctests; one ignored cylinder refinement), up from 1011 in 0.2.0.
 - Semantic diagnostics now point at the offending expression span instead of
   only naming the declaration.

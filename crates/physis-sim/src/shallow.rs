@@ -6,7 +6,8 @@
 use physis_discir::KahanSum;
 use std::array::from_fn;
 
-const G: f64 = 9.81;
+// Defined standard gravity: 9.80665 m/s^2 exact by definition.
+const G: f64 = 9.80665;
 type State = [f64; 3]; // water depth, discharge per unit width in x and y
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

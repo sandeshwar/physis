@@ -12,13 +12,13 @@ use physis_syntax::{ParseError, format, parse};
 use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
-mod constitutive;
+pub use physis_runtime::constitutive;
 mod environment;
 mod experiments;
 mod export;
 mod gpu;
 mod gpu_equations;
-mod lower;
+pub use physis_runtime::lower;
 mod profile;
 mod region;
 mod simulate;
@@ -151,6 +151,19 @@ enum Command {
         /// Write a PVD frame every N steps (default: the final frame only)
         #[arg(long, value_name = "N")]
         pvd_every: Option<usize>,
+        /// Write a runtime checkpoint JSON after a successful run
+        /// (equation programs only; other run kinds are rejected)
+        #[arg(long, value_name = "PATH")]
+        checkpoint_out: Option<PathBuf>,
+    },
+    /// Validate and inspect a checkpoint written by `run --checkpoint-out`
+    ///
+    /// This validates and reports the checkpoint only; it does not
+    /// re-run or continue the simulation. Solver-specific continuation
+    /// uses the physis-runtime library.
+    Resume {
+        /// Path to the checkpoint JSON file
+        file: PathBuf,
     },
     /// Print a shell completion script to stdout
     Completions {
@@ -198,6 +211,7 @@ fn main() -> ExitCode {
             png_size,
             pvd,
             pvd_every,
+            checkpoint_out,
         } => {
             let parsed_size = match png_size.as_deref().map(parse_pixel_size).transpose() {
                 Ok(size) => size,
@@ -237,6 +251,7 @@ fn main() -> ExitCode {
                     } else {
                         simulate::SpatialEngine::Exact
                     },
+                    checkpoint_out: checkpoint_out.clone(),
                     export: export::ExportOptions {
                         vti: vti.clone(),
                         png: png.clone(),
@@ -247,9 +262,86 @@ fn main() -> ExitCode {
                 },
             )
         }
+        Command::Resume { file } => resume(file),
         Command::Completions { shell } => completions(*shell),
     };
     ExitCode::from(status)
+}
+
+/// Validates a checkpoint file and prints its contents.
+///
+/// This is restart validation/inspection only: it does not re-run or
+/// continue the simulation. Solver-specific continuation uses the
+/// physis-runtime library (`Checkpoint::from_json` plus a session).
+fn resume(path: &Path) -> u8 {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("physis: {}: {error}", path.display());
+            return 2;
+        }
+    };
+    let checkpoint = match physis_runtime::Checkpoint::from_json(&text) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    println!("solver_id: {}", checkpoint.solver_id);
+    println!("format_version: {}", checkpoint.format_version);
+    println!("step: {}", checkpoint.step);
+    println!("time: {}", checkpoint.time);
+    println!("rng_state: {}", checkpoint.rng_state);
+    for (name, values) in &checkpoint.fields {
+        println!("field {name}: {} values", values.len());
+    }
+    println!("pending_events: {}", checkpoint.pending_events.len());
+    0
+}
+
+/// Writes the runtime checkpoint for a completed equation run.
+///
+/// The equations solver is deterministic and carries no RNG stream or
+/// pending events at this boundary, so `rng_state` is 0 and
+/// `pending_events` is empty. Non-finite final values are rejected
+/// rather than written as an unreadable checkpoint.
+fn write_checkpoint(
+    path: &Path,
+    config: &lower::Config,
+    outcome: &simulate::Outcome,
+) -> Result<(), String> {
+    if !matches!(config, lower::Config::Equations(_)) {
+        return Err(
+            "--checkpoint-out only supports equation programs; this module lowers to an unsupported run kind"
+                .to_owned(),
+        );
+    }
+    let report = outcome.equations.as_ref().ok_or_else(|| {
+        "--checkpoint-out: the equation run produced no final field values".to_owned()
+    })?;
+    let fields = report.checkpoint_fields().to_vec();
+    if !outcome.simulated_seconds.is_finite()
+        || fields
+            .iter()
+            .flat_map(|(_, values)| values.iter())
+            .any(|value| !value.is_finite())
+    {
+        return Err(
+            "--checkpoint-out: non-finite final values cannot be written as a checkpoint"
+                .to_owned(),
+        );
+    }
+    let checkpoint = physis_runtime::Checkpoint::new(
+        "physis-equations",
+        outcome.steps as u64,
+        outcome.simulated_seconds,
+        fields,
+        0,
+        Vec::new(),
+    );
+    fs::write(path, format!("{}\n", checkpoint.to_json()))
+        .map_err(|error| format!("cannot write checkpoint {}: {error}", path.display()))
 }
 
 fn completions(shell: Shell) -> u8 {
@@ -274,6 +366,7 @@ struct RunOptions<'a> {
     mpm: bool,
     spatial: Option<&'static str>,
     spatial_engine: simulate::SpatialEngine,
+    checkpoint_out: Option<PathBuf>,
     export: export::ExportOptions,
 }
 
@@ -374,7 +467,16 @@ fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>) -> u8 {
 
 fn run(path: &Path, options: RunOptions<'_>) -> u8 {
     let mut config = match checked_config(path, options.grid, options.mpm, options.region_mesh) {
-        Ok(Program::Experiment(plan)) => return experiments::run_module(path, plan, options),
+        Ok(Program::Experiment(plan)) => {
+            if options.checkpoint_out.is_some() {
+                eprintln!(
+                    "error: --checkpoint-out only supports equation programs; \
+                     this module is an experiment"
+                );
+                return 2;
+            }
+            return experiments::run_module(path, plan, options);
+        }
         Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
     };
@@ -398,9 +500,17 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
         mpm: _,
         spatial,
         spatial_engine,
+        checkpoint_out,
         export,
     } = options;
     let started = Instant::now();
+    if checkpoint_out.is_some() && !matches!(config, lower::Config::Equations(_)) {
+        eprintln!(
+            "error: --checkpoint-out only supports equation programs; this module lowers to {}",
+            config_kind(&config)
+        );
+        return 2;
+    }
     if let Some(name) = field {
         let lower::Config::Equations(config) = &mut config else {
             eprintln!("error: --field requires a compiled scalar equation system");
@@ -728,6 +838,14 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
                 return 2;
             }
         }
+    }
+
+    if let Some(checkpoint_path) = &checkpoint_out {
+        if let Err(error) = write_checkpoint(checkpoint_path, &config, &outcome) {
+            eprintln!("error: {error}");
+            return 2;
+        }
+        eprintln!("checkpoint: {}", checkpoint_path.display());
     }
 
     if json {

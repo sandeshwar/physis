@@ -82,7 +82,7 @@ impl LiquidConfig {
             sound_speed: 35.0,
             viscosity: 1e-6,
             artificial_viscosity: 0.08,
-            gravity: [0.0, 0.0, -9.81],
+            gravity: [0.0, 0.0, -9.80665],
             wall_restitution: 0.0,
             surface_tension: 0.0,
             contact_angle: std::f64::consts::FRAC_PI_2,

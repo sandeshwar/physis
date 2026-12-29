@@ -87,7 +87,7 @@ fn buoyant_plume_rises_condenses_and_rains_without_creating_smoke_or_water() {
         s.cells()
             .iter()
             .enumerate()
-            .map(|(i, a)| enthalpy(a) + 9.81 * 1000.0 * (i / n) as f64 / n as f64)
+            .map(|(i, a)| enthalpy(a) + 9.80665 * 1000.0 * (i / n) as f64 / n as f64)
             .sum::<f64>()
     };
     let water = sky.water();
@@ -219,7 +219,7 @@ fn moist_volume_forms_a_rising_plume_with_balanced_water_smoke_and_energy() {
             let z = (0.5 + (index / (n * n)) as f64) * dx;
             tracer += c.smoke;
             height += c.smoke * z;
-            energy += enthalpy(c) + 9.81 * z;
+            energy += enthalpy(c) + 9.80665 * z;
         }
         (tracer, height / tracer, energy)
     };
@@ -304,9 +304,9 @@ fn background_profile_matches_prescribed_humidity_and_temperature_inversion() {
             let z = (k as f64 + 0.5) * 125.;
             let t = 295. - lapse * z;
             let p = if lapse == 0. {
-                101325. * (-9.81 * z / (287.05 * t)).exp()
+                101325. * (-9.80665 * z / (287.05 * t)).exp()
             } else {
-                101325. * (t / 295.).powf(9.81 / (287.05 * lapse))
+                101325. * (t / 295.).powf(9.80665 / (287.05 * lapse))
             };
             let tc = t - 273.15;
             let es = 611.2 * (17.67 * tc / (tc + 243.5)).exp();
@@ -422,7 +422,7 @@ fn unstable_layer_mixes_vertical_smoke_while_an_inversion_prevents_it() {
             .collect();
         let mut sky = Atmosphere::new(cfg, cells).unwrap();
         sky.step(1.).unwrap();
-        let n_sq = 9.81 / 295. * (9.81 / 1004. - lapse);
+        let n_sq = 9.80665 / 295. * (9.80665 / 1004. - lapse);
         let diffusivity = cfg.mixing_length.powi(2) * (-4.0 * n_sq).max(0.).sqrt();
         let r = diffusivity / dz.powi(2);
         // Two stages with a no-flux bottom face and an initial unit jump.

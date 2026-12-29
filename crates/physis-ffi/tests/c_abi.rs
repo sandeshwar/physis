@@ -415,11 +415,11 @@ fn run_file_returns_the_cli_json() {
         "\"mass_drift_relative\": 0.0,",
         "\"energy_drift\": 0.0,",
         "\"energy_drift_relative\": 0.0,",
-        "\"sphere_mean_temperature\": 598.9964179535083,",
-        "\"water_mean_temperature\": 293.1517366517634,",
-        "\"max_velocity\": 0.0019750133915201174,",
-        "\"mean_upward_velocity_above_sphere\": 0.00015408439202782337,",
-        "\"max_divergence\": 1.7252231544404029e-15,",
+        "\"sphere_mean_temperature\": 598.9964179614548,",
+        "\"water_mean_temperature\": 293.15173665174956,",
+        "\"max_velocity\": 0.0019743470570060713,",
+        "\"mean_upward_velocity_above_sphere\": 0.00015403032286221945,",
+        "\"max_divergence\": 1.8388068845354155e-15,",
         "\"plume_cells\": 48,",
         "\"body_net_force\": [0.0, 0.0],",
         "\"body_traction\": null,",
@@ -568,15 +568,15 @@ fn python_demo_prints_drift_numbers() {
     assert!(stdout.contains("mass drift: 0.0"), "stdout: {stdout}");
     assert!(stdout.contains("energy drift: 0.0"), "stdout: {stdout}");
     assert!(
-        stdout.contains("sphere mean temperature: 598.9964179535083 K"),
+        stdout.contains("sphere mean temperature: 598.9964179614548 K"),
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("water mean temperature: 293.1517366517634 K"),
+        stdout.contains("water mean temperature: 293.15173665174956 K"),
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("max velocity: 0.0019750133915201174 m/s"),
+        stdout.contains("max velocity: 0.0019743470570060713 m/s"),
         "stdout: {stdout}"
     );
     assert!(stdout.contains("plume cells: 48"), "stdout: {stdout}");

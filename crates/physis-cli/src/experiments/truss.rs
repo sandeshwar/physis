@@ -30,7 +30,7 @@ pub(super) struct Options {
     #[arg(long,value_name="NODE,FX,FY,FZ,START,END",value_parser=components::<6>)]
     pulse: Vec<[f64; 6]>,
     /// Downward acceleration (m/s²)
-    #[arg(long, default_value_t = 9.81)]
+    #[arg(long, default_value_t = 9.80665)]
     gravity: f64,
     #[arg(long, default_value_t = 0.5)]
     duration: f64,

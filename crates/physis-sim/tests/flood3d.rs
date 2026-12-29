@@ -21,7 +21,7 @@ fn still_water_reproduces_hydrostatic_pressure_over_a_step() {
         "{report:?}"
     );
     for m in 0..8 {
-        let expected = 9810. * (1. - h * (m as f64 + 0.5));
+        let expected = 9806.65 * (1. - h * (m as f64 + 0.5));
         for j in 0..6 {
             for i in 0..8 {
                 let p = tank.pressure([i, j, m]).unwrap();
@@ -61,11 +61,11 @@ fn airborne_water_falls_under_gravity_and_keeps_horizontal_momentum() {
             t.step(0.1 / n as f64).unwrap();
         }
         for (p, q) in t.particles().iter().zip(&before) {
-            for (d, v) in [0.5, -0.2, -0.981].into_iter().enumerate() {
+            for (d, v) in [0.5, -0.2, -0.980665].into_iter().enumerate() {
                 assert!((p.velocity[d] - v).abs() < 1e-10);
             }
             assert!((p.position[0] - q.position[0] - 0.05).abs() < 1e-10);
-            *slot += (p.position[2] - q.position[2] + 0.04905).abs() / before.len() as f64;
+            *slot += (p.position[2] - q.position[2] + 0.04903325).abs() / before.len() as f64;
         }
     }
     assert!((err[0] / err[1] - 2.).abs() < 1e-8, "{err:?}");
@@ -155,7 +155,7 @@ fn nonhydrostatic_gate_pressure_converges_to_laplace_solution() {
                             / (lambda * lambda * lambda.cosh())
                     })
                     .sum();
-                error += (tank.pressure([i, 0, k]).unwrap() / 9810. - head).abs() * h * h / 0.75;
+                error += (tank.pressure([i, 0, k]).unwrap() / 9806.65 - head).abs() * h * h / 0.75;
             }
         }
         errors.push(error);
@@ -168,8 +168,8 @@ fn nonhydrostatic_gate_pressure_converges_to_laplace_solution() {
 #[test]
 fn exact_cfl_multiple_does_not_trigger_an_extra_damping_step() {
     // With h=g and a still lake the gravity CFL bound is exactly 0.35 s.
-    let mut tank = Tank::from_fn([1, 1, 2], 9.81, |[_, _, z]| {
-        if z < 9.81 {
+    let mut tank = Tank::from_fn([1, 1, 2], 9.80665, |[_, _, z]| {
+        if z < 9.80665 {
             Cell::Water([0.; 3])
         } else {
             Cell::Air
@@ -178,5 +178,5 @@ fn exact_cfl_multiple_does_not_trigger_an_extra_damping_step() {
     .unwrap();
     let report = tank.step(7.).unwrap();
     assert_eq!(report.substeps, 20);
-    assert!((tank.pressure([0; 3]).unwrap() - 500. * 9.81 * 9.81).abs() < 1e-8);
+    assert!((tank.pressure([0; 3]).unwrap() - 500. * 9.80665 * 9.80665).abs() < 1e-8);
 }

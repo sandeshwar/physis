@@ -741,6 +741,7 @@ dependencies = [
  "physis-mpm",
  "physis-physir",
  "physis-reaction",
+ "physis-runtime",
  "physis-scale",
  "physis-sim",
  "physis-surrogate",
@@ -778,6 +779,7 @@ dependencies = [
  "physis-mpm",
  "physis-physir",
  "physis-reaction",
+ "physis-runtime",
  "physis-syntax",
 ]
 
@@ -818,6 +820,18 @@ name = "physis-reaction"
 version = "0.2.1"
 dependencies = [
  "physis-space",
+]
+
+[[package]]
+name = "physis-runtime"
+version = "0.2.1"
+dependencies = [
+ "physis-core",
+ "physis-discir",
+ "physis-equations",
+ "physis-mpm",
+ "physis-reaction",
+ "physis-syntax",
 ]
 
 [[package]]

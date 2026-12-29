@@ -89,16 +89,16 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727533686214
+max CFL: 0.015210195539119353
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.0019750133915201174 m/s
-mean upward velocity above sphere: 0.00015408439202782337 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0007926734404617748 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011263889885700364 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max velocity: 0.0019743470570060713 m/s
+mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007924005598230926 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011259876702626363 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964179535083 K
-water mean temperature: 293.1517366517634 K
+sphere mean temperature: 598.9964179614548 K
+water mean temperature: 293.15173665174956 K
 ```
 
 The same coupled run with `--backend gpu` puts the thermal step on the Metal
@@ -115,10 +115,10 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727549739527
+max CFL: 0.015210195555141142
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179535209 K
-water mean temperature: 293.1517366517635 K
+sphere mean temperature: 598.9964179614605 K
+water mean temperature: 293.1517366517497 K
 ```
 
 The 80×80 example stays on the host prediction and projection, where the
@@ -172,7 +172,7 @@ water mean temperature: 293.15009736380546 K
 The 3D path is conduction only on the default 80×80×80 grid: momentum,
 buoyancy and advection are notes, and the body stays at its initial position.
 An explicit `--grid` runs the coupled 3D solve; at `--grid 32` (32,768 cells)
-the run takes 32 steps and reaches 599.5167872879864 K in the sphere and
+the run takes 32 steps and reaches 599.5167872880277 K in the sphere and
 293.15005434316697 K in the water with zero drift, and a body that declares
 `gravity`, `vel` or `omega` translates and rotates through the grid. With
 `--backend gpu` the 3D thermal

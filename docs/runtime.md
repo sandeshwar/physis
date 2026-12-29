@@ -1,0 +1,197 @@
+# Runtime: sessions, stepping and checkpoints
+
+The `physis-runtime` crate is the shared simulation lifecycle for Physis: it
+owns the clock, the step count, pending events and the random stream for a
+run, advances a solver one step at a time under a commit/rollback contract,
+and writes and restores checkpoints. It does not advance any physics itself.
+Advancing the state belongs to the solver, behind the `Stepper` trait; the
+runtime decides when a trial step becomes part of the accepted history and
+when it is discarded. This page documents that contract and the checkpoint
+format. The decision record is [ADR 0015](adr/0015-runtime-checkpoint.md);
+the [architecture guide](architecture.md) describes where the runtime sits
+in the pipeline, and the [scientific roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)
+records Phase 1, of which this crate is the first shared piece.
+
+## What the runtime owns
+
+A `Session<S>` wraps one solver state `S` and everything about the run that
+is not solver-specific:
+
+| Owned by the runtime | Meaning |
+| --- | --- |
+| Clock (`time`) | Simulation time of the last accepted step. Advanced by `dt` only when a step commits. |
+| Step count (`step`) | Number of accepted steps. A rejected trial does not increment it. |
+| Pending events | Events the caller schedules with `schedule()` and drains with `take_due_events()` once due. Stepping never touches the queue, so a rejected trial leaves it exactly as it was; checkpoints carry it across a restart. |
+| RNG stream (`SimpleRng`) | A xorshift64* generator with a single-`u64` serializable state. Snapshot before a trial step, restored on rollback and on checkpoint restore, so a restarted run draws the same sequence as the uninterrupted run from that point. |
+| Checkpoint / restore | Writing the accepted state out in the checkpoint format below, and rebuilding a session from it. |
+
+The solver state `S` itself stays with the caller. The runtime never
+inspects it; a solver exposes the `Stepper` operations below and, at
+checkpoint time, declares which named fields — each a `Vec<f64>` — carry
+its state (see below).
+
+## The step and rollback contract
+
+A solver participates through the `Stepper` trait, with three operations:
+
+- `solver_id` is the solver's stable identifier. It is recorded in
+  checkpoints and checked against the restoring stepper on restore, so a
+  checkpoint is never resumed by a different solver than produced it.
+- `stable_dt` reports the solver's stable step size for the current state.
+  It is an estimate the caller can use to choose `dt`; the runtime does not
+  enforce it.
+- `advance` performs one trial advancement of the state by `dt`, drawing
+  randomness from the session's `SimpleRng`. It succeeds or returns a
+  `StepError` (`Rejected` or `NonFiniteState`); enforcement of the stable
+  step belongs here, since `step` takes an explicit `dt`.
+
+`session.step(&stepper, dt)` then runs the contract:
+
+1. Clone the accepted state into a candidate and snapshot the RNG state.
+   The accepted state is never mutated in place; the pending-event queue is
+   not touched by stepping at all.
+2. Call `advance` on the candidate for one trial step of length `dt`.
+3. On success, commit: the candidate becomes the accepted state, and the
+   step count and clock advance by one step and `dt` respectively.
+4. On error, roll back: drop the candidate, restore the RNG snapshot
+   (even if the trial consumed random numbers before failing), and return
+   the error. Accepted state, step count, time and pending events are
+   exactly as they were before the call.
+
+A rejected step therefore leaves the previous accepted state usable: the
+caller can retry the same step, typically with a smaller `dt`, without
+restarting the run, observing the same RNG stream as if the failed attempt
+had never happened. That is the Phase 1 acceptance property — a rejected
+step leaves the previous accepted state usable
+([roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
+
+## Checkpoints
+
+A `Checkpoint` records one accepted state:
+
+| Field | Contents |
+| --- | --- |
+| `format_version` | Checkpoint format version. The current value is `FORMAT_VERSION = 1`. |
+| `solver_id` | Identifier of the solver that produced the checkpoint. |
+| `step` | Accepted step count at the checkpoint. |
+| `time` | Simulation time at the checkpoint. |
+| `fields` | Named fields declared by the solver as its checkpointed state, each a `Vec<f64>`. |
+| `rng_state` | Serialized `SimpleRng` state at the checkpoint. |
+| `pending_events` | Events pending at the checkpoint, carried into the restored session. |
+
+Checkpoints encode to and decode from JSON deterministically: the same
+checkpoint value always encodes to the same JSON text, so a checkpoint file
+can be diffed and inspected like any other report. The encoding is
+hand-written for this fixed schema (the workspace has no JSON library
+dependency; see ADR 0015). A checkpoint at step 42 looks like:
+
+```json
+{
+  "format_version": 1,
+  "solver_id": "example-solver",
+  "step": 42,
+  "time": 0.42,
+  "fields": [["mean_value", [301.15]], ["total_mass", [2.5]]],
+  "rng_state": 88172645463325252,
+  "pending_events": []
+}
+```
+
+Only the declared `fields` cross a restart. Whatever else a solver keeps
+internally (arrays, caches, auxiliary objects) is its own responsibility to
+reduce to named fields at checkpoint time and rebuild from them at restore
+time.
+
+## Compatibility rules
+
+Restart compatibility is checked explicitly, and incompatible restarts are
+rejected rather than repaired:
+
+- A checkpoint whose `format_version` is not the supported `FORMAT_VERSION`
+  (currently 1) is rejected with `UnsupportedVersion`. There is no silent
+  migration to a newer format.
+- A checkpoint whose `solver_id` does not match the restoring stepper's
+  `solver_id()` is rejected with `SolverMismatch` — checked before the
+  rebuild step is called — even if its field names happen to coincide.
+  A checkpoint written by one solver does not restart another.
+- Restore rebuilds the solver state through a caller-supplied rebuild step
+  that maps the named `fields` back onto a fresh `S`. The runtime then sets
+  the clock, step count, RNG state and pending events from the checkpoint.
+  If the rebuild cannot reconstruct the state from the declared fields, the
+  restore fails instead of starting from a partially invented state.
+
+Within those rules, an interrupted run and an uninterrupted run agree from
+the checkpoint onward: same step count, same clock, same pending events,
+same RNG sequence — provided the named fields genuinely reconstruct the
+solver state, which is the solver's side of the contract.
+
+## Usage sketch
+
+The solver type below is illustrative; the session calls are the runtime API.
+`Session<S>` requires `S: Clone`, because stepping advances a clone of the
+accepted state and commits it only on success:
+
+```rust
+use physis_runtime::Session;
+
+let stepper = ExampleStepper::new();
+let mut session = Session::new(ExampleState::initial(), 42);
+
+// Advance under the commit/rollback contract. A failed step returns the
+// stepper's error and leaves the accepted state, RNG and clock untouched,
+// so the caller can retry — typically with a smaller dt from stable_dt.
+let dt = 0.01;
+session.step(&stepper, dt)?;
+
+// Checkpoint the accepted state: identity, clock/step, RNG, pending
+// events, and the named fields the solver declares as its state.
+let fields = vec![("mean_value".to_owned(), vec![session.state().mean_value()])];
+let cp = session.checkpoint("example-solver", fields);
+// Persist cp as deterministic JSON here.
+
+// Restore into a fresh session of the same solver. The rebuild closure
+// maps the checkpointed fields back onto the solver state; the runtime
+// restores clock, step count, RNG state and pending events. A version or
+// solver mismatch is rejected explicitly (UnsupportedVersion /
+// SolverMismatch) before rebuild is called. The closure receives the
+// &Checkpoint and returns the rebuilt state (or a CheckpointError).
+let rebuild = |cp| ExampleState::from_fields(cp);
+let mut session = Session::restore(&stepper, &cp, rebuild)?;
+session.step(&stepper, dt)?;
+```
+
+## Scope: what this does not change yet
+
+This crate is deliberately only the shared lifecycle. Three limitations are
+part of the current design, not oversights:
+
+- **The FFI still includes one CLI module by path.** Wave 2 extraction moved
+  `lower` and `constitutive` into `physis-runtime`, which both the CLI and
+  `physis-ffi` depend on, so the FFI no longer `#[path]`-includes the
+  lowering. `physis-ffi` still compiles the CLI's `simulate.rs` via
+  `#[path = "..."]` (transitional, so the embedded report stays identical to
+  the CLI report; see the Relationship-to-CLI section in
+  `crates/physis-ffi/src/lib.rs`). Removing that last by-path include is the
+  remaining Phase 1 migration
+  ([roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime)).
+- **CLI checkpoint-out/resume have landed; the Session still does not drive
+  the CLI loop.** `physis run --checkpoint-out <path>` writes a v1 checkpoint
+  after a successful run (equation programs only; other run kinds are
+  rejected), `physis resume <path>` validates and reports a checkpoint, and
+  Python `checkpoint_info(path)` inspects the same format (stdlib `json`,
+  no FFI call). Honest bounds: `resume` does **not** continue a simulation —
+  solver continuation uses the library `Session`/`Checkpoint` API — and the
+  `Session` stepper does not yet drive the CLI `run` loop; `--checkpoint-out`
+  is written from the completed equation run's outcome.
+- **No portable cross-solver state.** A checkpoint carries the clock, step
+  count, pending events, RNG state and the solver's declared named fields
+  (each a `Vec<f64>`) — nothing else. There is no claim that one solver's checkpoint can
+  restart a different solver, a different discretization, or a future
+  format version.
+
+## See also
+
+- [Architecture](architecture.md) — the full pipeline and crate table.
+- [ADR 0015: shared runtime crate and checkpoint format](adr/0015-runtime-checkpoint.md).
+- [Scientific roadmap](scientific-roadmap.md#phase-1--unified-simulation-runtime) — Phase 1 acceptance for the unified runtime.
+- [Reproducibility](reproducibility.md) — deterministic builds and runs from a clean checkout.

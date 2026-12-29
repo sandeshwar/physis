@@ -2258,11 +2258,11 @@ fn the_3d_coupled_run_raises_a_plume_and_conserves_energy() {
     let two_d = stdout(&reference);
     assert_eq!(number_after(&two_d, "steps:"), 51.0, "\n{two_d}");
     assert!(
-        (value_after(&two_d, "max velocity:") - 0.0019750133915201347).abs() < 1e-15,
+        (value_after(&two_d, "max velocity:") - 0.0019743470570060713).abs() < 1e-15,
         "2D max velocity moved:\n{two_d}"
     );
     assert!(
-        (value_after(&two_d, "mean upward velocity above sphere:") - 0.00015408439202784852).abs()
+        (value_after(&two_d, "mean upward velocity above sphere:") - 0.00015403032286221945).abs()
             < 1e-15,
         "2D plume mean moved:\n{two_d}"
     );
@@ -2616,11 +2616,11 @@ fn the_2d_examples_keep_their_reference_numbers() {
     assert_eq!(grid_dimensions(&report), [80, 80], "\n{report}");
     assert_eq!(number_after(&report, "steps:"), 51.0, "\n{report}");
     assert!(
-        (value_after(&report, "sphere mean temperature:") - 598.9964179535083).abs() < 1e-9,
+        (value_after(&report, "sphere mean temperature:") - 598.9964179614548).abs() < 1e-9,
         "\n{report}"
     );
     assert!(
-        (value_after(&report, "water mean temperature:") - 293.1517366517634).abs() < 1e-9,
+        (value_after(&report, "water mean temperature:") - 293.15173665174956).abs() < 1e-9,
         "\n{report}"
     );
 

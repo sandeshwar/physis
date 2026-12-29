@@ -1,0 +1,197 @@
+{
+  "slice": "equations",
+  "revision": "d48b05e",
+  "entries": [
+    {
+      "id": "EQ-01",
+      "area": "Equation compiler",
+      "evidence_level": "E2",
+      "level_scope": "smooth-mode convergence (accuracy, optional stencil, two-level 8->16 refinement), analytic mean plus conservation (compiler), exact gyro/oscillator and shared-rate solutions (vector_laws, mass_matrix), and masked conservation (region)",
+      "formulation_doc": "docs/equations.md",
+      "tests": [
+        "crates/physis-equations/tests/vector_laws.rs",
+        "crates/physis-equations/tests/mass_matrix.rs",
+        "crates/physis-equations/tests/region.rs",
+        "crates/physis-equations/tests/accuracy.rs",
+        "crates/physis-equations/tests/compiler.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test accuracy && cargo test --locked -p physis-equations --test compiler",
+      "limitations": "First-order-in-time evolution laws on Cartesian 2D/3D grids; periodic or no-flux boundaries only. Masked and mesh-imported regions are staircase whole cells sampled at centres (no fractional cell volumes, subcell geometry, or moving boundaries); variable mass matrices, general algebraic constraints and implicit advection are outside the compiler.",
+      "owner": "A - Programming language and mathematical compiler",
+      "next_work": "Fractional-volume/moving-region geometry, additional boundary conditions, and implicit advection."
+    },
+    {
+      "id": "EQ-02",
+      "area": "Time integration",
+      "evidence_level": "E2",
+      "level_scope": "discrete-mode match and first-order temporal convergence (imex, two dt levels); temporal refinement to the Neumann mode (global_newton, two step counts) plus discrete cross-diffusion solution",
+      "formulation_doc": "docs/equations.md",
+      "tests": [
+        "crates/physis-equations/tests/imex.rs",
+        "crates/physis-equations/tests/global_newton.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test imex && cargo test --locked -p physis-equations --test global_newton",
+      "limitations": "IMEX treats reactions, transport and cross-diffusion explicitly; global Newton couples reactions and diffusion implicitly but advection is explicit SSP-RK2 and CFL-limited. All implicit integrators require the second-order diffusion stencil (limited fourth order is rejected).",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Implicit advection (and implicit reactions/cross-diffusion for IMEX); three-level temporal-refinement studies."
+    },
+    {
+      "id": "EQ-03",
+      "area": "Solid heat transfer",
+      "evidence_level": "E2",
+      "level_scope": "cosine convergence and affine exactness (tetra); volume and mean preserved on refinement (solid CLI)",
+      "formulation_doc": "docs/solid.md",
+      "tests": [
+        "crates/physis-equations/tests/tetra.rs",
+        "crates/physis-cli/tests/solid.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test tetra && cargo test --locked -p physis-cli --test solid",
+      "limitations": "Single scalar field with constant (uniform) diffusivity, optional constant forcing and insulated boundaries, on conforming linear tetrahedra (or a single star-shaped OBJ/STL fan). Thin elements force small steps and obtuse elements can overshoot; mesh intersections between unrelated elements are not fully detected.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Variable material properties, non-insulated boundary loads, and mesh-quality-aware stepping."
+    },
+    {
+      "id": "EQ-04",
+      "area": "Grid exchange",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded) for overlap: analytic exponential exchange rates and energy conservation asserted to ~2e-10 relative (uniform fields, partial cell, hot/cold patch, stiff and zero-conductance limits) across nonmatching 2D/3D grid pairings; no grid-convergence order claimed for non-uniform fields. coupling3d particle transfer asserted against Stokes/Schiller-Naumann terminal velocity within 10% (measured 0.15%) with momentum-ledger closure <1e-10.",
+      "formulation_doc": "docs/grid-exchange.md",
+      "tests": [
+        "crates/physis-equations/tests/overlap.rs",
+        "crates/physis-mpm/tests/coupling3d.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test overlap && cargo test --locked -p physis-mpm --test coupling3d",
+      "limitations": "Overlap requires same-dimension axis-aligned boxes with positive shared area/volume, a temp field on each side, and constant capacities/conductance; a partially covered cell still uses its whole heat capacity and touching faces alone transfer nothing. Non-uniform-field accuracy under refinement is not asserted. The coupling3d MPM-fluid transfer is formulated in docs/architecture.md, not in grid-exchange.md.",
+      "owner": "D - Runtime and multiphysics coupling",
+      "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a general interaction graph with rollback for coupled exchanges."
+    },
+    {
+      "id": "EQ-05",
+      "area": "Continuum flow and heat",
+      "evidence_level": "E3",
+      "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.0910/St 0.2730 vs published 3.22/0.30); the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
+      "formulation_doc": "docs/architecture.md",
+      "tests": [
+        "crates/physis-discir/tests/flow_cavity.rs",
+        "crates/physis-discir/tests/cylinder_drag.rs",
+        "crates/physis-discir/tests/heat3d_mode.rs",
+        "crates/physis-discir/tests/natural_convection_cavity.rs",
+        "crates/physis-discir/tests/mms_coupled.rs",
+        "crates/physis-discir/tests/inflow_outflow_channel.rs",
+        "crates/physis-discir/tests/rayleigh_benard_finite_amplitude.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --test flow_cavity && cargo test --locked -p physis-discir --test cylinder_drag && cargo test --locked -p physis-discir --test heat3d_mode && cargo test --locked -p physis-discir --test natural_convection_cavity && cargo test --locked -p physis-discir --test mms_coupled && cargo test --locked -p physis-discir --test inflow_outflow_channel && cargo test --locked -p physis-discir --test rayleigh_benard_finite_amplitude",
+      "limitations": "Benchmarks cover laminar regimes on the stated grids only: Ghia at Re=100 (32x32), cylinder at 6 cells/D with a Brinkman-smeared boundary (refined check ignored by default), de Vahl Davis at Ra<=1e4, and Rayleigh-Benard rolls at solver Pr=1 against Pr=0.71/7 references. MMS evidence is for smooth periodic manufactured fields; the Poiseuille check uses a single grid per configuration.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Matched-Pr Rayleigh-Benard reruns (Pr=0.71, and Pr=7 at Ra=3000), routine running of the refined cylinder check, and turbulent/high-Re benchmarks."
+    },
+    {
+      "id": "EQ-06",
+      "area": "DAE integration",
+      "evidence_level": "E2",
+      "level_scope": "analytic exponential-decay endpoint (y within 1e-6, z within 1e-10) and nonlinear reciprocal system y=1/(1+t) with constraint residual <1e-10 at stored steps; inconsistent z0 projection (dae)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-equations/src/dae.rs"],
+      "reproduce": "cargo test --locked -p physis-equations --lib dae",
+      "limitations": "Library-level API in physis-equations, not .phys language syntax or DAE classification in the compiler. Semi-explicit index-1 only; dense finite-difference Jacobian in z; explicit RK4 in y on a fixed uniform step (stiff differential modes bound dt); inconsistent z0 is projected rather than diagnosed.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": ".phys DAE classification with consistent-initialisation reporting, sparse Jacobians, adaptive/implicit time stepping for stiff differential modes."
+    },
+    {
+      "id": "EQ-07",
+      "area": "Tensor elasticity",
+      "evidence_level": "E2",
+      "level_scope": "transverse shear standing-mode period errors 2.61% (nx=16), 0.64% (nx=32), 0.16% (nx=64) vs analytic L/c_s=1; rigid-translation null response <1e-14; momentum drift 2.1e-17 over 200 steps (tensor)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-equations/src/tensor.rs"],
+      "reproduce": "cargo test --locked -p physis-equations --lib tensor -- --nocapture",
+      "limitations": "Library-level API in physis-equations, not .phys tensor-law syntax or compiler classification. 2D periodic uniform Cartesian grid, small-strain isotropic linear elasticity only; central-gradient/central-divergence wide (2dx) stencil with measured dispersion; no boundaries, anisotropy, finite deformation, plasticity or fracture.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": ".phys tensor-law classification, boundary conditions and anisotropy, compact-stencil or FEM elasticity cross-check."
+    },
+    {
+      "id": "EQ-08",
+      "area": "Weak-form finite elements",
+      "evidence_level": "E2",
+      "level_scope": "manufactured-solution L2 errors n=4/n=6/n=8 = 1.87e-2/8.19e-3/4.58e-3 (ratio err4/err8=4.09 over one h halving, order ~2.0) and variable-conductivity case 1.87e-2 -> 4.56e-3 (fem)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-equations/src/fem.rs"],
+      "reproduce": "cargo test --locked -p physis-equations --lib fem -- --nocapture",
+      "limitations": "Library-level API in physis-equations, not a .phys weak-form syntax or general variational compiler. Scalar P1 Poisson only: Dirichlet elimination only, centroid-sampled conductivity, lumped nodal source quadrature, structured unit-cube generator (arbitrary conforming TetMesh accepted); no Neumann/mixed conditions, higher order, time-dependent or nonlinear problems.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "General weak forms beyond Poisson P1 (mixed conditions, vector/time-dependent problems), higher-order elements, unstructured-mesh convergence studies."
+    },
+    {
+      "id": "EQ-09",
+      "area": "Eigenproblems and optimisation",
+      "evidence_level": "E2",
+      "level_scope": "known 2x2/diagonal spectra, SPD reconstruction and orthonormality residuals <1e-11, 1D Laplacian modes vs analytic 2-2cos(pi/6) (eigen); analytic quadratic gradient within 1e-7, BFGS quadratic minimiser within 1e-6 (f<1e-12) and Rosenbrock f<1e-8 (optimize)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-equations/src/eigen.rs", "crates/physis-equations/src/optimize.rs"],
+      "reproduce": "cargo test --locked -p physis-equations --lib eigen && cargo test --locked -p physis-equations --lib optimize",
+      "limitations": "Library-level APIs in physis-equations, not .phys syntax. Dense symmetric eigenproblems only (Vec<Vec<f64>>, small matrices; no generalised/non-symmetric/sparse/partial eigensolvers). BFGS unconstrained and smooth-only with central finite-difference gradients (no AD/analytic-gradient path, constraints, or Wolfe search); Rosenbrock/quadratic minima are textbook analytic cases only.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Sparse and generalised eigensolvers, analytic/AD gradients, constrained optimisation, and non-textbook verification problems."
+    },
+    {
+      "id": "EQ-10",
+      "area": "Stochastic integrators",
+      "evidence_level": "E1",
+      "level_scope": "seeded path reproducibility is exact; pure-diffusion summed variance 2.917 vs exact 3 at t=1, OU long-path variance 0.195 vs stationary 0.2133, GBM means within asserted 15% band of exp(0.5) (measured ~9% low, 400 seeded paths) (stochastic)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-equations/src/stochastic.rs"],
+      "reproduce": "cargo test --locked -p physis-equations --lib stochastic -- --nocapture",
+      "limitations": "Library-level API in physis-equations using physis-core SimpleRng, not .phys stochastic-law syntax. E1: moment checks are Monte-Carlo bands on seeded paths, with no strong/weak convergence-order study claimed. Milstein requires diagonal diffusion and caller-supplied dg; Euler-Maruyama allows full diffusion.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Strong/weak order refinement studies with MC error bars, full-diffusion Milstein, and .phys stochastic-law classification."
+    },
+    {
+      "id": "EQ-11",
+      "area": "Advanced time integration",
+      "evidence_level": "E2",
+      "level_scope": "BDF2 decay error ratios in (3,5) per dt halving (order ~2.0) and stiff manufactured error <1e-3 at t=2; velocity-Verlet position error <0.02 at t=10 with energy error below explicit Euler; RK45 decay <1e-7 and oscillator <1e-4 at t=20 (integrators)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-discir/src/integrators.rs"],
+      "reproduce": "cargo test --locked -p physis-discir --lib integrators",
+      "limitations": "Library-level API in physis-discir over dense Vec<f64> closures, not .phys solver syntax. BDF2 implicit solves use dense finite-difference Jacobians at fixed step (no adaptivity/order switching); velocity Verlet requires separable conservative forces; RK45 returns only the final state (no dense output). Evidence is the named decay/oscillator/stiff cases only.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Adaptive BDF/RK step control studies, sparse or analytic Jacobians for larger systems, dense output for RK45."
+    },
+    {
+      "id": "EQ-12",
+      "area": "Lattice Boltzmann",
+      "evidence_level": "E2",
+      "level_scope": "Poiseuille centreline velocity 0.045250 vs analytic 0.045375 (-0.3%, H=11); equilibrium moments match rho/momentum to 1e-13; mass drift <1e-10 over 500 forced steps (lbm)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-discir/src/lbm.rs"],
+      "reproduce": "cargo test --locked -p physis-discir --lib lbm -- --nocapture",
+      "limitations": "Library-level API in physis-discir, not .phys discretisation syntax. 2D D2Q9 BGK in lattice units (low Mach) on rectangular channel/periodic lattices only; Guo-lite velocity-shift forcing is not second-order accurate at large force (module doc); no free-surface, multiphase or thermal LBM; single-grid Poiseuille check, no refinement study.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Full Guo forcing, grid-refinement Poiseuille study, non-rectangular boundaries and thermal/multiphase extensions."
+    },
+    {
+      "id": "EQ-13",
+      "area": "Smoothed particle hydrodynamics",
+      "evidence_level": "E1",
+      "level_scope": "cubic-spline kernel Simpson normalisation 1.000000000000; interior uniform-lattice density ratio 1.000862 vs m/h^2 (+0.09%); pairwise heat drift 1.2e-16 relative and relaxation to uniform mean (sph)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-discir/src/sph.rs"],
+      "reproduce": "cargo test --locked -p physis-discir --lib sph -- --nocapture",
+      "limitations": "Library-level kernel slice in physis-discir, not .phys SPH syntax and not SPH hydrodynamics as a whole: particles are fixed (no advection, momentum/pressure forces, neighbour search, or free surface); O(n^2) summation; heat diffusion folds the standard factorisation into an effective kappa; explicit-step stability is the caller's obligation. E1 because no hydrodynamic PDE solution is verified.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Moving-particle SPH with momentum/pressure and a verified hydrodynamic reference problem, neighbour search, refinement/convergence study."
+    },
+    {
+      "id": "EQ-14",
+      "area": "Sparse linear algebra and conditioning",
+      "evidence_level": "E2",
+      "level_scope": "CSR matvec matches dense definition to 1e-12 (fixed-seed rectangular), dense round-trip/identity/storage rejection asserted, Gershgorin enclosure exactly [1,3] for [[2,1],[1,2]], PCG Jacobi Poisson recovery max error <1e-9, SSOR 21 vs Jacobi/identity 58 iterations at tol 1e-10 on poisson2d(16) (sparse)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": ["crates/physis-discir/src/sparse.rs"],
+      "reproduce": "cargo test --locked -p physis-discir --lib sparse -- --nocapture",
+      "limitations": "Library-level API in physis-discir, not .phys syntax. PCG requires SPD matrices (caller obligation); Gershgorin enclosures are spectral bounds, not condition-number estimates, and diagonal dominance is the documented weak sense. No direct solver, GMRES, or algebraic multigrid in this module (discir multigrid pressure path is separate); dense helpers suit modest sizes.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Condition-number estimation, GMRES/direct solvers, algebraic multigrid beyond the geometric multigrid pressure path, larger-scale sparse verification."
+    }
+  ]
+}

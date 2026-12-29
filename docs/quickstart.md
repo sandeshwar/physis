@@ -88,8 +88,8 @@ and ends with:
 ```text
 mass drift: 0.0 (relative 0.0)
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179535209 K
-water mean temperature: 293.1517366517635 K
+sphere mean temperature: 598.9964179614605 K
+water mean temperature: 293.1517366517497 K
 ```
 
 Advisory `note:` lines go to stderr and `elapsed:` varies per run. Without a
@@ -258,7 +258,7 @@ note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
 note: mass: the flow transports no mass through the closed tank; the material mass total is constant
 note: law `FluidMomentum`: incompressible momentum with buoyancy, Brinkman no-slip on `Sphere` and a pressure projection is integrated on the staggered grid
-note: buoyancy: Boussinesq -beta (T - T_ref) g with beta 2.1e-4 1/K, T_ref 293.15 K, g [0.0, -9.81] m/s² (the declared `g` carries no unit; standard gravity is used)
+note: buoyancy: Boussinesq -beta (T - T_ref) g with beta 2.1e-4 1/K, T_ref 293.15 K, g [0.0, -9.80665] m/s² (the declared `g` carries no unit; standard gravity is used)
 note: immersed no-slip: Brinkman penalty time 1e-4 s on the faces touching the body
 note: operator split per step: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection–diffusion with the projected velocity
 note: grid: the coupled flow path resolves the body with 4 cells across its diameter (80x80 cells); `--grid` overrides it
@@ -267,14 +267,14 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727533686214
+max CFL: 0.015210195539119353
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.0019750133915201174 m/s
-mean upward velocity above sphere: 0.00015408439202782337 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0007926734404617748 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011263889885700364 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max velocity: 0.0019743470570060713 m/s
+mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007924005598230926 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011259876702626363 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
 pressure CG iterations per step: mean 133.1764705882353, max 146
-max |div v| after projection: 1.7252231544404029e-15 1/s
+max |div v| after projection: 1.8388068845354155e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
@@ -287,8 +287,8 @@ momentum residual: 0.0 (worst, body + fluid, relative, per step)
 angular momentum residual: 0.0 (worst, body + fluid, relative, per step)
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 598.9964179535083 K
-water mean temperature: 293.1517366517634 K
+sphere mean temperature: 598.9964179614548 K
+water mean temperature: 293.15173665174956 K
 elapsed: 8.860675417 s
 ```
 
@@ -308,10 +308,10 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015207727549739527
+max CFL: 0.015210195555141142
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179535209 K
-water mean temperature: 293.1517366517635 K
+sphere mean temperature: 598.9964179614605 K
+water mean temperature: 293.1517366517497 K
 ```
 
 ### How to read the report
@@ -497,7 +497,7 @@ exact conditions and report fields.)
 The default 80×80×80 grid is above the coupled solver's 64,000-cell budget, so
 the module takes the conduction-only path. An explicit `--grid` selects the
 coupled 3D solve; at `--grid 32` (32,768 cells, the device threshold) the run
-takes 32 steps and reaches 599.5167872879864 K in the sphere and
+takes 32 steps and reaches 599.5167872880277 K in the sphere and
 293.15005434316697 K in the water with zero drift. The body is held because it
 declares no `gravity`, `vel` or `omega`; a body that declares any of them, or a
 constant couple `traction`, translates and rotates through the grid. A uniform
@@ -511,13 +511,13 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.002104305043878675
+max CFL: 0.0021046618958629375
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
 mass drift: 0.0 (relative 0.0)
 energy drift: 0.0 (relative 0.0)
-sphere mean temperature: 599.5167872879864 K
+sphere mean temperature: 599.5167872880277 K
 water mean temperature: 293.15005434316697 K
 ```
 
@@ -534,7 +534,7 @@ backend: gpu (metal)
 steps: 32
 simulated seconds: 5.0
 energy drift: 3.814697265625e-6 (relative 3.895032077081651e-16)
-sphere mean temperature: 599.5167872879917 K
+sphere mean temperature: 599.5167872880302 K
 water mean temperature: 293.1500543431671 K
 ```
 

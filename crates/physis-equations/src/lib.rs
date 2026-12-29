@@ -20,10 +20,16 @@
 mod algebra;
 mod compile;
 pub mod coupling;
+pub mod dae;
 mod display;
+pub mod eigen;
 mod expr;
+pub mod fem;
 mod normalize;
+pub mod optimize;
 mod runtime;
+pub mod stochastic;
+pub mod tensor;
 mod uniform;
 pub use uniform::{UniformComponent, UniformDiffusion, UniformSystem};
 

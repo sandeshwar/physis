@@ -87,10 +87,11 @@ const FLOW_3D_CELL_BUDGET: usize = 64_000;
 
 /// The source spells buoyancy through the free symbol `g`, which carries no
 /// unit; the reference solver pins it to standard gravity.
-const STANDARD_GRAVITY: [f64; 2] = [0.0, -9.81];
+/// Defined standard gravity: 9.80665 m/s^2 exact by definition.
+const STANDARD_GRAVITY: [f64; 2] = [0.0, -9.80665];
 
 /// Standard gravity for the 3D coupled path, pointing down the `y` axis.
-const STANDARD_GRAVITY_3D: [f64; 3] = [0.0, -9.81, 0.0];
+const STANDARD_GRAVITY_3D: [f64; 3] = [0.0, -9.80665, 0.0];
 
 /// Brinkman penalty time for the immersed no-slip body, in seconds.
 const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
@@ -104,7 +105,7 @@ const UNTRACKED_REACTANT_CONCENTRATION: f64 = 1.0;
 
 /// Avogadro's number, the conversion from moles to the integer molecule counts
 /// the 3D spatial compartment solver keeps.
-pub(crate) const AVOGADRO: f64 = 6.022_140_76e23;
+pub const AVOGADRO: f64 = 6.022_140_76e23;
 
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6417,5 +6418,12 @@ mod tests {
             notes.contains("matches the Boussinesq buoyancy"),
             "the linear density relation must match the buoyancy the flow integrates:\n{notes}"
         );
+    }
+
+    #[test]
+    fn standard_gravity_is_the_defined_value() {
+        // CONST-01: defined standard gravity, exact by definition.
+        assert_eq!(super::STANDARD_GRAVITY, [0.0, -9.80665]);
+        assert_eq!(super::STANDARD_GRAVITY_3D, [0.0, -9.80665, 0.0]);
     }
 }

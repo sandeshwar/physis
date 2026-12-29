@@ -133,7 +133,7 @@ pub(super) struct ContactOptions {
     #[arg(long, allow_negative_numbers = true)]
     floor: Option<f64>,
     /// Downward acceleration in m/s²
-    #[arg(long, default_value_t = 9.81)]
+    #[arg(long, default_value_t = 9.80665)]
     gravity: f64,
     /// Normal speed fraction retained on impact
     #[arg(long, default_value_t = 0.8)]
@@ -434,7 +434,7 @@ pub(super) struct SplashOptions {
     #[arg(long,default_value_t=48,value_parser=clap::value_parser!(u32).range(1..=10000))]
     frames: u32,
     /// Downward acceleration in m/s²
-    #[arg(long, default_value_t = 9.81)]
+    #[arg(long, default_value_t = 9.80665)]
     gravity: f64,
     /// Kinematic viscosity in m²/s
     #[arg(long, default_value_t = 1e-6)]

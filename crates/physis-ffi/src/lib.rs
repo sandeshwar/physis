@@ -17,14 +17,16 @@
 //!
 //! # Relationship to the CLI
 //!
-//! The reference toolchain's lowering and simulation live in the `physis-cli`
-//! binary crate. To guarantee that [`physis_run_file`] emits exactly the JSON
-//! of `physis run --json` — not a second, drifting implementation — this crate
-//! compiles those two modules from their existing sources. They are not
-//! modified by this crate.
+//! The reference toolchain's lowering (`constitutive` and `lower`) now lives
+//! in the shared `physis-runtime` crate, which this crate and the `physis-cli`
+//! binary both depend on. Simulation still lives in the `physis-cli` binary
+//! crate; to guarantee that [`physis_run_file`] emits exactly the JSON of
+//! `physis run --json` — not a second, drifting implementation — this crate
+//! compiles that one module from its existing source by path (a transitional
+//! arrangement). It is not modified by this crate.
 //!
-//! Cargo tracks those `#[path]` sources in this crate's dep-info, so a change
-//! to `lower.rs` or `simulate.rs` rebuilds the library. The static and shared
+//! Cargo tracks that `#[path]` source in this crate's dep-info, so a change
+//! to `simulate.rs` rebuilds the library. The static and shared
 //! libraries are separate artifacts from the `rlib` that `cargo test` links,
 //! though: a host that loads one built from an older revision keeps running
 //! that revision's physics. The C and Python tests therefore rebuild the
@@ -37,12 +39,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// Reusing the CLI's modules verbatim keeps the host report identical to the
-// command-line report without touching the `physis-cli` crate.
-#[path = "../../physis-cli/src/constitutive.rs"]
-mod constitutive;
-#[path = "../../physis-cli/src/lower.rs"]
-mod lower;
+// Lowering now comes from the shared `physis-runtime` crate. Re-exporting it
+// at this crate root keeps `crate::lower` resolving for the by-path
+// `simulate` module below, which uses `crate::lower` paths.
+pub use physis_runtime::lower;
 // The CLI's human-readable `Report` renderer is unreachable from the JSON-only
 // host path.
 #[allow(dead_code)]

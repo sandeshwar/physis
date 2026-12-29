@@ -2,8 +2,11 @@
 
 import ctypes
 import io
+import json
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import physis
@@ -63,3 +66,57 @@ class HostTests(unittest.TestCase):
         self.assertIn("max velocity: 0.5 m/s", output.getvalue())
         self.assertIn("pressure iterations mean/max: 6.0 / 6", output.getvalue())
         self.assertNotIn("plume cells", output.getvalue())
+
+
+class CheckpointInfoTests(unittest.TestCase):
+    def _write_checkpoint(self, text):
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".json", delete=False
+        )
+        with handle:
+            handle.write(text)
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
+        return handle.name
+
+    def test_valid_checkpoint_reports_lengths_and_counts(self):
+        path = self._write_checkpoint(json.dumps({
+            "format_version": 1,
+            "solver_id": "physis-equations",
+            "step": 3,
+            "time": 0.003,
+            "fields": [["values", [1.0, 2.0]], ["displacement", [3.0]]],
+            "rng_state": 0,
+            "pending_events": [{"time": 1.0, "kind": "tick"}],
+        }))
+        self.assertEqual(physis.checkpoint_info(path), {
+            "format_version": 1,
+            "solver_id": "physis-equations",
+            "step": 3,
+            "time": 0.003,
+            "rng_state": 0,
+            "fields": {"values": 2, "displacement": 1},
+            "pending_events": 1,
+        })
+
+    def test_garbage_raises_value_error(self):
+        path = self._write_checkpoint("this is not a checkpoint")
+        with self.assertRaises(ValueError):
+            physis.checkpoint_info(path)
+
+    def test_unsupported_version_raises_value_error(self):
+        path = self._write_checkpoint(json.dumps({
+            "format_version": 99,
+            "solver_id": "physis-equations",
+            "step": 0,
+            "time": 0.0,
+            "fields": [],
+            "rng_state": 0,
+            "pending_events": [],
+        }))
+        with self.assertRaisesRegex(ValueError, "unsupported checkpoint format version 99"):
+            physis.checkpoint_info(path)
+
+    def test_missing_key_raises_value_error(self):
+        path = self._write_checkpoint(json.dumps({"format_version": 1}))
+        with self.assertRaisesRegex(ValueError, "missing key"):
+            physis.checkpoint_info(path)

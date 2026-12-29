@@ -15,7 +15,7 @@ fn pressure_integrates_every_segment_and_inversion() {
     for (k, integral) in intervals.into_iter().enumerate() {
         let temperature = [290., 295., 300., 300.][k];
         let humidity = [0.6, 0.8, 0.775, 0.525][k];
-        let pressure = 101325. * (-9.81 / 287.05 * integral).exp();
+        let pressure = 101325. * (-9.80665 / 287.05 * integral).exp();
         assert!((a.hydrostatic_pressures()[k] - pressure).abs() < 1e-8);
         let tc: f64 = temperature - 273.15;
         let e = 611.2 * (17.67 * tc / (tc + 243.5)).exp();

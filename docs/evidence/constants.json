@@ -1,0 +1,126 @@
+{
+  "slice": "constants",
+  "revision": "d48b05e",
+  "constants": [
+    {
+      "id": "CONST-01",
+      "name": "standard gravity approximation",
+      "symbol": "g",
+      "value": 9.80665,
+      "unit": "m/s^2",
+      "uncertainty": "exact by definition: defined standard gravity is 9.80665 m/s^2 exact; code now uses 9.80665 at all 10 production sites - prior 9.81 deviated +0.034%, deviation removed 2026-12-29",
+      "source": "SI defining constant for standard gravity (9.80665 m/s^2 exact); code sites use the defined 9.80665 value - see code_locations",
+      "code_locations": [
+        "crates/physis-runtime/src/lower.rs:91",
+        "crates/physis-runtime/src/lower.rs:94",
+        "crates/physis-cli/src/experiments/truss.rs:33",
+        "crates/physis-cli/src/experiments/mechanics.rs:136",
+        "crates/physis-cli/src/experiments/mechanics.rs:437",
+        "crates/physis-sim/src/flood3d.rs:17",
+        "crates/physis-sim/src/marine.rs:58",
+        "crates/physis-sim/src/shallow.rs:10",
+        "crates/physis-sim/src/liquid.rs:85",
+        "crates/physis-sim/src/weather.rs:47"
+      ],
+      "notes": "10 production-code literal sites migrated 2026-12-29 from 9.81 to defined standard gravity 9.80665: CLI coupled-flow STANDARD_GRAVITY/STANDARD_GRAVITY_3D (lower.rs), CLI experiment gravity defaults (truss.rs, mechanics.rs x2), physis-sim shallow/weather/flood3d G constants, LiquidConfig::water default (liquid.rs), marine buoyancy (marine.rs). Also 6 doc-comment sites in src and extensive test/example use (incl. cfg(test) modules in physis-discir/physis-mpm src) - those user-supplied/test/example values were NOT changed in this migration and are re-pinned by a separate task. The prior +0.034% deviation from the defined value is removed at the production sites.",
+      "audit_note": "Migrated 2026-12-29 (Wave 1 Phase 0): all 10 production definition sites listed in code_locations changed from 9.81 to 9.80665 (defined standard gravity, exact by definition), removing the +0.034% deviation; user-supplied gravity in .phys strings/tests, independent analytic test references, and examples intentionally unchanged pending a separate re-pinning task."
+    },
+    {
+      "id": "CONST-02",
+      "name": "molar gas constant",
+      "symbol": "R",
+      "value": 8.31446261815324,
+      "unit": "J/(mol*K)",
+      "uncertainty": "exact by SI definition since 2019 (k_B and N_A exact, so R = k_B*N_A is exact); code literal equals the exact defined product 8.31446261815324 to all coded digits (nearest f64) - no rounding deviation",
+      "source": "SI Brochure (9th ed.) defining constant R = k_B*N_A = 8.31446261815324 J/(mol*K) exact since 2019; CODATA 2018 same value, cited in code comment at crates/physis-reaction/src/rate.rs:20",
+      "code_locations": [
+        "crates/physis-reaction/src/rate.rs:21"
+      ],
+      "notes": "1 definition site (pub const GAS_CONSTANT); used by the Arrhenius rate law in production at rate.rs:199. No migration needed (exact)."
+    },
+    {
+      "id": "CONST-03",
+      "name": "Newtonian gravitational constant",
+      "symbol": "G",
+      "value": 6.67430e-11,
+      "unit": "m^3/(kg*s^2)",
+      "uncertainty": "measured, not exact: CODATA 2018 gives 6.67430(15)e-11, relative standard uncertainty 2.2e-5; code value matches the CODATA 2018 central value at coded precision and deviates only -2.2e-7 relative from the fuller central value 6.6743015e-11, far below measurement uncertainty",
+      "source": "CODATA 2018 Newtonian constant of gravitation G = 6.67430(15)e-11 m^3/(kg*s^2); code literal is the central value to the digits coded",
+      "code_locations": [
+        "crates/physis-sim/src/orbit.rs:21"
+      ],
+      "notes": "1 definition site (pub const G in physis-sim orbit module); used for Newtonian pair forces and surface gravity (e.g. orbit.rs:134). Not to be confused with the unrelated local G = 9.81 gravity constants in CONST-01."
+    },
+    {
+      "id": "CONST-04",
+      "name": "Stefan-Boltzmann constant",
+      "symbol": "σ",
+      "value": 5.670374419e-8,
+      "unit": "W/(m^2*K^4)",
+      "uncertainty": "exact derived SI constant (sigma = 2*pi^5*k_B^4/(15*c^2*h^3)) = 5.670374419184431586...e-8; code literal is truncated at 10 significant figures (5.670374419e-8), relative deviation -3.3e-11 - negligible",
+      "source": "Stefan-Boltzmann constant, exact derived SI value 5.670374419184431586...e-8 W/(m^2*K^4) (CODATA 2018/2022)",
+      "code_locations": [
+        "crates/physis-sim/src/orbit.rs:27",
+        "crates/physis-sim/src/weather/radiation.rs:73",
+        "crates/physis-sim/src/gas/heat.rs:94"
+      ],
+      "notes": "3 production src sites: orbit::SIGMA definition, weather longwave inline literal, gas heat-transfer local const. Same literal repeated in tests (crates/physis-sim/tests/gas_heat.rs:67, crates/physis-sim/tests/infrared.rs:11)."
+    },
+    {
+      "id": "CONST-05",
+      "name": "Avogadro constant",
+      "symbol": "N_A",
+      "value": 6.02214076e23,
+      "unit": "1/mol",
+      "uncertainty": "exact by SI definition since 2019: 6.02214076e23 mol^-1 exactly; code literal matches exactly (nearest f64)",
+      "source": "SI Brochure (9th ed.) defining constant N_A = 6.02214076e23 mol^-1 exact (since 2019); CODATA 2018 identical",
+      "code_locations": [
+        "crates/physis-runtime/src/lower.rs:107"
+      ],
+      "notes": "1 definition site (pub(crate) const AVOGADRO); converts mol-based concentrations to molecule counts in the spatial-SSA lowering (lower.rs rate-law scaling) and in simulate.rs molecule-count conversion."
+    },
+    {
+      "id": "CONST-06",
+      "name": "speed of light in vacuum",
+      "symbol": "c",
+      "value": 299792458.0,
+      "unit": "m/s",
+      "uncertainty": "exact by SI definition: 299792458 m/s exactly; code literal matches exactly",
+      "source": "SI defining constant c = 299792458 m/s exact (fixed 1983, retained in SI Brochure 9th ed.)",
+      "code_locations": [
+        "crates/physis-sim/src/em.rs:31",
+        "crates/physis-gpu/src/em.rs:9"
+      ],
+      "notes": "2 production definition sites (physis-sim em::C and a duplicate physis-gpu em::C), used in the CPU and GPU Yee Maxwell solvers. Duplicated again in test code at crates/physis-gpu/tests/em.rs:8."
+    },
+    {
+      "id": "CONST-07",
+      "name": "vacuum electric permittivity",
+      "symbol": "ε₀",
+      "value": 8.8541878188e-12,
+      "unit": "F/m",
+      "uncertainty": "CODATA 2022: 8.8541878188(14)e-12 F/m, relative standard uncertainty 1.6e-10 (measured since the 2019 SI revision); code literal equals the CODATA 2022 central value at all quoted digits (11 s.f. rounding)",
+      "source": "CODATA 2022 vacuum electric permittivity eps0 = 8.8541878188(14)e-12 F/m; code comment cites CODATA 2022 at crates/physis-sim/src/em.rs:32",
+      "code_locations": [
+        "crates/physis-sim/src/em.rs:33",
+        "crates/physis-gpu/src/em.rs:10"
+      ],
+      "notes": "2 production definition sites with identical literals (physis-sim em::EPSILON_0, physis-gpu em::EPSILON_0); re-exported by crates/physis-sim/src/electrostatic.rs:11 and used in the electrostatic/Yee update equations."
+    },
+    {
+      "id": "CONST-08",
+      "name": "vacuum magnetic permeability",
+      "symbol": "μ₀",
+      "value": 1.2566370612685004e-06,
+      "unit": "H/m",
+      "uncertainty": "CODATA 2022: 1.25663706127(20)e-6 H/m, relative standard uncertainty 1.6e-10 (measured since the 2019 SI revision); code-derived value (from rounded eps0 in CONST-07 and exact c) deviates -1.2e-12 relative from the CODATA 2022 central value, far below uncertainty",
+      "source": "CODATA 2022 vacuum magnetic permeability mu0 = 1.25663706127(20)e-6 H/m; code does not use the CODATA literal but derives mu0 = 1/(eps0*c^2)",
+      "code_locations": [
+        "crates/physis-sim/src/em.rs:35",
+        "crates/physis-gpu/src/em.rs:11"
+      ],
+      "notes": "Derived, not a numeric literal in code: pub const MU_0 = 1. / (EPSILON_0 * C * C) at both sites, from CONST-06/CONST-07 values; JSON value is that expression evaluated (1/(8.8541878188e-12 * 299792458^2)). Used in the Yee magnetic-energy/update equations."
+    }
+  ],
+  "audit_note": "Audit 2026-12-29 at HEAD d48b05e (d48b05e2f8ac85783ce1f55e83057a44c2882dbf): ripgrep over crates/*/src for 9.81/9.80665, 8.314, 6.674, 5.670374419, 299792458/2.998, 6.02214076, 1.380649, 1.602176634, 6.62607015, 8.8541878188 and names (Avogadro, Boltzmann, Planck, Stefan-Boltzmann, CODATA, gas/gravitational constant, permittivity/permeability, elementary charge), plus WGSL shaders in physis-gpu/src; crates/*/tests second pass only (no crates/*/benches found). physis-core/src (dimension.rs, quantity.rs, unit.rs) has no physical-constants registry - only exact dimension algebra and unit scales (SI prefixes are exact powers of ten, g scale 1e-3, L scale 1e-3; 101325 Pa appears only in a doc example/test). Searched but absent from all crates including tests: Boltzmann k_B = 1.380649e-23, elementary charge e = 1.602176634e-19, Planck h = 6.62607015e-34 (also no Faraday-constant, electron-mass, or proton-mass literals). Excluded as material/body/model values rather than universal constants: dry-air specific gas constant 287.05/287, cp = 1004, latent heats, Sun/Earth/Moon GM/radii/luminosity in orbit::System::sun_earth_moon, AU/DAY convenience constants in orbit.rs, and the 101325 Pa sea-level / 273.15 weather defaults. One entry per distinct constant found in production src; values are code literals exactly as grepped (CONST-08 mu0 is the code-derived expression evaluated). No code values migrated in this wave. CONST-01 migration 2026-12-29: all 10 production 9.81 sites listed under CONST-01 changed to defined standard gravity 9.80665, removing the +0.034% deviation (see CONST-01 notes/audit_note); test/example/user-supplied values unchanged pending a separate re-pinning task."
+}

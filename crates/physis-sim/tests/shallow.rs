@@ -30,7 +30,7 @@ fn ritter(n: usize) -> f64 {
     })
     .unwrap();
     let t = 0.6;
-    let c = 9.81_f64.sqrt();
+    let c = 9.80665_f64.sqrt();
     lake.step(t).unwrap();
     assert!((lake.volume() - 5.).abs() < 5e-14);
     lake.columns()

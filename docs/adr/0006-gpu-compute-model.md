@@ -278,9 +278,11 @@ faster than the CPU at 256²** (0.124 s against 0.766 s) and **59× faster at
 host prediction and projection) the device momentum path is **7.9× faster at
 256²** (0.978 s) and **59× faster at 512²** (11.4 s).
 
-The 80×80 coupled report keeps its numbers (sphere 598.9964179535209 K, water
-293.1517366517635 K, energy residual 1.9073486328125e-6 J, relative
-3.8889967949484136e-16) and gains the note:
+The 80×80 coupled report keeps its numbers (sphere 598.9964179614605 K, water
+293.1517366517497 K, energy residual 1.9073486328125e-6 J, relative
+3.8889967949484136e-16; sphere/water re-pinned by the release GPU binary
+after the `g = 9.80665` migration, energy residual unchanged) and gains
+the note:
 
 ```text
 note: the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins

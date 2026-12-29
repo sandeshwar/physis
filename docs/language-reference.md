@@ -1310,6 +1310,9 @@ exported.
 
 ## Not yet implemented
 
+> **Canonical limits table:** [docs/architecture.md#what-is-not-wired-yet](architecture.md#what-is-not-wired-yet)
+> — this section is a summary; update the canonical table first.
+
 This list is the remaining gap between the blueprint and the code. The semantic
 checker, `physis run`, the CPU finite-volume solver, the Metal stencil backend
 and the reaction bridge all exist now; what follows is what they still do not

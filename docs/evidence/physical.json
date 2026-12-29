@@ -1,0 +1,193 @@
+{
+  "slice": "physical",
+  "revision": "d48b05e",
+  "entries": [
+    {
+      "id": "PM-01",
+      "area": "Simulation experiments (`physis simulate` / standalone `experiment`)",
+      "evidence_level": "E1",
+      "level_scope": "CLI functional, CSV, SI-conversion and failure-atomicity tests for the entry points; physics levels are those of the domain rows below",
+      "formulation_doc": "docs/simulations.md",
+      "tests": [
+        "crates/physis-cli/tests/experiments.rs",
+        "crates/physis-cli/tests/experiment_modules.rs",
+        "crates/physis-sim/tests/geometry.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-cli --test experiments --test experiment_modules",
+      "limitations": "Wave/acoustics may run on GPU; other experiments run on CPU. Conservation alone does not qualify splash or cloud shapes.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Physics levels are those of the domain rows below"
+    },
+    {
+      "id": "PM-02",
+      "area": "Rigid contact and fracture",
+      "evidence_level": "E1",
+      "level_scope": "analytic elastic impacts and exact inertia/precession, plus momentum and energy balances (contact, contact_tensor, fracture); no refinement-convergence claim; fracture splitting formulation is in docs/fracture.md, not in the linked contact-solver doc",
+      "formulation_doc": "docs/contact-solver.md",
+      "tests": [
+        "crates/physis-sim/tests/contact.rs",
+        "crates/physis-sim/tests/contact_tensor.rs",
+        "crates/physis-sim/tests/fracture.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test contact",
+      "limitations": "Check penetration and impulse balance for the chosen geometry and step size.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Fracture predictions require material calibration."
+    },
+    {
+      "id": "PM-03",
+      "area": "Structures and earthquakes",
+      "evidence_level": "E2",
+      "level_scope": "frame mode/critical-load convergence and Newmark quadratic convergence to the closed-form step response (frame, seismic); truss closed-form cases; seismic governing equations (M u'' + C u' + K u = -M 1 a_ground) are in docs/seismic.md, not in the linked truss doc",
+      "formulation_doc": "docs/truss.md",
+      "tests": [
+        "crates/physis-sim/tests/truss.rs",
+        "crates/physis-sim/tests/frame.rs",
+        "crates/physis-sim/tests/seismic.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test frame",
+      "limitations": "Elastic frame buckling and prescribed ground motion have separate models.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Nonlinear building collapse and soil interaction need additional physics."
+    },
+    {
+      "id": "PM-04",
+      "area": "Deformable materials",
+      "evidence_level": "E2",
+      "level_scope": "z-bar analytic wave speed, J2 yield and damage-dissipation budget (material_3d); analytic bar wave-speed check (wave_speed)",
+      "formulation_doc": "docs/adr/0013-material-point-method.md",
+      "tests": [
+        "crates/physis-mpm/tests/wave_speed.rs",
+        "crates/physis-mpm/tests/plastic_damage.rs",
+        "crates/physis-mpm/tests/material_3d.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-mpm --test material_3d",
+      "limitations": "Material-point tests exercise specific constitutive laws only. The scalar damage law behind the dissipation budget is documented in the material_3d/plastic_damage tests and docs/architecture.md, not in the linked ADR, which still lists fracture/damage as deferred.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Compare damage and failure against independent measurements for each material."
+    },
+    {
+      "id": "PM-05",
+      "area": "Water and flooding",
+      "evidence_level": "E2",
+      "level_scope": "Ritter dam-break convergence and lake-at-rest balance (shallow); hydrostatic/Laplace checks (flood3d); exact droplet ballistics only (liquid)",
+      "formulation_doc": "docs/fluids.md",
+      "tests": [
+        "crates/physis-sim/tests/shallow.rs",
+        "crates/physis-sim/tests/flood3d.rs",
+        "crates/physis-sim/tests/liquid.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test shallow",
+      "limitations": "Shallow water averages over depth; the 3D flood model uses whole-cell terrain and omits resolved air and surface tension; splash particles do not predict droplet size.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Resolve air and surface tension in the 3D flood model and droplet-size prediction for splash particles."
+    },
+    {
+      "id": "PM-06",
+      "area": "Gas and reactions",
+      "evidence_level": "E2",
+      "level_scope": "Sod convergence to the exact profile (gas); exact mass-action solutions (gas_chemistry); analytic diffusion-length profile (spatial)",
+      "formulation_doc": "docs/simulations.md",
+      "tests": [
+        "crates/physis-sim/tests/gas.rs",
+        "crates/physis-sim/tests/gas_chemistry.rs",
+        "crates/physis-reaction/tests/spatial.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test gas",
+      "limitations": "Simplified rate laws require separate checks for each fuel, mixture and temperature range. Formulation is split: Euler gas equations in docs/fluids.md and reaction rate laws in docs/adr/0008-reaction-kinetics.md (which predates the spatial SSA solver); the linked docs/simulations.md documents these experiments only qualitatively and states no Euler, finite-rate or spatial-SSA equations.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Document the finite-rate chemistry and spatial-SSA governing equations in a formulation doc; separate checks for each fuel, mixture and temperature range."
+    },
+    {
+      "id": "PM-07",
+      "area": "Weather",
+      "evidence_level": "E1",
+      "level_scope": "equilibrium, settling-flux and water/energy-budget checks (weather, weather_frozen); no observed-weather comparison; vertical-profile initialization is documented in docs/weather-profile.md",
+      "formulation_doc": "docs/simulations.md",
+      "tests": [
+        "crates/physis-sim/tests/weather.rs",
+        "crates/physis-sim/tests/weather_frozen.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test weather",
+      "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. Reproduce currently fails 2 of 21 weather tests in the Wave-1 working tree (background_profile humidity at 1e-12 and unstable-layer smoke at 1e-13) after the uncommitted 9.81 to 9.80665 change in crates/physis-sim/src/weather.rs; re-verify green after the constants migration.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Terrain forcing and comparison with observed weather remain open."
+    },
+    {
+      "id": "PM-08",
+      "area": "Integrated environments",
+      "evidence_level": "E1",
+      "level_scope": "synchronized coupled-scene and CLI frame/export functional tests (coast, environment CLI); tree cantilever analytic displacement (landscape)",
+      "formulation_doc": "docs/environment.md",
+      "tests": [
+        "crates/physis-sim/tests/coast.rs",
+        "crates/physis-sim/tests/landscape.rs",
+        "crates/physis-cli/tests/environment.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test coast",
+      "limitations": "Trees use a single bending mode; aircraft use point-mass motion with prescribed forces.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Detailed tree mechanics and aircraft attitude dynamics remain open."
+    },
+    {
+      "id": "PM-09",
+      "area": "Marine motion",
+      "evidence_level": "E1",
+      "level_scope": "closed-form drag, Archimedes and terminal-speed checks (marine); no convergence or field-data claim",
+      "formulation_doc": "docs/marine.md",
+      "tests": [
+        "crates/physis-sim/tests/marine.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test marine",
+      "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. Reproduce currently fails archimedes_force_and_terminal_speed_match_closed_forms in the Wave-1 working tree: buoyancy() now uses 9.80665 while the test expects 9.81 at 1e-12 (uncommitted change in crates/physis-sim/src/marine.rs; code and test agree at slice revision d48b05e); re-verify green after the constants migration.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Two-way feedback on the water requires further coupling."
+    },
+    {
+      "id": "PM-10",
+      "area": "Electrical and thermal fields",
+      "evidence_level": "E1",
+      "level_scope": "constant-field/parabolic-slab exact checks and homogeneous-box analytic heating at tested configurations (electrostatic, electrothermal); no refinement study cited",
+      "formulation_doc": "docs/simulations.md",
+      "tests": [
+        "crates/physis-sim/tests/electrostatic.rs",
+        "crates/physis-sim/tests/electrothermal.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test electrostatic",
+      "limitations": "No refinement study cited; check the supported conductivity and boundary assumptions before applying the heating model to new devices.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Check the supported conductivity and boundary assumptions before applying the heating model to new devices."
+    },
+    {
+      "id": "PM-11",
+      "area": "Sound, light and electromagnetic waves",
+      "evidence_level": "E2",
+      "level_scope": "second-order convergence to exact duct/plane-wave solutions (acoustics, em); Snell/Fresnel analytic cases only (optics)",
+      "formulation_doc": "docs/simulations.md",
+      "tests": [
+        "crates/physis-sim/tests/acoustics.rs",
+        "crates/physis-sim/tests/optics.rs",
+        "crates/physis-sim/tests/em.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test acoustics",
+      "limitations": "Ray interface tests cover refraction and reflection only; Snell/Fresnel analytic cases only for optics.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Wave propagation requires separate resolution and dispersion checks."
+    },
+    {
+      "id": "PM-12",
+      "area": "Gravity and orbits",
+      "evidence_level": "E2",
+      "level_scope": "Kepler return at fourth order plus long-run invariants (orbit); incident-flux/albedo budget checks (solar; the solar.rs budget is the weather-air solar-energy ledger, distinct from the orbit flux/equilibrium checks in orbit.rs)",
+      "formulation_doc": "docs/orbit.md",
+      "tests": [
+        "crates/physis-sim/tests/orbit.rs",
+        "crates/physis-sim/tests/solar.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-sim --test orbit",
+      "limitations": "Newtonian gravity and idealized radiation support orbital examples.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Stellar interiors and evolution remain planned."
+    }
+  ]
+}

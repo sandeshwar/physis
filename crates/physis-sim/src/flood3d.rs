@@ -13,7 +13,8 @@ use crate::liquid::Particle;
 use physis_discir::KahanSum;
 use std::array::from_fn;
 
-const G: f64 = 9.81;
+// Defined standard gravity: 9.80665 m/s^2 exact by definition.
+const G: f64 = 9.80665;
 const RHO: f64 = 1000.;
 const MAX_CELLS: usize = 2_000_000;
 const MAX_MARKERS: usize = 2_000_000;

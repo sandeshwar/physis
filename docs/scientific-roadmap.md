@@ -26,6 +26,53 @@ defines the evidence needed to claim accuracy for a specific use.
 - **Accessibility.** Give the language, Python, notebooks, CLI and interactive
   tools a common execution model and consistent diagnostics.
 
+## Status at HEAD d48b05e
+
+Snapshot against the tree at `d48b05e` (branch `main`). No dates, owners or
+metrics are assigned in this table: none were grounded in the tree for these
+phases as a whole. **Done** means the phase acceptance below is met as
+written; **Partial** means a working slice exists but that acceptance is not
+met; **Exploratory** means examples or a vision exist without a committed
+programme for the broader items; **Not started** means no corresponding
+implementation was found in the tree for the scope named. No phase is marked
+Done, because each acceptance criterion as written is broader than the slices
+evidenced at HEAD.
+
+The workspace at HEAD has 15 crates under `crates/` (`physis-core`,
+`physis-syntax`, `physis-physir`, `physis-equations`, `physis-sim`,
+`physis-discir`, `physis-gpu`, `physis-space`, `physis-reaction`,
+`physis-scale`, `physis-io`, `physis-ffi`, `physis-mpm`, `physis-surrogate`,
+`physis-cli`) plus `xtask` (see [architecture](architecture.md)). Every
+`physis-numerics`, `physis-mesh`, `physis-materials`, `physis-runtime`,
+`physis-coupling`, `physis-distributed`, `physis-validation` and
+`physis-uq` reference below is **PROPOSED** — no such crate exists at HEAD.
+
+| Phase | Status | Evidence today | Blocker / next step |
+| --- | --- | --- | --- |
+| 0 — Scientific foundations and engineering reliability | Partial | Stage 1 (syntax, typed PhysIR, checker) is done (`README.md` Status; `CHANGELOG.md` "What this is"); dimensional/unit checks in `physis-core`/`physis-physir`; hand-maintained [capability matrix](capability-matrix.md), claims audit and `xtask bench --check` guard; Wave-1 registry landed: machine-readable [`docs/evidence-registry.json`](evidence-registry.json) (27 entries, one per matrix row plus engineering gates, + 8-entry constants registry) generated from `docs/evidence/*.json` slices and validated by `scripts/check-evidence.py --check --check-matrix --check-registry` (also a CI step in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)); the slices were then independently reviewed in Wave 1 ([equations](reviews/wave1-equations.md), [physical](reviews/wave1-physical.md), [execution/engineering/CI](reviews/wave1-execution-engineering.md)) with corrections applied (EQ-04 raised to bounded E2, EQ-05 cylinder/Clever & Busse subclaims downgraded from E3); production `g` migrated `9.81 -> 9.80665` with dependent outputs re-pinned; a registry freshness gate (`--check-registry`, failing on a missing/stale merged registry) is wired into the CI evidence step | Levels remain E1–E3 with no E4/E5 claimed, and the [validation guide](scientific-validation.md) formal-review programme is still planned beyond this Wave-1 pass; the CI workflow is defined locally but **unproven until its first green GitHub run — still pending push, so CI is not claimed proven**. Next: first push/CI run, then the formal review programme |
+| 1 — Unified simulation runtime | Partial | Wave 2: shared `physis-runtime` crate — `Session` lifecycle (commit-on-success stepping; a rejected step leaves the accepted state, clock, step count and RNG stream unchanged), versioned `Checkpoint` JSON (format v1) preserving solver history (step/time), RNG state, pending events and declared coupled fields, with explicit rejection of incompatible restarts; acceptance tests prove interrupted and uninterrupted runs agree exactly, including a restart at a two-box exchange boundary (`crates/physis-runtime/tests/lifecycle.rs`; [runtime](runtime.md), ADR 0015). Wave 2 extraction landed: `lower`/`constitutive` moved from the CLI into `physis-runtime`, shared by CLI and FFI (FFI no longer `#[path]`-includes them); `physis run --checkpoint-out` writes a v1 checkpoint for equation programs only, `physis resume` validates/inspects a checkpoint file (it does not continue the run), and Python `checkpoint_info` inspects the same format (`crates/physis-cli/tests/checkpoint_cli.rs`) | Remaining Phase 1 migration is narrow: `physis-ffi` still compiles CLI `simulate.rs` by path (transitional, keeping the embedded report identical to the CLI report — the only by-path include left), and the runtime `Session` does not yet drive the CLI `run` step loop: `--checkpoint-out` is written from a completed equation run and `resume` validates/reports, with solver continuation through the library `Session`/`Checkpoint` API |
+| 2 — Universal equation-to-solver compiler | Partial | `physis-equations` compiles first-order scalar/vector laws on Cartesian 2D/3D grids (periodic/closed boundaries), explicit/line-implicit/auto modes, IMEX and global Newton for nonlinear reaction–diffusion; `physis compile` shows a plan without stepping (`README.md` Solver scope; capability matrix); Wave 3 library slices landed in `physis-equations`: semi-explicit index-1 DAE solver, 2D periodic tensor elasticity, P1 weak-form Poisson FEM, dense symmetric Jacobi eigensolver + BFGS optimisation, and stochastic Euler-Maruyama/Milstein integrators ([numerics](numerics.md), EQ-06..EQ-10) | Only the first-order Cartesian slice is on the `.phys` path: the Wave 3 DAE/tensor/eigen/FEM/stochastic modules are library APIs, not `.phys` language classification (no DAE/tensor-law classification in the compiler), and there is no general variational (weak-form) compiler beyond the P1 Poisson `fem` slice and the specific tetrahedral heat path. Extend classification and generated plans formulation by formulation |
+| 3 — Advanced numerical methods | Partial | Flux-form finite volume in `physis-discir` (2D/3D, Heun, TVD-limited upwind, CFL, multigrid-preconditioned CG pressure), tiled/AMR bricks via `physis-discir`/`physis-space`, reaction RK4/Gillespie/tau-leaping, MPM transfers (architecture crate table and validation fixtures); Wave 3 library slices landed in `physis-discir`: BDF2/velocity-Verlet/RK45 integrators, D2Q9 lattice Boltzmann, fixed-particle SPH kernel/heat diffusion, and CSR-PCG sparse algebra with Gershgorin diagnostics ([numerics](numerics.md), EQ-11..EQ-14) | No DG, no general spectral method, no algebraic multigrid beyond the geometric-multigrid pressure path, and no PIC/FLIP; the Wave 3 slices are library APIs, not compiler-selected discretisations (SPH here is fixed-particle kernel/heat diffusion only — no momentum/pressure/advection). Order/stability evidence exists only for tested fixtures |
+| 4 — Geometry, materials and physical representation | Partial | `physis solid` reads Gmsh `.msh` volumes and closed OBJ/STL surfaces (`docs/solid.md`); OBJ/STL region restriction for 3D equation systems; flat material bindings and material `phase` blocks in the language | No `physis-mesh`/`physis-materials` crates (PROPOSED); no STEP/CAD interchange, general unstructured/hybrid mesh generation or repair pipeline, and no versioned materials library with provenance, uncertainty or applicable ranges |
+| 5 — Physics domains developed in parallel | Partial | Working slices in many domains: coupled flow+thermal and conduction (2D/3D), reaction 2D/3D spatial SSA, MPM J2/damage/plastic-damage with fluid coupling, `physis-sim` experiments (Unreleased in `CHANGELOG.md`), and the physical-model rows of the capability matrix | The Phase 5 target table (e.g. LES/RANS turbulence, shocks, full electromagnetism, climate-scale atmosphere/ocean) is far broader than the tested slices; no listed domain meets this phase's acceptance for every target named |
+| 6 — General multiphysics coupling | Partial | Scenario-specific couplings only: Brinkman coupled flow–thermal (2D/3D), two-way MPM–fluid drag, reaction wall couple, overlapping-grid heat exchange (`docs/grid-exchange.md`), and the `physis-sim` electrothermal experiment | No general interaction graph, conservative subcycling or rollback on failed exchange; capability matrix (Grid exchange row) says a general interaction graph with rollback remains planned, and architecture's not-wired table records non-constant traction falling back to Brinkman penalisation |
+| 7 — Verification, validation and uncertainty | Partial | [Validation guide](scientific-validation.md) defines evidence levels E0–E5; many convergence/conservation/benchmark fixtures in `physis-discir`/`physis-mpm`/`physis-reaction` tests; `xtask bench --check` baseline guard; claims audit | Matrix levels are owner-assessed from linked tests, not independent review (no E4/E5 claimed); no machine-readable evidence registry and no `physis-validation`/`physis-uq` crates (PROPOSED); no sensitivity/calibration/uncertainty-propagation pipeline, and per-regime experimental validation is mostly outstanding |
+| 8 — High-performance computing | Partial | CPU threads, local processes and launched workers for parallel diffusion (`docs/parallel.md`); `physis-gpu` wgpu/Metal paths for thermal steps, coupled momentum/projection, reaction diffusion and tiled/AMR bricks at measured cell thresholds (`README.md` Status) | No `physis-distributed` crate (PROPOSED), no MPI or multi-GPU execution, no CUDA/ROCm adapter. The Phase 8 metric table is a target, not a met claim across backends |
+| 9 — Scientific computing ecosystem | Partial | Actual CLI today: `check`, `compile`, `fmt`, `run`, `simulate`, plus `environment`, `solid` and `completions` (`crates/physis-cli/src/main.rs`); C ABI and Python ctypes `check`/`run_file`/`version`; JSON/CSV reports; VTK/PNG export via `physis-io` | Proposed `verify`/`validate`/`converge`/`uncertainty`/`benchmark`/`inspect` commands, `compile --explain`, and the Python `load`/`compile`/`run` API in Phase 9 do not exist (`physis resume` exists only to validate/inspect a checkpoint file; it does not continue a run); no HDF5/NetCDF/Zarr/PETSc/SUNDIALS/FMI/MPI adapters |
+| 10 — Interactive scientific visualization | Partial | Collision studio and offline gallery/replays (`docs/studio.md`, `docs/simulations.md`); rendering kept separate from the solver in those examples; VTK/PNG/CSV export | Studio covers a limited shape/experiment set (spheres, cubes, rods; mesh scenes via modules). The broader Phase 10 list — volumetric rendering, streamlines, uncertainty visualisation, video export — remains to be built as a general layer |
+| 11 — Integrated physical environments | Partial | `physis environment` coastal scenario and `physis simulate` experiments tie several models together (`docs/environment.md`, `docs/simulations.md`); `README.md` describes the coastal run's weather, flight, seismic, tree, boulder and marine pieces | Most Phase 11 scenario rows are not demonstrated as validated two-way-coupled scenarios; the environment docs describe a synthetic demonstration, not a forecast. Depends on Phase 6 coupling and Phase 4 geometry/materials |
+| 12 — Molecular, atomic and quantum physics | Not started | No molecular-dynamics, interatomic-potential, statistical-mechanics, electronic-structure or quantum crate/module exists in the 15-crate workspace (README Crates table; architecture crate table). Reaction SSA is population kinetics, not molecular or quantum physics | Needs an independently reviewed spike and reference problems before any commitment; do not treat the Phase 12 text as planned-committed work |
+| 13 — Planetary and astrophysical simulation | Exploratory | Newtonian gravity/orbit and idealised solar-radiation examples in `physis-sim` (capability matrix "Gravity and orbits" row; `docs/orbit.md`) and the orbital replay in `docs/environment.md` | Stellar structure/evolution, galactic dynamics, relativistic models, planetary climate and geodynamics named in Phase 13 remain planned — the capability matrix says stellar interiors and evolution remain planned. No astrophysics crate exists |
+| 14 — Multiscale simulation and scientific machine learning | Partial | `physis-space` bricks/AMR; `physis-scale` 2D/3D upscaling, zoom and unsteady zoom runtime; `physis-surrogate` guarded 2D/3D learned steps with FVM fallback inside documented regimes (README; architecture side systems) | Learned/scale methods work only in bounded regimes (e.g. surrogate falls back outside its trained diffusion/advection regimes); no general homogenisation, dynamic model-selection or ML pipeline, and the phase acceptance (lower cost at tolerance on independent, out-of-training cases) is shown only slice-wise |
+| 15 — Universal extensible platform | Exploratory | A vertical slice exists: language, checker, equation and specialised lowerings, CPU/GPU runs, JSON/CSV/VTK reports, and FFI/Python `check`/`run_file` | No plugin or documented domain-extension interface, and the shared runtime/coupling/distributed/validation/UQ crates are all PROPOSED below. The acceptance test (an independent contributor adds a domain without redesigning the core) is not demonstrated; depends on Phases 0–2, 6 and 9 |
+
+**How to use this roadmap.** Committed scope is Waves 1–3 (see
+[Delivery and governance](#delivery-and-governance)) until the Phase 0
+evidence registry lands. Later phases are exploratory: a phase (or a slice of
+it, beyond what the table above already evidences) needs a spike and an
+acceptance test before it becomes committed work. Existing Partial slices in
+later phases do not by themselves commit the corresponding wave.
+
 ## Target architecture
 
 Keep the native Rust core and introduce optional adapters for established
@@ -54,18 +101,24 @@ flowchart TD
 
 The following names describe responsibilities. New crates are proposals.
 Extract a library only when its interface and dependency direction are clear.
+At HEAD, none of `physis-numerics`, `physis-mesh`, `physis-materials`,
+`physis-runtime`, `physis-coupling`, `physis-distributed`,
+`physis-validation` or `physis-uq` exists; every such name in the right-hand
+column is marked **PROPOSED**. The actual CLI today is `check`, `compile`,
+`fmt`, `run` and `simulate`, plus `environment`, `solid` and `completions`
+(`crates/physis-cli/src/main.rs`).
 
-| Responsibility | Existing foundations | Planned evolution |
+| Responsibility | Existing foundations | Proposed evolution (PROPOSED = not present at HEAD, not committed) |
 | --- | --- | --- |
-| Physical quantities, syntax and symbolic checks | `physis-core`, `physis-syntax`, `physis-physir` | Versioned constants and a common model of fields, entities, laws and interfaces |
-| Compilation and discretization | `physis-equations`, `physis-discir` | General solver planning, shared algebra and integration in `physis-numerics` |
-| Geometry and physical properties | Geometry, field and material types in existing solvers | `physis-mesh` and `physis-materials` for shared geometry, quality checks and provenance |
-| Execution and exchange | CLI orchestration and equation coupling | `physis-runtime` for simulation sessions and `physis-coupling` for transfers |
-| Domain models | `physis-sim`, `physis-mpm`, `physis-reaction` | Independently tested models with common lifecycle and diagnostics |
-| Spatial and scale management | `physis-space`, `physis-scale`, `physis-surrogate` | Adaptive resolution, multiscale exchange and guarded approximations |
-| Compute | CPU solvers, `physis-gpu` and process workers | Common backend selection and `physis-distributed` for cluster execution |
-| Scientific assurance | Tests, claims audit and `xtask bench` | `physis-validation` and `physis-uq` for evidence, sensitivity and uncertainty |
-| Data and users | `physis-io`, `physis-ffi`, `physis-cli`, Python bindings | Versioned datasets, checkpoints and shared interfaces |
+| Physical quantities, syntax and symbolic checks | `physis-core`, `physis-syntax`, `physis-physir` | PROPOSED: versioned constants registry and a common model of fields, entities, laws and interfaces |
+| Compilation and discretization | `physis-equations`, `physis-discir` | PROPOSED: general solver planning, shared algebra and integration in a new `physis-numerics` crate (does not exist) |
+| Geometry and physical properties | Geometry, field and material types in existing solvers | PROPOSED: new `physis-mesh` and `physis-materials` crates (neither exists) for shared geometry, quality checks and provenance |
+| Execution and exchange | CLI orchestration in `crates/physis-cli/src/lower.rs`/`simulate.rs` and equation coupling | PROPOSED: new `physis-runtime` crate for simulation sessions and `physis-coupling` crate for transfers (neither exists) |
+| Domain models | `physis-sim`, `physis-mpm`, `physis-reaction` | PROPOSED: independently tested models with common lifecycle and diagnostics |
+| Spatial and scale management | `physis-space`, `physis-scale`, `physis-surrogate` | PROPOSED: adaptive resolution, multiscale exchange and guarded approximations beyond the existing slices |
+| Compute | CPU solvers, `physis-gpu` and process workers | PROPOSED: common backend selection and a new `physis-distributed` crate for cluster execution (does not exist; no MPI crate) |
+| Scientific assurance | Tests, claims audit and `xtask bench` | PROPOSED: new `physis-validation` and `physis-uq` crates for evidence, sensitivity and uncertainty (neither exists) |
+| Data and users | `physis-io` (VTK/PNG), `physis-ffi` (C ABI), `physis-cli`, Python ctypes bindings exposing only `check`/`run_file`/`version` | PROPOSED: versioned datasets, simulation checkpoints and shared interfaces (none exists at HEAD; simulation checkpoint/restart remains planned) |
 
 ## Phase 0 — Scientific foundations and engineering reliability
 
@@ -266,20 +319,33 @@ plans, running studies and publishing datasets. These examples illustrate
 the **proposed** interface. See the [quickstart](quickstart.md) for commands
 available today.
 
+Available today (`crates/physis-cli/src/main.rs`): `physis check`,
+`physis compile` (without `--explain`), `physis run` (including
+`--backend auto`), `physis fmt`, `physis simulate`, plus `physis environment`,
+`physis solid` and `physis completions`. **PROPOSED — these do not exist at
+HEAD and are not committed:** the `verify`, `validate`, `converge`,
+`uncertainty`, `benchmark`, `resume` and `inspect` commands, and the
+`compile --explain` flag.
+
 ```text
-physis check model.phys
-physis compile model.phys --explain
-physis run model.phys --backend auto
-physis verify model.phys
-physis validate model.phys --dataset measurements
-physis converge model.phys
-physis uncertainty model.phys
-physis benchmark --suite scientific
-physis resume checkpoint
-physis inspect results.h5
+physis check model.phys                     # available today
+physis compile model.phys --explain         # PROPOSED flag: does not exist
+physis run model.phys --backend auto        # available today
+physis verify model.phys                    # PROPOSED: does not exist
+physis validate model.phys --dataset measurements  # PROPOSED: does not exist
+physis converge model.phys                  # PROPOSED: does not exist
+physis uncertainty model.phys               # PROPOSED: does not exist
+physis benchmark --suite scientific         # PROPOSED: does not exist
+physis resume checkpoint                    # PROPOSED: does not exist
+physis inspect results.h5                   # PROPOSED: does not exist
 ```
 
-Proposed Python workflow with a physical simulation duration in seconds.
+PROPOSED Python workflow (none of this API exists at HEAD) with a physical
+simulation duration in seconds. The actual Python binding today
+(`bindings/python/physis/__init__.py`) is a ctypes wrapper over the C ABI
+exposing only `check(source)`, `run_file(path)` and `version()` — there is
+no `physis.load`, `model.compile`, `plan.run`, `result.conservation`,
+`result.uncertainty`, `result.validation_status` or `.h5` export.
 
 ```python
 import physis
@@ -293,13 +359,19 @@ print(result.validation_status)
 result.export("simulation.h5")
 ```
 
-| Optional integration | Purpose |
+All rows below are **PROPOSED** integrations — no adapter of these kinds
+exists at HEAD, except that `physis-io` already *writes* VTK `.vti`/`.pvd`
+files and the `solid` path already *reads* Gmsh `.msh` files (see
+[architecture](architecture.md) and [solid heat transfer](solid.md)); those
+file formats are not the adapter APIs implied by this table.
+
+| Optional integration (PROPOSED) | Purpose |
 | --- | --- |
 | NumPy, SciPy and Jupyter | Arrays, numerical analysis and notebooks |
 | HDF5 and XDMF | Scientific fields, mesh metadata and checkpoints |
 | NetCDF and Zarr | Environmental data and chunked storage |
-| VTK and ParaView | Visualization and post-processing |
-| Gmsh | Mesh generation |
+| VTK and ParaView | Visualization and post-processing (VTK `.vti`/`.pvd` writing exists via `physis-io`; a ParaView adapter does not) |
+| Gmsh | Mesh generation (reading `.msh` exists via `physis solid`; a Gmsh adapter/API does not) |
 | PETSc and SUNDIALS | Sparse algebra and differential equation integration |
 | FMI and MPI | External simulation models and distributed communication |
 
@@ -424,23 +496,33 @@ qualification for each intended application.
 
 ### Execution waves
 
-The waves group work by dependency. Verification, performance analysis and
-documentation accompany every wave.
+The waves group work by dependency; they do **not** map 1:1 to Phases 0–15.
+Each wave groups the phase(s) shown, and together the waves cover Phases
+0–15 exactly once. Verification, performance analysis and documentation
+accompany every wave.
 
-| Wave | Deliverable |
-| --- | --- |
-| 1 | Scientific audit, evidence registry and engineering foundations |
-| 2 | Shared runtime, state management and checkpoint architecture |
-| 3 | Equation compiler and numerical infrastructure |
-| 4 | Geometry, materials and mesh capabilities |
-| 5 | Parallel upgrades and verification across every existing physics domain |
-| 6 | Conservative multiphysics integration |
-| 7 | Independent validation and uncertainty analysis |
-| 8 | Hardware acceleration and distributed execution |
-| 9 | Scientific APIs, interoperability and visualization |
-| 10 | Integrated environments |
-| 11 | Molecular, quantum and astrophysical expansion |
-| 12 | Multiscale integration and extensibility |
+**Committed scope is Waves 1–3 only**, and only until the Phase 0 evidence
+registry lands does committed scope extend further. Waves 4 and above are
+**exploratory and deferred until the Phase 0 evidence registry exists**;
+each needs a spike and an acceptance test before commitment (see
+[Status at HEAD d48b05e](#status-at-head-d48b05e)). Partial slices already in
+the tree under later phases (see the status table) are evidence of what
+exists, not a commitment to complete those waves.
+
+| Wave | Phases grouped | Commitment | Deliverable |
+| --- | --- | --- | --- |
+| 1 | Phase 0 | Committed | Scientific audit, evidence registry and engineering foundations — registry landed and independently reviewed ([reviews](reviews/wave1-equations.md)), `g` migrated to 9.80665 (outputs re-pinned), registry freshness gate (`--check-registry`) wired into CI (see [Status](#status-at-head-d48b05e) Phase 0 row); first green GitHub CI run still outstanding (pending push — not claimed proven) |
+| 2 | Phase 1 | Committed | Shared runtime, state management and checkpoint architecture — `physis-runtime` session/checkpoint slice landed and Wave 2 extraction done: lowering shared via `physis-runtime`, CLI `run --checkpoint-out` + `physis resume` (validate/inspect) + Python `checkpoint_info` landed (see Phase 1 row); remaining: FFI `simulate.rs` by-path transitional only, runtime `Session` not yet driving the CLI step loop |
+| 3 | Phases 2–3 | Committed | Equation compiler and numerical infrastructure — Wave 3 library slices landed: DAE, tensor elasticity, P1 weak-form FEM, eigen/BFGS and stochastic EM/Milstein in `physis-equations`; BDF2/velocity-Verlet/RK45, D2Q9 LBM, fixed-particle SPH kernel/heat and CSR-PCG sparse algebra in `physis-discir` ([numerics](numerics.md), EQ-06..EQ-14). Remaining: `.phys` classification for DAE/tensor/stochastic forms, general weak-form beyond Poisson P1, DG/general spectral/AMG-algebraic/PIC-FLIP (see Phase 2-3 rows) |
+| 4 | Phase 4 | Exploratory — deferred until Phase 0 registry | Geometry, materials and mesh capabilities |
+| 5 | Phase 5 | Exploratory — deferred until Phase 0 registry | Parallel upgrades and verification across every existing physics domain |
+| 6 | Phase 6 | Exploratory — deferred until Phase 0 registry | Conservative multiphysics integration |
+| 7 | Phase 7 | Exploratory — deferred until Phase 0 registry | Independent validation and uncertainty analysis |
+| 8 | Phase 8 | Exploratory — deferred until Phase 0 registry | Hardware acceleration and distributed execution |
+| 9 | Phases 9–10 | Exploratory — deferred until Phase 0 registry | Scientific APIs, interoperability and visualization |
+| 10 | Phase 11 | Exploratory — deferred until Phase 0 registry | Integrated environments |
+| 11 | Phases 12–13 | Exploratory — deferred until Phase 0 registry | Molecular, quantum and astrophysical expansion |
+| 12 | Phases 14–15 | Exploratory — deferred until Phase 0 registry | Multiscale integration and extensibility |
 
 ### Release and documentation
 

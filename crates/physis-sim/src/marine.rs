@@ -55,7 +55,7 @@ impl Species {
         0.75 * self.drag_coefficient * self.water_density / (self.length * self.density)
     }
     fn buoyancy(self) -> f64 {
-        9.81 * (self.water_density / self.density - 1.)
+        9.80665 * (self.water_density / self.density - 1.)
     }
     fn radius(self) -> f64 {
         0.1 * self.length
@@ -400,4 +400,39 @@ fn confine(f: &mut Fish, extent: [f64; 2], water: Habitat, r: f64) -> bool {
     hit |= clip(f, 1, r, extent[1] - r);
     hit |= clip(f, 2, water.bed + r, water.surface - r);
     hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Species;
+
+    #[test]
+    fn buoyancy_is_archimedes_net_of_weight() {
+        // a = g * (rho_water / rho_body - 1): neutral at equal densities,
+        // +g when the water is twice as dense, -g/2 at half density.
+        let neutral = Species {
+            density: 1025.0,
+            water_density: 1025.0,
+            ..Default::default()
+        };
+        assert_eq!(neutral.buoyancy(), 0.0);
+        let twice = Species {
+            water_density: 2050.0,
+            ..Default::default()
+        };
+        assert_eq!(twice.buoyancy(), 9.80665);
+        let half = Species {
+            water_density: 512.5,
+            ..Default::default()
+        };
+        assert_eq!(half.buoyancy(), -9.80665 / 2.0);
+    }
+
+    #[test]
+    fn drag_coefficient_recovers_the_spheroid_factor() {
+        // 0.75 * Cd * rho_f / (L * rho_b) with Cd=0.2, L=0.3, rho_f=rho_b=1025
+        // is exactly 0.75 * 0.2 / 0.3 = 0.5.
+        let species = Species::default();
+        assert!((species.drag() - 0.5).abs() < 1e-12);
+    }
 }

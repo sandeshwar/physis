@@ -1,0 +1,54 @@
+{
+  "slice": "execution",
+  "revision": "d48b05e",
+  "entries": [
+    {
+      "id": "EX-01",
+      "area": "Parallel execution",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): second-order heat accuracy and slab matching (parallel) and discrete-mode/forcing match (diffusion), for distributed diffusion on uniform 2D grids and the tested GPU diffusion configurations only, and only where a GPU adapter is present for the GPU tests (see limitations)",
+      "formulation_doc": "docs/parallel.md",
+      "tests": [
+        "crates/physis-discir/tests/parallel.rs",
+        "crates/physis-gpu/tests/diffusion.rs"
+      ],
+      "reproduce": "cargo test --locked --release -p physis-discir --test parallel && cargo test --locked --release -p physis-gpu --test diffusion",
+      "limitations": "Distributed diffusion covers uniform 2D grids only; other transport models, nonuniform coefficients and GPU computation use separate code paths or remain outside this backend. Scaling and numerical agreement must be measured on the target hardware for each operator. The Launched backend is exercised only with local rank commands (docs/parallel.md records that the measurements used no remote hosts); no MPI, multi-GPU or remote-host deployment claim is made at this revision. Three of the four tests in crates/physis-gpu/tests/diffusion.rs return early on GpuError::NoAdapter, so on a machine without an adapter they pass while verifying no GPU numerics; only diffusion_stages_validate_without_an_adapter (WGSL validation) runs headless.",
+      "owner": "F - CPU, GPU and distributed computing",
+      "next_work": "Measure scaling and numerical agreement on the target hardware for each operator."
+    },
+    {
+      "id": "EX-02",
+      "area": "Interfaces and inspection",
+      "evidence_level": "E1",
+      "level_scope": "E1: functional round-trip and ABI tests (export, c_abi) for offline inspection and local bindings; no numerical-accuracy claim for inspection formats",
+      "formulation_doc": "docs/reference/json.md",
+      "tests": [
+        "crates/physis-cli/tests/export.rs",
+        "crates/physis-ffi/tests/c_abi.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-cli --test export && cargo test --locked -p physis-ffi --test c_abi",
+      "limitations": "Offline inspection and local bindings are available; a common simulation session and portable restart format remain planned. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "A common simulation session and portable restart format remain planned."
+    },
+    {
+      "id": "EX-03",
+      "area": "Surrogate models",
+      "evidence_level": "E1",
+      "level_scope": "E1: exact-sum ledger and zero-drift steps (conservation) with regime and fallback behaviour in docs/reference/surrogate.md; no E2/E3 claim",
+      "formulation_doc": "docs/reference/surrogate.md",
+      "tests": [
+        "crates/physis-surrogate/tests/conservation.rs",
+        "crates/physis-surrogate/tests/regime.rs",
+        "crates/physis-surrogate/tests/acceptance.rs",
+        "crates/physis-surrogate/tests/three_d.rs",
+        "crates/physis-cli/tests/acceptance.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-surrogate --test conservation && cargo test --locked -p physis-surrogate --test regime && cargo test --locked -p physis-surrogate --test acceptance && cargo test --locked -p physis-surrogate --test three_d && cargo test --locked -p physis-cli --test acceptance surrogate",
+      "limitations": "The learned operator is a CPU reference, not a general accelerator, accepted only in the four documented fixed regimes (2D diffusion 32x32 Neumann; 2D advection-diffusion 32x32 periodic; 3D advection-diffusion 16x16x16 periodic; 3D Taylor-Green advection-diffusion 16x16x16 periodic) under the documented lattice, state [0.5, 1.5], smoothness, uniform diffusivity 1e-3 m2/s, trained coarse step and velocity conditions. Outside those regimes the CLI falls back to the FVM reference. error_bound does not tune the operator or its regime acceptance, but it is not inert: the CLI compares each surrogate step against the FVM reference and discards the surrogate run, falling back before export, if the relative L2 error exceeds error_bound (crates/physis-cli/src/simulate.rs, a_violated_error_bound_falls_back_before_export). Check error and fallback behaviour within the documented parameter range before using a surrogate in a coupled run.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Check error and fallback behavior within the documented parameter range before using a surrogate in a coupled run; a general homogenisation, dynamic model-selection or ML pipeline remains planned (Phase 14)."
+    }
+  ]
+}

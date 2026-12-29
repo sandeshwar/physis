@@ -1,0 +1,710 @@
+{
+  "generated_by": "scripts/check-evidence.py --write-registry",
+  "revision": "d48b05e",
+  "slices": {
+    "constants": {
+      "audit_note": "Audit 2026-12-29 at HEAD d48b05e (d48b05e2f8ac85783ce1f55e83057a44c2882dbf): ripgrep over crates/*/src for 9.81/9.80665, 8.314, 6.674, 5.670374419, 299792458/2.998, 6.02214076, 1.380649, 1.602176634, 6.62607015, 8.8541878188 and names (Avogadro, Boltzmann, Planck, Stefan-Boltzmann, CODATA, gas/gravitational constant, permittivity/permeability, elementary charge), plus WGSL shaders in physis-gpu/src; crates/*/tests second pass only (no crates/*/benches found). physis-core/src (dimension.rs, quantity.rs, unit.rs) has no physical-constants registry - only exact dimension algebra and unit scales (SI prefixes are exact powers of ten, g scale 1e-3, L scale 1e-3; 101325 Pa appears only in a doc example/test). Searched but absent from all crates including tests: Boltzmann k_B = 1.380649e-23, elementary charge e = 1.602176634e-19, Planck h = 6.62607015e-34 (also no Faraday-constant, electron-mass, or proton-mass literals). Excluded as material/body/model values rather than universal constants: dry-air specific gas constant 287.05/287, cp = 1004, latent heats, Sun/Earth/Moon GM/radii/luminosity in orbit::System::sun_earth_moon, AU/DAY convenience constants in orbit.rs, and the 101325 Pa sea-level / 273.15 weather defaults. One entry per distinct constant found in production src; values are code literals exactly as grepped (CONST-08 mu0 is the code-derived expression evaluated). No code values migrated in this wave. CONST-01 migration 2026-12-29: all 10 production 9.81 sites listed under CONST-01 changed to defined standard gravity 9.80665, removing the +0.034% deviation (see CONST-01 notes/audit_note); test/example/user-supplied values unchanged pending a separate re-pinning task.",
+      "constants": [
+        {
+          "audit_note": "Migrated 2026-12-29 (Wave 1 Phase 0): all 10 production definition sites listed in code_locations changed from 9.81 to 9.80665 (defined standard gravity, exact by definition), removing the +0.034% deviation; user-supplied gravity in .phys strings/tests, independent analytic test references, and examples intentionally unchanged pending a separate re-pinning task.",
+          "code_locations": [
+            "crates/physis-runtime/src/lower.rs:91",
+            "crates/physis-runtime/src/lower.rs:94",
+            "crates/physis-cli/src/experiments/truss.rs:33",
+            "crates/physis-cli/src/experiments/mechanics.rs:136",
+            "crates/physis-cli/src/experiments/mechanics.rs:437",
+            "crates/physis-sim/src/flood3d.rs:17",
+            "crates/physis-sim/src/marine.rs:58",
+            "crates/physis-sim/src/shallow.rs:10",
+            "crates/physis-sim/src/liquid.rs:85",
+            "crates/physis-sim/src/weather.rs:47"
+          ],
+          "id": "CONST-01",
+          "name": "standard gravity approximation",
+          "notes": "10 production-code literal sites migrated 2026-12-29 from 9.81 to defined standard gravity 9.80665: CLI coupled-flow STANDARD_GRAVITY/STANDARD_GRAVITY_3D (lower.rs), CLI experiment gravity defaults (truss.rs, mechanics.rs x2), physis-sim shallow/weather/flood3d G constants, LiquidConfig::water default (liquid.rs), marine buoyancy (marine.rs). Also 6 doc-comment sites in src and extensive test/example use (incl. cfg(test) modules in physis-discir/physis-mpm src) - those user-supplied/test/example values were NOT changed in this migration and are re-pinned by a separate task. The prior +0.034% deviation from the defined value is removed at the production sites.",
+          "source": "SI defining constant for standard gravity (9.80665 m/s^2 exact); code sites use the defined 9.80665 value - see code_locations",
+          "symbol": "g",
+          "uncertainty": "exact by definition: defined standard gravity is 9.80665 m/s^2 exact; code now uses 9.80665 at all 10 production sites - prior 9.81 deviated +0.034%, deviation removed 2026-12-29",
+          "unit": "m/s^2",
+          "value": 9.80665
+        },
+        {
+          "code_locations": [
+            "crates/physis-reaction/src/rate.rs:21"
+          ],
+          "id": "CONST-02",
+          "name": "molar gas constant",
+          "notes": "1 definition site (pub const GAS_CONSTANT); used by the Arrhenius rate law in production at rate.rs:199. No migration needed (exact).",
+          "source": "SI Brochure (9th ed.) defining constant R = k_B*N_A = 8.31446261815324 J/(mol*K) exact since 2019; CODATA 2018 same value, cited in code comment at crates/physis-reaction/src/rate.rs:20",
+          "symbol": "R",
+          "uncertainty": "exact by SI definition since 2019 (k_B and N_A exact, so R = k_B*N_A is exact); code literal equals the exact defined product 8.31446261815324 to all coded digits (nearest f64) - no rounding deviation",
+          "unit": "J/(mol*K)",
+          "value": 8.31446261815324
+        },
+        {
+          "code_locations": [
+            "crates/physis-sim/src/orbit.rs:21"
+          ],
+          "id": "CONST-03",
+          "name": "Newtonian gravitational constant",
+          "notes": "1 definition site (pub const G in physis-sim orbit module); used for Newtonian pair forces and surface gravity (e.g. orbit.rs:134). Not to be confused with the unrelated local G = 9.81 gravity constants in CONST-01.",
+          "source": "CODATA 2018 Newtonian constant of gravitation G = 6.67430(15)e-11 m^3/(kg*s^2); code literal is the central value to the digits coded",
+          "symbol": "G",
+          "uncertainty": "measured, not exact: CODATA 2018 gives 6.67430(15)e-11, relative standard uncertainty 2.2e-5; code value matches the CODATA 2018 central value at coded precision and deviates only -2.2e-7 relative from the fuller central value 6.6743015e-11, far below measurement uncertainty",
+          "unit": "m^3/(kg*s^2)",
+          "value": 6.6743e-11
+        },
+        {
+          "code_locations": [
+            "crates/physis-sim/src/orbit.rs:27",
+            "crates/physis-sim/src/weather/radiation.rs:73",
+            "crates/physis-sim/src/gas/heat.rs:94"
+          ],
+          "id": "CONST-04",
+          "name": "Stefan-Boltzmann constant",
+          "notes": "3 production src sites: orbit::SIGMA definition, weather longwave inline literal, gas heat-transfer local const. Same literal repeated in tests (crates/physis-sim/tests/gas_heat.rs:67, crates/physis-sim/tests/infrared.rs:11).",
+          "source": "Stefan-Boltzmann constant, exact derived SI value 5.670374419184431586...e-8 W/(m^2*K^4) (CODATA 2018/2022)",
+          "symbol": "\u03c3",
+          "uncertainty": "exact derived SI constant (sigma = 2*pi^5*k_B^4/(15*c^2*h^3)) = 5.670374419184431586...e-8; code literal is truncated at 10 significant figures (5.670374419e-8), relative deviation -3.3e-11 - negligible",
+          "unit": "W/(m^2*K^4)",
+          "value": 5.670374419e-08
+        },
+        {
+          "code_locations": [
+            "crates/physis-runtime/src/lower.rs:107"
+          ],
+          "id": "CONST-05",
+          "name": "Avogadro constant",
+          "notes": "1 definition site (pub(crate) const AVOGADRO); converts mol-based concentrations to molecule counts in the spatial-SSA lowering (lower.rs rate-law scaling) and in simulate.rs molecule-count conversion.",
+          "source": "SI Brochure (9th ed.) defining constant N_A = 6.02214076e23 mol^-1 exact (since 2019); CODATA 2018 identical",
+          "symbol": "N_A",
+          "uncertainty": "exact by SI definition since 2019: 6.02214076e23 mol^-1 exactly; code literal matches exactly (nearest f64)",
+          "unit": "1/mol",
+          "value": 6.02214076e+23
+        },
+        {
+          "code_locations": [
+            "crates/physis-sim/src/em.rs:31",
+            "crates/physis-gpu/src/em.rs:9"
+          ],
+          "id": "CONST-06",
+          "name": "speed of light in vacuum",
+          "notes": "2 production definition sites (physis-sim em::C and a duplicate physis-gpu em::C), used in the CPU and GPU Yee Maxwell solvers. Duplicated again in test code at crates/physis-gpu/tests/em.rs:8.",
+          "source": "SI defining constant c = 299792458 m/s exact (fixed 1983, retained in SI Brochure 9th ed.)",
+          "symbol": "c",
+          "uncertainty": "exact by SI definition: 299792458 m/s exactly; code literal matches exactly",
+          "unit": "m/s",
+          "value": 299792458.0
+        },
+        {
+          "code_locations": [
+            "crates/physis-sim/src/em.rs:33",
+            "crates/physis-gpu/src/em.rs:10"
+          ],
+          "id": "CONST-07",
+          "name": "vacuum electric permittivity",
+          "notes": "2 production definition sites with identical literals (physis-sim em::EPSILON_0, physis-gpu em::EPSILON_0); re-exported by crates/physis-sim/src/electrostatic.rs:11 and used in the electrostatic/Yee update equations.",
+          "source": "CODATA 2022 vacuum electric permittivity eps0 = 8.8541878188(14)e-12 F/m; code comment cites CODATA 2022 at crates/physis-sim/src/em.rs:32",
+          "symbol": "\u03b5\u2080",
+          "uncertainty": "CODATA 2022: 8.8541878188(14)e-12 F/m, relative standard uncertainty 1.6e-10 (measured since the 2019 SI revision); code literal equals the CODATA 2022 central value at all quoted digits (11 s.f. rounding)",
+          "unit": "F/m",
+          "value": 8.8541878188e-12
+        },
+        {
+          "code_locations": [
+            "crates/physis-sim/src/em.rs:35",
+            "crates/physis-gpu/src/em.rs:11"
+          ],
+          "id": "CONST-08",
+          "name": "vacuum magnetic permeability",
+          "notes": "Derived, not a numeric literal in code: pub const MU_0 = 1. / (EPSILON_0 * C * C) at both sites, from CONST-06/CONST-07 values; JSON value is that expression evaluated (1/(8.8541878188e-12 * 299792458^2)). Used in the Yee magnetic-energy/update equations.",
+          "source": "CODATA 2022 vacuum magnetic permeability mu0 = 1.25663706127(20)e-6 H/m; code does not use the CODATA literal but derives mu0 = 1/(eps0*c^2)",
+          "symbol": "\u03bc\u2080",
+          "uncertainty": "CODATA 2022: 1.25663706127(20)e-6 H/m, relative standard uncertainty 1.6e-10 (measured since the 2019 SI revision); code-derived value (from rounded eps0 in CONST-07 and exact c) deviates -1.2e-12 relative from the CODATA 2022 central value, far below uncertainty",
+          "unit": "H/m",
+          "value": 1.2566370612685004e-06
+        }
+      ],
+      "revision": "d48b05e",
+      "slice": "constants"
+    },
+    "engineering": {
+      "audit_note": "Read-only audit at HEAD d48b05e (2026-12-29): file reads and cheap greps/git ls-files only; cargo test/build/clippy/fmt not run in that audit (build lock held by a finishing verification process), so results are reused from docs/reproducibility.md (recorded measured run 2026-12-25 at 64bc4f2) and docs/claims-audit.md (278 verified / 0 stale / 17 unguarded / 32 excluded / 327 total). No full-suite pass is claimed at HEAD: the test count is a --list enumeration only, and the full run was interrupted in that audit. CI reality was checked against the tree: no .github/workflows exists at d48b05e despite documentation claims (see EN-06). Update from the Wave-1 independent review (2026-12-29, docs/reviews/wave1-execution-engineering.md): only the cheap gates python3 scripts/check-evidence.py --check --check-matrix and cargo fmt --all --check were re-run, both passing on the working tree; clippy, the full test suite, bench --check and fresh-build were not re-run, per review scope. All entries are E1 because they evidence functional process gates (scripts, pins, audits that can fail a build), not numerical verification of physics results reproduced in this audit.",
+      "entries": [
+        {
+          "area": "Locked clean builds and toolchain pin",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/reproducibility.md",
+          "id": "EN-01",
+          "level_scope": "E1 process gate: a scripted cold-copy build with --locked and an empty target directory exists and is documented; this audit reuses the recorded run and does not re-run it, so it is not numerical verification at HEAD.",
+          "limitations": "rust-toolchain.toml pins channel 1.95.0 with rustfmt and clippy components; Cargo.toml sets rust-version 1.95, edition 2024, resolver 2, members crates/* plus xtask; Cargo.lock is tracked. scripts/fresh-build.sh copies tracked plus untracked-not-ignored files into a temp tree (no .git/, no target/), sets CARGO_TARGET_DIR to the copy and CARGO_INCREMENTAL=0, and stages cargo build --workspace --locked and cargo test --workspace --locked. The measured run recorded in docs/reproducibility.md is from 2026-12-25 at 64bc4f2 (348 files, 805 tests passed, 1222.55 s, 28 stages, Apple M4 Max) and predates HEAD d48b05e and the current 1777-test list, so it does not prove the current tree builds clean; it was not re-run in this audit. The cargo registry cache is reused (first run on a new machine needs network once); clippy/fmt stages in the script carry no --locked flag.",
+          "next_work": "Re-run scripts/fresh-build.sh at HEAD and refresh the measured-run table in docs/reproducibility.md (commit, test count, timings); until then cite the recorded run as historical, not current.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "scripts/fresh-build.sh",
+          "tests": [
+            "scripts/fresh-build.sh",
+            "rust-toolchain.toml",
+            "Cargo.toml",
+            "Cargo.lock"
+          ]
+        },
+        {
+          "area": "fmt and clippy strict gates",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/reproducibility.md",
+          "id": "EN-02",
+          "level_scope": "E1 process gate: warnings-denied clippy and fmt --check are scripted stages that exit non-zero on violation; not a numerical check. fmt --check was re-run in the Wave-1 review and passed; clippy was not re-run there.",
+          "limitations": "scripts/fresh-build.sh stages cargo clippy --workspace --all-targets -- -D warnings and cargo fmt --all --check; rust-toolchain.toml installs rustfmt and clippy with the pinned 1.95.0 toolchain; Cargo.toml workspace.lints.rust forbids unsafe_code. Recorded clean in the pre-HEAD measured run in docs/reproducibility.md and as claims-audit row R19 (verified). cargo fmt --all --check was re-run in the Wave-1 review (2026-12-29) on the working tree and passed; clippy was not re-run (review scope excludes it as too slow), so clippy cleanliness at HEAD remains reused recorded evidence, not fresh evidence. Until the Wave-1 CI workflow (EN-06) has its first green GitHub run, these gates bite locally via scripts/fresh-build.sh rather than on every push.",
+          "next_work": "Confirm the fmt/clippy stages pass on the first CI run (EN-06) so the gate runs on every push, not only on demand.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
+          "tests": [
+            "scripts/fresh-build.sh",
+            "rust-toolchain.toml",
+            "Cargo.toml"
+          ]
+        },
+        {
+          "area": "Workspace test suite enumeration (no full-pass claim at HEAD)",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/claims-audit.md",
+          "id": "EN-03",
+          "level_scope": "E1 process gate: the suite is enumerable and scripted as a --locked stage; enumeration is not passage, and no full run completed in this audit, so this is explicitly not E2.",
+          "limitations": "Per claims-audit rows R18/A01: cargo test --workspace -- --list measured 2026-12-29 lists 1777 tests (1733 library/integration + 44 doctests; one ignored cylinder refinement gives 1776 non-ignored). The full run was interrupted in this audit: claims-audit A01 records a full --no-fail-fast run cut short after 79 binaries (498 passed, 1 failed on the known README GPU pin, 1 ignored). No full-suite pass at HEAD is claimed. GPU tests skip cleanly without an adapter (device_or_skip in crates/physis-gpu/tests), so effective counts are machine-dependent. The 805-test figure in docs/reproducibility.md measured run is historical (64bc4f2).",
+          "next_work": "Complete a full cargo test --workspace --locked run at HEAD, resolve the recorded README GPU-pin failure, and record pass/fail/ignored counts before upgrading this entry beyond E1.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "cargo test --workspace --locked -- --list",
+          "tests": [
+            "scripts/fresh-build.sh",
+            "Cargo.toml"
+          ]
+        },
+        {
+          "area": "Benchmark baselines guarded by xtask bench --check",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/benchmarks.md",
+          "id": "EN-04",
+          "level_scope": "E1 process gate: a committed baseline plus a --check command that exits non-zero on band breach; the guard mechanism is evidenced, band values themselves are in the benchmarks slice, and the check was not re-run in this audit.",
+          "limitations": "docs/benchmarks.json (schema 1, commit 15e02cc91cc6ff74d8a27fbe961f174c583862b9, measured_at_unix 1798221548, adapter Apple M4 Max) holds 18 metrics with a mandatory --reason on --save in xtask/src/main.rs; bands include ORDER_BAND 0.2, DRIFT_FACTOR with DRIFT_FLOOR 1e-12, THROUGHPUT_BAND 0.30. scripts/fresh-build.sh runs a debug cargo run -p xtask -- bench --check, in which gpu_f32_throughput, coupled3d_gpu_throughput and tau_leap_speedup are skipped (release-only; also masked when no adapter or a different adapter is present). The end-to-end GPU speedup tables in docs/benchmarks.md are timing-dependent measurements and are NOT guarded by bench --check except for coupled3d_gpu_throughput; scripts/check-claims.sh covers only the deterministic CPU baselines B01-B06 and B17-B21. Baseline predates HEAD and was not re-measured in this audit.",
+          "next_work": "Re-run the release bench check at HEAD on the baseline machine and refresh docs/benchmarks.json with --save --reason if metrics legitimately moved.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "cargo run --release -p xtask -- bench --check",
+          "tests": [
+            "xtask/src/main.rs",
+            "docs/benchmarks.json",
+            "scripts/fresh-build.sh"
+          ]
+        },
+        {
+          "area": "Claims audit and check-claims.sh drift guard",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/claims-audit.md",
+          "id": "EN-05",
+          "level_scope": "E1 process gate: a scripted doc-vs-tree comparison that fails on drift; it guards documented values against the tree, not the independent truth of those values.",
+          "limitations": "Audit totals at HEAD: 278 verified, 0 stale, 17 unguarded, 32 excluded, 327 total. scripts/check-claims.sh covers only the verified subset with a cheap deterministic printed reproduction (174 check_sed invocations in the script as read) and reads expected values from the Documented value column of docs/claims-audit.md, so editing an audited value changes the expectation: it catches doc-vs-tree drift, including a wrong edit to the audit table, but it is not an independent oracle. The 17 unguarded rows (G13, G14, G16, G17, G23, D02, D06, D07, D18, P19, H05, H07, H08, Q21, A06, A07, A19) and 32 excluded (timing/hardware-dependent) rows are intentionally not checked. Not re-run in this audit.",
+          "next_work": "Give each of the 17 unguarded rows a fixture or reproduction, or delete the row at the next audit, per docs/claims-audit.md; do not carry unguarded rows forward as verified.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "scripts/check-claims.sh",
+          "tests": [
+            "scripts/check-claims.sh",
+            "docs/claims-audit.md"
+          ]
+        },
+        {
+          "area": "CI matrix: fmt/clippy/test on macOS/Ubuntu/Windows; release bench on macOS",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/benchmarks.md",
+          "id": "EN-06",
+          "level_scope": "E1 process gate: the workflow file implements the documented matrix; the audit finding (no workflow at d48b05e) is superseded by adding .github/workflows/ci.yml in this Wave-1 working tree. A green GitHub run is still required to prove the matrix executes; until the first push runs it, this evidences the gate definition, not a passed run.",
+          "limitations": "At d48b05e no .github directory existed (verified by git ls-files in this audit) although docs/benchmarks.md, docs/reproducibility.md and README.md claimed a CI matrix. Wave 1 adds .github/workflows/ci.yml implementing the documented matrix: fmt --check, clippy -D warnings and cargo test --workspace --locked on macos-latest/ubuntu-latest/windows-latest, the evidence-registry check on Ubuntu, and a release physis-cli build plus xtask bench --check on macOS. The workflow has not yet run on GitHub runners in this audit, so claims that pushes are gated remain unproven until the first successful Actions run; local enforcement remains scripts/fresh-build.sh and scripts/check-claims.sh (neither is a CI step: CI replicates fresh-build's core stages, and check-claims.sh stays local-only, as no document claims it runs in CI). Two scope caveats: (1) the evidence-registry step is documented in docs/capability-matrix.md and docs/scientific-roadmap.md, not in the CI sections of docs/benchmarks.md or docs/reproducibility.md, so those two pages' CI lists are incomplete (doc fix outside this slice's edit scope); (2) GitHub-hosted macos-latest is not the Apple M4 Max baseline machine in docs/benchmarks.json, so per the masked-metrics rule in docs/benchmarks.md the GPU throughput metrics (gpu_f32_throughput, coupled3d_gpu_throughput) will be skipped/masked in CI and the macOS bench job guards the deterministic CPU metrics plus tau_leap_speedup, not M4 GPU throughput. Full workspace tests in debug are slow (measured partial run: 79 binaries in ~27 min on a shared machine), hence the 180-minute job timeout.",
+          "next_work": "Push and confirm the first green Actions run on all three OS jobs plus the macOS bench job; record the run link/date here and in docs/reproducibility.md, then treat the CI claims in README.md/docs/benchmarks.md as evidenced.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace --locked (check job, macos-latest/ubuntu-latest/windows-latest); python3 scripts/check-evidence.py --check --check-matrix (Ubuntu job only); cargo build --release -p physis-cli && cargo run --release -p xtask -- bench --check (bench job, macos-latest)",
+          "tests": [
+            ".github/workflows/ci.yml",
+            "scripts/fresh-build.sh"
+          ]
+        },
+        {
+          "area": "docs_snippets docs-as-tests guard",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/quickstart.md",
+          "id": "EN-07",
+          "level_scope": "E1 process gate: a cargo test target that executes documented commands and fails when CLI output drifts from documented blocks; functional/doc-drift evidence, not numerical verification, and not re-run in this audit.",
+          "limitations": "crates/physis-cli/tests/docs_snippets.rs pins documented check/run reports from README.md, docs/quickstart.md, docs/architecture.md and examples/README.md (e.g. documented_check_commands_match_cli, quickstart_run_report_matches_cli, architecture_outputs_match_cli, tiled_conduction_run_matches_cli, mpm_*_run_matches_docs), as itemised throughout docs/claims-audit.md. GPU variants (gpu_coupled_run_outputs_match_cli, gpu_3d_thermal_run_outputs_match_cli, tiled_gpu_conduction_run_matches_cli, gpu_tiled_and_adaptive_benchmark_layouts_match_cli) skip without an adapter and therefore verify nothing on headless machines. Coverage is partial: the 17 unguarded claims-audit rows have no such pin (EN-05). Not re-run in this audit.",
+          "next_work": "Extend docs_snippets (or companion fixtures) to cover the 17 unguarded claims, and run this target in CI on a machine with a GPU adapter if GPU pins are to count as evidence.",
+          "owner": "J - Independent review, integration and release engineering",
+          "reproduce": "cargo test --locked -p physis-cli --test docs_snippets -- --nocapture",
+          "tests": [
+            "crates/physis-cli/tests/docs_snippets.rs"
+          ]
+        }
+      ],
+      "revision": "d48b05e",
+      "slice": "engineering"
+    },
+    "equations": {
+      "entries": [
+        {
+          "area": "Equation compiler",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/equations.md",
+          "id": "EQ-01",
+          "level_scope": "smooth-mode convergence (accuracy, optional stencil, two-level 8->16 refinement), analytic mean plus conservation (compiler), exact gyro/oscillator and shared-rate solutions (vector_laws, mass_matrix), and masked conservation (region)",
+          "limitations": "First-order-in-time evolution laws on Cartesian 2D/3D grids; periodic or no-flux boundaries only. Masked and mesh-imported regions are staircase whole cells sampled at centres (no fractional cell volumes, subcell geometry, or moving boundaries); variable mass matrices, general algebraic constraints and implicit advection are outside the compiler.",
+          "next_work": "Fractional-volume/moving-region geometry, additional boundary conditions, and implicit advection.",
+          "owner": "A - Programming language and mathematical compiler",
+          "reproduce": "cargo test --locked -p physis-equations --test accuracy && cargo test --locked -p physis-equations --test compiler",
+          "tests": [
+            "crates/physis-equations/tests/vector_laws.rs",
+            "crates/physis-equations/tests/mass_matrix.rs",
+            "crates/physis-equations/tests/region.rs",
+            "crates/physis-equations/tests/accuracy.rs",
+            "crates/physis-equations/tests/compiler.rs"
+          ]
+        },
+        {
+          "area": "Time integration",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/equations.md",
+          "id": "EQ-02",
+          "level_scope": "discrete-mode match and first-order temporal convergence (imex, two dt levels); temporal refinement to the Neumann mode (global_newton, two step counts) plus discrete cross-diffusion solution",
+          "limitations": "IMEX treats reactions, transport and cross-diffusion explicitly; global Newton couples reactions and diffusion implicitly but advection is explicit SSP-RK2 and CFL-limited. All implicit integrators require the second-order diffusion stencil (limited fourth order is rejected).",
+          "next_work": "Implicit advection (and implicit reactions/cross-diffusion for IMEX); three-level temporal-refinement studies.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --test imex && cargo test --locked -p physis-equations --test global_newton",
+          "tests": [
+            "crates/physis-equations/tests/imex.rs",
+            "crates/physis-equations/tests/global_newton.rs"
+          ]
+        },
+        {
+          "area": "Solid heat transfer",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/solid.md",
+          "id": "EQ-03",
+          "level_scope": "cosine convergence and affine exactness (tetra); volume and mean preserved on refinement (solid CLI)",
+          "limitations": "Single scalar field with constant (uniform) diffusivity, optional constant forcing and insulated boundaries, on conforming linear tetrahedra (or a single star-shaped OBJ/STL fan). Thin elements force small steps and obtuse elements can overshoot; mesh intersections between unrelated elements are not fully detected.",
+          "next_work": "Variable material properties, non-insulated boundary loads, and mesh-quality-aware stepping.",
+          "owner": "C - Geometry, mesh generation and materials",
+          "reproduce": "cargo test --locked -p physis-equations --test tetra && cargo test --locked -p physis-cli --test solid",
+          "tests": [
+            "crates/physis-equations/tests/tetra.rs",
+            "crates/physis-cli/tests/solid.rs"
+          ]
+        },
+        {
+          "area": "Grid exchange",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/grid-exchange.md",
+          "id": "EQ-04",
+          "level_scope": "E2 (bounded) for overlap: analytic exponential exchange rates and energy conservation asserted to ~2e-10 relative (uniform fields, partial cell, hot/cold patch, stiff and zero-conductance limits) across nonmatching 2D/3D grid pairings; no grid-convergence order claimed for non-uniform fields. coupling3d particle transfer asserted against Stokes/Schiller-Naumann terminal velocity within 10% (measured 0.15%) with momentum-ledger closure <1e-10.",
+          "limitations": "Overlap requires same-dimension axis-aligned boxes with positive shared area/volume, a temp field on each side, and constant capacities/conductance; a partially covered cell still uses its whole heat capacity and touching faces alone transfer nothing. Non-uniform-field accuracy under refinement is not asserted. The coupling3d MPM-fluid transfer is formulated in docs/architecture.md, not in grid-exchange.md.",
+          "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a general interaction graph with rollback for coupled exchanges.",
+          "owner": "D - Runtime and multiphysics coupling",
+          "reproduce": "cargo test --locked -p physis-equations --test overlap && cargo test --locked -p physis-mpm --test coupling3d",
+          "tests": [
+            "crates/physis-equations/tests/overlap.rs",
+            "crates/physis-mpm/tests/coupling3d.rs"
+          ]
+        },
+        {
+          "area": "Continuum flow and heat",
+          "evidence_level": "E3",
+          "formulation_doc": "docs/architecture.md",
+          "id": "EQ-05",
+          "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.0910/St 0.2730 vs published 3.22/0.30); the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
+          "limitations": "Benchmarks cover laminar regimes on the stated grids only: Ghia at Re=100 (32x32), cylinder at 6 cells/D with a Brinkman-smeared boundary (refined check ignored by default), de Vahl Davis at Ra<=1e4, and Rayleigh-Benard rolls at solver Pr=1 against Pr=0.71/7 references. MMS evidence is for smooth periodic manufactured fields; the Poiseuille check uses a single grid per configuration.",
+          "next_work": "Matched-Pr Rayleigh-Benard reruns (Pr=0.71, and Pr=7 at Ra=3000), routine running of the refined cylinder check, and turbulent/high-Re benchmarks.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-discir --test flow_cavity && cargo test --locked -p physis-discir --test cylinder_drag && cargo test --locked -p physis-discir --test heat3d_mode && cargo test --locked -p physis-discir --test natural_convection_cavity && cargo test --locked -p physis-discir --test mms_coupled && cargo test --locked -p physis-discir --test inflow_outflow_channel && cargo test --locked -p physis-discir --test rayleigh_benard_finite_amplitude",
+          "tests": [
+            "crates/physis-discir/tests/flow_cavity.rs",
+            "crates/physis-discir/tests/cylinder_drag.rs",
+            "crates/physis-discir/tests/heat3d_mode.rs",
+            "crates/physis-discir/tests/natural_convection_cavity.rs",
+            "crates/physis-discir/tests/mms_coupled.rs",
+            "crates/physis-discir/tests/inflow_outflow_channel.rs",
+            "crates/physis-discir/tests/rayleigh_benard_finite_amplitude.rs"
+          ]
+        },
+        {
+          "area": "DAE integration",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-06",
+          "level_scope": "analytic exponential-decay endpoint (y within 1e-6, z within 1e-10) and nonlinear reciprocal system y=1/(1+t) with constraint residual <1e-10 at stored steps; inconsistent z0 projection (dae)",
+          "limitations": "Library-level API in physis-equations, not .phys language syntax or DAE classification in the compiler. Semi-explicit index-1 only; dense finite-difference Jacobian in z; explicit RK4 in y on a fixed uniform step (stiff differential modes bound dt); inconsistent z0 is projected rather than diagnosed.",
+          "next_work": ".phys DAE classification with consistent-initialisation reporting, sparse Jacobians, adaptive/implicit time stepping for stiff differential modes.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib dae",
+          "tests": [
+            "crates/physis-equations/src/dae.rs"
+          ]
+        },
+        {
+          "area": "Tensor elasticity",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-07",
+          "level_scope": "transverse shear standing-mode period errors 2.61% (nx=16), 0.64% (nx=32), 0.16% (nx=64) vs analytic L/c_s=1; rigid-translation null response <1e-14; momentum drift 2.1e-17 over 200 steps (tensor)",
+          "limitations": "Library-level API in physis-equations, not .phys tensor-law syntax or compiler classification. 2D periodic uniform Cartesian grid, small-strain isotropic linear elasticity only; central-gradient/central-divergence wide (2dx) stencil with measured dispersion; no boundaries, anisotropy, finite deformation, plasticity or fracture.",
+          "next_work": ".phys tensor-law classification, boundary conditions and anisotropy, compact-stencil or FEM elasticity cross-check.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib tensor -- --nocapture",
+          "tests": [
+            "crates/physis-equations/src/tensor.rs"
+          ]
+        },
+        {
+          "area": "Weak-form finite elements",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-08",
+          "level_scope": "manufactured-solution L2 errors n=4/n=6/n=8 = 1.87e-2/8.19e-3/4.58e-3 (ratio err4/err8=4.09 over one h halving, order ~2.0) and variable-conductivity case 1.87e-2 -> 4.56e-3 (fem)",
+          "limitations": "Library-level API in physis-equations, not a .phys weak-form syntax or general variational compiler. Scalar P1 Poisson only: Dirichlet elimination only, centroid-sampled conductivity, lumped nodal source quadrature, structured unit-cube generator (arbitrary conforming TetMesh accepted); no Neumann/mixed conditions, higher order, time-dependent or nonlinear problems.",
+          "next_work": "General weak forms beyond Poisson P1 (mixed conditions, vector/time-dependent problems), higher-order elements, unstructured-mesh convergence studies.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib fem -- --nocapture",
+          "tests": [
+            "crates/physis-equations/src/fem.rs"
+          ]
+        },
+        {
+          "area": "Eigenproblems and optimisation",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-09",
+          "level_scope": "known 2x2/diagonal spectra, SPD reconstruction and orthonormality residuals <1e-11, 1D Laplacian modes vs analytic 2-2cos(pi/6) (eigen); analytic quadratic gradient within 1e-7, BFGS quadratic minimiser within 1e-6 (f<1e-12) and Rosenbrock f<1e-8 (optimize)",
+          "limitations": "Library-level APIs in physis-equations, not .phys syntax. Dense symmetric eigenproblems only (Vec<Vec<f64>>, small matrices; no generalised/non-symmetric/sparse/partial eigensolvers). BFGS unconstrained and smooth-only with central finite-difference gradients (no AD/analytic-gradient path, constraints, or Wolfe search); Rosenbrock/quadratic minima are textbook analytic cases only.",
+          "next_work": "Sparse and generalised eigensolvers, analytic/AD gradients, constrained optimisation, and non-textbook verification problems.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib eigen && cargo test --locked -p physis-equations --lib optimize",
+          "tests": [
+            "crates/physis-equations/src/eigen.rs",
+            "crates/physis-equations/src/optimize.rs"
+          ]
+        },
+        {
+          "area": "Stochastic integrators",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-10",
+          "level_scope": "seeded path reproducibility is exact; pure-diffusion summed variance 2.917 vs exact 3 at t=1, OU long-path variance 0.195 vs stationary 0.2133, GBM means within asserted 15% band of exp(0.5) (measured ~9% low, 400 seeded paths) (stochastic)",
+          "limitations": "Library-level API in physis-equations using physis-core SimpleRng, not .phys stochastic-law syntax. E1: moment checks are Monte-Carlo bands on seeded paths, with no strong/weak convergence-order study claimed. Milstein requires diagonal diffusion and caller-supplied dg; Euler-Maruyama allows full diffusion.",
+          "next_work": "Strong/weak order refinement studies with MC error bars, full-diffusion Milstein, and .phys stochastic-law classification.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-equations --lib stochastic -- --nocapture",
+          "tests": [
+            "crates/physis-equations/src/stochastic.rs"
+          ]
+        },
+        {
+          "area": "Advanced time integration",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-11",
+          "level_scope": "BDF2 decay error ratios in (3,5) per dt halving (order ~2.0) and stiff manufactured error <1e-3 at t=2; velocity-Verlet position error <0.02 at t=10 with energy error below explicit Euler; RK45 decay <1e-7 and oscillator <1e-4 at t=20 (integrators)",
+          "limitations": "Library-level API in physis-discir over dense Vec<f64> closures, not .phys solver syntax. BDF2 implicit solves use dense finite-difference Jacobians at fixed step (no adaptivity/order switching); velocity Verlet requires separable conservative forces; RK45 returns only the final state (no dense output). Evidence is the named decay/oscillator/stiff cases only.",
+          "next_work": "Adaptive BDF/RK step control studies, sparse or analytic Jacobians for larger systems, dense output for RK45.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib integrators",
+          "tests": [
+            "crates/physis-discir/src/integrators.rs"
+          ]
+        },
+        {
+          "area": "Lattice Boltzmann",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-12",
+          "level_scope": "Poiseuille centreline velocity 0.045250 vs analytic 0.045375 (-0.3%, H=11); equilibrium moments match rho/momentum to 1e-13; mass drift <1e-10 over 500 forced steps (lbm)",
+          "limitations": "Library-level API in physis-discir, not .phys discretisation syntax. 2D D2Q9 BGK in lattice units (low Mach) on rectangular channel/periodic lattices only; Guo-lite velocity-shift forcing is not second-order accurate at large force (module doc); no free-surface, multiphase or thermal LBM; single-grid Poiseuille check, no refinement study.",
+          "next_work": "Full Guo forcing, grid-refinement Poiseuille study, non-rectangular boundaries and thermal/multiphase extensions.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib lbm -- --nocapture",
+          "tests": [
+            "crates/physis-discir/src/lbm.rs"
+          ]
+        },
+        {
+          "area": "Smoothed particle hydrodynamics",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-13",
+          "level_scope": "cubic-spline kernel Simpson normalisation 1.000000000000; interior uniform-lattice density ratio 1.000862 vs m/h^2 (+0.09%); pairwise heat drift 1.2e-16 relative and relaxation to uniform mean (sph)",
+          "limitations": "Library-level kernel slice in physis-discir, not .phys SPH syntax and not SPH hydrodynamics as a whole: particles are fixed (no advection, momentum/pressure forces, neighbour search, or free surface); O(n^2) summation; heat diffusion folds the standard factorisation into an effective kappa; explicit-step stability is the caller's obligation. E1 because no hydrodynamic PDE solution is verified.",
+          "next_work": "Moving-particle SPH with momentum/pressure and a verified hydrodynamic reference problem, neighbour search, refinement/convergence study.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib sph -- --nocapture",
+          "tests": [
+            "crates/physis-discir/src/sph.rs"
+          ]
+        },
+        {
+          "area": "Sparse linear algebra and conditioning",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-14",
+          "level_scope": "CSR matvec matches dense definition to 1e-12 (fixed-seed rectangular), dense round-trip/identity/storage rejection asserted, Gershgorin enclosure exactly [1,3] for [[2,1],[1,2]], PCG Jacobi Poisson recovery max error <1e-9, SSOR 21 vs Jacobi/identity 58 iterations at tol 1e-10 on poisson2d(16) (sparse)",
+          "limitations": "Library-level API in physis-discir, not .phys syntax. PCG requires SPD matrices (caller obligation); Gershgorin enclosures are spectral bounds, not condition-number estimates, and diagonal dominance is the documented weak sense. No direct solver, GMRES, or algebraic multigrid in this module (discir multigrid pressure path is separate); dense helpers suit modest sizes.",
+          "next_work": "Condition-number estimation, GMRES/direct solvers, algebraic multigrid beyond the geometric multigrid pressure path, larger-scale sparse verification.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib sparse -- --nocapture",
+          "tests": [
+            "crates/physis-discir/src/sparse.rs"
+          ]
+        }
+      ],
+      "revision": "d48b05e",
+      "slice": "equations"
+    },
+    "execution": {
+      "entries": [
+        {
+          "area": "Parallel execution",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/parallel.md",
+          "id": "EX-01",
+          "level_scope": "E2 (bounded): second-order heat accuracy and slab matching (parallel) and discrete-mode/forcing match (diffusion), for distributed diffusion on uniform 2D grids and the tested GPU diffusion configurations only, and only where a GPU adapter is present for the GPU tests (see limitations)",
+          "limitations": "Distributed diffusion covers uniform 2D grids only; other transport models, nonuniform coefficients and GPU computation use separate code paths or remain outside this backend. Scaling and numerical agreement must be measured on the target hardware for each operator. The Launched backend is exercised only with local rank commands (docs/parallel.md records that the measurements used no remote hosts); no MPI, multi-GPU or remote-host deployment claim is made at this revision. Three of the four tests in crates/physis-gpu/tests/diffusion.rs return early on GpuError::NoAdapter, so on a machine without an adapter they pass while verifying no GPU numerics; only diffusion_stages_validate_without_an_adapter (WGSL validation) runs headless.",
+          "next_work": "Measure scaling and numerical agreement on the target hardware for each operator.",
+          "owner": "F - CPU, GPU and distributed computing",
+          "reproduce": "cargo test --locked --release -p physis-discir --test parallel && cargo test --locked --release -p physis-gpu --test diffusion",
+          "tests": [
+            "crates/physis-discir/tests/parallel.rs",
+            "crates/physis-gpu/tests/diffusion.rs"
+          ]
+        },
+        {
+          "area": "Interfaces and inspection",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/reference/json.md",
+          "id": "EX-02",
+          "level_scope": "E1: functional round-trip and ABI tests (export, c_abi) for offline inspection and local bindings; no numerical-accuracy claim for inspection formats",
+          "limitations": "Offline inspection and local bindings are available; a common simulation session and portable restart format remain planned. The export and c_abi checks cover functional round-trip and C ABI behaviour at the tested configurations, not numerical accuracy of inspection formats. formulation_doc (docs/reference/json.md) documents the JSON reports only; the VTI/PNG/PVD export formats and C ABI surface are evidenced by the listed tests and bindings/include/physis.h, not by that page alone. The cc and python3 host sub-tests in c_abi.rs skip cleanly when those tools are absent, so they verify nothing on such a machine.",
+          "next_work": "A common simulation session and portable restart format remain planned.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-cli --test export && cargo test --locked -p physis-ffi --test c_abi",
+          "tests": [
+            "crates/physis-cli/tests/export.rs",
+            "crates/physis-ffi/tests/c_abi.rs"
+          ]
+        },
+        {
+          "area": "Surrogate models",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/reference/surrogate.md",
+          "id": "EX-03",
+          "level_scope": "E1: exact-sum ledger and zero-drift steps (conservation) with regime and fallback behaviour in docs/reference/surrogate.md; no E2/E3 claim",
+          "limitations": "The learned operator is a CPU reference, not a general accelerator, accepted only in the four documented fixed regimes (2D diffusion 32x32 Neumann; 2D advection-diffusion 32x32 periodic; 3D advection-diffusion 16x16x16 periodic; 3D Taylor-Green advection-diffusion 16x16x16 periodic) under the documented lattice, state [0.5, 1.5], smoothness, uniform diffusivity 1e-3 m2/s, trained coarse step and velocity conditions. Outside those regimes the CLI falls back to the FVM reference. error_bound does not tune the operator or its regime acceptance, but it is not inert: the CLI compares each surrogate step against the FVM reference and discards the surrogate run, falling back before export, if the relative L2 error exceeds error_bound (crates/physis-cli/src/simulate.rs, a_violated_error_bound_falls_back_before_export). Check error and fallback behaviour within the documented parameter range before using a surrogate in a coupled run.",
+          "next_work": "Check error and fallback behavior within the documented parameter range before using a surrogate in a coupled run; a general homogenisation, dynamic model-selection or ML pipeline remains planned (Phase 14).",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-surrogate --test conservation && cargo test --locked -p physis-surrogate --test regime && cargo test --locked -p physis-surrogate --test acceptance && cargo test --locked -p physis-surrogate --test three_d && cargo test --locked -p physis-cli --test acceptance surrogate",
+          "tests": [
+            "crates/physis-surrogate/tests/conservation.rs",
+            "crates/physis-surrogate/tests/regime.rs",
+            "crates/physis-surrogate/tests/acceptance.rs",
+            "crates/physis-surrogate/tests/three_d.rs",
+            "crates/physis-cli/tests/acceptance.rs"
+          ]
+        }
+      ],
+      "revision": "d48b05e",
+      "slice": "execution"
+    },
+    "physical": {
+      "entries": [
+        {
+          "area": "Simulation experiments (`physis simulate` / standalone `experiment`)",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/simulations.md",
+          "id": "PM-01",
+          "level_scope": "CLI functional, CSV, SI-conversion and failure-atomicity tests for the entry points; physics levels are those of the domain rows below",
+          "limitations": "Wave/acoustics may run on GPU; other experiments run on CPU. Conservation alone does not qualify splash or cloud shapes.",
+          "next_work": "Physics levels are those of the domain rows below",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-cli --test experiments --test experiment_modules",
+          "tests": [
+            "crates/physis-cli/tests/experiments.rs",
+            "crates/physis-cli/tests/experiment_modules.rs",
+            "crates/physis-sim/tests/geometry.rs"
+          ]
+        },
+        {
+          "area": "Rigid contact and fracture",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/contact-solver.md",
+          "id": "PM-02",
+          "level_scope": "analytic elastic impacts and exact inertia/precession, plus momentum and energy balances (contact, contact_tensor, fracture); no refinement-convergence claim; fracture splitting formulation is in docs/fracture.md, not in the linked contact-solver doc",
+          "limitations": "Check penetration and impulse balance for the chosen geometry and step size.",
+          "next_work": "Fracture predictions require material calibration.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test contact",
+          "tests": [
+            "crates/physis-sim/tests/contact.rs",
+            "crates/physis-sim/tests/contact_tensor.rs",
+            "crates/physis-sim/tests/fracture.rs"
+          ]
+        },
+        {
+          "area": "Structures and earthquakes",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/truss.md",
+          "id": "PM-03",
+          "level_scope": "frame mode/critical-load convergence and Newmark quadratic convergence to the closed-form step response (frame, seismic); truss closed-form cases; seismic governing equations (M u'' + C u' + K u = -M 1 a_ground) are in docs/seismic.md, not in the linked truss doc",
+          "limitations": "Elastic frame buckling and prescribed ground motion have separate models.",
+          "next_work": "Nonlinear building collapse and soil interaction need additional physics.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test frame",
+          "tests": [
+            "crates/physis-sim/tests/truss.rs",
+            "crates/physis-sim/tests/frame.rs",
+            "crates/physis-sim/tests/seismic.rs"
+          ]
+        },
+        {
+          "area": "Deformable materials",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/adr/0013-material-point-method.md",
+          "id": "PM-04",
+          "level_scope": "z-bar analytic wave speed, J2 yield and damage-dissipation budget (material_3d); analytic bar wave-speed check (wave_speed)",
+          "limitations": "Material-point tests exercise specific constitutive laws only. The scalar damage law behind the dissipation budget is documented in the material_3d/plastic_damage tests and docs/architecture.md, not in the linked ADR, which still lists fracture/damage as deferred.",
+          "next_work": "Compare damage and failure against independent measurements for each material.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-mpm --test material_3d",
+          "tests": [
+            "crates/physis-mpm/tests/wave_speed.rs",
+            "crates/physis-mpm/tests/plastic_damage.rs",
+            "crates/physis-mpm/tests/material_3d.rs"
+          ]
+        },
+        {
+          "area": "Water and flooding",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/fluids.md",
+          "id": "PM-05",
+          "level_scope": "Ritter dam-break convergence and lake-at-rest balance (shallow); hydrostatic/Laplace checks (flood3d); exact droplet ballistics only (liquid)",
+          "limitations": "Shallow water averages over depth; the 3D flood model uses whole-cell terrain and omits resolved air and surface tension; splash particles do not predict droplet size.",
+          "next_work": "Resolve air and surface tension in the 3D flood model and droplet-size prediction for splash particles.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test shallow",
+          "tests": [
+            "crates/physis-sim/tests/shallow.rs",
+            "crates/physis-sim/tests/flood3d.rs",
+            "crates/physis-sim/tests/liquid.rs"
+          ]
+        },
+        {
+          "area": "Gas and reactions",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/simulations.md",
+          "id": "PM-06",
+          "level_scope": "Sod convergence to the exact profile (gas); exact mass-action solutions (gas_chemistry); analytic diffusion-length profile (spatial)",
+          "limitations": "Simplified rate laws require separate checks for each fuel, mixture and temperature range. Formulation is split: Euler gas equations in docs/fluids.md and reaction rate laws in docs/adr/0008-reaction-kinetics.md (which predates the spatial SSA solver); the linked docs/simulations.md documents these experiments only qualitatively and states no Euler, finite-rate or spatial-SSA equations.",
+          "next_work": "Document the finite-rate chemistry and spatial-SSA governing equations in a formulation doc; separate checks for each fuel, mixture and temperature range.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test gas",
+          "tests": [
+            "crates/physis-sim/tests/gas.rs",
+            "crates/physis-sim/tests/gas_chemistry.rs",
+            "crates/physis-reaction/tests/spatial.rs"
+          ]
+        },
+        {
+          "area": "Weather",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/simulations.md",
+          "id": "PM-07",
+          "level_scope": "equilibrium, settling-flux and water/energy-budget checks (weather, weather_frozen); no observed-weather comparison; vertical-profile initialization is documented in docs/weather-profile.md",
+          "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. Reproduce currently fails 2 of 21 weather tests in the Wave-1 working tree (background_profile humidity at 1e-12 and unstable-layer smoke at 1e-13) after the uncommitted 9.81 to 9.80665 change in crates/physis-sim/src/weather.rs; re-verify green after the constants migration.",
+          "next_work": "Terrain forcing and comparison with observed weather remain open.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test weather",
+          "tests": [
+            "crates/physis-sim/tests/weather.rs",
+            "crates/physis-sim/tests/weather_frozen.rs"
+          ]
+        },
+        {
+          "area": "Integrated environments",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/environment.md",
+          "id": "PM-08",
+          "level_scope": "synchronized coupled-scene and CLI frame/export functional tests (coast, environment CLI); tree cantilever analytic displacement (landscape)",
+          "limitations": "Trees use a single bending mode; aircraft use point-mass motion with prescribed forces.",
+          "next_work": "Detailed tree mechanics and aircraft attitude dynamics remain open.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test coast",
+          "tests": [
+            "crates/physis-sim/tests/coast.rs",
+            "crates/physis-sim/tests/landscape.rs",
+            "crates/physis-cli/tests/environment.rs"
+          ]
+        },
+        {
+          "area": "Marine motion",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/marine.md",
+          "id": "PM-09",
+          "level_scope": "closed-form drag, Archimedes and terminal-speed checks (marine); no convergence or field-data claim",
+          "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. Reproduce currently fails archimedes_force_and_terminal_speed_match_closed_forms in the Wave-1 working tree: buoyancy() now uses 9.80665 while the test expects 9.81 at 1e-12 (uncommitted change in crates/physis-sim/src/marine.rs; code and test agree at slice revision d48b05e); re-verify green after the constants migration.",
+          "next_work": "Two-way feedback on the water requires further coupling.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test marine",
+          "tests": [
+            "crates/physis-sim/tests/marine.rs"
+          ]
+        },
+        {
+          "area": "Electrical and thermal fields",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/simulations.md",
+          "id": "PM-10",
+          "level_scope": "constant-field/parabolic-slab exact checks and homogeneous-box analytic heating at tested configurations (electrostatic, electrothermal); no refinement study cited",
+          "limitations": "No refinement study cited; check the supported conductivity and boundary assumptions before applying the heating model to new devices.",
+          "next_work": "Check the supported conductivity and boundary assumptions before applying the heating model to new devices.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test electrostatic",
+          "tests": [
+            "crates/physis-sim/tests/electrostatic.rs",
+            "crates/physis-sim/tests/electrothermal.rs"
+          ]
+        },
+        {
+          "area": "Sound, light and electromagnetic waves",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/simulations.md",
+          "id": "PM-11",
+          "level_scope": "second-order convergence to exact duct/plane-wave solutions (acoustics, em); Snell/Fresnel analytic cases only (optics)",
+          "limitations": "Ray interface tests cover refraction and reflection only; Snell/Fresnel analytic cases only for optics.",
+          "next_work": "Wave propagation requires separate resolution and dispersion checks.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test acoustics",
+          "tests": [
+            "crates/physis-sim/tests/acoustics.rs",
+            "crates/physis-sim/tests/optics.rs",
+            "crates/physis-sim/tests/em.rs"
+          ]
+        },
+        {
+          "area": "Gravity and orbits",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/orbit.md",
+          "id": "PM-12",
+          "level_scope": "Kepler return at fourth order plus long-run invariants (orbit); incident-flux/albedo budget checks (solar; the solar.rs budget is the weather-air solar-energy ledger, distinct from the orbit flux/equilibrium checks in orbit.rs)",
+          "limitations": "Newtonian gravity and idealized radiation support orbital examples.",
+          "next_work": "Stellar interiors and evolution remain planned.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked --release -p physis-sim --test orbit",
+          "tests": [
+            "crates/physis-sim/tests/orbit.rs",
+            "crates/physis-sim/tests/solar.rs"
+          ]
+        }
+      ],
+      "revision": "d48b05e",
+      "slice": "physical"
+    }
+  }
+}

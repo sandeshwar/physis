@@ -11,6 +11,17 @@ use crate::lower::EquationConfig;
 pub(crate) struct Report {
     integrator: physis_equations::Integrator,
     fields: Vec<Summary>,
+    /// Final values for `--checkpoint-out`: a `values` entry mirroring
+    /// the selected output field, followed by every declared field
+    /// under its own name.
+    final_values: Vec<(String, Vec<f64>)>,
+}
+
+impl Report {
+    /// The final field values carried for checkpoint writing.
+    pub(crate) fn checkpoint_fields(&self) -> &[(String, Vec<f64>)] {
+        &self.final_values
+    }
 }
 
 #[derive(Debug)]
@@ -95,6 +106,11 @@ pub(crate) fn summarize(
             integral,
         });
     }
+    let mut final_values = Vec::with_capacity(result.values.len() + 1);
+    final_values.push(("values".to_string(), result.values[config.output].clone()));
+    for (field, values) in config.program.fields().iter().zip(&result.values) {
+        final_values.push((field.name.clone(), values.clone()));
+    }
     Ok(Outcome {
         backend,
         steps: result.steps,
@@ -115,6 +131,7 @@ pub(crate) fn summarize(
         equations: Some(Report {
             integrator: result.integrator,
             fields: summaries,
+            final_values,
         }),
         field: Some(frame(config, &result.values[config.output])?),
     })

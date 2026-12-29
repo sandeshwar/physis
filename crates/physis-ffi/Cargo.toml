@@ -17,6 +17,7 @@ physis-mpm.workspace = true
 physis-physir.workspace = true
 physis-syntax.workspace = true
 physis-reaction.workspace = true
+physis-runtime.workspace = true
 
 # The workspace forbids `unsafe` outright. This crate is the one place where
 # the C ABI needs raw-pointer shims, so it denies the lint here and allows it

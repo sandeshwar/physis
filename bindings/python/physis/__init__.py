@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 
 __all__ = [
     "check",
+    "checkpoint_info",
     "run_file",
     "version",
     "PHYSIS_OK",
@@ -179,3 +181,80 @@ def run_file(path) -> dict:
         # elapsed_seconds can gain digits on the next run.
         capacity = max(2 * capacity, needed.value + 64)
     raise RuntimeError("physis: report size kept changing; the buffer was never large enough")
+
+
+def checkpoint_info(path) -> dict:
+    """Inspect a runtime checkpoint JSON file.
+
+    Reads a checkpoint written by ``physis run --checkpoint-out`` (the
+    ``physis-runtime`` checkpoint shape) using only the stdlib ``json``
+    parser; no FFI call is made. Returns a dict with ``format_version``,
+    ``solver_id``, ``step``, ``time``, ``rng_state``, ``fields`` (field
+    name -> number of values) and ``pending_events`` (the number of
+    pending events).
+
+    Raises :class:`ValueError` on malformed checkpoint JSON or an
+    unsupported ``format_version`` (anything other than 1). A missing
+    file raises :class:`OSError`.
+    """
+    with open(path, encoding="utf-8") as handle:
+        try:
+            data = json.load(handle)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"malformed checkpoint JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("malformed checkpoint: expected a JSON object")
+    for key in ("format_version", "solver_id", "step", "time", "rng_state", "fields", "pending_events"):
+        if key not in data:
+            raise ValueError(f"malformed checkpoint: missing key '{key}'")
+    version = data["format_version"]
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(f"malformed checkpoint: format_version must be an integer, got {version!r}")
+    if version != 1:
+        raise ValueError(f"unsupported checkpoint format version {version} (expected 1)")
+    solver_id = data["solver_id"]
+    if not isinstance(solver_id, str):
+        raise ValueError(f"malformed checkpoint: solver_id must be a string, got {solver_id!r}")
+    step = data["step"]
+    rng_state = data["rng_state"]
+    for key, value in (("step", step), ("rng_state", rng_state)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"malformed checkpoint: {key} must be a non-negative integer, got {value!r}")
+    time = data["time"]
+    if isinstance(time, bool) or not isinstance(time, (int, float)) or not math.isfinite(time):
+        raise ValueError(f"malformed checkpoint: time must be a finite number, got {time!r}")
+    raw_fields = data["fields"]
+    field_lengths: dict = {}
+    if isinstance(raw_fields, dict):
+        field_items = iter(raw_fields.items())
+    elif isinstance(raw_fields, list):
+        def _pairs():
+            for entry in raw_fields:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    raise ValueError(f"malformed checkpoint: each field must be a [name, values] pair, got {entry!r}")
+                yield entry[0], entry[1]
+
+        field_items = _pairs()
+    else:
+        raise ValueError(f"malformed checkpoint: fields must be a list of [name, values] pairs, got {raw_fields!r}")
+    for name, values in field_items:
+        if not isinstance(name, str):
+            raise ValueError(f"malformed checkpoint: field name must be a string, got {name!r}")
+        if not isinstance(values, list) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in values
+        ):
+            raise ValueError(f"malformed checkpoint: field '{name}' must be a list of finite numbers")
+        field_lengths[name] = len(values)
+    pending_events = data["pending_events"]
+    if not isinstance(pending_events, list):
+        raise ValueError(f"malformed checkpoint: pending_events must be a list, got {pending_events!r}")
+    return {
+        "format_version": version,
+        "solver_id": solver_id,
+        "step": step,
+        "time": time,
+        "rng_state": rng_state,
+        "fields": field_lengths,
+        "pending_events": len(pending_events),
+    }
