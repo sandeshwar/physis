@@ -609,7 +609,7 @@ failure.
 
 ## Crates
 
-Fourteen library crates, the `physis-cli` driver and the `xtask` task runner:
+Seventeen library crates, the `physis-cli` driver and the `xtask` task runner:
 
 | Crate | Role |
 | --- | --- |
@@ -628,7 +628,9 @@ Fourteen library crates, the `physis-cli` driver and the `xtask` task runner:
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
 | `physis-runtime` | Shared simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps); library-level API, not yet on the CLI run path |
-| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`, `simulate`) |
+| `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL/Gmsh 2.2 import plus STEP point extraction, SDF/CSG marching-tetrahedra meshing and tet/hex refinement (see [mesh](docs/mesh.md)) |
+| `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 14-record builtin library, format-v1 JSON registry and assignment provenance validation (see [materials](docs/materials.md)) |
+| `physis-cli` | The `physis` driver (`check`, `compile`, `fmt`, `run`, `simulate`, `mesh`, `materials`) |
 | `xtask` | Repository tasks: benchmark measurements and the `bench --check` baseline guard |
 
 ## Development checks

@@ -21,7 +21,7 @@ light or dark theme.
 
 ![Pipeline: source to report with side systems](diagrams/pipeline.svg)
 
-The workspace contains fourteen libraries, the `physis-cli` driver and
+The workspace contains seventeen libraries, the `physis-cli` driver and
 the `xtask` repository task runner. The diagram predates the equation
 compiler, simulation library and CLI field export through `physis-io`.
 The [simulation commands](simulations.md) use the same 3D masks and 2D and
@@ -49,7 +49,7 @@ fallback).
 | `physis-physir` | Symbolic translation, dimensional/topological/frame/conservation/stoichiometry/interface checks | `core`, `syntax` | yes |
 | `physis-equations` | Compile and integrate scalar and vector evolution laws and couple thermal fields | `core`, `syntax`, `physir` | yes |
 | `physis-sim` | Geometry and simulation models | `discir` | yes, for `experiment` files and `physis simulate` |
-| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, optional `surrogate` | yes |
+| `physis-cli` | Driver for checking, compiling, formatting, execution and export | `clap`, `core`, `syntax`, `physir`, `equations`, `sim`, `discir`, `gpu`, `io`, `scale`, `reaction`, `mpm`, `mesh`, `materials`, optional `surrogate` | yes |
 | `physis-discir` | CPU finite-volume transport, coupled incompressible flow (2D/3D), CFL control, local sub-stepping, 2D/3D tiled bricks, 2D/3D adaptive refinement, multigrid 3D pressure, conservation ledger | `core`, `space` | yes (coupled 2D/3D flow, thermal 2D/3D and both reaction steps; tiled and adaptive 2D/3D conduction) |
 | `physis-gpu` | `wgpu`/Metal double-single stencil, transport, tiled 2D/3D transport, 2D/3D adaptive brick stepping, 2D and 3D momentum-prediction and pressure-projection kernels, 3D V-cycle, device-resident 3D velocity | `wgpu` | yes (the 2D and 3D thermal steps including coupled flow, the 2D/3D `--tiles` brick layouts and the 2D/3D `--amr` brick stepping; the coupled 2D momentum prediction and projection and reaction diffusion at ≥ 65,536 cells; the 3D coupled momentum prediction, projection and advection–diffusion at ≥ 32,768 cells) |
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
@@ -60,6 +60,8 @@ fallback).
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube, including the prescribed Taylor–Green non-uniform velocity |
 | `physis-runtime` | Shared simulation session lifecycle and checkpoint/restart: clock, step count, pending events, serializable RNG stream, commit-on-success stepping with rollback of rejected steps (see [runtime](runtime.md), ADR 0015) | `core` | yes, as shared lowering (`lower`/`constitutive`) for CLI and FFI, and for CLI `run --checkpoint-out` / `resume` checkpoints; the `Session` stepper does not yet drive the CLI run loop |
+| `physis-mesh` | Mesh types, quality diagnostics and repair (weld/flip/remove), OBJ/STL/Gmsh 2.2 import and STEP `CARTESIAN_POINT` extraction, SDF primitives+CSG with marching-tetrahedra meshing, and tet/hex refinement with volume-preserving reports (see [mesh](mesh.md), ADR 0016) | nothing (std only) | no for `physis run`; yes via the `physis mesh` inspection command. The `physis solid` path does not use it: `crates/physis-cli/src/solid.rs` keeps its own Gmsh parser, `physis-sim` surface loading and refinement |
+| `physis-materials` | Versioned material records (source, uncertainty, applicable T/P ranges, constitutive label, notes), 14-record builtin library covering all 13 classes, format-v1 JSON registry with record-revision bumping, and material-assignment provenance validation (see [materials](materials.md), ADR 0016) | nothing (std only) | no for `physis run` (no solver consumes assignments yet); yes via the `physis materials list/show` inspection commands |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
 ADR 0004 fixed one crate per stage. The dependencies have grown since that

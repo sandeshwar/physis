@@ -188,6 +188,57 @@
       "limitations": "Newtonian gravity and idealized radiation support orbital examples.",
       "owner": "E - Domain-specific physics",
       "next_work": "Stellar interiors and evolution remain planned."
+    },
+    {
+      "id": "PM-13",
+      "area": "Mesh import, quality and repair",
+      "evidence_level": "E2",
+      "level_scope": "analytic tet/surface volumes (right tet 1/6 and regular tet 1/(6*sqrt(2)) to <1e-12), quality counts for degenerate/inverted/boundary/non-manifold elements, repair (weld/flip/remove/compact) to correct positive volumes, and refinement preserving volume to <1e-12 relative with single-tet max edge 1.4142135624 -> 0.8660254038 (mesh, io, quality, repair, refine); physis mesh CLI functional and rejection tests; bounded to the stated fixtures, no general meshing claim",
+      "formulation_doc": "docs/mesh.md",
+      "tests": [
+        "crates/physis-mesh/src/mesh.rs",
+        "crates/physis-mesh/src/io.rs",
+        "crates/physis-mesh/src/quality.rs",
+        "crates/physis-mesh/src/repair.rs",
+        "crates/physis-mesh/src/refine.rs",
+        "crates/physis-cli/tests/mesh_materials_cli.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-mesh && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
+      "limitations": "STEP handling is a CARTESIAN_POINT extractor only, not a brep kernel; Gmsh support is format 2.2 type-4 tetrahedra only (other versions/element types rejected UnsupportedFormat); OBJ/STL import is surface-only. No general unstructured/hybrid mesh generation, smoothing or intersection repair; repair is weld/flip/remove/compact only.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general unstructured/hybrid mesh generation; dynamic remeshing; consolidating the separate physis solid Gmsh parser onto this vocabulary."
+    },
+    {
+      "id": "PM-14",
+      "area": "SDF constructive geometry and meshing",
+      "evidence_level": "E2",
+      "level_scope": "exact sphere/box/cylinder distances and CSG signs to 1e-12 (sdf); marching-tetrahedra sphere r=0.5 signed volume 0.5071924682 at resolution 12 (3.13% relative error vs analytic 0.5235987756) -> 0.5194762165 at resolution 24 (0.79%), fine error asserted smaller than coarse; hollow subtraction (0.6 minus offset 0.3 spheres, resolution 20) volume 0.7875451480 vs analytic 0.7916813487 (0.52%)",
+      "formulation_doc": "docs/mesh.md",
+      "tests": [
+        "crates/physis-mesh/src/sdf.rs",
+        "crates/physis-mesh/src/mesh.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-mesh -- sdf:: && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
+      "limitations": "Marching-tetrahedra resolution error from linear interpolation: features at/below grid scale are lost or aliased, the solid must lie strictly inside the sampling domain for a closed surface, and SmoothUnion is an approximation bounded by k/4 rather than an exact distance. CSG field combinations give lower bounds on true distance near seams.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Resolution/feature-scale studies; cut cells and immersed boundaries as general solver features; using extracted surfaces as solver boundaries."
+    },
+    {
+      "id": "PM-15",
+      "area": "Versioned materials library",
+      "evidence_level": "E1",
+      "level_scope": "functional checks only: 14 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; linear-T model pinned exactly for water and air density; format-v1 registry JSON round-trip with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
+      "formulation_doc": "docs/materials.md",
+      "tests": [
+        "crates/physis-materials/src/materials.rs",
+        "crates/physis-materials/src/registry.rs",
+        "crates/physis-materials/src/assignment.rs",
+        "crates/physis-cli/tests/mesh_materials_cli.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-materials && cargo run --locked -p physis-cli -- materials list && cargo run --locked -p physis-cli -- materials show structural_steel",
+      "limitations": "Handbook nominal values with typical-spread uncertainties, not certified design data and not measurement-validated (no E4/E5 claim). T-dependence is a single linear coefficient per property, zero for every builtin property except water/air density; no pressure-dependence model beyond applicable-range checks.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Richer temperature/pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection."
     }
   ]
 }

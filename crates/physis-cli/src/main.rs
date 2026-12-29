@@ -165,11 +165,39 @@ enum Command {
         /// Path to the checkpoint JSON file
         file: PathBuf,
     },
+    /// Inspect a mesh file and report its quality diagnostics
+    ///
+    /// OBJ and STL files are reported as triangular surface meshes,
+    /// Gmsh `.msh` files as tetrahedral meshes, and STEP files report
+    /// their CARTESIAN_POINT count and bounding box.
+    Mesh {
+        /// Path to the mesh file (.obj, .stl, .msh, or .step/.stp)
+        file: PathBuf,
+    },
+    /// List or show materials from the builtin materials library
+    Materials {
+        #[command(subcommand)]
+        command: MaterialsCommand,
+    },
     /// Print a shell completion script to stdout
     Completions {
         /// Shell to generate completions for
         #[arg(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MaterialsCommand {
+    /// List every builtin material (id, name, class, revision)
+    List,
+    /// Show one builtin material and its properties
+    Show {
+        /// Material id, for example `structural_steel`
+        id: String,
+        /// Evaluate each property at this temperature in kelvin
+        #[arg(long, value_name = "K")]
+        temperature: Option<f64>,
     },
 }
 
@@ -263,6 +291,8 @@ fn main() -> ExitCode {
             )
         }
         Command::Resume { file } => resume(file),
+        Command::Mesh { file } => mesh_report(file),
+        Command::Materials { command } => materials_command(command),
         Command::Completions { shell } => completions(*shell),
     };
     ExitCode::from(status)
@@ -297,6 +327,213 @@ fn resume(path: &Path) -> u8 {
         println!("field {name}: {} values", values.len());
     }
     println!("pending_events: {}", checkpoint.pending_events.len());
+    0
+}
+
+/// Mesh data loaded for `mesh`: a surface, a tetrahedral volume, or the
+/// CARTESIAN_POINT coordinates extracted from a STEP file.
+enum MeshData {
+    Tri(physis_mesh::TriMesh),
+    Tet(physis_mesh::TetMesh),
+    Points(Vec<physis_mesh::Point>),
+}
+
+/// Reads a mesh file, dispatching on its extension (.obj, .stl, .msh,
+/// .step/.stp); the physis-mesh readers work on in-memory text or bytes,
+/// so the file is read here.
+fn read_mesh(path: &Path) -> Result<MeshData, String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    let read_text = |path: &Path| {
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    match extension.as_deref() {
+        Some("obj") => Ok(MeshData::Tri(
+            physis_mesh::io::read_obj(&read_text(path)?).map_err(|error| error.to_string())?,
+        )),
+        Some("stl") => {
+            let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(MeshData::Tri(
+                physis_mesh::io::read_stl(&bytes).map_err(|error| error.to_string())?,
+            ))
+        }
+        Some("msh") => Ok(MeshData::Tet(
+            physis_mesh::io::read_gmsh(&read_text(path)?).map_err(|error| error.to_string())?,
+        )),
+        Some("step" | "stp") => Ok(MeshData::Points(
+            physis_mesh::io::read_step_points(&read_text(path)?)
+                .map_err(|error| error.to_string())?,
+        )),
+        Some(other) => Err(format!(
+            "unsupported mesh format '.{other}' for {}; expected .obj, .stl, .msh, .step or .stp",
+            path.display()
+        )),
+        None => Err(format!(
+            "cannot determine the mesh format of {}; expected .obj, .stl, .msh, .step or .stp",
+            path.display()
+        )),
+    }
+}
+
+/// Reports a mesh file's counts and quality diagnostics as `key: value`
+/// lines. Parse and quality failures exit with status 2.
+fn mesh_report(path: &Path) -> u8 {
+    let data = match read_mesh(path) {
+        Ok(data) => data,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    match data {
+        MeshData::Points(points) => {
+            let (min, max) = match physis_mesh::io::bbox(&points) {
+                Ok(bounds) => bounds,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            println!("points: {}", points.len());
+            println!("bbox_min: {min:?}");
+            println!("bbox_max: {max:?}");
+            0
+        }
+        MeshData::Tri(mesh) => {
+            let report = match physis_mesh::quality::surface_quality(&mesh) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            println!("nodes: {}", mesh.nodes.len());
+            println!("triangles: {}", report.triangles);
+            println!("degenerate_tris: {}", report.degenerate_tris);
+            println!("boundary_edges: {}", report.boundary_edges);
+            println!("nonmanifold_faces: {}", report.nonmanifold_faces);
+            println!("signed_volume: {}", mesh.signed_volume());
+            0
+        }
+        MeshData::Tet(mesh) => {
+            let report = match physis_mesh::quality::tet_quality(&mesh) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
+            };
+            println!("nodes: {}", mesh.nodes.len());
+            println!("tets: {}", report.elements);
+            println!("total_volume: {}", report.total_volume);
+            println!("min_volume: {}", report.min_volume);
+            println!("max_volume: {}", report.max_volume);
+            println!("degenerate: {}", report.degenerate);
+            println!("inverted: {}", report.inverted);
+            0
+        }
+    }
+}
+
+fn materials_command(command: &MaterialsCommand) -> u8 {
+    match command {
+        MaterialsCommand::List => materials_list(),
+        MaterialsCommand::Show { id, temperature } => materials_show(id, *temperature),
+    }
+}
+
+fn builtin_materials() -> Result<physis_materials::registry::MaterialLibrary, u8> {
+    physis_materials::registry::MaterialLibrary::builtin().map_err(|error| {
+        eprintln!("error: {error}");
+        2
+    })
+}
+
+/// Prints one line per builtin material: id, name, class, revision,
+/// sorted by id.
+fn materials_list() -> u8 {
+    let library = match builtin_materials() {
+        Ok(library) => library,
+        Err(status) => return status,
+    };
+    let mut ids = library.ids();
+    ids.sort_unstable();
+    for id in ids {
+        match library.get(id) {
+            Ok(record) => println!(
+                "{} {} {} {}",
+                record.id,
+                record.name,
+                record.class.as_str(),
+                record.revision
+            ),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
+            }
+        }
+    }
+    0
+}
+
+/// Shows one builtin material, optionally evaluating every property at
+/// a temperature with `property_at`. An out-of-range temperature (or an
+/// unknown id) exits with status 2 before anything is printed.
+fn materials_show(id: &str, temperature: Option<f64>) -> u8 {
+    let library = match builtin_materials() {
+        Ok(library) => library,
+        Err(status) => return status,
+    };
+    let record = match library.get(id) {
+        Ok(record) => record,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    let evaluated = match temperature {
+        Some(temp_k) => {
+            let mut values = Vec::with_capacity(record.properties.len());
+            for property in &record.properties {
+                match record.property_at(&property.name, temp_k) {
+                    Ok(value) => values.push(value),
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return 2;
+                    }
+                }
+            }
+            Some(values)
+        }
+        None => None,
+    };
+    println!("id: {}", record.id);
+    println!("name: {}", record.name);
+    println!("class: {}", record.class.as_str());
+    println!("revision: {}", record.revision);
+    println!("source: {}", record.source);
+    println!("min_temp_k: {}", record.min_temp_k);
+    println!("max_temp_k: {}", record.max_temp_k);
+    println!("min_pressure_pa: {}", record.min_pressure_pa);
+    println!("max_pressure_pa: {}", record.max_pressure_pa);
+    println!("constitutive: {}", record.constitutive);
+    println!("notes: {}", record.notes);
+    if let Some(temp_k) = temperature {
+        println!("temperature_k: {temp_k}");
+    }
+    println!("properties:");
+    for (index, property) in record.properties.iter().enumerate() {
+        let value = evaluated
+            .as_ref()
+            .map_or(property.value, |values| values[index]);
+        if property.unit.is_empty() {
+            println!("{}: {value}", property.name);
+        } else {
+            println!("{}: {value} {}", property.name, property.unit);
+        }
+    }
     0
 }
 

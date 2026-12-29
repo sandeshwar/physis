@@ -1,0 +1,10 @@
+[package]
+name = "physis-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Mesh types, quality diagnostics and repair for Physis"
+
+[lints]
+workspace = true

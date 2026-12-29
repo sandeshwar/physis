@@ -738,6 +738,8 @@ dependencies = [
  "physis-equations",
  "physis-gpu",
  "physis-io",
+ "physis-materials",
+ "physis-mesh",
  "physis-mpm",
  "physis-physir",
  "physis-reaction",
@@ -799,6 +801,14 @@ version = "0.2.1"
 dependencies = [
  "physis-discir",
 ]
+
+[[package]]
+name = "physis-materials"
+version = "0.2.1"
+
+[[package]]
+name = "physis-mesh"
+version = "0.2.1"
 
 [[package]]
 name = "physis-mpm"

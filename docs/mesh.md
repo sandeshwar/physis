@@ -1,0 +1,349 @@
+# Meshes: types, import, quality, repair, SDF meshing and refinement
+
+The `physis-mesh` crate is the shared mesh vocabulary for Physis: plain
+node/element index buffers, quality diagnostics, a small repair pass,
+file readers for OBJ/STL/Gmsh/STEP-points, signed-distance-field (SDF)
+constructive geometry with marching-tetrahedra surface extraction, and
+uniform tetrahedral/hexahedral refinement with before/after reports.
+It is dependency-free (standard library only) and works on in-memory
+text or bytes; callers own reading files from disk. The decision record
+is [ADR 0016](adr/0016-mesh-materials-crates.md).
+
+This page documents what the crate does and, just as importantly, what
+it does not do. Unsupported inputs are rejected explicitly (see
+[Errors](#errors-mesherror-and-sdferror)); nothing is silently
+approximated into a different format.
+
+## Geometry types
+
+A point is `Point = [f64; 3]`, written `[x, y, z]`. A mesh is a node
+buffer plus an element buffer of node indices:
+
+| Type | Elements | Meaning |
+| --- | --- | --- |
+| `TetMesh` | `[usize; 4]` per tetrahedron | Volumetric tetrahedral mesh |
+| `TriMesh` | `[usize; 3]` per triangle | Triangular surface mesh |
+| `HexMesh` | `[usize; 8]` per hexahedron | Volumetric hexahedral mesh; corners 0-3 around the bottom face, 4-7 in the same order on the top face (4+k above k) |
+
+Signed volumes use the right-hand rule: swapping two vertices negates
+the sign, so a positively oriented tetrahedron has positive volume.
+`tet_volume(a, b, c, d)` is `dot(b - a, cross(c - a, d - a)) / 6`.
+Tests pin the right tetrahedron `(0,0,0), (1,0,0), (0,1,0), (0,0,1)` at
+volume `1/6` (to `< 1e-12`) and the regular unit tetrahedron at
+`1 / (6 * sqrt(2))`.
+
+`TriMesh::signed_volume()` sums `dot(a, cross(b, c)) / 6` over triangles
+(divergence theorem); it is meaningful only for a closed, consistently
+oriented surface, and is positive when triangles are oriented with
+outward normals. Elements referring to missing nodes are skipped by the
+volume sums, so call `validate()` first on untrusted input — it rejects
+an empty node or element buffer (`EmptyMesh`) and any out-of-range
+index (`IndexOutOfBounds`). `bounding_box()` returns the axis-aligned
+box of the nodes, or `None` for an empty buffer.
+
+## Import formats and their honest limits
+
+| Format | Reader | Result | Limits |
+| --- | --- | --- | --- |
+| Wavefront OBJ | `io::read_obj` | `TriMesh` (surface) | `v` vertices and `f` faces only; face tokens may be plain or slash forms (`v`, `v/vt`, `v/vt/vn`, `v//vn`) and only the vertex part is used; polygons are fan-triangulated; indices are 1-based with negative relative indices understood; every other line (comments, `vt`, `vn`, groups, materials) is ignored. Extra vertex components (e.g. a homogeneous `w`) are ignored. |
+| STL | `io::read_stl` | `TriMesh` (surface) | ASCII and binary forms are auto-detected (binary: 80-byte header, little-endian `u32` triangle count at offset 80, 50 bytes per triangle; a size-matching binary file wins even if the header starts with `solid`). Vertices are welded by exact coordinate bits in both forms, so shared corners become shared nodes. Surface only — no volume is inferred. |
+| Gmsh 2.2 | `io::read_gmsh` | `TetMesh` (volume) | **Format 2.2 only, type-4 tetrahedra only.** Any other `$MeshFormat` version is `UnsupportedFormat`; element type 4 (4-node tetrahedron) is kept and type 15 (point) is ignored, and any other element type is `UnsupportedFormat`. Arbitrary node ids are remapped to 0-based positions in listed order and every element reference is validated. Gmsh 4.x (`.msh` v4) files are therefore rejected, not converted. |
+| STEP (ISO 10303-21 text) | `io::read_step_points` | `Vec<Point>` | **A `CARTESIAN_POINT` extractor only, not a STEP geometry kernel.** The coordinate triple following each `CARTESIAN_POINT` keyword is read in file order (integers, decimals and exponent forms); surfaces, solids, placements, units and every other entity are ignored. No brep evaluation, trimming or meshing is attempted. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
+
+Crucially, OBJ and STL readers produce *surfaces*. Turning a surface
+into a volume mesh (closing it, tetrahedralising its interior) is not
+something these readers do; see [solid](solid.md) for the separate
+`physis solid` path, which has its own loaders and does not use this
+crate (see [Relationship to `physis solid`](#relationship-to-physis-solid)).
+
+## Quality metrics
+
+### Tetrahedra — `quality::tet_quality`
+
+Returns a `TetQualityReport` per `TetMesh`:
+
+- `elements` — tetrahedra examined;
+- `min_volume` / `max_volume` / `total_volume` — smallest, largest and
+  summed signed volumes (negative counts as inverted);
+- `degenerate` — tetrahedra with `|volume| < 1e-12 * max_edge^3` (a zero
+  longest edge is also degenerate), the same rule `repair` uses;
+- `inverted` — tetrahedra with negative signed volume;
+- `min_edge_ratio` and `worst_element` — the smallest per-tetrahedron
+  `min_edge / max_edge` over its six edges (1.0 would be perfectly
+  edge-balanced; 0.0 when all four nodes coincide) and the index of the
+  first tetrahedron attaining it.
+
+For the unit right tetrahedron the report is one element, volumes
+`1/6` to `< 1e-12`, no degenerate or inverted elements; a flat
+(coplanar) tetrahedron is counted degenerate and an inverted one
+counted inverted at volume `-1/6`.
+
+### Surfaces — `quality::surface_quality`
+
+Returns a `SurfaceQualityReport` per `TriMesh`: `triangles` examined,
+`boundary_edges` (undirected edges in exactly one triangle),
+`nonmanifold_faces` (undirected edges in more than two triangles,
+counted once per such edge) and `degenerate_tris` (triangles with
+`area < 1e-14 * max_edge^2`, zero longest edge included). A closed
+four-triangle tetrahedron surface reports 0 boundary, 0 non-manifold
+and 0 degenerate; a single open triangle reports 3 boundary edges;
+three triangles sharing one edge report 1 non-manifold face.
+
+Both functions validate first: an empty mesh is `EmptyMesh` and an
+out-of-range element index is `IndexOutOfBounds`.
+
+## Repair — `repair::repair_tets`
+
+`repair_tets(&mut mesh, weld_tol)` repairs a `TetMesh` in place and
+returns a `RepairReport` (`welded_nodes`, `flipped_tets`,
+`removed_degenerate`, `dropped_orphans`). The steps run in this order:
+
+1. **Weld** duplicate nodes within `weld_tol` (skipped when
+   `weld_tol <= 0`). Nodes merge into the first earlier representative
+   within tolerance, found through a spatial-hash grid (cell size
+   `weld_tol`, 27 neighbouring cells searched). Tetrahedra are remapped
+   onto representatives; any tetrahedron left with a repeated node
+   index is dropped (counted in `removed_degenerate`).
+2. **Flip** every tetrahedron with negative signed volume by swapping
+   indices 1 and 2.
+3. **Remove** degenerate tetrahedra under the shared rule
+   `|volume| < 1e-12 * max_edge^3`. Tetrahedra referring to missing
+   nodes cannot be evaluated and are dropped here, also counted in
+   `removed_degenerate`.
+4. **Drop orphan nodes** no remaining tetrahedron references and
+   compact the node buffer, remapping element indices. Nodes merged
+   away by welding are counted in `welded_nodes`, not `dropped_orphans`.
+
+Repair is deliberately limited: it welds, flips, removes and compacts.
+It does not smooth nodes, flip edges, insert points, close surfaces or
+fix self-intersections — those remain the mesher's responsibility (see
+below). A test fixture with duplicated, inverted and degenerate
+tetrahedra repairs to the correct positively oriented volume
+(`1/6`, and `1/3` for the two-tet fixture) within `1e-12`.
+
+## SDF constructive geometry and marching tetrahedra
+
+An `Sdf` is negative inside the solid, zero on the surface and positive
+outside. That sign convention is load-bearing: extracted triangles are
+oriented so their geometric normal agrees with the SDF gradient, which
+points outward.
+
+Primitives use exact Euclidean distance formulas:
+
+- **Sphere** — distance to centre minus radius.
+- **Box** — the standard axis-aligned box formula: length of the
+  positive part of `|p - centre| - half_extents` outside, plus the
+  dominant (largest, hence closest to zero) component clamped above by
+  zero inside.
+- **Finite cylinder** — `Sdf::cylinder(base, axis, height, radius)`
+  (normalising the axis; evaluation also normalises defensively). The
+  two-dimensional (radial, axial) formula is exact because the closest
+  point shares the query point's radial direction, off-axis.
+
+Exact-value tests pin these to `1e-12`, e.g. a sphere of radius 2 at
+`(1,2,3)`: centre `-2`, surface point `0`, point `(1,2,-1)` at `+2`.
+
+Combinations follow the usual field rules — union `min(a, b)`,
+intersection `max(a, b)`, subtraction `a - b` as `max(a, -b)`. These are
+exact for the sign and give lower bounds on the true distance of the
+combined solid (they can underestimate distance near union seams, as is
+standard for CSG fields). `SmoothUnion(a, b, k)` uses the polynomial
+smooth minimum with `h = clamp(0.5 + 0.5 * (b - a) / k, 0, 1)`, result
+`mix(b, a, h) - k * h * (1 - h)`. That is an approximation, not an exact
+distance: the value lies between `min(a, b) - k/4` and `min(a, b)`, so
+the zero level set bulges outward near the junction by up to `k/4` in
+field value (tests assert both bounds).
+
+`mesh_sdf(sdf, min, max, resolution)` extracts the zero level set:
+
+- the field is sampled on a structured grid over the domain box;
+  `resolution` is the number of cells along the longest axis (other axes
+  proportionally many, minimum one), so cells stay roughly cubic;
+- every cube is split into six tetrahedra by the Kuhn (Freudenthal)
+  decomposition around the body diagonal — translation invariant, so a
+  shared cube face gets the same diagonal from both neighbours and the
+  tet mesh is conforming;
+- marching tetrahedra emits triangles with vertices placed on edges by
+  linear interpolation of the field, welded into single mesh vertices
+  keyed by the sorted pair of global grid-node indices, and oriented
+  outward (face normal aligned with the gradient at the centroid).
+
+Callers must choose a domain that strictly contains the solid for a
+closed surface and a meaningful signed volume; a surface cutting the
+domain boundary is truncated there. If the field has no sign change
+inside the domain, the result is an empty `TriMesh` returned as `Ok` —
+an empty surface is a legitimate outcome of sampling a distant solid.
+Enclosed volume comes from `TriMesh::signed_volume()`; this module
+deliberately defines no duplicate volume function.
+
+### Measured sphere-volume convergence
+
+Sphere of radius 0.5 at the origin, domain `[-0.75, 0.75]^3`. Analytic
+volume `4/3 * pi * 0.5^3 = 0.5235987756`. Measured extracted volumes
+(printed by `sdf::tests::marching_sphere_volume_converges_and_is_positive`):
+
+| Resolution (cells on longest axis) | Signed volume | Absolute error | Relative error |
+| --- | --- | --- | --- |
+| 12 | 0.5071924682 | 0.0164063074 | 3.13% (test asserts `<= 8%`) |
+| 24 | 0.5194762165 | 0.0041225591 | 0.79% (test asserts `<= 4%`) |
+
+Doubling resolution more than quarters the relative error (3.13% ->
+0.79%), and the fine error is asserted smaller than the coarse — the
+expected behaviour of linear-interpolation surface extraction, whose
+error is resolution error, not exact geometry. A hollow subtraction
+(radius-0.6 sphere minus a radius-0.3 sphere offset by 0.2,
+resolution 20) measures volume 0.7875451480 against the analytic
+difference 0.7916813487 — 0.52% relative error (test asserts `<= 10%`).
+Those asserted bounds are deliberately looser than the measured values;
+quote the measured values, not the bounds, and expect error to grow
+for features near the grid scale.
+
+## Refinement
+
+Uniform refinement with `RefinementReport` summaries
+(`elements_before/after`, `volume_before/after`, `max_edge_before/after`).
+Volumes in reports are sums of absolute element volumes; invalid
+elements are ignored by the measures. Elements with out-of-bounds or
+repeated node indices are skipped, as are degenerate subtets; an empty
+mesh refines to an empty mesh.
+
+- **Tetrahedra (red refinement):** every edge is split at its midpoint
+  and each parent becomes four corner tets plus four tets filling the
+  central octahedron, split around the fixed diagonal between the
+  midpoints of opposite parent edges `ab` and `cd`. Shared faces
+  subdivide identically from both sides, so the result stays
+  conforming; the internal diagonal choice affects only the interior.
+  Every subtet is orientation-checked: a negative signed volume swaps
+  two indices, and a subtet at or below `1e-15 * max_edge^3` relative
+  volume is dropped.
+- **Hexahedra (trilinear subdivision):** each hex gains twelve edge
+  midpoints, six face centres and one body centre (corner averages),
+  shared through maps keyed by sorted node ids so neighbours stay
+  conforming; eight sub-hexes in the same corner convention fill the
+  parent. `hex_volume` decomposes a hex into six tets about an internal
+  point.
+
+Measured behaviour (tests in `refine.rs`): a single unit right
+tetrahedron (volume `1/6`) refines 1 -> 8 tets (10 nodes), volume
+preserved to relative error `< 1e-12`, and maximum edge shrinks
+`1.4142135624 -> 0.8660254038` (asserted `<= 0.8 *` before; note the
+central octahedron diagonal is `sqrt(3)/2 ~ 0.866` for this tet, not a
+halved edge). Refining twice gives 64 tets at the same volume. A single
+unit-cube hex (volume 1) refines to 8 hexes (27 nodes) at volume 1 to
+`< 1e-12` relative; two face-sharing hexes (volume 2) stay conforming
+with shared midpoints/face centre deduplicated (45 nodes, volume
+2 preserved). In short: refinement preserves volume to machine
+precision on these fixtures and shrinks the longest edge by about
+40% per level on the single tet — it does not improve element *shape*
+beyond that, and repeated refinement of a poor tet keeps poor angles.
+
+## CLI: `physis mesh <file>`
+
+The CLI dispatches on the file extension (`.obj`, `.stl`, `.msh`,
+`.step`/`.stp`, case-insensitive) and prints `key: value` diagnostics;
+exit status is 2 on any parse or quality failure, with the error on
+stderr. Unknown or missing extensions are rejected with the list of
+expected extensions.
+
+```sh
+cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj
+cargo run --locked -p physis-cli -- mesh path/to/volume.msh
+cargo run --locked -p physis-cli -- mesh path/to/model.step
+```
+
+Output keys by kind:
+
+- **Surface (OBJ/STL):** `nodes`, `triangles`, `degenerate_tris`,
+  `boundary_edges`, `nonmanifold_faces`, `signed_volume`.
+- **Volume (Gmsh):** `nodes`, `tets`, `total_volume`, `min_volume`,
+  `max_volume`, `degenerate`, `inverted`.
+- **STEP points:** `points`, `bbox_min`, `bbox_max` — a point count and
+  bounding box only, because that is all the extractor recovers.
+
+End-to-end coverage is in `crates/physis-cli/tests/mesh_materials_cli.rs`
+(OBJ reporting, garbage-OBJ rejection at exit code 2, help/completion
+presence).
+
+## Relationship to `physis solid`
+
+The pre-existing `physis solid` command does **not** use `physis-mesh`.
+`crates/physis-cli/src/solid.rs` loads Gmsh 2.2 volumes with its own
+parser and OBJ/STL surfaces through `physis_sim::geometry::Mesh`, then
+fans a single closed star-shaped surface to its vertex mean, and refines
+with its own routine (shortest-diagonal octahedron split). That path is
+unchanged by this crate; `physis mesh` is an inspection command over
+`physis-mesh`, not a rerouting of `solid`. The two Gmsh parsers have
+different strictness (the `solid` parser additionally accepts
+point/edge/triangle boundary elements and requires the exact
+`2.2 0 8` format line); do not assume identical acceptance.
+
+## Errors: `MeshError` and `SdfError`
+
+`MeshError` has exactly four cases. Every unsupported or malformed
+input lands in one of them — there is no best-effort fallback:
+
+| Case | When |
+| --- | --- |
+| `EmptyMesh` | No nodes or no elements (`validate`); no faces in an OBJ; no triangles in an STL; no surviving tetrahedra in a Gmsh file; empty point set for `bbox` |
+| `IndexOutOfBounds(i)` | An element or face index does not refer to a defined node (payload is the resolved 0-based index, or the magnitude for negative OBJ underflow); a Gmsh reference to an unlisted node id; zero in OBJ |
+| `UnsupportedFormat(s)` | Gmsh format version other than 2.2 (or no `$MeshFormat` section); a Gmsh element type other than 4 (kept) and 15 (ignored); STEP text with no `CARTESIAN_POINT` entities (message states full brep evaluation is unsupported) |
+| `InvalidInput(s)` | Structurally malformed input: bad numbers, truncated sections/files, duplicate Gmsh node ids, wrong coordinate counts, malformed `CARTESIAN_POINT` lists, truncated binary STL |
+
+`SdfError::InvalidParameter(s)` covers SDF validation and meshing:
+non-finite or non-positive radii/half-extents/height/`k`, non-finite
+centres, a zero-length cylinder axis, a domain whose `max` is not above
+`min` on every axis, zero resolution, or grid-size overflow. Note
+`eval` itself does not validate: a non-positive smooth-union `k` falls
+back to the plain minimum and a zero/non-finite cylinder axis evaluates
+to `+infinity` (outside everywhere) instead of panicking — call
+`validate()` (or `mesh_sdf`, which validates) before trusting a field.
+
+## What remains the mesher's / user's responsibility
+
+Per the Phase 4 acceptance criterion — geometry checks identify
+unsupported inputs and document what remains the mesher's
+responsibility — the crate explicitly does **not** provide:
+
+- **General unstructured or hybrid mesh generation.** No Delaunay/Frontal
+  mesher, no advancing-front surface reconstruction, no sizing fields.
+  You supply conforming tets/tris/hexes, or an SDF to extract a surface
+  from; refinement only subdivides what already exists.
+- **Full STEP/CAD interchange.** STEP handling stops at
+  `CARTESIAN_POINT` extraction (see ADR 0016 on the deferred CAD-kernel
+  decision). No brep faces, solids, trimming curves or units are
+  evaluated, and no mesh is generated from STEP entities.
+- **Volume meshing of imported surfaces.** OBJ/STL import yields a
+  surface; closing and tetrahedralising it is the caller's job (or the
+  separate single-shell star-shaped fan in `physis solid`, with its own
+  restrictions documented in [solid](solid.md)).
+- **Shape-quality improvement beyond the repair list.** No smoothing,
+  edge flips, point insertion, sliver removal by retriangulation, or
+  intersection resolution. `repair_tets` welds/flips/removes/compacts
+  only; `tet_quality`/`surface_quality` report, they do not fix.
+- **Orientation and closure guarantees for imported surfaces.**
+  `signed_volume` is meaningful only on a closed, consistently oriented
+  surface — check `boundary_edges`/`nonmanifold_faces` yourself.
+- **SDF domain/resolution choice.** A solid must lie strictly inside
+  the sampling domain, and features at/below grid scale will be lost or
+  aliased; convergence is resolution error (measured above), not exact
+  geometry recovery.
+- **Cut cells and immersed boundaries as general features.** SDF
+  extraction gives a surface mesh; using it as an immersed/cut-cell
+  boundary in a solver is downstream work, not provided here.
+- **Dynamic remeshing.** Refinement is uniform and static; there is no
+  moving/deforming boundary remesh, grading, or error-driven adaptation.
+
+## Reproduce
+
+```sh
+cargo test --locked -p physis-mesh
+cargo test --locked -p physis-cli --test mesh_materials_cli
+cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj
+```
+
+Sixty unit tests live in the crate modules (`mesh.rs`, `io.rs`,
+`quality.rs`, `repair.rs`, `sdf.rs`, `refine.rs`) and cover analytic
+volumes, format rejection, quality counts, repair fixtures, exact SDF
+values/CSG signs, the sphere convergence above, and volume-preserving
+refinement.
+

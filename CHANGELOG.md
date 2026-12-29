@@ -6,7 +6,7 @@ Physis is a declarative, physics-native language for describing domains,
 materials, fields, conservation laws, reactions, multiphysics couplings and
 solver strategy in math-aligned syntax, with the long-term goal of a compiler
 that checks dimensions, topological form, frame and conservation before
-generating numerical code. The current tree is a 17-member workspace (16
+generating numerical code. The current tree is a 19-member workspace (18
 crates in `crates/` plus `xtask`) that runs a vertical slice end to end:
 **Stage 1 (syntax, typed PhysIR and the checker) is done**, much of
 **Stages 2–3 (lowering and library-level solvers) is implemented across the
@@ -81,6 +81,23 @@ listed below.
   matching capability-matrix rows; bounded E2 where analytic/convergence
   tests exist, E1 for stochastic moments and the fixed-particle SPH slice,
   and no E4/E5 claimed.
+- Wave 4 (roadmap Phase 4): added dependency-free `physis-mesh` and
+  `physis-materials` crates plus `physis mesh <file>` and
+  `physis materials list/show` CLI commands (ADR 0016; boundary
+  exploratory slice — needs spike/acceptance before broader commitment).
+  `physis-mesh` provides mesh types, quality diagnostics, repair
+  (weld/flip/remove), OBJ/STL/Gmsh 2.2 import, a STEP `CARTESIAN_POINT`
+  extractor (not a brep kernel), SDF primitives/CSG with
+  marching-tetrahedra meshing (measured sphere-volume convergence:
+  3.13% relative error at resolution 12 -> 0.79% at 24 for r=0.5), and
+  tet/hex refinement preserving volume to `<1e-12` relative (single-tet
+  max edge 1.414 -> 0.866). `physis-materials` provides 14 builtin
+  records covering all 13 classes with handbook nominal values,
+  typical-spread uncertainties, linear-T curves and applicability
+  ranges (not certified design data), a format-v1 JSON registry with
+  revision bumping, and assignment provenance validation. Evidence
+  entries PM-13..PM-15 (39 total) and three capability-matrix rows
+  (32 areas) record the bounded claims; `physis solid` is unchanged.
 
 ## 0.2.1 — 2026-12-26
 
