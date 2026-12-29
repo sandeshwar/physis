@@ -15,8 +15,8 @@ use physis_syntax::{
 };
 
 use crate::{
-    DiffusionScheme, ElasticitySpec, Error, Field, Grid, Program, Scalar, SpatialAlgebraic,
-    SpatialSpec, TensorClassification,
+    AdvectionClassification, DiffusionScheme, ElasticitySpec, Error, Field, Grid, Program, Scalar,
+    SpatialAlgebraic, SpatialSpec, TensorClassification, Term,
     expr::Context,
     normalize::{derivative_targets, normalize},
 };
@@ -372,6 +372,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         dae_spatial_spec,
         tensor_classification: TensorClassification::None,
         elasticity: None,
+        advection_classification: AdvectionClassification::None,
         duration: positive(&solve.horizon, "s", None)?,
         courant: 0.5,
         max_dt: None,
@@ -401,7 +402,78 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
             .map_err(|e| Error::new(span, e))?;
     }
     settings(solve, &mut program)?;
+    program.advection_classification = classify_advection(&program, solve.span);
     Ok(program)
+}
+
+/// Classify a normalized single-field program as constant-coefficient
+/// linear advection for DG dispatch; see [`AdvectionClassification`]
+/// for the detection layer and the full condition list. Detection
+/// reads the normalized `Term::Advection`s the compiler already
+/// exposes (effective velocity `scale * velocity`, summed over
+/// terms), so spelling variants of the same law classify alike and
+/// anything outside the pattern keeps `None`.
+fn classify_advection(program: &Program, span: Span) -> AdvectionClassification {
+    use AdvectionClassification as C;
+    let grid = &program.grid;
+    if !grid.periodic
+        || program.mask.is_some()
+        || program.fields.len() != 1
+        || !program.algebraic_eliminated.is_empty()
+        || !program.dae_pointwise.is_empty()
+        || program.dae_spatial.is_some()
+    {
+        return C::None;
+    }
+    let [eq] = program.equations.as_slice() else {
+        return C::None;
+    };
+    if eq.field != 0 || eq.source != Scalar::Const(0.0) || eq.terms.is_empty() {
+        return C::None;
+    }
+    let mut velocity = [0.0_f64; 3];
+    for term in &eq.terms {
+        let Term::Advection {
+            scale,
+            velocity: term_velocity,
+            field,
+            ..
+        } = term
+        else {
+            return C::None;
+        };
+        if *field != 0 {
+            return C::None;
+        }
+        let Ok(scale) = scale.clone().constant(span) else {
+            return C::None;
+        };
+        for (axis, sum) in velocity.iter_mut().enumerate() {
+            let Ok(component) = term_velocity[axis].clone().constant(span) else {
+                return C::None;
+            };
+            *sum += scale * component;
+            if !sum.is_finite() {
+                return C::None;
+            }
+        }
+    }
+    if velocity[grid.dim..].iter().any(|v| *v != 0.0) {
+        return C::None;
+    }
+    let active: Vec<usize> = (0..grid.dim)
+        .filter(|&axis| velocity[axis] != 0.0)
+        .collect();
+    match active.as_slice() {
+        [axis] => C::DgAdvection1d {
+            velocity: velocity[*axis],
+            axis: *axis,
+        },
+        [_, _] if grid.dim == 2 => C::DgAdvection2d {
+            velocity: [velocity[0], velocity[1]],
+        },
+        _ => C::None,
+    }
 }
 
 /// One law statement after DAE classification. `Normal` statements lower
@@ -1839,6 +1911,7 @@ fn compile_tensor(
         dae_spatial_spec: None,
         tensor_classification: classification,
         elasticity,
+        advection_classification: AdvectionClassification::None,
         duration: positive(&solve.horizon, "s", None)?,
         courant: 0.5,
         max_dt: None,

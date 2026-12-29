@@ -5,5 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+[features]
+# Real OpenMPI transport (src/mpi.rs). Off by default: the crate then
+# has no dependencies beyond std and links no MPI library, and
+# adapter::mpi_transport() reports BackendUnavailable.
+mpi = []
+
+# The workspace forbids `unsafe` outright. This crate now contains one
+# small, documented FFI module (src/mpi.rs, compiled only with the
+# `mpi` feature), so it denies the lint here at crate level - exactly
+# as physis-ffi does - and allows it only inside that module.
+[lints.rust]
+unsafe_code = "deny"

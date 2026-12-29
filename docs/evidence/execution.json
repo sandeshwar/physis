@@ -197,6 +197,99 @@
       "limitations": "Extended eligibility as in level_scope; remaining direct-path fallbacks: TensorLaw programs (direct path reports the explicit not-executed error verbatim; via CLI exit 2, no lowering panic) and programs whose runtime probe rejects a full-field override chunk (bitwise identical outcome, no session checkpoint attached). Bitwise equivalence claimed only for the eligible categories tested; pointwise DAE is tolerance-level only.",
       "owner": "D - Runtime and multiphysics coupling",
       "next_work": "Parallel/implicit session drivers; further eligibility widening only where equivalence can be proved per category."
+    },
+    {
+      "id": "EX-14",
+      "area": "Regression dashboard and NAFEMS-style targets",
+      "evidence_level": "E1",
+      "level_scope": "E1 (process): scripts/bench-dashboard.py regenerates docs/dashboard.md from committed benchmarks.json baselines and the evidence registry (18 metrics, registry counts; twice-run diff empty, dated 2314 test-count default kept unless recounted via --tests); NAFEMS-style targets in crates/physis-sim/tests/nafems.rs check cantilever beam end deflection, column buckling mode, truss bridge load-path statics, constrained-bar thermal stress and pendulum small-oscillation frequency against analytic values within 2-3% (frame element exact for the beam case). Process evidence only; the dashboard does not re-measure (xtask bench --check does).",
+      "formulation_doc": "docs/dashboard.md",
+      "tests": [
+        "scripts/bench-dashboard.py",
+        "docs/benchmarks.json",
+        "crates/physis-sim/tests/nafems.rs"
+      ],
+      "reproduce": "python3 scripts/bench-dashboard.py && cargo test --locked -p physis-sim --test nafems",
+      "limitations": "Dashboard records committed baselines only (no CI runs the gates per user decision; local gates plus dashboard are the regression story, see roadmap Phase 0). Test-count line stays the dated 2314 default unless recounted. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Run local gates plus dashboard in CI when a workflow-scoped token allows; extend NAFEMS-style fixtures only with analytic targets stated up front."
+    },
+    {
+      "id": "EX-15",
+      "area": "Process and MPI distributed transport",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): process transport (OS pipes to physis-distributed-worker, formatted {:.17e}) reproduces the serial 1D periodic diffusion stencil bitwise at ranks 1/2/4; MPI transport behind the mpi feature (hand-written OpenMPI FFI, MPI_Sendrecv) under a real mpirun -n 3 run (10 steps over 30 cells, 3 ranks) reproduces an independently coded serial loop bitwise plus recompute cross-check; distinct send/recv tags and odd/even ordering are the documented deadlock fix; measured weak-scaling efficiencies 0.26-0.62 on localhost pipes (process/mpi_halo tests).",
+      "formulation_doc": "docs/distributed.md",
+      "tests": [
+        "crates/physis-distributed/src/process.rs",
+        "crates/physis-distributed/src/bin/physis-distributed-worker.rs",
+        "crates/physis-distributed/src/mpi.rs",
+        "crates/physis-distributed/tests/mpi_halo.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-distributed && cargo test --locked --features mpi -p physis-distributed --test mpi_halo",
+      "limitations": "Localhost measurements only: pipe transport is spawned processes, not MPI semantics (no MPI_Comm/tags/collectives, fixed worker stencil); MPI transport requires the mpi feature and system OpenMPI (default build BackendUnavailable naming the feature), single-init single-threaded lifecycle, re-init after finalize rejected; worker binary location is fragile outside Cargo layouts (PHYSI_DIST_WORKER override); mpi_halo parent test skips gracefully without mpirun; no multi-node, multi-GPU, distributed sparse matrix or cluster checkpoint claim; weak efficiencies are overhead-dominated small-size measurements, not a Phase 8 metric-table claim.",
+      "owner": "F - CPU, GPU and distributed computing",
+      "next_work": "Multi-node cluster transport and measurement; multi-GPU adapter; distributed sparse matrices/checkpoints."
+    },
+    {
+      "id": "EX-16",
+      "area": "NetCDF classic datasets",
+      "evidence_level": "E1",
+      "level_scope": "E1 (format-level): pure-std NetCDF Classic CDF-1 writer/reader (NC_DOUBLE fixed dimensions, numrecs 0, no attributes, trailing-singleton trimming x_dim_<size> naming) round-trips two tested fields exactly; reader rejects CDF-2/5, unlimited dimensions, non-NC_DOUBLE and >3-dimension variables; netcdf_available() is true in every build; ncdump -h header cross-check runs when ncdump is present and skips honestly when absent (python parser verified on the landing machine) (formats).",
+      "formulation_doc": "docs/visualization.md",
+      "tests": [
+        "crates/physis-io/src/formats.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-io --lib netcdf",
+      "limitations": "CDF-1 documented subset only: no CDF-2/CDF-5, record/unlimited dimensions, attributes, or non-double types; format round-trip makes no physics claim; external ncdump cross-check is opportunistic (skipped when absent), so byte-level compatibility beyond the tested header check rests on the format-spec subset implemented.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "Record/attribute subsets only if a consumer needs them; keep header cross-check opportunistic-honest."
+    },
+    {
+      "id": "EX-17",
+      "area": "Linked HDF5 writing",
+      "evidence_level": "E1",
+      "level_scope": "E1 (format-level): under --features hdf5, hand-written FFI to the system HDF5 C library writes temperature (4x3) and pressure (2x2x2) datasets; HDF5 magic bytes asserted; h5dump -H sees both datasets when h5dump is present (verified on the landing machine); without the feature write_hdf5 returns UnsupportedBackend naming the feature and creates no file; hdf5_available() reports the linked build (formats, hdf5_link).",
+      "formulation_doc": "docs/visualization.md",
+      "tests": [
+        "crates/physis-io/src/hdf5_link.rs",
+        "crates/physis-io/src/formats.rs",
+        "crates/physis-io/build.rs"
+      ],
+      "reproduce": "cargo test --locked --features hdf5 -p physis-io --lib hdf5",
+      "limitations": "Writer only (no HDF5 reader); requires an installable system HDF5 library found via HDF5_DIR else /opt/homebrew/lib and the hdf5 feature (default build stays std-only and errors honestly); entry points declared from installed headers with no golden-file version policy yet; format-level E1 strengthened by the opportunistic h5dump check, no physics claim.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "HDF5 reader; committed golden reference file with library-version policy (formats module policy items 2/4)."
+    },
+    {
+      "id": "EX-18",
+      "area": "Parametric sweep and optimisation",
+      "evidence_level": "E1",
+      "level_scope": "E1 (process): physis sweep rewrites plain-literal initial values per listed value and prints observable means (oscillator fixture strictly increasing, observable selection, unknown param/observable exit 2); physis optimize runs FD-gradient BFGS over 1-3 rewritten params with --objective, minimize mode default, bounds clamp plus 1e6 quadratic penalty and clamped reporting, missing-initial exit 2, two-param --initial support, documented 30-iteration cap (study_commands).",
+      "formulation_doc": "docs/validation.md",
+      "tests": [
+        "crates/physis-cli/src/study.rs",
+        "crates/physis-cli/tests/study_commands.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+      "limitations": "Compiled equation programs and plain numeric literal initials only (compound expressions rejected, exit 2); CPU in-process re-runs only; BFGS finite-difference gradients, 1-3 params, 30-iteration cap as documented in study.rs; bounds are penalty/clamp handling, not a constrained-optimisation guarantee; process-level evidence, no solution-quality claim beyond the tested fixture improvement.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "AD gradients for optimize; wider parameter sources beyond plain-literal initials; study support for other lowerings."
+    },
+    {
+      "id": "EX-19",
+      "area": "Studio field viewer",
+      "evidence_level": "E1",
+      "level_scope": "E1 (process): studio.py serves POST /viz/field (first-z-slice stats plus heatmap PNG data URL), POST /viz/field-streamlines (RK4 over supplied u/v npy fields, straight on uniform grid) and POST /viz/raymarch (centre brighter than corner on the fixture), with guard rejections for bad payloads/shapes/domains (test_studio). The studio raymarcher is a Python implementation mirroring physis-io viz conventions under a 64^3 pure-Python guard, not a Rust call.",
+      "formulation_doc": "docs/studio.md",
+      "tests": [
+        "examples/simulation/studio.py",
+        "examples/simulation/test_studio.py"
+      ],
+      "reproduce": "python3 -m unittest test_studio",
+      "limitations": "Server-required: the offline file:// page says so and fakes no field view; npy subset and shape conventions mirror physis-io (x-fastest, first-z-slice for 3D heatmaps); raymarch limited to 64 cells/dimension and 1-256 steps in pure Python; scene-schema raymarching remains skipped (no density field in collision scenes); process-level endpoint evidence, not rendering-quality or performance claims.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "General GUI viewer polish; density-carrying scenes for in-scene raymarching."
     }
   ]
 }

@@ -30,6 +30,7 @@ pub mod perturbations;
 pub mod polarization;
 pub mod quantum;
 pub mod radiation;
+pub mod reacting_flow;
 pub mod scenarios;
 pub mod seismic;
 pub mod shallow;

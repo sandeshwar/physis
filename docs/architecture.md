@@ -55,7 +55,7 @@ fallback).
 | `physis-reaction` | Rate laws, reaction network, RK4, Gillespie/tau-leaping, spatial SSA (2D/3D) on space bricks with permeable walls, spatial 3D tau-leaping, 1D bridge | `space` | yes (2D Michaelis–Menten network and 3D spatial compartment SSA) |
 | `physis-space` | Sparse Morton bricks (2D/3D), 2–4 bucket schedule, refinement trigger, sleep/wake, 2D/3D split/merge with reflux | nothing outside `std` | yes, via `discir::tiled`, `discir::tiled3d`, `discir::amr` and `discir::amr3d` for `--tiles` and `--amr` on 2D/3D conduction |
 | `physis-scale` | Upscaled tensors (2D/3D), arithmetic/harmonic bounds, on-demand zoom, unsteady zoom runtime (2D/3D); laminate homogenisation bounds with a 2D cell problem, and POD by method of snapshots (eigenvalues from `physis-equations`) | `space`, `equations` (POD) | yes, for the 2D and 3D conduction `--upscale` steady comparison and zoom and the `--zoom-runtime` unsteady runtime; homogenisation/POD are library-level |
-| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields; XDMF-subset, Zarr-like store and `.npy` dataset exporters (HDF5/NetCDF report `UnsupportedBackend`); visualisation primitives (ray marching, streamlines, sections, uncertainty overlays) — see [visualization](visualization.md) | `discir` | yes, for VTK/PNG export; formats/viz are library-level (the Zarr store is readable by `physis inspect`) |
+| `physis-io` | VTK `.vti`/`.pvd` and PNG export of 2D and 3D fields; XDMF-subset, Zarr-like store, `.npy`, pure-`std` NetCDF Classic (CDF-1) and feature-gated linked HDF5 dataset exporters (HDF5 without `--features hdf5` reports `UnsupportedBackend`); visualisation primitives (ray marching, streamlines, sections, uncertainty overlays) — see [visualization](visualization.md) | `discir` | yes, for VTK/PNG export; formats/viz are library-level (the Zarr store is readable by `physis inspect`) |
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_run_source`, `physis_run_source_with_duration`, `physis_version`) and Python host; re-exports `physis_runtime::{lower, simulate}` so the embedded report is the CLI's report via an ordinary dependency | `core`, `syntax`, `physir`, `equations`, `discir`, `reaction`, `mpm`, `runtime` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube, including the prescribed Taylor–Green non-uniform velocity |
@@ -1189,8 +1189,8 @@ remain crate-level.
 Writes VTK XML `ImageData` (`.vti`) for `Scalar2D`/`Scalar3D`, multi-array
 frames for `Vector3D`/`Vector2D`, a `.pvd` series index and PNG heatmaps.
 The CLI uses these writers for field exports. The `formats` module adds
-XDMF-subset, Zarr-like-store and `.npy` dataset exporters (HDF5/NetCDF
-report `UnsupportedBackend`), and `viz` adds ray marching, streamlines,
+XDMF-subset, Zarr-like-store, `.npy`, pure-`std` NetCDF Classic and
+linked HDF5 (feature-gated) dataset exporters, and `viz` adds ray marching, streamlines,
 sections and uncertainty overlays over plain fields; see
 [visualization](visualization.md).
 

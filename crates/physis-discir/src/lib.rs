@@ -61,6 +61,7 @@ pub mod flow3d;
 pub mod flux;
 pub mod grid;
 pub mod grid3d;
+pub mod implicit;
 pub mod integrators;
 pub mod kahan;
 pub mod lbm;
@@ -74,6 +75,7 @@ pub mod taylor_green;
 pub mod tiled;
 pub mod tiled3d;
 pub mod timestep;
+pub mod turbulence;
 
 pub use advection3d::{
     AdvectionDiffusion3D, CflControl3D, ConservationLedger3D, ConservationReport3D, FaceFluxes3D,

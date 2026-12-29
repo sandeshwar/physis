@@ -24,6 +24,10 @@ hr{border:0;border-top:1px solid var(--edge);margin:15px 0}footer{margin-top:18p
 #rods .row{justify-content:space-between;margin:6px 0;padding:5px 8px;background:#152841;border-radius:6px}
 #rods button{padding:2px 8px}#rods input{width:66px}
 #probe-readout{margin:9px 0;padding:9px 10px;background:#0b1929;border-radius:7px;overflow-wrap:anywhere}
+#field-label,#field-v-label{display:block;margin-top:6px}#field-file,#field-v-file{width:100%;margin-top:3px}
+#field-status{margin:9px 0;padding:9px 10px;background:#0b1929;border-radius:7px;overflow-wrap:anywhere}
+.field-wrap{position:relative;margin-top:9px}#field-img{width:100%;border-radius:9px;background:#0b1929}#field-img[hidden]{display:none}
+#field-lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}#field-lines[hidden]{display:none}
 #toolbar{justify-content:space-between;margin-bottom:11px}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics div{background:#0b1929;border-radius:7px;padding:10px;color:var(--sub);font-size:12px}
 output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-top:8px}
@@ -78,6 +82,18 @@ output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-to
 <div class="trio" id="scene"></div>
 <div class="muted">The floor is at 0 m. Bounce sets how much normal impact speed is retained.</div>
 </section>
+<hr>
+<section>
+<h2>Field viewer</h2>
+<div class="muted">Density / velocity <code>.npy</code> files written by physis-io. Field viewing needs the local <code>studio.py</code> server: offline <code>file://</code> mode cannot parse <code>.npy</code> here (no JS parser by design), so open this page via <code>python3 examples/simulation/studio.py</code>.</div>
+<label id="field-label">Field / density / u (.npy)<input id="field-file" type="file" accept=".npy"></label>
+<label id="field-v-label">v component (.npy)<input id="field-v-file" type="file" accept=".npy"></label>
+<div class="row"><label><input type="checkbox" id="field-streamlines"> Streamlines from field</label></div>
+<div class="trio"><label>Azimuth (deg)<input id="field-az" type="number" value="45" step="any"></label><label>Elevation (deg)<input id="field-el" type="number" value="30" min="-90" max="90" step="any"></label><button id="field-raymarch">Raymarch</button></div>
+<div class="field-wrap"><img id="field-img" alt="Rendered field slice or raymarched density" hidden><canvas id="field-lines" width="6" height="5" hidden></canvas></div>
+<div id="field-status" role="status">Load a .npy field to render its first slice.</div>
+<div class="muted">Shapes are (nx, ny) / (nx, ny, nz) with x fastest (physis-io order); a 3D field shows its first z slice. Field streamlines use index coordinates over [0,nx] x [0,ny] (velocities at cell centres); the overlay scales them onto the image with y flipped so larger j is up.</div>
+</section>
 </aside>
 </main>
 <footer>Run locally with <code>python3 examples/simulation/studio.py</code> after building Physis. For offline use, save your scene, run <code>physis run scene.phys --csv motion.csv</code> and load the CSV here.</footer>
@@ -90,6 +106,7 @@ const builtIn=/*SAMPLES*/null,initialStats=/*STATS*/null;
 let scene,selected,frames=[],index=0,playing=false,epoch=0,stamp=0,yaw=-.42,pitch=.44,zoom=1;
 let stats=null,pick=[],center=[0,0,1.5],speeds=[],speedMax=1;
 let streamLines=[],streamToken=0,highlightedId=null;
+let fieldB64='',fieldVB64='',fieldShape=null;
 const offline=/*OFFLINE*/false || location.protocol==='file:';
 const bodies=()=>scene.bodies;
 const ordered=()=>[...bodies()].sort((a,b)=>Number(a.kind==='box')-Number(b.kind==='box'));
@@ -483,6 +500,59 @@ async function refreshStreamlines(){
     streamLines=lines;draw();
   }catch(e){if(ticket===streamToken)mark(e.message)}
 }
+function fieldNote(text){$('field-status').textContent=text}
+function fileToB64(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>{const bytes=new Uint8Array(reader.result);let bin='';for(let i=0;i<bytes.length;i+=0x8000)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));resolve(btoa(bin))};reader.onerror=reject;reader.readAsArrayBuffer(file)})}
+async function postField(path,payload){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text()||'Field request failed');return r.json()}
+function drawFieldLines(lines){
+  const canvas=$('field-lines');
+  if(!fieldShape||fieldShape.length<2){canvas.hidden=true;return}
+  const nx=fieldShape[0],ny=fieldShape[1];canvas.width=nx;canvas.height=ny;canvas.hidden=false;
+  const ctx=canvas.getContext('2d');ctx.clearRect(0,0,nx,ny);ctx.strokeStyle='#72f0cd';ctx.lineWidth=Math.max(1,Math.min(nx,ny)/100);ctx.beginPath();
+  for(const line of lines){if(!line.length)continue;ctx.moveTo(line[0][0],ny-line[0][1]);for(const point of line)ctx.lineTo(point[0],ny-point[1])}
+  ctx.stroke();
+}
+async function refreshFieldStreamlines(){
+  if(!$('field-streamlines').checked){$('field-lines').hidden=true;return}
+  try{
+    if(offline)throw Error('Field viewing needs the local studio.py server (offline file:// mode cannot parse .npy here).');
+    if(!fieldB64||!fieldVB64)throw Error('Load both the u (.npy) and v (.npy) files for field streamlines.');
+    if(!fieldShape||fieldShape.length<2)throw Error('Load the field slice first so seeds can be placed.');
+    const nx=fieldShape[0],ny=fieldShape[1],seeds=[];
+    for(let j=0;j<5;j++)for(let i=0;i<5;i++)seeds.push([(i+.5)*nx/5,(j+.5)*ny/5]);
+    const reply=await postField('/viz/field-streamlines',{u_b64:fieldB64,v_b64:fieldVB64,seeds,dt:.5,steps:40});
+    drawFieldLines(reply.lines);
+    fieldNote('Field streamlines: '+reply.lines.length+' lines over [0,'+nx+'] x [0,'+ny+'] index coordinates.');
+  }catch(e){fieldNote(e.message)}
+}
+async function loadFieldFile(file,isV){
+  if(!file)return;
+  try{
+    if(offline)throw Error('Field viewing needs the local studio.py server (offline file:// mode cannot parse .npy here).');
+    const b64=await fileToB64(file);
+    if(isV){fieldVB64=b64;fieldNote('Loaded v component '+file.name+' - tick Streamlines from field with a u file loaded.');if($('field-streamlines').checked)await refreshFieldStreamlines();return}
+    fieldB64=b64;
+    const reply=await postField('/viz/field',{npy_b64:b64,field:file.name});
+    fieldShape=reply.shape;const img=$('field-img');img.src=reply.image;img.hidden=false;$('field-lines').hidden=true;
+    fieldNote('Field '+file.name+': shape '+reply.shape.join(' x ')+', min '+reply.min+', max '+reply.max+(reply.shape.length===3?' (first z slice shown).':'.'));
+    if($('field-streamlines').checked)await refreshFieldStreamlines();
+  }catch(e){fieldNote(e.message)}
+}
+$('field-file').onchange=e=>{loadFieldFile(e.target.files[0],false);e.target.value=''};
+$('field-v-file').onchange=e=>{loadFieldFile(e.target.files[0],true);e.target.value=''};
+$('field-streamlines').onchange=refreshFieldStreamlines;
+$('field-raymarch').onclick=async()=>{
+  try{
+    if(offline)throw Error('Field viewing needs the local studio.py server (offline file:// mode cannot parse .npy here).');
+    if(!fieldB64)throw Error('Load a 3D density .npy first.');
+    if(!fieldShape||fieldShape.length!==3)throw Error('Raymarching needs a 3D density field.');
+    const az=Number($('field-az').value),el=Number($('field-el').value);
+    if(!Number.isFinite(az)||!Number.isFinite(el)||el<-90||el>90)throw Error('Enter a finite azimuth and an elevation from -90 to 90 degrees.');
+    const reply=await postField('/viz/raymarch',{density_b64:fieldB64,shape:fieldShape,azimuth_deg:az,elevation_deg:el});
+    const img=$('field-img');img.src=reply.image;img.hidden=false;$('field-lines').hidden=true;
+    fieldNote('Raymarch: centre '+reply.stats.center.toFixed(3)+' vs corner '+reply.stats.corner.toFixed(3)+' (azimuth '+az+' deg, elevation '+el+' deg).');
+  }catch(e){fieldNote(e.message)}
+};
+
 function addValue(id){const el=$(id);if(!el.value.trim()||!el.checkValidity())return NaN;return Number(el.value)}
 $('add').onclick=async()=>{
   if(bodies().length>=24)return mark('Maximum 24 objects');

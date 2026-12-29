@@ -240,6 +240,56 @@ enum Command {
         #[arg(long)]
         observable: Option<String>,
     },
+    /// Parameter sweep for an equation program
+    ///
+    /// --param NAME=VAL1,VAL2,... rewrites the named field
+    /// plain numeric literal initial value for each value,
+    /// then re-runs the model. Equation programs only,
+    /// plain-literal initials only, CPU in-process runs.
+    /// The observable defaults to the perturbed field.
+    Sweep {
+        /// Path to the Physis module to run
+        file: PathBuf,
+        /// Parameter values as NAME=VAL1,VAL2,...
+        #[arg(long, value_name = "NAME=VAL1,VAL2,...")]
+        param: String,
+        /// Field whose final mean is printed (default: the perturbed field)
+        #[arg(long)]
+        observable: Option<String>,
+    },
+    /// BFGS optimisation of an equation program objective
+    ///
+    /// Repeat --param NAME=INIT for 1 to 3 params (or use
+    /// --param NAME with --initial VALUE), set --objective
+    /// and --mode minimize|maximize. Each field must have a
+    /// plain numeric literal initial value. --bounds LO:HI
+    /// may be repeated, one per param in order; guesses and
+    /// results are clamped to bounds, with a simple quadratic
+    /// penalty outside them. Equation
+    /// programs only, plain-literal initials only, CPU
+    /// in-process runs.
+    Optimize {
+        /// Path to the Physis module to run
+        file: PathBuf,
+        /// Parameter to tune, as NAME=INIT (repeatable, 1 to 3)
+        #[arg(long = "param", required = true, value_name = "NAME=INIT")]
+        param: Vec<String>,
+        /// Initial guess for a --param NAME without =INIT (repeatable)
+        #[arg(long = "initial", value_name = "VALUE", allow_hyphen_values = true)]
+        initial: Vec<f64>,
+        /// Field whose final mean is the objective
+        #[arg(long)]
+        objective: String,
+        /// Optimisation direction: minimize or maximize
+        #[arg(long, value_name = "minimize|maximize")]
+        mode: String,
+        /// Bounds LO:HI per param in order (repeatable)
+        #[arg(long = "bounds", value_name = "LO:HI", allow_hyphen_values = true)]
+        bounds: Vec<String>,
+        /// BFGS gradient tolerance (default: 1e-6)
+        #[arg(long, value_name = "T", allow_hyphen_values = true)]
+        tolerance: Option<f64>,
+    },
     /// Compare an equation program against measurements in a CSV dataset
     ///
     /// The dataset has the header field,value,uncertainty and one
@@ -413,6 +463,20 @@ fn main() -> ExitCode {
             seed,
             observable,
         } => study::uncertainty(file, param, *samples, *seed, observable.as_deref()),
+        Command::Sweep {
+            file,
+            param,
+            observable,
+        } => study::sweep(file, param, observable.as_deref()),
+        Command::Optimize {
+            file,
+            param,
+            initial,
+            objective,
+            mode,
+            bounds,
+            tolerance,
+        } => study::optimize(file, param, initial, objective, mode, bounds, *tolerance),
         Command::Validate {
             file,
             dataset,

@@ -19,8 +19,10 @@
 
 pub mod cutcell;
 pub mod delaunay;
+pub mod delaunay3d;
 pub mod io;
 pub mod mesh;
+pub mod prism;
 pub mod quality;
 pub mod refine;
 pub mod remesh;

@@ -117,7 +117,49 @@ no claim about collision physics.
 
 **Alt-highlight.** Alt+click a body toggles a persistent highlight ring on it (clicking the same body again clears it); plain click still selects and click-empty/Shift+click still moves. View-only page state.
 
-**Raymarch: skipped, with rationale.** No raymarched view was added: the scene schema carries bodies/rods only — **there is no density field in the scene schema** to march through, so a toggle would have nothing to integrate. The library ray-marcher in `physis-io::viz` (EX-08) remains the density-field path; studio integration needs a density-carrying scene format first (roadmap Phase 10 remaining work). Evidence: `test_studio` covers the streamlines endpoint/compute; page wiring (toggles, probe element, Alt handling) exercised by the studio tests. E1 (EX-11, updated).
+**Scene raymarch: skipped, with rationale.** No raymarched *scene* view was added: the scene schema carries bodies/rods only — **there is no density field in the scene schema** to march through. General `.npy` density fields are raymarched through the separate field-viewer endpoints below; integrating raymarching into collision scenes still needs a density-carrying scene format. Evidence: `test_studio` covers the streamlines endpoint/compute; page wiring (toggles, probe element, Alt handling) exercised by the studio tests. E1 (EX-11, updated).
+
+## Field viewer: .npy heatmaps, field streamlines and raymarching (server-required)
+
+General field viewing is served by `studio.py` over base64 `.npy`
+payloads (usually written by `physis-io` formats), with shape/index
+conventions matching `physis-io` field dims/values: 2D `(nx, ny)`,
+3D `(nx, ny, nz)`, C-order with x fastest; image rows run top-to-bottom
+with decreasing `j`. A pure-Python `.npy` parser (`parse_npy_bytes`)
+and PNG encoder (`encode_png`) need no packages. Endpoints:
+
+- `POST /viz/field` (`apply_viz_field`): renders a heatmap PNG (data
+  URL in the JSON reply, with shape/min/max stats). 1D shapes render
+  as one row; 3D shapes render their first z slice (`k = 0`, stated in
+  the reply stats); values normalise by the whole-array finite
+  min/max through a blue-red ramp.
+- `POST /viz/field-streamlines` (`apply_viz_field_streamlines`):
+  advects seeds through caller-supplied `u`/`v` `.npy` fields
+  (RK4 via `compute_field_streamlines`, with the domain mapping
+  documented in its docstring) and returns polylines plus shape/domain/
+  stats.
+- `POST /viz/raymarch` (`apply_viz_raymarch`): grayscale
+  emission-absorption raymarching of a 3D density `.npy` (unit box
+  `[0, 1]^3`, orthographic rays, trilinear density).
+  **Honest provenance: this raymarcher is a Python implementation in
+  the studio mirroring the `physis_io::viz::raymarch_volume`
+  conventions** (same unit-box/camera/centre-pixel semantics) — it is
+  not a call into the Rust library. Pure-Python performance is guarded:
+  any dimension over 64 (over `64^3` voxels) is rejected with a
+  downsample instruction; steps are bounded to 1–256.
+
+**Server-required offline.** Field viewing needs this server running:
+the offline `file://` page says so instead of parsing `.npy` in
+JavaScript, and no field view is faked offline. Tests
+(`test_field_endpoint_first_z_slice_stats_and_png`,
+`test_field_streamlines_uniform_grid_are_straight`,
+`test_raymarch_endpoint_centre_brighter_than_corner`,
+`test_field_endpoint_guards`) cover the first-z-slice rendering,
+uniform-field streamlines, centre-vs-corner raymarch brightness and
+the guard rejections. E1 process evidence (EX-19): endpoint/function
+behaviour, not rendering quality. The scene-schema raymarch remains
+skipped for the rationale above; general GUI viewer polish is
+remaining Phase 10 work.
 
 ## Read the measurements
 
@@ -155,11 +197,12 @@ CLI. The video tests skip when ffmpeg is not on PATH.
 ## Library visualisation primitives (not the studio editor)
 
 The studio above is the interactive editor/replay for collision
-scenes. Separately, `physis-io` provides library-level visualisation
-primitives over plain fields — volume ray marching, streamlines,
-axis sections and uncertainty overlays — plus scientific dataset
-export (XDMF subset, Zarr-like store, `.npy`; HDF5/NetCDF report
-`UnsupportedBackend`) and an ffmpeg-backed MP4 video export (the same
-encoder behind this page's Export video button). Those library pieces
-are pure computations on slices with no window; see
+scenes with the server-required field viewer added above. Separately,
+`physis-io` provides library-level visualisation primitives over plain
+fields — volume ray marching, streamlines, axis sections and
+uncertainty overlays — plus scientific dataset export (XDMF subset,
+Zarr-like store, `.npy`, pure-`std` NetCDF Classic, and HDF5 writing
+behind the `hdf5` feature) and an ffmpeg-backed MP4 video export (the
+same encoder behind this page's Export video button). Those library
+pieces are pure computations on slices with no window; see
 [visualisation primitives and dataset formats](visualization.md).

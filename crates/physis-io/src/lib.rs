@@ -33,7 +33,11 @@
 //! assert_eq!((image.width(), image.height()), (8, 8));
 //! ```
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(feature = "hdf5")]
+mod hdf5_link;
 
 pub mod formats;
 pub mod heatmap;

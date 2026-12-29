@@ -444,6 +444,65 @@
       "limitations": "Anisotropic execution only for the 2D structural pattern with constant displacement and zero velocity initials; no anisotropic thermoelasticity (alpha+C rejected), coupled thermal evolution, boundaries or 3D; TensorLaw fallback unchanged.",
       "owner": "A - Programming language and mathematical compiler",
       "next_work": "Anisotropic thermoelastic dispatch; coupled thermal evolution; boundaries/3D tensor execution."
+    },
+    {
+      "id": "EQ-31",
+      "area": "RANS turbulence closures",
+      "evidence_level": "E1",
+      "level_scope": "E1 (source-term tests only): Spalart-Allmaras (cb1 0.1355, cb2 0.622, sigma 2/3, cv1 7.1, cw2 0.3, cw3 2, kappa 0.41; fv1 analytic at chi=1, large-chi asymptote to nu_tilde, positive production) and k-omega SST Wilcox-2006/Menter blending (k/omega eddy viscosity when unlimited, inner-at-wall/outer-far blending limits, Bradshaw limiter nu_t <= k/omega, omega source sign flip at predicted equilibrium; wall pinning SA zero nu_tilde, SST k/omega floors, bounded finite stepped fields, eddy_viscosity_field pointwise agreement) (turbulence).",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/turbulence.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib turbulence",
+      "limitations": "Library source-term/stepping components only, honestly bounded in the module doc: the discir momentum solver takes a scalar kinematic viscosity and does NOT consume eddy_viscosity_field, so no coupled RANS solve exists or is validated here (hence E1, not E2); caller supplies strain/vorticity magnitude, velocity and wall-distance field and couples nu_t into its own viscosity/diffusivity field; SA diffusion neglects cb2 |grad nu_tilde|^2; SST cross-diffusion term (and its arg1 cap) dropped; explicit Euler, caller-chosen stable dt, no substepping.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Coupled momentum solve consuming eddy_viscosity_field, compared against flat_plate_skin_friction_dataset (validation datasets) \u2014 that wiring is what could raise the level."
+    },
+    {
+      "id": "EQ-32",
+      "area": "Implicit Newton-Krylov time integration",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Jacobian-free Newton-Krylov BDF1/BDF2 (matrix-free FD Jacobian-vector products, restarted GMRES, Eisenstat-Walker forcing, backtracking line search) matches a direct dense solve on a linear BDF2 step to 1.865e-14 (3 Newton, 4 Krylov, 14 rhs evals); 50-step reaction-diffusion matches the dense-Jacobian integrators BDF2 reference to 9.592e-14 (max 7 Newton/step, 583 total Krylov, 1239 rhs evals); stiff manufactured cos error 6.292e-5 at dt=0.1 (asserted <1e-3); blow-up ODE fails NonConverged naming Newton/Krylov/rhs counts (implicit).",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/implicit.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib implicit -- --nocapture",
+      "limitations": "Fixed-step BDF1/BDF2 over plain Vec<f64> caller RHSs; forward-difference Jacobian-vector products only (fd_step 1e-7), no analytic Jacobians, sparse preconditioner or adaptive stepping; iteration counts are fixture-measured, not complexity guarantees; dense integrators::bdf2_integrate counterpart unchanged.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Preconditioned Krylov for larger/stiffer systems; adaptive step control; analytic-Jacobian hook."
+    },
+    {
+      "id": "EQ-33",
+      "area": "DG advection routing in the compiler",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): AdvectionClassification routes constant-velocity single-field periodic pure-advection laws to discir DG at degree 2 \u2014 DgAdvection1d per-fiber Dg1d (negative velocity via reflected fiber) matching direct library references bitwise, DgAdvection2d matching direct Dg2d bitwise, LGL-weighted cell averages, nominal-step subdivision; diffusion-containing, source, non-periodic, nonconstant-velocity and zero-velocity laws are not DG-classified; initial-state overrides rejected for DG programs (classification).",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-equations/tests/classification.rs",
+        "crates/physis-equations/src/compile.rs",
+        "crates/physis-equations/src/runtime.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test classification",
+      "limitations": "Fiber caveat: the language has no 1D domain (Volume2D/Volume3D only), so DgAdvection1d arises from single-axis velocity on 2D/3D periodic grids (one fiber per transverse line, a true 1D grid would be one fiber); 3D grids with two/three nonzero velocity components are not classified and stay on the finite-volume path (Dg3d solver remains library-only, never compiler-selected); degree fixed at 2, pure advection only (no diffusion/limiters/shocks); initial overrides rejected so Session/chunked drivers keep the direct run path authoritative for DG programs (Session probe stays direct).",
+      "owner": "A - Programming language and mathematical compiler",
+      "next_work": "3D DG classification; limiters/shock capturing in compiler-selected DG; degree selection."
+    },
+    {
+      "id": "EQ-34",
+      "area": "Published correlation datasets",
+      "evidence_level": "E1",
+      "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA0012 linear-range lift (Abbott & Von Doenhoff) as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
+      "formulation_doc": "docs/validation.md",
+      "tests": [
+        "crates/physis-validation/src/experiments_data.rs",
+        "crates/physis-validation/src/experiment.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-validation --lib experiments_data",
+      "limitations": "Correlation-level honesty: three datasets are values from published correlation equations fitted to experiments (not digitized raw measurements, no precision beyond the stated correlation band) and sphere drag is an approximate decade-resolution digitization (drag-crisis location roughness/turbulence-dependent); uncertainties are generous stated bands, not fitted standard deviations; NO solver-vs-dataset comparison is wired and NO E4 is claimed (worker claimed none; integrator upgrades none). Upgrade requires a committed solver prediction vs a provenance-documented dataset with pre-stated criteria (e.g. coupled flat-plate solve vs flat_plate_skin_friction_dataset).",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Solver-vs-dataset comparisons per regime (flat-plate Cf first via RANS coupling); raw measurement datasets with uncertainty budgets/campaigns for any future E4."
     }
   ]
 }

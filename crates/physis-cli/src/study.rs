@@ -495,24 +495,27 @@ fn next_normal(rng: &mut physis_core::SimpleRng, spare: &RefCell<Option<f64>>) -
     radius * theta.cos()
 }
 
-fn run_perturbed(
+fn run_perturbed_many(
     items: &[Item],
-    param_name: &str,
-    sampled: f64,
+    replacements: &[(String, f64)],
     observable: &str,
 ) -> Result<f64, String> {
-    if !sampled.is_finite() {
-        return Err(format!("sampled value for '{param_name}' is non-finite"));
+    for (param_name, sampled) in replacements {
+        if !sampled.is_finite() {
+            return Err(format!("sampled value for '{param_name}' is non-finite"));
+        }
     }
     let mut perturbed = items.to_vec();
-    let text = format!("{sampled}");
-    for item in &mut perturbed {
-        if let Item::Field(field) = item
-            && field.name == param_name
-            && let Some(init) = &mut field.init
-            && let Some(replacement) = replace_numeric_literal(init, &text)
-        {
-            *init = replacement;
+    for (param_name, sampled) in replacements {
+        let text = format!("{sampled}");
+        for item in &mut perturbed {
+            if let Item::Field(field) = item
+                && &field.name == param_name
+                && let Some(init) = &mut field.init
+                && let Some(replacement) = replace_numeric_literal(init, &text)
+            {
+                *init = replacement;
+            }
         }
     }
     let config = crate::lower::lower_with_grid(&perturbed, None)
@@ -520,6 +523,15 @@ fn run_perturbed(
     let means = run_field_means(&config)?;
     let (_, value) = select_mean(&means, Some(observable))?;
     Ok(value)
+}
+
+fn run_perturbed(
+    items: &[Item],
+    param_name: &str,
+    sampled: f64,
+    observable: &str,
+) -> Result<f64, String> {
+    run_perturbed_many(items, &[(param_name.to_string(), sampled)], observable)
 }
 
 /// physis uncertainty <file> --param name=value±sigma [--samples N]
@@ -1116,5 +1128,413 @@ pub(crate) fn inspect_target(target: &Path) -> u8 {
             println!("{key}: {value}");
         }
     }
+    0
+}
+fn is_valid_param_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn load_study_items(path: &Path) -> Result<Vec<Item>, u8> {
+    let source = crate::read_source(path)?;
+    let items = match physis_syntax::parse(&source) {
+        Ok(items) => items,
+        Err(errors) => {
+            eprint!("{}", crate::render_diagnostics(path, &source, &errors));
+            return Err(2);
+        }
+    };
+    use physis_physir::check::check as check_items;
+    let (rendered, failed) = crate::render_check_diagnostics(path, &source, &check_items(&items));
+    eprint!("{rendered}");
+    if failed {
+        return Err(2);
+    }
+    Ok(items)
+}
+
+fn declared_field_names(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Field(field) => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_rewritable_fields(items: &[Item], command: &str, names: &[String]) -> Result<(), String> {
+    for name in names {
+        let field = items.iter().find_map(|item| match item {
+            Item::Field(field) if &field.name == name => Some(field),
+            _ => None,
+        });
+        match field {
+            None => {
+                return Err(format!(
+                    "{command}: the model declares no field named '{name}' to rewrite"
+                ));
+            }
+            Some(field) if !field.init.as_ref().is_some_and(is_plain_number) => {
+                return Err(format!(
+                    "{command}: field '{name}' does not have a plain numeric literal initial value (e.g. 1<m>) that can be rewritten; this study only supports that form"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_declared_field(
+    items: &[Item],
+    command: &str,
+    field: &str,
+    role: &str,
+) -> Result<(), String> {
+    let declared = declared_field_names(items);
+    if declared.iter().any(|name| name == field) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{command}: unknown {role} field '{field}'; declared fields: {}",
+            declared.join(", ")
+        ))
+    }
+}
+
+fn parse_sweep_param(argument: &str) -> Result<(String, Vec<f64>), String> {
+    let hint = "expected --param NAME=VAL1,VAL2,... e.g. --param displacement=0,0.5,1";
+    let (name, rest) = argument.split_once('=').ok_or_else(|| hint.to_string())?;
+    let name = name.trim();
+    if !is_valid_param_name(name) {
+        return Err(format!("invalid parameter name '{name}'; {hint}"));
+    }
+    if rest.trim().is_empty() {
+        return Err(format!("no values in --param '{argument}'; {hint}"));
+    }
+    let mut values = Vec::new();
+    for part in rest.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!("empty value in --param '{argument}'; {hint}"));
+        }
+        let value: f64 = part
+            .parse()
+            .map_err(|_| format!("value '{part}' is not a number; {hint}"))?;
+        if !value.is_finite() {
+            return Err(format!("value '{part}' is not finite; {hint}"));
+        }
+        values.push(value);
+    }
+    Ok((name.to_string(), values))
+}
+
+/// physis sweep <file> --param NAME=VAL1,VAL2,... [--observable FIELD]:
+/// for each value, rewrites the named field initial literal in the AST
+/// (plain numeric literal initials only, as in uncertainty), re-lowers
+/// and runs the equation program in process on the CPU, and prints
+/// one line per value with the final mean of the observable field
+/// (default: the perturbed field).
+pub(crate) fn sweep(path: &Path, param_arg: &str, observable: Option<&str>) -> u8 {
+    let (param_name, values) = match parse_sweep_param(param_arg) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    let items = match load_study_items(path) {
+        Ok(items) => items,
+        Err(status) => return status,
+    };
+    if let Err(error) = check_rewritable_fields(&items, "sweep", std::slice::from_ref(&param_name))
+    {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    let observable_name = observable.unwrap_or(&param_name).to_string();
+    if let Err(error) = check_declared_field(&items, "sweep", &observable_name, "observable") {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    let mut rows = Vec::with_capacity(values.len());
+    for value in &values {
+        let mean =
+            match run_perturbed_many(&items, &[(param_name.clone(), *value)], &observable_name) {
+                Ok(mean) => mean,
+                Err(error) => {
+                    eprintln!("error: sweep: {param_name}={value}: {error}");
+                    return 2;
+                }
+            };
+        rows.push((*value, mean));
+    }
+    println!("observable: {observable_name}");
+    for (value, mean) in rows {
+        println!("{param_name}={value} observable={mean}");
+    }
+    0
+}
+struct OptimizeParam {
+    name: String,
+    initial: f64,
+}
+
+fn parse_optimize_params(
+    raw_params: &[String],
+    flag_initials: &[f64],
+) -> Result<Vec<OptimizeParam>, String> {
+    if raw_params.is_empty() {
+        return Err(
+            "optimize needs at least one --param NAME=INIT (or --param NAME with --initial VALUE)"
+                .to_string(),
+        );
+    }
+    if raw_params.len() > 3 {
+        return Err(format!(
+            "optimize supports 1 to 3 params, got {}",
+            raw_params.len()
+        ));
+    }
+    for value in flag_initials {
+        if !value.is_finite() {
+            return Err(format!("--initial value {value} is not finite"));
+        }
+    }
+    let mut parsed: Vec<(String, Option<f64>)> = Vec::with_capacity(raw_params.len());
+    for raw in raw_params {
+        let (name_text, init_text) = match raw.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (raw.as_str(), None),
+        };
+        let name = name_text.trim();
+        if !is_valid_param_name(name) {
+            return Err(format!(
+                "invalid parameter name '{name}'; expected --param NAME=INIT e.g. --param displacement=0.5"
+            ));
+        }
+        if parsed.iter().any(|(existing, _)| existing == name) {
+            return Err(format!("duplicate --param '{name}'"));
+        }
+        let initial = match init_text {
+            Some(text) => {
+                let value: f64 = text.trim().parse().map_err(|_| {
+                    format!(
+                        "initial value '{}' for param '{name}' is not a number",
+                        text.trim()
+                    )
+                })?;
+                if !value.is_finite() {
+                    return Err(format!("initial value for param '{name}' is not finite"));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        parsed.push((name.to_string(), initial));
+    }
+    let missing = parsed
+        .iter()
+        .filter(|(_, initial)| initial.is_none())
+        .count();
+    if missing == 0 && !flag_initials.is_empty() {
+        return Err(
+            "optimize: --initial conflicts with --param NAME=INIT values; omit --initial when every --param gives its initial value"
+                .to_string(),
+        );
+    }
+    if missing > 0 && flag_initials.len() != missing {
+        return Err(format!(
+            "optimize: --initial VALUE is required once per --param NAME without an =INIT value (expected {missing}, got {}); e.g. --param displacement --initial 0.5",
+            flag_initials.len()
+        ));
+    }
+    let mut flag_iter = flag_initials.iter();
+    Ok(parsed
+        .into_iter()
+        .map(|(name, initial)| OptimizeParam {
+            name,
+            initial: initial
+                .or_else(|| flag_iter.next().copied())
+                .expect("checked above"),
+        })
+        .collect())
+}
+
+fn parse_optimize_bounds(
+    raw_bounds: &[String],
+    param_count: usize,
+) -> Result<Vec<Option<(f64, f64)>>, String> {
+    if raw_bounds.len() > param_count {
+        return Err(format!(
+            "optimize: --bounds takes at most one LO:HI per --param (got {} for {param_count} param(s))",
+            raw_bounds.len()
+        ));
+    }
+    let mut bounds = Vec::with_capacity(param_count);
+    for index in 0..param_count {
+        match raw_bounds.get(index) {
+            None => bounds.push(None),
+            Some(raw) => {
+                let hint = "expected --bounds LO:HI e.g. --bounds 0:2";
+                let (lo_text, hi_text) = raw
+                    .split_once(":")
+                    .ok_or_else(|| format!("invalid --bounds '{raw}'; {hint}"))?;
+                let lo: f64 = lo_text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid --bounds '{raw}'; {hint}"))?;
+                let hi: f64 = hi_text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid --bounds '{raw}'; {hint}"))?;
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return Err(format!(
+                        "invalid --bounds '{raw}'; need finite LO <= HI, {hint}"
+                    ));
+                }
+                bounds.push(Some((lo, hi)));
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+fn clamp_to_bounds(x: &[f64], bounds: &[Option<(f64, f64)>]) -> Vec<f64> {
+    x.iter()
+        .zip(bounds.iter())
+        .map(|(value, bound)| match bound {
+            Some((lo, hi)) => value.clamp(*lo, *hi),
+            None => *value,
+        })
+        .collect()
+}
+/// physis optimize <file> --param NAME=INIT ... --objective FIELD
+/// --mode minimize|maximize [--bounds LO:HI ...] [--tolerance T]:
+/// BFGS (physis_equations::optimize::bfgs, finite-difference gradients)
+/// over 1 to 3 params. Each evaluation rewrites the named field initial
+/// literals (plain numeric literal initials only, as in uncertainty),
+/// re-lowers and runs the equation program in process on the CPU, and
+/// reads the final mean of the objective field (negated for maximize).
+/// Bounds are aligned by param order (a missing trailing bound is
+/// unbounded); the initial guess is clamped into its bounds, the
+/// objective evaluates parameters as given plus a simple quadratic
+/// penalty (1e6 * squared violation) outside the bounds, and the
+/// reported result is clamped into its bounds.
+pub(crate) fn optimize(
+    path: &Path,
+    raw_params: &[String],
+    flag_initials: &[f64],
+    objective: &str,
+    mode: &str,
+    raw_bounds: &[String],
+    tolerance: Option<f64>,
+) -> u8 {
+    let mode = mode.trim();
+    let sign = match mode {
+        "minimize" => 1.0,
+        "maximize" => -1.0,
+        _ => {
+            eprintln!("error: optimize: --mode must be minimize or maximize, got '{mode}'");
+            return 2;
+        }
+    };
+    let tol = tolerance.unwrap_or(1e-6);
+    if !tol.is_finite() || tol <= 0.0 {
+        eprintln!("error: optimize: --tolerance must be a positive finite number, got {tol}");
+        return 2;
+    }
+    let params = match parse_optimize_params(raw_params, flag_initials) {
+        Ok(params) => params,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    let bounds = match parse_optimize_bounds(raw_bounds, params.len()) {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    let items = match load_study_items(path) {
+        Ok(items) => items,
+        Err(status) => return status,
+    };
+    let names: Vec<String> = params.iter().map(|param| param.name.clone()).collect();
+    if let Err(error) = check_rewritable_fields(&items, "optimize", &names) {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    if let Err(error) = check_declared_field(&items, "optimize", objective, "objective") {
+        eprintln!("error: {error}");
+        return 2;
+    }
+    let initial_values: Vec<f64> = params.iter().map(|param| param.initial).collect();
+    let x0 = clamp_to_bounds(&initial_values, &bounds);
+    let initial_replacements: Vec<(String, f64)> =
+        names.iter().cloned().zip(x0.iter().copied()).collect();
+    if let Err(error) = run_perturbed_many(&items, &initial_replacements, objective) {
+        eprintln!("error: optimize: {error}");
+        return 2;
+    }
+    let failure: RefCell<Option<String>> = RefCell::new(None);
+    let objective_fn = |x: &[f64]| -> f64 {
+        if x.len() != names.len() || x.iter().any(|value| !value.is_finite()) {
+            return f64::INFINITY;
+        }
+        let clamped = clamp_to_bounds(x, &bounds);
+        let mut penalty = 0.0;
+        for ((value, clipped), bound) in x.iter().zip(clamped.iter()).zip(bounds.iter()) {
+            if bound.is_some() {
+                let violation = value - clipped;
+                penalty += 1_000_000.0 * violation * violation;
+            }
+        }
+        let replacements: Vec<(String, f64)> =
+            names.iter().cloned().zip(x.iter().copied()).collect();
+        match run_perturbed_many(&items, &replacements, objective) {
+            Ok(value) => sign * value + penalty,
+            Err(error) => {
+                *failure.borrow_mut() = Some(error);
+                f64::INFINITY
+            }
+        }
+    };
+    // Cap taken steps: every evaluation is a full in-process model run,
+    // and a linear objective (or an optimum on a bound) never reaches
+    // the gradient tolerance, so 100 steps would mostly re-run the
+    // model at essentially the same point.
+    let result = physis_equations::optimize::bfgs(&objective_fn, &x0, tol, 30);
+    if result.x.len() != names.len() || result.x.iter().any(|value| !value.is_finite()) {
+        let message = failure
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| "optimizer produced a non-finite result".to_string());
+        eprintln!("error: optimize: {message}");
+        return 2;
+    }
+    let clamped = clamp_to_bounds(&result.x, &bounds);
+    let replacements: Vec<(String, f64)> =
+        names.iter().cloned().zip(clamped.iter().copied()).collect();
+    let objective_value = match run_perturbed_many(&items, &replacements, objective) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("error: optimize: {error}");
+            return 2;
+        }
+    };
+    println!("objective: {objective}");
+    println!("mode: {mode}");
+    for (name, value) in names.iter().zip(clamped.iter()) {
+        println!("{name}={value}");
+    }
+    println!("objective_value: {objective_value}");
+    println!("iterations: {}", result.iterations);
+    println!("converged: {}", result.converged);
     0
 }

@@ -23,9 +23,11 @@
 //!   Binary Gmsh 4.1 is rejected as UnsupportedFormat.
 //! - STEP (ISO 10303-21 text): a CARTESIAN_POINT extractor (read_step_points)
 //!   plus a brep-entity walker (read_step_brep_points) that collects the
-//!   CARTESIAN_POINTs reachable from MANIFOLD_SOLID_BREP entities and lists
-//!   entity types outside its known walker set. Neither evaluates STEP
-//!   geometry (surfaces, curves, placements are not interpreted).
+//!   CARTESIAN_POINTs reachable from MANIFOLD_SOLID_BREP entities, lists
+//!   entity types outside its known walker set, and a planar-face mesher
+//!   (read_step_brep_mesh_detailed / read_step_brep_mesh) that triangulates
+//!   ADVANCED_FACE entities bounded by straight edges on PLANE surfaces.
+//!   Surfaces, curves and placements outside that subset are not evaluated.
 //!
 //! Everything here is std-only and works on in-memory text or bytes; callers
 //! own reading files from disk.
@@ -1058,20 +1060,7 @@ const STEP_BREP_MAX_DEPTH: usize = 64;
 /// present, in the fallback), and InvalidInput for a malformed entity
 /// statement, a duplicate entity id, or a malformed coordinate list.
 pub fn read_step_brep_points(text: &str) -> Result<StepBrepPoints, MeshError> {
-    let mut entities: Vec<(u64, StepEntityRecord)> = Vec::new();
-    let mut index_by_id: HashMap<u64, usize> = HashMap::new();
-    for statement in step_statements(text) {
-        let statement = statement.trim();
-        if !statement.starts_with('#') {
-            continue;
-        }
-        let (id, entity) = parse_step_entity(statement)?;
-        if index_by_id.contains_key(&id) {
-            return Err(invalid_input(format!("duplicate STEP entity id #{id}")));
-        }
-        index_by_id.insert(id, entities.len());
-        entities.push((id, entity));
-    }
+    let (entities, index_by_id) = parse_step_entity_map(text)?;
     let roots: Vec<u64> = entities
         .iter()
         .filter(|(_, entity)| entity.entity_type == "MANIFOLD_SOLID_BREP")
@@ -1219,6 +1208,38 @@ fn parse_step_entity(statement: &str) -> Result<(u64, StepEntityRecord), MeshErr
     ))
 }
 
+/// Parse every `#id = TYPE(args);` statement in STEP text into an
+/// id-ordered entity list plus an id-to-position index. Shared by the
+/// brep point walker and the planar-face mesher so both agree on what a
+/// well-formed entity statement (and a duplicate id) is.
+type StepEntityMap = (Vec<(u64, StepEntityRecord)>, HashMap<u64, usize>);
+
+fn parse_step_entity_map(text: &str) -> Result<StepEntityMap, MeshError> {
+    let mut entities: Vec<(u64, StepEntityRecord)> = Vec::new();
+    let mut index_by_id: HashMap<u64, usize> = HashMap::new();
+    for statement in step_statements(text) {
+        let statement = statement.trim();
+        if !statement.starts_with('#') {
+            continue;
+        }
+        let (id, entity) = parse_step_entity(statement)?;
+        if index_by_id.contains_key(&id) {
+            return Err(invalid_input(format!("duplicate STEP entity id #{id}")));
+        }
+        index_by_id.insert(id, entities.len());
+        entities.push((id, entity));
+    }
+    Ok((entities, index_by_id))
+}
+
+fn step_entity_of<'a>(
+    entities: &'a [(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+    id: u64,
+) -> Option<&'a StepEntityRecord> {
+    index_by_id.get(&id).map(|&index| &entities[index].1)
+}
+
 /// Entity ids referenced from raw STEP arguments, in order of
 /// appearance, ignoring #-sequences inside single-quoted strings.
 fn step_entity_refs(args: &str) -> Vec<u64> {
@@ -1280,6 +1301,638 @@ fn parse_step_cartesian_point(args: &str) -> Result<Point, MeshError> {
         parse_f64(coords[1], "STEP CARTESIAN_POINT")?,
         parse_f64(coords[2], "STEP CARTESIAN_POINT")?,
     ])
+}
+
+// --- STEP planar-face meshing ---
+//
+// Honest subset of STEP brep meshing (no CAD kernel): only ADVANCED_FACE
+// entities whose surface is a PLANE, whose single bound is one loop of
+// straight edges, and whose loop points lie in that plane are triangulated.
+// Every other face is skipped and accounted for (see StepMeshResult).
+
+/// Result of read_step_brep_mesh_detailed: the triangulated planar faces
+/// plus accounting for the faces that were not triangulated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepMeshResult {
+    /// Triangulated mesh built from every supported face. Nodes are welded
+    /// by exact coordinates (-0.0 identified with 0.0), so corners shared
+    /// through one CARTESIAN_POINT (or spelled identically by different
+    /// points) become one node. Empty when every face was skipped.
+    pub mesh: TriMesh,
+    /// Number of ADVANCED_FACE entities that were not triangulated:
+    /// non-PLANE surfaces, faces with inner bounds (holes), faces with no
+    /// usable bound, non-planar or misaligned loops, degenerate loops,
+    /// and loops whose edge/vertex/point chain cannot be resolved.
+    pub skipped_faces: usize,
+    /// Sorted unique entity type names of the skipped faces whose surface
+    /// was not a PLANE (for example CIRCLE or CYLINDRICAL_SURFACE). Planar
+    /// faces skipped for holes, misalignment or resolution failures are
+    /// counted in skipped_faces only and do not appear here.
+    pub unsupported_surfaces: Vec<String>,
+}
+
+/// Triangulate the planar ADVANCED_FACE entities of a STEP (ISO 10303-21)
+/// brep, reporting skipped faces. This is an honest subset of STEP, not a
+/// CAD kernel:
+///
+/// - The surface of a face is the first entity reference in its arguments
+///   that is not a face bound. Only PLANE surfaces are supported; any
+///   other surface type (CIRCLE, CYLINDRICAL_SURFACE, ...) skips the face
+///   and is recorded in StepMeshResult::unsupported_surfaces.
+/// - A face must have exactly one bound: a FACE_OUTER_BOUND, or a single
+///   FACE_BOUND when there is no outer bound. Faces with additional
+///   bounds have holes, which are unsupported: the face is skipped rather
+///   than triangulating the outer loop alone and silently filling the hole.
+/// - The bound loop is resolved through EDGE_LOOP -> ORIENTED_EDGE ->
+///   EDGE_CURVE -> VERTEX_POINT -> CARTESIAN_POINT, honouring each
+///   ORIENTED_EDGE orientation flag (.F. traverses the edge end-to-start).
+///   Edges are treated as straight chords between their endpoint vertices;
+///   curve geometry (LINE direction, CIRCLE arcs, ...) is not sampled.
+/// - PLANE places its surface through an AXIS2_PLACEMENT_3D: the CARTESIAN_POINT
+///   location, the AXIS direction (surface normal) and the REF_DIRECTION
+///   give the projection basis. The loop's Newell normal must align with
+///   the plane normal and every loop point must lie in the plane (both
+///   within a tolerance scaled by the loop size), otherwise the face is
+///   skipped. When no usable placement axis is present, the Newell normal
+///   itself defines the basis and no alignment check is possible. The
+///   loop polygon is triangulated by ear clipping in the plane basis.
+/// - Orientation convention: triangles are counter-clockwise around the
+///   plane normal when the ADVANCED_FACE same_sense flag is .T. (or absent)
+///   and clockwise - flipped - when it is .F., so a .F. face built on a
+///   +Z plane has -Z triangle normals regardless of its loop winding. In
+///   the no-placement fallback the winding simply follows the loop.
+/// - A face that fails any step above contributes no triangles and no
+///   nodes; it is counted in skipped_faces.
+///
+/// Errors: UnsupportedFormat when the text contains no ADVANCED_FACE
+/// entity at all, and InvalidInput for a malformed entity statement or a
+/// duplicate entity id. When ADVANCED_FACE entities are present but every
+/// one is skipped, the result is Ok with an empty mesh so callers can
+/// still inspect skipped_faces and unsupported_surfaces; use
+/// read_step_brep_mesh when an empty result should be an error instead.
+pub fn read_step_brep_mesh_detailed(text: &str) -> Result<StepMeshResult, MeshError> {
+    let (entities, index_by_id) = parse_step_entity_map(text)?;
+    let face_ids: Vec<u64> = entities
+        .iter()
+        .filter(|(_, entity)| entity.entity_type == "ADVANCED_FACE")
+        .map(|(id, _)| *id)
+        .collect();
+    if face_ids.is_empty() {
+        return Err(MeshError::UnsupportedFormat(
+            "no ADVANCED_FACE entities found; planar STEP brep meshing requires ADVANCED_FACE entities on PLANE surfaces".to_string(),
+        ));
+    }
+    let mut nodes: Vec<Point> = Vec::new();
+    let mut index_by_bits: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+    let mut skipped_faces = 0usize;
+    let mut unsupported: BTreeSet<String> = BTreeSet::new();
+    for face_id in face_ids {
+        let Some(face) = step_entity_of(&entities, &index_by_id, face_id) else {
+            skipped_faces += 1;
+            continue;
+        };
+        let face_args = step_top_level_args(&face.args);
+        let face_refs = step_entity_refs(&face.args);
+        let bound_refs: Vec<u64> = face_refs
+            .iter()
+            .copied()
+            .filter(|&reference| {
+                matches!(
+                    step_entity_of(&entities, &index_by_id, reference)
+                        .map(|entity| entity.entity_type.as_str()),
+                    Some("FACE_BOUND" | "FACE_OUTER_BOUND")
+                )
+            })
+            .collect();
+        let bound_set: HashSet<u64> = bound_refs.iter().copied().collect();
+        let Some(surface_ref) = face_refs
+            .iter()
+            .copied()
+            .find(|reference| !bound_set.contains(reference))
+        else {
+            skipped_faces += 1;
+            continue;
+        };
+        let Some(surface) = step_entity_of(&entities, &index_by_id, surface_ref) else {
+            skipped_faces += 1;
+            continue;
+        };
+        if surface.entity_type != "PLANE" {
+            unsupported.insert(surface.entity_type.clone());
+            skipped_faces += 1;
+            continue;
+        }
+        // Exactly one bound is supported. Zero bounds leave nothing to
+        // triangulate; more than one means inner bounds (holes), and
+        // triangulating the outer loop alone would fill them wrongly.
+        if bound_refs.len() != 1 {
+            skipped_faces += 1;
+            continue;
+        }
+        let same_sense = step_last_bool(&face_args).unwrap_or(true);
+        let plane_axes = step_plane_axes(surface, &entities, &index_by_id);
+        let Some(loop_points) = step_loop_points(bound_refs[0], &entities, &index_by_id) else {
+            skipped_faces += 1;
+            continue;
+        };
+        if loop_points.len() < 3
+            || loop_points
+                .iter()
+                .any(|point| point.iter().any(|coord| !coord.is_finite()))
+        {
+            skipped_faces += 1;
+            continue;
+        }
+        let Some(newell_unit) = step_normalize(step_newell_normal(&loop_points)) else {
+            skipped_faces += 1;
+            continue;
+        };
+        let (origin, normal, x_axis, y_axis, flip_for_sense) = match &plane_axes {
+            Some(axes) => {
+                if step_dot(newell_unit, axes.normal).abs() < 1.0 - 1e-6 {
+                    skipped_faces += 1;
+                    continue;
+                }
+                let (x_axis, y_axis) = step_plane_basis(axes.normal, axes.ref_direction);
+                (
+                    axes.origin.unwrap_or(loop_points[0]),
+                    axes.normal,
+                    x_axis,
+                    y_axis,
+                    !same_sense,
+                )
+            }
+            None => {
+                let (x_axis, y_axis) = step_plane_basis(newell_unit, None);
+                (loop_points[0], newell_unit, x_axis, y_axis, false)
+            }
+        };
+        let diagonal = step_bbox_diagonal(&loop_points);
+        let plane_tolerance = 1e-7 * diagonal.max(1.0);
+        if loop_points
+            .iter()
+            .any(|point| step_dot(step_sub(*point, origin), normal).abs() > plane_tolerance)
+        {
+            skipped_faces += 1;
+            continue;
+        }
+        let polygon_2d: Vec<[f64; 2]> = loop_points
+            .iter()
+            .map(|point| {
+                let offset = step_sub(*point, origin);
+                [step_dot(offset, x_axis), step_dot(offset, y_axis)]
+            })
+            .collect();
+        let Some(local_tris) = step_ear_clip(&polygon_2d) else {
+            skipped_faces += 1;
+            continue;
+        };
+        let mut global_indices: Vec<usize> = Vec::with_capacity(loop_points.len());
+        for point in &loop_points {
+            global_indices.push(weld_vertex(&mut nodes, &mut index_by_bits, *point));
+        }
+        for mut tri in local_tris {
+            if flip_for_sense {
+                tri.swap(1, 2);
+            }
+            tris.push([
+                global_indices[tri[0]],
+                global_indices[tri[1]],
+                global_indices[tri[2]],
+            ]);
+        }
+    }
+    Ok(StepMeshResult {
+        mesh: TriMesh { nodes, tris },
+        skipped_faces,
+        unsupported_surfaces: unsupported.into_iter().collect(),
+    })
+}
+
+/// Triangulate the planar ADVANCED_FACE entities of a STEP brep and return
+/// only the mesh, discarding the skip accounting of
+/// read_step_brep_mesh_detailed. Faces outside the supported subset (see
+/// that function) are silently omitted from the mesh, so callers that need
+/// to know whether anything was skipped should use the detailed form.
+///
+/// Errors: EmptyMesh when no face could be triangulated, plus the errors
+/// of read_step_brep_mesh_detailed.
+pub fn read_step_brep_mesh(text: &str) -> Result<TriMesh, MeshError> {
+    let result = read_step_brep_mesh_detailed(text)?;
+    if result.mesh.tris.is_empty() {
+        return Err(MeshError::EmptyMesh);
+    }
+    Ok(result.mesh)
+}
+
+struct StepPlaneAxes {
+    origin: Option<Point>,
+    normal: Point,
+    ref_direction: Option<Point>,
+}
+
+/// Split raw STEP entity arguments on top-level commas: commas inside
+/// single-quoted strings or nested parentheses do not split.
+fn step_top_level_args(args: &str) -> Vec<String> {
+    const QUOTE: char = '\u{27}';
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut chars = args.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quote {
+            current.push(ch);
+            if ch == QUOTE {
+                if chars.peek() == Some(&QUOTE) {
+                    current.push(chars.next().unwrap_or(QUOTE));
+                } else {
+                    in_quote = false;
+                }
+            }
+        } else if ch == QUOTE {
+            in_quote = true;
+            current.push(ch);
+        } else if ch == '(' {
+            depth += 1;
+            current.push(ch);
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            current.push(ch);
+        } else if ch == ',' && depth == 0 {
+            parts.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() || !parts.is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+/// The last STEP boolean (.T. / .F.) among top-level arguments, if any.
+/// In ADVANCED_FACE and ORIENTED_EDGE arguments the sense flag follows the
+/// entity references, so scanning from the end finds it without relying on
+/// a fixed argument position.
+fn step_last_bool(args: &[String]) -> Option<bool> {
+    args.iter().rev().find_map(|arg| {
+        let trimmed = arg.trim();
+        if trimmed.eq_ignore_ascii_case(".T.") {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case(".F.") {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+fn step_arg_ref(args: &[String], index: usize) -> Option<u64> {
+    args.get(index)
+        .and_then(|arg| step_entity_refs(arg).into_iter().next())
+}
+
+/// Parse the coordinate triple of the entity referenced at the given arg
+/// position (a CARTESIAN_POINT location or a DIRECTION axis). Both spell
+/// their triple as a parenthesized list, so the CARTESIAN_POINT argument
+/// parser applies unchanged.
+fn step_arg_point(
+    entities: &[(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+    args: &[String],
+    index: usize,
+) -> Option<Point> {
+    let reference = step_arg_ref(args, index)?;
+    let entity = step_entity_of(entities, index_by_id, reference)?;
+    parse_step_cartesian_point(&entity.args)
+        .ok()
+        .filter(|point| point.iter().all(|coord| coord.is_finite()))
+}
+
+/// Placement axes of a PLANE surface: origin point (when present), unit
+/// normal from the AXIS2_PLACEMENT_3D axis, and unit REF_DIRECTION.
+/// Returns None when the placement or its axis cannot be resolved, which
+/// makes the caller fall back to the loop Newell normal.
+fn step_plane_axes(
+    surface: &StepEntityRecord,
+    entities: &[(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+) -> Option<StepPlaneAxes> {
+    let placement_ref = step_entity_refs(&surface.args).into_iter().next()?;
+    let placement = step_entity_of(entities, index_by_id, placement_ref)?;
+    if placement.entity_type != "AXIS2_PLACEMENT_3D" {
+        return None;
+    }
+    let placement_args = step_top_level_args(&placement.args);
+    let normal = step_normalize(step_arg_point(entities, index_by_id, &placement_args, 2)?)?;
+    let origin = step_arg_point(entities, index_by_id, &placement_args, 1);
+    let ref_direction =
+        step_arg_point(entities, index_by_id, &placement_args, 3).and_then(step_normalize);
+    Some(StepPlaneAxes {
+        origin,
+        normal,
+        ref_direction,
+    })
+}
+
+/// Ordered loop points of one face bound, resolved through bound ->
+/// EDGE_LOOP -> ORIENTED_EDGE -> EDGE_CURVE -> VERTEX_POINT ->
+/// CARTESIAN_POINT. Returns None if any link in the chain is missing or
+/// malformed, or results in fewer than 3 distinct corners.
+fn step_loop_points(
+    bound_id: u64,
+    entities: &[(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+) -> Option<Vec<Point>> {
+    let bound = step_entity_of(entities, index_by_id, bound_id)?;
+    let bound_refs = step_entity_refs(&bound.args);
+    let loop_id = bound_refs
+        .iter()
+        .copied()
+        .find(|&reference| {
+            matches!(
+                step_entity_of(entities, index_by_id, reference)
+                    .map(|entity| entity.entity_type.as_str()),
+                Some("EDGE_LOOP")
+            )
+        })
+        .or_else(|| bound_refs.first().copied())?;
+    let edge_loop = step_entity_of(entities, index_by_id, loop_id)?;
+    let mut points: Vec<Point> = Vec::new();
+    for oriented_ref in step_entity_refs(&edge_loop.args) {
+        let oriented = step_entity_of(entities, index_by_id, oriented_ref)?;
+        let oriented_refs = step_entity_refs(&oriented.args);
+        let edge_ref = oriented_refs
+            .iter()
+            .copied()
+            .find(|&reference| {
+                matches!(
+                    step_entity_of(entities, index_by_id, reference)
+                        .map(|entity| entity.entity_type.as_str()),
+                    Some("EDGE_CURVE")
+                )
+            })
+            .or_else(|| oriented_refs.first().copied())?;
+        let edge = step_entity_of(entities, index_by_id, edge_ref)?;
+        let edge_refs = step_entity_refs(&edge.args);
+        let vertex_refs: Vec<u64> = edge_refs
+            .iter()
+            .copied()
+            .filter(|&reference| {
+                matches!(
+                    step_entity_of(entities, index_by_id, reference)
+                        .map(|entity| entity.entity_type.as_str()),
+                    Some("VERTEX_POINT")
+                )
+            })
+            .collect();
+        let (start_ref, end_ref) = if vertex_refs.len() >= 2 {
+            (vertex_refs[0], vertex_refs[1])
+        } else if edge_refs.len() >= 2 {
+            (edge_refs[0], edge_refs[1])
+        } else {
+            return None;
+        };
+        let start = step_vertex_point(start_ref, entities, index_by_id)?;
+        let end = step_vertex_point(end_ref, entities, index_by_id)?;
+        let oriented_forward = step_last_bool(&step_top_level_args(&oriented.args)).unwrap_or(true);
+        let first_corner = if oriented_forward { start } else { end };
+        if points.last() != Some(&first_corner) {
+            points.push(first_corner);
+        }
+    }
+    if points.len() >= 2 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 3 {
+        return None;
+    }
+    Some(points)
+}
+
+fn step_vertex_point(
+    vertex_ref: u64,
+    entities: &[(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+) -> Option<Point> {
+    let vertex = step_entity_of(entities, index_by_id, vertex_ref)?;
+    if vertex.entity_type == "CARTESIAN_POINT" {
+        return parse_step_cartesian_point(&vertex.args).ok();
+    }
+    let point_ref = step_entity_refs(&vertex.args).into_iter().next()?;
+    let point = step_entity_of(entities, index_by_id, point_ref)?;
+    parse_step_cartesian_point(&point.args).ok()
+}
+
+fn step_sub(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn step_scale(a: Point, scale: f64) -> Point {
+    [a[0] * scale, a[1] * scale, a[2] * scale]
+}
+
+fn step_dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn step_cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn step_normalize(vector: Point) -> Option<Point> {
+    let length = step_dot(vector, vector).sqrt();
+    if length.is_finite() && length > 0.0 {
+        let unit = step_scale(vector, 1.0 / length);
+        if unit.iter().all(|coord| coord.is_finite()) {
+            return Some(unit);
+        }
+    }
+    None
+}
+
+/// Right-handed basis (x, y) for a unit normal: x follows the reference
+/// direction orthogonalized against the normal (or an arbitrary
+/// perpendicular when no usable reference is given) and y = normal x x,
+/// so x cross y = normal.
+fn step_plane_basis(normal: Point, ref_direction: Option<Point>) -> (Point, Point) {
+    let x_axis = ref_direction
+        .and_then(|reference| {
+            step_normalize(step_sub(
+                reference,
+                step_scale(normal, step_dot(reference, normal)),
+            ))
+        })
+        .unwrap_or_else(|| step_any_perpendicular(normal));
+    (x_axis, step_cross(normal, x_axis))
+}
+
+fn step_any_perpendicular(normal: Point) -> Point {
+    let mut best_axis: Point = [1.0, 0.0, 0.0];
+    let mut best_alignment = step_dot(best_axis, normal).abs();
+    for axis in [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        let alignment = step_dot(axis, normal).abs();
+        if alignment < best_alignment {
+            best_alignment = alignment;
+            best_axis = axis;
+        }
+    }
+    let candidate = step_sub(best_axis, step_scale(normal, step_dot(best_axis, normal)));
+    step_normalize(candidate).unwrap_or([1.0, 0.0, 0.0])
+}
+
+/// Newell normal of a 3D polygon: twice the signed-area vector, with
+/// direction given by the loop winding (right-hand rule).
+fn step_newell_normal(points: &[Point]) -> Point {
+    let mut normal = [0.0; 3];
+    for index in 0..points.len() {
+        let current = points[index];
+        let next = points[(index + 1) % points.len()];
+        normal[0] += (current[1] - next[1]) * (current[2] + next[2]);
+        normal[1] += (current[2] - next[2]) * (current[0] + next[0]);
+        normal[2] += (current[0] - next[0]) * (current[1] + next[1]);
+    }
+    normal
+}
+
+fn step_bbox_diagonal(points: &[Point]) -> f64 {
+    let mut min = points[0];
+    let mut max = points[0];
+    for point in &points[1..] {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    let extent = step_sub(max, min);
+    step_dot(extent, extent).sqrt()
+}
+
+fn step_cross_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn step_point_in_triangle(
+    point: [f64; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    eps: f64,
+) -> bool {
+    // Triangle (a, b, c) is counter-clockwise; boundary counts as inside.
+    step_cross_2d(a, b, point) >= -eps
+        && step_cross_2d(b, c, point) >= -eps
+        && step_cross_2d(c, a, point) >= -eps
+}
+
+/// Ear-clipping triangulation of a simple (non-self-intersecting) 2D
+/// polygon. Returned triangles are counter-clockwise in the polygon's own
+/// 2D coordinates and index into the input polygon. Returns None for
+/// degenerate polygons and when no ear can be found (self-intersecting
+/// input). Collinear points on a straight run of the boundary are dropped
+/// from the working polygon; they cannot be needed as triangle corners.
+fn step_ear_clip(polygon: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
+    let count = polygon.len();
+    if count < 3 {
+        return None;
+    }
+    let mut min = polygon[0];
+    let mut max = polygon[0];
+    for point in &polygon[1..] {
+        min[0] = min[0].min(point[0]);
+        min[1] = min[1].min(point[1]);
+        max[0] = max[0].max(point[0]);
+        max[1] = max[1].max(point[1]);
+    }
+    let scale = (max[0] - min[0]).max(max[1] - min[1]);
+    if scale <= 0.0 || !scale.is_finite() {
+        return None;
+    }
+    let eps = 1e-12 * scale * scale;
+    let mut area2 = 0.0;
+    for index in 0..count {
+        let current = polygon[index];
+        let next = polygon[(index + 1) % count];
+        area2 += current[0] * next[1] - next[0] * current[1];
+    }
+    if area2.abs() <= eps {
+        return None;
+    }
+    let mut remaining: Vec<usize> = (0..count).collect();
+    if area2 < 0.0 {
+        remaining.reverse();
+    }
+    // Drop collinear points lying between their neighbours.
+    let mut removed = true;
+    while removed && remaining.len() > 3 {
+        removed = false;
+        for position in 0..remaining.len() {
+            let len = remaining.len();
+            let prev = polygon[remaining[(position + len - 1) % len]];
+            let current = polygon[remaining[position]];
+            let next = polygon[remaining[(position + 1) % len]];
+            let along = (current[0] - prev[0]) * (next[0] - current[0])
+                + (current[1] - prev[1]) * (next[1] - current[1]);
+            if step_cross_2d(prev, current, next).abs() <= eps && along >= 0.0 {
+                remaining.remove(position);
+                removed = true;
+                break;
+            }
+        }
+    }
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(remaining.len().saturating_sub(2));
+    while remaining.len() > 3 {
+        let len = remaining.len();
+        let mut ear_position: Option<usize> = None;
+        for position in 0..len {
+            let a = remaining[(position + len - 1) % len];
+            let b = remaining[position];
+            let c = remaining[(position + 1) % len];
+            if step_cross_2d(polygon[a], polygon[b], polygon[c]) <= eps {
+                continue;
+            }
+            let blocked = remaining.iter().any(|&other| {
+                other != a
+                    && other != b
+                    && other != c
+                    && step_point_in_triangle(
+                        polygon[other],
+                        polygon[a],
+                        polygon[b],
+                        polygon[c],
+                        eps,
+                    )
+            });
+            if !blocked {
+                ear_position = Some(position);
+                break;
+            }
+        }
+        let position = ear_position?;
+        let len = remaining.len();
+        tris.push([
+            remaining[(position + len - 1) % len],
+            remaining[position],
+            remaining[(position + 1) % len],
+        ]);
+        remaining.remove(position);
+    }
+    if remaining.len() != 3 {
+        return None;
+    }
+    let (a, b, c) = (remaining[0], remaining[1], remaining[2]);
+    if step_cross_2d(polygon[a], polygon[b], polygon[c]) <= eps {
+        return None;
+    }
+    tris.push([a, b, c]);
+    if tris.is_empty() { None } else { Some(tris) }
 }
 
 /// Axis-aligned bounding box of a point set, as (minimum, maximum) corners.
@@ -1836,6 +2489,387 @@ $EndElements
         let result = read_step_brep_points(text).expect("fallback should parse");
         assert_eq!(result.points, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
         assert!(result.unsupported_entities.is_empty());
+    }
+
+    // --- STEP planar-face meshing ---
+
+    struct StepFixtureBuilder {
+        next_id: u64,
+        text: String,
+        point_ids: Vec<(Point, u64)>,
+        vertex_ids: Vec<(u64, u64)>,
+    }
+
+    impl StepFixtureBuilder {
+        fn new() -> Self {
+            Self {
+                next_id: 1,
+                text: "ISO-10303-21;\nDATA;\n".to_string(),
+                point_ids: Vec::new(),
+                vertex_ids: Vec::new(),
+            }
+        }
+
+        fn add(&mut self, entity_type: &str, args: String) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.text
+                .push_str(&format!("#{id} = {entity_type}({args});\n"));
+            id
+        }
+
+        fn cartesian_point(&mut self, point: Point) -> u64 {
+            for &(existing, id) in &self.point_ids {
+                if existing == point {
+                    return id;
+                }
+            }
+            let id = self.add(
+                "CARTESIAN_POINT",
+                format!("'',({},{},{})", point[0], point[1], point[2]),
+            );
+            self.point_ids.push((point, id));
+            id
+        }
+
+        fn direction(&mut self, vector: Point) -> u64 {
+            self.add(
+                "DIRECTION",
+                format!("'',({},{},{})", vector[0], vector[1], vector[2]),
+            )
+        }
+
+        fn vertex_point(&mut self, point: Point) -> u64 {
+            let point_id = self.cartesian_point(point);
+            for &(known_point, id) in &self.vertex_ids {
+                if known_point == point_id {
+                    return id;
+                }
+            }
+            let id = self.add("VERTEX_POINT", format!("'',#{point_id}"));
+            self.vertex_ids.push((point_id, id));
+            id
+        }
+
+        fn oriented_edge(&mut self, start: Point, end: Point) -> u64 {
+            let start_vertex = self.vertex_point(start);
+            let end_vertex = self.vertex_point(end);
+            let start_point = self.cartesian_point(start);
+            let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let line_direction = self.direction(delta);
+            let line = self.add("LINE", format!("'',#{start_point},#{line_direction}"));
+            let curve = self.add(
+                "EDGE_CURVE",
+                format!("'',#{start_vertex},#{end_vertex},#{line},.T."),
+            );
+            self.add("ORIENTED_EDGE", format!("'',*,*,#{curve},.T."))
+        }
+
+        fn edge_loop(&mut self, corners: &[Point]) -> u64 {
+            let mut edges: Vec<String> = Vec::new();
+            for index in 0..corners.len() {
+                let edge = self.oriented_edge(corners[index], corners[(index + 1) % corners.len()]);
+                edges.push(format!("#{edge}"));
+            }
+            self.add("EDGE_LOOP", format!("'',({})", edges.join(",")))
+        }
+
+        fn bound(&mut self, loop_id: u64, outer: bool) -> u64 {
+            let entity_type = if outer {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            };
+            self.add(entity_type, format!("'',#{loop_id},.T."))
+        }
+
+        fn placement(&mut self, origin: Point, normal: Point, ref_direction: Point) -> u64 {
+            let location = self.cartesian_point(origin);
+            let axis = self.direction(normal);
+            let reference = self.direction(ref_direction);
+            self.add(
+                "AXIS2_PLACEMENT_3D",
+                format!("'',#{location},#{axis},#{reference}"),
+            )
+        }
+
+        fn plane(&mut self, origin: Point, normal: Point, ref_direction: Point) -> u64 {
+            let placement = self.placement(origin, normal, ref_direction);
+            self.add("PLANE", format!("'',#{placement}"))
+        }
+
+        fn circle(&mut self, origin: Point, normal: Point, ref_direction: Point) -> u64 {
+            let placement = self.placement(origin, normal, ref_direction);
+            self.add("CIRCLE", format!("'',#{placement},1.0"))
+        }
+
+        fn face(&mut self, surface: u64, bounds: &[u64], same_sense: bool) -> u64 {
+            let bound_refs: Vec<String> = bounds.iter().map(|id| format!("#{id}")).collect();
+            let sense = if same_sense { ".T." } else { ".F." };
+            self.add(
+                "ADVANCED_FACE",
+                format!("'',({}),#{surface},{sense}", bound_refs.join(",")),
+            )
+        }
+
+        fn finish(mut self) -> String {
+            self.text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+            self.text
+        }
+    }
+
+    fn step_fixture_tri_area(mesh: &TriMesh, tri: [usize; 3]) -> f64 {
+        let a = mesh.nodes[tri[0]];
+        let b = mesh.nodes[tri[1]];
+        let c = mesh.nodes[tri[2]];
+        let normal = step_cross(step_sub(b, a), step_sub(c, a));
+        0.5 * step_dot(normal, normal).sqrt()
+    }
+
+    fn step_fixture_square(same_sense: bool) -> String {
+        let mut builder = StepFixtureBuilder::new();
+        let plane = builder.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let loop_id = builder.edge_loop(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let bound = builder.bound(loop_id, true);
+        builder.face(plane, &[bound], same_sense);
+        builder.finish()
+    }
+
+    #[test]
+    fn step_brep_mesh_single_planar_square() {
+        let text = step_fixture_square(true);
+        let result = read_step_brep_mesh_detailed(&text).expect("planar square should mesh");
+        assert_eq!(result.skipped_faces, 0);
+        assert!(
+            result.unsupported_surfaces.is_empty(),
+            "{:?}",
+            result.unsupported_surfaces
+        );
+        assert_eq!(result.mesh.nodes.len(), 4);
+        assert_eq!(result.mesh.tris.len(), 2);
+        let area: f64 = result
+            .mesh
+            .tris
+            .iter()
+            .map(|&tri| step_fixture_tri_area(&result.mesh, tri))
+            .sum();
+        assert!((area - 1.0).abs() < 1e-12, "area {area}");
+        let (min, max) = result.mesh.bounding_box().expect("bbox of square mesh");
+        assert_eq!(min, [0.0, 0.0, 0.0]);
+        assert_eq!(max, [1.0, 1.0, 0.0]);
+        for tri in &result.mesh.tris {
+            let a = result.mesh.nodes[tri[0]];
+            let b = result.mesh.nodes[tri[1]];
+            let c = result.mesh.nodes[tri[2]];
+            let normal = step_cross(step_sub(b, a), step_sub(c, a));
+            assert!(
+                normal[2] > 0.0,
+                "triangle {tri:?} normal {normal:?} should be +z"
+            );
+        }
+        let mesh = read_step_brep_mesh(&text).expect("convenience wrapper should mesh");
+        assert_eq!(mesh, result.mesh);
+    }
+
+    #[test]
+    fn step_brep_mesh_cube_of_six_planar_faces() {
+        let corners: [Point; 8] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        // (plane origin, plane normal, ref direction, corner loop wound
+        // counter-clockwise around the outward normal)
+        let faces: [(Point, Point, Point, [usize; 4]); 6] = [
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [0, 3, 2, 1],
+            ),
+            (
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [4, 5, 6, 7],
+            ),
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0, 1, 5, 4],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2, 3, 7, 6],
+            ),
+            (
+                [0.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [3, 0, 4, 7],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1, 2, 6, 5],
+            ),
+        ];
+        let mut builder = StepFixtureBuilder::new();
+        for (origin, normal, ref_direction, loop_corners) in faces {
+            let plane = builder.plane(origin, normal, ref_direction);
+            let loop_points: Vec<Point> =
+                loop_corners.iter().map(|&index| corners[index]).collect();
+            let loop_id = builder.edge_loop(&loop_points);
+            let bound = builder.bound(loop_id, true);
+            builder.face(plane, &[bound], true);
+        }
+        let text = builder.finish();
+        let result = read_step_brep_mesh_detailed(&text).expect("cube should mesh");
+        assert_eq!(result.skipped_faces, 0, "{:?}", result.unsupported_surfaces);
+        assert!(result.unsupported_surfaces.is_empty());
+        assert_eq!(result.mesh.nodes.len(), 8);
+        assert_eq!(result.mesh.tris.len(), 12);
+        result.mesh.validate().expect("cube mesh should validate");
+        let volume = result.mesh.signed_volume();
+        assert!((volume - 1.0).abs() < 1e-9, "signed volume {volume}");
+    }
+
+    #[test]
+    fn step_brep_mesh_face_with_hole_is_skipped() {
+        let mut builder = StepFixtureBuilder::new();
+        let plane = builder.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let outer_loop = builder.edge_loop(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let outer_bound = builder.bound(outer_loop, true);
+        let inner_loop = builder.edge_loop(&[
+            [0.25, 0.25, 0.0],
+            [0.75, 0.25, 0.0],
+            [0.75, 0.75, 0.0],
+            [0.25, 0.75, 0.0],
+        ]);
+        let inner_bound = builder.bound(inner_loop, false);
+        builder.face(plane, &[outer_bound, inner_bound], true);
+        let text = builder.finish();
+        let result =
+            read_step_brep_mesh_detailed(&text).expect("hole face should be skipped, not an error");
+        assert!(
+            result.skipped_faces >= 1,
+            "skipped {}",
+            result.skipped_faces
+        );
+        assert_eq!(result.skipped_faces, 1);
+        assert!(
+            result.mesh.tris.is_empty(),
+            "hole face must not emit wrong triangles"
+        );
+        assert!(result.mesh.nodes.is_empty());
+        let error = read_step_brep_mesh(&text).unwrap_err();
+        assert!(matches!(error, MeshError::EmptyMesh), "{error:?}");
+    }
+
+    #[test]
+    fn step_brep_mesh_circle_surface_is_skipped_and_named() {
+        let mut builder = StepFixtureBuilder::new();
+        let circle = builder.circle([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let loop_id = builder.edge_loop(&[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        let bound = builder.bound(loop_id, true);
+        builder.face(circle, &[bound], true);
+        let text = builder.finish();
+        let result = read_step_brep_mesh_detailed(&text)
+            .expect("circle face should be skipped, not an error");
+        assert!(
+            result.skipped_faces >= 1,
+            "skipped {}",
+            result.skipped_faces
+        );
+        assert!(result.mesh.tris.is_empty());
+        assert!(
+            result
+                .unsupported_surfaces
+                .iter()
+                .any(|surface| surface == "CIRCLE"),
+            "{:?}",
+            result.unsupported_surfaces
+        );
+    }
+
+    #[test]
+    fn step_brep_mesh_flipped_sense_gives_negative_z_normals() {
+        let text = step_fixture_square(false);
+        let result = read_step_brep_mesh_detailed(&text).expect("flipped square should mesh");
+        assert_eq!(result.skipped_faces, 0);
+        assert_eq!(result.mesh.tris.len(), 2);
+        for tri in &result.mesh.tris {
+            let a = result.mesh.nodes[tri[0]];
+            let b = result.mesh.nodes[tri[1]];
+            let c = result.mesh.nodes[tri[2]];
+            let normal = step_cross(step_sub(b, a), step_sub(c, a));
+            assert!(
+                (normal[2] + 1.0).abs() < 1e-12,
+                "triangle {tri:?} normal {normal:?} should be -z"
+            );
+            assert!(normal[2] < 0.0);
+        }
+    }
+
+    #[test]
+    fn step_brep_mesh_concave_planar_face_ear_clips() {
+        let mut builder = StepFixtureBuilder::new();
+        let plane = builder.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let loop_id = builder.edge_loop(&[
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ]);
+        let bound = builder.bound(loop_id, true);
+        builder.face(plane, &[bound], true);
+        let text = builder.finish();
+        let result = read_step_brep_mesh_detailed(&text).expect("concave face should mesh");
+        assert_eq!(result.skipped_faces, 0);
+        assert_eq!(result.mesh.tris.len(), 4);
+        let area: f64 = result
+            .mesh
+            .tris
+            .iter()
+            .map(|&tri| step_fixture_tri_area(&result.mesh, tri))
+            .sum();
+        assert!((area - 3.0).abs() < 1e-12, "area {area}");
+    }
+
+    #[test]
+    fn step_brep_mesh_without_advanced_face_is_unsupported() {
+        let text = "DATA;\n#1 = CARTESIAN_POINT('',(0.,0.,0.));\n";
+        let error = read_step_brep_mesh_detailed(text).unwrap_err();
+        assert!(
+            matches!(error, MeshError::UnsupportedFormat(_)),
+            "{error:?}"
+        );
     }
 
     #[test]

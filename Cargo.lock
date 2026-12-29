@@ -772,6 +772,8 @@ name = "physis-equations"
 version = "0.2.1"
 dependencies = [
  "physis-core",
+ "physis-discir",
+ "physis-mesh",
  "physis-physir",
  "physis-syntax",
 ]
@@ -863,6 +865,7 @@ name = "physis-sim"
 version = "0.2.1"
 dependencies = [
  "physis-discir",
+ "physis-reaction",
  "physis-runtime",
 ]
 

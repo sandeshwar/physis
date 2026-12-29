@@ -2,8 +2,8 @@
 //! reads the same snapshot of every field, including in coupled source terms.
 
 use crate::{
-    DiffusionScheme, ElasticitySpec, Grid, Integrator, Program, Scalar, Solution,
-    TensorClassification, Term,
+    AdvectionClassification, DiffusionScheme, ElasticitySpec, Grid, Integrator, Program, Scalar,
+    Solution, TensorClassification, Term,
 };
 
 mod global;
@@ -843,10 +843,13 @@ where
 /// an uninterrupted run bit-for-bit, including for time-dependent
 /// terms. Passing `clock_error = 0.0` and
 /// `snap = 8 * f64::EPSILON * (duration - start_time)` reproduces
-/// [`run_with_initial_at`] exactly. For elasticity-dispatch programs
-/// the returned clock error is `0.0` (that dispatch advances a plain
-/// elapsed sum); seeded chunk drivers step those programs through
-/// [`crate::tensor::Elasticity2d`] directly instead.
+/// [`run_with_initial_at`] exactly. For elasticity-dispatch and
+/// DG-classified advection programs the returned clock error is
+/// `0.0` (those dispatches advance a plain elapsed sum); seeded
+/// chunk drivers step elasticity programs through
+/// [`crate::tensor::Elasticity2d`] directly instead, and DG
+/// programs reject overrides so the session probe keeps them on
+/// the direct path (see [`AdvectionClassification`]).
 ///
 /// # Errors
 ///
@@ -1307,6 +1310,20 @@ where
             0.0,
         ));
     }
+    // DG classification dispatch: constant-coefficient periodic
+    // linear advection delegates to the discontinuous Galerkin
+    // solvers in physis-discir (degree 2; see `run_dg`). Overrides
+    // are rejected, as for elasticity dispatch, so chunked session
+    // drivers keep the direct path authoritative for these programs.
+    if !matches!(
+        program.advection_classification,
+        AdvectionClassification::None
+    ) {
+        if initial.is_some_and(|i| !i.is_empty()) {
+            return Err("initial overrides are not supported for DG-classified advection programs; use run() or the physis_discir::dg / dg2d library APIs directly".to_owned());
+        }
+        return Ok((run_dg(program, start_time, steps_to_run, observe)?, 0.0));
+    }
     if matches!(
         program.tensor_classification,
         TensorClassification::TensorLaw { .. }
@@ -1487,6 +1504,261 @@ where
         result.time = start_time + elapsed;
     }
     Ok(result)
+}
+
+/// Execute a DG-classified constant-coefficient linear advection
+/// program (`u_t + a . grad(u) = 0`, periodic) with the nodal DG
+/// solvers from physis-discir at fixed degree 2 (see
+/// [`AdvectionClassification`] for detection). Each grid cell is
+/// one element; the field's declared initial cell values seed the
+/// nodal values constant per element (the projection also used
+/// for `run_with_initial_at(.., Some(0))` probes), and each cell's
+/// result value is the LGL-weighted average of its element's
+/// nodal values. The DG domains are `[0, L]` per axis, so the
+/// physical grid origin is dropped (periodic translation
+/// invariance). The nominal step is the program's fixed/maximum
+/// `dt` when set, else the DG stable step; nominal steps are
+/// subdivided internally by the solvers' stable steps (one
+/// shortened final substep per nominal step when needed), and
+/// `Solution::steps` counts nominal steps. A single-axis velocity
+/// runs one `Dg1d` per fiber along that axis (fibers decouple
+/// exactly); `Dg1d` requires a nonnegative speed, so a negative
+/// velocity integrates the reflected fiber and reverses the
+/// element averages back. Initial overrides are rejected by the
+/// caller (`run_core_seeded`), mirroring elasticity dispatch.
+fn run_dg<F>(
+    program: &Program,
+    start_time: f64,
+    steps_to_run: Option<usize>,
+    mut observe: F,
+) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    let grid = &program.grid;
+    if !grid.periodic || program.mask.is_some() || program.fields.len() != 1 {
+        return Err("DG dispatch requires a periodic, unmasked, single-field program".into());
+    }
+    if !start_time.is_finite() || !(0.0..=program.duration).contains(&start_time) {
+        return Err("DG dispatch requires a start time inside its duration".into());
+    }
+    let cells = grid.shape.iter().product::<usize>();
+    let init = initialize(program, start_time, None)?;
+    let base = init.values[0].clone();
+    let remaining = program.duration - start_time;
+    let mut sim = match &program.advection_classification {
+        AdvectionClassification::None => {
+            return Err("DG dispatch reached without a DG classification".into());
+        }
+        AdvectionClassification::DgAdvection2d { velocity } => {
+            if grid.dim != 2 {
+                return Err("DgAdvection2d requires a 2D program".into());
+            }
+            let (nx, ny) = (grid.shape[0], grid.shape[1]);
+            let lx = grid.shape[0] as f64 * grid.spacing[0];
+            let ly = grid.shape[1] as f64 * grid.spacing[1];
+            let mut solver = physis_discir::dg2d::Dg2d::new(nx, ny, 2, lx, ly, *velocity, 0.0)
+                .map_err(|e| e.to_string())?;
+            let per_element = solver.nodes_per_element();
+            let mut calls = 0usize;
+            solver.set_initial(|_, _| {
+                let element = calls / per_element;
+                calls += 1;
+                base[element]
+            });
+            DgSim::Two(solver)
+        }
+        AdvectionClassification::DgAdvection1d { velocity, axis } => {
+            let axis = *axis;
+            if axis >= grid.dim {
+                return Err("DgAdvection1d axis is outside the program grid".into());
+            }
+            let n = grid.shape[axis];
+            let length = n as f64 * grid.spacing[axis];
+            let reflected = *velocity < 0.0;
+            let fiber_count = cells / n.max(1);
+            let mut fibers = Vec::with_capacity(fiber_count);
+            for fiber in 0..fiber_count {
+                let fiber_cells = dg_fiber_cells(grid, axis, fiber);
+                let mut values: Vec<f64> = fiber_cells.iter().map(|&cell| base[cell]).collect();
+                if reflected {
+                    values.reverse();
+                }
+                let mut solver = physis_discir::dg::Dg1d::new(n, 2, length, velocity.abs())
+                    .map_err(|e| e.to_string())?;
+                let per_element = solver.nodes_per_element();
+                let mut calls = 0usize;
+                solver.set_initial(|_| {
+                    let element = calls / per_element;
+                    calls += 1;
+                    values[element]
+                });
+                fibers.push(DgFiber {
+                    cells: fiber_cells,
+                    sim: solver,
+                });
+            }
+            DgSim::Fibers { fibers, reflected }
+        }
+    };
+    let dg_dt = sim.stable_dt();
+    if !dg_dt.is_finite() || dg_dt <= 0.0 {
+        return Err("DG dispatch requires a positive finite stable step".into());
+    }
+    let nominal_dt = program
+        .max_dt
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(dg_dt);
+    let total = nominal_step_count(remaining, nominal_dt);
+    let steps = steps_to_run.map_or(total, |cap| cap.min(total));
+    let max_courant = if steps == 0 {
+        0.0
+    } else {
+        let substep = nominal_dt.min(dg_dt);
+        match &program.advection_classification {
+            AdvectionClassification::DgAdvection1d { velocity, axis } => {
+                velocity.abs() * substep / grid.spacing[*axis] * 4.0
+            }
+            AdvectionClassification::DgAdvection2d { velocity } => {
+                (velocity[0].abs() + velocity[1].abs()) * substep
+                    / grid.spacing[0].min(grid.spacing[1])
+                    * 9.0
+            }
+            AdvectionClassification::None => 0.0,
+        }
+    };
+    let mut result = Solution {
+        integrator: init.integrator,
+        values: init.values,
+        initial_integrals: init.initial_integrals,
+        steps: 0,
+        time: start_time,
+        max_courant,
+    };
+    let mut elapsed = 0.0;
+    let mut cell_values = vec![0.0; cells];
+    for step in 1..=steps {
+        let target = if step == total {
+            remaining
+        } else {
+            elapsed + nominal_dt
+        };
+        sim.run_until(target);
+        elapsed = target;
+        sim.cell_values(&mut cell_values);
+        result.values[0].clone_from(&cell_values);
+        result.steps = step;
+        result.time = if step == total {
+            program.duration
+        } else {
+            start_time + elapsed
+        };
+        observe(step, result.time, &result.values)?;
+    }
+    Ok(result)
+}
+
+/// One fiber of a `DgAdvection1d` dispatch: the cell indices along
+/// the velocity axis (in axis order) and its `Dg1d` solver.
+struct DgFiber {
+    cells: Vec<usize>,
+    sim: physis_discir::dg::Dg1d,
+}
+
+/// DG solver state behind [`run_dg`]: per-fiber 1D solvers for
+/// single-axis velocity, or one 2D solver.
+enum DgSim {
+    Fibers {
+        fibers: Vec<DgFiber>,
+        reflected: bool,
+    },
+    Two(physis_discir::dg2d::Dg2d),
+}
+
+impl DgSim {
+    fn stable_dt(&self) -> f64 {
+        match self {
+            DgSim::Fibers { fibers, .. } => fibers.first().map_or(f64::NAN, |fiber| fiber.sim.dt()),
+            DgSim::Two(solver) => solver.dt(),
+        }
+    }
+
+    fn run_until(&mut self, target: f64) {
+        match self {
+            DgSim::Fibers { fibers, .. } => {
+                for fiber in fibers {
+                    fiber.sim.run_until(target);
+                }
+            }
+            DgSim::Two(solver) => solver.run_until(target),
+        }
+    }
+
+    /// Write each cell's LGL-weighted element average into `out`.
+    fn cell_values(&self, out: &mut [f64]) {
+        match self {
+            DgSim::Fibers { fibers, reflected } => {
+                for fiber in fibers {
+                    let weights = fiber.sim.lgl_weights();
+                    let weight_sum: f64 = weights.iter().sum();
+                    let nodes = fiber.sim.nodes_per_element();
+                    let mut averages: Vec<f64> = fiber
+                        .sim
+                        .solution()
+                        .chunks_exact(nodes)
+                        .map(|nodal| {
+                            nodal.iter().zip(weights).map(|(u, w)| u * w).sum::<f64>() / weight_sum
+                        })
+                        .collect();
+                    if *reflected {
+                        averages.reverse();
+                    }
+                    for (&cell, &average) in fiber.cells.iter().zip(&averages) {
+                        out[cell] = average;
+                    }
+                }
+            }
+            DgSim::Two(solver) => {
+                let (nx, ny) = solver.dims();
+                let weights = solver.lgl_weights();
+                let weight_sum: f64 = weights.iter().sum();
+                let n = solver.nodes_per_direction();
+                let per_element = solver.nodes_per_element();
+                for ey in 0..ny {
+                    for ex in 0..nx {
+                        let base = (ey * nx + ex) * per_element;
+                        let nodal = &solver.solution()[base..base + per_element];
+                        let mut sum = 0.0;
+                        for j in 0..n {
+                            for i in 0..n {
+                                sum += weights[i] * weights[j] * nodal[j * n + i];
+                            }
+                        }
+                        out[ey * nx + ex] = sum / (weight_sum * weight_sum);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cell indices of fiber `fiber` along `axis`, in increasing axis
+/// order. Fibers are indexed by the remaining coordinates in
+/// x-fastest mixed-radix order, so every cell lies on exactly one
+/// fiber.
+fn dg_fiber_cells(grid: &Grid, axis: usize, fiber: usize) -> Vec<usize> {
+    let mut base = 0usize;
+    let mut rest = fiber;
+    for other in 0..grid.dim {
+        if other == axis {
+            continue;
+        }
+        let stride: usize = grid.shape[..other].iter().product();
+        base += (rest % grid.shape[other]) * stride;
+        rest /= grid.shape[other];
+    }
+    let stride: usize = grid.shape[..axis].iter().product();
+    (0..grid.shape[axis]).map(|t| base + t * stride).collect()
 }
 
 /// Build the initial state at `time`, replacing named fields with complete
@@ -1872,6 +2144,7 @@ mod tests {
             dae_spatial_spec: None,
             tensor_classification: TensorClassification::None,
             elasticity: None,
+            advection_classification: AdvectionClassification::None,
             duration: 1.0,
             courant: 0.5,
             max_dt: None,

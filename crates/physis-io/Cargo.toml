@@ -6,8 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Field export for external tools: VTK XML image data and PNG heatmaps"
 
+[features]
+hdf5 = []
+
 [dependencies]
 physis-discir.workspace = true
 
-[lints]
-workspace = true
+# The workspace forbids `unsafe` outright. The optional `hdf5` feature is
+# the one place where this crate calls the system HDF5 C library, so it
+# denies the lint here and allows it only for the FFI module in
+# `src/hdf5_link.rs` (mirroring `physis-ffi`).
+[lints.rust]
+unsafe_code = "deny"

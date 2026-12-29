@@ -82,25 +82,57 @@ truncated payload. No physics and no filesystem policy live here.
 - **NumPy `.npy` subset — `write_npy_value`, `read_npy_header`,
   `parse_npy`:** a reusable writer and minimal reader (C order, `<f8`
   only).
+- **NetCDF Classic (CDF-1) — `write_netcdf_classic`,
+  `read_netcdf_classic`, `netcdf_available()`:** pure-`std` subset
+  writer/reader, always available (next sections).
+- **HDF5 (linked, feature-gated) — `write_hdf5`, `hdf5_available()`:**
+  real system-library writer under `--features hdf5`; without the
+  feature an honest `UnsupportedBackend` (next section).
 
-### HDF5 and NetCDF are honestly unavailable
+### NetCDF Classic is real (pure-`std` CDF-1 subset)
 
-`write_hdf5` and `write_netcdf_classic` return
-`FormatError::UnsupportedBackend` without creating any file. No HDF5
-or NetCDF library is linked by this crate, and the module never fakes
-a binary container by writing some other format under a `.h5` or
-`.nc` name. The version-compatibility policy for adding such a
-backend: (1) the external library is an optional Cargo feature so the
-default build stays dependency-free (`std` only here); (2) the
-feature ships a committed golden reference file with the tool/library
-versions that produced it, tested byte-for-byte where deterministic
-or by re-reading with the reference library; (3) without the feature,
-opening the backend fails with the same explicit
-`UnsupportedBackend` error naming the feature; (4) the supported
-library version range is recorded with the reference case and bumped
-only together with a new golden file. PETSc, SUNDIALS, FMI and MPI
-adapters are solver-coupling concerns, not dataset export, and remain
-out of scope here.
+`write_netcdf_classic` / `read_netcdf_classic` are a pure-`std` NetCDF
+Classic (CDF-1) writer and reader needing no external library, and
+`netcdf_available()` returns `true` in every build. The documented
+subset: every variable is `NC_DOUBLE` with fixed (never
+unlimited/record) dimensions, `numrecs` 0 and no attributes; trailing
+singleton extents are trimmed (`[nx, ny, 1]` is 2D, `[nx, 1, 1]` is 1D,
+`[1, 1, 1]` a scalar) with shared dimensions named
+`x_dim_<size>` / `y_dim_<size>` / `z_dim_<size>`. The reader
+reconstructs the trimmed trailing `1`s, skips attributes, and rejects
+CDF-2/5 files, unlimited dimensions, non-`NC_DOUBLE` variables and
+variables with more than three dimensions. Evidence: two-field
+round-trip tests in `formats`; an `ncdump -h` header cross-check runs
+when `ncdump` is present and **skips honestly when it is absent**
+(verified by a Python parser on the landing machine). This is a
+format-level round-trip (E1, EX-16): the writer makes no physics
+claim, and CDF-2/CDF-5, record dimensions, attributes and other types
+remain unsupported. (The `formats.rs` module doc still describes the
+pre-NetCDF availability policy in prose; the code behaviour above —
+`netcdf_available() == true` — is authoritative.)
+
+### HDF5 writing is real behind the `hdf5` feature (linked)
+
+`write_hdf5` writes real HDF5 files through a minimal hand-written
+FFI to the system HDF5 C library (`src/hdf5_link.rs`, the crate's only
+`unsafe`, compiled only under `--features hdf5`), and
+`hdf5_available()` reports whether that build is linked. Install
+notes: a system HDF5 library must be present and linkable — the
+build script (`build.rs`) links `$HDF5_DIR/lib` when `HDF5_DIR` is set
+and non-empty, else `/opt/homebrew/lib` (the Homebrew prefix on macOS);
+no C headers are needed at build time (the handful of entry points
+are declared in Rust from the installed headers). Trailing singleton
+extents trim exactly as in the NetCDF writer. **Without the feature**
+`write_hdf5` returns `FormatError::UnsupportedBackend` naming the
+feature and creates no file — the crate never fakes an HDF5 container
+under a `.h5` name, and the default build stays dependency-free.
+Evidence: with the feature, two datasets (`temperature` 4x3,
+`pressure` 2x2x2) write successfully, the file starts with the HDF5
+magic bytes `\x89HDF\r\n\x1a\n`, and `h5dump -H` (when installed)
+sees both datasets — format-level E1 (EX-17), strengthened by the
+external-tool check but making no physics claim. There is no HDF5
+reader. PETSc, SUNDIALS, FMI and MPI adapters are solver-coupling
+concerns, not dataset export, and remain out of scope here.
 
 `physis inspect <dir>` reads a Zarr directory (one containing
 `zarr.json`) at the CLI level; see [validation](validation.md).
@@ -152,4 +184,5 @@ its unavailable/error behaviour, not video quality or playback.
 cargo test --locked -p physis-io --lib viz
 cargo test --locked -p physis-io --lib formats
 cargo test --locked -p physis-io --lib viz::video_tests -- --nocapture
+cargo test --locked --features hdf5 -p physis-io --lib formats
 ```

@@ -22,6 +22,7 @@ than propagating silently through a statistic.
 | `sensitivity` | `jacobian_fd`, `elementary_effects` | Finite-difference Jacobians of a caller-supplied model, and a simplified Morris elementary-effects screening. Deterministic given the caller-supplied `SimpleRng` seed where randomness is involved. |
 | `uq` | `summarize`, `monte_carlo`, `sobol_first_order`, `UqStats` | Summary statistics with interpolated quantiles, a seeded Monte Carlo driver, and Saltelli pick-freeze first-order Sobol indices. |
 | `experiment` | `compare`, `Measurement`, `ValidationReport` | Compare predictions against labelled measurements with uncertainties: `n`, bias, RMSE, coverage (measurements inside the stated uncertainty) and chi-squared per degree of freedom. |
+| `experiments_data` | `whitaker_sphere_nusselt_dataset`, `flat_plate_skin_friction_dataset`, `sphere_drag_dataset`, `naca0012_lift_dataset` (plus evaluators) | Published-correlation datasets encoded as labelled `Measurement` fixtures with stated uncertainties, for use with `compare` (see the datasets section below). |
 
 ```rust
 use physis_validation::{Measurement, compare};
@@ -52,6 +53,8 @@ existing CLI conventions.
 | `physis verify <file.phys>` | parse, check, lower (no stepping) | Prints declaration counts (fields, laws, solve clauses). Exits nonzero when parsing, checking or lowering fails. |
 | `physis converge <file.phys> --grids 4,8,16 [--observable FIELD]` | `convergence::fit_order` | Runs at each listed grid count, reports the observable error proxy against the finest grid, and fits an observed order where determined. The observable defaults to the first declared field mean; a fitted order needs at least three grids. |
 | `physis uncertainty <file.phys> --param NAME=VALUE±SIGMA [--samples N] [--seed S] [--observable FIELD]` | `uq::monte_carlo` + `summarize` | Perturbs the named field by rewriting its plain numeric literal initial value in the AST for each seeded Gaussian sample, then re-lowers and re-runs. Fields whose initial value is a compound expression are rejected explicitly. Defaults: 16 samples, seed 42; the observable defaults to the perturbed field. |
+| `physis sweep <file.phys> --param NAME=VAL1,VAL2,... [--observable FIELD]` | rewrite + re-run per value | For each listed value, rewrites the named field's plain numeric literal initial value in the AST, re-lowers and re-runs the equation program in process on the CPU, printing one line per value with the final mean of the observable (default: the swept field). Compound-expression initials are rejected as in `uncertainty`. Process-level E1 (EX-18). |
+| `physis optimize <file.phys> --param NAME=INIT ... --objective FIELD [--mode minimize|maximize] [--bounds LO:HI ...] [--tolerance T] [--initial V ...]` | `physis_equations::optimize::bfgs` (finite-difference gradients) | BFGS over 1–3 rewritten plain-literal initial parameters; each evaluation rewrites, re-lowers and re-runs, reading the final mean of the objective field (negated for maximize). Bounds align by parameter order (missing trailing bound = unbounded): the initial guess is clamped in, evaluation adds a quadratic penalty (`1e6 *` squared violation) outside, and the reported result is clamped in. **The evaluation budget is capped at 30 BFGS iterations** as documented in `study.rs`. Initial values come from `--param NAME=INIT` or repeated `--initial`. Process-level E1 (EX-18). |
 | `physis validate <file.phys> --dataset DATA.csv [--observable FIELD]` | `experiment::compare` | The dataset has header `field,value,uncertainty`, one row per measurement; each row prediction is the final mean of the row field from one run of the model. |
 | `physis benchmark --suite scientific [--check]` | `docs/benchmarks.json` baselines | Prints the recorded scientific benchmark baselines. Only the `scientific` suite exists. `--check` also runs `cargo run --release -p xtask -- bench --check` and propagates its exit code. |
 | `physis inspect <target>` | checkpoint/report/Zarr readers | Inspects a checkpoint JSON, a JSON run report, or a Zarr directory (a directory containing `zarr.json`; see [visualization](visualization.md)). |
@@ -61,9 +64,59 @@ existing CLI conventions.
 cargo run --locked -p physis-cli -- verify examples/equations/oscillator.phys
 cargo run --locked -p physis-cli -- converge examples/equations/oscillator.phys --grids 4,8,16
 cargo run --locked -p physis-cli -- validate examples/equations/oscillator.phys --dataset measurements.csv
+cargo run --locked -p physis-cli -- sweep examples/equations/oscillator.phys --param displacement=0,0.5,1
+cargo run --locked -p physis-cli -- optimize examples/equations/oscillator.phys --param displacement=0.5 --objective displacement
 cargo run --locked -p physis-cli -- benchmark --suite scientific
 cargo run --locked -p physis-cli -- inspect path/to/checkpoint.json
 ```
+
+## Published-correlation datasets (`experiments_data`) — correlation-level honesty
+
+`experiments_data` encodes four published results as labelled
+`Measurement` fixtures (value + stated uncertainty) for `compare`:
+
+- **Whitaker sphere Nusselt number** (Whitaker 1972): `Nu = 2 +
+  (0.4 Re^0.6 + 0.06 Re^(2/3)) Pr^0.4 (mu_inf/mu_s)^0.25`, dataset at
+  `Re in [10, 100, 1000, 10000, 76000]` with `mu_inf/mu_s = 1` fixed,
+  uncertainty `0.20 * Nu` (a generous band; scatter about the
+  correlation is commonly quoted at order tens of percent).
+- **Flat-plate skin friction** (Blasius laminar + Schlichting
+  mixed-layer textbook formulas, zero pressure gradient): laminar
+  below `Re = 5e5`, mixed to `1e9`, fully turbulent beyond;
+  uncertainty `0.10 * Cf`.
+- **Sphere drag standard curve** (Clift, Grace & Weber 1978
+  compilation): digitized smooth-sphere `Cd` at decade Reynolds numbers
+  `1e2..1e6` including the approximate drag crisis; uncertainty
+  `0.10 * Cd`.
+- **NACA 0012 section lift, linear range only** (Abbott & Von
+  Doenhoff 1959): zero-lift angle `-2.08` degrees, slope `0.104` per
+  degree, dataset angles `-4..8` degrees (stall beyond ~12 degrees
+  excluded, no `Cd` polar); uncertainty `0.02` absolute in `Cl`.
+
+**Correlation-level honesty.** Three of the four datasets are values
+generated from published correlation equations fitted to experimental
+data — correlation values, not digitized raw measurements, carrying
+no precision beyond the stated correlation band. The sphere-drag
+table is an approximate decade-resolution digitization. Running
+`compare` against them is therefore correlation-level validation for
+the named quantity and regime: it can show a model reproduces the
+established correlation within the band. The `compare()` tests
+discriminate honestly — perfect predictions pass and perturbed
+predictions fail (e.g. coverage drops when predictions are scaled to
+`1.5x` the Whitaker values) — but **no E4 is claimed by this slice**
+(E1 machinery, EQ-34): the worker that landed it claimed no upgrade,
+and none is inferred here.
+
+**What would upgrade the level, precisely.** E4 for a named quantity
+requires a solver-vs-dataset comparison wired end to end: a committed
+solver run (not a correlation evaluator) predicting the named quantity
+in the named regime, compared through `compare`/`physis validate`
+against a dataset with documented provenance, stated uncertainties
+and conditions, with the comparison criteria fixed before the run. The
+natural first wiring is a coupled flat-plate/channel solve (the RANS
+closures in [numerics](numerics.md) fed into a momentum solve) compared
+against `flat_plate_skin_friction_dataset` — until that exists, the
+datasets remain E1 comparison machinery plus correlation fixtures.
 
 ## Evidence honesty: mechanism exists, no E4 claim
 
@@ -72,10 +125,13 @@ screening, the Monte Carlo/Sobol drivers and the experiment comparison
 are verified mechanisms (E2 bounded for the convergence fit against
 analytic error sequences; E1 for the comparison statistics, whose tests
 use synthetic labelled data). **No E4 (experimentally validated) claim
-follows from these tools existing.** E4 requires a measurement campaign:
-real measurements with stated uncertainties, compared the way
-`physis validate` compares them, for a named regime and quantity — see
-the [scientific validation guide](scientific-validation.md).
+follows from these tools existing, and none follows from the
+`experiments_data` correlation fixtures either** (previous section).
+E4 requires a measurement campaign: real measurements with stated
+uncertainties, compared the way `physis validate` compares them, for
+a named regime and quantity — and, for the correlation datasets, the
+solver-vs-dataset wiring stated precisely above. See the
+[scientific validation guide](scientific-validation.md).
 The capability matrix therefore records no E4/E5 for these areas. What
 would raise the level is a committed dataset-plus-model pair with
 documented provenance, not another unit test.

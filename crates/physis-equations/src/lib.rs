@@ -155,6 +155,7 @@ pub struct Program {
     dae_spatial_spec: Option<SpatialSpec>,
     tensor_classification: TensorClassification,
     elasticity: Option<ElasticitySpec>,
+    advection_classification: AdvectionClassification,
     duration: f64,
     courant: f64,
     max_dt: Option<f64>,
@@ -279,6 +280,82 @@ pub enum TensorClassification {
     AnisotropicElasticity2d { c: [f64; 6] },
 }
 
+/// Classification of constant-coefficient linear advection laws
+/// detected during compilation on normalized `Term`s (see below).
+///
+/// Detection layer: the compiler's normalized [`Term::Advection`]s,
+/// not the raw AST. Normalization has already expanded `let`
+/// bindings, function calls and material parameters, isolated the
+/// time derivative and folded SI units, so a law spelled
+/// `d/dt(u) + div(a*u) == 0` and the same law spelled
+/// `d/dt(u) == -div(a*u)` reach the identical term list. Both the
+/// conservative `div(a*u)` form and the non-conservative `a . grad(u)`
+/// form are accepted: with a constant velocity vector they are the
+/// same PDE (`div(a) = 0`), and normalization records the signed
+/// effective velocity `scale * velocity` either way.
+///
+/// All of the following must hold, otherwise the classification is
+/// `None` and the program keeps the finite-volume path unchanged:
+///
+/// - the grid is periodic (`boundary: periodic`, no active mask);
+/// - exactly one evolved scalar field remains after DAE
+///   elimination, with no pointwise/spatial algebraic law;
+/// - exactly one equation, for that field, with zero source and
+///   at least one term, every term an `Advection` of that field
+///   (any `Diffusion` term, e.g. a `div(k grad u)` contribution,
+///   disqualifies the program);
+/// - every advection scale and velocity component folds to a
+///   finite constant (a coordinate-, time- or field-dependent
+///   velocity such as `v = sin(x)` or an evolved field disqualifies
+///   the program); the summed effective velocity is nonzero.
+///
+/// Dispatch (by `run`, degree `p = 2` fixed): each grid cell is one
+/// DG element. Declared initial cell values seed the DG nodal
+/// values as a constant per element (the documented projection,
+/// applied to the per-cell base state the finite-volume path would
+/// also start from); after stepping, each cell value is the
+/// LGL-weighted nodal average over its element. The nominal step
+/// is the solve block's fixed/maximum `dt` when set, else the DG
+/// stable step; each nominal step is subdivided internally into
+/// DG stable substeps. `Solution::steps` counts nominal steps
+/// (equal to [`Program::total_steps`] for fixed-step programs).
+/// Initial-state overrides are rejected for DG-classified
+/// programs (as for elasticity dispatch), so chunked session
+/// drivers keep the direct `run` path authoritative; use the
+/// `physis-discir` DG library APIs directly for custom states.
+///
+/// `DgAdvection1d`: the effective velocity is parallel to a single
+/// coordinate axis (`axis`, signed `velocity` along it). Fibers
+/// along that axis decouple exactly for constant-coefficient
+/// periodic pure advection, and each fiber is advanced with a
+/// one-dimensional `Dg1d` solver (a true 1D grid has one fiber;
+/// higher-dimensional grids with single-axis velocity have one
+/// fiber per transverse cell line). `Dg1d` requires a nonnegative
+/// wave speed, so a negative velocity is integrated on the
+/// reflected fiber (element order reversed, results reversed back).
+/// Note the language currently has no 1D domain type (Volume2D /
+/// Volume3D only, enforced by the checker), so in practice
+/// `DgAdvection1d` arises from single-axis velocity on 2D/3D grids.
+///
+/// `DgAdvection2d`: a 2D grid whose effective velocity has both
+/// components nonzero, advanced with one `Dg2d` solver. A 3D grid
+/// with two or three nonzero velocity components is not
+/// classified (`None`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdvectionClassification {
+    /// Not a single-field constant-coefficient periodic linear
+    /// advection law; the finite-volume path executes the program.
+    None,
+    /// Constant velocity parallel to coordinate `axis` (signed
+    /// component `velocity` along that axis); dispatched to
+    /// per-fiber `physis_discir::dg::Dg1d` at degree 2.
+    DgAdvection1d { velocity: f64, axis: usize },
+    /// Two-dimensional constant velocity with both components
+    /// nonzero (`velocity = [a, b]` in
+    /// `u_t + a*u_x + b*u_y = 0`); dispatched to
+    /// `physis_discir::dg2d::Dg2d` at degree 2.
+    DgAdvection2d { velocity: [f64; 2] },
+}
 /// Execution plan for isotropic elasticity dispatch. Field indices refer
 /// to `Program::fields` in declaration order: the displacement entry is
 /// flattened `[ux, uy]` per node and the stress entry flattened
@@ -411,6 +488,14 @@ impl Program {
     /// and `AnisotropicElasticity2d`; see [`TensorClassification`].
     pub fn tensor_classification(&self) -> &TensorClassification {
         &self.tensor_classification
+    }
+
+    /// Constant-coefficient linear-advection classification detected
+    /// at compile time. Classified programs are dispatched to the
+    /// discontinuous Galerkin solvers in `physis-discir` by `run`;
+    /// see [`AdvectionClassification`].
+    pub fn advection_classification(&self) -> &AdvectionClassification {
+        &self.advection_classification
     }
 
     /// Indices of the evolving fields in equation order.

@@ -351,3 +351,201 @@ fn help_and_completions_document_study_commands() {
     assert!(stdout(&out).contains("converge"), "{}", stdout(&out));
     assert!(stdout(&out).contains("uncertainty"), "{}", stdout(&out));
 }
+fn sweep_means(report: &str, param: &str) -> Vec<f64> {
+    let prefix = format!("{param}=");
+    report
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .map(|line| {
+            line.split("observable=")
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing observable= in {line}"))
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("observable is not a number in {line}"))
+        })
+        .collect()
+}
+
+fn report_value(report: &str, prefix: &str) -> f64 {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("missing {prefix} line in {report}"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("value after {prefix} is not a number in {report}"))
+}
+
+#[test]
+fn sweep_oscillator_speed_means_increase() {
+    let file = example("oscillator.phys");
+    let out = invoke(&[
+        "sweep",
+        &arg_of(&file),
+        "--param",
+        "speed=0,0.5,1",
+        "--observable",
+        "displacement",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("observable: displacement"), "{report}");
+    let means = sweep_means(&report, "speed");
+    assert_eq!(means.len(), 3, "{report}");
+    assert!(
+        means.windows(2).all(|pair| pair[0] < pair[1]),
+        "sweep means should strictly increase: {means:?} in {report}"
+    );
+}
+
+#[test]
+fn sweep_unknown_param_and_observable_exit_2() {
+    let file = example("oscillator.phys");
+    let out = invoke(&["sweep", &arg_of(&file), "--param", "nope=1,2"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("nope"), "{}", stderr(&out));
+    let out = invoke(&[
+        "sweep",
+        &arg_of(&file),
+        "--param",
+        "displacement=1",
+        "--observable",
+        "nope",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("nope"), "{}", stderr(&out));
+}
+
+#[test]
+fn optimize_oscillator_within_bounds_improves_objective() {
+    let file = example("oscillator.phys");
+    // Objective at the initial guess, via sweep on the same param.
+    let out = invoke(&[
+        "sweep",
+        &arg_of(&file),
+        "--param",
+        "displacement=0.5",
+        "--observable",
+        "speed",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let initial_objective = sweep_means(&stdout(&out), "displacement")[0];
+    let out = invoke(&[
+        "optimize",
+        &arg_of(&file),
+        "--param",
+        "displacement=0.5",
+        "--objective",
+        "speed",
+        "--mode",
+        "minimize",
+        "--bounds",
+        "0:2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let param = report_value(&report, "displacement=");
+    let objective = report_value(&report, "objective_value: ");
+    assert!(
+        (0.0..=2.0).contains(&param),
+        "result param {param} outside bounds [0, 2]: {report}"
+    );
+    assert!(
+        param >= 1.9,
+        "minimising speed should move displacement to the upper bound: {report}"
+    );
+    assert!(
+        objective <= initial_objective,
+        "objective {objective} worse than initial {initial_objective}: {report}"
+    );
+    assert!(report.contains("iterations: "), "{report}");
+}
+
+#[test]
+fn optimize_without_initial_exits_2() {
+    let file = example("oscillator.phys");
+    let out = invoke(&[
+        "optimize",
+        &arg_of(&file),
+        "--param",
+        "displacement",
+        "--objective",
+        "speed",
+        "--mode",
+        "minimize",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--initial"), "{}", stderr(&out));
+}
+
+#[test]
+fn optimize_two_params_with_initial_flags() {
+    // Tolerance 2 exceeds the initial gradient norm (about 1), so BFGS
+    // stops at the guess: this covers repeated --param/--initial/--bounds
+    // plumbing without depending on bound-seeking iterations.
+    let file = example("oscillator.phys");
+    let out = invoke(&[
+        "optimize",
+        &arg_of(&file),
+        "--param",
+        "displacement",
+        "--param",
+        "speed",
+        "--initial",
+        "0.5",
+        "--initial",
+        "0",
+        "--objective",
+        "speed",
+        "--mode",
+        "minimize",
+        "--bounds",
+        "0:2",
+        "--bounds",
+        "-1:1",
+        "--tolerance",
+        "2",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let displacement = report_value(&report, "displacement=");
+    let speed = report_value(&report, "speed=");
+    assert!((0.0..=2.0).contains(&displacement), "{report}");
+    assert!((-1.0..=1.0).contains(&speed), "{report}");
+    let objective = report_value(&report, "objective_value: ");
+    assert!(objective < -0.49 && objective > -0.51, "{report}");
+    assert!(report.contains("iterations: 0"), "{report}");
+}
+
+#[test]
+fn sweep_and_optimize_help_document_restrictions() {
+    let out = invoke(&["--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = stdout(&out);
+    for needle in ["sweep", "optimize"] {
+        assert!(
+            help.contains(needle),
+            "top-level help missing {needle:?}: {help}"
+        );
+    }
+    for command in ["sweep", "optimize"] {
+        let out = invoke(&[command, "--help"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let help = stdout(&out);
+        for needle in [
+            "plain numeric literal",
+            "Equation programs only",
+            "CPU in-process runs",
+        ] {
+            assert!(
+                help.contains(needle),
+                "{command} help missing {needle:?}: {help}"
+            );
+        }
+    }
+    let out = invoke(&["completions", "bash"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("sweep"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("optimize"), "{}", stdout(&out));
+}

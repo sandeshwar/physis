@@ -1,4 +1,4 @@
-# Physics domains: radiation, EOS, thermoelasticity, induction, polarisation, Earth/atmosphere/ocean, flight, orbits, ecology, scenarios, MD, quantum and astro
+# Physics domains: radiation, EOS, thermoelasticity, induction, polarisation, Earth/atmosphere/ocean, flight, orbits, ecology, scenarios, MD, quantum, astro and reacting flow
 
 Formulation reference for the Phase 5 domain slices in `physis-sim`, the
 reduced coupled scenarios, and the molecular/quantum/astrophysical
@@ -186,12 +186,52 @@ multi-particle, 3D, or self-consistent-field physics.
   formula is itself an approximation; the integrator is not the
   error-free side of that comparison).
 
+## Reacting flow (`reacting_flow.rs` in `physis-sim`)
+
+Module: [`reacting_flow.rs`](../crates/physis-sim/src/reacting_flow.rs)  
+API: `ReactingFlow1d` + `ReactingFlowParams` over a uniform periodic    
+1D grid carrying temperature `T` (K) and fuel mass fraction `Y`:
+
+```text
+dT/dt = alpha_T * d2T/dx2 + Q * k(T) * Y
+dY/dt = D_Y * d2Y/dx2 - k(T) * Y,   k(T) = A * exp(-Ea / (R T))
+```
+
+with separate thermal/species diffusivities and the Arrhenius factor     
+evaluated by `physis_reaction::Arrhenius` (no local copy;                
+`physis-sim -> physis-reaction` is acyclic). There is **no advection**:   
+the front propagates purely by diffusion-assisted ignition, as in a      
+planar laminar premixed flame in a quiescent mixture. Time integration   
+uses **Strang splitting** (half diffusion / full reaction / half         
+diffusion): explicit FTCS diffusion under the `dt * max(alpha_T, D_Y) /   
+dx^2 <= 1/2` bound enforced by the constructor, and a pointwise RK4       
+reaction step substepped so `h * k_max <= 0.05` for the fastest cell      
+(fuel clamped to `[0, 1]` after every substep to guard burnout            
+overshoot; the clamp is inactive when substeps resolve the decay).       
+The heat proxy `H = T + Q (1 - Y)` is invariant under the reaction step   
+and conserved by periodic diffusion.
+
+Measured evidence: the inert (no-reaction) heat proxy drifts by          
+`1.455e-11` over 100 steps; a propagating flame measures **flame speed   
+0.02768 m/s against a thermal-theory (ZFK-type) estimate of 0.03340 m/s,  
+ratio 0.829** (asserted in a band around the estimate, not equality);     
+fuel/temperature stay bounded and the `900 K` isotherm position           
+interpolates between cells; invalid parameters (grid size, spacing,       
+step, diffusivities, rates) are rejected. Bounded E2 (PM-28). Limits:     
+1D planar, quiescent, prescribed constant diffusivities and single-step   
+first-order kinetics with a fitted `Q`; no advection/flow coupling, no    
+density/velocity coupling, no detailed chemistry or transport            
+coefficients. Reaction-diffusion coupling lives in this `physis-sim`      
+model, not in a `physis-discir` flow solver (see also the pointer in      
+[numerics](numerics.md)).
+
 ## Reproduce
 
 ```sh
 cargo test --locked -p physis-sim --lib radiation --lib eos -- --nocapture
 cargo test --locked -p physis-sim --lib md --lib quantum --lib astro -- --nocapture
 cargo test --locked -p physis-sim --lib scenarios
+cargo test --locked -p physis-sim --lib reacting_flow -- --nocapture
 ```
 
 Measured values quoted above (`eprintln!` output in the tests) appear

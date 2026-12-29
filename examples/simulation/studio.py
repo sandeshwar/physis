@@ -8,8 +8,16 @@ studio.py --export-video out.mp4 --frames-dir DIR), which needs
 an ffmpeg executable on PATH. Visualisation streamlines are
 computed by compute_streamlines() (POST /viz/streamlines); see its
 docstring for the documented toy velocity field.
+General field viewing (density/velocity ``.npy`` files, usually
+written by physis-io formats) is provided by parse_npy_bytes(),
+encode_png(), apply_viz_field() (POST /viz/field),
+apply_viz_field_streamlines() (POST /viz/field-streamlines) and
+apply_viz_raymarch() (POST /viz/raymarch); see their docstrings
+for the shape/index conventions. Field viewing needs this server:
+the offline file:// page says so instead of parsing .npy in JS.
 """
 import argparse
+import ast
 import base64
 import binascii
 import copy
@@ -19,9 +27,11 @@ import math
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 from time import perf_counter
 import tempfile
+import zlib
 
 HERE = Path(__file__).resolve().parent
 
@@ -351,7 +361,113 @@ def _idw_velocity(sources, x, y):
     return weighted_x / total, weighted_y / total
 
 
-def compute_streamlines(scene, seeds, dt=0.05, steps=40):
+def _validate_dt_steps(dt, steps):
+    if type(dt) not in (int, float) or not math.isfinite(dt) or not 0 < dt <= 1:
+        raise ValueError("dt must be a finite number greater than 0 and at most 1")
+    if type(steps) is not int or not 0 <= steps <= 200:
+        raise ValueError("steps must be an integer from 0 to 200")
+
+
+def _validate_seeds(seeds):
+    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, (list, tuple)) or not 1 <= len(seeds) <= 1024:
+        raise ValueError("seeds must be a list of 1 to 1024 [x, y] points")
+    clean = []
+    for seed in seeds:
+        if isinstance(seed, (str, bytes)) or not isinstance(seed, (list, tuple)) or len(seed) not in (2, 3):
+            raise ValueError(f"Seed must be an [x, y] point, got {seed!r}")
+        point = [_finite_number(seed[0], "seed x", -1e308, 1e308),
+                 _finite_number(seed[1], "seed y", -1e308, 1e308)]
+        if len(seed) == 3:
+            _finite_number(seed[2], "seed z", -1e308, 1e308)
+        clean.append(point)
+    return clean
+
+
+def _validate_domain(domain):
+    if isinstance(domain, (str, bytes)) or not isinstance(domain, (list, tuple)) or len(domain) != 4:
+        raise ValueError("domain must be [xmin, xmax, ymin, ymax]")
+    bounds = [_finite_number(value, "domain bound", -1e308, 1e308) for value in domain]
+    if not bounds[0] < bounds[1] or not bounds[2] < bounds[3]:
+        raise ValueError("domain must satisfy xmin < xmax and ymin < ymax")
+    return tuple(float(value) for value in bounds)
+
+
+def _validate_velocity_grid(velocity_grid):
+    """Validate (u, v, nx, ny) or {"u":, "v":, "nx":, "ny":} grid data."""
+    if isinstance(velocity_grid, dict):
+        u_raw = velocity_grid.get("u", velocity_grid.get("u_values"))
+        v_raw = velocity_grid.get("v", velocity_grid.get("v_values"))
+        nx = velocity_grid.get("nx")
+        ny = velocity_grid.get("ny")
+    elif isinstance(velocity_grid, (list, tuple)) and len(velocity_grid) == 4:
+        u_raw, v_raw, nx, ny = velocity_grid
+    else:
+        raise ValueError("velocity_grid must be (u_values, v_values, nx, ny) or a dict with u/v/nx/ny")
+    if type(nx) is not int or type(ny) is not int or nx <= 0 or ny <= 0:
+        raise ValueError("velocity grid nx and ny must be positive integers")
+    cleaned = []
+    for name, raw in (("u", u_raw), ("v", v_raw)):
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)) or len(raw) != nx * ny:
+            raise ValueError(f"velocity grid {name} must have nx * ny ({nx * ny}) values")
+        cleaned.append([float(_finite_number(value, "velocity grid value", -1e308, 1e308)) for value in raw])
+    return cleaned[0], cleaned[1], nx, ny
+
+
+def _bilinear_grid(values, nx, ny, gx, gy):
+    if nx == 1:
+        i0 = i1 = 0
+        fx = 0.0
+    else:
+        i0 = min(int(math.floor(gx)), nx - 2)
+        i1 = i0 + 1
+        fx = min(1.0, max(0.0, gx - i0))
+    if ny == 1:
+        j0 = j1 = 0
+        fy = 0.0
+    else:
+        j0 = min(int(math.floor(gy)), ny - 2)
+        j1 = j0 + 1
+        fy = min(1.0, max(0.0, gy - j0))
+    lo = values[j0 * nx + i0] + (values[j0 * nx + i1] - values[j0 * nx + i0]) * fx
+    hi = values[j1 * nx + i0] + (values[j1 * nx + i1] - values[j1 * nx + i0]) * fx
+    return lo + (hi - lo) * fy
+
+
+def _grid_velocity_sampler(u_values, v_values, nx, ny):
+    """Bilinear sampler for velocities stored at cell centres.
+
+    Cell (i, j) centre is at index coordinate (i + 0.5, j + 0.5), so
+    the grid domain is [0, nx] x [0, ny]; coordinates inside the
+    half-cell border around the outermost centres clamp to those
+    centres (no extrapolation).
+    """
+    def velocity(x, y):
+        gx = 0.0 if nx == 1 else min(max(x - 0.5, 0.0), float(nx - 1))
+        gy = 0.0 if ny == 1 else min(max(y - 0.5, 0.0), float(ny - 1))
+        return (_bilinear_grid(u_values, nx, ny, gx, gy),
+                _bilinear_grid(v_values, nx, ny, gx, gy))
+    return velocity
+
+
+def _sampler_velocity(sampler):
+    if not callable(sampler):
+        raise ValueError("velocity_sampler must be callable")
+    def velocity(x, y):
+        try:
+            result = sampler(x, y)
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"velocity sampler failed at ({x!r}, {y!r}): {error}") from error
+        if isinstance(result, (str, bytes)) or not isinstance(result, (list, tuple)) or len(result) != 2:
+            raise ValueError(f"velocity sampler must return [vx, vy], got {result!r}")
+        return (_finite_number(result[0], "velocity x", -1e308, 1e308),
+                _finite_number(result[1], "velocity y", -1e308, 1e308))
+    return velocity
+
+
+def compute_streamlines(scene, seeds, dt=0.05, steps=40, velocity_grid=None,
+                        velocity_sampler=None, domain=None):
     """Advect streamlines through a toy velocity field built from bodies.
 
     Collision scenes have no continuous velocity field, wind or
@@ -377,32 +493,59 @@ def compute_streamlines(scene, seeds, dt=0.05, steps=40):
     ignored). dt must be a finite number with 0 < dt <= 1, steps
     an int with 0 <= steps <= 200, and there must be 1..1024
     seeds. Returns [[[x, y], ...], ...], one line per seed. The
-    scene is validated with _validate_scene() and not modified.
+    scene is validated with _validate_scene() and not modified,
+    unless an explicit velocity source is given (then scene may
+    be None and is ignored).
+
+    Explicit velocity sources (used by /viz/field-streamlines):
+    velocity_grid=(u, v, nx, ny) with flat row-major u/v lists of
+    length nx*ny (x fastest, stored index j*nx+i) sampled bilinearly
+    at cell centres (i+0.5, j+0.5); the domain is [0, nx] x [0, ny]
+    in index coordinates, seeds and returned points are in those
+    index coordinates, and a caller (JS) scales them to pixels.
+    velocity_sampler is a callable (x, y) -> (vx, vy); with a scene
+    its domain is [-10, 10]^2 and without one it is [0, 1]^2. An
+    explicit domain=[xmin, xmax, ymin, ymax] overrides either.
     """
-    _validate_scene(scene)
-    if type(dt) not in (int, float) or not math.isfinite(dt) or not 0 < dt <= 1:
-        raise ValueError("dt must be a finite number greater than 0 and at most 1")
-    if type(steps) is not int or not 0 <= steps <= 200:
-        raise ValueError("steps must be an integer from 0 to 200")
-    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, (list, tuple)) or not 1 <= len(seeds) <= 1024:
-        raise ValueError("seeds must be a list of 1 to 1024 [x, y] points")
-    clean = []
-    for seed in seeds:
-        if isinstance(seed, (str, bytes)) or not isinstance(seed, (list, tuple)) or len(seed) not in (2, 3):
-            raise ValueError(f"Seed must be an [x, y] point, got {seed!r}")
-        point = [_finite_number(seed[0], "seed x", -1e308, 1e308),
-                 _finite_number(seed[1], "seed y", -1e308, 1e308)]
-        if len(seed) == 3:
-            _finite_number(seed[2], "seed z", -1e308, 1e308)
-        clean.append(point)
-    sources = [(body["data"][0], body["data"][1], body["data"][5], body["data"][6])
-               for body in scene["bodies"]]
+    if velocity_grid is not None and velocity_sampler is not None:
+        raise ValueError("Pass only one of velocity_grid and velocity_sampler")
+    grid_data = None
+    sampler_velocity = None
+    sources = None
+    if velocity_grid is not None:
+        grid_data = _validate_velocity_grid(velocity_grid)
+        bounds = (_validate_domain(domain) if domain is not None
+                  else (0.0, float(grid_data[2]), 0.0, float(grid_data[3])))
+    elif velocity_sampler is not None:
+        sampler_velocity = _sampler_velocity(velocity_sampler)
+        if domain is not None:
+            bounds = _validate_domain(domain)
+        elif scene is not None:
+            _validate_scene(scene)
+            bounds = (-10.0, 10.0, -10.0, 10.0)
+        else:
+            bounds = (0.0, 1.0, 0.0, 1.0)
+    else:
+        _validate_scene(scene)
+        bounds = _validate_domain(domain) if domain is not None else (-10.0, 10.0, -10.0, 10.0)
+        sources = [(body["data"][0], body["data"][1], body["data"][5], body["data"][6])
+                   for body in scene["bodies"]]
+    _validate_dt_steps(dt, steps)
+    clean = _validate_seeds(seeds)
+    xmin, xmax, ymin, ymax = bounds
 
     def inside(x, y):
-        return -10 <= x <= 10 and -10 <= y <= 10
+        return xmin <= x <= xmax and ymin <= y <= ymax
 
-    def velocity(x, y):
-        return _idw_velocity(sources, x, y)
+    if grid_data is not None:
+        grid_velocity = _grid_velocity_sampler(grid_data[0], grid_data[1], grid_data[2], grid_data[3])
+        def velocity(x, y):
+            return grid_velocity(x, y)
+    elif sampler_velocity is not None:
+        velocity = sampler_velocity
+    else:
+        def velocity(x, y):
+            return _idw_velocity(sources, x, y)
 
     lines = []
     for seed in clean:
@@ -440,6 +583,443 @@ def apply_viz_streamlines(payload):
     lines = compute_streamlines(scene, payload.get("seeds"),
                                 payload.get("dt", 0.05), payload.get("steps", 40))
     return {"lines": lines}
+
+
+# --- General field viewing: .npy payloads, PNG images, ray marching ---
+#
+# Shape conventions (matching physis-io field dims/values): a 2D field
+# has shape (nx, ny) and a 3D field (nx, ny, nz), stored C-order with
+# x fastest: values[(k * ny + j) * nx + i] for cell (i, j, k). Image
+# rows are written top-to-bottom with decreasing j (y increases
+# upwards). A generic NumPy (ny, nx) image is therefore transposed;
+# feed physis-io-shaped .npy payloads for the documented mapping.
+
+
+def parse_npy_bytes(data):
+    """Parse a NumPy ``.npy`` byte string to ``(shape, values)``.
+
+    Pure stdlib subset, independent of physis-io but matching its
+    writer expectations: versions 1.x, 2.x and 3.x headers, C order
+    only (``fortran_order`` must be False), little-endian ``<f8``
+    (also ``|f8``) and ``<f4`` (also ``|f4``) payloads decoded with
+    ``struct``. ``shape`` is a tuple (``()`` for a scalar) and
+    ``values`` is a list of floats in stored C order. Every
+    validation failure (bad magic/version, missing or unsupported
+    descr/fortran_order/shape, truncated header, or a payload whose
+    length is not exactly shape-product * itemsize) raises
+    ValueError; nothing is silently padded or truncated.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError("NPY data must be bytes")
+    raw = bytes(data)
+    if len(raw) < 10:
+        raise ValueError(f"truncated NumPy preamble: {len(raw)} bytes, expected at least 10")
+    if raw[:6] != b"\x93NUMPY":
+        raise ValueError("not a NumPy .npy file (bad magic)")
+    major, minor = raw[6], raw[7]
+    if major == 1:
+        preamble = 10
+        header_len = struct.unpack_from("<H", raw, 8)[0]
+    elif major in (2, 3):
+        if len(raw) < 12:
+            raise ValueError(f"truncated NumPy v{major} preamble: {len(raw)} bytes, expected at least 12")
+        preamble = 12
+        header_len = struct.unpack_from("<I", raw, 8)[0]
+    else:
+        raise ValueError(f"unsupported NumPy format version {major}.{minor} (only 1.x, 2.x and 3.x)")
+    offset = preamble + header_len
+    if offset > len(raw):
+        raise ValueError(f"truncated NumPy header: {len(raw)} bytes available, header ends at {offset}")
+    try:
+        header_text = raw[preamble:offset].decode("utf-8")
+    except UnicodeDecodeError as error:
+        if major == 3:
+            raise ValueError("NumPy v3 header is not valid UTF-8") from error
+        header_text = raw[preamble:offset].decode("latin-1")
+    try:
+        header = ast.literal_eval(header_text.strip())
+    except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError) as error:
+        raise ValueError(f"malformed NumPy header: {error}") from error
+    if not isinstance(header, dict):
+        raise ValueError("NumPy header must be a dict literal")
+    descr = header.get("descr")
+    if descr not in ("<f8", "<f4", "|f8", "|f4"):
+        raise ValueError(f"unsupported NumPy descr {descr!r}: only little-endian '<f8'/'<f4' (C order) is supported")
+    if header.get("fortran_order") is not False:
+        raise ValueError("Fortran-order NumPy data is not supported; expected 'fortran_order': False")
+    shape_raw = header.get("shape")
+    if not isinstance(shape_raw, (tuple, list)):
+        raise ValueError(f"NumPy header has no valid 'shape' tuple, got {shape_raw!r}")
+    shape = []
+    for dim in shape_raw:
+        if type(dim) is not int or dim < 0:
+            raise ValueError(f"invalid NumPy shape element {dim!r}")
+        shape.append(dim)
+    shape = tuple(shape)
+    count = 1
+    for dim in shape:
+        count *= dim
+    fmt = "<d" if descr.endswith("f8") else "<f"
+    itemsize = 8 if fmt == "<d" else 4
+    payload = raw[offset:]
+    if len(payload) != count * itemsize:
+        raise ValueError(f"NumPy payload has {len(payload)} bytes for shape {shape}; expected {count} values ({count * itemsize} bytes)")
+    values = [item[0] for item in struct.iter_unpack(fmt, payload)]
+    return shape, values
+
+
+def _decode_b64_npy(value, name):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a base64 string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError(f"{name} is not valid base64: {error}") from error
+    try:
+        return parse_npy_bytes(raw)
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from error
+
+
+def _png_chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def encode_png(width, height, rows):
+    """Encode 8-bit grayscale/RGB/RGBA rows as PNG bytes (stdlib only).
+
+    rows is a sequence of height rows, top row first; each row is
+    bytes (or ints 0..255) of length width*channels, channels being
+    1 (grayscale, colour type 0), 3 (RGB, type 2) or 4 (RGBA,
+    type 6), inferred from the first row. Filter type 0 per row.
+    """
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError("PNG width and height must be positive integers")
+    if isinstance(rows, (str, bytes, bytearray)):
+        raise ValueError("PNG rows must be a sequence of per-row bytes")
+    try:
+        row_list = list(rows)
+    except TypeError as error:
+        raise ValueError("PNG rows must be a sequence of per-row bytes") from error
+    if len(row_list) != height:
+        raise ValueError(f"PNG has {len(row_list)} rows, expected height {height}")
+    converted = []
+    channels = None
+    for row in row_list:
+        if isinstance(row, str):
+            raise ValueError("PNG rows must be bytes or ints from 0 to 255")
+        try:
+            raw_row = bytes(row)
+        except (TypeError, ValueError) as error:
+            raise ValueError("PNG rows must be bytes or ints from 0 to 255") from error
+        if len(raw_row) % width:
+            raise ValueError("PNG row length must be a multiple of width")
+        row_channels = len(raw_row) // width
+        if channels is None:
+            channels = row_channels
+        elif row_channels != channels:
+            raise ValueError("PNG rows have inconsistent channel counts")
+        converted.append(raw_row)
+    if channels not in (1, 3, 4):
+        raise ValueError(f"PNG channel count must be 1, 3 or 4, got {channels}")
+    colour_type = {1: 0, 3: 2, 4: 6}[channels]
+    raw = b"".join(b"\x00" + row for row in converted)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, colour_type, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(raw, 6))
+            + _png_chunk(b"IEND", b""))
+
+
+def _png_data_url(png_bytes):
+    return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+
+def _colormap_blue_red(t):
+    """Simple linear blue (t=0) to red (t=1) ramp as an RGB tuple."""
+    t = 0.0 if not math.isfinite(t) else min(1.0, max(0.0, t))
+    return (int(round(255 * t)), 0, int(round(255 * (1.0 - t))))
+
+
+def _finite_range(values):
+    finite = [value for value in values if math.isfinite(value)]
+    if not finite:
+        raise ValueError("field has no finite values")
+    return float(min(finite)), float(max(finite))
+
+
+def _normalize_shape(shape, name):
+    if isinstance(shape, (str, bytes)) or not isinstance(shape, (list, tuple)):
+        raise ValueError(f"{name} shape must be a list of dimensions")
+    dims = []
+    for dim in shape:
+        if type(dim) is not int or dim < 0:
+            raise ValueError(f"{name} shape has invalid dimension {dim!r}")
+        dims.append(dim)
+    return tuple(dims)
+
+
+def _slice_2d(shape, values, name):
+    """Return (nx, ny, first-z-slice values) for a 2D/3D field shape."""
+    dims = _normalize_shape(shape, name)
+    if len(dims) == 2:
+        nx, ny = dims
+    elif len(dims) == 3:
+        nx, ny, _nz = dims
+    else:
+        raise ValueError(f"{name} shape {dims} must be 2D (nx, ny) or 3D (nx, ny, nz)")
+    if nx <= 0 or ny <= 0:
+        raise ValueError(f"{name} shape {dims} has a zero dimension")
+    expected = nx * ny * (dims[2] if len(dims) == 3 else 1)
+    if len(values) != expected:
+        raise ValueError(f"{name} has {len(values)} values for shape {dims}; expected {expected}")
+    return nx, ny, list(values[:nx * ny])
+
+
+def apply_viz_field(payload):
+    """Return a rendered PNG for a /viz/field request body.
+
+    The payload is {"npy_b64": base64 .npy string, "field": optional
+    name}. Shapes follow the module convention above: 1D (nx,) is
+    one row, 2D is (nx, ny), and 3D (nx, ny, nz) renders its first
+    z slice (k=0), documented here and in the reply stats. Values
+    are normalised by the whole array finite min/max (a constant or
+    non-finite value maps to t=0) through a blue-red ramp. The reply
+    is {"shape", "min", "max", "image" (PNG data URL), "field",
+    "width", "height", "stats"} with stats mirroring shape/min/max.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object")
+    if "npy_b64" not in payload:
+        raise ValueError("Request must include 'npy_b64' (base64 .npy string)")
+    shape, values = _decode_b64_npy(payload.get("npy_b64"), "npy_b64")
+    field_name = payload.get("field", "value")
+    if field_name is None:
+        field_name = "value"
+    if not isinstance(field_name, str):
+        raise ValueError("field must be a string name")
+    dims = _normalize_shape(shape, "field")
+    if len(dims) == 1:
+        nx, ny = dims[0], 1
+        if nx <= 0:
+            raise ValueError(f"field shape {dims} has a zero dimension")
+        slice_values = list(values)
+    elif len(dims) in (2, 3):
+        nx, ny, slice_values = _slice_2d(dims, values, "field")
+    else:
+        raise ValueError(f"field shape {dims} must be 1D, 2D (nx, ny) or 3D (nx, ny, nz)")
+    low, high = _finite_range(values)
+    span = high - low
+    rows = []
+    for j in range(ny - 1, -1, -1):
+        row = bytearray()
+        for i in range(nx):
+            value = slice_values[j * nx + i]
+            t = 0.0 if span == 0 or not math.isfinite(value) else (value - low) / span
+            row.extend(_colormap_blue_red(t))
+        rows.append(bytes(row))
+    image = _png_data_url(encode_png(nx, ny, rows))
+    stats = {"shape": list(dims), "min": low, "max": high, "width": nx, "height": ny}
+    return {"shape": list(dims), "min": low, "max": high, "image": image,
+            "field": field_name, "width": nx, "height": ny, "stats": stats}
+
+
+def compute_field_streamlines(u_shape, u_values, v_shape, v_values, seeds, dt=0.5, steps=40):
+    """Streamlines through an explicit (u, v) .npy velocity grid.
+
+    Domain mapping (documented, also returned by the endpoint):
+    grid velocities sit at cell centres (i+0.5, j+0.5) in index
+    coordinates over [0, nx] x [0, ny] (2D shapes (nx, ny); 3D
+    shapes (nx, ny, nz) use their first z slice and both shapes
+    must match). Seeds are index coordinates, lines are returned
+    in index coordinates, and the JS caller scales them to pixels.
+    seeds=None generates a 5x5 grid of cell-centre seeds.
+    """
+    nx, ny, u_slice = _slice_2d(u_shape, u_values, "u")
+    vx, vy, v_slice = _slice_2d(v_shape, v_values, "v")
+    if _normalize_shape(u_shape, "u") != _normalize_shape(v_shape, "v"):
+        raise ValueError(f"u and v shapes must match, got {tuple(u_shape)} and {tuple(v_shape)}")
+    if seeds is None:
+        seeds = [[(i + 0.5) * nx / 5, (j + 0.5) * ny / 5] for j in range(5) for i in range(5)]
+    return compute_streamlines(None, seeds, dt=dt, steps=steps,
+                               velocity_grid=(u_slice, v_slice, nx, ny))
+
+
+def apply_viz_field_streamlines(payload):
+    """Return {"lines", "shape", "domain", "stats"} for field streamlines.
+
+    The payload is {"u_b64", "v_b64", "seeds" (index coordinates),
+    optional "dt" (default 0.5) and "steps" (default 40)}; see
+    compute_field_streamlines() for the domain mapping. A missing
+    seeds generates a 5x5 seed grid on the server.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object")
+    if "u_b64" not in payload:
+        raise ValueError("Request must include 'u_b64' (base64 .npy string)")
+    if "v_b64" not in payload:
+        raise ValueError("Request must include 'v_b64' (base64 .npy string)")
+    u_shape, u_values = _decode_b64_npy(payload.get("u_b64"), "u_b64")
+    v_shape, v_values = _decode_b64_npy(payload.get("v_b64"), "v_b64")
+    nx, ny, _slice = _slice_2d(u_shape, u_values, "u")
+    lines = compute_field_streamlines(u_shape, u_values, v_shape, v_values,
+                                      payload.get("seeds"),
+                                      dt=payload.get("dt", 0.5),
+                                      steps=payload.get("steps", 40))
+    shape = list(_normalize_shape(u_shape, "u"))
+    return {"lines": lines, "shape": shape, "domain": [0.0, float(nx), 0.0, float(ny)],
+            "stats": {"shape": shape, "nx": nx, "ny": ny}}
+
+
+def _cross3(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _normalize3(v):
+    length = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if length > 0 and math.isfinite(length):
+        return [component / length for component in v]
+    return [0.0, 0.0, 1.0]
+
+
+def _axis_pair_unit(value, n):
+    if n <= 1:
+        return 0, 0, 0.0
+    g = min(1.0, max(0.0, value)) * (n - 1)
+    i0 = min(int(math.floor(g)), n - 2)
+    return i0, i0 + 1, min(1.0, max(0.0, g - i0))
+
+
+def _trilinear_unit(density, nx, ny, nz, p):
+    i0, i1, fx = _axis_pair_unit(p[0], nx)
+    j0, j1, fy = _axis_pair_unit(p[1], ny)
+    k0, k1, fz = _axis_pair_unit(p[2], nz)
+    def at(i, j, k):
+        return density[(k * ny + j) * nx + i]
+    def lerp(a, b, t):
+        return a + (b - a) * t
+    c00 = lerp(at(i0, j0, k0), at(i1, j0, k0), fx)
+    c10 = lerp(at(i0, j1, k0), at(i1, j1, k0), fx)
+    c01 = lerp(at(i0, j0, k1), at(i1, j0, k1), fx)
+    c11 = lerp(at(i0, j1, k1), at(i1, j1, k1), fx)
+    return lerp(lerp(c00, c10, fy), lerp(c01, c11, fy), fz)
+
+
+def _box_chord(origin, direction):
+    t_enter = -math.inf
+    t_exit = math.inf
+    for axis in range(3):
+        if abs(direction[axis]) < 1e-15:
+            if origin[axis] < 0.0 or origin[axis] > 1.0:
+                return None
+            continue
+        t1 = (0.0 - origin[axis]) / direction[axis]
+        t2 = (1.0 - origin[axis]) / direction[axis]
+        t_enter = max(t_enter, min(t1, t2))
+        t_exit = min(t_exit, max(t1, t2))
+    if t_exit > t_enter and t_exit > 0.0:
+        return max(t_enter, 0.0), t_exit
+    return None
+
+
+def _raymarch_image(shape, values, azimuth_deg, elevation_deg, steps=64):
+    """Grayscale emission-absorption raymarching (PNG bytes + stats).
+
+    Mirrors physis_io::viz::raymarch_volume: unit box [0, 1]^3,
+    camera direction (cos el cos az, cos el sin az, sin el) with
+    az/el converted from degrees, orthographic rays, white emission
+    and trilinear density as absorption (negative/non-finite -> 0),
+    image size nx by ny. Perf guard: pure Python, so any dimension
+    over 64 (over 64^3 voxels) is rejected with ValueError.
+    """
+    dims = _normalize_shape(shape, "density")
+    if len(dims) != 3:
+        raise ValueError(f"density shape {dims} must be 3D (nx, ny, nz)")
+    nx, ny, nz = dims
+    if nx <= 0 or ny <= 0 or nz <= 0:
+        raise ValueError(f"density shape {dims} has a zero dimension")
+    if nx > 64 or ny > 64 or nz > 64 or nx * ny * nz > 64 ** 3:
+        raise ValueError(f"density shape {dims} exceeds the 64^3 pure-Python raymarching limit (each dimension at most 64, at most 262144 voxels); downsample before raymarching")
+    if len(values) != nx * ny * nz:
+        raise ValueError(f"density has {len(values)} values for shape {dims}")
+    if type(steps) is not int or not 1 <= steps <= 256:
+        raise ValueError("steps must be an integer from 1 to 256")
+    azimuth = math.radians(_finite_number(azimuth_deg, "azimuth_deg", -1e308, 1e308))
+    elevation = math.radians(_finite_number(elevation_deg, "elevation_deg", -90, 90))
+    to_camera = [math.cos(elevation) * math.cos(azimuth),
+                 math.cos(elevation) * math.sin(azimuth), math.sin(elevation)]
+    forward = [-component for component in to_camera]
+    preferred_up = [1.0, 0.0, 0.0] if abs(forward[2]) > 0.9 else [0.0, 0.0, 1.0]
+    right = _normalize3(_cross3(forward, preferred_up))
+    up = _cross3(right, forward)
+    centre = [0.5, 0.5, 0.5]
+    base = [centre[axis] + to_camera[axis] * 2.0 for axis in range(3)]
+    intensities = []
+    rows = []
+    for py in range(ny):
+        t = 1.0 - ((py + 0.5) / ny) * 2.0
+        row_values = []
+        row = bytearray()
+        for px in range(nx):
+            s = ((px + 0.5) / nx) * 2.0 - 1.0
+            origin = [base[axis] + right[axis] * s + up[axis] * t for axis in range(3)]
+            chord = _box_chord(origin, forward)
+            intensity = 0.0
+            if chord is not None:
+                t_enter, t_exit = chord
+                length = t_exit - t_enter
+                if length > 0 and math.isfinite(length):
+                    dt = length / steps
+                    transmittance = 1.0
+                    for step in range(steps):
+                        dist = t_enter + (step + 0.5) * dt
+                        point = [origin[axis] + forward[axis] * dist for axis in range(3)]
+                        sigma = _trilinear_unit(values, nx, ny, nz, point)
+                        if not math.isfinite(sigma) or sigma <= 0:
+                            sigma = 0.0
+                        absorbed = math.exp(-sigma * dt)
+                        intensity += transmittance * (1.0 - absorbed)
+                        transmittance *= absorbed
+                        if transmittance <= 0.0:
+                            break
+            intensity = min(1.0, max(0.0, intensity)) if math.isfinite(intensity) else 0.0
+            row_values.append(intensity)
+            row.append(int(round(intensity * 255)))
+        intensities.append(row_values)
+        rows.append(bytes(row))
+    flat = [value for row_values in intensities for value in row_values]
+    stats = {"center": intensities[ny // 2][nx // 2], "corner": intensities[0][0],
+             "min": min(flat), "max": max(flat)}
+    return encode_png(nx, ny, rows), stats
+
+
+def apply_viz_raymarch(payload):
+    """Return {"shape", "image", "stats", "center", "corner"} for raymarching.
+
+    The payload is {"density_b64": base64 .npy string, "shape":
+    optional [nx, ny, nz] which must match the .npy shape,
+    "azimuth_deg" (default 0), "elevation_deg" (default 0,
+    -90..90), optional "steps" (default 64)}. The image is a
+    grayscale PNG data URL; stats are intensities in [0, 1] for the
+    centre pixel (row ny//2, col nx//2), the corner pixel (0, 0)
+    (top-left), and the whole image min/max.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object")
+    density_b64 = payload.get("density_b64", payload.get("npy_b64"))
+    if density_b64 is None:
+        raise ValueError("Request must include 'density_b64' (base64 .npy string)")
+    shape, values = _decode_b64_npy(density_b64, "density_b64")
+    if payload.get("shape") is not None:
+        declared = _normalize_shape(payload.get("shape"), "shape")
+        if declared != tuple(shape):
+            raise ValueError(f"shape {list(declared)} does not match density_b64 shape {list(shape)}")
+    azimuth_deg = payload.get("azimuth_deg", payload.get("azimuth", 0.0))
+    elevation_deg = payload.get("elevation_deg", payload.get("elevation", 0.0))
+    png, stats = _raymarch_image(shape, values, azimuth_deg, elevation_deg,
+                                 steps=payload.get("steps", 64))
+    return {"shape": list(shape), "image": _png_data_url(png), "stats": stats,
+            "center": stats["center"], "corner": stats["corner"]}
 
 
 def _decode_png_frame(value, index):
@@ -541,14 +1121,23 @@ class Studio(BaseHTTPRequestHandler):
     def do_POST(self):
         edit_paths = ("/edit/add", "/edit/remove", "/edit/move", "/edit/velocity",
                       "/edit/export-video")
-        viz_paths = ("/viz/streamlines",)
+        viz_paths = ("/viz/streamlines", "/viz/field", "/viz/field-streamlines",
+                     "/viz/raymarch")
+        field_paths = ("/viz/field", "/viz/field-streamlines", "/viz/raymarch")
         if (self.path != "/run" and self.path not in edit_paths and self.path not in viz_paths
                 or self.headers.get("Origin") != self.server.origin
                 or self.headers.get_content_type() != "application/json"):
             return self.send_error(403)
         try:
             size = int(self.headers["Content-Length"])
-            limit = 134217728 if self.path == "/edit/export-video" else 16384
+            if self.path == "/edit/export-video":
+                limit = 134217728
+            elif self.path in field_paths:
+                # base64 .npy payloads: a guarded 64^3 f8 volume with one
+                # or two components fits comfortably in 16 MiB.
+                limit = 16777216
+            else:
+                limit = 16384
             if not 0 < size <= limit:
                 return self.send_error(413)
             payload = json.loads(self.rfile.read(size))
@@ -560,6 +1149,12 @@ class Studio(BaseHTTPRequestHandler):
                 return self._export_video_response(payload)
             if self.path == "/viz/streamlines":
                 return self.respond(json.dumps(apply_viz_streamlines(payload)), "application/json")
+            if self.path == "/viz/field":
+                return self.respond(json.dumps(apply_viz_field(payload)), "application/json")
+            if self.path == "/viz/field-streamlines":
+                return self.respond(json.dumps(apply_viz_field_streamlines(payload)), "application/json")
+            if self.path == "/viz/raymarch":
+                return self.respond(json.dumps(apply_viz_raymarch(payload)), "application/json")
             return self.respond(json.dumps(apply_edit(self.path, payload)), "application/json")
         except RuntimeError as error:
             return self.respond(str(error), "text/plain", 500)

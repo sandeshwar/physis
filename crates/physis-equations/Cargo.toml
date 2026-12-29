@@ -8,8 +8,12 @@ description = "Compile checked Physis conservation laws to coupled finite-volume
 
 [dependencies]
 physis-core.workspace = true
+physis-discir.workspace = true
 physis-physir.workspace = true
 physis-syntax.workspace = true
+
+[dev-dependencies]
+physis-mesh.workspace = true
 
 [lints]
 workspace = true

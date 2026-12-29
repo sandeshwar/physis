@@ -1,7 +1,10 @@
 //! DAE classification with explicit algebraic elimination, and tensor
 //! classification with isotropic-elasticity dispatch.
+use physis_discir::{dg::Dg1d, dg2d::Dg2d};
 use physis_equations::tensor::Elasticity2d;
-use physis_equations::{Program, TensorClassification, compile, run};
+use physis_equations::{
+    AdvectionClassification, Program, TensorClassification, compile, run, run_with_initial,
+};
 use physis_syntax::parse;
 
 fn plan(src: &str, cells: usize) -> Program {
@@ -738,4 +741,299 @@ fn indefinite_voigt_stiffness_is_a_compile_error() {
     let src = ANISOTROPIC.replace("c12: 0.9e11<Pa>", "c12: 9e11<Pa>");
     let err = compile_err(&src);
     assert!(err.message.contains("positive definite"), "{}", err.message);
+}
+
+// ------------------------------------------------------------------
+// DG classification: constant-coefficient periodic linear advection
+// dispatched to physis-discir Dg1d (single-axis velocity, per-fiber)
+// and Dg2d (two-component velocity) at fixed degree 2. Detection
+// reads the normalized Term::Advection list (see
+// `AdvectionClassification`): conservative div(a*u) and
+// non-conservative a.grad(u) spellings with constant a classify;
+// diffusion, sources, non-constant velocity, non-periodic grids
+// and zero velocity stay on the finite-volume path (None).
+
+/// The `2*pi` literal spelled in the DG test sources below.
+const TAU_LIT: f64 = std::f64::consts::TAU;
+
+/// LGL-weighted element averages of a `Dg1d` solver (the dispatch's
+/// back-mapping), element-major.
+fn dg1d_averages(sim: &Dg1d) -> Vec<f64> {
+    let weights = sim.lgl_weights();
+    let weight_sum: f64 = weights.iter().sum();
+    sim.solution()
+        .chunks_exact(sim.nodes_per_element())
+        .map(|nodal| nodal.iter().zip(weights).map(|(u, w)| u * w).sum::<f64>() / weight_sum)
+        .collect()
+}
+
+/// LGL-weighted element averages of a `Dg2d` solver, x-fastest cells.
+fn dg2d_averages(sim: &Dg2d) -> Vec<f64> {
+    let (nx, ny) = sim.dims();
+    let weights = sim.lgl_weights();
+    let weight_sum: f64 = weights.iter().sum();
+    let n = sim.nodes_per_direction();
+    let per_element = sim.nodes_per_element();
+    let mut out = Vec::with_capacity(nx * ny);
+    for element in 0..nx * ny {
+        let nodal = &sim.solution()[element * per_element..(element + 1) * per_element];
+        let mut sum = 0.0;
+        for (row, &wj) in nodal.chunks_exact(n).zip(weights) {
+            for (&u, &wi) in row.iter().zip(weights) {
+                sum += wi * wj * u;
+            }
+        }
+        out.push(sum / (weight_sum * weight_sum));
+    }
+    out
+}
+
+/// Advance a DG reference solver over nominal steps of `nominal` to
+/// `duration`, replicating the dispatch loop (repeated-addition
+/// targets, exact final target, solver stable substeps inside).
+fn dg_run_nominal<F: FnMut(f64)>(duration: f64, nominal: f64, mut advance: F) {
+    let total = (duration / nominal).round() as usize;
+    let mut elapsed = 0.0;
+    for step in 1..=total {
+        let target = if step == total {
+            duration
+        } else {
+            elapsed + nominal
+        };
+        advance(target);
+        elapsed = target;
+    }
+}
+
+/// 2D periodic advection at velocity (1, 1) m/s: both components
+/// nonzero, so the program classifies as `DgAdvection2d` and `run`
+/// agrees with a direct `Dg2d` reference seeded with the same
+/// constant-per-element projection of the declared initial state.
+/// Duration 1 s is one full diagonal period on the unit square, so
+/// the analytic solution is the initial sine product again.
+const DG2D: &str = r#"
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+field v : Vector<m/s> @Edge over Sheet = (1, 1)<m/s>
+field u : Scalar<1> @Cell over Sheet = sin(6.283185307179586 * x[0] / 1<m>) * sin(6.283185307179586 * x[1] / 1<m>)
+law Adv() over Sheet { d/dt(u) + div(v*u) == 0<1/s> }
+solve Test for 1<s> { timestep: fixed(dt: 0.01<s>) }
+"#;
+
+#[test]
+fn dg2d_classifies_and_matches_direct_dg2d_reference() {
+    let n = 24usize;
+    let p = plan(DG2D, n);
+    assert_eq!(
+        p.advection_classification(),
+        &AdvectionClassification::DgAdvection2d {
+            velocity: [1.0, 1.0]
+        }
+    );
+    assert_eq!(p.tensor_classification(), &TensorClassification::None);
+    assert_eq!(p.field_names().collect::<Vec<_>>(), ["u"]);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(s.steps, 100);
+    assert_eq!(s.steps, p.total_steps());
+    // Direct reference: same elements/degree/velocity, same
+    // constant-per-element seeding from the declared initial cell
+    // values (cell centers), same nominal-step targets.
+    let h = 1.0 / n as f64;
+    let base: Vec<f64> = (0..n * n)
+        .map(|cell| {
+            let (i, j) = (cell % n, cell / n);
+            let x = (i as f64 + 0.5) * h;
+            let y = (j as f64 + 0.5) * h;
+            (TAU_LIT * x).sin() * (TAU_LIT * y).sin()
+        })
+        .collect();
+    let mut reference = Dg2d::new(n, n, 2, 1.0, 1.0, [1.0, 1.0], 0.0).unwrap();
+    let per_element = reference.nodes_per_element();
+    let mut calls = 0usize;
+    reference.set_initial(|_, _| {
+        let element = calls / per_element;
+        calls += 1;
+        base[element]
+    });
+    dg_run_nominal(1.0, 0.01, |target| reference.run_until(target));
+    let expected = dg2d_averages(&reference);
+    let max_diff = s.values[0]
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    println!("dg2d equivalence max cell diff = {max_diff:.3e}");
+    assert!(max_diff < 1e-12, "max diff {max_diff}");
+    // Analytic: one diagonal period returns the sine product.
+    let l2 = (s.values[0]
+        .iter()
+        .zip(&base)
+        .map(|(u, exact)| (u - exact).powi(2)))
+    .sum::<f64>()
+        / (n * n) as f64;
+    let l2 = l2.sqrt();
+    println!("dg2d analytic one-period L2 (RMS) = {l2:.3e}");
+    assert!(l2 < 1e-2, "analytic L2 {l2} not below 1e-2");
+}
+
+/// Single-axis (x) velocity on a periodic 2D grid: fibers along x
+/// decouple, so the program classifies as `DgAdvection1d` and each
+/// row matches a direct per-row `Dg1d` reference. The initial
+/// state is y-independent; one period at speed 1 restores it.
+const DG1D_FIBER: &str = r#"
+domain Sheet : Volume2D<m> [box: (0..1, 0..1), boundary: periodic]
+field v : Vector<m/s> @Edge over Sheet = (1, 0)<m/s>
+field u : Scalar<1> @Cell over Sheet = sin(6.283185307179586 * x[0] / 1<m>)
+law Adv() over Sheet { d/dt(u) + div(v*u) == 0<1/s> }
+solve Test for 1<s> { timestep: fixed(dt: 0.01<s>) }
+"#;
+
+#[test]
+fn dg1d_single_axis_velocity_classifies_and_matches_direct_dg1d() {
+    let n = 16usize;
+    let p = plan(DG1D_FIBER, n);
+    assert_eq!(
+        p.advection_classification(),
+        &AdvectionClassification::DgAdvection1d {
+            velocity: 1.0,
+            axis: 0
+        }
+    );
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(s.steps, 100);
+    let h = 1.0 / n as f64;
+    let row: Vec<f64> = (0..n)
+        .map(|i| (TAU_LIT * (i as f64 + 0.5) * h).sin())
+        .collect();
+    let mut max_diff = 0.0_f64;
+    for j in 0..n {
+        let mut reference = Dg1d::new(n, 2, 1.0, 1.0).unwrap();
+        let per_element = reference.nodes_per_element();
+        let mut calls = 0usize;
+        reference.set_initial(|_| {
+            let element = calls / per_element;
+            calls += 1;
+            row[element]
+        });
+        dg_run_nominal(1.0, 0.01, |target| reference.run_until(target));
+        let expected = dg1d_averages(&reference);
+        for (actual, expected) in s.values[0][j * n..(j + 1) * n].iter().zip(&expected) {
+            max_diff = max_diff.max((actual - expected).abs());
+        }
+    }
+    println!("dg1d fiber equivalence max cell diff = {max_diff:.3e}");
+    assert!(max_diff < 1e-12, "max diff {max_diff}");
+    // Analytic: after one period each row is the initial sine again.
+    let l2 = (0..n * n)
+        .map(|cell| (s.values[0][cell] - row[cell % n]).powi(2))
+        .sum::<f64>()
+        / (n * n) as f64;
+    let l2 = l2.sqrt();
+    println!("dg1d fiber analytic one-period L2 (RMS) = {l2:.3e}");
+    assert!(l2 < 1e-2, "analytic L2 {l2} not below 1e-2");
+}
+
+/// Negative single-axis velocity: `Dg1d` requires a nonnegative
+/// speed, so dispatch integrates the reflected fiber. The direct
+/// reference below applies the same reflection; after one period
+/// at speed -1 the sine is restored as well.
+#[test]
+fn dg1d_negative_velocity_matches_reflected_reference() {
+    let n = 16usize;
+    let src = DG1D_FIBER.replace("(1, 0)<m/s>", "(-1, 0)<m/s>");
+    let p = plan(&src, n);
+    assert_eq!(
+        p.advection_classification(),
+        &AdvectionClassification::DgAdvection1d {
+            velocity: -1.0,
+            axis: 0
+        }
+    );
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    let h = 1.0 / n as f64;
+    let row: Vec<f64> = (0..n)
+        .map(|i| (TAU_LIT * (i as f64 + 0.5) * h).sin())
+        .collect();
+    let mut max_diff = 0.0_f64;
+    for j in 0..n {
+        let reversed: Vec<f64> = row.iter().rev().copied().collect();
+        let mut reference = Dg1d::new(n, 2, 1.0, 1.0).unwrap();
+        let per_element = reference.nodes_per_element();
+        let mut calls = 0usize;
+        reference.set_initial(|_| {
+            let element = calls / per_element;
+            calls += 1;
+            reversed[element]
+        });
+        dg_run_nominal(1.0, 0.01, |target| reference.run_until(target));
+        let mut expected = dg1d_averages(&reference);
+        expected.reverse();
+        for (actual, expected) in s.values[0][j * n..(j + 1) * n].iter().zip(&expected) {
+            max_diff = max_diff.max((actual - expected).abs());
+        }
+    }
+    println!("dg1d negative-velocity equivalence max diff = {max_diff:.3e}");
+    assert!(max_diff < 1e-12, "max diff {max_diff}");
+    assert!((s.time - 1.0).abs() < 1e-12, "time {}", s.time);
+}
+
+/// DG dispatch rejects initial overrides (mirroring elasticity),
+/// which is what keeps chunked session drivers on the direct
+/// `run` path for classified programs.
+#[test]
+fn dg_dispatch_rejects_initial_overrides() {
+    let p = plan(DG1D_FIBER, 4);
+    let err = run_with_initial(&p, &[("u".to_owned(), vec![0.0; 16])], None, |_, _, _| {
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.contains("DG-classified"), "{err}");
+}
+
+/// A diffusion term alongside advection (`div(k grad u)`) keeps
+/// the program on the finite-volume path: no DG classification,
+/// and execution still succeeds there.
+#[test]
+fn diffusion_containing_law_is_not_dg_classified() {
+    let src = DG1D_FIBER.replace(
+        "d/dt(u) + div(v*u) == 0<1/s>",
+        "d/dt(u) + div(v*u) == div(0.1<m²/s> * grad(u))",
+    );
+    let p = plan(&src, 8);
+    assert_eq!(p.advection_classification(), &AdvectionClassification::None);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert!(s.values[0].iter().all(|v| v.is_finite()));
+}
+
+/// A coordinate-dependent prescribed velocity is not a constant
+/// coefficient: no DG classification.
+#[test]
+fn nonconstant_velocity_is_not_dg_classified() {
+    let src = DG1D_FIBER.replace(
+        "(1, 0)<m/s>",
+        "(sin(6.283185307179586 * x[0] / 1<m>) * 1<m/s>, 0<m/s>)",
+    );
+    let p = plan(&src, 8);
+    assert_eq!(p.advection_classification(), &AdvectionClassification::None);
+}
+
+/// The remaining disqualifiers, each on an otherwise advection-only
+/// periodic law: a nonzero source, a non-periodic boundary, and a
+/// zero velocity vector all stay unclassified (finite-volume).
+#[test]
+fn source_nonperiodic_and_zero_velocity_are_not_dg_classified() {
+    let with_source = DG1D_FIBER.replace("== 0<1/s>", "== 1<1/s>");
+    assert_eq!(
+        plan(&with_source, 4).advection_classification(),
+        &AdvectionClassification::None
+    );
+    let nonperiodic = DG1D_FIBER.replace(", boundary: periodic]", "]");
+    assert_eq!(
+        plan(&nonperiodic, 4).advection_classification(),
+        &AdvectionClassification::None
+    );
+    let zero_velocity = DG1D_FIBER.replace("(1, 0)<m/s>", "(0, 0)<m/s>");
+    assert_eq!(
+        plan(&zero_velocity, 4).advection_classification(),
+        &AdvectionClassification::None
+    );
 }

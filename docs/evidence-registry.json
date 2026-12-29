@@ -687,6 +687,65 @@
             "crates/physis-equations/src/tensor.rs",
             "crates/physis-cli/tests/classification_cli.rs"
           ]
+        },
+        {
+          "area": "RANS turbulence closures",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-31",
+          "level_scope": "E1 (source-term tests only): Spalart-Allmaras (cb1 0.1355, cb2 0.622, sigma 2/3, cv1 7.1, cw2 0.3, cw3 2, kappa 0.41; fv1 analytic at chi=1, large-chi asymptote to nu_tilde, positive production) and k-omega SST Wilcox-2006/Menter blending (k/omega eddy viscosity when unlimited, inner-at-wall/outer-far blending limits, Bradshaw limiter nu_t <= k/omega, omega source sign flip at predicted equilibrium; wall pinning SA zero nu_tilde, SST k/omega floors, bounded finite stepped fields, eddy_viscosity_field pointwise agreement) (turbulence).",
+          "limitations": "Library source-term/stepping components only, honestly bounded in the module doc: the discir momentum solver takes a scalar kinematic viscosity and does NOT consume eddy_viscosity_field, so no coupled RANS solve exists or is validated here (hence E1, not E2); caller supplies strain/vorticity magnitude, velocity and wall-distance field and couples nu_t into its own viscosity/diffusivity field; SA diffusion neglects cb2 |grad nu_tilde|^2; SST cross-diffusion term (and its arg1 cap) dropped; explicit Euler, caller-chosen stable dt, no substepping.",
+          "next_work": "Coupled momentum solve consuming eddy_viscosity_field, compared against flat_plate_skin_friction_dataset (validation datasets) \u2014 that wiring is what could raise the level.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib turbulence",
+          "tests": [
+            "crates/physis-discir/src/turbulence.rs"
+          ]
+        },
+        {
+          "area": "Implicit Newton-Krylov time integration",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-32",
+          "level_scope": "E2 (bounded): Jacobian-free Newton-Krylov BDF1/BDF2 (matrix-free FD Jacobian-vector products, restarted GMRES, Eisenstat-Walker forcing, backtracking line search) matches a direct dense solve on a linear BDF2 step to 1.865e-14 (3 Newton, 4 Krylov, 14 rhs evals); 50-step reaction-diffusion matches the dense-Jacobian integrators BDF2 reference to 9.592e-14 (max 7 Newton/step, 583 total Krylov, 1239 rhs evals); stiff manufactured cos error 6.292e-5 at dt=0.1 (asserted <1e-3); blow-up ODE fails NonConverged naming Newton/Krylov/rhs counts (implicit).",
+          "limitations": "Fixed-step BDF1/BDF2 over plain Vec<f64> caller RHSs; forward-difference Jacobian-vector products only (fd_step 1e-7), no analytic Jacobians, sparse preconditioner or adaptive stepping; iteration counts are fixture-measured, not complexity guarantees; dense integrators::bdf2_integrate counterpart unchanged.",
+          "next_work": "Preconditioned Krylov for larger/stiffer systems; adaptive step control; analytic-Jacobian hook.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib implicit -- --nocapture",
+          "tests": [
+            "crates/physis-discir/src/implicit.rs"
+          ]
+        },
+        {
+          "area": "DG advection routing in the compiler",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-33",
+          "level_scope": "E2 (bounded): AdvectionClassification routes constant-velocity single-field periodic pure-advection laws to discir DG at degree 2 \u2014 DgAdvection1d per-fiber Dg1d (negative velocity via reflected fiber) matching direct library references bitwise, DgAdvection2d matching direct Dg2d bitwise, LGL-weighted cell averages, nominal-step subdivision; diffusion-containing, source, non-periodic, nonconstant-velocity and zero-velocity laws are not DG-classified; initial-state overrides rejected for DG programs (classification).",
+          "limitations": "Fiber caveat: the language has no 1D domain (Volume2D/Volume3D only), so DgAdvection1d arises from single-axis velocity on 2D/3D periodic grids (one fiber per transverse line, a true 1D grid would be one fiber); 3D grids with two/three nonzero velocity components are not classified and stay on the finite-volume path (Dg3d solver remains library-only, never compiler-selected); degree fixed at 2, pure advection only (no diffusion/limiters/shocks); initial overrides rejected so Session/chunked drivers keep the direct run path authoritative for DG programs (Session probe stays direct).",
+          "next_work": "3D DG classification; limiters/shock capturing in compiler-selected DG; degree selection.",
+          "owner": "A - Programming language and mathematical compiler",
+          "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "tests": [
+            "crates/physis-equations/tests/classification.rs",
+            "crates/physis-equations/src/compile.rs",
+            "crates/physis-equations/src/runtime.rs"
+          ]
+        },
+        {
+          "area": "Published correlation datasets",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/validation.md",
+          "id": "EQ-34",
+          "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA0012 linear-range lift (Abbott & Von Doenhoff) as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
+          "limitations": "Correlation-level honesty: three datasets are values from published correlation equations fitted to experiments (not digitized raw measurements, no precision beyond the stated correlation band) and sphere drag is an approximate decade-resolution digitization (drag-crisis location roughness/turbulence-dependent); uncertainties are generous stated bands, not fitted standard deviations; NO solver-vs-dataset comparison is wired and NO E4 is claimed (worker claimed none; integrator upgrades none). Upgrade requires a committed solver prediction vs a provenance-documented dataset with pre-stated criteria (e.g. coupled flat-plate solve vs flat_plate_skin_friction_dataset).",
+          "next_work": "Solver-vs-dataset comparisons per regime (flat-plate Cf first via RANS coupling); raw measurement datasets with uncertainty budgets/campaigns for any future E4.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-validation --lib experiments_data",
+          "tests": [
+            "crates/physis-validation/src/experiments_data.rs",
+            "crates/physis-validation/src/experiment.rs"
+          ]
         }
       ],
       "revision": "d48b05e",
@@ -888,6 +947,99 @@
           "reproduce": "cargo test --locked -p physis-runtime --test session_loop",
           "tests": [
             "crates/physis-runtime/tests/session_loop.rs"
+          ]
+        },
+        {
+          "area": "Regression dashboard and NAFEMS-style targets",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/dashboard.md",
+          "id": "EX-14",
+          "level_scope": "E1 (process): scripts/bench-dashboard.py regenerates docs/dashboard.md from committed benchmarks.json baselines and the evidence registry (18 metrics, registry counts; twice-run diff empty, dated 2314 test-count default kept unless recounted via --tests); NAFEMS-style targets in crates/physis-sim/tests/nafems.rs check cantilever beam end deflection, column buckling mode, truss bridge load-path statics, constrained-bar thermal stress and pendulum small-oscillation frequency against analytic values within 2-3% (frame element exact for the beam case). Process evidence only; the dashboard does not re-measure (xtask bench --check does).",
+          "limitations": "Dashboard records committed baselines only (no CI runs the gates per user decision; local gates plus dashboard are the regression story, see roadmap Phase 0). Test-count line stays the dated 2314 default unless recounted. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
+          "next_work": "Run local gates plus dashboard in CI when a workflow-scoped token allows; extend NAFEMS-style fixtures only with analytic targets stated up front.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "python3 scripts/bench-dashboard.py && cargo test --locked -p physis-sim --test nafems",
+          "tests": [
+            "scripts/bench-dashboard.py",
+            "docs/benchmarks.json",
+            "crates/physis-sim/tests/nafems.rs"
+          ]
+        },
+        {
+          "area": "Process and MPI distributed transport",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/distributed.md",
+          "id": "EX-15",
+          "level_scope": "E2 (bounded): process transport (OS pipes to physis-distributed-worker, formatted {:.17e}) reproduces the serial 1D periodic diffusion stencil bitwise at ranks 1/2/4; MPI transport behind the mpi feature (hand-written OpenMPI FFI, MPI_Sendrecv) under a real mpirun -n 3 run (10 steps over 30 cells, 3 ranks) reproduces an independently coded serial loop bitwise plus recompute cross-check; distinct send/recv tags and odd/even ordering are the documented deadlock fix; measured weak-scaling efficiencies 0.26-0.62 on localhost pipes (process/mpi_halo tests).",
+          "limitations": "Localhost measurements only: pipe transport is spawned processes, not MPI semantics (no MPI_Comm/tags/collectives, fixed worker stencil); MPI transport requires the mpi feature and system OpenMPI (default build BackendUnavailable naming the feature), single-init single-threaded lifecycle, re-init after finalize rejected; worker binary location is fragile outside Cargo layouts (PHYSI_DIST_WORKER override); mpi_halo parent test skips gracefully without mpirun; no multi-node, multi-GPU, distributed sparse matrix or cluster checkpoint claim; weak efficiencies are overhead-dominated small-size measurements, not a Phase 8 metric-table claim.",
+          "next_work": "Multi-node cluster transport and measurement; multi-GPU adapter; distributed sparse matrices/checkpoints.",
+          "owner": "F - CPU, GPU and distributed computing",
+          "reproduce": "cargo test --locked -p physis-distributed && cargo test --locked --features mpi -p physis-distributed --test mpi_halo",
+          "tests": [
+            "crates/physis-distributed/src/process.rs",
+            "crates/physis-distributed/src/bin/physis-distributed-worker.rs",
+            "crates/physis-distributed/src/mpi.rs",
+            "crates/physis-distributed/tests/mpi_halo.rs"
+          ]
+        },
+        {
+          "area": "NetCDF classic datasets",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/visualization.md",
+          "id": "EX-16",
+          "level_scope": "E1 (format-level): pure-std NetCDF Classic CDF-1 writer/reader (NC_DOUBLE fixed dimensions, numrecs 0, no attributes, trailing-singleton trimming x_dim_<size> naming) round-trips two tested fields exactly; reader rejects CDF-2/5, unlimited dimensions, non-NC_DOUBLE and >3-dimension variables; netcdf_available() is true in every build; ncdump -h header cross-check runs when ncdump is present and skips honestly when absent (python parser verified on the landing machine) (formats).",
+          "limitations": "CDF-1 documented subset only: no CDF-2/CDF-5, record/unlimited dimensions, attributes, or non-double types; format round-trip makes no physics claim; external ncdump cross-check is opportunistic (skipped when absent), so byte-level compatibility beyond the tested header check rests on the format-spec subset implemented.",
+          "next_work": "Record/attribute subsets only if a consumer needs them; keep header cross-check opportunistic-honest.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-io --lib netcdf",
+          "tests": [
+            "crates/physis-io/src/formats.rs"
+          ]
+        },
+        {
+          "area": "Linked HDF5 writing",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/visualization.md",
+          "id": "EX-17",
+          "level_scope": "E1 (format-level): under --features hdf5, hand-written FFI to the system HDF5 C library writes temperature (4x3) and pressure (2x2x2) datasets; HDF5 magic bytes asserted; h5dump -H sees both datasets when h5dump is present (verified on the landing machine); without the feature write_hdf5 returns UnsupportedBackend naming the feature and creates no file; hdf5_available() reports the linked build (formats, hdf5_link).",
+          "limitations": "Writer only (no HDF5 reader); requires an installable system HDF5 library found via HDF5_DIR else /opt/homebrew/lib and the hdf5 feature (default build stays std-only and errors honestly); entry points declared from installed headers with no golden-file version policy yet; format-level E1 strengthened by the opportunistic h5dump check, no physics claim.",
+          "next_work": "HDF5 reader; committed golden reference file with library-version policy (formats module policy items 2/4).",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked --features hdf5 -p physis-io --lib hdf5",
+          "tests": [
+            "crates/physis-io/src/hdf5_link.rs",
+            "crates/physis-io/src/formats.rs",
+            "crates/physis-io/build.rs"
+          ]
+        },
+        {
+          "area": "Parametric sweep and optimisation",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/validation.md",
+          "id": "EX-18",
+          "level_scope": "E1 (process): physis sweep rewrites plain-literal initial values per listed value and prints observable means (oscillator fixture strictly increasing, observable selection, unknown param/observable exit 2); physis optimize runs FD-gradient BFGS over 1-3 rewritten params with --objective, minimize mode default, bounds clamp plus 1e6 quadratic penalty and clamped reporting, missing-initial exit 2, two-param --initial support, documented 30-iteration cap (study_commands).",
+          "limitations": "Compiled equation programs and plain numeric literal initials only (compound expressions rejected, exit 2); CPU in-process re-runs only; BFGS finite-difference gradients, 1-3 params, 30-iteration cap as documented in study.rs; bounds are penalty/clamp handling, not a constrained-optimisation guarantee; process-level evidence, no solution-quality claim beyond the tested fixture improvement.",
+          "next_work": "AD gradients for optimize; wider parameter sources beyond plain-literal initials; study support for other lowerings.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+          "tests": [
+            "crates/physis-cli/src/study.rs",
+            "crates/physis-cli/tests/study_commands.rs"
+          ]
+        },
+        {
+          "area": "Studio field viewer",
+          "evidence_level": "E1",
+          "formulation_doc": "docs/studio.md",
+          "id": "EX-19",
+          "level_scope": "E1 (process): studio.py serves POST /viz/field (first-z-slice stats plus heatmap PNG data URL), POST /viz/field-streamlines (RK4 over supplied u/v npy fields, straight on uniform grid) and POST /viz/raymarch (centre brighter than corner on the fixture), with guard rejections for bad payloads/shapes/domains (test_studio). The studio raymarcher is a Python implementation mirroring physis-io viz conventions under a 64^3 pure-Python guard, not a Rust call.",
+          "limitations": "Server-required: the offline file:// page says so and fakes no field view; npy subset and shape conventions mirror physis-io (x-fastest, first-z-slice for 3D heatmaps); raymarch limited to 64 cells/dimension and 1-256 steps in pure Python; scene-schema raymarching remains skipped (no density field in collision scenes); process-level endpoint evidence, not rendering-quality or performance claims.",
+          "next_work": "General GUI viewer polish; density-carrying scenes for in-scene raymarching.",
+          "owner": "H - Python, APIs and scientific data",
+          "reproduce": "python3 -m unittest test_studio",
+          "tests": [
+            "examples/simulation/studio.py",
+            "examples/simulation/test_studio.py"
           ]
         }
       ],
@@ -1304,6 +1456,49 @@
           "reproduce": "cargo test --locked -p physis-mesh --lib delaunay",
           "tests": [
             "crates/physis-mesh/src/delaunay.rs"
+          ]
+        },
+        {
+          "area": "Reacting flow",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/domains.md",
+          "id": "PM-28",
+          "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps; propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829, band-asserted); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow).",
+          "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is ratio-to-estimate (0.829), not validation against measured flame data; coupling lives in physis-sim, not a discir flow solver.",
+          "next_work": "Advective/flow-coupled reacting transport; detailed kinetics and temperature-dependent transport; measured flame-speed datasets.",
+          "owner": "E - Domain-specific physics",
+          "reproduce": "cargo test --locked -p physis-sim --lib reacting_flow -- --nocapture",
+          "tests": [
+            "crates/physis-sim/src/reacting_flow.rs"
+          ]
+        },
+        {
+          "area": "3D Delaunay and prism boundary layers",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/mesh.md",
+          "id": "PM-29",
+          "level_scope": "E2 (bounded): Delaunay3D Bowyer-Watson (supertetrahedron factor 20, circumsphere (1-1e-12) containment, degenerate-tet rule) \u2014 single-tet volume exact, cube corners and cube-plus-face/body-centres fill unit volume, random point sets use every point with empty-sphere asserted, collinear/coplanar/duplicate rejections; prism extrusion along area-weighted vertex normals with geometric growth \u2014 single-triangle exact volume, equal-thickness uniform growth, winding-following direction, cube-layer volume 0.190144 vs naive area*thickness 0.300 and corrected ideal 0.173205 with the vertex-normal deviation documented and asserted (delaunay3d, prism).",
+          "limitations": "Convex-hull tetrahedralization only: no prescribed-boundary recovery, constrained Delaunay edge/face recovery, Steiner insertion, sizing fields or quality optimisation; O(n^2) cavity scan targets modest point sets; cospherical tie-breaking is deterministic but arbitrary among valid Delaunay choices. Prism layers follow winding-direction vertex normals (inward-wound input extrudes inward), triangular surface input only, no target-surface projection/smoothing; cube-corner averaging causes the documented 0.190 vs 0.300 naive deviation. The 7-round Rivara adaptation loop (912 elems L2 0.0284 < coarse 0.0342 < uniform 1296, fem_adaptation) is documented tester-level composition over remesh primitives, not part of this entry level_scope.",
+          "next_work": "Boundary recovery/constrained Delaunay; target-surface projection for prism layers; sizing/quality optimisation.",
+          "owner": "C - Geometry, mesh generation and materials",
+          "reproduce": "cargo test --locked -p physis-mesh --lib delaunay3d && cargo test --locked -p physis-mesh --lib prism",
+          "tests": [
+            "crates/physis-mesh/src/delaunay3d.rs",
+            "crates/physis-mesh/src/prism.rs"
+          ]
+        },
+        {
+          "area": "STEP planar brep meshing",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/mesh.md",
+          "id": "PM-30",
+          "level_scope": "E2 (bounded): read_step_brep_mesh/read_step_brep_mesh_detailed triangulate ADVANCED_FACE entities on PLANE surfaces with a single usable outer bound (ear-clipping concave loops, CARTESIAN_POINT node deduplication, sense-directed normals); a cube of six planar faces meshes to 8 nodes/12 triangles with signed volume 1.0 to <1e-9 and zero skipped faces; single square, flipped-sense, hole-face skip (counted, empty mesh) and circle-surface skip (counted and named in unsupported_surfaces) asserted (io).",
+          "limitations": "Honest subset, no CAD kernel: PLANE single-bound faces only; faces with holes, curved/other surfaces, misaligned or degenerate loops are skipped-and-counted (skipped_faces; unsupported_surfaces lists sorted unique surface types for curved skips only); no trimming-curve evaluation, holes, curved-surface triangulation, placements beyond the subset, or units guarantee; physis mesh CLI still reports STEP points/bbox (meshing is library API); read_step_brep_mesh errors EmptyMesh when every face is skipped.",
+          "next_work": "Hole support; curved-surface triangulation; CAD kernel decision (ADR 0016); Gmsh binary 4.1 remains rejected (mesh import scope).",
+          "owner": "C - Geometry, mesh generation and materials",
+          "reproduce": "cargo test --locked -p physis-mesh --lib io",
+          "tests": [
+            "crates/physis-mesh/src/io.rs"
           ]
         }
       ],

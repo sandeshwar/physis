@@ -1,4 +1,4 @@
-# Meshes: types, import, quality, repair, SDF meshing, refinement, cut cells, remeshing and Delaunay generation
+# Meshes: types, import, quality, repair, SDF meshing, refinement, cut cells, remeshing, Delaunay generation (2D/3D), prism boundary layers and STEP planar meshing
 
 The `physis-mesh` crate is the shared mesh vocabulary for Physis: plain
 node/element index buffers, quality diagnostics, a small repair pass,
@@ -51,7 +51,7 @@ box of the nodes, or `None` for an empty buffer.
 | Wavefront OBJ | `io::read_obj` | `TriMesh` (surface) | `v` vertices and `f` faces only; face tokens may be plain or slash forms (`v`, `v/vt`, `v/vt/vn`, `v//vn`) and only the vertex part is used; polygons are fan-triangulated; indices are 1-based with negative relative indices understood; every other line (comments, `vt`, `vn`, groups, materials) is ignored. Extra vertex components (e.g. a homogeneous `w`) are ignored. |
 | STL | `io::read_stl` | `TriMesh` (surface) | ASCII and binary forms are auto-detected (binary: 80-byte header, little-endian `u32` triangle count at offset 80, 50 bytes per triangle; a size-matching binary file wins even if the header starts with `solid`). Vertices are welded by exact coordinate bits in both forms, so shared corners become shared nodes. Surface only — no volume is inferred. |
 | Gmsh 2.2 and 4.1 ASCII | `io::read_gmsh`, `io::read_gmsh41`, routed by `io::read_gmsh_any` | `TetMesh` (volume) | **Type-4 tetrahedra only.** 2.2 keeps type-4 elements and ignores type 15 (point); the 4.1 reader takes the entity-blocked Nodes/Elements sections, ASCII only (file type 0) — binary 4.1 (file type 1) is `UnsupportedFormat`. Any other version, a missing `$MeshFormat` section, or any non-4/15 element type is `UnsupportedFormat`. Arbitrary node ids are remapped to 0-based positions in listed order and every element reference is validated. |
-| STEP (ISO 10303-21 text) | `io::read_step_points` (all points); `io::read_step_brep_points` (brep walker) | `Vec<Point>`; `StepBrepPoints` | **Point collection only, not a STEP geometry kernel.** `read_step_points` reads every `CARTESIAN_POINT` coordinate triple in file order. `read_step_brep_points` walks MANIFOLD_SOLID_BREP entities and collects the `CARTESIAN_POINT`s reachable from them, listing entity types outside its known walker set. Neither evaluates surfaces, curves, placements or units, and no mesh is generated from STEP entities. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
+| STEP (ISO 10303-21 text) | `io::read_step_points` (all points); `io::read_step_brep_points` (brep walker) | `Vec<Point>`; `StepBrepPoints` | **Point collection only, not a STEP geometry kernel.** `read_step_points` reads every `CARTESIAN_POINT` coordinate triple in file order. `read_step_brep_points` walks MANIFOLD_SOLID_BREP entities and collects the `CARTESIAN_POINT`s reachable from them, listing entity types outside its known walker set. Neither evaluates surfaces, curves, placements or units; planar-face meshing of `PLANE` `ADVANCED_FACE` entities is a separate library API (`read_step_brep_mesh*`, below), while curved faces/holes are skipped-and-counted. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
 
 Crucially, OBJ and STL readers produce *surfaces*. Turning a surface
 into a volume mesh (closing it, tetrahedralising its interior) is not
@@ -290,6 +290,118 @@ Evidence: **empty-circle property verified on 200 random points** (exhaustive ch
 
 Honest limits: **unconstrained boundary** — `delaunay_2d` triangulates the convex hull; no prescribed-boundary recovery/Steiner insertion/sizing/quality optimisation (the `with_boundary` variant takes an explicit loop only). 2D only, O(n^2) scan. Bounded E2 (PM-27).
 
+## Delaunay tetrahedralization (3D Bowyer-Watson)
+
+Module: [`delaunay3d.rs`](../crates/physis-mesh/src/delaunay3d.rs)  
+API: `delaunay_3d(points) -> Result<TetMesh, Delaunay3dError>`; nodes   
+are exactly the input points in input order, every tetrahedron is       
+oriented to positive signed volume, and the tetrahedra tile the         
+convex hull of the input points.
+
+Formulation: **Bowyer-Watson** with a regular supertetrahedron           
+(circumradius 20x the bounding-box diagonal, centred on the bounding     
+box) inserted first. Each point replaces every tetrahedron whose         
+circumsphere strictly contains it (plain O(n^2) cavity scan) by joining  
+the point to each cavity boundary face; supertetrahedron-touching        
+tetrahedra are discarded at the end. Circumcentres come from the 3x3     
+linear system equating squared distances to the four vertices; points   
+within a relative `1e-12` of the squared radius count as *on* the        
+sphere (either triangulation of a cospherical set is valid Delaunay; the 
+convention only fixes a deterministic choice). Tetrahedra at most         
+`1e-12` relative volume (shared crate rule) are never emitted — this      
+matters for points exactly on an edge or face. Validation rejects fewer  
+than four points, non-finite coordinates, duplicates (distance           
+`<= 1e-14` relative to the bbox diagonal), collinear sets and coplanar   
+sets (relative `1e-12` thresholds).
+
+Evidence: single-tet volume exact; cube corners fill the unit-cube       
+volume; cube corners plus face/body centres fill it likewise; random     
+point sets use every input point and satisfy the empty-sphere property   
+(asserted); circumcentre of a right tet matches the known value;         
+coplanar/collinear/duplicate/non-finite rejections asserted. Bounded E2   
+(PM-29, shared with prism layers below). Limits: unconstrained convex-    
+hull tetrahedralization only — no boundary recovery, Steiner insertion,  
+sizing fields or quality optimisation; O(n^2) scan targets modest point  
+sets, not very large inputs.
+
+## Boundary-layer prism extrusion
+
+Module: [`prism.rs`](../crates/physis-mesh/src/prism.rs)  
+API: `extrude_prism_layers(mesh, layers, first_height, growth) ->        
+Result<PrismMesh, PrismError>` returning nodes plus one sextuple per      
+prism (bottom triangle offsets 0,1,2 then matching top triangle          
+3,4,5). Every surface vertex is offset along its **area-weighted vertex  
+normal** once per level (the output holds one copy of every surface node 
+per level, `layers + 1` copies); layer thicknesses grow geometrically     
+(`first_height * growth^(i-1)`; level `k` sits at cumulative offset      
+`first_height * (growth^k - 1) / (growth - 1)`, or `k * first_height`     
+for growth 1). Extrusion follows the winding direction: the intended     
+input is a closed, consistently outward-oriented surface; an inward-     
+oriented surface extrudes inward (orientation is the caller's            
+responsibility).
+
+**Vertex-normal volume deviation (documented).** Because normals are     
+averaged at each vertex, the prisms do not reproduce `surface area x     
+thickness` exactly on strongly faceted surfaces. Measured on the test    
+cube surface: layer volume **0.190144** vs the naive ideal               
+`area * thickness = 0.300` (relative deviation 0.366) and vs the          
+**corrected ideal 0.173205** (relative deviation 0.098) — the test        
+asserts closeness to the corrected value, and the deviation is the       
+documented consequence of vertex-normal averaging at corners, not a     
+meshing error to hide. A single triangle extrudes to its exact prism      
+volume; uniform growth gives equal layer thicknesses; reversed winding   
+reverses the extrusion (measured volume 0.15 on the fixture). Bounded    
+E2 (PM-29). Limits: triangular surface input only; no target-surface     
+projection, smoothing or quality optimisation; nodes in no triangle      
+have zero normals and coincide at every level.
+
+## Adaptive loop: Rivara marking rounds with a manufactured FEM solve
+
+Test: [`fem_adaptation.rs`](../crates/physis-equations/tests/fem_adaptation.rs)  
+composes the crate's `remesh::adapt_tets` / `edge_length_error_indicator` 
+primitives into a marking loop: 7 rounds of marking the top quartile of   
+tetrahedra by edge-length indicator and bisecting by Rivara longest-edge 
+(conforming propagation inside `adapt_tets`), with a manufactured-       
+solution P1 Poisson solve on the adapted mesh after the rounds.           
+Measured: coarse mesh 162 elements with L2 error `3.416e-2`; adapted      
+mesh **912 elements with L2 `2.844e-2`** — strictly below the coarse      
+error while using fewer elements than the uniform refinement (**1296**   
+elements). The loop is a test-level composition over the library         
+primitives (plus `adapt_by_indicator` threshold marking in `remesh`);    
+it is not a general error-estimator-driven adaptivity package — there is  
+no coarsening, moving-boundary remesh or grading — and it carries no     
+separate registry level beyond the remeshing evidence in PM-13.
+
+## STEP planar-face meshing (honest subset, no CAD kernel)
+
+Module: [`io.rs`](../crates/physis-mesh/src/io.rs)  
+API: `read_step_brep_mesh_detailed(text) -> Result<StepMeshResult,        
+MeshError>` with `StepMeshResult { mesh, skipped_faces,                  
+unsupported_surfaces }`, and `read_step_brep_mesh` returning the          
+`TriMesh` (erroring `EmptyMesh` when every face was skipped).
+
+Scope: only `ADVANCED_FACE` entities on `PLANE` surfaces with a single    
+usable outer bound are triangulated (ear-clipping handles concave planar  
+loops; shared `CARTESIAN_POINT` coordinates deduplicate to one node;      
+face sense flips normals as recorded). **Skip accounting:** every other    
+face is skipped and counted in `skipped_faces` — faces with holes         
+(more than one bound) are skipped, never meshed wrong; curved and other   
+non-planar surface faces are skipped and their surface entity type names  
+are recorded sorted-unique in `unsupported_surfaces` (hole/misalignment/  
+resolution skips are counted in `skipped_faces` only). This is brep      
+**subset** meshing over the existing entity walker, not STEP geometry      
+evaluation: no trimming curves, holes, curved-surface triangulation or    
+units beyond the planar subset, and no CAD kernel is implied. The        
+`physis mesh` CLI still reports STEP point sets (points + bounding box);  
+planar meshing is a library API.
+
+Evidence: a cube built from six planar `ADVANCED_FACE`/`PLANE` faces      
+meshes to 8 nodes / 12 triangles with **signed volume 1.0 to `< 1e-9`**    
+and zero skipped faces; single planar square, concave ear-clipped face,   
+flipped-sense normals, hole-face skip (counted, empty mesh) and          
+circle-surface skip (counted and named) are asserted. Bounded E2         
+(PM-30).
+
 ## CLI: `physis mesh <file>`
 
 The CLI dispatches on the file extension (`.obj`, `.stl`, `.msh`,
@@ -374,13 +486,14 @@ Per the Phase 4 acceptance criterion — geometry checks identify
 unsupported inputs and document what remains the mesher's
 responsibility — the crate explicitly does **not** provide:
 
-- **General unstructured or hybrid mesh generation beyond 2D Delaunay.** The 2D Bowyer-Watson generator above triangulates the convex hull of a planar point set (unconstrained boundary); there is still no Frontal mesher, no boundary recovery, no sizing fields, no 3D Delaunay, and no volume meshing. You otherwise supply conforming tets/tris/hexes, or an SDF to extract a surface from; refinement only subdivides what already exists.
-- **Full STEP/CAD interchange.** STEP handling stops at point
-  collection: every `CARTESIAN_POINT`, plus the subset reachable from
-  `MANIFOLD_SOLID_BREP` entities via the brep walker (see ADR 0016 on
-  the deferred CAD-kernel decision). No brep faces, solids, trimming
-  curves or units are evaluated, and no mesh is generated from STEP
-  entities.
+- **General unstructured or hybrid mesh generation beyond the landed generators.** The 2D Bowyer-Watson generator triangulates the convex hull of a planar point set and the 3D Bowyer-Watson generator tetrahedralizes the convex hull of a 3D point set (both unconstrained boundary), and prism extrusion grows boundary layers from a triangular surface. There is still no Frontal mesher, no boundary recovery, no sizing fields, no constrained Delaunay and no general volume meshing of imported surfaces. You otherwise supply conforming tets/tris/hexes, or an SDF to extract a surface from; refinement only subdivides what already exists.
+- **Full STEP/CAD interchange.** STEP handling covers point
+  collection (every `CARTESIAN_POINT`, plus the subset reachable from
+  `MANIFOLD_SOLID_BREP` entities via the brep walker), brep-point
+  collection, and the planar-face meshing subset above (see ADR 0016
+  on the deferred CAD-kernel decision). No general brep evaluation:
+  curved faces, holes and trimming curves are skipped-and-counted,
+  and no CAD kernel exists.
 - **Volume meshing of imported surfaces.** OBJ/STL import yields a
   surface; closing and tetrahedralising it is the caller's job (or the
   separate single-shell star-shaped fan in `physis solid`, with its own
@@ -403,15 +516,20 @@ responsibility — the crate explicitly does **not** provide:
   downstream work, not provided here.
 - **Dynamic remeshing beyond Rivara-on-tets.** Uniform refinement is
   static, and `adapt_tets` adds marking-driven longest-edge bisection
-  of tetrahedral meshes (above). There is no moving/deforming boundary
-  remesh, coarsening, grading, or error-estimator-driven adaptation,
-  and hex/surface meshes are not adaptively remeshed.
+  of tetrahedral meshes (above), with a test-level 7-round marking
+  loop against a manufactured FEM solve; `adapt_by_indicator` marks by
+  an edge-length indicator threshold. There is no moving/deforming
+  boundary remesh, coarsening, grading or general estimator-driven
+  adaptivity package, and hex/surface meshes are not adaptively
+  remeshed.
 
 ## Reproduce
 
 ```sh
 cargo test --locked -p physis-mesh
 cargo test --locked -p physis-mesh --lib delaunay
+cargo test --locked -p physis-mesh --lib
+cargo test --locked -p physis-equations --test fem_adaptation -- --nocapture
 cargo test --locked -p physis-cli --test mesh_materials_cli
 cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj
 ```

@@ -411,6 +411,49 @@
       "limitations": "Unconstrained boundary (convex hull only; no prescribed-segment recovery, Steiner insertion, sizing or quality optimisation beyond tested jittered bound), 2D only (no 3D Delaunay), O(n^2) scan; rejects <3 points, non-finite, duplicates, collinear sets.",
       "owner": "C - Geometry, mesh generation and materials",
       "next_work": "Boundary recovery/constraints, sizing/quality optimisation, 3D Delaunay; CAD kernel decision."
+    },
+    {
+      "id": "PM-28",
+      "area": "Reacting flow",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps; propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829, band-asserted); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow).",
+      "formulation_doc": "docs/domains.md",
+      "tests": [
+        "crates/physis-sim/src/reacting_flow.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-sim --lib reacting_flow -- --nocapture",
+      "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is ratio-to-estimate (0.829), not validation against measured flame data; coupling lives in physis-sim, not a discir flow solver.",
+      "owner": "E - Domain-specific physics",
+      "next_work": "Advective/flow-coupled reacting transport; detailed kinetics and temperature-dependent transport; measured flame-speed datasets."
+    },
+    {
+      "id": "PM-29",
+      "area": "3D Delaunay and prism boundary layers",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): Delaunay3D Bowyer-Watson (supertetrahedron factor 20, circumsphere (1-1e-12) containment, degenerate-tet rule) \u2014 single-tet volume exact, cube corners and cube-plus-face/body-centres fill unit volume, random point sets use every point with empty-sphere asserted, collinear/coplanar/duplicate rejections; prism extrusion along area-weighted vertex normals with geometric growth \u2014 single-triangle exact volume, equal-thickness uniform growth, winding-following direction, cube-layer volume 0.190144 vs naive area*thickness 0.300 and corrected ideal 0.173205 with the vertex-normal deviation documented and asserted (delaunay3d, prism).",
+      "formulation_doc": "docs/mesh.md",
+      "tests": [
+        "crates/physis-mesh/src/delaunay3d.rs",
+        "crates/physis-mesh/src/prism.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-mesh --lib delaunay3d && cargo test --locked -p physis-mesh --lib prism",
+      "limitations": "Convex-hull tetrahedralization only: no prescribed-boundary recovery, constrained Delaunay edge/face recovery, Steiner insertion, sizing fields or quality optimisation; O(n^2) cavity scan targets modest point sets; cospherical tie-breaking is deterministic but arbitrary among valid Delaunay choices. Prism layers follow winding-direction vertex normals (inward-wound input extrudes inward), triangular surface input only, no target-surface projection/smoothing; cube-corner averaging causes the documented 0.190 vs 0.300 naive deviation. The 7-round Rivara adaptation loop (912 elems L2 0.0284 < coarse 0.0342 < uniform 1296, fem_adaptation) is documented tester-level composition over remesh primitives, not part of this entry level_scope.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Boundary recovery/constrained Delaunay; target-surface projection for prism layers; sizing/quality optimisation."
+    },
+    {
+      "id": "PM-30",
+      "area": "STEP planar brep meshing",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): read_step_brep_mesh/read_step_brep_mesh_detailed triangulate ADVANCED_FACE entities on PLANE surfaces with a single usable outer bound (ear-clipping concave loops, CARTESIAN_POINT node deduplication, sense-directed normals); a cube of six planar faces meshes to 8 nodes/12 triangles with signed volume 1.0 to <1e-9 and zero skipped faces; single square, flipped-sense, hole-face skip (counted, empty mesh) and circle-surface skip (counted and named in unsupported_surfaces) asserted (io).",
+      "formulation_doc": "docs/mesh.md",
+      "tests": [
+        "crates/physis-mesh/src/io.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-mesh --lib io",
+      "limitations": "Honest subset, no CAD kernel: PLANE single-bound faces only; faces with holes, curved/other surfaces, misaligned or degenerate loops are skipped-and-counted (skipped_faces; unsupported_surfaces lists sorted unique surface types for curved skips only); no trimming-curve evaluation, holes, curved-surface triangulation, placements beyond the subset, or units guarantee; physis mesh CLI still reports STEP points/bbox (meshing is library API); read_step_brep_mesh errors EmptyMesh when every face is skipped.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Hole support; curved-surface triangulation; CAD kernel decision (ADR 0016); Gmsh binary 4.1 remains rejected (mesh import scope)."
     }
   ]
 }

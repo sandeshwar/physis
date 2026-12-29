@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from threading import Thread
@@ -13,6 +14,7 @@ import unittest
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import zlib
 
 import studio
 
@@ -48,6 +50,86 @@ def write_png(path, color):
         Path(path).write_bytes(png)
     else:
         Image.new("RGB", (64, 48), color).save(path)
+
+
+def write_npy_for_test(shape, values, descr="<f8", version=(1, 0)):
+    """Write a minimal .npy payload (test-only counterpart of the parser)."""
+    shape = tuple(shape)
+    values = list(values)
+    count = 1
+    for dim in shape:
+        count *= dim
+    if len(values) != count:
+        raise AssertionError(f"shape {shape} needs {count} values, got {len(values)}")
+    if descr not in ("<f8", "<f4"):
+        raise AssertionError(f"unsupported test descr {descr!r}")
+    code = "d" if descr.endswith("f8") else "f"
+    major, minor = version
+    preamble_len = 10 if major == 1 else 12
+    header = "{'descr': %r, 'fortran_order': False, 'shape': %r, }" % (descr, shape)
+    header_len = len(header) + 1
+    while (preamble_len + header_len) % 16:
+        header_len += 1
+    header = header + " " * (header_len - len(header) - 1) + "\n"
+    prefix = bytes([0x93]) + b"NUMPY" + bytes([major, minor])
+    if major == 1:
+        prefix += struct.pack("<H", header_len)
+    else:
+        prefix += struct.pack("<I", header_len)
+    payload = struct.pack("<" + code * len(values), *values) if values else b""
+    return prefix + header.encode("utf-8") + payload
+
+
+def npy_b64(shape, values, **kwargs):
+    return base64.b64encode(write_npy_for_test(shape, values, **kwargs)).decode("ascii")
+
+
+def decode_png_pixels(png):
+    """Minimal PNG decoder for studio.encode_png output (filter 0 rows)."""
+    if not png.startswith(bytes([0x89]) + b"PNG\r\n\x1a\n"):
+        raise AssertionError("not a PNG image")
+    pos = 8
+    idat = bytearray()
+    width = height = color_type = None
+    while pos + 8 <= len(png):
+        length = struct.unpack_from(">I", png, pos)[0]
+        kind = png[pos + 4:pos + 8]
+        data = png[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type, _c, _f, _i = struct.unpack(">IIBBBBB", data)
+            if bit_depth != 8:
+                raise AssertionError(f"unsupported PNG bit depth {bit_depth}")
+        elif kind == b"IDAT":
+            idat.extend(data)
+        elif kind == b"IEND":
+            break
+    channels = {0: 1, 2: 3, 6: 4}[color_type]
+    raw = zlib.decompress(bytes(idat))
+    stride = width * channels
+    rows = []
+    offset = 0
+    for _y in range(height):
+        if raw[offset] != 0:
+            raise AssertionError(f"unsupported PNG filter {raw[offset]}")
+        rows.append(raw[offset + 1:offset + 1 + stride])
+        offset += 1 + stride
+    return width, height, color_type, rows
+
+
+def png_pixel(rows, channels, x, y):
+    start = x * channels
+    return tuple(rows[y][start:start + channels])
+
+
+def sphere_density(n=8, radius=2.0):
+    values = []
+    centre = (n - 1) / 2
+    for k in range(n):
+        for j in range(n):
+            for i in range(n):
+                values.append(1.0 if (i - centre) ** 2 + (j - centre) ** 2 + (k - centre) ** 2 <= radius ** 2 else 0.0)
+    return values
 
 
 class Commands(unittest.TestCase):
@@ -446,6 +528,224 @@ class StreamlineEndpoints(unittest.TestCase):
             failed.exception.close()
 
 
+class NpyParser(unittest.TestCase):
+    def test_roundtrip_f8_shapes_and_versions(self):
+        cases = [
+            ((), [3.5]),
+            ((5,), [-1.5, 0.0, 2.5, 3.25, -0.75]),
+            ((2, 3), [0.0, 1.0, -2.5, 3.75, 4.0, -5.25]),
+            ((2, 3, 4), [float(i) - 12 for i in range(24)]),
+        ]
+        for shape, values in cases:
+            with self.subTest(shape=shape):
+                parsed_shape, parsed = studio.parse_npy_bytes(write_npy_for_test(shape, values))
+                self.assertEqual(parsed_shape, tuple(shape))
+                self.assertEqual(parsed, values)
+        for version in ((1, 0), (2, 0), (3, 0)):
+            with self.subTest(version=version):
+                parsed_shape, parsed = studio.parse_npy_bytes(
+                    write_npy_for_test((2, 2), [1.0, -2.0, 3.5, 4.25], version=version))
+                self.assertEqual(parsed_shape, (2, 2))
+                self.assertEqual(parsed, [1.0, -2.0, 3.5, 4.25])
+
+    def test_roundtrip_f4(self):
+        parsed_shape, parsed = studio.parse_npy_bytes(
+            write_npy_for_test((2, 2), [1.5, -2.25, 0.0, 100.0], descr='<f4'))
+        self.assertEqual(parsed_shape, (2, 2))
+        self.assertEqual(parsed, [1.5, -2.25, 0.0, 100.0])
+
+    def test_rejects_bad_inputs(self):
+        good = write_npy_for_test((2, 2), [1.0, 2.0, 3.0, 4.0])
+        bad_version = bytearray(good)
+        bad_version[6] = 9
+        bad_inputs = [
+            b'NOPE' + good[4:],
+            good[:-1],
+            good + b'\x00',
+            good.replace(b'False', b'True ', 1),
+            good.replace(b'<f8', b'<i8', 1),
+            bytes(bad_version),
+            b'',
+            b'\x93NUMPY\x01',
+        ]
+        for payload in bad_inputs:
+            with self.subTest(payload=payload[:12]), self.assertRaises(ValueError):
+                studio.parse_npy_bytes(payload)
+        for payload in ('text', None, 123, [1, 2]):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                studio.parse_npy_bytes(payload)
+
+
+class FieldEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.server = studio.HTTPServer(('127.0.0.1', 0), studio.Studio)
+        self.server.origin = f"http://127.0.0.1:{self.server.server_port}"
+        self.server.binary = BINARY
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def request(self, path, payload, origin=None, content_type='application/json'):
+        if origin is None:
+            origin = self.server.origin
+        return Request(self.server.origin + path, json.dumps(payload).encode(),
+                       {'Content-Type': content_type, 'Origin': origin})
+
+    def post_json(self, path, payload, **kwargs):
+        with urlopen(self.request(path, payload, **kwargs), timeout=10) as response:
+            return json.loads(response.read())
+
+    def png_bytes(self, reply):
+        self.assertTrue(reply['image'].startswith('data:image/png;base64,'))
+        return base64.b64decode(reply['image'].split(',', 1)[1])
+
+    def test_field_endpoint_first_z_slice_stats_and_png(self):
+        # Shape (nx, ny, nz) = (4, 3, 2): first z slice is 0..11, the
+        # second slice is ~1000, so slice pixels stay near blue (t ~ 0).
+        values = list(range(12)) + [1000 + i for i in range(12)]
+        reply = self.post_json('/viz/field', {
+            'npy_b64': npy_b64((4, 3, 2), values), 'field': 'density'})
+        self.assertEqual(reply['shape'], [4, 3, 2])
+        self.assertEqual(reply['min'], 0.0)
+        self.assertEqual(reply['max'], 1011.0)
+        self.assertEqual(reply['stats']['min'], 0.0)
+        self.assertEqual(reply['stats']['max'], 1011.0)
+        self.assertEqual(reply['field'], 'density')
+        png = self.png_bytes(reply)
+        self.assertEqual(png[:8], bytes([0x89]) + b"PNG\r\n\x1a\n")
+        width, height, color_type, rows = decode_png_pixels(png)
+        self.assertEqual((width, height, color_type), (4, 3, 2))
+        # Top PNG row is j=2 (value 8, t ~ 0.008): nearly pure blue.
+        top = png_pixel(rows, 3, 0, 0)
+        self.assertGreater(top[2], 200)
+        self.assertLess(top[0], 10)
+        # Bottom-left is j=0, i=0 (value 0, t=0): pure blue.
+        self.assertEqual(png_pixel(rows, 3, 0, 2), (0, 0, 255))
+        # Signed 2D field: exact stats and a mid-ramp bottom-right pixel.
+        reply = self.post_json('/viz/field', {
+            'npy_b64': npy_b64((3, 2), [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0])})
+        self.assertEqual((reply['min'], reply['max']), (-1.0, 4.0))
+        width, height, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual((width, height), (3, 2))
+        # Bottom-right is value 1 at t=(1-(-1))/5=0.4: (102, 0, 153).
+        self.assertEqual(png_pixel(rows, 3, 2, 1), (102, 0, 153))
+
+    def test_field_streamlines_uniform_grid_are_straight(self):
+        u = npy_b64((6, 5), [2.0] * 30)
+        v = npy_b64((6, 5), [1.0] * 30)
+        reply = self.post_json('/viz/field-streamlines', {
+            'u_b64': u, 'v_b64': v, 'seeds': [[0.5, 0.5], [1, 4], [99, 0]],
+            'dt': 0.25, 'steps': 4})
+        self.assertEqual(reply['shape'], [6, 5])
+        self.assertEqual(reply['domain'], [0, 6, 0, 5])
+        lines = reply['lines']
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[2], [])  # seed outside [0, nx] x [0, ny]
+        for seed, line in zip([[0.5, 0.5], [1, 4]], lines[:2]):
+            self.assertEqual(len(line), 5)
+            for k, point in enumerate(line):
+                self.assertAlmostEqual(point[0], seed[0] + k * 0.25 * 2.0, places=9)
+                self.assertAlmostEqual(point[1], seed[1] + k * 0.25 * 1.0, places=9)
+        # Missing seeds generates a 5x5 grid server-side.
+        reply = self.post_json('/viz/field-streamlines', {'u_b64': u, 'v_b64': v})
+        self.assertEqual(len(reply['lines']), 25)
+        # The same grid through the generalised compute_streamlines().
+        lines = studio.compute_streamlines(
+            None, [[0.5, 0.5]], dt=0.25, steps=2,
+            velocity_grid=([2.0] * 30, [1.0] * 30, 6, 5))
+        self.assertEqual(len(lines[0]), 3)
+        self.assertAlmostEqual(lines[0][-1][0], 1.5, places=9)
+        self.assertAlmostEqual(lines[0][-1][1], 1.0, places=9)
+        # A sampler with an explicit scene keeps the [-10, 10]^2 domain;
+        # without a scene the sampler domain is the unit square.
+        scene = velocity_scene([[0, 0, 1, 0.2, 1, 1, 0, 0]])
+        line = studio.compute_streamlines(
+            scene, [[0, 0.5]], dt=0.1, steps=2,
+            velocity_sampler=lambda x, y: (1, 0))[0]
+        self.assertAlmostEqual(line[-1][0], 0.2, places=9)
+        line = studio.compute_streamlines(
+            None, [[0, 0.5]], dt=0.1, steps=20,
+            velocity_sampler=lambda x, y: (1, 0))[0]
+        self.assertLess(len(line), 21)
+        self.assertTrue(all(0 <= p[0] <= 1 and 0 <= p[1] <= 1 for p in line))
+        with self.assertRaises(ValueError):
+            studio.compute_streamlines(None, [[0, 0]], velocity_grid=([1.0] * 4, [1.0] * 4, 2, 2), velocity_sampler=lambda x, y: (0, 0))
+        with self.assertRaises(ValueError):
+            studio.compute_streamlines(None, [[0, 0]], velocity_sampler='east')
+        with self.assertRaises(ValueError):
+            studio.compute_field_streamlines((6, 5), [2.0] * 30, (5, 6), [1.0] * 30, [[0.5, 0.5]])
+
+    def test_raymarch_endpoint_centre_brighter_than_corner(self):
+        # Density 4 inside the sphere: optical depth along the centre ray
+        # is ~1.4 (the same sphere at density 1 gives centre ~0.30, still
+        # well above the corner), so the centre pixel is unambiguously lit.
+        density = npy_b64((8, 8, 8), [4.0 * value for value in sphere_density(8)])
+        reply = self.post_json('/viz/raymarch', {
+            'density_b64': density, 'shape': [8, 8, 8],
+            'azimuth_deg': 0, 'elevation_deg': 0})
+        self.assertEqual(reply['shape'], [8, 8, 8])
+        stats = reply['stats']
+        self.assertGreater(stats['center'], 0.5)
+        self.assertGreater(stats['center'], stats['corner'])
+        self.assertLess(stats['corner'], 0.1)
+        self.assertEqual(reply['center'], stats['center'])
+        png = self.png_bytes(reply)
+        self.assertEqual(png[:8], bytes([0x89]) + b"PNG\r\n\x1a\n")
+        width, height, color_type, rows = decode_png_pixels(png)
+        self.assertEqual((width, height, color_type), (8, 8, 0))
+        centre_byte = png_pixel(rows, 1, 4, 4)[0]
+        corner_byte = png_pixel(rows, 1, 0, 0)[0]
+        self.assertGreater(centre_byte, corner_byte)
+        self.assertAlmostEqual(centre_byte / 255, stats['center'], places=2)
+        self.assertAlmostEqual(corner_byte / 255, stats['corner'], places=2)
+        # Perf guard and shape agreement, direct and over HTTP.
+        big = npy_b64((65, 2, 2), [0.0] * 260)
+        with self.assertRaises(ValueError) as raised:
+            studio.apply_viz_raymarch({'density_b64': big, 'shape': [65, 2, 2]})
+        self.assertIn('64^3', str(raised.exception))
+        with self.assertRaises(HTTPError) as failed:
+            urlopen(self.request('/viz/raymarch', {
+                'density_b64': big, 'shape': [65, 2, 2]}), timeout=5)
+        self.assertEqual(failed.exception.code, 400)
+        failed.exception.close()
+        with self.assertRaises(ValueError):
+            studio.apply_viz_raymarch({
+                'density_b64': density, 'shape': [4, 4, 4]})
+
+    def test_field_endpoint_guards(self):
+        payloads = {
+            '/viz/field': {'npy_b64': npy_b64((2, 2), [0.0, 1.0, 2.0, 3.0])},
+            '/viz/field-streamlines': {
+                'u_b64': npy_b64((2, 2), [1.0] * 4),
+                'v_b64': npy_b64((2, 2), [0.0] * 4), 'seeds': [[0.5, 0.5]]},
+            '/viz/raymarch': {
+                'density_b64': npy_b64((2, 2, 2), [0.0] * 8), 'shape': [2, 2, 2]},
+        }
+        for path, payload in payloads.items():
+            with self.subTest(path=path), self.assertRaises(HTTPError) as denied:
+                urlopen(self.request(path, payload, origin='https://example.org'), timeout=3)
+            self.assertEqual(denied.exception.code, 403)
+            denied.exception.close()
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(self.request('/viz/field', payloads['/viz/field'],
+                                 content_type='text/plain'), timeout=3)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        for path, payload in (('/viz/field', {}),
+                              ('/viz/field', {'npy_b64': 'not base64!'}),
+                              ('/viz/field-streamlines', {'u_b64': payloads['/viz/field']['npy_b64']}),
+                              ('/viz/raymarch', {}),
+                              ('/viz/raymarch', {'density_b64': payloads['/viz/raymarch']['density_b64'], 'shape': [3, 3, 3]})):
+            with self.subTest(path=path, payload=payload), self.assertRaises(HTTPError) as failed:
+                urlopen(self.request(path, payload), timeout=3)
+            self.assertEqual(failed.exception.code, 400)
+            failed.exception.close()
+
+
 class StudioHtmlViz(unittest.TestCase):
     def test_viz_controls_present_and_script_parses(self):
         # Probe/streamline drawing is JS-only, so no Python behaviour test is
@@ -454,7 +754,12 @@ class StudioHtmlViz(unittest.TestCase):
         html = (studio.HERE / "studio.html").read_text(encoding="utf8")
         for marker in ('id="streamlines"', 'id="probe"', 'id="probe-readout"',
                        "/viz/streamlines", "Probe · no body within 1.0 m",
-                       "distance from click", " m/s", " kg", "highlightedId"):
+                       "distance from click", " m/s", " kg", "highlightedId",
+                       'id="field-file"', 'id="field-v-file"', 'id="field-streamlines"',
+                       'id="field-raymarch"', 'id="field-az"', 'id="field-el"',
+                       'id="field-img"', 'id="field-lines"', 'id="field-status"',
+                       "/viz/field", "/viz/field-streamlines", "/viz/raymarch",
+                       "Field viewing needs the local studio.py server"):
             self.assertIn(marker, html)
         scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
         self.assertEqual(len(scripts), 1)

@@ -38,6 +38,7 @@
 
 pub mod convergence;
 pub mod experiment;
+pub mod experiments_data;
 pub mod sensitivity;
 pub mod uq;
 
