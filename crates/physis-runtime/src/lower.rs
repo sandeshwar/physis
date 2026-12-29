@@ -747,7 +747,8 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
             .next()
             .or_else(|| match program.tensor_classification() {
                 physis_equations::TensorClassification::IsotropicElasticity2d { .. }
-                | physis_equations::TensorClassification::ThermoElastic2d { .. } => {
+                | physis_equations::TensorClassification::ThermoElastic2d { .. }
+                | physis_equations::TensorClassification::AnisotropicElasticity2d { .. } => {
                     physis_equations::elasticity_dispatch(&program)
                         .map(|dispatch| dispatch.displacement)
                 }

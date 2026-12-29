@@ -15,7 +15,8 @@ use physis_syntax::{
 };
 
 use crate::{
-    DiffusionScheme, ElasticitySpec, Error, Field, Grid, Program, Scalar, TensorClassification,
+    DiffusionScheme, ElasticitySpec, Error, Field, Grid, Program, Scalar, SpatialAlgebraic,
+    SpatialSpec, TensorClassification,
     expr::Context,
     normalize::{derivative_targets, normalize},
 };
@@ -253,6 +254,39 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         })
         .collect::<Result<_, _>>()?;
     let dae_pointwise_names = dae.pointwise_names.clone();
+    // Lower the Helmholtz remainder `expr` in (I - a*L_h) z = expr to a
+    // Scalar so the runtime can evaluate it per cell at every stage. The
+    // field keeps its state slot (unlike eliminated fields).
+    let (dae_spatial, dae_spatial_spec) = match &dae.spatial {
+        None => (None, None),
+        Some(sp) => {
+            let actx = Context::new(items, grid.dim, &names, Some(laws[sp.law_idx]));
+            let wrap =
+                |e: Error| Error::new(e.span, format!("{}: {}", laws[sp.law_idx].name, e.message));
+            let expr = actx.scalar(&sp.expr).map_err(wrap)?;
+            let index = names.iter().position(|x| x == &sp.field).ok_or_else(|| {
+                Error::new(
+                    span,
+                    format!("spatial algebraic field '{}' has no state slot", sp.field),
+                )
+            })?;
+            (
+                Some(SpatialAlgebraic {
+                    field: sp.field.clone(),
+                    lap_coeff: sp.lap_coeff,
+                    dim: grid.dim,
+                    shape: grid.shape,
+                    spacing: grid.spacing,
+                    periodic: grid.periodic,
+                }),
+                Some(SpatialSpec {
+                    index,
+                    lap_coeff: sp.lap_coeff,
+                    expr,
+                }),
+            )
+        }
+    };
 
     for (law_idx, law) in laws.into_iter().enumerate() {
         if !matches!(&law.over, Some(DomainSet::Name(name)) if name == &domain.name) {
@@ -334,6 +368,8 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         dae_pointwise: dae_pointwise_names,
         dae_residuals,
         dae_pointwise_indices,
+        dae_spatial,
+        dae_spatial_spec,
         tensor_classification: TensorClassification::None,
         elasticity: None,
         duration: positive(&solve.horizon, "s", None)?,
@@ -390,6 +426,18 @@ struct DaePlan {
     /// Pointwise algebraic law statements (lhs, rhs expanded, with any
     /// eliminated fields already substituted), in law order.
     pointwise: Vec<PointwiseAlg>,
+    /// Spatially-coupled Helmholtz algebraic law, if the single
+    /// remaining statement matches the canonical form documented on
+    /// [`SpatialAlgebraic`]. Mutually exclusive with `pointwise`.
+    spatial: Option<SpatialAlg>,
+}
+
+#[derive(Debug, Clone)]
+struct SpatialAlg {
+    law_idx: usize,
+    field: String,
+    lap_coeff: f64,
+    expr: Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -472,6 +520,7 @@ fn dae_plan(
                 .collect(),
             pointwise_names: Vec::new(),
             pointwise: Vec::new(),
+            spatial: None,
         }
     };
     let candidates: HashSet<String> = scalar_names
@@ -561,6 +610,30 @@ fn dae_plan(
     let mut pointwise_names: Vec<String> = Vec::new();
     let mut pointwise: Vec<PointwiseAlg> = Vec::new();
     let mut pointwise_stmts: HashSet<(usize, usize)> = HashSet::new();
+    // Spatially-coupled Helmholtz law: exactly one remaining statement
+    // whose `lhs - rhs` additive decomposition is a constant multiple
+    // of `z - a*div(grad(z)) - expr` (see `parse_spatial` and
+    // `SpatialAlgebraic`). Single-field only this slice; anything else
+    // falls through to the pointwise check / library error below.
+    let mut spatial: Option<SpatialAlg> = None;
+    let mut spatial_stmts: HashSet<(usize, usize)> = HashSet::new();
+    if remaining.len() == 1
+        && let Some((field, lap_coeff, expr)) = parse_spatial(
+            &remaining[0].lhs,
+            &remaining[0].rhs,
+            &candidates,
+            &eliminated_set,
+        )
+    {
+        spatial_stmts.insert((remaining[0].law_idx, remaining[0].stmt_idx));
+        spatial = Some(SpatialAlg {
+            law_idx: remaining[0].law_idx,
+            field,
+            lap_coeff,
+            expr,
+        });
+        remaining.clear();
+    }
     if !remaining.is_empty() {
         // Pointwise nonlinear algebraic laws: every remaining statement
         // mentions at least one pending algebraic field, contains no
@@ -592,7 +665,7 @@ fn dae_plan(
             return Err(Error::new(
                 a.span,
                 format!(
-                    "law '{}': algebraic law is not explicitly solvable by the compiler: expected an explicit form such as `z == <expr>` or `0 == z - <expr>` for a single algebraic field `z` with no time derivative in any law; use the physis_equations::dae::solve_semi_explicit library API for general semi-explicit DAE systems",
+                    "law '{}': algebraic law is not explicitly solvable by the compiler: expected an explicit form such as `z == <expr>` or `0 == z - <expr>` for a single algebraic field `z` with no time derivative in any law, or a Helmholtz form `z == <expr> + a * div(grad(z))` with a single field and constant `a`; use the physis_equations::dae::solve_semi_explicit library API for general semi-explicit DAE systems",
                     a.law_name
                 ),
             ));
@@ -621,7 +694,7 @@ fn dae_plan(
         for (si, info) in row.iter().enumerate() {
             if eliminated_stmts.contains(&(li, si)) {
                 prepared[li][si] = PreparedStmt::Eliminated;
-            } else if pointwise_stmts.contains(&(li, si)) {
+            } else if pointwise_stmts.contains(&(li, si)) || spatial_stmts.contains(&(li, si)) {
                 prepared[li][si] = PreparedStmt::Algebraic;
             } else if info.has_deriv
                 && let Some((el, er)) = &info.expanded
@@ -635,6 +708,7 @@ fn dae_plan(
         prepared,
         pointwise_names,
         pointwise,
+        spatial,
     })
 }
 
@@ -724,6 +798,273 @@ fn explicit_algebraic(
         }
     }
     None
+}
+
+/// Constant numeric factor of an expanded expression in SI (bare numbers
+/// are read as already in SI), through negation and constant products or
+/// quotients. Material parameters reach here already expanded to their
+/// numeric bindings, so a constant parameter is accepted on the same terms.
+fn const_factor(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => const_factor(expr).map(|v| -v),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => const_factor(expr),
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => Some(const_factor(lhs)? * const_factor(rhs)?).filter(|v| v.is_finite()),
+        ExprKind::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => {
+            let divisor = const_factor(rhs)?;
+            (divisor != 0.0)
+                .then(|| const_factor(lhs).map(|v| v / divisor))
+                .flatten()
+        }
+        ExprKind::Number(_) | ExprKind::Quantity { .. } => const_si(e).filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+/// The field inside a Laplacian application: div(grad(z)), or the
+/// laplacian(z) / lap(z) call spellings.
+fn laplacian_field(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Divergence(inner) => match &inner.kind {
+            ExprKind::Grad(field) => ident_name(field).map(str::to_owned),
+            _ => None,
+        },
+        ExprKind::Call { callee, args }
+            if matches!(ident_name(callee), Some("laplacian" | "lap")) && args.len() == 1 =>
+        {
+            match &args[0] {
+                Argument::Positional(arg) => ident_name(arg).map(str::to_owned),
+                Argument::Named { .. } => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// (constant factor, field) for a scaled Laplacian leaf such as
+/// a * div(grad(z)), div(grad(z)) / a or -div(grad(z)).
+fn scaled_laplacian(e: &Expr) -> Option<(f64, String)> {
+    match &e.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => scaled_laplacian(expr).map(|(c, z)| (-c, z)),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => scaled_laplacian(expr),
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => match (const_factor(lhs), laplacian_field(rhs)) {
+            (Some(c), Some(z)) => Some((c, z)),
+            _ => match (const_factor(rhs), laplacian_field(lhs)) {
+                (Some(c), Some(z)) => Some((c, z)),
+                _ => None,
+            },
+        },
+        ExprKind::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => {
+            let c = const_factor(rhs)?;
+            let z = laplacian_field(lhs)?;
+            (c != 0.0).then_some((1.0 / c, z))
+        }
+        _ => laplacian_field(e).map(|z| (1.0, z)),
+    }
+}
+
+/// (constant factor, field) for a scaled bare-field leaf: z, 2 * z, z / 2.
+fn scaled_field(e: &Expr) -> Option<(f64, String)> {
+    match &e.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => scaled_field(expr).map(|(c, z)| (-c, z)),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => scaled_field(expr),
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => match (const_factor(lhs), ident_name(rhs)) {
+            (Some(c), Some(z)) => Some((c, z.to_owned())),
+            _ => match (const_factor(rhs), ident_name(lhs)) {
+                (Some(c), Some(z)) => Some((c, z.to_owned())),
+                _ => None,
+            },
+        },
+        ExprKind::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => {
+            let c = const_factor(rhs)?;
+            let z = ident_name(lhs)?;
+            (c != 0.0).then_some((1.0 / c, z.to_owned()))
+        }
+        _ => ident_name(e).map(|z| (1.0, z.to_owned())),
+    }
+}
+
+/// Flatten an additive spine into signed leaves (+ keeps the sign,
+/// -/negation flip it for the right operand).
+fn collect_signed(e: &Expr, sign: f64, out: &mut Vec<(f64, Expr)>) {
+    match &e.kind {
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => {
+            collect_signed(lhs, sign, out);
+            collect_signed(rhs, sign, out);
+        }
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            collect_signed(lhs, sign, out);
+            collect_signed(rhs, -sign, out);
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => collect_signed(expr, -sign, out),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => collect_signed(expr, sign, out),
+        _ => out.push((sign, e.clone())),
+    }
+}
+
+/// Parse a Helmholtz algebraic law. On the lhs - rhs additive
+/// decomposition, every leaf must be a constant multiple of the single
+/// algebraic field z, a constant multiple of its Laplacian, or a
+/// remainder term mentioning no pending algebraic field and no spatial
+/// operator. Returns (z, a, expr) with a != 0 in the canonical residual
+/// z - a*div(grad(z)) - expr == 0 (the lhs - rhs tree is divided by its
+/// z coefficient, so a nonzero constant coefficient on z and either
+/// overall sign are accepted). A zero Laplacian coefficient is the
+/// pointwise case and returns None here.
+fn parse_spatial(
+    lhs: &Expr,
+    rhs: &Expr,
+    candidates: &HashSet<String>,
+    eliminated: &HashSet<String>,
+) -> Option<(String, f64, Expr)> {
+    let pending: HashSet<&str> = candidates
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !eliminated.contains(*n))
+        .collect();
+    let mut leaves: Vec<(f64, Expr)> = Vec::new();
+    collect_signed(lhs, 1.0, &mut leaves);
+    collect_signed(rhs, -1.0, &mut leaves);
+    let mut field: Option<String> = None;
+    let mut coeff_z = 0.0_f64;
+    let mut coeff_lap = 0.0_f64;
+    let mut expr_terms: Vec<(f64, Expr)> = Vec::new();
+    for (sign, leaf) in leaves {
+        // Only a pending algebraic field can be the Helmholtz unknown;
+        // a bare differential/prescribed field (or its Laplacian) is a
+        // remainder term, handled by the `None` arm below.
+        let classified = scaled_laplacian(&leaf)
+            .filter(|(_, z)| pending.contains(z.as_str()))
+            .map(|(factor, z)| (factor, z, true))
+            .or_else(|| {
+                scaled_field(&leaf)
+                    .filter(|(_, z)| pending.contains(z.as_str()))
+                    .map(|(factor, z)| (factor, z, false))
+            });
+        match classified {
+            Some((factor, z, is_lap)) => {
+                if !pending.contains(z.as_str()) {
+                    return None;
+                }
+                match &field {
+                    None => field = Some(z),
+                    Some(existing) if *existing == z => {}
+                    Some(_) => return None,
+                }
+                if is_lap {
+                    coeff_lap += sign * factor;
+                } else {
+                    coeff_z += sign * factor;
+                }
+            }
+            None => {
+                let ids = idents_of(&leaf);
+                if ids.iter().any(|n| pending.contains(n.as_str())) || contains_spatial(&leaf) {
+                    return None;
+                }
+                expr_terms.push((sign, leaf));
+            }
+        }
+    }
+    let field = field?;
+    if coeff_z == 0.0 || coeff_lap == 0.0 {
+        return None;
+    }
+    let a = -coeff_lap / coeff_z;
+    if !a.is_finite() || a == 0.0 {
+        return None;
+    }
+    let span = lhs.span;
+    let mut sum: Option<Expr> = None;
+    for (sign, leaf) in expr_terms {
+        let term = if sign < 0.0 {
+            negated(&leaf, leaf.span)
+        } else {
+            leaf
+        };
+        sum = Some(match sum {
+            None => term,
+            Some(acc) => Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(acc),
+                    rhs: Box::new(term),
+                },
+                span,
+            ),
+        });
+    }
+    let sum = sum.unwrap_or_else(|| Expr::new(ExprKind::Number("0".to_owned()), span));
+    let expr = if coeff_z == 1.0 {
+        negated(&sum, span)
+    } else if coeff_z == -1.0 {
+        sum
+    } else {
+        Expr::new(
+            ExprKind::Binary {
+                op: BinOp::Div,
+                lhs: Box::new(negated(&sum, span)),
+                rhs: Box::new(Expr::new(ExprKind::Number(coeff_z.to_string()), span)),
+            },
+            span,
+        )
+    };
+    Some((field, a, expr))
 }
 
 fn negated(e: &Expr, span: Span) -> Expr {
@@ -1205,6 +1546,12 @@ fn thermo_temperature_in(
 /// accepted pattern documented on [`TensorClassification`]: the same flat
 /// material binding provides `alpha` / `thermal_expansion` (1/K), and a
 /// temperature scalar field is mentioned in a stress statement.
+/// Anisotropic dispatch instead requires numeric Voigt coefficients
+/// `c11` / `c22` / `c12` / `c66` (Pa, with `c16` / `c26` optional) in a
+/// flat material binding, no Lame parameters, and a positive definite
+/// stiffness matrix; supplying both stiffness specifications, an
+/// indefinite matrix, or `alpha` with the `c..` coefficients on an
+/// otherwise dispatchable pattern is a compile error at the material.
 /// One `Field` entry is stored per declared field (vector and tensor
 /// fields are single entries; `run` fills them with flattened values).
 fn compile_tensor(
@@ -1221,6 +1568,11 @@ fn compile_tensor(
         .find(|f| f.ty.name == "Vector" && f.name == "u")
         .or_else(|| declarations.iter().find(|f| f.ty.name == "Vector"));
     let mut params: Option<(f64, f64, f64, Option<f64>, f64)> = None;
+    // (packed [C11, C22, C12, C66, C16, C26], rho, alpha) from the first
+    // flat material binding with all required Voigt coefficients.
+    let mut aniso_params: Option<([f64; 6], f64, Option<f64>)> = None;
+    let mut aniso_span: Option<Span> = None;
+    let mut ambiguous_span: Option<Span> = None;
     for item in items {
         let Item::Material(m) = item else { continue };
         let entry_si = |names: &[&str], target: &str, m: &physis_syntax::ast::Material| {
@@ -1233,17 +1585,37 @@ fn compile_tensor(
         };
         let lambda = entry_si(&["lambda"], "Pa", m);
         let mu = entry_si(&["lame_mu", "shear_modulus", "mu"], "Pa", m);
-        if let (Some(l), Some(mu)) = (lambda, mu) {
-            let rho = entry_si(&["rho", "rho0"], "kg/m³", m).unwrap_or(1.0);
-            let alpha = entry_si(&["alpha", "thermal_expansion"], "1/K", m);
-            let t_ref = entry_si(
-                &["t_ref", "reference_temperature", "temp_ref", "T_ref"],
-                "K",
-                m,
-            )
-            .unwrap_or(0.0);
-            params = Some((l, mu, rho, alpha, t_ref));
-            break;
+        let rho = entry_si(&["rho", "rho0"], "kg/m³", m).unwrap_or(1.0);
+        let alpha = entry_si(&["alpha", "thermal_expansion"], "1/K", m);
+        let t_ref = entry_si(
+            &["t_ref", "reference_temperature", "temp_ref", "T_ref"],
+            "K",
+            m,
+        )
+        .unwrap_or(0.0);
+        let c11 = entry_si(&["c11"], "Pa", m);
+        let c22 = entry_si(&["c22"], "Pa", m);
+        let c12 = entry_si(&["c12"], "Pa", m);
+        let c66 = entry_si(&["c66"], "Pa", m);
+        let c16 = entry_si(&["c16"], "Pa", m);
+        let c26 = entry_si(&["c26"], "Pa", m);
+        let iso_present = lambda.is_some() && mu.is_some();
+        let stiffness_present = [c11, c22, c12, c66, c16, c26].iter().any(Option::is_some);
+        if iso_present && stiffness_present && ambiguous_span.is_none() {
+            ambiguous_span = Some(m.span);
+        }
+        if iso_present && params.is_none() {
+            params = Some((lambda.unwrap(), mu.unwrap(), rho, alpha, t_ref));
+        }
+        if let (Some(c11), Some(c22), Some(c12), Some(c66)) = (c11, c22, c12, c66)
+            && aniso_params.is_none()
+        {
+            aniso_params = Some((
+                [c11, c22, c12, c66, c16.unwrap_or(0.0), c26.unwrap_or(0.0)],
+                rho,
+                alpha,
+            ));
+            aniso_span = Some(m.span);
         }
     }
     let vectors: HashSet<String> = declarations
@@ -1263,11 +1635,37 @@ fn compile_tensor(
         laws.iter()
             .any(|law| law.body.iter().any(|s| stmt_idents(s).contains(&sd.name)))
     });
-    let eligible = grid.dim == 2
-        && disp_decl.is_some()
-        && stress_decl.is_some()
-        && momentum
-        && stress_in_laws
+    let pattern =
+        grid.dim == 2 && disp_decl.is_some() && stress_decl.is_some() && momentum && stress_in_laws;
+    if pattern {
+        if let Some(span) = ambiguous_span {
+            return Err(Error::new(
+                span,
+                "ambiguous stiffness specification: material provides both Lame parameters (lambda/lame_mu) and anisotropic Voigt stiffness coefficients (c11/c22/c12/c66); specify exactly one stiffness specification",
+            ));
+        }
+        if let Some((_, _, alpha)) = aniso_params
+            && alpha.is_some()
+        {
+            return Err(Error::new(
+                aniso_span.expect("anisotropic material span"),
+                "anisotropic thermoelasticity is not dispatched: material provides a thermal expansion coefficient (alpha) together with anisotropic Voigt stiffness coefficients (c11/c22/c12/c66); use the isotropic thermoelastic pattern (lambda/lame_mu plus alpha) or remove alpha",
+            ));
+        }
+        if let Some((packed, _, _)) = aniso_params
+            && let Err(err) = crate::tensor::validate_stiffness_matrix(
+                &crate::tensor::voigt_stiffness_matrix(&packed),
+            )
+        {
+            return Err(Error::new(
+                aniso_span.expect("anisotropic material span"),
+                format!(
+                    "invalid anisotropic stiffness specification: {err}; the Voigt stiffness matrix [C11, C22, C12, C66, C16, C26] must be positive definite"
+                ),
+            ));
+        }
+    }
+    let eligible_iso = pattern
         && params.is_some_and(|(l, mu, rho, alpha, t_ref)| {
             l.is_finite()
                 && mu.is_finite()
@@ -1277,6 +1675,17 @@ fn compile_tensor(
                 && alpha.is_none_or(|a| a.is_finite())
                 && t_ref.is_finite()
         });
+    let eligible_aniso = pattern
+        && aniso_params.is_some_and(|(packed, rho, _)| {
+            rho.is_finite()
+                && rho > 0.0
+                && packed.iter().all(|v| v.is_finite())
+                && crate::tensor::validate_stiffness_matrix(&crate::tensor::voigt_stiffness_matrix(
+                    &packed,
+                ))
+                .is_ok()
+        });
+    let eligible = eligible_iso || eligible_aniso;
     // Thermoelastic acceptance (see `TensorClassification`): a temperature
     // scalar mentioned in a stress statement, plus a finite alpha binding
     // in the same flat material binding that supplied lambda/mu.
@@ -1290,7 +1699,7 @@ fn compile_tensor(
     let thermal_alpha = params
         .and_then(|p| p.3)
         .filter(|a| a.is_finite() && temp_name.is_some());
-    let thermo = eligible && thermal_alpha.is_some();
+    let thermo = eligible_iso && thermal_alpha.is_some();
     let (alpha, t_ref) = if thermo {
         (
             thermal_alpha.expect("thermoelastic alpha"),
@@ -1349,7 +1758,11 @@ fn compile_tensor(
             initial,
         });
     }
-    let classification = if eligible {
+    let classification = if eligible_aniso {
+        TensorClassification::AnisotropicElasticity2d {
+            c: aniso_params.expect("eligible anisotropic parameters").0,
+        }
+    } else if eligible {
         let (l, mu, ..) = params.expect("eligible parameters");
         if thermo {
             TensorClassification::ThermoElastic2d {
@@ -1368,7 +1781,18 @@ fn compile_tensor(
         TensorClassification::TensorLaw { fields: info.lets }
     };
     let elasticity = if eligible {
-        let (l, mu, rho, ..) = params.expect("eligible parameters");
+        let (l, mu, rho, stiffness) = if eligible_aniso {
+            let (packed, rho, _) = aniso_params.expect("eligible anisotropic parameters");
+            (
+                packed[2],
+                packed[3],
+                rho,
+                Some(crate::tensor::voigt_stiffness_matrix(&packed)),
+            )
+        } else {
+            let (l, mu, rho, ..) = params.expect("eligible parameters");
+            (l, mu, rho, None)
+        };
         let pos = |name: &str| {
             fields
                 .iter()
@@ -1397,6 +1821,7 @@ fn compile_tensor(
             alpha,
             t_ref,
             temperature,
+            stiffness,
         })
     } else {
         None
@@ -1410,6 +1835,8 @@ fn compile_tensor(
         dae_pointwise: Vec::new(),
         dae_residuals: Vec::new(),
         dae_pointwise_indices: Vec::new(),
+        dae_spatial: None,
+        dae_spatial_spec: None,
         tensor_classification: classification,
         elasticity,
         duration: positive(&solve.horizon, "s", None)?,

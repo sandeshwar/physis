@@ -102,12 +102,22 @@ executable on PATH and fail honestly when it is missing (a
 [visualisation](visualization.md#video-export-mp4-via-ffmpeg) for the
 library pipeline.
 
-Evidence: `test_studio` (17 tests, `python3 -m unittest test_studio`
+Evidence: `test_studio` (tests incl. streamlines endpoint, `python3 -m unittest test_studio`
 in `examples/simulation`) covers copy-on-write add/remove/move/velocity,
 id non-reuse after delete, save/load round-trip, the live edit and
 export-video endpoints, and the missing-ffmpeg error. Process-level
 E1 (EX-11 for editing, EX-12 for video): functional round-trips only,
 no claim about collision physics.
+
+## Streamlines, probe and highlight (depth round 3)
+
+**Streamlines (endpoint + canvas toggle).** `compute_streamlines(scene, seeds, dt, steps)` in `studio.py` advects seed points through a toy velocity field built from the bodies (classical RK4, mirroring `physis_io::viz::streamlines`) and is exposed at `POST /viz/streamlines` (`apply_viz_streamlines`). The page **Streamlines** checkbox fetches polylines from that endpoint (token/epoch guarded against stale replies) and overlays them on the canvas; unchecking clears them. Offline there is no endpoint and the toggle draws nothing rather than faking lines.
+
+**Probe readout (with units).** With **Probe** ticked, clicking near a body (within 1.0 m) fills `#probe-readout` with inspection values **with units** (position m, velocity m/s, mass kg, radius/half-size m, id) in a `role="status"` region that explains itself when off. Probe is a page-side read of the in-page scene — no server call, no solver-state change.
+
+**Alt-highlight.** Alt+click a body toggles a persistent highlight ring on it (clicking the same body again clears it); plain click still selects and click-empty/Shift+click still moves. View-only page state.
+
+**Raymarch: skipped, with rationale.** No raymarched view was added: the scene schema carries bodies/rods only — **there is no density field in the scene schema** to march through, so a toggle would have nothing to integrate. The library ray-marcher in `physis-io::viz` (EX-08) remains the density-field path; studio integration needs a density-carrying scene format first (roadmap Phase 10 remaining work). Evidence: `test_studio` covers the streamlines endpoint/compute; page wiring (toggles, probe element, Alt handling) exercised by the studio tests. E1 (EX-11, updated).
 
 ## Read the measurements
 

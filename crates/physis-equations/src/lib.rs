@@ -26,6 +26,7 @@ pub mod eigen;
 mod expr;
 pub mod fem;
 pub mod fem_elastic;
+pub mod fem_elastic_p2;
 pub mod fem_p2;
 mod normalize;
 pub mod optimize;
@@ -145,6 +146,13 @@ pub struct Program {
     dae_residuals: Vec<Scalar>,
     /// Field indices of `dae_pointwise` names in `fields` order.
     dae_pointwise_indices: Vec<usize>,
+    /// Spatially-coupled (Helmholtz) algebraic field solved in-loop per
+    /// RK stage, if any. Kept in `fields`/`Solution::values` like the
+    /// pointwise fields; see [`SpatialAlgebraic`] for the accepted forms.
+    dae_spatial: Option<SpatialAlgebraic>,
+    /// Runtime lowering of the spatial law: field index plus the
+    /// remainder expression `expr` in `(I - a*L_h) z = expr`.
+    dae_spatial_spec: Option<SpatialSpec>,
     tensor_classification: TensorClassification,
     elasticity: Option<ElasticitySpec>,
     duration: f64,
@@ -155,12 +163,59 @@ pub struct Program {
     integrator: Integrator,
 }
 
+/// A spatially-coupled algebraic law of Helmholtz type detected at
+/// compile time: a single algebraic field `z` whose law, after expansion
+/// of `let` bindings, function calls and material parameters, is linear
+/// in `z` with one constant-coefficient Laplacian term. Writing `L` for
+/// `div(grad(z))` (also accepted spelled `laplacian(z)`), the accepted
+/// canonical forms are exactly the additive rearrangements whose
+/// `lhs - rhs` decomposition is, up to a nonzero constant factor and an
+/// overall sign, `z - a*L(z) - expr == 0` with `a != 0` a numeric literal
+/// (SI-converted, e.g. `0.01<m^2>`) or a constant material parameter,
+/// `expr` mentioning only differential or prescribed fields, `t`,
+/// coordinates and constants -- no other algebraic field, no
+/// `grad`/`div` of any field, and no product involving `z`. Examples:
+/// `z == expr + a*div(grad(z))`, `a*div(grad(z)) + expr == z`,
+/// `z - a*div(grad(z)) == expr`, `0 == expr + a*div(grad(z)) - z`.
+/// The runtime solves `(I - a*L_h) z = expr` per RK stage (conjugate
+/// gradients on the program grid), where `L_h` is the same cell-centred
+/// stencil the diffusion terms use (periodic wrap, or mirrored
+/// no-flux/inactive faces). Nonlinear-in-`z`, gradient-coupled or
+/// multiply-coupled spatial laws keep the compile error directing the
+/// caller to the library DAE solver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpatialAlgebraic {
+    /// The algebraic field name.
+    pub field: String,
+    /// Coefficient `a` in `(I - a*L) z = expr` (SI, m^2 for a
+    /// dimensionless `z`); nonzero by construction.
+    pub lap_coeff: f64,
+    /// Grid dimension of the program this was detected on.
+    pub dim: usize,
+    /// Cells per axis (x-fastest; extent 1 beyond `dim`).
+    pub shape: [usize; 3],
+    /// Cell spacing per axis in metres.
+    pub spacing: [f64; 3],
+    /// Whether the program grid wraps periodically; otherwise the
+    /// Laplacian uses mirrored (no-flux) boundary cells.
+    pub periodic: bool,
+}
+
+/// Runtime lowering of a [`SpatialAlgebraic`] law.
+#[derive(Debug, Clone)]
+pub(crate) struct SpatialSpec {
+    pub(crate) index: usize,
+    pub(crate) lap_coeff: f64,
+    pub(crate) expr: Scalar,
+}
+
 /// Classification of tensor-valued laws detected during compilation.
 ///
 /// `TensorLaw` programs are classified but not executed by the
 /// finite-volume runtime; `run` returns an error directing the caller to
 /// the tensor library API. `IsotropicElasticity2d` programs are dispatched
-/// to [`tensor::Elasticity2d`] by `run`, as are `ThermoElastic2d` programs.
+/// to [`tensor::Elasticity2d`] by `run`, as are `ThermoElastic2d` and
+/// `AnisotropicElasticity2d` programs.
 ///
 /// Isotropic classification requires, in a flat material binding, numeric
 /// `lambda` and `mu` parameters (in Pa). Because `mu` is reserved by the
@@ -182,6 +237,16 @@ pub struct Program {
 /// dispatch freezes that temperature field at its declared initial values
 /// for the whole mechanical run; coupled thermal evolution is left to
 /// composing the [`tensor::Elasticity2d`] library API.
+///
+/// Anisotropic classification instead requires, in a flat material
+/// binding, numeric Voigt stiffness coefficients `c11`, `c22`, `c12`,
+/// and `c66` (Pa; `c16` and `c26` are optional and default to 0),
+/// packed in [`TensorClassification::AnisotropicElasticity2d`] as
+/// `[C11, C22, C12, C66, C16, C26]`, together with the isotropic
+/// structural pattern and no `lambda`/`lame_mu` binding. Supplying both
+/// stiffness specifications, an indefinite stiffness matrix, or an
+/// `alpha` thermal-expansion binding alongside `c11`..`c66` is a
+/// compile error (anisotropic thermoelasticity is not dispatched).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorClassification {
     /// No tensor field, tensor-valued `let`, or symmetric-gradient pattern.
@@ -201,6 +266,17 @@ pub enum TensorClassification {
     /// elastic strain `eps - alpha * (T - T_ref) * I` with `T` frozen at
     /// the temperature field's declared initial values during dispatch.
     ThermoElastic2d { lambda: f64, mu: f64, alpha: f64 },
+    /// Two-dimensional anisotropic elasticity: the isotropic structural
+    /// pattern (2D, vector displacement, `SymTensor` stress in a law,
+    /// momentum law), but with a general Voigt stiffness matrix from
+    /// flat material bindings `c11`, `c22`, `c12`, `c66` (all Pa) and
+    /// optional `c16`, `c26` (Pa, default 0), and no Lame parameters.
+    /// `c` is the packed order `[C11, C22, C12, C66, C16, C26]` for the
+    /// strain vector `[eps_xx, eps_yy, gamma_xy]`;
+    /// `sigma = C * [eps_xx, eps_yy, gamma_xy]` must be positive
+    /// definite. Dispatched to [`tensor::Elasticity2d`] with the
+    /// stiffness matrix set, stress output `[sxx, syy, sxy]` as usual.
+    AnisotropicElasticity2d { c: [f64; 6] },
 }
 
 /// Execution plan for isotropic elasticity dispatch. Field indices refer
@@ -211,6 +287,9 @@ pub enum TensorClassification {
 /// field whose declared initial values seed `Elasticity2d`; they are held
 /// fixed for the run. Plain isotropic dispatch sets `alpha = 0` and no
 /// temperature field, preserving the original arithmetic exactly.
+/// Anisotropic dispatch sets `stiffness` to the Voigt matrix (with
+/// `lambda`/`mu` holding its `C12`/`C66` isotropic part) and
+/// `alpha = 0` with no temperature field.
 #[derive(Debug, Clone)]
 pub(crate) struct ElasticitySpec {
     pub(crate) lambda: f64,
@@ -223,6 +302,7 @@ pub(crate) struct ElasticitySpec {
     pub(crate) alpha: f64,
     pub(crate) t_ref: f64,
     pub(crate) temperature: Option<usize>,
+    pub(crate) stiffness: Option<[[f64; 3]; 3]>,
 }
 
 impl Program {
@@ -317,9 +397,18 @@ impl Program {
         &self.dae_pointwise
     }
 
+    /// Spatially-coupled (Helmholtz) algebraic law detected at compile
+    /// time, if any: a single algebraic field solved per RK stage by
+    /// conjugate gradients on `(I - a*L_h) z = expr`. See
+    /// [`SpatialAlgebraic`] for the accepted forms. The field keeps its
+    /// state slot in `fields()` and `Solution::values`.
+    pub fn dae_spatial(&self) -> Option<&SpatialAlgebraic> {
+        self.dae_spatial.as_ref()
+    }
+
     /// Tensor classification detected at compile time. Execution is
-    /// dispatched only for `IsotropicElasticity2d` and `ThermoElastic2d`; see
-    /// [`TensorClassification`].
+    /// dispatched only for `IsotropicElasticity2d`, `ThermoElastic2d`,
+    /// and `AnisotropicElasticity2d`; see [`TensorClassification`].
     pub fn tensor_classification(&self) -> &TensorClassification {
         &self.tensor_classification
     }

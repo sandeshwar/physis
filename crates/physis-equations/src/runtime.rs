@@ -874,8 +874,9 @@ where
     )
 }
 
-/// Resolved dispatch parameters for an isotropic- or
-/// thermoelasticity program (see [`TensorClassification`]): the
+/// Resolved dispatch parameters for an isotropic,
+/// thermoelasticity, or anisotropic elasticity program (see
+/// [`TensorClassification`]): the
 /// [`crate::tensor::Elasticity2d`] material parameters, the field
 /// indices of the displacement, velocity, stress and (for
 /// thermoelasticity) temperature entries in `Program::fields` order,
@@ -902,6 +903,12 @@ pub struct ElasticityDispatch {
     pub velocity: Option<usize>,
     /// Index of the frozen scalar temperature field, if thermoelastic.
     pub temperature: Option<usize>,
+    /// Anisotropic Voigt stiffness matrix, when the program
+    /// classifies as `AnisotropicElasticity2d` (`lambda`/`mu` then
+    /// hold its `C12`/`C66` isotropic part); `None` otherwise.
+    /// Chunked drivers seed `Elasticity2d` with it exactly as
+    /// `run_elasticity` does.
+    pub stiffness: Option<[[f64; 3]; 3]>,
     /// Mechanical step size: the program's `max_dt` when set and
     /// positive-finite, else half the library stable step (mirroring
     /// the direct dispatch in `run_elasticity`).
@@ -909,14 +916,18 @@ pub struct ElasticityDispatch {
 }
 
 /// The [`ElasticityDispatch`] for `program`, when it classifies as
-/// isotropic or thermoelasticity and would dispatch to
-/// [`crate::tensor::Elasticity2d`] in [`run`]; `None` otherwise.
+/// isotropic, thermoelasticity, or anisotropic elasticity and would
+/// dispatch to [`crate::tensor::Elasticity2d`] in [`run`]; `None`
+/// otherwise.
 pub fn elasticity_dispatch(program: &Program) -> Option<ElasticityDispatch> {
     let spec = program.elasticity.as_ref()?;
     let grid = &program.grid;
     // Mirror Elasticity2d::stable_dt without allocating a simulator.
-    let stable = 0.5 * grid.spacing[0].min(grid.spacing[1])
-        / ((spec.lambda + 2.0 * spec.mu) / spec.rho).sqrt();
+    let longitudinal = match spec.stiffness {
+        Some(c) => c[0][0].max(c[1][1]),
+        None => spec.lambda + 2.0 * spec.mu,
+    };
+    let stable = 0.5 * grid.spacing[0].min(grid.spacing[1]) / ((longitudinal) / spec.rho).sqrt();
     let dt = program
         .max_dt
         .filter(|d| d.is_finite() && *d > 0.0)
@@ -931,6 +942,7 @@ pub fn elasticity_dispatch(program: &Program) -> Option<ElasticityDispatch> {
         stress: spec.stress,
         velocity: spec.velocity,
         temperature: spec.temperature,
+        stiffness: spec.stiffness,
         dt,
     })
 }
@@ -1033,6 +1045,151 @@ fn solve_pointwise_algebraic(
             values[*slot][cell] = value;
         }
     }
+    Ok(())
+}
+
+/// Discrete cell Laplacian L_h (div(grad)) with the runtime diffusion
+/// stencil: interior faces couple neighbouring active cells, periodic
+/// axes wrap, and no-flux or masked-inactive faces contribute nothing
+/// (mirrored ghost cell), exactly as the face-flux accumulation does.
+fn apply_laplacian(grid: &Grid, mask: Option<&[bool]>, x: &[f64], out: &mut [f64]) {
+    out.fill(0.0);
+    let mut stride = 1usize;
+    for axis in 0..grid.dim {
+        let extent = grid.shape[axis];
+        let width = stride * extent;
+        let inv_h2 = 1.0 / (grid.spacing[axis] * grid.spacing[axis]);
+        for cell in 0..x.len() {
+            if mask.is_some_and(|m| !m[cell]) {
+                continue;
+            }
+            let along = (cell % width) / stride;
+            let plus = if along + 1 < extent {
+                Some(cell + stride)
+            } else if grid.periodic && extent > 1 {
+                Some(cell + stride - width)
+            } else {
+                None
+            };
+            let minus = if along > 0 {
+                Some(cell - stride)
+            } else if grid.periodic && extent > 1 {
+                Some(cell + width - stride)
+            } else {
+                None
+            };
+            for neighbour in [plus, minus].into_iter().flatten() {
+                if mask.is_none_or(|m| m[neighbour]) {
+                    out[cell] += (x[neighbour] - x[cell]) * inv_h2;
+                }
+            }
+        }
+        stride *= extent;
+    }
+}
+
+/// Solve the spatially-coupled algebraic constraint (I - a*L_h) z = expr
+/// over the whole grid by conjugate gradients (A is symmetric; SPD for
+/// a >= 0, and for a < 0 whenever CG encounters no non-positive
+/// curvature), with a scaled residual tolerance of 1e-12 and the
+/// algebraic values already in `values` as the warm start. `expr` is
+/// evaluated per cell from the current (stage) differential state, so
+/// callers invoke this after the differential stage values are set.
+/// No-op for programs without a spatial law.
+fn solve_spatial_algebraic(
+    program: &Program,
+    values: &mut [Vec<f64>],
+    time: f64,
+) -> Result<(), String> {
+    let Some(spec) = &program.dae_spatial_spec else {
+        return Ok(());
+    };
+    let index = spec.index;
+    let a = spec.lap_coeff;
+    let name = &program.fields[index].name;
+    if !a.is_finite() || a == 0.0 {
+        return Err(format!(
+            "spatial algebraic coefficient for {name} must be finite and nonzero"
+        ));
+    }
+    let cells = values[index].len();
+    let mask = program.active_mask();
+    let mut rhs = vec![0.0_f64; cells];
+    {
+        let state = State {
+            grid: &program.grid,
+            mask,
+            time,
+            fields: values,
+        };
+        for cell in 0..cells {
+            if mask.is_none_or(|m| m[cell]) {
+                rhs[cell] = state.value(&spec.expr, cell)?;
+            }
+        }
+    }
+    let mut x: Vec<f64> = values[index]
+        .iter()
+        .enumerate()
+        .map(|(cell, &v)| if mask.is_none_or(|m| m[cell]) { v } else { 0.0 })
+        .collect();
+    let mut lap = vec![0.0_f64; cells];
+    let mut ax = vec![0.0_f64; cells];
+    let apply_a = |v: &[f64], out: &mut [f64], lap: &mut [f64]| {
+        apply_laplacian(&program.grid, mask, v, lap);
+        for cell in 0..cells {
+            out[cell] = if mask.is_none_or(|m| m[cell]) {
+                v[cell] - a * lap[cell]
+            } else {
+                0.0
+            };
+        }
+    };
+    apply_a(&x, &mut ax, &mut lap);
+    let mut r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, y)| b - y).collect();
+    let tol = 1e-12 * (1.0 + rhs.iter().map(|v| v * v).sum::<f64>().sqrt());
+    let mut rs = r.iter().map(|v| v * v).sum::<f64>();
+    if rs.sqrt() > tol {
+        let mut p = r.clone();
+        let mut ap = vec![0.0_f64; cells];
+        let max_iter = 10 * cells + 100;
+        let mut converged = false;
+        for _ in 0..max_iter {
+            apply_a(&p, &mut ap, &mut lap);
+            let pap: f64 = p.iter().zip(&ap).map(|(u, v)| u * v).sum();
+            if !pap.is_finite() || pap <= 0.0 {
+                return Err(format!(
+                    "spatial algebraic CG for {name} at t={time} encountered non-positive curvature ({pap}); the Helmholtz operator is not positive definite for this coefficient/grid - use the physis_equations::dae::solve_semi_explicit library API"
+                ));
+            }
+            let alpha = rs / pap;
+            for cell in 0..cells {
+                x[cell] += alpha * p[cell];
+                r[cell] -= alpha * ap[cell];
+            }
+            let rs_new: f64 = r.iter().map(|v| v * v).sum();
+            if rs_new.sqrt() <= tol {
+                converged = true;
+                break;
+            }
+            let beta = rs_new / rs;
+            for cell in 0..cells {
+                p[cell] = r[cell] + beta * p[cell];
+            }
+            rs = rs_new;
+        }
+        if !converged {
+            return Err(format!(
+                "spatial algebraic CG for {name} did not converge at t={time} (scaled residual tolerance 1e-12)"
+            ));
+        }
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(format!(
+            "spatial algebraic CG for {name} produced non-finite values at t={time}"
+        ));
+    }
+    values[index].copy_from_slice(&x);
     Ok(())
 }
 
@@ -1163,6 +1320,7 @@ where
     // Consistent initialization: project the algebraic components onto
     // their pointwise constraints at the start time.
     solve_pointwise_algebraic(program, &mut result.values, start_time)?;
+    solve_spatial_algebraic(program, &mut result.values, start_time)?;
     let mut final_clock_error = clock_error;
     if steps_to_run != Some(0) {
         let cap = steps_to_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
@@ -1181,8 +1339,11 @@ where
     Ok((result, final_clock_error))
 }
 
-/// Execute an isotropic- or thermoelasticity program with
-/// [`crate::tensor::Elasticity2d`]. For `ThermoElastic2d` the temperature
+/// Execute an isotropic-, thermoelasticity, or anisotropic
+/// elasticity program with [`crate::tensor::Elasticity2d`]; for
+/// `AnisotropicElasticity2d` the simulator is seeded with the
+/// program's Voigt stiffness matrix (stress output mapping
+/// `[sxx, syy, sxy]` is unchanged). For `ThermoElastic2d` the temperature
 /// field's declared initial values are loaded once and held frozen for the
 /// whole mechanical run (coupled thermal evolution is future work via
 /// composing the library API between steps); its solution entry therefore
@@ -1219,6 +1380,10 @@ where
         spec.lambda,
         spec.mu,
     );
+    if let Some(stiffness) = &spec.stiffness {
+        sim.set_stiffness_matrix(stiffness)
+            .map_err(|err| err.to_string())?;
+    }
     sim.set_displacement(|_, _| spec.init);
     let state = State {
         grid,
@@ -1566,6 +1731,7 @@ where
     // before any right-hand side reads them (also covers callers that
     // reach `advance` without going through `run_core` initialization).
     solve_pointwise_algebraic(program, &mut result.values, result.time)?;
+    solve_spatial_algebraic(program, &mut result.values, result.time)?;
     while result.time < end && cap.is_none_or(|cap| result.steps < cap as usize) {
         let remaining = end - result.time;
         let rate = operator.stage(program, &result.values, result.time, first)?;
@@ -1604,6 +1770,7 @@ where
             // Solve the algebraic components at the predictor state
             // before the second stage right-hand side reads them.
             solve_pointwise_algebraic(program, predicted, time)?;
+            solve_spatial_algebraic(program, predicted, time)?;
             let rate2 = operator.stage(program, predicted, time, second)?;
             let stable = checked_step(dt, rate2, limit, program.fixed_dt)?;
             if stable >= dt {
@@ -1655,6 +1822,7 @@ where
         // Re-solve at the accepted state so the observed algebraic
         // values lie on the constraint manifold at the new time.
         solve_pointwise_algebraic(program, predicted, next_time)?;
+        solve_spatial_algebraic(program, predicted, next_time)?;
         std::mem::swap(&mut result.values, predicted);
         result.max_courant = result.max_courant.max(courant);
         clock_error = (next_time - result.time) - (dt - clock_error);
@@ -1700,6 +1868,8 @@ mod tests {
             dae_pointwise: vec![],
             dae_residuals: vec![],
             dae_pointwise_indices: vec![],
+            dae_spatial: None,
+            dae_spatial_spec: None,
             tensor_classification: TensorClassification::None,
             elasticity: None,
             duration: 1.0,

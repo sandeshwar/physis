@@ -8,6 +8,7 @@ description = "Geometry and physical simulation models for Physis"
 
 [dependencies]
 physis-discir.workspace = true
+physis-runtime.workspace = true
 
 [lints]
 workspace = true

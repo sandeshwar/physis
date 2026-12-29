@@ -338,7 +338,7 @@
         "crates/physis-sim/src/ocean.rs"
       ],
       "reproduce": "cargo test --locked -p physis-sim --lib earth --lib atmosphere --lib ocean -- --nocapture",
-      "limitations": "Confined saturated 1D aquifer only; atmosphere relations are stateless analytic endmembers (the integrating weather module is separate, with its own constants); tides are equilibrium harmonics at zero phase — local amplitudes/phases for a real port come from observation.",
+      "limitations": "Confined saturated 1D aquifer only; atmosphere relations are stateless analytic endmembers (the integrating weather module is separate, with its own constants); tides are equilibrium harmonics at zero phase \u2014 local amplitudes/phases for a real port come from observation.",
       "owner": "E - Domain-specific physics",
       "next_work": "Heterogeneous/unconfined groundwater; gauged tidal constituent fits."
     },
@@ -388,15 +388,29 @@
       "id": "PM-26",
       "area": "Integrated environment scenarios",
       "evidence_level": "E1",
-      "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios)",
+      "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios) Depth round 3 migration: coastal_flooding and ocean_ecosystem execute through run_exchange with zero measured deviation (coastal bitwise, ocean exact totals, rollback test); six scenarios remain bespoke (scenarios).",
       "formulation_doc": "docs/domains.md",
       "tests": [
         "crates/physis-sim/src/scenarios.rs"
       ],
       "reproduce": "cargo test --locked -p physis-sim --lib scenarios -- --nocapture",
-      "limitations": "Deliberately reduced toy couplings: 1-4 state variables, prescribed forcing, hand-set constant parameters, SI units. Not validated forecasts — predictive use requires measured boundary conditions, calibrated parameters, convergence studies and observation comparison. Scenario couplings are bespoke code, not executions of the physis-runtime coupling graph.",
+      "limitations": "Deliberately reduced toy couplings (1-4 state variables, prescribed forcing, hand-set parameters). Two scenarios (coastal_flooding, ocean_ecosystem) are graph-executed via run_exchange bitwise/exactly; six remain bespoke. **Not validated forecasts** - site prediction needs measured boundaries, calibration and observation comparison.",
       "owner": "E - Domain-specific physics",
-      "next_work": "Gauged scenario datasets; adoption of the runtime coupling graph by scenarios."
+      "next_work": "Migrate remaining scenarios to the coupling graph; gauged scenario datasets; implicit solves."
+    },
+    {
+      "id": "PM-27",
+      "area": "Delaunay mesh generation",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): 2D Delaunay by Bowyer-Watson (delaunay_2d/delaunay_2d_with_boundary) - supertriangle insertion, cavity replacement by circumcircle containment (3x3 incircle determinant, 1e-12 tol), trimming to convex hull, CCW triangles, input-order nodes at z=0; empty-circle verified on 200 random points, hull area exact, jittered-grid min interior angle 35.7deg (interior-jittered bound) (delaunay)",
+      "formulation_doc": "docs/mesh.md",
+      "tests": [
+        "crates/physis-mesh/src/delaunay.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-mesh --lib delaunay",
+      "limitations": "Unconstrained boundary (convex hull only; no prescribed-segment recovery, Steiner insertion, sizing or quality optimisation beyond tested jittered bound), 2D only (no 3D Delaunay), O(n^2) scan; rejects <3 points, non-finite, duplicates, collinear sets.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Boundary recovery/constraints, sizing/quality optimisation, 3D Delaunay; CAD kernel decision."
     }
   ]
 }

@@ -5,7 +5,9 @@ set_velocity() (POST /edit/add, /edit/remove, /edit/move and
 /edit/velocity), persisted with load_scene()/save_scene(), and
 exported to video with export_video() (POST /edit/export-video or
 studio.py --export-video out.mp4 --frames-dir DIR), which needs
-an ffmpeg executable on PATH.
+an ffmpeg executable on PATH. Visualisation streamlines are
+computed by compute_streamlines() (POST /viz/streamlines); see its
+docstring for the documented toy velocity field.
 """
 import argparse
 import base64
@@ -328,6 +330,118 @@ def apply_edit(path, payload):
     raise ValueError(f"Unknown edit path: {path}")
 
 
+def _idw_velocity(sources, x, y):
+    """Inverse-distance-weighted body velocity at (x, y).
+
+    sources are (body_x, body_y, vx, vy) tuples. Each weight is
+    1 / (distance^2 + 1e-9) (power-2 Shepard weighting with a small
+    smoothing constant so a point exactly at a body centre takes
+    that body's velocity). The result is the weighted average of
+    the body (vx, vy) vectors, so a uniform set of body velocities
+    reproduces that velocity exactly at every point.
+    """
+    total = weighted_x = weighted_y = 0.0
+    for body_x, body_y, vx, vy in sources:
+        dx = x - body_x
+        dy = y - body_y
+        weight = 1.0 / (dx * dx + dy * dy + 1e-9)
+        total += weight
+        weighted_x += weight * vx
+        weighted_y += weight * vy
+    return weighted_x / total, weighted_y / total
+
+
+def compute_streamlines(scene, seeds, dt=0.05, steps=40):
+    """Advect streamlines through a toy velocity field built from bodies.
+
+    Collision scenes have no continuous velocity field, wind or
+    density: the scene schema is bodies ([x, y, z, size, mass, vx,
+    vy, vz] each), links and scalar settings (gravity, bounce,
+    friction, duration) only. The visualisation field is therefore
+    defined, honestly, as the rigid-translation field of the bodies
+    interpolated by inverse-distance weighting: at (x, y) the field
+    is the power-2 IDW average (see _idw_velocity) of the bodies'
+    (vx, vy) projected onto the z=0 plane. It visualises the
+    current body velocities; it is not physics (no flow, pressure
+    or z motion) and there is no density field to raymarch.
+
+    Advancing mirrors physis_io::viz::streamlines: classical RK4,
+    each line starts at its seed, gains one point per step (up to
+    steps steps), and stops before the first point that would
+    leave the domain. The domain here is [-10, 10]^2 (the valid
+    body extent) instead of the Rust unit square, and a seed
+    outside it yields an empty line. Uniform body velocities give
+    exact straight lines (the IDW average of equal vectors).
+
+    seeds are [x, y] points (a third component, if present, is
+    ignored). dt must be a finite number with 0 < dt <= 1, steps
+    an int with 0 <= steps <= 200, and there must be 1..1024
+    seeds. Returns [[[x, y], ...], ...], one line per seed. The
+    scene is validated with _validate_scene() and not modified.
+    """
+    _validate_scene(scene)
+    if type(dt) not in (int, float) or not math.isfinite(dt) or not 0 < dt <= 1:
+        raise ValueError("dt must be a finite number greater than 0 and at most 1")
+    if type(steps) is not int or not 0 <= steps <= 200:
+        raise ValueError("steps must be an integer from 0 to 200")
+    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, (list, tuple)) or not 1 <= len(seeds) <= 1024:
+        raise ValueError("seeds must be a list of 1 to 1024 [x, y] points")
+    clean = []
+    for seed in seeds:
+        if isinstance(seed, (str, bytes)) or not isinstance(seed, (list, tuple)) or len(seed) not in (2, 3):
+            raise ValueError(f"Seed must be an [x, y] point, got {seed!r}")
+        point = [_finite_number(seed[0], "seed x", -1e308, 1e308),
+                 _finite_number(seed[1], "seed y", -1e308, 1e308)]
+        if len(seed) == 3:
+            _finite_number(seed[2], "seed z", -1e308, 1e308)
+        clean.append(point)
+    sources = [(body["data"][0], body["data"][1], body["data"][5], body["data"][6])
+               for body in scene["bodies"]]
+
+    def inside(x, y):
+        return -10 <= x <= 10 and -10 <= y <= 10
+
+    def velocity(x, y):
+        return _idw_velocity(sources, x, y)
+
+    lines = []
+    for seed in clean:
+        if not inside(seed[0], seed[1]):
+            lines.append([])
+            continue
+        line = [[seed[0], seed[1]]]
+        x, y = seed
+        for _step in range(steps):
+            k1x, k1y = velocity(x, y)
+            k2x, k2y = velocity(x + 0.5 * dt * k1x, y + 0.5 * dt * k1y)
+            k3x, k3y = velocity(x + 0.5 * dt * k2x, y + 0.5 * dt * k2y)
+            k4x, k4y = velocity(x + dt * k3x, y + dt * k3y)
+            next_x = x + dt * (k1x + 2 * k2x + 2 * k3x + k4x) / 6
+            next_y = y + dt * (k1y + 2 * k2y + 2 * k3y + k4y) / 6
+            if not inside(next_x, next_y):
+                break
+            line.append([float(next_x), float(next_y)])
+            x, y = next_x, next_y
+        lines.append(line)
+    return lines
+
+
+def apply_viz_streamlines(payload):
+    """Return {"lines": ...} for a /viz/streamlines request body.
+
+    The payload is {"scene": ..., "seeds": [[x, y], ...]} with
+    optional "dt" and "steps"; see compute_streamlines().
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object")
+    scene = payload.get("scene")
+    if not isinstance(scene, dict):
+        raise ValueError("Request must include a 'scene' object")
+    lines = compute_streamlines(scene, payload.get("seeds"),
+                                payload.get("dt", 0.05), payload.get("steps", 40))
+    return {"lines": lines}
+
+
 def _decode_png_frame(value, index):
     if not isinstance(value, str) or not value.startswith("data:image/png;base64,"):
         raise ValueError(f"Frame {index} must be a PNG data URL")
@@ -427,7 +541,8 @@ class Studio(BaseHTTPRequestHandler):
     def do_POST(self):
         edit_paths = ("/edit/add", "/edit/remove", "/edit/move", "/edit/velocity",
                       "/edit/export-video")
-        if (self.path != "/run" and self.path not in edit_paths
+        viz_paths = ("/viz/streamlines",)
+        if (self.path != "/run" and self.path not in edit_paths and self.path not in viz_paths
                 or self.headers.get("Origin") != self.server.origin
                 or self.headers.get_content_type() != "application/json"):
             return self.send_error(403)
@@ -443,6 +558,8 @@ class Studio(BaseHTTPRequestHandler):
                 return self.respond(result, "text/csv", stats=stats)
             if self.path == "/edit/export-video":
                 return self._export_video_response(payload)
+            if self.path == "/viz/streamlines":
+                return self.respond(json.dumps(apply_viz_streamlines(payload)), "application/json")
             return self.respond(json.dumps(apply_edit(self.path, payload)), "application/json")
         except RuntimeError as error:
             return self.respond(str(error), "text/plain", 500)

@@ -12,7 +12,18 @@
 //! boundary conditions, calibrated parameters, convergence studies, and
 //! comparisons against independent observations; none of that is provided
 //! here. Parameters are in SI units unless a function says otherwise.
+//!
+//! Coupling graph execution. `coastal_flooding` and
+//! `ocean_ecosystem` execute internally through the Jacobi
+//! exchange driver in `physis_runtime::coupling::run_exchange`:
+//! each scenario is split into `Participant`s that consume frozen
+//! exchange fields from the previous round and offer new fields
+//! for the next round, with one exchange round per internal RK4
+//! step so the participant stepping reproduces the original
+//! direct-loop numerics (see the per-scenario notes). Every other
+//! scenario in this module still executes on its direct path.
 
+use physis_runtime::coupling::{CouplingError, Participant, run_exchange};
 use std::f64::consts::{PI, TAU};
 use std::fmt::{Display, Error as FmtError, Formatter};
 
@@ -26,6 +37,75 @@ const DOWNWIND_MOISTURE_BONUS_PER_SPEED: f64 = 0.02;
 /// Eclipse half-angle in radians for the planetary scenario. The planet
 /// receives no stellar flux within this angle of superior conjunction.
 const ECLIPSE_HALF_ANGLE_RAD: f64 = 0.10;
+/// Exchange field carrying the coastal surface-water depth (m) from
+/// the rain/runoff participant to the structure-load participant.
+const COASTAL_DEPTH_FIELD: &str = "coastal.water_depth";
+/// Exchange field carrying the ocean-column growth coefficients
+/// (1/s, one per cell) from the ecosystem participant to the water
+/// column participant.
+const OCEAN_GROWTH_FIELD: &str = "ocean.growth_rates";
+
+/// Read one scalar checkpoint field, requiring exactly one finite
+/// value under `name`.
+fn scalar_checkpoint_field(
+    fields: &[(String, Vec<f64>)],
+    name: &str,
+    participant: &str,
+) -> Result<f64, CouplingError> {
+    let values = fields
+        .iter()
+        .find(|(field_name, _)| field_name == name)
+        .map(|(_, values)| values)
+        .ok_or_else(|| {
+            CouplingError::ExchangeFailed(format!(
+                "participant {participant} missing checkpoint field {name}"
+            ))
+        })?;
+    if values.len() != 1 {
+        return Err(CouplingError::DimensionMismatch(format!(
+            "participant {participant} checkpoint field {name} has {} values, expected 1",
+            values.len()
+        )));
+    }
+    let value = values[0];
+    if !value.is_finite() {
+        return Err(CouplingError::ExchangeFailed(format!(
+            "participant {participant} checkpoint field {name} is non-finite"
+        )));
+    }
+    Ok(value)
+}
+
+/// Read one vector checkpoint field, requiring `expected` finite
+/// values under `name`.
+fn vector_checkpoint_field(
+    fields: &[(String, Vec<f64>)],
+    name: &str,
+    participant: &str,
+    expected: usize,
+) -> Result<Vec<f64>, CouplingError> {
+    let values = fields
+        .iter()
+        .find(|(field_name, _)| field_name == name)
+        .map(|(_, values)| values)
+        .ok_or_else(|| {
+            CouplingError::ExchangeFailed(format!(
+                "participant {participant} missing checkpoint field {name}"
+            ))
+        })?;
+    if values.len() != expected {
+        return Err(CouplingError::DimensionMismatch(format!(
+            "participant {participant} checkpoint field {name} has {} values, expected {expected}",
+            values.len()
+        )));
+    }
+    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+        return Err(CouplingError::ExchangeFailed(format!(
+            "participant {participant} checkpoint field {name} has a non-finite value at index {index}"
+        )));
+    }
+    Ok(values.clone())
+}
 
 fn invalid(message: String) -> ScenarioError {
     ScenarioError::InvalidInput(message)
@@ -97,6 +177,291 @@ pub struct CoastalFloodingReport {
     pub conservation_error_m: f64,
 }
 
+/// Rain, infiltration, and runoff state for [`coastal_flooding`],
+/// expressed as a coupling [`Participant`].
+///
+/// `step` is the original RK4 update of the direct implementation,
+/// moved verbatim: one call advances `[depth, cumulative
+/// infiltration, cumulative runoff]` by `dt` with the same
+/// throttled-infiltration derivative, then offers the new depth
+/// under [`COASTAL_DEPTH_FIELD`] for the structure participant.
+/// The driver calls it once per exchange round with `dt` equal to
+/// the scenario's internal step (`stable_dt` is that step), so the
+/// sequence of states is the original one.
+struct RainRunoffParticipant {
+    rainfall_rate: f64,
+    infiltration_rate: f64,
+    runoff_rate: f64,
+    stable_dt_value: f64,
+    state: [f64; 3],
+    peak_depth_m: f64,
+}
+
+impl RainRunoffParticipant {
+    fn new(
+        rainfall_rate: f64,
+        infiltration_rate: f64,
+        runoff_rate: f64,
+        initial_depth_m: f64,
+        stable_dt: f64,
+    ) -> Self {
+        Self {
+            rainfall_rate,
+            infiltration_rate,
+            runoff_rate,
+            stable_dt_value: stable_dt,
+            state: [initial_depth_m, 0.0, 0.0],
+            peak_depth_m: initial_depth_m,
+        }
+    }
+
+    fn deriv(state: [f64; 3], rain: f64, infiltration: f64, runoff: f64) -> [f64; 3] {
+        let depth_positive = state[0].max(0.0);
+        let (infiltrated_now, net) = if state[0] <= 0.0 && rain < infiltration {
+            (rain, 0.0)
+        } else {
+            (infiltration, rain - infiltration - runoff * depth_positive)
+        };
+        [net, infiltrated_now, runoff * depth_positive]
+    }
+
+    fn depth(&self) -> f64 {
+        self.state[0]
+    }
+
+    fn cumulative_infiltration(&self) -> f64 {
+        self.state[1]
+    }
+
+    fn cumulative_runoff(&self) -> f64 {
+        self.state[2]
+    }
+
+    fn peak_depth_m(&self) -> f64 {
+        self.peak_depth_m
+    }
+}
+
+impl Participant for RainRunoffParticipant {
+    fn id(&self) -> &str {
+        "rain_runoff"
+    }
+
+    fn stable_dt(&self) -> f64 {
+        self.stable_dt_value
+    }
+
+    fn step(
+        &mut self,
+        dt: f64,
+        _exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(CouplingError::ExchangeFailed(format!(
+                "participant rain_runoff step dt must be positive and finite, got {dt}"
+            )));
+        }
+        let k1 = Self::deriv(
+            self.state,
+            self.rainfall_rate,
+            self.infiltration_rate,
+            self.runoff_rate,
+        );
+        let s2 = std::array::from_fn(|i| self.state[i] + 0.5 * dt * k1[i]);
+        let k2 = Self::deriv(
+            s2,
+            self.rainfall_rate,
+            self.infiltration_rate,
+            self.runoff_rate,
+        );
+        let s3 = std::array::from_fn(|i| self.state[i] + 0.5 * dt * k2[i]);
+        let k3 = Self::deriv(
+            s3,
+            self.rainfall_rate,
+            self.infiltration_rate,
+            self.runoff_rate,
+        );
+        let s4 = std::array::from_fn(|i| self.state[i] + dt * k3[i]);
+        let k4 = Self::deriv(
+            s4,
+            self.rainfall_rate,
+            self.infiltration_rate,
+            self.runoff_rate,
+        );
+        for ((((value, a), b), c), d) in self.state.iter_mut().zip(k1).zip(k2).zip(k3).zip(k4) {
+            *value += dt / 6.0 * (a + 2.0 * b + 2.0 * c + d);
+        }
+        self.peak_depth_m = self.peak_depth_m.max(self.state[0]);
+        Ok(vec![(COASTAL_DEPTH_FIELD.to_string(), vec![self.state[0]])])
+    }
+
+    fn checkpoint_fields(&self) -> Vec<(String, Vec<f64>)> {
+        vec![
+            ("rain_runoff.depth".to_string(), vec![self.state[0]]),
+            (
+                "rain_runoff.cumulative_infiltration".to_string(),
+                vec![self.state[1]],
+            ),
+            (
+                "rain_runoff.cumulative_runoff".to_string(),
+                vec![self.state[2]],
+            ),
+            (
+                "rain_runoff.peak_depth_m".to_string(),
+                vec![self.peak_depth_m],
+            ),
+        ]
+    }
+
+    fn restore_fields(&mut self, fields: &[(String, Vec<f64>)]) -> Result<(), CouplingError> {
+        let depth = scalar_checkpoint_field(fields, "rain_runoff.depth", "rain_runoff")?;
+        let infiltration =
+            scalar_checkpoint_field(fields, "rain_runoff.cumulative_infiltration", "rain_runoff")?;
+        let runoff =
+            scalar_checkpoint_field(fields, "rain_runoff.cumulative_runoff", "rain_runoff")?;
+        let peak = scalar_checkpoint_field(fields, "rain_runoff.peak_depth_m", "rain_runoff")?;
+        self.state = [depth, infiltration, runoff];
+        self.peak_depth_m = peak;
+        Ok(())
+    }
+}
+
+/// Wall hydrostatic load for [`coastal_flooding`], expressed as a
+/// coupling [`Participant`].
+///
+/// The participant carries no evolving physical state: `step`
+/// consumes the exchanged [`COASTAL_DEPTH_FIELD`] depth and
+/// records the peak depth seen together with the hydrostatic
+/// pressure `rho g h_peak` and resultant `0.5 rho g h_peak^2
+/// width` at that peak, using the same formulas as the direct
+/// implementation. Peaks are checkpoint fields, so a rolled-back
+/// round also rolls back the recorded peaks. Because exchange is
+/// Jacobi (fields frozen per round), the depth offered after the
+/// final rain step is only consumed in a would-be next round;
+/// `coastal_flooding` drains that last field through
+/// `record_depth` after the exchange so the recorded peak covers
+/// every step-end depth exactly as the direct loop did.
+struct StructureLoadParticipant {
+    wall_width_m: f64,
+    stable_dt_value: f64,
+    peak_depth_m: f64,
+    peak_pressure_pa: f64,
+    peak_force_n: f64,
+}
+
+impl StructureLoadParticipant {
+    fn new(wall_width_m: f64, initial_depth_m: f64, stable_dt: f64) -> Self {
+        let peak_pressure_pa = WATER_DENSITY * GRAVITY * initial_depth_m;
+        Self {
+            wall_width_m,
+            stable_dt_value: stable_dt,
+            peak_depth_m: initial_depth_m,
+            peak_pressure_pa,
+            peak_force_n: 0.5 * peak_pressure_pa * initial_depth_m * wall_width_m,
+        }
+    }
+
+    fn record_depth(&mut self, depth: f64) {
+        if depth > self.peak_depth_m {
+            self.peak_depth_m = depth;
+            self.peak_pressure_pa = WATER_DENSITY * GRAVITY * depth;
+            self.peak_force_n = 0.5 * self.peak_pressure_pa * depth * self.wall_width_m;
+        }
+    }
+
+    fn peak_depth_m(&self) -> f64 {
+        self.peak_depth_m
+    }
+
+    fn peak_pressure_pa(&self) -> f64 {
+        self.peak_pressure_pa
+    }
+
+    fn peak_force_n(&self) -> f64 {
+        self.peak_force_n
+    }
+}
+
+impl Participant for StructureLoadParticipant {
+    fn id(&self) -> &str {
+        "structure_load"
+    }
+
+    fn stable_dt(&self) -> f64 {
+        self.stable_dt_value
+    }
+
+    fn step(
+        &mut self,
+        dt: f64,
+        exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(CouplingError::ExchangeFailed(format!(
+                "participant structure_load step dt must be positive and finite, got {dt}"
+            )));
+        }
+        if let Some((_, values)) = exchange
+            .iter()
+            .find(|(name, _)| name == COASTAL_DEPTH_FIELD)
+        {
+            if values.len() != 1 {
+                return Err(CouplingError::DimensionMismatch(format!(
+                    "participant structure_load got {} values for {COASTAL_DEPTH_FIELD}, expected 1",
+                    values.len()
+                )));
+            }
+            let depth = values[0];
+            if !depth.is_finite() {
+                return Err(CouplingError::ExchangeFailed(
+                    "participant structure_load got a non-finite exchanged depth".to_string(),
+                ));
+            }
+            self.record_depth(depth);
+        }
+        Ok(vec![
+            (
+                "structure_load.peak_pressure_pa".to_string(),
+                vec![self.peak_pressure_pa],
+            ),
+            (
+                "structure_load.peak_force_n".to_string(),
+                vec![self.peak_force_n],
+            ),
+        ])
+    }
+
+    fn checkpoint_fields(&self) -> Vec<(String, Vec<f64>)> {
+        vec![
+            (
+                "structure_load.peak_depth_m".to_string(),
+                vec![self.peak_depth_m],
+            ),
+            (
+                "structure_load.peak_pressure_pa".to_string(),
+                vec![self.peak_pressure_pa],
+            ),
+            (
+                "structure_load.peak_force_n".to_string(),
+                vec![self.peak_force_n],
+            ),
+        ]
+    }
+
+    fn restore_fields(&mut self, fields: &[(String, Vec<f64>)]) -> Result<(), CouplingError> {
+        let peak_depth =
+            scalar_checkpoint_field(fields, "structure_load.peak_depth_m", "structure_load")?;
+        let peak_pressure =
+            scalar_checkpoint_field(fields, "structure_load.peak_pressure_pa", "structure_load")?;
+        let peak_force =
+            scalar_checkpoint_field(fields, "structure_load.peak_force_n", "structure_load")?;
+        self.peak_depth_m = peak_depth;
+        self.peak_pressure_pa = peak_pressure;
+        self.peak_force_n = peak_force;
+        Ok(())
+    }
+}
+
 /// Bucket chain: rainfall fills a surface-water store that infiltrates
 /// at a constant rate and drains by linear runoff, then loads a wall.
 ///
@@ -109,6 +474,16 @@ pub struct CoastalFloodingReport {
 /// The hydrostatic resultant on a vertical wall follows the standard
 /// 0.5 rho g h^2 per unit width. Terrain, waves, and wall response are
 /// unresolved; this is the chain rain to depth to load only.
+///
+/// Execution goes through the coupling graph: one exchange round
+/// per internal RK4 step between [`RainRunoffParticipant`] (which
+/// offers the depth field) and [`StructureLoadParticipant`]
+/// (which records the peak pressure and force from that field).
+/// The coupling is one-way, so the Jacobi one-round lag affects
+/// only when the diagnostic structure participant sees a depth,
+/// not the rain state evolution; the final offered depth is
+/// drained after the exchange (see the structure participant
+/// docs), keeping the report identical to the direct loop.
 pub fn coastal_flooding(
     rainfall_rate: f64,
     duration_s: f64,
@@ -124,46 +499,44 @@ pub fn coastal_flooding(
     require_positive("wall_width_m", wall_width_m)?;
     require_nonnegative("initial_depth_m", initial_depth_m)?;
 
-    fn deriv(state: [f64; 3], rain: f64, infiltration: f64, runoff: f64) -> [f64; 3] {
-        let depth_positive = state[0].max(0.0);
-        let (infiltrated_now, net) = if state[0] <= 0.0 && rain < infiltration {
-            (rain, 0.0)
-        } else {
-            (infiltration, rain - infiltration - runoff * depth_positive)
-        };
-        [net, infiltrated_now, runoff * depth_positive]
-    }
-
     let by_duration = (duration_s / 0.05).ceil() as usize;
     let by_decay = (runoff_rate * duration_s / 0.05).ceil() as usize;
     let steps = by_duration.max(by_decay).clamp(200, 500_000);
     let dt = duration_s / steps as f64;
-    let mut state = [initial_depth_m, 0.0, 0.0];
-    let mut peak_depth = initial_depth_m;
-    for _ in 0..steps {
-        let k1 = deriv(state, rainfall_rate, infiltration_rate, runoff_rate);
-        let s2 = std::array::from_fn(|i| state[i] + 0.5 * dt * k1[i]);
-        let k2 = deriv(s2, rainfall_rate, infiltration_rate, runoff_rate);
-        let s3 = std::array::from_fn(|i| state[i] + 0.5 * dt * k2[i]);
-        let k3 = deriv(s3, rainfall_rate, infiltration_rate, runoff_rate);
-        let s4 = std::array::from_fn(|i| state[i] + dt * k3[i]);
-        let k4 = deriv(s4, rainfall_rate, infiltration_rate, runoff_rate);
-        for ((((value, a), b), c), d) in state.iter_mut().zip(k1).zip(k2).zip(k3).zip(k4) {
-            *value += dt / 6.0 * (a + 2.0 * b + 2.0 * c + d);
-        }
-        peak_depth = peak_depth.max(state[0]);
-    }
+    let mut rain = RainRunoffParticipant::new(
+        rainfall_rate,
+        infiltration_rate,
+        runoff_rate,
+        initial_depth_m,
+        dt,
+    );
+    let mut structure = StructureLoadParticipant::new(wall_width_m, initial_depth_m, dt);
+    let mut participants: [&mut dyn Participant; 2] = [&mut rain, &mut structure];
+    run_exchange(
+        &mut participants,
+        dt,
+        steps,
+        &[COASTAL_DEPTH_FIELD.to_string()],
+    )
+    .map_err(|error| invalid(format!("coastal coupling exchange failed: {error}")))?;
+    // The depth offered after the final rain step is carried by
+    // the last (unconsumed) pending exchange field, since Jacobi
+    // rounds consume the previous round's fields. Drain it into
+    // the structure participant so its recorded peak covers the
+    // final step-end depth, exactly as the direct loop's peak did.
+    structure.record_depth(rain.depth());
+    debug_assert_eq!(structure.peak_depth_m(), rain.peak_depth_m());
     let total_rainfall = rainfall_rate * duration_s;
-    let conservation_error = (state[0] - initial_depth_m) - (total_rainfall - state[1] - state[2]);
-    let peak_pressure = WATER_DENSITY * GRAVITY * peak_depth;
+    let conservation_error = (rain.depth() - initial_depth_m)
+        - (total_rainfall - rain.cumulative_infiltration() - rain.cumulative_runoff());
     Ok(CoastalFloodingReport {
-        peak_depth_m: peak_depth,
-        final_depth_m: state[0],
-        peak_pressure_pa: peak_pressure,
-        peak_force_n: 0.5 * peak_pressure * peak_depth * wall_width_m,
+        peak_depth_m: structure.peak_depth_m(),
+        final_depth_m: rain.depth(),
+        peak_pressure_pa: structure.peak_pressure_pa(),
+        peak_force_n: structure.peak_force_n(),
         total_rainfall_depth_m: total_rainfall,
-        total_infiltrated_depth_m: state[1],
-        total_runoff_depth_m: state[2],
+        total_infiltrated_depth_m: rain.cumulative_infiltration(),
+        total_runoff_depth_m: rain.cumulative_runoff(),
         conservation_error_m: conservation_error,
     })
 }
@@ -671,6 +1044,311 @@ fn ocean_deriv(
     (deriv, boundary_rate, growth_rate)
 }
 
+/// Prescribed temperature profile and derived growth field for
+/// [`ocean_ecosystem`], expressed as a coupling [`Participant`].
+///
+/// The temperature proxy is externally prescribed and constant
+/// in time, so this participant's state (the per-cell temperature
+/// profile) does not evolve: `step` recomputes nothing and offers
+/// the growth coefficients `growth_coefficient * T_i` under
+/// [`OCEAN_GROWTH_FIELD`] every round. Because the offered field
+/// is the same in every round, the Jacobi freezing of exchange
+/// fields per round does not change the water column's numerics
+/// relative to the direct implementation, whose growth rates are
+/// likewise time-independent (see the deviation test).
+struct EcosystemParticipant {
+    temperatures_c: Vec<f64>,
+    growth_coefficient: f64,
+    growth_rates: Vec<f64>,
+    stable_dt_value: f64,
+}
+
+impl EcosystemParticipant {
+    fn new(temperatures_c: Vec<f64>, growth_coefficient: f64, stable_dt: f64) -> Self {
+        let growth_rates = temperatures_c
+            .iter()
+            .map(|temperature| growth_coefficient * temperature)
+            .collect();
+        Self {
+            temperatures_c,
+            growth_coefficient,
+            growth_rates,
+            stable_dt_value: stable_dt,
+        }
+    }
+}
+
+impl Participant for EcosystemParticipant {
+    fn id(&self) -> &str {
+        "ecosystem"
+    }
+
+    fn stable_dt(&self) -> f64 {
+        self.stable_dt_value
+    }
+
+    fn step(
+        &mut self,
+        dt: f64,
+        _exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(CouplingError::ExchangeFailed(format!(
+                "participant ecosystem step dt must be positive and finite, got {dt}"
+            )));
+        }
+        Ok(vec![(
+            OCEAN_GROWTH_FIELD.to_string(),
+            self.growth_rates.clone(),
+        )])
+    }
+
+    fn checkpoint_fields(&self) -> Vec<(String, Vec<f64>)> {
+        vec![(
+            "ecosystem.temperature_c".to_string(),
+            self.temperatures_c.clone(),
+        )]
+    }
+
+    fn restore_fields(&mut self, fields: &[(String, Vec<f64>)]) -> Result<(), CouplingError> {
+        let temperatures = vector_checkpoint_field(
+            fields,
+            "ecosystem.temperature_c",
+            "ecosystem",
+            self.temperatures_c.len(),
+        )?;
+        self.growth_rates = temperatures
+            .iter()
+            .map(|temperature| self.growth_coefficient * temperature)
+            .collect();
+        self.temperatures_c = temperatures;
+        Ok(())
+    }
+}
+
+/// Advection-diffusion-reaction water column for
+/// [`ocean_ecosystem`], expressed as a coupling [`Participant`].
+///
+/// `step` is one RK4 step of the direct implementation, moved
+/// verbatim, except that the growth coefficients come from the
+/// exchanged [`OCEAN_GROWTH_FIELD`] when present. The first round
+/// of a `run_exchange` call passes an empty exchange slice, so
+/// the construction seed (the same static growth vector the
+/// ecosystem participant derives from its temperature profile)
+/// is used there, mirroring the seed pattern of
+/// `GridExchangeParticipant`. Cumulative growth and boundary
+/// flux integrals and the peak density are checkpointed state,
+/// so rollback restores them with the density field.
+struct WaterColumnParticipant {
+    dx_m: f64,
+    current_m_per_s: f64,
+    diffusion_m2_per_s: f64,
+    carrying_density: f64,
+    inflow_density: f64,
+    seed_growth_rates: Vec<f64>,
+    state: Vec<f64>,
+    cumulative_growth: f64,
+    cumulative_boundary: f64,
+    peak_density: f64,
+    stable_dt_value: f64,
+}
+
+impl WaterColumnParticipant {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dx_m: f64,
+        current_m_per_s: f64,
+        diffusion_m2_per_s: f64,
+        carrying_density: f64,
+        inflow_density: f64,
+        initial_density: f64,
+        seed_growth_rates: Vec<f64>,
+        stable_dt: f64,
+    ) -> Self {
+        Self {
+            dx_m,
+            current_m_per_s,
+            diffusion_m2_per_s,
+            carrying_density,
+            inflow_density,
+            state: vec![initial_density; seed_growth_rates.len()],
+            seed_growth_rates,
+            cumulative_growth: 0.0,
+            cumulative_boundary: 0.0,
+            peak_density: initial_density,
+            stable_dt_value: stable_dt,
+        }
+    }
+
+    fn state(&self) -> &[f64] {
+        &self.state
+    }
+
+    fn cumulative_growth(&self) -> f64 {
+        self.cumulative_growth
+    }
+
+    fn cumulative_boundary_net_flux(&self) -> f64 {
+        self.cumulative_boundary
+    }
+
+    fn peak_density(&self) -> f64 {
+        self.peak_density
+    }
+}
+
+impl Participant for WaterColumnParticipant {
+    fn id(&self) -> &str {
+        "water_column"
+    }
+
+    fn stable_dt(&self) -> f64 {
+        self.stable_dt_value
+    }
+
+    fn step(
+        &mut self,
+        dt: f64,
+        exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(CouplingError::ExchangeFailed(format!(
+                "participant water_column step dt must be positive and finite, got {dt}"
+            )));
+        }
+        let exchanged = exchange
+            .iter()
+            .find(|(name, _)| name == OCEAN_GROWTH_FIELD)
+            .map(|(_, values)| values.clone());
+        if let Some(values) = &exchanged {
+            if values.len() != self.state.len() {
+                return Err(CouplingError::DimensionMismatch(format!(
+                    "participant water_column got {} growth rates for {} cells",
+                    values.len(),
+                    self.state.len()
+                )));
+            }
+            if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+                return Err(CouplingError::ExchangeFailed(format!(
+                    "participant water_column growth rates have a non-finite value at index {index}"
+                )));
+            }
+        }
+        let growth_rates: &[f64] = exchanged.as_deref().unwrap_or(&self.seed_growth_rates);
+        let (k1, b1, g1) = ocean_deriv(
+            &self.state,
+            self.dx_m,
+            self.current_m_per_s,
+            self.diffusion_m2_per_s,
+            growth_rates,
+            self.carrying_density,
+            self.inflow_density,
+        );
+        let stage2: Vec<f64> = self
+            .state
+            .iter()
+            .zip(&k1)
+            .map(|(n, k)| n + 0.5 * dt * k)
+            .collect();
+        let (k2, b2, g2) = ocean_deriv(
+            &stage2,
+            self.dx_m,
+            self.current_m_per_s,
+            self.diffusion_m2_per_s,
+            growth_rates,
+            self.carrying_density,
+            self.inflow_density,
+        );
+        let stage3: Vec<f64> = self
+            .state
+            .iter()
+            .zip(&k2)
+            .map(|(n, k)| n + 0.5 * dt * k)
+            .collect();
+        let (k3, b3, g3) = ocean_deriv(
+            &stage3,
+            self.dx_m,
+            self.current_m_per_s,
+            self.diffusion_m2_per_s,
+            growth_rates,
+            self.carrying_density,
+            self.inflow_density,
+        );
+        let stage4: Vec<f64> = self
+            .state
+            .iter()
+            .zip(&k3)
+            .map(|(n, k)| n + dt * k)
+            .collect();
+        let (k4, b4, g4) = ocean_deriv(
+            &stage4,
+            self.dx_m,
+            self.current_m_per_s,
+            self.diffusion_m2_per_s,
+            growth_rates,
+            self.carrying_density,
+            self.inflow_density,
+        );
+        for ((((n, a), b), c), d) in self
+            .state
+            .iter_mut()
+            .zip(k1.iter())
+            .zip(k2.iter())
+            .zip(k3.iter())
+            .zip(k4.iter())
+        {
+            *n += dt / 6.0 * (a + 2.0 * b + 2.0 * c + d);
+        }
+        self.cumulative_boundary += dt / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
+        self.cumulative_growth += dt / 6.0 * (g1 + 2.0 * g2 + 2.0 * g3 + g4);
+        for n in &self.state {
+            self.peak_density = self.peak_density.max(*n);
+        }
+        Ok(vec![])
+    }
+
+    fn checkpoint_fields(&self) -> Vec<(String, Vec<f64>)> {
+        vec![
+            ("water_column.density".to_string(), self.state.clone()),
+            (
+                "water_column.cumulative_growth".to_string(),
+                vec![self.cumulative_growth],
+            ),
+            (
+                "water_column.cumulative_boundary_net_flux".to_string(),
+                vec![self.cumulative_boundary],
+            ),
+            (
+                "water_column.peak_density".to_string(),
+                vec![self.peak_density],
+            ),
+        ]
+    }
+
+    fn restore_fields(&mut self, fields: &[(String, Vec<f64>)]) -> Result<(), CouplingError> {
+        let state = vector_checkpoint_field(
+            fields,
+            "water_column.density",
+            "water_column",
+            self.state.len(),
+        )?;
+        let cumulative_growth =
+            scalar_checkpoint_field(fields, "water_column.cumulative_growth", "water_column")?;
+        let cumulative_boundary = scalar_checkpoint_field(
+            fields,
+            "water_column.cumulative_boundary_net_flux",
+            "water_column",
+        )?;
+        let peak_density =
+            scalar_checkpoint_field(fields, "water_column.peak_density", "water_column")?;
+        self.state = state;
+        self.cumulative_growth = cumulative_growth;
+        self.cumulative_boundary = cumulative_boundary;
+        self.peak_density = peak_density;
+        Ok(())
+    }
+}
+
 /// One-dimensional advection-diffusion-reaction column for fish density.
 ///
 /// Cells run from the surface (index 0) downward with spacing `dx` m;
@@ -686,6 +1364,17 @@ fn ocean_deriv(
 /// integrals are integrated alongside, so mass balance closes to
 /// rounding. One column and one species proxy only; behaviour, food
 /// webs, and back-reaction on the flow are unresolved.
+///
+/// Execution goes through the coupling graph: one exchange round
+/// per internal RK4 step between [`EcosystemParticipant`]
+/// (owner of the prescribed temperature profile; offers the
+/// growth field) and [`WaterColumnParticipant`] (transport plus
+/// reaction, consuming the growth field frozen at the previous
+/// round). The growth field is time-independent, so Jacobi
+/// freezing does not change the reaction term relative to the
+/// direct same-stage evaluation and the report numbers are
+/// unchanged; see `ocean_migration_matches_pre_migration_numbers`
+/// in the tests for the measured deviation.
 #[allow(clippy::too_many_arguments)]
 pub fn ocean_ecosystem(
     cells: usize,
@@ -714,12 +1403,15 @@ pub fn ocean_ecosystem(
     require_finite("surface_temperature_c", surface_temperature_c)?;
     require_finite("temperature_gradient_c_per_m", temperature_gradient_c_per_m)?;
 
-    let growth_rates: Vec<f64> = (0..cells)
+    let temperatures: Vec<f64> = (0..cells)
         .map(|i| {
             let depth = (i as f64 + 0.5) * dx_m;
-            let temperature = surface_temperature_c - temperature_gradient_c_per_m * depth;
-            growth_coefficient * temperature
+            surface_temperature_c - temperature_gradient_c_per_m * depth
         })
+        .collect();
+    let growth_rates: Vec<f64> = temperatures
+        .iter()
+        .map(|temperature| growth_coefficient * temperature)
         .collect();
     let warmest = growth_rates
         .iter()
@@ -746,84 +1438,36 @@ pub fn ocean_ecosystem(
     }
     let dt = duration_s / steps as f64;
 
-    let mut state = vec![initial_density; cells];
-    let initial_total = dx_m * state.iter().sum::<f64>();
-    let mut peak_density = initial_density;
-    let mut cumulative_growth = 0.0_f64;
-    let mut cumulative_boundary = 0.0_f64;
-    for _ in 0..steps {
-        let (k1, b1, g1) = ocean_deriv(
-            &state,
-            dx_m,
-            current_m_per_s,
-            diffusion_m2_per_s,
-            &growth_rates,
-            carrying_density,
-            inflow_density,
-        );
-        let stage2: Vec<f64> = state
-            .iter()
-            .zip(&k1)
-            .map(|(n, k)| n + 0.5 * dt * k)
-            .collect();
-        let (k2, b2, g2) = ocean_deriv(
-            &stage2,
-            dx_m,
-            current_m_per_s,
-            diffusion_m2_per_s,
-            &growth_rates,
-            carrying_density,
-            inflow_density,
-        );
-        let stage3: Vec<f64> = state
-            .iter()
-            .zip(&k2)
-            .map(|(n, k)| n + 0.5 * dt * k)
-            .collect();
-        let (k3, b3, g3) = ocean_deriv(
-            &stage3,
-            dx_m,
-            current_m_per_s,
-            diffusion_m2_per_s,
-            &growth_rates,
-            carrying_density,
-            inflow_density,
-        );
-        let stage4: Vec<f64> = state.iter().zip(&k3).map(|(n, k)| n + dt * k).collect();
-        let (k4, b4, g4) = ocean_deriv(
-            &stage4,
-            dx_m,
-            current_m_per_s,
-            diffusion_m2_per_s,
-            &growth_rates,
-            carrying_density,
-            inflow_density,
-        );
-        for ((((n, a), b), c), d) in state
-            .iter_mut()
-            .zip(k1.iter())
-            .zip(k2.iter())
-            .zip(k3.iter())
-            .zip(k4.iter())
-        {
-            *n += dt / 6.0 * (a + 2.0 * b + 2.0 * c + d);
-        }
-        cumulative_boundary += dt / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
-        cumulative_growth += dt / 6.0 * (g1 + 2.0 * g2 + 2.0 * g3 + g4);
-        for n in &state {
-            peak_density = peak_density.max(*n);
-        }
-    }
-    let final_total = dx_m * state.iter().sum::<f64>();
+    let mut ecosystem = EcosystemParticipant::new(temperatures, growth_coefficient, dt);
+    let mut water = WaterColumnParticipant::new(
+        dx_m,
+        current_m_per_s,
+        diffusion_m2_per_s,
+        carrying_density,
+        inflow_density,
+        initial_density,
+        growth_rates.clone(),
+        dt,
+    );
+    let initial_total = dx_m * water.state().iter().sum::<f64>();
+    let mut participants: [&mut dyn Participant; 2] = [&mut ecosystem, &mut water];
+    run_exchange(
+        &mut participants,
+        dt,
+        steps,
+        &[OCEAN_GROWTH_FIELD.to_string()],
+    )
+    .map_err(|error| invalid(format!("ocean coupling exchange failed: {error}")))?;
+    let final_total = dx_m * water.state().iter().sum::<f64>();
     Ok(OceanEcosystemReport {
         initial_total,
         final_total,
-        cumulative_growth,
-        cumulative_boundary_net_flux: cumulative_boundary,
+        cumulative_growth: water.cumulative_growth(),
+        cumulative_boundary_net_flux: water.cumulative_boundary_net_flux(),
         conservation_error: (final_total - initial_total)
-            - (cumulative_growth + cumulative_boundary),
-        peak_density,
-        final_mean_density: state.iter().sum::<f64>() / cells as f64,
+            - (water.cumulative_growth() + water.cumulative_boundary_net_flux()),
+        peak_density: water.peak_density(),
+        final_mean_density: water.state().iter().sum::<f64>() / cells as f64,
         warmest_growth_rate_per_s: warmest,
         coldest_growth_rate_per_s: coldest,
     })
@@ -1173,6 +1817,140 @@ mod tests {
     }
 
     #[test]
+    fn coastal_migration_matches_pre_migration_numbers() {
+        // Reports recorded from the direct implementation before
+        // the coupling-graph migration, for the analytic case
+        // above and a case with nonzero initial depth. The
+        // migrated execution (one exchange round per internal
+        // RK4 step, rain participant offering the depth field,
+        // structure participant recording peaks from it) must
+        // reproduce them bit for bit.
+        let report = coastal_flooding(0.01, 100.0, 0.002, 0.01, 10.0, 0.0).unwrap();
+        assert_eq!(
+            report,
+            CoastalFloodingReport {
+                peak_depth_m: 0.5056964470628459,
+                final_depth_m: 0.5056964470628459,
+                peak_pressure_pa: 4959.188062588857,
+                peak_force_n: 12539.218917838316,
+                total_rainfall_depth_m: 1.0,
+                total_infiltrated_depth_m: 0.1999999999999943,
+                total_runoff_depth_m: 0.2943035529371538,
+                conservation_error_m: -5.995204332975845e-15,
+            }
+        );
+        let decaying = coastal_flooding(0.02, 200.0, 0.001, 0.005, 5.0, 0.3).unwrap();
+        assert_eq!(
+            decaying,
+            CoastalFloodingReport {
+                peak_depth_m: 2.5124219558999523,
+                final_depth_m: 2.5124219558999523,
+                peak_pressure_pa: 24638.442773826268,
+                peak_force_n: 154755.4114603641,
+                total_rainfall_depth_m: 4.0,
+                total_infiltrated_depth_m: 0.19999999999998613,
+                total_runoff_depth_m: 1.5875780441000484,
+                conservation_error_m: -1.2878587085651816e-14,
+            }
+        );
+    }
+
+    /// Test-only structure participant that fails on a chosen
+    /// step call and delegates everything else (including
+    /// checkpointing of the recorded peaks) to the real
+    /// structure-load participant.
+    struct FailingStructureLoad {
+        inner: StructureLoadParticipant,
+        fail_on_call: usize,
+        calls: usize,
+    }
+
+    impl Participant for FailingStructureLoad {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        fn stable_dt(&self) -> f64 {
+            self.inner.stable_dt()
+        }
+
+        fn step(
+            &mut self,
+            dt: f64,
+            exchange: &[(String, Vec<f64>)],
+        ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+            self.calls += 1;
+            if self.calls == self.fail_on_call {
+                return Err(CouplingError::ParticipantFailed {
+                    participant: self.id().to_string(),
+                    message: "injected test failure".to_string(),
+                });
+            }
+            self.inner.step(dt, exchange)
+        }
+
+        fn checkpoint_fields(&self) -> Vec<(String, Vec<f64>)> {
+            let mut fields = self.inner.checkpoint_fields();
+            fields.push((
+                "failing_structure.calls".to_string(),
+                vec![self.calls as f64],
+            ));
+            fields
+        }
+
+        fn restore_fields(&mut self, fields: &[(String, Vec<f64>)]) -> Result<(), CouplingError> {
+            self.inner.restore_fields(fields)?;
+            if let Some((_, values)) = fields
+                .iter()
+                .find(|(name, _)| name == "failing_structure.calls")
+            {
+                self.calls = values.first().copied().unwrap_or(0.0) as usize;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn coupling_rollback_restores_rain_participant_exactly() {
+        let dt = 0.05;
+        let mut rain = RainRunoffParticipant::new(0.01, 0.002, 0.01, 0.0, dt);
+        let mut structure = StructureLoadParticipant::new(10.0, 0.0, dt);
+        let initial_rain = rain.checkpoint_fields();
+        {
+            let mut participants: [&mut dyn Participant; 2] = [&mut rain, &mut structure];
+            run_exchange(&mut participants, dt, 2, &[COASTAL_DEPTH_FIELD.to_string()])
+                .expect("two committed rounds must succeed");
+        }
+        let committed_rain = rain.checkpoint_fields();
+        let committed_structure = structure.checkpoint_fields();
+        assert_ne!(committed_rain, initial_rain);
+        // The failing wrapper wraps the live structure participant
+        // (recorded peaks and all) and fails on its first step of
+        // the next exchange call, i.e. in the first round, after
+        // the rain participant has already stepped for that round.
+        let mut failing = FailingStructureLoad {
+            inner: structure,
+            fail_on_call: 1,
+            calls: 0,
+        };
+        let result = {
+            let mut participants: [&mut dyn Participant; 2] = [&mut rain, &mut failing];
+            run_exchange(&mut participants, dt, 5, &[COASTAL_DEPTH_FIELD.to_string()])
+        };
+        let error = result.expect_err("exchange with a failing structure must fail");
+        assert!(matches!(error, CouplingError::ParticipantFailed { .. }));
+        if let CouplingError::ParticipantFailed { participant, .. } = &error {
+            assert_eq!(participant, "structure_load");
+        }
+        // The failed round is rolled back to its pre-round
+        // snapshot exactly: the two committed rounds stay, the
+        // failed round leaves no trace in either participant.
+        assert_eq!(rain.checkpoint_fields(), committed_rain);
+        assert_eq!(failing.inner.checkpoint_fields(), committed_structure);
+        assert_eq!(failing.calls, 0);
+    }
+
+    #[test]
     fn earthquake_step_acceleration_settles_to_static_deflection() {
         let samples = vec![1.5_f64; 20_001];
         let report = earthquake_response(&samples, 0.01, 1000.0, 10_000.0, 0.1).unwrap();
@@ -1244,6 +2022,11 @@ mod tests {
 
     #[test]
     fn ocean_mass_balance_closes_and_warm_layer_grows_faster() {
+        // ocean_ecosystem executes on the coupling graph (one
+        // Jacobi round per RK4 step, growth field frozen per
+        // round). The growth field is time-independent, so the
+        // frozen-round reaction equals the direct same-stage
+        // reaction; the deviation test below pins the numbers.
         let warm =
             ocean_ecosystem(20, 10.0, 100.0, 0.1, 1.0, 0.001, 10.0, 1.0, 0.0, 25.0, 0.0).unwrap();
         let cold =
@@ -1255,6 +2038,47 @@ mod tests {
         assert!(close(warm.initial_total, 200.0, 1e-9));
         assert!(warm.final_total > warm.initial_total);
         assert!(warm.peak_density > warm.final_mean_density);
+    }
+
+    #[test]
+    fn ocean_migration_matches_pre_migration_numbers() {
+        // Reports recorded from the direct implementation before
+        // the coupling-graph migration. Jacobi semantics freeze
+        // the exchanged growth field for a whole round, whereas
+        // the direct RK4 evaluated the reaction with the same
+        // growth rates at every stage; because the prescribed
+        // temperature profile (and therefore the growth field)
+        // is time-independent, the frozen field equals the
+        // same-stage field in every round and the measured
+        // deviation is exactly zero on every reported quantity.
+        // The assertions keep the required bounds explicit: the
+        // relative deviation on final totals is far below 1e-6,
+        // the balance residual stays below 1e-6, and the
+        // warmer-vs-colder ordering is preserved.
+        let warm =
+            ocean_ecosystem(20, 10.0, 100.0, 0.1, 1.0, 0.001, 10.0, 1.0, 0.0, 25.0, 0.0).unwrap();
+        let baseline_warm_final = 1109.2082781204372;
+        let warm_relative_deviation =
+            (warm.final_total - baseline_warm_final).abs() / baseline_warm_final.abs();
+        assert!(warm_relative_deviation < 1e-6);
+        assert_eq!(warm.final_total, baseline_warm_final);
+        assert_eq!(warm.cumulative_growth, 939.2318777578628);
+        assert_eq!(warm.cumulative_boundary_net_flux, -30.023599637425377);
+        assert_eq!(warm.peak_density, 5.751208513342959);
+        assert_eq!(warm.final_mean_density, 5.546041390602186);
+        assert!(warm.conservation_error.abs() < 1e-6);
+        let cold =
+            ocean_ecosystem(20, 10.0, 100.0, 0.1, 1.0, 0.001, 10.0, 1.0, 0.0, 5.0, 0.0).unwrap();
+        assert_eq!(cold.final_total, 294.5379262148315);
+        assert_eq!(cold.cumulative_growth, 107.1088709095757);
+        assert!(cold.conservation_error.abs() < 1e-6);
+        assert!(warm.final_total > cold.final_total);
+        let gradient =
+            ocean_ecosystem(20, 10.0, 100.0, 0.1, 1.0, 0.001, 10.0, 1.0, 0.5, 25.0, 0.05).unwrap();
+        assert_eq!(gradient.final_total, 882.8341367896006);
+        assert_eq!(gradient.cumulative_growth, 698.243717043495);
+        assert_eq!(gradient.cumulative_boundary_net_flux, -15.409580253894479);
+        assert!(gradient.conservation_error.abs() < 1e-6);
     }
 
     #[test]

@@ -135,6 +135,8 @@ forecast; predictive use at a real site requires measured boundary
 conditions, calibrated parameters, convergence studies and comparison
 against observations (see [environment](environment.md)).
 
+**Coupling-graph migration (depth round 3).** Two of the eight scenarios — `coastal_flooding` and `ocean_ecosystem` — now execute internally through `physis_runtime::coupling::run_exchange` with **zero measured deviation** from their pre-migration implementations (bitwise for coastal, exact totals for ocean; rollback test included — see [runtime](runtime.md)). The remaining six stay bespoke per-scenario code. Migration changes the execution driver only: model equations, hand-set parameters and the honesty scope above are unchanged — still reduced toy couplings, not validated forecasts.
+
 ## Molecular dynamics (`md.rs`)
 
 Lennard-Jones dynamics in a periodic orthorhombic box (SI units;

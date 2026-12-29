@@ -16,6 +16,33 @@ listed below.
 
 ## Unreleased
 
+- Depth integration round 3: 3D tensor-product nodal DG (p2 errors
+  6.15e-2/1.61e-2/6.32e-3 at ne=4/6/8, diffusion rel err 1.9e-3);
+  PIC/FLIP opt-in multiphase (harmonic face densities) + CSF surface
+  tension (Brackbill sign convention documented; Young-Laplace jump
+  0.936 vs sigma/R=1.0; hydrostatic filled-tank variant rejected,
+  free-surface pool used); AMG robustness-2 (rotated 9-point stencil
+  exactly symmetric, anonymized strength symmetrisation fix, ILU(0)
+  exact on tridiagonal 1.9e-15, stationary AMG diverges high-Peclet
+  while AMG-GMRES 6 vs plain 99, ILU-GMRES 7); spatially-coupled DAE
+  Helmholtz laws in the compiler (canonical forms; discrete-eigenvalue
+  honest note: asserted against 1/(1+a*lambda_h)); anisotropic tensor
+  dispatch (Voigt C packed [C11,C22,C12,C66,C16,C26], Sylvester PD,
+  Lame+C / alpha+C compile errors, isotropic-C bitwise; session/lower
+  arms landed); P2 vector elasticity FEM (L2 0.0954/0.0275/0.0120,
+  ratio 7.95, P1-lifted 6.63, rigid modes preserved); Delaunay 2D
+  Bowyer-Watson (empty-circle verified 200pts, hull area exact,
+  jittered-grid min angle 35.7deg interior-jittered bound); coupling
+  adoption: coastal_flooding + ocean_ecosystem migrated to
+  run_exchange with ZERO measured deviation (bitwise coastal, exact
+  ocean totals) + rollback test; spectral nonlinear Burgers dealiased
+  (inviscid drift 3.46e-15, linear-limit decay 4.95e-9, viscous
+  steepening measured); studio viz (IDW/RK4 streamlines endpoint +
+  canvas toggle, probe readout with units, Alt-highlight; raymarch
+  skipped — no density field in scene schema); evidence registry grown
+  to 77 entries / 70 areas (see `docs/numerics.md`, `docs/mesh.md`,
+  `docs/runtime.md`, `docs/studio.md`, `docs/scientific-roadmap.md`).
+
 - Depth integration round 2: Session eligibility extended (time-dependent
   terms bitwise via the seeded clock, Auto non-constant diffusion bitwise
   via integrator pinning, isotropic/thermoelastic tensor bitwise via the

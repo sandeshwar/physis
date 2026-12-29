@@ -18,6 +18,7 @@
 //! every element index is in range before handing it to a consumer.
 
 pub mod cutcell;
+pub mod delaunay;
 pub mod io;
 pub mod mesh;
 pub mod quality;

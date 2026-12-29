@@ -498,6 +498,218 @@ impl SpectralSolver1d {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Nonlinear pseudo-spectral Burgers solver (2/3-rule dealiased)
+// ---------------------------------------------------------------------------
+
+impl SpectralSolver1d {
+    /// Largest retained signed mode number `|q|` under the 2/3 rule,
+    /// namely the largest integer with `3 * |q| < n`.
+    fn dealias_cutoff(&self) -> i64 {
+        ((self.n - 1) / 3) as i64
+    }
+
+    /// Signed mode number `q` for FFT index `mode` (Nyquist maps to `n / 2`).
+    fn signed_mode(&self, mode: usize) -> i64 {
+        let half = self.n / 2;
+        if self.n == 1 || mode < half {
+            mode as i64
+        } else if mode > half {
+            mode as i64 - self.n as i64
+        } else {
+            half as i64
+        }
+    }
+
+    fn is_retained_mode(&self, mode: usize) -> bool {
+        self.signed_mode(mode).abs() <= self.dealias_cutoff()
+    }
+
+    /// Zeroes every mode outside the retained 2/3-rule band, in place.
+    fn apply_dealias(&self, modes: &mut [C64]) {
+        for (mode_index, mode) in modes.iter_mut().enumerate() {
+            if !self.is_retained_mode(mode_index) {
+                *mode = C64::ZERO;
+            }
+        }
+    }
+
+    /// FFT of a real grid function with the 2/3-rule truncation applied.
+    fn truncated_hat(&self, values: &[f64]) -> Result<Vec<C64>, SpectralError> {
+        let mut modes = fft(&Self::real_to_complex(values))?;
+        self.apply_dealias(&mut modes);
+        Ok(modes)
+    }
+
+    fn hat_to_real(&self, modes: &[C64]) -> Result<Vec<f64>, SpectralError> {
+        Ok(Self::complex_to_real(&ifft(modes)?))
+    }
+
+    /// Fourier coefficients of `-0.5 * d/dx((P u)^2)`, where `P` is the
+    /// 2/3-rule truncation: truncate, inverse transform, square on the
+    /// grid, transform back, truncate again, then apply `-0.5 * i * k`.
+    fn nonlinear_hat(&self, u_hat: &[C64]) -> Result<Vec<C64>, SpectralError> {
+        let mut u_trunc = u_hat.to_vec();
+        self.apply_dealias(&mut u_trunc);
+        let u_phys = self.hat_to_real(&u_trunc)?;
+        let squared: Vec<C64> = u_phys
+            .iter()
+            .map(|&value| C64::from_real(value * value))
+            .collect();
+        let mut squared_hat = fft(&squared)?;
+        self.apply_dealias(&mut squared_hat);
+        let mut rhs = vec![C64::ZERO; self.n];
+        for (mode_index, out) in rhs.iter_mut().enumerate() {
+            if self.is_retained_mode(mode_index) {
+                let k = self.wavenumber(mode_index);
+                *out = squared_hat[mode_index] * C64::new(0.0, -0.5 * k);
+            }
+        }
+        Ok(rhs)
+    }
+
+    /// Semi-discrete Burgers right-hand side in Fourier space:
+    /// `-0.5 * i * k * FFT(P (P u)^2) - nu * k^2 * u_hat` on retained modes,
+    /// zero elsewhere. The diffusion term is diagonal (`-nu * k^2`) in
+    /// Fourier space; it is advanced by the same RK4 stages as the
+    /// nonlinear term (see [`burgers_integrate`](Self::burgers_integrate)).
+    fn burgers_rhs_hat(&self, u_hat: &[C64], nu: f64) -> Result<Vec<C64>, SpectralError> {
+        let mut rhs = self.nonlinear_hat(u_hat)?;
+        for (mode_index, value) in rhs.iter_mut().enumerate() {
+            if self.is_retained_mode(mode_index) {
+                let k = self.wavenumber(mode_index);
+                *value += u_hat[mode_index] * (-nu * k * k);
+            }
+        }
+        Ok(rhs)
+    }
+
+    /// Dealiased conservative nonlinear term `-0.5 * d/dx(u^2)` of the
+    /// Burgers equation `u_t + u * u_x = nu * u_xx`, evaluated pseudo-
+    /// spectrally and returned at the grid points.
+    ///
+    /// Let `P` denote truncation to the retained modes `|q| <= (n - 1) / 3`
+    /// (equivalently `3 * |q| < n`, the standard 2/3 rule). This method
+    /// returns `P[-0.5 * d/dx((P u)^2)]`: the input is truncated before the
+    /// pointwise product and the product spectrum is truncated again before
+    /// differentiating, both via FFT round trips on the same `n`-point grid.
+    /// Truncating on the same grid (rather than zero-padding to `3n / 2`
+    /// points) is equivalent for every retained output mode: a product of
+    /// two retained fields has modes up to `2K` with `3K < n`, so any alias
+    /// `q - n` lands at `|q - n| > K`, outside the retained band, and is
+    /// removed by the second truncation. Padding would additionally resolve
+    /// the discarded modes, which this Galerkin-truncated method drops by
+    /// design. The Nyquist mode is never retained, so it never contributes.
+    /// For a smooth field whose product is itself band-limited to the
+    /// retained band, the result equals the analytic `-u * u_x` to round-off.
+    ///
+    /// See [`burgers_integrate`](Self::burgers_integrate) for the time
+    /// integrator built on this term. Returns
+    /// [`SpectralError::DimensionMismatch`] if the length of `u` differs
+    /// from `n`, and [`SpectralError::NotPowerOfTwo`] if the grid was built
+    /// by hand with an invalid `n`.
+    pub fn nonlinear_term(&self, u: &[f64]) -> Result<Vec<f64>, SpectralError> {
+        self.check_values(u)?;
+        let u_hat = self.truncated_hat(u)?;
+        let rhs_hat = self.nonlinear_hat(&u_hat)?;
+        self.hat_to_real(&rhs_hat)
+    }
+
+    /// Integrates the periodic Burgers equation
+    /// `u_t + 0.5 * d/dx(u^2) = nu * u_xx` (the conservative form of
+    /// `u_t + u * u_x = nu * u_xx`) for `steps` steps of size `dt` from the
+    /// grid values `u0`, returning the grid values at time `steps * dt`.
+    ///
+    /// # Method
+    ///
+    /// The semi-discrete system is the 2/3-rule Galerkin truncation
+    /// described in [`nonlinear_term`](Self::nonlinear_term): only modes
+    /// with `3 * |q| < n` are retained, and the initial data is projected
+    /// onto that band (modes above the cutoff are discarded, so for
+    /// band-limited `u0` the projection changes nothing). On the retained
+    /// band the spectral ODE is
+    /// `du_hat/dt = -0.5 * i * k * FFT(P (P u)^2) - nu * k^2 * u_hat`,
+    /// advanced with classical fourth-order Runge-Kutta (RK4) in Fourier
+    /// space: every stage inverse-transforms to physical space, squares
+    /// pointwise, transforms back, and truncates. The diffusion term is
+    /// diagonal in Fourier space, but it is *not* applied as an exact
+    /// exponential integrating factor; it is part of the RK4 right-hand
+    /// side, so a linear mode decays with the RK4 amplification factor
+    /// `R(-nu * k^2 * dt)` rather than `exp(-nu * k^2 * dt)`. The zero mode
+    /// has zero right-hand side, so the mean of `u` is preserved exactly
+    /// (up to round-off). For `nu = 0` the semi-discrete truncated system
+    /// conserves energy `sum |u_hat|^2` exactly (the discrete inner product
+    /// of `u` with the conservative nonlinear term vanishes because
+    /// `u * (u^2)_x` integrates to a periodic boundary term and the 2/3
+    /// rule makes the grid quadrature exact); the only energy drift in
+    /// practice is the RK4 time-truncation error, which is fourth order in
+    /// `dt`.
+    ///
+    /// # Stability
+    ///
+    /// RK4 is explicit, so `dt` must resolve the retained spectrum: roughly
+    /// `dt * (k_max * max|u| + nu * k_max^2) < 2.8`, where
+    /// `k_max = 2 * pi * K / length` and `K = (n - 1) / 3` is the retained
+    /// cutoff. This restriction is documented rather than enforced.
+    ///
+    /// `nu` must be finite and nonnegative and `dt` finite and positive;
+    /// violations return [`SpectralError::InvalidInput`], as does a length
+    /// mismatch ([`SpectralError::DimensionMismatch`]). A zero step count is
+    /// a validated no-op returning a clone of `u0` (unprojected).
+    pub fn burgers_integrate(
+        &self,
+        u0: &[f64],
+        nu: f64,
+        dt: f64,
+        steps: usize,
+    ) -> Result<Vec<f64>, SpectralError> {
+        self.check_values(u0)?;
+        validate_nonnegative("nu", nu)?;
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(SpectralError::InvalidInput(format!(
+                "dt must be finite and positive, got {dt}"
+            )));
+        }
+        if steps == 0 {
+            return Ok(u0.to_vec());
+        }
+        let mut u_hat = self.truncated_hat(u0)?;
+        let half_dt = 0.5 * dt;
+        let sixth_dt = dt / 6.0;
+        for _ in 0..steps {
+            let k1 = self.burgers_rhs_hat(&u_hat, nu)?;
+            let stage2: Vec<C64> = u_hat
+                .iter()
+                .zip(&k1)
+                .map(|(&u, &slope)| u + slope * half_dt)
+                .collect();
+            let k2 = self.burgers_rhs_hat(&stage2, nu)?;
+            let stage3: Vec<C64> = u_hat
+                .iter()
+                .zip(&k2)
+                .map(|(&u, &slope)| u + slope * half_dt)
+                .collect();
+            let k3 = self.burgers_rhs_hat(&stage3, nu)?;
+            let stage4: Vec<C64> = u_hat
+                .iter()
+                .zip(&k3)
+                .map(|(&u, &slope)| u + slope * dt)
+                .collect();
+            let k4 = self.burgers_rhs_hat(&stage4, nu)?;
+            u_hat = u_hat
+                .iter()
+                .zip(&k1)
+                .zip(&k2)
+                .zip(&k3)
+                .zip(&k4)
+                .map(|((((u, a), b), c), d)| *u + (*a + *b * 2.0 + *c * 2.0 + *d) * sixth_dt)
+                .collect();
+            self.apply_dealias(&mut u_hat);
+        }
+        self.hat_to_real(&u_hat)
+    }
+}
+
 fn validate_finite(name: &str, value: f64) -> Result<(), SpectralError> {
     if value.is_finite() {
         Ok(())
@@ -722,5 +934,269 @@ mod tests {
         let zero_length = SpectralSolver1d::new(16, 0.0).unwrap_err();
         assert!(matches!(zero_length, SpectralError::InvalidInput(_)));
         assert!(values.iter().all(|&v| v == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod burgers_tests {
+    use super::*;
+
+    fn solver(n: usize, length: f64) -> SpectralSolver1d {
+        SpectralSolver1d::new(n, length).unwrap()
+    }
+
+    /// Grid values of `sum a * sin(2 * pi * q * x / length)` for `(a, q)` pairs.
+    fn sine_values(n: usize, length: f64, modes: &[(f64, f64)]) -> Vec<f64> {
+        (0..n)
+            .map(|j| {
+                let x = length * j as f64 / n as f64;
+                modes
+                    .iter()
+                    .map(|&(amplitude, q)| amplitude * (TAU * q * x / length).sin())
+                    .sum()
+            })
+            .collect()
+    }
+
+    fn to_complex(values: &[f64]) -> Vec<C64> {
+        values.iter().map(|&value| C64::from_real(value)).collect()
+    }
+
+    /// `sum_j |u_j|^2`, equal to `(1 / n) * sum_m |u_hat_m|^2` by Parseval.
+    fn energy_sum(values: &[f64]) -> f64 {
+        let modes = fft(&to_complex(values)).unwrap();
+        modes.iter().map(|mode| mode.norm_sqr()).sum::<f64>() / values.len() as f64
+    }
+
+    /// Amplitude of signed mode `q` in a real grid function: `2 * |u_hat_q| / n`.
+    fn mode_amplitude(values: &[f64], q: usize) -> f64 {
+        let modes = fft(&to_complex(values)).unwrap();
+        2.0 * modes[q].abs() / values.len() as f64
+    }
+
+    fn max_abs(values: &[f64]) -> f64 {
+        values
+            .iter()
+            .fold(0.0_f64, |acc, &value| acc.max(value.abs()))
+    }
+
+    fn max_abs_error(actual: &[f64], expected: impl Fn(usize) -> f64) -> f64 {
+        actual
+            .iter()
+            .enumerate()
+            .map(|(j, &value)| (value - expected(j)).abs())
+            .fold(0.0_f64, f64::max)
+    }
+
+    #[test]
+    fn test_nonlinear_term_matches_analytic_low_modes() {
+        let (n, length) = (64_usize, TAU);
+        let s = solver(n, length);
+        let u = sine_values(n, length, &[(1.0, 1.0), (0.3, 2.0)]);
+        let term = s.nonlinear_term(&u).unwrap();
+        let err = max_abs_error(&term, |j| {
+            let x = TAU * j as f64 / n as f64;
+            let value = x.sin() + 0.3 * (2.0 * x).sin();
+            let deriv = x.cos() + 0.6 * (2.0 * x).cos();
+            -value * deriv
+        });
+        assert!(err < 1e-12, "nonlinear term error {err:e}");
+
+        // Single retained mode q = 8: -0.5 * d/dx(sin^2(8x)) = -4 * sin(16x),
+        // and mode 16 is still inside the retained band for n = 64.
+        let u8 = sine_values(n, length, &[(1.0, 8.0)]);
+        let term8 = s.nonlinear_term(&u8).unwrap();
+        let err8 = max_abs_error(&term8, |j| {
+            let x = TAU * j as f64 / n as f64;
+            -4.0 * (16.0 * x).sin()
+        });
+        assert!(err8 < 1e-12, "single-mode nonlinear term error {err8:e}");
+    }
+
+    #[test]
+    fn test_inviscid_energy_conservation() {
+        let (n, length) = (128_usize, TAU);
+        let s = solver(n, length);
+        let u0 = sine_values(n, length, &[(1.0, 1.0), (0.3, 2.0)]);
+        let (dt, steps) = (0.001_f64, 200_usize);
+        let uf = s.burgers_integrate(&u0, 0.0, dt, steps).unwrap();
+        assert!(uf.iter().all(|value| value.is_finite()));
+        let e0 = energy_sum(&u0);
+        let e1 = energy_sum(&uf);
+        let drift = (e1 - e0).abs() / e0;
+        eprintln!("inviscid energy relative drift over {steps} RK4 steps (dt={dt}): {drift:e}");
+        assert!(drift < 1e-6, "inviscid energy relative drift {drift:e}");
+    }
+
+    #[test]
+    fn test_linear_limit_decay_matches_exponential() {
+        let (n, length) = (64_usize, TAU);
+        let s = solver(n, length);
+        let amplitude0 = 1e-3_f64;
+        let mode_q = 4_usize;
+        let u0 = sine_values(n, length, &[(amplitude0, mode_q as f64)]);
+        let (nu, dt, steps) = (0.5_f64, 0.001_f64, 100_usize);
+        let k = mode_q as f64;
+        let uf = s.burgers_integrate(&u0, nu, dt, steps).unwrap();
+        let expected = amplitude0 * (-nu * k * k * dt * steps as f64).exp();
+        let amplitude = mode_amplitude(&uf, mode_q);
+        let rel = (amplitude - expected).abs() / expected;
+        eprintln!("linear-limit mode amplitude relative error: {rel:e}");
+        assert!(rel < 1e-6, "linear decay relative error {rel:e}");
+    }
+
+    #[test]
+    fn test_viscous_tanh_profile_steepens_is_bounded_and_decays() {
+        let (n, length) = (256_usize, TAU);
+        let s = solver(n, length);
+        let norm = (3.0_f64).tanh();
+        let u0: Vec<f64> = (0..n)
+            .map(|j| {
+                let x = TAU * j as f64 / n as f64;
+                (3.0 * x.sin()).tanh() / norm
+            })
+            .collect();
+        let initial_max = max_abs(&u0);
+        let initial_slope = max_abs(&s.derivative(&u0).unwrap());
+        let e0 = energy_sum(&u0);
+        let (nu, dt, chunk_steps, chunks) = (0.01_f64, 0.001_f64, 100_usize, 20_usize);
+        let mut peak_slope = initial_slope;
+        let mut observed_max = 0.0_f64;
+        let mut u = u0.clone();
+        for chunk in 0..chunks {
+            u = s.burgers_integrate(&u, nu, dt, chunk_steps).unwrap();
+            assert!(u.iter().all(|value| value.is_finite()));
+            let chunk_max = max_abs(&u);
+            observed_max = observed_max.max(chunk_max);
+            assert!(
+                chunk_max <= 1.05 * initial_max,
+                "chunk {chunk} max {chunk_max} exceeds 1.05 * initial max {initial_max}"
+            );
+            let slope = max_abs(&s.derivative(&u).unwrap());
+            peak_slope = peak_slope.max(slope);
+            eprintln!("viscous tanh chunk {chunk}: max={chunk_max:e} slope={slope:e}");
+        }
+        eprintln!(
+            "viscous tanh: initial_slope={initial_slope:e} peak_slope={peak_slope:e} observed_max={observed_max:e} initial_max={initial_max:e}"
+        );
+        assert!(
+            peak_slope > 1.2 * initial_slope,
+            "profile did not steepen: peak {peak_slope:e} vs initial {initial_slope:e}"
+        );
+        let e1 = energy_sum(&u);
+        eprintln!("viscous tanh energy: initial={e0:e} final={e1:e}");
+        // Decay is asserted on the energy rather than the pointwise max:
+        // a small Gibbs bump at the viscous shock keeps max|u| slightly
+        // above the (decaying) plateau value, while the energy drops
+        // substantially (measured ratio ~0.58 at t = 2 for these parameters).
+        assert!(
+            e1 < 0.75 * e0,
+            "viscous energy did not decay enough: {e0:e} -> {e1:e}"
+        );
+    }
+
+    #[test]
+    fn test_dealiasing_filters_nyquist_adjacent_modes() {
+        let (n, length) = (64_usize, TAU);
+        let s = solver(n, length);
+        // q = 31 is adjacent to the Nyquist mode (q = 32) and far outside the
+        // retained band (|q| <= 21): filtering before the product gives zero.
+        let high = sine_values(n, length, &[(1.0, 31.0)]);
+        let term = s.nonlinear_term(&high).unwrap();
+        assert!(term.iter().all(|value| value.is_finite()));
+        let high_max = max_abs(&term);
+        eprintln!("nonlinear term max for q=31 mode: {high_max:e}");
+        assert!(high_max < 1e-12, "dealiased q=31 term {high_max:e}");
+
+        let nyquist: Vec<f64> = (0..n)
+            .map(|j| if j % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let nyq_term = s.nonlinear_term(&nyquist).unwrap();
+        assert!(nyq_term.iter().all(|value| value.is_finite()));
+        assert!(max_abs(&nyq_term) < 1e-12, "dealiased Nyquist term");
+
+        // Filtering before the product: sin(x) + sin(31x) must give the same
+        // nonlinear term as sin(x) alone, i.e. -0.5 * sin(2x), with no alias
+        // pollution from the high mode.
+        let mixed = sine_values(n, length, &[(1.0, 1.0), (1.0, 31.0)]);
+        let mixed_term = s.nonlinear_term(&mixed).unwrap();
+        let err = max_abs_error(&mixed_term, |j| {
+            let x = TAU * j as f64 / n as f64;
+            -0.5 * (2.0 * x).sin()
+        });
+        assert!(err < 1e-12, "mixed-mode dealiased term error {err:e}");
+
+        // Projected initial data stays at zero under inviscid integration.
+        let evolved = s.burgers_integrate(&high, 0.0, 0.001, 10).unwrap();
+        assert!(evolved.iter().all(|value| value.is_finite()));
+        assert!(max_abs(&evolved) < 1e-12, "projected high mode evolved");
+    }
+
+    #[test]
+    fn test_mean_is_preserved() {
+        let (n, length) = (64_usize, TAU);
+        let s = solver(n, length);
+        let u0: Vec<f64> = sine_values(n, length, &[(1.0, 1.0), (0.3, 2.0)])
+            .iter()
+            .map(|value| value + 0.7)
+            .collect();
+        let uf = s.burgers_integrate(&u0, 0.02, 0.001, 50).unwrap();
+        let mean0 = u0.iter().sum::<f64>() / n as f64;
+        let mean1 = uf.iter().sum::<f64>() / n as f64;
+        assert!(
+            (mean1 - mean0).abs() < 1e-12,
+            "mean drift {} -> {}",
+            mean0,
+            mean1
+        );
+    }
+
+    #[test]
+    fn test_burgers_error_cases_and_zero_steps() {
+        let (n, length) = (64_usize, TAU);
+        let s = solver(n, length);
+        let u0 = sine_values(n, length, &[(1.0, 1.0), (0.3, 2.0)]);
+        assert_eq!(
+            s.burgers_integrate(&u0[..32], 0.01, 0.001, 1),
+            Err(SpectralError::DimensionMismatch)
+        );
+        assert_eq!(
+            s.nonlinear_term(&u0[..32]),
+            Err(SpectralError::DimensionMismatch)
+        );
+        for bad_nu in [-0.01_f64, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    s.burgers_integrate(&u0, bad_nu, 0.001, 1),
+                    Err(SpectralError::InvalidInput(_))
+                ),
+                "bad nu {bad_nu}"
+            );
+        }
+        for bad_dt in [0.0_f64, -0.001, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    s.burgers_integrate(&u0, 0.01, bad_dt, 1),
+                    Err(SpectralError::InvalidInput(_))
+                ),
+                "bad dt {bad_dt}"
+            );
+        }
+        let bad = SpectralSolver1d { n: 48, length };
+        assert_eq!(
+            bad.nonlinear_term(&vec![0.0; 48]),
+            Err(SpectralError::NotPowerOfTwo)
+        );
+        assert_eq!(
+            bad.burgers_integrate(&vec![0.0; 48], 0.01, 0.001, 1),
+            Err(SpectralError::NotPowerOfTwo)
+        );
+        // Zero steps is a validated no-op returning the input unchanged,
+        // and validation still happens first.
+        assert_eq!(s.burgers_integrate(&u0, 0.01, 0.001, 0), Ok(u0.clone()));
+        assert!(matches!(
+            s.burgers_integrate(&u0, -1.0, 0.001, 0),
+            Err(SpectralError::InvalidInput(_))
+        ));
     }
 }

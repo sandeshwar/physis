@@ -21,13 +21,24 @@
 //!
 //! # Aggregation
 //!
-//! Within a row i, an off-diagonal entry a_ij is a strong connection when
-//! |a_ij| >= theta * max over k != i of |a_ik|, with theta = 0.25. Rows
+//! Within a row i, an off-diagonal connection to j is strong when the
+//! symmetrised strength s_ij = max(|a_ij|, |a_ji|) satisfies
+//! s_ij >= theta * max over k != i of s_ik, with theta = 0.25. Rows
 //! are visited in increasing index order; the first still-unaggregated
 //! row seeds an aggregate and absorbs its still unaggregated strong
 //! neighbours, smallest index first, up to a maximum aggregate size of
 //! 9. Every unknown therefore ends in exactly one aggregate and the
-//! assignment is fully deterministic.
+//! assignment is fully deterministic. For a symmetric matrix
+//! s_ij = |a_ij|, so this is exactly the classical test. For a
+//! nonsymmetric matrix the transpose term is essential at high
+//! Peclet number: upwind convection-diffusion rows couple strongly
+//! only to upwind (lower-indexed) neighbours, which the lexicographic
+//! pass has already aggregated, so a one-sided test based on row i
+//! alone produces near-singleton aggregates (measured: first coarse
+//! level of 574 from 576 unknowns at eps_diffusion = 0.001, n = 24)
+//! and a diverging hierarchy. Counting a_ji restores aggregates
+//! along the flow (measured sizes [576, 288, 78, 22, 10, 6] on that
+//! operator) without changing any symmetric hierarchy.
 //!
 //! # Smoothed prolongator
 //!
@@ -72,14 +83,18 @@
 //!
 //! # Anisotropic, nonsymmetric, and Krylov-accelerated solves
 //!
-//! Two matrix builders support robustness work beyond the symmetric
+//! Three matrix builders support robustness work beyond the symmetric
 //! Poisson case: poisson2d_aniso for anisotropic diffusion (strong
 //! coupling in x when epsilon is small; on the fine level the
 //! relative per-row strength test therefore keeps y neighbours out
 //! of an aggregate once epsilon falls below theta, giving
 //! semicoarsening along x) and convection_diffusion_2d for
 //! convection-diffusion with an upwind discretization, which is
-//! nonsymmetric and diagonally dominant. For nonsymmetric systems a
+//! nonsymmetric and diagonally dominant, and
+//! poisson2d_aniso_rotated for rotated anisotropy (tensor
+//! K = R diag(1, epsilon) R^T with a nine-point flux-form stencil;
+//! when Kxy > 0 it has positive off-diagonal entries, so the
+//! M-matrix property is lost). For nonsymmetric systems a
 //! plain V-cycle has no clean convergence theory, so gmres_solve
 //! provides restarted GMRES (modified Gram-Schmidt Arnoldi with
 //! Givens rotations and no preconditioner) and
@@ -89,6 +104,25 @@
 //! one V-cycle a fixed linear operator, so right preconditioning
 //! is legitimate without a flexible outer iteration; the docs on
 //! solve_amg_preconditioned_gmres state this contract explicitly.
+//!
+//! Measured limits on the robustness cases (the tests assert these
+//! counts with margin): on the rotated operator (epsilon = 0.01,
+//! theta = pi/4, n = 16) plain AMG converges in 8 cycles with mean
+//! V-cycle factor 0.068 and AMG-GMRES beats plain GMRES 105 to 6
+//! iterations. On the high-Peclet convection operator
+//! (eps_diffusion = 0.001, n = 24) the stationary V-cycle diverges
+//! (relative residual multiplied by a measured factor of about 74
+//! in one cycle), yet the same V-cycle as a GMRES preconditioner
+//! converges in 6 iterations against 99 plain: for strongly
+//! nonsymmetric operators the preconditioned-GMRES path is the
+//! robust one and stationary `solve_amg` must not be assumed to
+//! converge. [`ilu0_preconditioner`] with
+//! `solve_ilu0_preconditioned_gmres` provides an ILU(0) alternative
+//! fixed linear preconditioner (measured 7 iterations against 99
+//! plain on the same high-Peclet operator; ILU(0) is the exact
+//! inverse on tridiagonal matrices). Both preconditioners are
+//! fixed linear operators, so the right-preconditioned GMRES
+//! argument above applies to ILU(0) unchanged.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -96,9 +130,9 @@ use std::fmt;
 
 use crate::sparse::CsrMatrix;
 
-/// Strong-connection threshold theta: an off-diagonal entry is strong
-/// when its magnitude is at least this fraction of the largest
-/// off-diagonal magnitude in its row.
+/// Strong-connection threshold theta: an off-diagonal connection is
+/// strong when its symmetrised strength `max(|a_ij|, |a_ji|)` is at
+/// least this fraction of the largest such strength in its row.
 const THETA: f64 = 0.25;
 
 /// Maximum number of unknowns in one aggregate, seed included.
@@ -345,8 +379,26 @@ fn csr_matmat(a: &CsrMatrix, b: &CsrMatrix) -> Result<CsrMatrix, AmgError> {
 /// Rows are scanned in order. An unaggregated row seeds a new aggregate
 /// and absorbs its unaggregated strong neighbours (smallest index first)
 /// until the aggregate reaches MAX_AGGREGATE_SIZE members.
+///
+/// Strength is measured on the symmetrised connection
+/// `s_ij = max(|a_ij|, |a_ji|)`: a neighbour is a candidate when it
+/// appears in row `i` of `A` or in row `i` of `A^T` (equivalently, in
+/// column `i` of `A`), and it is strong when `s_ij` is at least
+/// `THETA` times the largest `s_ik` over `k != i`. For a symmetric
+/// matrix `s_ij = |a_ij|` and this is exactly the classical relative
+/// strength test. For a nonsymmetric matrix the transpose term
+/// matters: in upwind convection-diffusion the strong entries of a
+/// row point at the upwind (lower-indexed) neighbours, which the
+/// lexicographic greedy pass has usually already aggregated, so a
+/// one-sided test based on row `i` alone leaves almost every seed a
+/// singleton at high Peclet number and the hierarchy stops
+/// coarsening. The transpose entry `a_ji` is large precisely for the
+/// downwind (higher-indexed) neighbour whose own row couples strongly
+/// back to the seed, so counting it restores genuine aggregates
+/// along the flow while leaving every symmetric case unchanged.
 fn aggregate(matrix: &CsrMatrix) -> Vec<Vec<usize>> {
     let n = matrix.nrows;
+    let transpose = transpose_csr(matrix);
     let mut aggregate_of: Vec<Option<usize>> = vec![None; n];
     let mut aggregates: Vec<Vec<usize>> = Vec::new();
     for seed in 0..n {
@@ -355,20 +407,25 @@ fn aggregate(matrix: &CsrMatrix) -> Vec<Vec<usize>> {
         }
         let aggregate_index = aggregates.len();
         let mut members = vec![seed];
-        let (cols, data) = row_entries(matrix, seed);
-        let max_off_diagonal = cols
-            .iter()
-            .zip(data)
-            .filter(|entry| *entry.0 != seed)
-            .map(|entry| entry.1.abs())
-            .fold(0.0f64, f64::max);
-        if max_off_diagonal > 0.0 {
-            let threshold = THETA * max_off_diagonal;
-            let mut strong: Vec<usize> = cols
-                .iter()
-                .zip(data)
-                .filter(|entry| *entry.0 != seed && entry.1.abs() >= threshold)
-                .map(|entry| *entry.0)
+        // Symmetrised connection strengths s_seed,j for every neighbour
+        // appearing in row seed of A or of A^T.
+        let mut strength: HashMap<usize, f64> = HashMap::new();
+        for source in [matrix, &transpose] {
+            let (cols, data) = row_entries(source, seed);
+            for (&col, &value) in cols.iter().zip(data) {
+                if col != seed {
+                    let slot = strength.entry(col).or_insert(0.0);
+                    *slot = slot.max(value.abs());
+                }
+            }
+        }
+        let max_strength = strength.values().cloned().fold(0.0f64, f64::max);
+        if max_strength > 0.0 {
+            let threshold = THETA * max_strength;
+            let mut strong: Vec<usize> = strength
+                .into_iter()
+                .filter(|&(_, value)| value >= threshold)
+                .map(|(col, _)| col)
                 .collect();
             strong.sort_unstable();
             strong.dedup();
@@ -991,6 +1048,130 @@ pub fn poisson2d_aniso(n: usize, epsilon: f64) -> CsrMatrix {
     csr_from_rows(size, size, rows)
 }
 
+/// Builds the rotated-anisotropic diffusion operator `-div(K grad u)`
+/// on an `n` by `n` interior grid with unknown numbering row-major over
+/// the grid, where the diffusion tensor is
+/// `K = R diag(1, epsilon) R^T` and `R` is rotation through `theta`.
+/// The tensor components are
+///
+/// ```text
+/// Kxx = cos^2(theta) + epsilon sin^2(theta)
+/// Kyy = sin^2(theta) + epsilon cos^2(theta)
+/// Kxy = cos(theta) sin(theta) (1 - epsilon)
+/// ```
+///
+/// # Finite-volume derivation of the nine-point stencil
+///
+/// The grid spacing is `h = 1 / (n + 1)`. Integrating `-div(K grad u)`
+/// over the dual cell around a grid point `P` turns the operator into
+/// a sum of outward face fluxes. The east-face flux is
+/// `Kxx u_x + Kxy u_y` there, with the normal derivative
+/// `u_x ~= (u_E - u_P) / h` and the tangential derivative obtained by
+/// averaging along the face: interpolating `(u_N + u_NE) / 2` at
+/// `(x + h/2, y + h)` and `(u_S + u_SE) / 2` at `(x + h/2, y - h)` and
+/// differencing over `2h` gives
+/// `u_y ~= (u_N + u_NE - u_S - u_SE) / (4h)` at the east face.
+/// The west, north and south face fluxes use the cyclic analogues
+/// (tangential derivative averaged from the two neighbouring faces in
+/// the tangential direction). Writing the scaled operator
+/// `h^2 * (-div(K grad u))` as minus the sum of the four scaled face
+/// fluxes `h * F_face` (the overall `1 / h^2` factor is omitted,
+/// matching `poisson2d_aniso` and `sparse::poisson2d`), the cross
+/// terms in the two cardinal directions cancel in pairs and the
+/// diagonal-neighbour terms accumulate, giving the standard stencil
+///
+/// ```text
+/// u_NW (+Kxy/2)   u_N (-Kyy)    u_NE (-Kxy/2)
+/// u_W  (-Kxx)     u_P (2(Kxx+Kyy))  u_E (-Kxx)
+/// u_SW (-Kxy/2)   u_S (-Kyy)    u_SE (+Kxy/2)
+/// ```
+///
+/// Neighbours outside the grid are Dirichlet boundary values (zero),
+/// so those entries are omitted while the diagonal keeps all four
+/// face contributions, exactly as in the other builders here. The
+/// omission of a boundary neighbour never breaks symmetry: the
+/// stencil coefficient depends only on the neighbour offset and
+/// `c_{-delta} = c_{delta}` for every offset, so the entry written
+/// for a pair of unknowns is the identical floating-point value in
+/// both rows and the assembled matrix is exactly symmetric by
+/// construction. For `epsilon > 0` the tensor `K` is symmetric
+/// positive definite (its eigenvalues are `1` and `epsilon`), and
+/// the tests verify that the assembled Dirichlet matrix is SPD by
+/// a dense Cholesky factorisation on representative sizes.
+///
+/// # Loss of the M-matrix property
+///
+/// When `Kxy > 0` (for example `0 < theta < pi/2` with
+/// `epsilon < 1`), the NW and SE entries `+Kxy / 2` are positive
+/// off-diagonal entries: the matrix is then neither an M-matrix nor
+/// diagonally dominant (an interior row has off-diagonal absolute
+/// sum `2(Kxx + Kyy) + 2|Kxy|`, exceeding the diagonal). Classical
+/// AMG assumptions that lean on the M-matrix property (strength of
+/// connection from negative off-diagonals, Gauss-Seidel smoothing
+/// theory for M-matrices) therefore do not directly apply; the
+/// convergence tests below measure what the smoothed-aggregation
+/// hierarchy actually does on the rotated operator instead of
+/// assuming it.
+///
+/// Assembly is by explicit dense accumulation of the stencil into an
+/// `(n^2)` by `(n^2)` array followed by conversion to CSR, which is
+/// `O(n^4)` in memory and intended for the small grids used in the
+/// tests. `theta = 0` recovers `poisson2d_aniso(n, epsilon)`
+/// exactly, and `epsilon = 1` recovers the isotropic
+/// `sparse::poisson2d(n)` for every `theta` (then `K` is the
+/// identity). `epsilon` is expected to be positive and finite so
+/// that `K` is a diffusion tensor; other values still assemble the
+/// same arithmetic stencil. Passing `n = 0` gives the empty matrix.
+pub fn poisson2d_aniso_rotated(n: usize, epsilon: f64, theta: f64) -> CsrMatrix {
+    if n == 0 {
+        return csr_from_rows(0, 0, Vec::new());
+    }
+    let size = n * n;
+    let (sine, cosine) = theta.sin_cos();
+    let kxx = cosine * cosine + epsilon * sine * sine;
+    let kyy = sine * sine + epsilon * cosine * cosine;
+    let kxy = cosine * sine * (1.0 - epsilon);
+    let diagonal = 2.0 * (kxx + kyy);
+    let half_cross = 0.5 * kxy;
+    // (dx, dy, coefficient) for the eight neighbours; the coefficient
+    // is unchanged under (dx, dy) -> (-dx, -dy), which is what makes
+    // the dense assembly below exactly symmetric.
+    let stencil: [(i32, i32, f64); 8] = [
+        (1, 0, -kxx),
+        (-1, 0, -kxx),
+        (0, 1, -kyy),
+        (0, -1, -kyy),
+        (1, 1, -half_cross),
+        (-1, -1, -half_cross),
+        (-1, 1, half_cross),
+        (1, -1, half_cross),
+    ];
+    let mut dense = vec![vec![0.0f64; size]; size];
+    for iy in 0..n {
+        for ix in 0..n {
+            let index = iy * n + ix;
+            dense[index][index] = diagonal;
+            for &(dx, dy, coefficient) in &stencil {
+                let jx = ix as i32 + dx;
+                let jy = iy as i32 + dy;
+                if jx >= 0 && jy >= 0 && (jx as usize) < n && (jy as usize) < n {
+                    dense[index][jy as usize * n + jx as usize] += coefficient;
+                }
+            }
+        }
+    }
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(size);
+    for row in dense {
+        let entries: Vec<(usize, f64)> = row
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, value)| value != 0.0)
+            .collect();
+        rows.push(entries);
+    }
+    csr_from_rows(size, size, rows)
+}
+
 /// Builds a two-dimensional convection-diffusion operator
 /// -eps_diffusion Laplacian u + velocity dot grad u on an n by n
 /// interior grid over the unit square, with Dirichlet boundary
@@ -1091,34 +1272,49 @@ fn validate_gmres_inputs(
     Ok(euclidean_norm(b))
 }
 
-/// Applies the GMRES preconditioner to one vector: the identity when
-/// hierarchy is None, otherwise one V-cycle from a zero starting
-/// vector with the fixed PRE_SMOOTH / POST_SMOOTH sweep counts.
+/// Preconditioner variants understood by the shared GMRES core.
+/// `Amg` applies one fixed V-cycle (see
+/// `solve_amg_preconditioned_gmres`); `Ilu` applies one ILU(0)
+/// triangular-solve sweep (see `ilu0_preconditioner`). Both are
+/// fixed linear operators, so standard right-preconditioned GMRES
+/// applies to either.
+enum GmresPreconditioner<'a> {
+    None,
+    Amg(&'a AmgHierarchy),
+    Ilu(&'a Ilu0),
+}
+
+/// Applies the GMRES preconditioner to one vector: the identity for
+/// `GmresPreconditioner::None`, otherwise the chosen fixed linear
+/// preconditioner (one V-cycle from a zero starting vector with the
+/// fixed PRE_SMOOTH / POST_SMOOTH sweep counts, or one ILU(0) apply).
 fn apply_gmres_preconditioner(
-    hierarchy: Option<&AmgHierarchy>,
+    preconditioner: &GmresPreconditioner,
     vector: &[f64],
 ) -> Result<Vec<f64>, AmgError> {
-    match hierarchy {
-        None => Ok(vector.to_vec()),
-        Some(h) => {
+    match preconditioner {
+        GmresPreconditioner::None => Ok(vector.to_vec()),
+        GmresPreconditioner::Amg(h) => {
             let mut z = vec![0.0f64; vector.len()];
             vcycle(h, 0, vector, &mut z, PRE_SMOOTH, POST_SMOOTH)?;
             Ok(z)
         }
+        GmresPreconditioner::Ilu(ilu) => ilu.apply(vector),
     }
 }
 
-/// Restarted GMRES shared core. With hierarchy None this is plain
-/// GMRES; with Some(h) it is right-preconditioned GMRES for the
-/// operator A M^{-1}, where M^{-1} is one fixed V-cycle on h, and
-/// the returned solution is M^{-1} applied to the Arnoldi correction.
+/// Restarted GMRES shared core. With `GmresPreconditioner::None`
+/// this is plain GMRES; with an AMG or ILU variant it is
+/// right-preconditioned GMRES for the operator A M^{-1}, where
+/// M^{-1} is the chosen fixed linear preconditioner, and the
+/// returned solution is M^{-1} applied to the Arnoldi correction.
 fn gmres_core(
     a: &CsrMatrix,
     b: &[f64],
     restart: usize,
     tol: f64,
     max_iter: usize,
-    hierarchy: Option<&AmgHierarchy>,
+    preconditioner: &GmresPreconditioner,
     operation: &str,
 ) -> Result<GmresResult, AmgError> {
     let rhs_norm = validate_gmres_inputs(a, b, restart, tol, max_iter, operation)?;
@@ -1165,7 +1361,7 @@ fn gmres_core(
         givens_rhs[0] = beta;
         let mut steps = 0usize;
         for column in 0..steps_budget {
-            let preconditioned = apply_gmres_preconditioner(hierarchy, &basis[column])?;
+            let preconditioned = apply_gmres_preconditioner(preconditioner, &basis[column])?;
             let mut w = a
                 .try_matvec(&preconditioned)
                 .map_err(|error| mismatch(error.to_string()))?;
@@ -1271,7 +1467,15 @@ pub fn gmres_solve(
     tol: f64,
     max_iter: usize,
 ) -> Result<GmresResult, AmgError> {
-    gmres_core(a, b, restart, tol, max_iter, None, "gmres_solve")
+    gmres_core(
+        a,
+        b,
+        restart,
+        tol,
+        max_iter,
+        &GmresPreconditioner::None,
+        "gmres_solve",
+    )
 }
 
 /// Solves A x = b by restarted GMRES right-preconditioned with one
@@ -1332,16 +1536,222 @@ pub fn solve_amg_preconditioned_gmres(
         restart,
         tol,
         max_iter,
-        Some(&hierarchy),
+        &GmresPreconditioner::Amg(&hierarchy),
         "solve_amg_preconditioned_gmres",
+    )
+}
+
+/// ILU(0) factorisation of a sparse matrix, in the sparsity pattern
+/// of the original matrix.
+///
+/// The stored CSR matrix packs the unit-lower factor `L` (strictly
+/// lower entries, with the diagonal understood to be one) and the
+/// upper factor `U` (diagonal and strictly upper entries) of the
+/// incomplete LU factorisation built by [`ilu0_preconditioner`].
+/// Applying the preconditioner is one forward and one backward
+/// triangular sweep; see [`Ilu0::apply`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ilu0 {
+    lu: CsrMatrix,
+}
+
+impl Ilu0 {
+    /// Applies the ILU(0) preconditioner to one vector: returns the
+    /// vector `x` with `L U x = b` for the stored factors, computed
+    /// by forward substitution with the unit-lower `L` followed by
+    /// backward substitution with `U`. This is a fixed linear
+    /// operator in `b`, which is what makes it usable as a
+    /// right preconditioner for GMRES.
+    ///
+    /// Returns `AmgError::DimensionMismatch` if `b` has the wrong
+    /// length, and `AmgError::InvalidInput` if a stored diagonal
+    /// pivot is zero/non-finite or the result is non-finite (neither
+    /// can happen for a factorisation built by
+    /// `ilu0_preconditioner`, which rejects those cases up front).
+    pub fn apply(&self, b: &[f64]) -> Result<Vec<f64>, AmgError> {
+        if b.len() != self.lu.nrows {
+            return Err(mismatch(format!(
+                "ilu0 apply expects a vector of length {}, got {}",
+                self.lu.nrows,
+                b.len()
+            )));
+        }
+        let n = self.lu.nrows;
+        let mut y = vec![0.0f64; n];
+        for row in 0..n {
+            let mut sum = b[row];
+            let (cols, data) = row_entries(&self.lu, row);
+            for (&col, &value) in cols.iter().zip(data) {
+                if col < row {
+                    sum -= value * y[col];
+                }
+            }
+            y[row] = sum;
+        }
+        let mut x = vec![0.0f64; n];
+        for row in (0..n).rev() {
+            let mut sum = y[row];
+            let mut diagonal = 0.0f64;
+            let (cols, data) = row_entries(&self.lu, row);
+            for (&col, &value) in cols.iter().zip(data) {
+                if col > row {
+                    sum -= value * x[col];
+                } else if col == row {
+                    diagonal = value;
+                }
+            }
+            if diagonal == 0.0 || !diagonal.is_finite() {
+                return Err(invalid(format!(
+                    "ilu0 apply encountered a zero diagonal pivot in row {row}"
+                )));
+            }
+            x[row] = sum / diagonal;
+        }
+        if x.iter().any(|value| !value.is_finite()) {
+            return Err(invalid(
+                "ilu0 apply produced a non-finite solution".to_string(),
+            ));
+        }
+        Ok(x)
+    }
+}
+
+/// Builds the ILU(0) preconditioner of a square matrix `a`: an
+/// incomplete LU factorisation that keeps exactly the sparsity
+/// pattern of `a` and drops all fill.
+///
+/// The factorisation runs row by row (the IKJ form). For each stored
+/// lower entry column `k < i` of row `i`, the multiplier
+/// `l_ik = a_ik / u_kk` is formed from the current (already updated)
+/// row entry, stored in place of `a_ik`, and the trailing row update
+/// `a_ij -= l_ik * u_kj` is applied only to columns `j > k` that are
+/// already stored in row `i` -- that restriction is the `(0)` in
+/// ILU(0). Duplicate stored entries are summed. The intended use is
+/// as a fixed linear preconditioner for GMRES (see
+/// `solve_ilu0_preconditioned_gmres`); on upwind convection-diffusion
+/// operators, which are diagonally dominant and nearly lower
+/// triangular in row-major ordering, ILU(0) captures the strong
+/// upwind couplings exactly in pattern and is a robust alternative
+/// to the AMG V-cycle, whose stationary form can diverge on
+/// strongly nonsymmetric operators (see the high-Peclet test).
+///
+/// Returns `AmgError::DimensionMismatch` if `a` is not square or is
+/// structurally inconsistent, and `AmgError::InvalidInput` if `a` is
+/// empty, contains a non-finite entry, or the factorisation breaks
+/// down with a zero/non-finite pivot (including a missing diagonal
+/// entry, which is a zero pivot).
+pub fn ilu0_preconditioner(a: &CsrMatrix) -> Result<Ilu0, AmgError> {
+    validate_square(a, "ilu0_preconditioner")?;
+    let n = a.nrows;
+    if n == 0 {
+        return Err(invalid("ILU(0) requires a non-empty matrix".to_string()));
+    }
+    let mut rows: Vec<HashMap<usize, f64>> = Vec::with_capacity(n);
+    for row in 0..n {
+        let mut entries: HashMap<usize, f64> = HashMap::new();
+        let (cols, data) = row_entries(a, row);
+        for (&col, &value) in cols.iter().zip(data) {
+            if !value.is_finite() {
+                return Err(invalid(format!(
+                    "non-finite entry ({row}, {col}) in ILU(0) input"
+                )));
+            }
+            *entries.entry(col).or_insert(0.0) += value;
+        }
+        rows.push(entries);
+    }
+    for i in 0..n {
+        let mut lower: Vec<usize> = rows[i].keys().cloned().filter(|&col| col < i).collect();
+        lower.sort_unstable();
+        for k in lower {
+            let pivot = rows[k].get(&k).copied().unwrap_or(0.0);
+            if pivot == 0.0 || !pivot.is_finite() {
+                return Err(invalid(format!("ILU(0) breakdown: zero pivot in row {k}")));
+            }
+            let multiplier = rows[i][&k] / pivot;
+            let upper_k: Vec<(usize, f64)> = rows[k]
+                .iter()
+                .filter(|entry| *entry.0 > k)
+                .map(|(&col, &value)| (col, value))
+                .collect();
+            rows[i].insert(k, multiplier);
+            for (col, upper_value) in upper_k {
+                if let Some(slot) = rows[i].get_mut(&col) {
+                    *slot -= multiplier * upper_value;
+                }
+            }
+        }
+        let diagonal = rows[i].get(&i).copied().unwrap_or(0.0);
+        if diagonal == 0.0 || !diagonal.is_finite() {
+            return Err(invalid(format!("ILU(0) breakdown: zero pivot in row {i}")));
+        }
+    }
+    let mut csr_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n);
+    for row in rows {
+        let mut entries: Vec<(usize, f64)> =
+            row.into_iter().filter(|&(_, value)| value != 0.0).collect();
+        entries.sort_by_key(|&(col, _)| col);
+        csr_rows.push(entries);
+    }
+    Ok(Ilu0 {
+        lu: csr_from_rows(n, n, csr_rows),
+    })
+}
+
+/// Solves A x = b by restarted GMRES right-preconditioned with one
+/// ILU(0) application ([`ilu0_preconditioner`] followed by
+/// [`Ilu0::apply`]).
+///
+/// ILU(0) application is a fixed linear operator (two triangular
+/// sweeps), so GMRES is run in standard right-preconditioned form
+/// on A M^{-1} y = b with x = M^{-1} y, exactly as in
+/// `solve_amg_preconditioned_gmres`. Convergence behaviour is
+/// otherwise identical to `gmres_solve`: start at x = 0, stop when
+/// the true relative residual is at most tol, and count total
+/// Arnoldi steps.
+///
+/// Returns the same errors as `gmres_solve`, plus any error from
+/// building the ILU(0) factorisation (for example a zero pivot).
+pub fn solve_ilu0_preconditioned_gmres(
+    a: &CsrMatrix,
+    b: &[f64],
+    restart: usize,
+    tol: f64,
+    max_iter: usize,
+) -> Result<GmresResult, AmgError> {
+    let rhs_norm = validate_gmres_inputs(
+        a,
+        b,
+        restart,
+        tol,
+        max_iter,
+        "solve_ilu0_preconditioned_gmres",
+    )?;
+    if rhs_norm == 0.0 {
+        return Ok(GmresResult {
+            x: vec![0.0f64; a.nrows],
+            iterations: 0,
+            rel_residual: 0.0,
+        });
+    }
+    let ilu = ilu0_preconditioner(a)?;
+    gmres_core(
+        a,
+        b,
+        restart,
+        tol,
+        max_iter,
+        &GmresPreconditioner::Ilu(&ilu),
+        "solve_ilu0_preconditioned_gmres",
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AmgError, build_hierarchy, convection_diffusion_2d, csr_matmat, gmres_solve, jacobi_sweep,
-        poisson2d_aniso, solve_amg, solve_amg_preconditioned_gmres, transpose_csr, vcycle,
+        AmgError, build_hierarchy, convection_diffusion_2d, csr_matmat, gmres_solve,
+        ilu0_preconditioner, jacobi_sweep, poisson2d_aniso, poisson2d_aniso_rotated, solve_amg,
+        solve_amg_preconditioned_gmres, solve_ilu0_preconditioned_gmres, transpose_csr, vcycle,
     };
     use crate::sparse::{CsrMatrix, pcg, poisson2d};
 
@@ -1772,6 +2182,319 @@ mod tests {
         );
     }
 
+    /// Dense Cholesky factorisation succeeds (used to verify that a
+    /// small assembled matrix is symmetric positive definite).
+    fn cholesky_succeeds(dense: &[Vec<f64>]) -> bool {
+        let n = dense.len();
+        let mut lower = vec![vec![0.0f64; n]; n];
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = dense[i][j];
+                for (&lower_i, &lower_j) in lower[i].iter().zip(&lower[j]).take(j) {
+                    sum -= lower_i * lower_j;
+                }
+                if i == j {
+                    if sum.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                        return false;
+                    }
+                    lower[i][j] = sum.sqrt();
+                } else {
+                    lower[i][j] = sum / lower[j][j];
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn rotated_aniso_structure_limits_and_spd() {
+        // theta = 0 recovers the axis-aligned builder exactly.
+        assert_eq!(
+            poisson2d_aniso_rotated(4, 0.01, 0.0).to_dense(),
+            poisson2d_aniso(4, 0.01).to_dense()
+        );
+        // epsilon = 1 is the isotropic Laplacian for every theta
+        // (K is then the identity, up to rounding in cos^2 + sin^2).
+        let rotated_iso = poisson2d_aniso_rotated(4, 1.0, 0.7).to_dense();
+        let plain_iso = poisson2d(4).to_dense();
+        for (row_a, row_b) in rotated_iso.iter().zip(&plain_iso) {
+            for (&value_a, &value_b) in row_a.iter().zip(row_b) {
+                assert!(
+                    (value_a - value_b).abs() < 1e-12,
+                    "isotropic entry {value_a} != {value_b}"
+                );
+            }
+        }
+        // Centre row at theta = pi/4, epsilon = 0.01: Kxx = Kyy = 0.505
+        // and Kxy = 0.495, so cardinal entries are -0.505, NE/SW entries
+        // -Kxy/2 = -0.2475 and NW/SE entries +Kxy/2 = +0.2475.
+        let matrix3 = poisson2d_aniso_rotated(3, 0.01, std::f64::consts::FRAC_PI_4);
+        let dense3 = matrix3.to_dense();
+        let expected_centre = [
+            -0.2475, -0.505, 0.2475, -0.505, 2.02, -0.505, 0.2475, -0.505, -0.2475,
+        ];
+        for (column, (&actual, &expected)) in
+            dense3[4].iter().zip(expected_centre.iter()).enumerate()
+        {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "centre entry ({column}) {actual} != {expected}"
+            );
+        }
+        // The positive NW/SE off-diagonals (columns 2 and 6) are the
+        // advertised loss of the M-matrix property: the matrix is not
+        // diagonally dominant. A 3 by 3 grid has 49 stored entries
+        // (4 corners x 4, 4 edges x 6, 1 centre x 9).
+        assert!(dense3[4][2] > 0.0 && dense3[4][6] > 0.0);
+        assert!(!matrix3.is_diagonally_dominant());
+        assert_eq!(matrix3.nnz(), 49);
+        // theta = pi/2 swaps the tensor axes: x neighbours -epsilon,
+        // y neighbours -1, diagonal 2.02.
+        let dense90 = poisson2d_aniso_rotated(3, 0.01, std::f64::consts::FRAC_PI_2).to_dense();
+        let expected90 = [0.0, -1.0, 0.0, -0.01, 2.02, -0.01, 0.0, -1.0, 0.0];
+        for (&actual, &expected) in dense90[4].iter().zip(expected90.iter()) {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "pi/2 centre entry {actual} != {expected}"
+            );
+        }
+        // The empty grid is the empty matrix.
+        assert_eq!(poisson2d_aniso_rotated(0, 0.01, 0.7).nrows, 0);
+        // Symmetric by construction and SPD (dense Cholesky succeeds)
+        // across representative sizes, anisotropies and rotations.
+        for (n, epsilon, theta) in [
+            (16usize, 0.01f64, std::f64::consts::FRAC_PI_4),
+            (8usize, 0.001f64, 0.7f64),
+            (8usize, 0.1f64, -0.9f64),
+        ] {
+            let matrix = poisson2d_aniso_rotated(n, epsilon, theta);
+            assert!(
+                matrix.is_symmetric(1e-12),
+                "n={n} epsilon={epsilon} theta={theta} is not symmetric"
+            );
+            assert!(
+                cholesky_succeeds(&matrix.to_dense()),
+                "n={n} epsilon={epsilon} theta={theta} is not SPD"
+            );
+        }
+        let hierarchy = build_hierarchy(
+            &poisson2d_aniso_rotated(16, 0.01, std::f64::consts::FRAC_PI_4),
+            20,
+            8,
+        )
+        .unwrap();
+        assert_strictly_decreasing(&hierarchy.sizes());
+    }
+
+    #[test]
+    fn rotated_amg_measured_and_amg_gmres_beats_plain_gmres() {
+        // Measured on this code (n = 16, epsilon = 0.01, theta = pi/4,
+        // pattern right-hand side, tolerance 1e-9): hierarchy sizes
+        // [256, 64, 36, 8], plain AMG reaches the tolerance in 8 V-cycles
+        // with geometric-mean factor 0.068 over the first 10 cycles,
+        // plain GMRES(30) takes 105 iterations and AMG-preconditioned
+        // GMRES(30) takes 6. Plain AMG therefore does not stall on the
+        // rotated operator despite the positive off-diagonal entries
+        // (mean factor well below 0.8), so no remedy beyond the
+        // symmetrised-strength aggregation documented on `aggregate`
+        // was needed here; the bounds below carry roughly a factor of
+        // two of margin over the measured counts, and the
+        // AMG-preconditioned run beats plain GMRES by far more than
+        // the required factor of three (measured 6 against 105).
+        let matrix = poisson2d_aniso_rotated(16, 0.01, std::f64::consts::FRAC_PI_4);
+        assert!(matrix.is_symmetric(1e-12));
+        let hierarchy = build_hierarchy(&matrix, 20, 8).unwrap();
+        assert_strictly_decreasing(&hierarchy.sizes());
+        let rhs = pattern_rhs(256);
+        let solved = solve_amg(&matrix, &rhs, 1e-9, 100).unwrap();
+        let mut x = vec![0.0f64; 256];
+        let first = rel_residual(&matrix, &x, &rhs);
+        let mut previous = first;
+        for _ in 0..10 {
+            vcycle(&hierarchy, 0, &rhs, &mut x, 3, 3).unwrap();
+            previous = rel_residual(&matrix, &x, &rhs);
+        }
+        let factor = (previous / first).powf(0.1);
+        let plain = gmres_solve(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        let prec = solve_amg_preconditioned_gmres(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        println!(
+            "rotated eps=0.01 theta=pi/4 n=16 tol 1e-9: sizes={:?} AMG cycles={} mean_factor_10={:.4} plain GMRES(30)={} AMG-GMRES(30)={}",
+            hierarchy.sizes(),
+            solved.cycles,
+            factor,
+            plain.iterations,
+            prec.iterations
+        );
+        assert!(solved.rel_residual <= 1e-9);
+        assert!(rel_residual(&matrix, &solved.x, &rhs) <= 1e-9);
+        assert!(rel_residual(&matrix, &plain.x, &rhs) <= 1e-9);
+        assert!(rel_residual(&matrix, &prec.x, &rhs) <= 1e-9);
+        assert!(
+            solved.cycles <= 16,
+            "AMG needed {} cycles (measured 8)",
+            solved.cycles
+        );
+        assert!(
+            factor < 0.2,
+            "mean V-cycle factor {factor} (measured 0.068)"
+        );
+        assert!(
+            plain.iterations <= 200,
+            "plain GMRES took {} iterations (measured 105)",
+            plain.iterations
+        );
+        assert!(
+            prec.iterations <= 12,
+            "AMG-GMRES took {} iterations (measured 6)",
+            prec.iterations
+        );
+        assert!(
+            3 * prec.iterations <= plain.iterations,
+            "AMG-GMRES {} not at most a third of plain GMRES {}",
+            prec.iterations,
+            plain.iterations
+        );
+    }
+
+    #[test]
+    fn high_peclet_convection_amg_gmres_beats_plain_gmres() {
+        // Measured on this code (n = 24, epsilon = 0.001, velocity
+        // (1, 0.3), pattern right-hand side, tolerance 1e-9,
+        // GMRES(30) with max_iter 10000): plain GMRES takes 99
+        // iterations and AMG-preconditioned GMRES takes 6, with
+        // hierarchy sizes [576, 288, 78, 22, 10, 6] under the
+        // symmetrised-strength aggregation. The earlier one-sided
+        // strength test left 574 near-singleton aggregates at the
+        // first level, the V-cycle diverged astronomically and
+        // AMG-GMRES stagnated (relative residual 0.66 after 10000
+        // iterations). The stationary V-cycle still diverges on
+        // this strongly nonsymmetric operator (one cycle from zero
+        // multiplies the relative residual by a measured factor of
+        // about 74), so `solve_amg` is deliberately not asserted
+        // here: the robust path for this operator is the same
+        // V-cycle used as a GMRES preconditioner, which is
+        // asserted below to beat plain GMRES by more than a factor
+        // of three (measured 6 against 99).
+        let matrix = convection_diffusion_2d(24, 0.001, [1.0, 0.3]);
+        assert!(!matrix.is_symmetric(1e-9), "upwind matrix is nonsymmetric");
+        assert!(matrix.is_diagonally_dominant());
+        let hierarchy = build_hierarchy(&matrix, 20, 8).unwrap();
+        assert_strictly_decreasing(&hierarchy.sizes());
+        let rhs = pattern_rhs(576);
+        let mut x = vec![0.0f64; 576];
+        vcycle(&hierarchy, 0, &rhs, &mut x, 3, 3).unwrap();
+        let after_one = rel_residual(&matrix, &x, &rhs);
+        println!(
+            "high-peclet: stationary V-cycle relres after 1 cycle = {after_one:.3e} (measured divergence, factor ~74)"
+        );
+        assert!(
+            after_one > 1.0,
+            "expected the measured stationary divergence, got {after_one}"
+        );
+        let plain = gmres_solve(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        let prec = solve_amg_preconditioned_gmres(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        println!(
+            "high-peclet: n=24 eps=0.001 tol 1e-9: sizes={:?} plain GMRES(30)={} AMG-GMRES(30)={}",
+            hierarchy.sizes(),
+            plain.iterations,
+            prec.iterations
+        );
+        assert!(plain.rel_residual <= 1e-9);
+        assert!(prec.rel_residual <= 1e-9);
+        assert!(rel_residual(&matrix, &plain.x, &rhs) <= 1e-9);
+        assert!(rel_residual(&matrix, &prec.x, &rhs) <= 1e-9);
+        assert!(
+            plain.iterations <= 150,
+            "plain GMRES took {} iterations (measured 99)",
+            plain.iterations
+        );
+        assert!(
+            prec.iterations <= 12,
+            "AMG-GMRES took {} iterations (measured 6)",
+            prec.iterations
+        );
+        assert!(
+            3 * prec.iterations <= plain.iterations,
+            "AMG-GMRES {} not at most a third of plain {}",
+            prec.iterations,
+            plain.iterations
+        );
+    }
+    #[test]
+    fn ilu0_preconditioner_measured_on_convection() {
+        // ILU(0) is exact on a tridiagonal matrix: the LU
+        // factorisation of a tridiagonal matrix has no fill outside
+        // the diagonal band, so dropping fill changes nothing.
+        // Measured L2 error of `apply(A x)` against `x` on
+        // poisson1d(16) is 1.9e-15; the bound below carries a wide
+        // margin. A non-eigenmode vector is used so the check is not
+        // accidentally trivial.
+        let tri = poisson1d(16);
+        let ilu_tri = ilu0_preconditioner(&tri).unwrap();
+        let exact: Vec<f64> = sin_mode_1d(16)
+            .iter()
+            .map(|value| 3.0 * value + 0.25)
+            .collect();
+        let rhs_tri = tri.try_matvec(&exact).unwrap();
+        let back = ilu_tri.apply(&rhs_tri).unwrap();
+        let error_norm: f64 = back
+            .iter()
+            .zip(&exact)
+            .map(|(actual, expected)| (actual - expected) * (actual - expected))
+            .sum::<f64>()
+            .sqrt();
+        assert!(error_norm < 1e-12, "tridiagonal ILU(0) error {error_norm}");
+        // Error and edge cases.
+        let empty = CsrMatrix::from_dense(&[]);
+        let err = ilu0_preconditioner(&empty).unwrap_err();
+        assert!(matches!(err, AmgError::InvalidInput(_)), "{err:?}");
+        let rectangular = CsrMatrix::from_dense(&[vec![1.0, 0.0, -1.0], vec![0.0, 2.0, 1.0]]);
+        let err = ilu0_preconditioner(&rectangular).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)), "{err:?}");
+        let zero_pivot = CsrMatrix::from_dense(&[vec![0.0, 1.0], vec![1.0, 0.0]]);
+        let err = ilu0_preconditioner(&zero_pivot).unwrap_err();
+        assert!(matches!(err, AmgError::InvalidInput(_)), "{err:?}");
+        let err = ilu_tri.apply(&[1.0, 2.0]).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)), "{err:?}");
+        // Measured on the high-Peclet convection case (n = 24,
+        // epsilon = 0.001, velocity (1, 0.3), pattern right-hand
+        // side, tolerance 1e-9, GMRES(30)): plain GMRES takes 99
+        // iterations and ILU(0)-preconditioned GMRES takes 7 --
+        // comparable to the AMG-preconditioned count of 6 measured
+        // in `high_peclet_convection_amg_gmres_beats_plain_gmres`,
+        // and far inside the factor-of-three bar asserted below.
+        // ILU(0) therefore provides a second robust GMRES
+        // preconditioner for this operator, one whose stationary
+        // form is the triangular sweeps themselves rather than a
+        // V-cycle that diverges stationarily here.
+        let matrix = convection_diffusion_2d(24, 0.001, [1.0, 0.3]);
+        let rhs = pattern_rhs(576);
+        let zero =
+            solve_ilu0_preconditioned_gmres(&matrix, &vec![0.0f64; 576], 30, 1e-9, 100).unwrap();
+        assert_eq!(zero.iterations, 0);
+        assert_eq!(zero.rel_residual, 0.0);
+        let plain = gmres_solve(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        let prec = solve_ilu0_preconditioned_gmres(&matrix, &rhs, 30, 1e-9, 10000).unwrap();
+        println!(
+            "high-peclet ILU(0): plain GMRES(30)={} ILU-GMRES(30)={} (AMG-GMRES measured 6 in its test)",
+            plain.iterations, prec.iterations
+        );
+        assert!(plain.rel_residual <= 1e-9);
+        assert!(prec.rel_residual <= 1e-9);
+        assert!(rel_residual(&matrix, &plain.x, &rhs) <= 1e-9);
+        assert!(rel_residual(&matrix, &prec.x, &rhs) <= 1e-9);
+        assert!(
+            prec.iterations <= 14,
+            "ILU-GMRES took {} iterations (measured 7)",
+            prec.iterations
+        );
+        assert!(
+            3 * prec.iterations <= plain.iterations,
+            "ILU-GMRES {} not at most a third of plain {}",
+            prec.iterations,
+            plain.iterations
+        );
+    }
     #[test]
     fn gmres_error_and_edge_cases() {
         let matrix = convection_diffusion_2d(16, 0.05, [1.0, 0.3]);

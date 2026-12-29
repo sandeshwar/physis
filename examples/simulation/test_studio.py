@@ -4,7 +4,9 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import tempfile
 from threading import Thread
 import unittest
@@ -20,6 +22,12 @@ BINARY = Path(os.environ.get("PHYSIS_BINARY", studio.HERE.parents[1] / "target/r
 def initial():
     html = (studio.HERE / "studio.html").read_text(encoding="utf8")
     return json.loads(html.split('id="initial">')[1].split("</script>")[0])
+
+
+def velocity_scene(bodies):
+    """Scene with sphere bodies from [x, y, z, size, mass, vx, vy, vz] rows."""
+    return {"duration": 1, "bounce": 0.5, "gravity": 9.81, "friction": 0, "links": [],
+            "bodies": [{"kind": "sphere", "data": list(data)} for data in bodies]}
 
 
 def write_png(path, color):
@@ -303,8 +311,161 @@ class EditEndpoints(unittest.TestCase):
             with urlopen(self.request("/edit/export-video", {"fps": 12, "frames": frames}), timeout=30) as response:
                 data = response.read()
                 self.assertEqual(response.headers.get_content_type(), "video/mp4")
-            self.assertGreater(len(data), 0)
-            self.assertIn(b"ftyp", data[:32])
+                self.assertGreater(len(data), 0)
+                self.assertIn(b"ftyp", data[:32])
+
+
+class Streamlines(unittest.TestCase):
+    def test_uniform_body_velocities_are_exact_straight_lines(self):
+        # Every body has (vx, vy) = (1, 0.5); vz differs and is ignored.
+        # The IDW average of equal vectors is that vector everywhere, so
+        # RK4 points are seed + k*dt*(1, 0.5) exactly (to float rounding).
+        scene = velocity_scene([
+            [0, 0, 1, 0.2, 1, 1, 0.5, 9],
+            [3, -2, 1, 0.2, 1, 1, 0.5, -9],
+            [-3, 2, 1, 0.2, 1, 1, 0.5, 0],
+        ])
+        seeds = [[0.1, 0.2], [-3, 1, 5]]  # a third seed component is ignored
+        before_scene, before_seeds = copy.deepcopy(scene), copy.deepcopy(seeds)
+        lines = studio.compute_streamlines(scene, seeds, dt=0.1, steps=10)
+        self.assertEqual(scene, before_scene)  # pure function: inputs unchanged
+        self.assertEqual(seeds, before_seeds)
+        self.assertEqual(len(lines), 2)
+        for seed, line in zip(seeds, lines):
+            self.assertEqual(len(line), 11)
+            for k, point in enumerate(line):
+                self.assertAlmostEqual(point[0], seed[0] + k * 0.1 * 1, places=9)
+                self.assertAlmostEqual(point[1], seed[1] + k * 0.1 * 0.5, places=9)
+
+    def test_idw_field_bends_toward_other_moving_body(self):
+        # Body A at the origin moves east, body B at (3, 0) moves north.
+        # A seed west of A starts eastward (0.058 slope) but bends north as
+        # B's IDW weight grows, ending well north of the straight east path
+        # the single-moving-body (uniform) field would give (y stays 0).
+        scene = velocity_scene([
+            [0, 0, 1, 0.2, 1, 2, 0, 0],
+            [3, 0, 1, 0.2, 1, 0, 2, 0],
+        ])
+        line = studio.compute_streamlines(scene, [[-1, 0]], dt=0.05, steps=40)[0]
+        self.assertEqual(len(line), 41)
+        first_slope = (line[1][1] - line[0][1]) / (line[1][0] - line[0][0])
+        last_slope = (line[-1][1] - line[-2][1]) / (line[-1][0] - line[-2][0])
+        self.assertGreater(last_slope, 1.0)
+        self.assertGreater(last_slope, 10 * first_slope)
+        straight = studio.compute_streamlines(velocity_scene([[0, 0, 1, 0.2, 1, 2, 0, 0]]),
+                                              [[-1, 0]], dt=0.05, steps=40)[0]
+        self.assertAlmostEqual(straight[-1][1], 0.0, places=9)
+        self.assertGreater(line[-1][1], straight[-1][1] + 0.5)
+
+    def test_stationary_domain_stop_and_validation(self):
+        still = velocity_scene([[0, 0, 1, 0.2, 1, 0, 0, 0]])
+        line = studio.compute_streamlines(still, [[1, 1]], dt=0.1, steps=3)[0]
+        self.assertEqual(line, [[1, 1], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]])
+        self.assertEqual(studio.compute_streamlines(still, [[1, 1]], dt=0.1, steps=0), [[[1, 1]]])
+        # Seeds outside [-10, 10]^2 yield an empty line (Rust viz semantics).
+        self.assertEqual(studio.compute_streamlines(still, [[20, 0], [-11, 0]], dt=0.1, steps=3), [[], []])
+        # A line stops before the first point that would leave the domain.
+        east = velocity_scene([[0, 0, 1, 0.2, 1, 5, 0, 0]])
+        line = studio.compute_streamlines(east, [[9.5, 0]], dt=0.5, steps=10)[0]
+        self.assertEqual(line, [[9.5, 0]])
+        line = studio.compute_streamlines(east, [[0, 0]], dt=0.5, steps=10)[0]
+        self.assertLess(len(line), 11)
+        self.assertTrue(all(-10 <= point[0] <= 10 and -10 <= point[1] <= 10 for point in line))
+        for dt in (0, -0.1, float("nan"), float("inf"), "1", True, 2):
+            with self.subTest(dt=dt), self.assertRaises(ValueError):
+                studio.compute_streamlines(still, [[0, 0]], dt=dt, steps=1)
+        for steps in (-1, 201, 1.5, True, "10", None):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                studio.compute_streamlines(still, [[0, 0]], dt=0.1, steps=steps)
+        for seeds in ([], "x", None, [[0]], [[0, 0, 0, 0]], [[0, "x"]],
+                      [[0, float("nan")]], [[0, float("inf")]], [[True, 0]], [None]):
+            with self.subTest(seeds=seeds), self.assertRaises(ValueError):
+                studio.compute_streamlines(still, seeds, dt=0.1, steps=1)
+        with self.assertRaises(ValueError):
+            studio.compute_streamlines({}, [[0, 0]])
+        with self.assertRaises(ValueError):
+            studio.compute_streamlines({"bodies": []}, [[0, 0]])
+
+
+class StreamlineEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.server = studio.HTTPServer(("127.0.0.1", 0), studio.Studio)
+        self.server.origin = f"http://127.0.0.1:{self.server.server_port}"
+        self.server.binary = BINARY
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def request(self, payload, origin=None, content_type="application/json"):
+        if origin is None:
+            origin = self.server.origin
+        return Request(self.server.origin + "/viz/streamlines", json.dumps(payload).encode(),
+                       {"Content-Type": content_type, "Origin": origin})
+
+    def post_json(self, payload, **kwargs):
+        with urlopen(self.request(payload, **kwargs), timeout=5) as response:
+            return json.loads(response.read())
+
+    def test_live_streamlines_endpoint(self):
+        scene = velocity_scene([
+            [0, 0, 1, 0.2, 1, 1, 0.5, 0],
+            [3, -2, 1, 0.2, 1, 1, 0.5, 0],
+        ])
+        reply = self.post_json({"scene": scene, "seeds": [[0.1, 0.2], [-3, 1]],
+                                "dt": 0.1, "steps": 10})
+        lines = reply["lines"]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines[0]), 11)
+        self.assertAlmostEqual(lines[0][-1][0], 1.1, places=9)
+        self.assertAlmostEqual(lines[0][-1][1], 0.7, places=9)
+        # dt/steps default to 0.05/40; a stationary field repeats the seed.
+        still = velocity_scene([[0, 0, 1, 0.2, 1, 0, 0, 0]])
+        lines = self.post_json({"scene": still, "seeds": [[1, 2]]})["lines"]
+        self.assertEqual(len(lines[0]), 41)
+        self.assertTrue(all(point == [1.0, 2.0] or point == [1, 2] for point in lines[0]))
+        # Same guards as the /edit endpoints: Origin and JSON content type.
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(self.request({"scene": scene, "seeds": [[0, 0]]}, origin="https://example.org"), timeout=3)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(self.request({"scene": scene, "seeds": [[0, 0]]}, content_type="text/plain"), timeout=3)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+        for payload in ({"scene": scene}, {"seeds": [[0, 0]]},
+                        {"scene": scene, "seeds": "nope"},
+                        {"scene": scene, "seeds": [[0, 0]], "dt": 0},
+                        {"scene": scene, "seeds": [[0, 0]], "steps": -1}):
+            with self.subTest(payload=payload), self.assertRaises(HTTPError) as failed:
+                urlopen(self.request(payload), timeout=3)
+            self.assertEqual(failed.exception.code, 400)
+            failed.exception.close()
+
+
+class StudioHtmlViz(unittest.TestCase):
+    def test_viz_controls_present_and_script_parses(self):
+        # Probe/streamline drawing is JS-only, so no Python behaviour test is
+        # possible for it; guard the controls/readout text here and rely on
+        # `node --check` for the extracted script's syntax.
+        html = (studio.HERE / "studio.html").read_text(encoding="utf8")
+        for marker in ('id="streamlines"', 'id="probe"', 'id="probe-readout"',
+                       "/viz/streamlines", "Probe · no body within 1.0 m",
+                       "distance from click", " m/s", " kg", "highlightedId"):
+            self.assertIn(marker, html)
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        self.assertEqual(len(scripts), 1)
+        if shutil.which("node") is None:
+            self.skipTest("node is not on PATH for --check")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "studio.js"
+            script.write_text(scripts[0], encoding="utf8")
+            result = subprocess.run(["node", "--check", str(script)],
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

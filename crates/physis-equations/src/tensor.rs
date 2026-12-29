@@ -21,8 +21,80 @@
 //! composing coupled evolution may call [`Elasticity2d::set_temperature`]
 //! between steps. With the default `alpha = 0` the thermal term is
 //! skipped entirely and results are bitwise identical to plain elasticity.
+//!
+//! General two-dimensional anisotropy is supported by setting a Voigt
+//! stiffness matrix `C` (see [`Elasticity2d::set_stiffness_matrix`]):
+//! stress is then `C * [eps_xx, eps_yy, gamma_xy]` with engineering
+//! shear `gamma_xy = 2 * eps_xy`, applied to the elastic strain. The
+//! isotropic part `(C12, C66)` of `C` is evaluated with the original
+//! formula above and only the anisotropic remainder is added, so an
+//! isotropic `C` reconstructed from `lambda`/`mu` reproduces the plain
+//! isotropic stress bitwise.
 
-/// Periodic isotropic linear elasticity in two dimensions.
+/// Error returned when a Voigt stiffness matrix is rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorError {
+    /// The matrix is asymmetric, non-finite, or not positive definite
+    /// (a leading principal minor is not positive, by Sylvester's
+    /// criterion for a symmetric matrix).
+    InvalidStiffness(String),
+}
+
+impl std::fmt::Display for TensorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidStiffness(reason) => {
+                write!(f, "invalid stiffness matrix: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TensorError {}
+
+/// Voigt stiffness matrix for the packed order
+/// `[C11, C22, C12, C66, C16, C26]` (strain vector
+/// `[eps_xx, eps_yy, gamma_xy]`, `gamma_xy = 2 * eps_xy`).
+pub fn voigt_stiffness_matrix(packed: &[f64; 6]) -> [[f64; 3]; 3] {
+    let [c11, c22, c12, c66, c16, c26] = *packed;
+    [[c11, c12, c16], [c12, c22, c26], [c16, c26, c66]]
+}
+
+/// Packed `[C11, C22, C12, C66, C16, C26]` form of a Voigt stiffness
+/// matrix (the inverse of [`voigt_stiffness_matrix`]).
+pub fn packed_voigt_stiffness(c: &[[f64; 3]; 3]) -> [f64; 6] {
+    [c[0][0], c[1][1], c[0][1], c[2][2], c[0][2], c[1][2]]
+}
+
+/// Validate a Voigt stiffness matrix: finite, symmetric, and positive
+/// definite. Positive definiteness is Sylvester's criterion for a
+/// symmetric `3x3` matrix: the leading principal minors
+/// `C11`, `C11*C22 - C12^2`, and `det(C)` must all be positive.
+pub fn validate_stiffness_matrix(c: &[[f64; 3]; 3]) -> Result<(), TensorError> {
+    let invalid = |reason: &str| Err(TensorError::InvalidStiffness(reason.to_owned()));
+    if c.iter().flatten().any(|v| !v.is_finite()) {
+        return invalid("entries must be finite");
+    }
+    if c[0][1] != c[1][0] || c[0][2] != c[2][0] || c[1][2] != c[2][1] {
+        return invalid("matrix must be symmetric");
+    }
+    let minor1 = c[0][0];
+    let minor2 = c[0][0] * c[1][1] - c[0][1] * c[0][1];
+    let det = c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[1][2])
+        - c[0][1] * (c[1][0] * c[2][2] - c[1][2] * c[2][0])
+        + c[0][2] * (c[1][0] * c[2][1] - c[1][1] * c[2][0]);
+    // A non-finite (overflowed) minor can never be a positive minor.
+    if !(minor1 > 0.0 && minor2 > 0.0 && det > 0.0) {
+        return invalid(
+            "matrix must be positive definite (leading principal minors must be positive)",
+        );
+    }
+    Ok(())
+}
+
+/// Periodic isotropic linear elasticity in two dimensions, optionally
+/// with a general anisotropic Voigt stiffness matrix (see
+/// [`Elasticity2d::set_stiffness_matrix`]).
 #[derive(Clone, Debug)]
 pub struct Elasticity2d {
     nx: usize,
@@ -37,6 +109,7 @@ pub struct Elasticity2d {
     alpha: f64,
     t_ref: f64,
     temperature: Vec<f64>,
+    stiffness: Option<[[f64; 3]; 3]>,
 }
 
 impl Elasticity2d {
@@ -61,6 +134,7 @@ impl Elasticity2d {
             alpha: 0.0,
             t_ref: 0.0,
             temperature: vec![0.0; nx * ny],
+            stiffness: None,
         }
     }
 
@@ -99,6 +173,43 @@ impl Elasticity2d {
     /// Stress-free reference temperature paired with `alpha`.
     pub fn reference_temperature(&self) -> f64 {
         self.t_ref
+    }
+
+    /// Set a general anisotropic Voigt stiffness matrix `C`, replacing
+    /// the isotropic `lambda`/`mu` stress law by
+    /// `sigma_voigt = C * [eps_xx, eps_yy, gamma_xy]` with
+    /// `gamma_xy = 2 * eps_xy`, applied to the elastic strain (the
+    /// thermal correction, when `alpha != 0`, is subtracted from the
+    /// normal strains first, exactly as in the isotropic law). The
+    /// matrix must be finite, symmetric, and positive definite
+    /// ([`validate_stiffness_matrix`]); on error the previously set
+    /// law is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::InvalidStiffness`] if `c` is asymmetric,
+    /// non-finite, or not positive definite.
+    pub fn set_stiffness_matrix(&mut self, c: &[[f64; 3]; 3]) -> Result<(), TensorError> {
+        validate_stiffness_matrix(c)?;
+        self.stiffness = Some(*c);
+        Ok(())
+    }
+
+    /// Builder-style counterpart of [`Elasticity2d::set_stiffness_matrix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::InvalidStiffness`] if `c` is asymmetric,
+    /// non-finite, or not positive definite.
+    pub fn with_stiffness_matrix(mut self, c: &[[f64; 3]; 3]) -> Result<Self, TensorError> {
+        self.set_stiffness_matrix(c)?;
+        Ok(self)
+    }
+
+    /// The anisotropic Voigt stiffness matrix, when one has been set
+    /// (`None` means the isotropic `lambda`/`mu` law applies).
+    pub fn stiffness_matrix(&self) -> Option<[[f64; 3]; 3]> {
+        self.stiffness
     }
 
     /// Replace the displacement by `f(x, y)` evaluated at the node
@@ -184,12 +295,23 @@ impl Elasticity2d {
         [[dudx[0], exy], [exy, dudy[1]]]
     }
 
-    /// Stress `sigma = lambda * tr(eps_el) * I + 2 * mu * eps_el` at node
-    /// `(i, j)`, where `eps_el = eps - alpha * (T - T_ref) * I` is the
-    /// elastic strain (`eps = sym(grad u)` as returned by
-    /// [`Elasticity2d::strain`]). Indices wrap modulo the grid size. When
-    /// `alpha = 0` the thermal correction is skipped, preserving the
-    /// plain-elasticity arithmetic (and rounding) exactly.
+    /// Stress at node `(i, j)`. Without a stiffness matrix this is
+    /// `sigma = lambda * tr(eps_el) * I + 2 * mu * eps_el`; with one
+    /// (see [`Elasticity2d::set_stiffness_matrix`]) it is the Voigt
+    /// product `C * [eps_xx, eps_yy, gamma_xy]`,
+    /// `gamma_xy = 2 * eps_xy`, in both cases applied to the elastic
+    /// strain `eps_el = eps - alpha * (T - T_ref) * I`
+    /// (`eps = sym(grad u)` as returned by [`Elasticity2d::strain`]).
+    /// Indices wrap modulo the grid size. When `alpha = 0` the thermal
+    /// correction is skipped, preserving the plain-elasticity
+    /// arithmetic (and rounding) exactly.
+    ///
+    /// The Voigt product is evaluated as its isotropic part
+    /// `(lambda, mu) = (C12, C66)` under the original formula, plus
+    /// the anisotropic remainder
+    /// (`C11 - C12 - 2*C66`, `C22 - C12 - 2*C66`, `C16`, `C26`);
+    /// a zero remainder is not added, so an isotropic `C` reconstructed
+    /// from `lambda`/`mu` reproduces the isotropic stress bitwise.
     pub fn stress(&self, i: usize, j: usize) -> [[f64; 2]; 2] {
         let eps = self.strain(i, j);
         let thermal = if self.alpha == 0.0 {
@@ -200,6 +322,26 @@ impl Elasticity2d {
         let exx = eps[0][0] - thermal;
         let eyy = eps[1][1] - thermal;
         let trace = exx + eyy;
+        if let Some(c) = self.stiffness {
+            let gamma_xy = 2.0 * eps[0][1];
+            let (lambda, mu) = (c[0][1], c[2][2]);
+            let mut sxx = lambda * trace + 2.0 * mu * exx;
+            let mut syy = lambda * trace + 2.0 * mu * eyy;
+            let mut sxy = 2.0 * mu * eps[0][1];
+            let corr_xx = (c[0][0] - (lambda + 2.0 * mu)) * exx + c[0][2] * gamma_xy;
+            let corr_yy = (c[1][1] - (lambda + 2.0 * mu)) * eyy + c[1][2] * gamma_xy;
+            let corr_xy = c[0][2] * exx + c[1][2] * eyy;
+            if corr_xx != 0.0 {
+                sxx += corr_xx;
+            }
+            if corr_yy != 0.0 {
+                syy += corr_yy;
+            }
+            if corr_xy != 0.0 {
+                sxy += corr_xy;
+            }
+            return [[sxx, sxy], [sxy, syy]];
+        }
         [
             [
                 self.lambda * trace + 2.0 * self.mu * exx,
@@ -277,15 +419,23 @@ impl Elasticity2d {
     }
 
     /// Courant limit `0.5 * min(dx, dy) / sqrt((lambda + 2 * mu) / rho)`,
-    /// based on the longitudinal wave speed.
+    /// based on the longitudinal wave speed. With an anisotropic
+    /// stiffness matrix the longitudinal modulus is
+    /// `max(C11, C22)` (equal to `lambda + 2 * mu` for an isotropic
+    /// matrix), keeping the estimate finite for every positive
+    /// definite `C`.
     pub fn stable_dt(&self) -> f64 {
-        0.5 * self.dx.min(self.dy) / ((self.lambda + 2.0 * self.mu) / self.rho).sqrt()
+        let longitudinal = match self.stiffness {
+            Some(c) => c[0][0].max(c[1][1]),
+            None => self.lambda + 2.0 * self.mu,
+        };
+        0.5 * self.dx.min(self.dy) / (longitudinal / self.rho).sqrt()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Elasticity2d;
+    use super::{Elasticity2d, TensorError, packed_voigt_stiffness, voigt_stiffness_matrix};
     use std::f64::consts::TAU;
 
     #[test]
@@ -446,6 +596,149 @@ mod tests {
         }
         assert_eq!(plain.displacement(), thermo.displacement());
         assert_eq!(plain.velocity(), thermo.velocity());
+    }
+
+    /// Binary-friendly positive definite matrix (minors 4, 11, 19):
+    /// C11=4, C22=3, C12=1, C66=2, C16=1, C26=0.
+    const ANISO_C: [[f64; 3]; 3] = [[4.0, 1.0, 1.0], [1.0, 3.0, 0.0], [1.0, 0.0, 2.0]];
+
+    #[test]
+    fn anisotropic_uniaxial_strain_gives_exact_voigt_row() {
+        // u = (e x, 0) with e = 0.5 on a 0.25 grid: central differences
+        // of the linear field are exact at interior nodes, so
+        // eps = (e, 0, 0) and sigma = (C11 e, C12 e, C16 e).
+        let mut sim = Elasticity2d::new(8, 8, 0.25, 0.25, 1.0, 9.0, 9.0)
+            .with_stiffness_matrix(&ANISO_C)
+            .unwrap();
+        assert_eq!(sim.stiffness_matrix(), Some(ANISO_C));
+        sim.set_displacement(|x, _| [0.5 * x, 0.0]);
+        assert_eq!(sim.strain(2, 2), [[0.5, 0.0], [0.0, 0.0]]);
+        assert_eq!(sim.stress(2, 2), [[2.0, 0.5], [0.5, 0.5]]);
+    }
+
+    #[test]
+    fn anisotropic_shear_strain_uses_engineering_gamma() {
+        // u = (0, s x) with s = 0.5: eps_xy = s/2, gamma_xy = 2 eps_xy = s,
+        // so sigma = (C16 gamma, C26 gamma, C66 gamma) in (sxx, syy, sxy).
+        let mut sim = Elasticity2d::new(8, 8, 0.25, 0.25, 1.0, 0.0, 0.0);
+        sim.set_stiffness_matrix(&ANISO_C).unwrap();
+        sim.set_displacement(|x, _| [0.0, 0.5 * x]);
+        let eps = sim.strain(2, 2);
+        assert_eq!(eps, [[0.0, 0.25], [0.25, 0.0]]);
+        let sigma = sim.stress(2, 2);
+        assert_eq!(sigma[0][0], 1.0 * 0.5);
+        assert_eq!(sigma[1][1], 0.0);
+        assert_eq!(sigma[0][1], 2.0 * 0.5);
+        assert_eq!(sigma[1][0], sigma[0][1]);
+    }
+
+    #[test]
+    fn anisotropic_stress_matches_direct_voigt_product() {
+        let c = [[22.0, 9.0, 1.0], [9.0, 18.0, -0.5], [1.0, -0.5, 6.0]];
+        let mut sim = Elasticity2d::new(8, 6, 0.125, 0.2, 2.0, 123.0, 456.0);
+        sim.set_stiffness_matrix(&c).unwrap();
+        sim.set_displacement(|x, y| {
+            [
+                0.07 * (TAU * x).sin() * (TAU * y).cos(),
+                0.05 * (TAU * y).sin() - 0.02 * (TAU * (2.0 * x - y)).cos(),
+            ]
+        });
+        for j in 0..6 {
+            for i in 0..8 {
+                let eps = sim.strain(i, j);
+                let gamma = 2.0 * eps[0][1];
+                let expected = [
+                    c[0][0] * eps[0][0] + c[0][1] * eps[1][1] + c[0][2] * gamma,
+                    c[1][0] * eps[0][0] + c[1][1] * eps[1][1] + c[1][2] * gamma,
+                    c[2][0] * eps[0][0] + c[2][1] * eps[1][1] + c[2][2] * gamma,
+                ];
+                let sigma = sim.stress(i, j);
+                assert!((sigma[0][0] - expected[0]).abs() < 1e-10, "{}", sigma[0][0]);
+                assert!((sigma[1][1] - expected[1]).abs() < 1e-10, "{}", sigma[1][1]);
+                assert!((sigma[0][1] - expected[2]).abs() < 1e-10, "{}", sigma[0][1]);
+            }
+        }
+    }
+
+    #[test]
+    fn isotropic_stiffness_reconstruction_matches_isotropic_stress_bitwise() {
+        let (lambda, mu) = (1.3, 0.7);
+        let c = [
+            [lambda + 2.0 * mu, lambda, 0.0],
+            [lambda, lambda + 2.0 * mu, 0.0],
+            [0.0, 0.0, mu],
+        ];
+        let mut plain = Elasticity2d::new(8, 6, 0.125, 0.2, 2.0, lambda, mu);
+        let mut aniso = Elasticity2d::new(8, 6, 0.125, 0.2, 2.0, 999.0, -999.0)
+            .with_stiffness_matrix(&c)
+            .unwrap();
+        for sim in [&mut plain, &mut aniso] {
+            sim.set_displacement(|x, y| {
+                [
+                    0.07 * (TAU * x).sin() * (TAU * y).cos() + 0.03 * (TAU * (x + y)).sin(),
+                    0.05 * (TAU * y).sin() - 0.02 * (TAU * (2.0 * x - y)).cos(),
+                ]
+            });
+        }
+        let assert_bitwise_stress = |a: &Elasticity2d, b: &Elasticity2d| {
+            for j in 0..6 {
+                for i in 0..8 {
+                    let (sa, sb) = (a.stress(i, j), b.stress(i, j));
+                    for row in 0..2 {
+                        for col in 0..2 {
+                            assert_eq!(sa[row][col].to_bits(), sb[row][col].to_bits());
+                        }
+                    }
+                }
+            }
+        };
+        assert_bitwise_stress(&plain, &aniso);
+        for _ in 0..5 {
+            plain.step(0.001);
+            aniso.step(0.001);
+            assert_bitwise_stress(&plain, &aniso);
+        }
+        assert_eq!(plain.displacement(), aniso.displacement());
+        assert_eq!(plain.velocity(), aniso.velocity());
+    }
+
+    #[test]
+    fn invalid_stiffness_is_rejected_and_previous_law_is_kept() {
+        let mut sim = Elasticity2d::new(4, 4, 0.25, 0.25, 1.0, 1.0, 1.0);
+        let indefinite = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(matches!(
+            sim.set_stiffness_matrix(&indefinite),
+            Err(TensorError::InvalidStiffness(_))
+        ));
+        assert_eq!(sim.stiffness_matrix(), None);
+        // Symmetric but indefinite through the second minor (1 - 4 < 0).
+        let indefinite2 = [[1.0, 2.0, 0.0], [2.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(matches!(
+            sim.set_stiffness_matrix(&indefinite2),
+            Err(TensorError::InvalidStiffness(_))
+        ));
+        let asymmetric = [[2.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(matches!(
+            sim.set_stiffness_matrix(&asymmetric),
+            Err(TensorError::InvalidStiffness(_))
+        ));
+        let nonfinite = [[f64::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(matches!(
+            sim.set_stiffness_matrix(&nonfinite),
+            Err(TensorError::InvalidStiffness(_))
+        ));
+        sim.set_stiffness_matrix(&ANISO_C).unwrap();
+        assert_eq!(sim.stiffness_matrix(), Some(ANISO_C));
+        assert!(sim.set_stiffness_matrix(&indefinite).is_err());
+        assert_eq!(sim.stiffness_matrix(), Some(ANISO_C));
+    }
+
+    #[test]
+    fn packed_voigt_stiffness_round_trip() {
+        // Packed order [C11, C22, C12, C66, C16, C26].
+        let packed = [4.0, 3.0, 1.0, 2.0, 1.0, 0.0];
+        assert_eq!(voigt_stiffness_matrix(&packed), ANISO_C);
+        assert_eq!(packed_voigt_stiffness(&ANISO_C), packed);
     }
 
     #[test]

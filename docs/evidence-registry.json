@@ -507,9 +507,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-18",
-          "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); nonlinear pointwise laws kept in Program (Program::dae_pointwise()) and solved in-loop by coupled per-cell Newton (FD Jacobian, 50 iterations, scaled tol 1e-12) at initialisation, stages and accepted steps; analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent explicit chain, nonlinear pointwise z*z==y gives y(1)=0.25 within 1e-6 including inconsistent z0=3 and a coupled two-field system, spatial algebraic law (div-grad term) remains a compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification)",
-          "limitations": "Explicit elimination forms only: z==expr, expr==z, 0==z-expr, z-expr==0 and additive analogues for a single algebraic candidate field, expression not mentioning z. In-loop Newton covers pointwise nonlinear laws only (expanded tree with no spatial operator or integral, dense FD Jacobians per cell); spatially coupled algebraic laws are compile errors at the law span; general semi-explicit DAE systems remain the library solver (EQ-06).",
-          "next_work": "Consistent-initialisation diagnostics beyond projection on the compiled path; larger coupled pointwise systems (sparse or analytic Jacobians).",
+          "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); nonlinear pointwise laws kept in Program (Program::dae_pointwise()) and solved in-loop by coupled per-cell Newton (FD Jacobian, 50 iterations, scaled tol 1e-12) at initialisation, stages and accepted steps; analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent explicit chain, nonlinear pointwise z*z==y gives y(1)=0.25 within 1e-6 including inconsistent z0=3 and a coupled two-field system, spatial algebraic law (div-grad term) remains a compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification) Depth round 3: spatially coupled Helmholtz laws (canonical forms z == <expr> + a*div(grad z) and additive rearrangements, single field, constant a) are classified (Program::spatial_algebraic()) and solved in-loop; manufactured test asserts against the discrete rate 1/(1+a*lambda_h), not the continuous eigenvalue (classification).",
+          "limitations": "Explicit elimination forms only: z==expr, expr==z, 0==z-expr, z-expr==0 and additive analogues for a single algebraic candidate field, expression not mentioning z. In-loop Newton covers pointwise nonlinear laws only (expanded tree with no spatial operator or integral, dense FD Jacobians per cell). Spatially coupled laws: only the canonical Helmholtz form (single field, constant coefficient a) is solved in-loop; all other spatially coupled algebraic laws are compile errors at the law span directing to dae::solve_semi_explicit, and the Helmholtz manufactured check asserts the discrete eigenvalue rate 1/(1+a*lambda_h), not the continuous rate. General semi-explicit DAE systems remain the library solver (EQ-06).",
+          "next_work": "Consistent-initialisation diagnostics beyond projection on the compiled path; larger coupled pointwise systems (sparse or analytic Jacobians); spatially coupled laws beyond the canonical Helmholtz form.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
           "tests": [
@@ -521,9 +521,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-19",
-          "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification); CLI reachability: isotropic and thermoelastic .phys programs run via physis run to exit 0 and TensorLaw programs exit 2 with the explicit runtime error and no lowering panic (classification_cli)",
-          "limitations": "Tensor execution only for the isotropic 2D pattern and its frozen-temperature thermoelastic variant (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding; thermoelastic additionally alpha binding and a temperature scalar in a stress statement) with constant displacement and zero velocity initial values; temperature held at initial values for the run (no coupled thermal evolution). TensorLaw programs are not executed by the finite-volume runtime; via the CLI they exit 2 with that error while isotropic/thermoelastic programs exit 0.",
-          "next_work": "Coupled thermal evolution in thermoelastic dispatch; tensor execution beyond the isotropic/thermoelastic patterns, boundaries and anisotropy.",
+          "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification); CLI reachability: isotropic and thermoelastic .phys programs run via physis run to exit 0 and TensorLaw programs exit 2 with the explicit runtime error and no lowering panic (classification_cli) Depth round 3: anisotropic variant AnisotropicElasticity2d{c=[C11,C22,C12,C66,C16,C26]} (required c11,c22,c12,c66, optional c16,c26 default 0, no Lame binding) with Sylvester PD validation; ambiguous Lame+Voigt and alpha+C specifications are compile errors; isotropic-C reproduces the plain isotropic dispatch bitwise; downstream session/lower arms handle the variant (classification).",
+          "limitations": "Tensor execution only for the isotropic 2D pattern, its frozen-temperature thermoelastic variant, and the anisotropic Voigt pattern (2D, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law; flat bindings as scoped) with constant displacement and zero velocity initial values; temperature held at initial values for thermoelastic (no coupled thermal evolution, no anisotropic thermoelasticity: alpha+C is a compile error). TensorLaw programs are not executed by the finite-volume runtime; via the CLI they exit 2 with that error while isotropic/thermoelastic/anisotropic programs exit 0.",
+          "next_work": "Coupled thermal evolution in thermoelastic dispatch; anisotropic thermoelasticity; tensor execution beyond the isotropic/thermoelastic/anisotropic patterns, boundaries and 3D.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
           "tests": [
@@ -538,8 +538,8 @@
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-20",
           "level_scope": "E2 (bounded): 1D nodal LGL periodic advection-diffusion, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5; SIPG diffusion via with_diffusivity (penalty sigma=10, combined stable_dt min(CFL*h/(a*p^2), CFL*h^2/(nu*(p+1)^4))): pure-diffusion sine amplitude error 8.2e-5 at t=1 with refinement ratio 15.2, advection-diffusion traveling wave L2 1.2e-6, nu=0 bitwise identical to advection-only (dg)",
-          "limitations": "1D periodic linear advection-diffusion, degrees 1-4, explicit RK4 under the combined advective/diffusive stable_dt. No multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
-          "next_work": "3D DG; DG selection in the equation compiler (2D tensor-product DG landed separately, EQ-26).",
+          "limitations": "1D periodic linear advection-diffusion, degrees 1-4, explicit RK4 under the combined advective/diffusive stable_dt. No multi-D (2D EQ-26 and 3D EQ-27 landed separately), unstructured or non-periodic support; library API, not compiler-selected.",
+          "next_work": "DG selection in the equation compiler; limiters/non-periodic variants (2D/3D landed separately).",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg",
           "tests": [
@@ -551,9 +551,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-21",
-          "level_scope": "E2 (bounded): derivative/laplacian spectral accuracy <1e-10 (derivative >100x below same-grid finite difference), heat integrating factor exact (relative <1e-10), advection exact whole-cell shift and analytic half-cell shift (spectral)",
-          "limitations": "1D periodic smooth problems on power-of-two grids only; derivative/laplacian/linear heat/advection operators, Nyquist mode projected per operator. No general nonlinear, multi-D or non-periodic spectral solver; library API.",
-          "next_work": "General nonlinear spectral solvers and multi-dimensional support.",
+          "level_scope": "E2 (bounded): derivative/laplacian spectral accuracy <1e-10 (derivative >100x below same-grid finite difference), heat integrating factor exact (relative <1e-10), advection exact whole-cell shift and analytic half-cell shift (spectral) Depth round 3: nonlinear pseudo-spectral Burgers (burgers_integrate, 2/3-rule dealiased, RK4) landed as separate area EQ-28 (inviscid energy drift 3.46e-15, linear-limit decay 4.95e-9, viscous steepening measured); this row remains the linear-operator evidence.",
+          "limitations": "1D periodic smooth problems on power-of-two grids only; derivative/laplacian/linear heat/advection operators, Nyquist mode projected per operator. Nonlinear coverage is Burgers only (EQ-28); no general nonlinear system, multi-D or non-periodic spectral solver; library API.",
+          "next_work": "General nonlinear spectral systems beyond Burgers and multi-dimensional support.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib spectral",
           "tests": [
@@ -565,9 +565,9 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-22",
-          "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC; opt-in free-surface pressure (off by default): packed liquid-cell CG with homogeneous Dirichlet phi=0 half-cell faces (coefficient 2, no mean subtraction when a Dirichlet face is present, fully-liquid case identical to the default operator), static pool bounded and slosh rises/bounded; opt-in vorticity confinement (off by default, epsilon=0): Fedkiw force eps*h*w*(Ny,-Nx) applied before projection, confined retained KE measured ~35x the unconfined baseline at eps=2 (asserted >1.2x and < initial; flipped sign would dissipate faster, verifying the Fedkiw sign) (picflip)",
-          "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); free-surface mode and vorticity confinement are opt-in (both off by default, default pipeline unchanged when disabled). No surface tension/multiphase physics, density/pressure equation of state, or solid geometry beyond rectangular walls; gravity and explicit viscosity only, equal-weight tracers with no density tracking. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction, bounded pool/slosh and confinement retention on tested fields).",
-          "next_work": "Multiphase surface tension, density/pressure physics (equation of state) and wider boundary geometry for a faithful FLIP/APIC solver.",
+          "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC; opt-in free-surface pressure (off by default): packed liquid-cell CG with homogeneous Dirichlet phi=0 half-cell faces (coefficient 2, no mean subtraction when a Dirichlet face is present, fully-liquid case identical to the default operator), static pool bounded and slosh rises/bounded; opt-in vorticity confinement (off by default, epsilon=0): Fedkiw force eps*h*w*(Ny,-Nx) applied before projection, confined retained KE measured ~35x the unconfined baseline at eps=2 (asserted >1.2x and < initial; flipped sign would dissipate faster, verifying the Fedkiw sign) (picflip) Depth round 3 (opt-in, off by default): multiphase variable-density projection (harmonic face densities) and CSF (Brackbill) surface tension with documented sign convention (kappa=-div(n_hat), F=sigma*kappa*grad(alpha), auto-enables multiphase for sigma>0); static-droplet Young-Laplace jump measured 0.936 vs sigma/R=1.0 (asserted within 25pct); hydrostatic filled-tank variant rejected in-test (Neumann walls are through-flow; free-surface pool used instead) (picflip).",
+          "limitations": "Projection drives cell divergence to its spatial mean (zero for the zero-net-flux test fields); free-surface, vorticity confinement, multiphase and CSF surface tension are all opt-in (all off by default, default pipeline unchanged when disabled). Surface tension is CSF-smeared only (no sharp VOF/level-set interface); no density/pressure equation of state or solid geometry beyond rectangular walls; gravity and explicit viscosity only. E1 qualitative checks only (energy ordering, fall/translation, divergence reduction, bounded pool/slosh, confinement retention, Young-Laplace jump on tested fields).",
+          "next_work": "Sharp-interface surface tension beyond CSF smearing, density/pressure physics (equation of state) and wider boundary geometry for a faithful FLIP/APIC solver.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib picflip",
           "tests": [
@@ -579,9 +579,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/numerics.md",
           "id": "EQ-23",
-          "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9; anisotropic poisson2d_aniso(16, eps=0.01) is faster than isotropic (7 cycles, mean factor 0.032 to 1e-10, semicoarsening along x) and convection_diffusion_2d (upwind, nonsymmetric) takes 75 plain GMRES(30) iterations vs 6 AMG-preconditioned GMRES iterations at tol 1e-9 (anisotropic Poisson GMRES: 105 vs 6 at 1e-10) (amg)",
-          "limitations": "V-cycle solve_amg path SPD only (caller owns SPD obligation); restarted GMRES and AMG-preconditioned GMRES cover the tested nonsymmetric convection-diffusion and anisotropic Poisson classes only, no indefinite-system claim; dense Gaussian-elimination coarsest solve. Library API.",
-          "next_work": "Nonsymmetric robustness beyond the convection-diffusion test class; indefinite systems; conditioning estimates.",
+          "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9; anisotropic poisson2d_aniso(16, eps=0.01) is faster than isotropic (7 cycles, mean factor 0.032 to 1e-10, semicoarsening along x) and convection_diffusion_2d (upwind, nonsymmetric) takes 75 plain GMRES(30) iterations vs 6 AMG-preconditioned GMRES iterations at tol 1e-9 (anisotropic Poisson GMRES: 105 vs 6 at 1e-10) (amg) Depth round 3 robustness: rotated-anisotropy 9-point stencil exactly symmetric (poisson2d_aniso_rotated); anonymized strength symmetrisation fix; ILU(0) preconditioner exact on tridiagonal systems (residual 1.9e-15); stationary AMG V-cycle diverges on the tested high-Peclet operator (documented witness) while AMG-GMRES takes 6 iterations vs plain GMRES 99 and ILU-GMRES 7 (amg).",
+          "limitations": "V-cycle solve_amg path SPD only (caller owns SPD obligation); stationary AMG iteration diverges on high-Peclet nonsymmetric operators (AMG/ILU claimed there only as GMRES preconditioners); restarted GMRES and AMG/ILU-preconditioned GMRES cover the tested nonsymmetric convection-diffusion, anisotropic and rotated classes only, no indefinite-system claim; dense coarsest solve. Library API.",
+          "next_work": "Nonsymmetric robustness beyond the tested classes (rotated/high-Peclet/indefinite); conditioning estimates.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib amg",
           "tests": [
@@ -623,11 +623,69 @@
           "id": "EQ-26",
           "level_scope": "E2 (bounded): 2D tensor-product nodal LGL periodic advection-diffusion on uniform rectangles, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined advective/diffusive stable_dt, CFL=0.1, RK4, nu=0 diffusion terms skipped); degree-2 diagonal advection over one period: L2 refinement ratios 8.98/8.30 at ne=6/12/24 (order ~3), pure-diffusion relative amplitude error 1.3e-4, advection-diffusion traveling decaying wave, integral conserved, constant preserved, nu=0 bitwise advection-only (dg2d)",
           "limitations": "2D periodic linear advection-diffusion on uniform rectangles, degrees 1-3, explicit RK4; LGL helpers duplicated locally because the 1D dg module helpers are private. No 3D, unstructured or non-periodic support; library API, not compiler-selected.",
-          "next_work": "3D DG; DG selection in the equation compiler.",
+          "next_work": "3D DG landed separately (EQ-27); DG selection in the equation compiler; limiters/non-periodic variants.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg2d",
           "tests": [
             "crates/physis-discir/src/dg2d.rs"
+          ]
+        },
+        {
+          "area": "3D discontinuous Galerkin",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-27",
+          "level_scope": "E2 (bounded): 3D tensor-product nodal LGL periodic advection-diffusion on uniform boxes, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined stable_dt, RK4, nu=0 skipped); degree-2 p2 errors 6.15e-2/1.61e-2/6.32e-3 at ne=4/6/8 (ratios 3.8/2.55 explained by (8/6)^3 scaling), diffusion relative error 1.9e-3, integral conserved, constant preserved (dg3d)",
+          "limitations": "3D periodic linear advection-diffusion on uniform boxes, degrees 1-3, explicit RK4; LGL helpers duplicated locally. Still periodic-only, no limiters for shocks, no unstructured/non-periodic support; library API, not compiler-selected.",
+          "next_work": "Limiters for shocks, non-periodic/unstructured variants; DG selection in the equation compiler.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib dg3d",
+          "tests": [
+            "crates/physis-discir/src/dg3d.rs"
+          ]
+        },
+        {
+          "area": "Spectral nonlinear Burgers",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-28",
+          "level_scope": "E2 (bounded): pseudo-spectral periodic Burgers u_t+u*u_x=nu*u_xx (burgers_integrate) with 2/3-rule dealiasing and RK4 on power-of-two grids; inviscid (nu=0) energy drift 3.46e-15, linear-limit viscous decay error 4.95e-9, viscous steepening measured (spectral burgers_tests)",
+          "limitations": "1D periodic Burgers only, smooth solutions (no shock-capturing claim; viscous term regularises), power-of-two grids; no general nonlinear spectral systems, multi-D or non-periodic variants; library API.",
+          "next_work": "General nonlinear spectral systems beyond Burgers; multi-dimensional support.",
+          "owner": "B - Numerical algorithms and linear algebra",
+          "reproduce": "cargo test --locked -p physis-discir --lib spectral",
+          "tests": [
+            "crates/physis-discir/src/spectral.rs"
+          ]
+        },
+        {
+          "area": "P2 vector elasticity FEM",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-29",
+          "level_scope": "E2 (bounded): P2 (10-node quadratic tet) vector elasticity -div sigma(u)=f on the P1 lift (fem_elastic_p2: barycentric P2 shapes, degree-2 quadrature exact for stiffness, 30x30 Ke, Dirichlet per component on all P2 nodes, Jacobi-PCG 1e-12); manufactured L2 0.0954/0.0275/0.0120 at n=2/3/4 (ratio 7.95), P1-lifted comparison 6.63, rigid translation/rotation preserved (fem_elastic_p2 in-module tests)",
+          "limitations": "Static isotropic P2 vector elasticity only, Dirichlet per component on all P2 nodes; no general weak-form compiler, Neumann/traction, plasticity, finite deformation or higher order; library API, not .phys syntax.",
+          "next_work": "General variational forms beyond P1/P2 Poisson + P1/P2 elasticity; Neumann/traction and higher order.",
+          "owner": "A - Programming language and mathematical compiler",
+          "reproduce": "cargo test --locked -p physis-equations --lib fem_elastic_p2",
+          "tests": [
+            "crates/physis-equations/src/fem_elastic_p2.rs"
+          ]
+        },
+        {
+          "area": "Anisotropic elasticity dispatch",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/numerics.md",
+          "id": "EQ-30",
+          "level_scope": "E2 (bounded): TensorClassification::AnisotropicElasticity2d{c=[C11,C22,C12,C66,C16,C26]} (required c11,c22,c12,c66 Pa, optional c16,c26 default 0, no Lame binding) for the isotropic structural pattern; Sylvester PD validation; ambiguous Lame+Voigt and alpha+C are compile errors; dispatch to Elasticity2d with packed stiffness (session/lower arms landed) and isotropic-C bitwise regression vs plain isotropic (classification, tensor)",
+          "limitations": "Anisotropic execution only for the 2D structural pattern with constant displacement and zero velocity initials; no anisotropic thermoelasticity (alpha+C rejected), coupled thermal evolution, boundaries or 3D; TensorLaw fallback unchanged.",
+          "next_work": "Anisotropic thermoelastic dispatch; coupled thermal evolution; boundaries/3D tensor execution.",
+          "owner": "A - Programming language and mathematical compiler",
+          "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "tests": [
+            "crates/physis-equations/tests/classification.rs",
+            "crates/physis-equations/src/tensor.rs",
+            "crates/physis-cli/tests/classification_cli.rs"
           ]
         }
       ],
@@ -689,9 +747,9 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/runtime.md",
           "id": "EX-04",
-          "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling)",
-          "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). Adoption proved for the overlapping-grid heat-exchange pair only; other physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
-          "next_work": "Scenario adoption beyond grid exchange; parallel and implicit exchange drivers.",
+          "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling) Depth round 3 scenario adoption: coastal_flooding and ocean_ecosystem migrated to run_exchange with ZERO measured deviation (coastal bitwise, ocean exact totals) plus rollback test (scenarios).",
+          "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace. Adoption proved for the overlapping-grid heat-exchange pair and for coastal_flooding/ocean_ecosystem (zero measured deviation); the other six physis-sim scenario couplings remain bespoke code.",
+          "next_work": "Migrate remaining scenarios to the graph; parallel and implicit exchange drivers.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime coupling",
           "tests": [
@@ -793,9 +851,9 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/studio.md",
           "id": "EX-11",
-          "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests)",
-          "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing link indices are insertion-ordered separately from stable body ids. Offline edits apply locally in the page; simulate and video remain server-only. No general GUI layer.",
-          "next_work": "General GUI layer polish (geometry import, material assignment, inspection).",
+          "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests) Depth round 3: streamlines endpoint POST /viz/streamlines (RK4 compute_streamlines) + canvas toggle, probe readout with units (#probe-readout, page-side), Alt+click highlight toggle; raymarch skipped (no density field in scene schema) (test_studio).",
+          "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing indices insertion-ordered separately from stable ids. Offline edits local; simulate, video and streamlines server-only. Streamlines use a toy body-derived velocity field (not a solver field); probe/highlight view-only. No general GUI layer, no studio raymarching (no density field in scene schema).",
+          "next_work": "General GUI layer polish (geometry import, material assignment, inspection); density-field scenes before studio raymarch integration.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cd examples/simulation && python3 -m unittest test_studio",
           "tests": [
@@ -1225,13 +1283,27 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/domains.md",
           "id": "PM-26",
-          "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios)",
-          "limitations": "Deliberately reduced toy couplings: 1-4 state variables, prescribed forcing, hand-set constant parameters, SI units. Not validated forecasts \u2014 predictive use requires measured boundary conditions, calibrated parameters, convergence studies and observation comparison. Scenario couplings are bespoke code, not executions of the physis-runtime coupling graph.",
-          "next_work": "Gauged scenario datasets; adoption of the runtime coupling graph by scenarios.",
+          "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios) Depth round 3 migration: coastal_flooding and ocean_ecosystem execute through run_exchange with zero measured deviation (coastal bitwise, ocean exact totals, rollback test); six scenarios remain bespoke (scenarios).",
+          "limitations": "Deliberately reduced toy couplings (1-4 state variables, prescribed forcing, hand-set parameters). Two scenarios (coastal_flooding, ocean_ecosystem) are graph-executed via run_exchange bitwise/exactly; six remain bespoke. **Not validated forecasts** - site prediction needs measured boundaries, calibration and observation comparison.",
+          "next_work": "Migrate remaining scenarios to the coupling graph; gauged scenario datasets; implicit solves.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib scenarios -- --nocapture",
           "tests": [
             "crates/physis-sim/src/scenarios.rs"
+          ]
+        },
+        {
+          "area": "Delaunay mesh generation",
+          "evidence_level": "E2",
+          "formulation_doc": "docs/mesh.md",
+          "id": "PM-27",
+          "level_scope": "E2 (bounded): 2D Delaunay by Bowyer-Watson (delaunay_2d/delaunay_2d_with_boundary) - supertriangle insertion, cavity replacement by circumcircle containment (3x3 incircle determinant, 1e-12 tol), trimming to convex hull, CCW triangles, input-order nodes at z=0; empty-circle verified on 200 random points, hull area exact, jittered-grid min interior angle 35.7deg (interior-jittered bound) (delaunay)",
+          "limitations": "Unconstrained boundary (convex hull only; no prescribed-segment recovery, Steiner insertion, sizing or quality optimisation beyond tested jittered bound), 2D only (no 3D Delaunay), O(n^2) scan; rejects <3 points, non-finite, duplicates, collinear sets.",
+          "next_work": "Boundary recovery/constraints, sizing/quality optimisation, 3D Delaunay; CAD kernel decision.",
+          "owner": "C - Geometry, mesh generation and materials",
+          "reproduce": "cargo test --locked -p physis-mesh --lib delaunay",
+          "tests": [
+            "crates/physis-mesh/src/delaunay.rs"
           ]
         }
       ],

@@ -54,16 +54,16 @@
       "id": "EX-04",
       "area": "Coupling graph and rollback",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling)",
+      "level_scope": "E2 (bounded): Jacobi frozen-slice exchange rounds and 1D conservative remap totals on tested participants; all-or-nothing rollback restores every participant from pre-round snapshots on mid-round failure while earlier rounds stay committed; GridExchangeParticipant adoption (coupling_adoption): adapters reproduce legacy HeatExchange::overlap via run_exchange on the uniform-field 12x12/19x19 scenario to <1e-9 K asserted (measured 5.7e-14 K), analytic uniform-field finals hit, capacity-weighted energy drift <1e-12 relative, bitwise rollback to exact pre-round temps on injected mid-round failure, exact exponential pair generator as reference from the real legacy public API (adapter diffusion isolated by uniform fields; 1D edges vs legacy 2D stated) (coupling) Depth round 3 scenario adoption: coastal_flooding and ocean_ecosystem migrated to run_exchange with ZERO measured deviation (coastal bitwise, ocean exact totals) plus rollback test (scenarios).",
       "formulation_doc": "docs/runtime.md",
       "tests": [
         "crates/physis-runtime/src/coupling.rs",
         "crates/physis-runtime/tests/coupling_adoption.rs"
       ],
       "reproduce": "cargo test --locked -p physis-runtime coupling",
-      "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace (callers namespace field names). Adoption proved for the overlapping-grid heat-exchange pair only; other physis-sim scenario couplings remain bespoke code rather than executions of this graph.",
+      "limitations": "Library-level driver: no parallel scheduling, no implicit simultaneous solves, 1D remap only, one flat exchange namespace. Adoption proved for the overlapping-grid heat-exchange pair and for coastal_flooding/ocean_ecosystem (zero measured deviation); the other six physis-sim scenario couplings remain bespoke code.",
       "owner": "D - Runtime and multiphysics coupling",
-      "next_work": "Scenario adoption beyond grid exchange; parallel and implicit exchange drivers."
+      "next_work": "Migrate remaining scenarios to the graph; parallel and implicit exchange drivers."
     },
     {
       "id": "EX-05",
@@ -76,7 +76,7 @@
         "crates/physis-runtime/tests/registry.rs"
       ],
       "reproduce": "cargo test --locked -p physis-runtime --test registry",
-      "limitations": "In-process trait registry only: no dlopen, plugin ABI or dynamic loading anywhere in the workspace — extensions are Rust code linked into the binary. The Phase 15 acceptance (independent contributor adds a domain) is demonstrated only at this in-process level.",
+      "limitations": "In-process trait registry only: no dlopen, plugin ABI or dynamic loading anywhere in the workspace \u2014 extensions are Rust code linked into the binary. The Phase 15 acceptance (independent contributor adds a domain) is demonstrated only at this in-process level.",
       "owner": "D - Runtime and multiphysics coupling",
       "next_work": "Extension-authoring guide; dynamic loading remains absent unless separately designed."
     },
@@ -158,16 +158,16 @@
       "id": "EX-11",
       "area": "Studio scene editing",
       "evidence_level": "E1",
-      "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests)",
+      "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests) Depth round 3: streamlines endpoint POST /viz/streamlines (RK4 compute_streamlines) + canvas toggle, probe readout with units (#probe-readout, page-side), Alt+click highlight toggle; raymarch skipped (no density field in scene schema) (test_studio).",
       "formulation_doc": "docs/studio.md",
       "tests": [
         "examples/simulation/test_studio.py",
         "examples/simulation/studio.py"
       ],
       "reproduce": "cd examples/simulation && python3 -m unittest test_studio",
-      "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing link indices are insertion-ordered separately from stable body ids. Offline edits apply locally in the page; simulate and video remain server-only. No general GUI layer.",
+      "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing indices insertion-ordered separately from stable ids. Offline edits local; simulate, video and streamlines server-only. Streamlines use a toy body-derived velocity field (not a solver field); probe/highlight view-only. No general GUI layer, no studio raymarching (no density field in scene schema).",
       "owner": "H - Python, APIs and scientific data",
-      "next_work": "General GUI layer polish (geometry import, material assignment, inspection)."
+      "next_work": "General GUI layer polish (geometry import, material assignment, inspection); density-field scenes before studio raymarch integration."
     },
     {
       "id": "EX-12",

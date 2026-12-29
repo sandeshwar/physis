@@ -49,10 +49,12 @@
 //!   subtraction is kept only for the fully-liquid Neumann case,
 //!   which is then identical to the default operator). With
 //!   free-surface mode disabled the pressure path is unchanged.
-//! - The only grid forces are gravity and explicit viscosity (velocity
-//!   diffusion on the staggered faces). There is no density/pressure
-//!   equation of state, no surface tension, and no solid geometry other
-//!   than the rectangular domain walls (see [`PicFlip2d::step`]).
+//! - The only grid forces by default are gravity and explicit
+//!   viscosity (velocity diffusion on the staggered faces). There is
+//!   no density/pressure equation of state and no solid geometry
+//!   other than the rectangular domain walls (see [`PicFlip2d::step`]);
+//!   the opt-in two-phase extension below prescribes phase densities
+//!   and adds CSF surface tension, but adds no equation of state.
 //!   Optional vorticity confinement (off by default,
 //!   `vorticity_epsilon = 0`; see
 //!   [`PicFlip2d::set_vorticity_confinement`]) adds the Fedkiw et al.
@@ -65,9 +67,56 @@
 //!   grid velocities after the other grid forces and before the
 //!   pressure projection (the projection then removes any divergence
 //!   the confinement force introduced).
+//! - Optional two-phase density with CSF surface tension (both off
+//!   by default; see [`PicFlip2d::set_multiphase`],
+//!   [`PicFlip2d::set_phase_densities`] and
+//!   [`PicFlip2d::set_surface_tension`]): each particle carries a
+//!   [`Phase`] stored in a vector parallel to
+//!   [`PicFlip2d::particles`] (so the public [`Particle`] struct is
+//!   unchanged; [`PicFlip2d::new`] defaults every particle to
+//!   [`Phase::A`]). Phase densities `rho_a`/`rho_b` default to
+//!   `1`/`1`. A cell mixture density (used by the projection and
+//!   the surface-tension force) is the particle-count-weighted mean
+//!   `(n_A*rho_a + n_B*rho_b)/(n_A+n_B)` over its particles, with
+//!   empty cells assigned `rho_a` as the reference density. This
+//!   differs from the diagnostic [`PicFlip2d::density_field`], which
+//!   returns `(n_A*rho_a + n_B*rho_b)/dx^2` (phase density times
+//!   unit particle mass per cell volume `dx^2`). With multiphase
+//!   enabled the pressure Poisson uses harmonic face densities,
+//!   `1/rho_face = (1/rho_L + 1/rho_R)/2`, in the CG operator
+//!   `(A p)_c = sum_faces (p_c - p_nbr)/rho_face` (a Dirichlet
+//!   liquid-air face contributes `(2/rho_face) p_c` with
+//!   `1/rho_face = 1/rho_liquid`), the right-hand side is
+//!   `-div*dx^2/dt` for the step length `dt`, and the correction
+//!   is `u -= (dt/rho_face) grad(p)` per face, so `p` is a
+//!   physical pressure stored by [`PicFlip2d::last_pressure`]. In
+//!   the legacy single-phase path that accessor returns the scaled
+//!   potential divided by the last step length (reference density
+//!   `1`). Surface tension uses the continuum surface force (CSF)
+//!   model: the indicator is the phase-A fraction
+//!   `phi_A = n_A/(n_A+n_B)` per cell (`0` in empty cells),
+//!   smoothed by a 3x3 box blur with edge replication;
+//!   `n_hat = grad(phi_A)/|grad(phi_A)|` where
+//!   `|grad(phi_A)| > 1e-6` and `0` otherwise (the epsilon
+//!   smoothing threshold suppresses curvature where the indicator
+//!   gradient vanishes); `kappa = -div(n_hat)` by central
+//!   differences; and the force density
+//!   `f_st = sigma*kappa*grad(phi_A)` is added to the faces as
+//!   `dt*f_st/rho_face` before projection. With the
+//!   `kappa = -div(n_hat)` sign convention the force points into
+//!   the droplet phase and a static two-dimensional droplet obeys
+//!   `p_inside - p_outside = sigma/R` (Young-Laplace, one principal
+//!   curvature). Surface tension acts only at A/non-A interfaces;
+//!   it requires multiphase (setting a positive `sigma`
+//!   auto-enables multiphase; `sigma = 0` disables the force).
+//!   Combined with free-surface mode, liquid cells are those
+//!   containing particles of either phase and liquid-air faces keep
+//!   the homogeneous Dirichlet condition above.
 //! - Particles are equal-weight, unit-mass tracers. Density is not
-//!   tracked, so the particle-to-grid scatter weights a particle purely
-//!   by its bilinear stencil weight, not by a sampled density.
+//!   tracked per particle in the scatter, so the particle-to-grid
+//!   scatter weights a particle purely by its bilinear stencil
+//!   weight, not by a sampled density; phase enters only through
+//!   the cell mixture density above.
 //!
 //! The time step performs, in order: particle-to-grid scatter (PIC
 //! transfer), grid forces (including vorticity confinement when
@@ -104,6 +153,20 @@ pub struct Particle {
     pub position: [f64; 2],
     /// Velocity `[vx, vy]`.
     pub velocity: [f64; 2],
+}
+
+/// Material phase of a particle in the opt-in two-phase extension
+/// (see the module documentation and
+/// [`PicFlip2d::set_particle_phases`]). Stored in a vector parallel
+/// to [`PicFlip2d::particles`], not inside [`Particle`], so existing
+/// struct-literal constructions of `Particle` are unaffected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// Default phase assigned by [`PicFlip2d::new`] to every particle.
+    #[default]
+    A,
+    /// Second phase (e.g. the droplet / lower-layer phase in tests).
+    B,
 }
 
 /// Errors returned by [`PicFlip2d::new`].
@@ -184,6 +247,42 @@ pub struct PicFlip2d {
     /// [`PicFlip2d::step`]. Use
     /// [`PicFlip2d::set_vorticity_confinement`] to set it.
     pub vorticity_epsilon: f64,
+    /// Whether the variable-density two-phase projection (and, with
+    /// a positive surface tension, the CSF force) is active. Defaults
+    /// to `false` in [`PicFlip2d::new`] (the original unit-density
+    /// projection, unchanged); use [`PicFlip2d::set_multiphase`] to
+    /// toggle it. Setting a positive surface tension via
+    /// [`PicFlip2d::set_surface_tension`] auto-enables it.
+    pub multiphase: bool,
+    /// CSF surface-tension coefficient `sigma`. `0` (the default)
+    /// disables surface tension exactly; non-finite or negative
+    /// values also disable it in [`PicFlip2d::step`]. Use
+    /// [`PicFlip2d::set_surface_tension`] to set it.
+    pub surface_tension: f64,
+    /// Per-particle phase, parallel to `particles` and kept the
+    /// same length by the setters; a shorter vector (possible by
+    /// mutating the public `particles` field directly) reads
+    /// missing entries as [`Phase::A`]. Set via
+    /// [`PicFlip2d::set_particle_phases`].
+    phases: Vec<Phase>,
+    /// Phase-A density `rho_a > 0` (default `1`), also the
+    /// reference density assigned to empty cells. Set via
+    /// [`PicFlip2d::set_phase_densities`].
+    rho_a: f64,
+    /// Phase-B density `rho_b > 0` (default `1`). Set via
+    /// [`PicFlip2d::set_phase_densities`].
+    rho_b: f64,
+    /// Cell pressures from the most recent projection (physical
+    /// pressure in multiphase mode; scaled potential divided by
+    /// `dt` in the legacy path), length `nx * ny`, with air cells
+    /// `0` in free-surface mode. Zeros until the first projection.
+    /// See [`PicFlip2d::last_pressure`].
+    last_pressure: Vec<f64>,
+    /// Step length of the most recent [`PicFlip2d::step`] call,
+    /// used to scale the variable-density projection when
+    /// [`PicFlip2d::project_incompressible`] is called directly;
+    /// `1.0` until the first step.
+    projection_dt: f64,
 }
 
 /// Clamp `x` into `[lo, hi]`, mapping NaN to `lo`. Infinities clamp to
@@ -551,6 +650,184 @@ fn solve_free_surface_cg(
     phi
 }
 
+/// Apply the variable-density negative Neumann Laplacian over the
+/// nx by ny cell array: `out_c = sum_faces w_face * (p_c - p_nbr)`
+/// over existing neighbours, where `w_face = 1/rho_face` is the
+/// harmonic face inverse density stored on the MAC faces (`wx`
+/// length `(nx+1)*ny`, `wy` length `nx*(ny+1)`). Wall faces
+/// contribute nothing (homogeneous Neumann). The operator is the
+/// weighted grid-graph Laplacian, symmetric positive semi-definite
+/// with the constant vector as nullspace.
+fn apply_pressure_operator_weighted(
+    phi: &[f64],
+    nx: usize,
+    ny: usize,
+    wx: &[f64],
+    wy: &[f64],
+    out: &mut [f64],
+) {
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = j * nx + i;
+            let centre = phi[idx];
+            let mut value = 0.0;
+            if i > 0 {
+                let w = wx[j * (nx + 1) + i];
+                value += w * (centre - phi[idx - 1]);
+            }
+            if i + 1 < nx {
+                let w = wx[j * (nx + 1) + i + 1];
+                value += w * (centre - phi[idx + 1]);
+            }
+            if j > 0 {
+                let w = wy[j * nx + i];
+                value += w * (centre - phi[idx - nx]);
+            }
+            if j + 1 < ny {
+                let w = wy[(j + 1) * nx + i];
+                value += w * (centre - phi[idx + nx]);
+            }
+            out[idx] = value;
+        }
+    }
+}
+
+/// Apply the variable-density negative free-surface Laplacian over
+/// packed liquid unknowns: liquid neighbours contribute
+/// `w_face * (p_c - p_nbr)`, an air neighbour contributes
+/// `2 * w_face * p_c` (the Dirichlet ghost centre value is
+/// `-p_c`, and `w_face = 1/rho_liquid` there), and a wall
+/// neighbour contributes nothing. Symmetric; positive definite on
+/// any liquid component with at least one air face.
+fn apply_free_surface_operator_weighted(
+    packed: &[f64],
+    liquid: &[bool],
+    index_of: &[i64],
+    nx: usize,
+    ny: usize,
+    weights: (&[f64], &[f64]),
+    out: &mut [f64],
+) {
+    let (wx, wy) = weights;
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = j * nx + i;
+            if !liquid[idx] {
+                continue;
+            }
+            let p = index_of[idx] as usize;
+            let centre = packed[p];
+            let mut value = 0.0;
+            if i > 0 {
+                let w = wx[j * (nx + 1) + i];
+                let nbr = idx - 1;
+                if liquid[nbr] {
+                    value += w * (centre - packed[index_of[nbr] as usize]);
+                } else {
+                    value += 2.0 * w * centre;
+                }
+            }
+            if i + 1 < nx {
+                let w = wx[j * (nx + 1) + i + 1];
+                let nbr = idx + 1;
+                if liquid[nbr] {
+                    value += w * (centre - packed[index_of[nbr] as usize]);
+                } else {
+                    value += 2.0 * w * centre;
+                }
+            }
+            if j > 0 {
+                let w = wy[j * nx + i];
+                let nbr = idx - nx;
+                if liquid[nbr] {
+                    value += w * (centre - packed[index_of[nbr] as usize]);
+                } else {
+                    value += 2.0 * w * centre;
+                }
+            }
+            if j + 1 < ny {
+                let w = wy[(j + 1) * nx + i];
+                let nbr = idx + nx;
+                if liquid[nbr] {
+                    value += w * (centre - packed[index_of[nbr] as usize]);
+                } else {
+                    value += 2.0 * w * centre;
+                }
+            }
+            out[p] = value;
+        }
+    }
+}
+
+/// Solve a symmetric positive (semi-)definite weighted pressure
+/// system `A p = rhs` by conjugate gradients with the operator
+/// supplied as a closure (no matrix assembly). When
+/// `subtract_mean` is set (the singular pure-Neumann case) the
+/// mean of `rhs` is subtracted and iterates are kept in the
+/// zero-mean gauge, exactly as in [`solve_pressure_cg`]; with a
+/// Dirichlet face it is not set, so `rhs` is used as given.
+/// Tolerance and iteration cap match the unweighted solvers.
+fn solve_weighted_cg(
+    rhs: &[f64],
+    subtract_mean: bool,
+    apply: impl Fn(&[f64], &mut [f64]),
+) -> Vec<f64> {
+    let n = rhs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut residual: Vec<f64> = if subtract_mean {
+        let mean = rhs.iter().sum::<f64>() / n as f64;
+        rhs.iter().map(|value| value - mean).collect()
+    } else {
+        rhs.to_vec()
+    };
+    let mut phi = vec![0.0; n];
+    let initial_rs = dot(&residual, &residual);
+    if !initial_rs.is_finite() || initial_rs == 0.0 {
+        return phi;
+    }
+    let tolerance_rs = initial_rs * 1e-20;
+    let mut direction = residual.clone();
+    let mut rs = initial_rs;
+    let mut operator_direction = vec![0.0; n];
+    let max_iterations = 10 * n + 100;
+    for _ in 0..max_iterations {
+        apply(&direction, &mut operator_direction);
+        let denom = dot(&direction, &operator_direction);
+        if !denom.is_finite() || denom <= 0.0 {
+            break;
+        }
+        let cg_alpha = rs / denom;
+        if !cg_alpha.is_finite() {
+            break;
+        }
+        for idx in 0..n {
+            phi[idx] += cg_alpha * direction[idx];
+            residual[idx] -= cg_alpha * operator_direction[idx];
+        }
+        if subtract_mean {
+            let phi_mean = phi.iter().sum::<f64>() / n as f64;
+            for value in &mut phi {
+                *value -= phi_mean;
+            }
+        }
+        let rs_new = dot(&residual, &residual);
+        if !rs_new.is_finite() || rs_new <= tolerance_rs {
+            break;
+        }
+        let beta = rs_new / rs;
+        if !beta.is_finite() {
+            break;
+        }
+        for idx in 0..n {
+            direction[idx] = residual[idx] + beta * direction[idx];
+        }
+        rs = rs_new;
+    }
+    phi
+}
+
 impl PicFlip2d {
     /// Create a solver state.
     ///
@@ -560,7 +837,9 @@ impl PicFlip2d {
     /// a first FLIP step; use [`PicFlip2d::set_uniform_grid_velocity`]
     /// or [`PicFlip2d::scatter_particles_to_grid`] to re-initialise the
     /// grid afterwards. `gravity` starts at `[0, 0]`, `viscosity` at
-    /// `0`, `free_surface` at `false`, `vorticity_epsilon` at `0`, and
+    /// `0`, `free_surface` at `false`, `vorticity_epsilon` at `0`,
+    /// `multiphase` at `false`, `surface_tension` at `0`, every
+    /// particle phase at [`Phase::A`], phase densities at `1`/`1`, and
     /// `projection_enabled` at `true` (see
     /// [`PicFlip2d::with_projection`] for constructing with projection
     /// off); set the public fields before stepping.
@@ -598,6 +877,9 @@ impl PicFlip2d {
         let Some(nv_faces) = ny.checked_add(1).and_then(|h| nx.checked_mul(h)) else {
             return invalid("v face count nx*(ny+1) overflows usize".to_string());
         };
+        let Some(n_cells) = nx.checked_mul(ny) else {
+            return invalid("cell count nx*ny overflows usize".to_string());
+        };
         let width = nx as f64 * dx;
         let height = ny as f64 * dx;
         if !width.is_finite() || !height.is_finite() {
@@ -620,6 +902,7 @@ impl PicFlip2d {
                 ));
             }
         }
+        let n_particles = particles.len();
         let mut sim = Self {
             nx,
             ny,
@@ -633,6 +916,13 @@ impl PicFlip2d {
             projection_enabled: true,
             free_surface: false,
             vorticity_epsilon: 0.0,
+            multiphase: false,
+            surface_tension: 0.0,
+            phases: vec![Phase::A; n_particles],
+            rho_a: 1.0,
+            rho_b: 1.0,
+            last_pressure: vec![0.0; n_cells],
+            projection_dt: 1.0,
         };
         sim.scatter_particles_to_grid();
         Ok(sim)
@@ -713,6 +1003,206 @@ impl PicFlip2d {
     /// only applies positive finite strengths.
     pub fn set_vorticity_confinement(&mut self, epsilon: f64) {
         self.vorticity_epsilon = if epsilon.is_finite() { epsilon } else { 0.0 };
+    }
+
+    /// Phase of particle `idx`; missing entries (a `phases` vector
+    /// shorter than `particles`, possible only by mutating the
+    /// public `particles` field directly) read as [`Phase::A`].
+    fn phase_of(&self, idx: usize) -> Phase {
+        self.phases.get(idx).copied().unwrap_or(Phase::A)
+    }
+
+    /// Sanitized density of a phase: the stored value when finite
+    /// and positive, else `1`.
+    fn density_of_phase(&self, phase: Phase) -> f64 {
+        let rho = match phase {
+            Phase::A => self.rho_a,
+            Phase::B => self.rho_b,
+        };
+        if rho.is_finite() && rho > 0.0 {
+            rho
+        } else {
+            1.0
+        }
+    }
+
+    /// Per-cell particle counts as `(n_a, n_b)` pairs,
+    /// length `nx * ny` row-major (empty for an invalid grid).
+    fn cell_phase_counts(&self) -> Vec<(usize, usize)> {
+        if self.nx == 0 || self.ny == 0 || !self.dx.is_finite() || self.dx <= 0.0 {
+            return Vec::new();
+        }
+        let mut counts = vec![(0_usize, 0_usize); self.nx * self.ny];
+        for (idx, particle) in self.particles.iter().enumerate() {
+            let fx = clamp_finite(particle.position[0] / self.dx, 0.0, (self.nx - 1) as f64);
+            let fy = clamp_finite(particle.position[1] / self.dx, 0.0, (self.ny - 1) as f64);
+            let cell = fy.floor() as usize * self.nx + fx.floor() as usize;
+            match self.phase_of(idx) {
+                Phase::A => counts[cell].0 += 1,
+                Phase::B => counts[cell].1 += 1,
+            }
+        }
+        counts
+    }
+
+    /// Per-cell mixture density `(n_a*rho_a + n_b*rho_b)/(n_a+n_b)`;
+    /// empty cells take the phase-A density as reference (see the
+    /// module documentation). Length `nx * ny` (empty if invalid).
+    fn cell_phase_densities(&self) -> Vec<f64> {
+        let rho_a = self.density_of_phase(Phase::A);
+        let rho_b = self.density_of_phase(Phase::B);
+        self.cell_phase_counts()
+            .iter()
+            .map(|&(na, nb)| {
+                let total = na + nb;
+                if total > 0 {
+                    (na as f64 * rho_a + nb as f64 * rho_b) / total as f64
+                } else {
+                    rho_a
+                }
+            })
+            .collect()
+    }
+
+    /// Harmonic face inverse densities from cell densities:
+    /// `1/rho_face = (1/rho_L + 1/rho_R)/2` on interior faces and
+    /// the single adjacent inverse at wall faces. Returns
+    /// `(wx, wy)` in MAC face layout.
+    fn face_inverse_densities(&self, rho_cell: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let rho_a = self.density_of_phase(Phase::A);
+        let inv = |idx: usize| -> f64 {
+            let rho = rho_cell.get(idx).copied().unwrap_or(rho_a);
+            1.0 / if rho.is_finite() && rho > 0.0 {
+                rho
+            } else {
+                rho_a
+            }
+        };
+        let mut wx = vec![0.0; (self.nx + 1) * self.ny];
+        for j in 0..self.ny {
+            for i in 0..=self.nx {
+                let w = if i > 0 && i < self.nx {
+                    0.5 * (inv(j * self.nx + i - 1) + inv(j * self.nx + i))
+                } else if i > 0 {
+                    inv(j * self.nx + i - 1)
+                } else {
+                    inv(j * self.nx + i)
+                };
+                wx[j * (self.nx + 1) + i] = w;
+            }
+        }
+        let mut wy = vec![0.0; self.nx * (self.ny + 1)];
+        for j in 0..=self.ny {
+            for i in 0..self.nx {
+                let w = if j > 0 && j < self.ny {
+                    0.5 * (inv((j - 1) * self.nx + i) + inv(j * self.nx + i))
+                } else if j > 0 {
+                    inv((j - 1) * self.nx + i)
+                } else {
+                    inv(j * self.nx + i)
+                };
+                wy[j * self.nx + i] = w;
+            }
+        }
+        (wx, wy)
+    }
+
+    /// Set the phase of every particle, in particle order (see the
+    /// module documentation). On error the current phases are left
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PicFlipError::InvalidInput`] if `phases` does not
+    /// have exactly one entry per particle.
+    pub fn set_particle_phases(&mut self, phases: &[Phase]) -> Result<(), PicFlipError> {
+        if phases.len() != self.particles.len() {
+            return Err(PicFlipError::InvalidInput(format!(
+                "phase count must match particle count {}, got {}",
+                self.particles.len(),
+                phases.len()
+            )));
+        }
+        self.phases = phases.to_vec();
+        Ok(())
+    }
+
+    /// Per-particle phases, in particle order (all [`Phase::A`]
+    /// until [`PicFlip2d::set_particle_phases`] is called).
+    pub fn particle_phases(&self) -> &[Phase] {
+        &self.phases
+    }
+
+    /// Set the phase densities `rho_a` and `rho_b` used by
+    /// [`PicFlip2d::density_field`] and the variable-density
+    /// projection (defaults `1`/`1`). On error the current
+    /// densities are left unchanged. Enabling multiphase is not
+    /// done here; see [`PicFlip2d::set_multiphase`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PicFlipError::InvalidInput`] if either density is
+    /// non-finite or not positive.
+    pub fn set_phase_densities(&mut self, a: f64, b: f64) -> Result<(), PicFlipError> {
+        if !a.is_finite() || a <= 0.0 || !b.is_finite() || b <= 0.0 {
+            return Err(PicFlipError::InvalidInput(format!(
+                "phase densities must be finite and positive, got rho_a={a}, rho_b={b}"
+            )));
+        }
+        self.rho_a = a;
+        self.rho_b = b;
+        Ok(())
+    }
+
+    /// Current phase densities `(rho_a, rho_b)`.
+    pub fn phase_densities(&self) -> (f64, f64) {
+        (self.rho_a, self.rho_b)
+    }
+
+    /// Enable or disable the variable-density two-phase projection
+    /// (see the module documentation and
+    /// [`multiphase`](PicFlip2d::multiphase)). With `true` the
+    /// projection uses harmonic face densities from the configured
+    /// phase densities (which default to `1`/`1` if
+    /// [`PicFlip2d::set_phase_densities`] was never called); with
+    /// `false` the original unit-density path is used unchanged.
+    pub fn set_multiphase(&mut self, enabled: bool) {
+        self.multiphase = enabled;
+    }
+
+    /// Set the CSF surface-tension coefficient `sigma` (see the
+    /// module documentation): `0` disables surface tension. A
+    /// finite positive `sigma` also auto-enables multiphase (via
+    /// [`PicFlip2d::set_multiphase`]), since the CSF force is only
+    /// defined between the two phases; setting `sigma = 0` does
+    /// not disable multiphase. A non-finite `sigma` is stored as
+    /// `0`; a finite negative value is stored as given but
+    /// disables the force in [`PicFlip2d::step`].
+    pub fn set_surface_tension(&mut self, sigma: f64) {
+        self.surface_tension = if sigma.is_finite() { sigma } else { 0.0 };
+        if sigma.is_finite() && sigma > 0.0 {
+            self.multiphase = true;
+        }
+    }
+
+    /// Diagnostic cell density field: length `nx * ny`, row-major,
+    /// with `(n_a*rho_a + n_b*rho_b)/dx^2` per cell (phase density
+    /// times unit particle mass, per cell volume `dx^2`; see the
+    /// module documentation for how this differs from the mixture
+    /// density used by the projection). An invalid grid (zero
+    /// dimension or non-positive spacing, possible only by mutating
+    /// the public fields) yields an empty field.
+    pub fn density_field(&self) -> Vec<f64> {
+        if self.nx == 0 || self.ny == 0 || !self.dx.is_finite() || self.dx <= 0.0 {
+            return Vec::new();
+        }
+        let rho_a = self.density_of_phase(Phase::A);
+        let rho_b = self.density_of_phase(Phase::B);
+        let cell_volume = self.dx * self.dx;
+        self.cell_phase_counts()
+            .iter()
+            .map(|&(na, nb)| (na as f64 * rho_a + nb as f64 * rho_b) / cell_volume)
+            .collect()
     }
 
     /// Liquid-cell mask recomputed from the current particle
@@ -857,6 +1347,141 @@ impl PicFlip2d {
         }
     }
 
+    /// Apply the CSF surface-tension force to the face velocities
+    /// for one step of length `dt` (see the module documentation
+    /// for the full formulation): the indicator is the phase-A
+    /// fraction per cell, 3x3 box-blurred with edge replication;
+    /// its central-difference gradient gives `n_hat` where the
+    /// gradient magnitude exceeds `1e-6` (and `0` elsewhere);
+    /// `kappa = -div(n_hat)`; cell force density
+    /// `f = sigma*kappa*grad(phi_A)`; each face receives the
+    /// average of the adjacent cell forces (the single adjacent
+    /// cell at a wall), i.e. `dt * f_face / rho_face` with the
+    /// harmonic face density. A no-op unless multiphase is enabled,
+    /// `sigma` is finite and positive, `dt` is finite and
+    /// positive, and the face lengths match the MAC layout.
+    pub fn apply_surface_tension(&mut self, dt: f64) {
+        if !self.multiphase {
+            return;
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let sigma = self.surface_tension;
+        if !sigma.is_finite() || sigma <= 0.0 {
+            return;
+        }
+        if self.nx == 0 || self.ny == 0 || !self.dx.is_finite() || self.dx <= 0.0 {
+            return;
+        }
+        if self.u.len() != (self.nx + 1) * self.ny || self.v.len() != self.nx * (self.ny + 1) {
+            return;
+        }
+        let (nx, ny, dx) = (self.nx, self.ny, self.dx);
+        let counts = self.cell_phase_counts();
+        if counts.len() != nx * ny {
+            return;
+        }
+        let mut fraction_a = vec![0.0; nx * ny];
+        for (idx, &(na, nb)) in counts.iter().enumerate() {
+            let total = na + nb;
+            fraction_a[idx] = if total > 0 {
+                na as f64 / total as f64
+            } else {
+                0.0
+            };
+        }
+        let at = |field: &[f64], i: i64, j: i64| -> f64 {
+            let ii = i.clamp(0, nx as i64 - 1) as usize;
+            let jj = j.clamp(0, ny as i64 - 1) as usize;
+            field[jj * nx + ii]
+        };
+        let mut smoothed = vec![0.0; nx * ny];
+        for j in 0..ny {
+            for i in 0..nx {
+                let mut sum = 0.0;
+                for dj in -1_i64..=1 {
+                    for di in -1_i64..=1 {
+                        sum += at(&fraction_a, i as i64 + di, j as i64 + dj);
+                    }
+                }
+                smoothed[j * nx + i] = sum / 9.0;
+            }
+        }
+        let mut grad_x = vec![0.0; nx * ny];
+        let mut grad_y = vec![0.0; nx * ny];
+        let mut normal_x = vec![0.0; nx * ny];
+        let mut normal_y = vec![0.0; nx * ny];
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = j * nx + i;
+                let gx = (at(&smoothed, i as i64 + 1, j as i64)
+                    - at(&smoothed, i as i64 - 1, j as i64))
+                    / (2.0 * dx);
+                let gy = (at(&smoothed, i as i64, j as i64 + 1)
+                    - at(&smoothed, i as i64, j as i64 - 1))
+                    / (2.0 * dx);
+                grad_x[idx] = gx;
+                grad_y[idx] = gy;
+                let grad_norm = (gx * gx + gy * gy).sqrt();
+                if grad_norm.is_finite() && grad_norm > 1e-6 {
+                    normal_x[idx] = gx / grad_norm;
+                    normal_y[idx] = gy / grad_norm;
+                }
+            }
+        }
+        let rho_cell = self.cell_phase_densities();
+        let (wx, wy) = self.face_inverse_densities(&rho_cell);
+        let mut force_x = vec![0.0; nx * ny];
+        let mut force_y = vec![0.0; nx * ny];
+        for j in 0..ny {
+            for i in 0..nx {
+                let idx = j * nx + i;
+                let dnx_dx = (at(&normal_x, i as i64 + 1, j as i64)
+                    - at(&normal_x, i as i64 - 1, j as i64))
+                    / (2.0 * dx);
+                let dny_dy = (at(&normal_y, i as i64, j as i64 + 1)
+                    - at(&normal_y, i as i64, j as i64 - 1))
+                    / (2.0 * dx);
+                let kappa = -(dnx_dx + dny_dy);
+                force_x[idx] = sigma * kappa * grad_x[idx];
+                force_y[idx] = sigma * kappa * grad_y[idx];
+            }
+        }
+        for j in 0..ny {
+            for i in 0..=nx {
+                let left = if i > 0 {
+                    force_x[j * nx + i - 1]
+                } else {
+                    force_x[j * nx]
+                };
+                let right = if i < nx {
+                    force_x[j * nx + i]
+                } else {
+                    force_x[j * nx + nx - 1]
+                };
+                let face = j * (nx + 1) + i;
+                self.u[face] += dt * 0.5 * (left + right) * wx[face];
+            }
+        }
+        for j in 0..=ny {
+            for i in 0..nx {
+                let below = if j > 0 {
+                    force_y[(j - 1) * nx + i]
+                } else {
+                    force_y[i]
+                };
+                let above = if j < ny {
+                    force_y[j * nx + i]
+                } else {
+                    force_y[(ny - 1) * nx + i]
+                };
+                let face = j * nx + i;
+                self.v[face] += dt * 0.5 * (below + above) * wy[face];
+            }
+        }
+    }
+
     /// Set every `u` face to `u` and every `v` face to `v` (for example
     /// to initialise a uniform translation exactly, overriding the
     /// construction scatter). Non-finite inputs are stored as `0` so
@@ -974,6 +1599,14 @@ impl PicFlip2d {
     /// zero-net-boundary-flux fields). [`PicFlip2d::step`] calls this
     /// after the grid forces when projection is enabled. A grid whose
     /// face lengths do not match the MAC layout is left unchanged.
+    /// With multiphase enabled the variable-density form of the
+    /// module documentation is used instead: harmonic face
+    /// densities in the operator, right-hand side `-div*dx^2/dt`
+    /// with `dt` the most recent [`PicFlip2d::step`] length
+    /// (`1` before the first step, for direct calls), correction
+    /// `u -= (dt/rho_face) grad(p)`, and the physical pressure
+    /// stored for [`PicFlip2d::last_pressure`]. In the legacy path
+    /// `last_pressure` stores `phi/dt` at the same `dt`.
     pub fn project_incompressible(&mut self) {
         if self.nx == 0 || self.ny == 0 || !self.dx.is_finite() || self.dx <= 0.0 {
             return;
@@ -982,8 +1615,18 @@ impl PicFlip2d {
             return;
         }
         let divergences = cell_divergences(&self.u, &self.v, self.nx, self.ny, self.dx);
+        let dt = if self.projection_dt.is_finite() && self.projection_dt > 0.0 {
+            self.projection_dt
+        } else {
+            1.0
+        };
+        if self.multiphase {
+            self.project_variable_density(&divergences, dt);
+            return;
+        }
         if self.free_surface {
-            self.project_free_surface(&divergences);
+            let phi = self.project_free_surface(&divergences);
+            self.last_pressure = phi.iter().map(|value| value / dt).collect();
             return;
         }
         let rhs: Vec<f64> = divergences
@@ -991,6 +1634,7 @@ impl PicFlip2d {
             .map(|div| -div * self.dx * self.dx)
             .collect();
         let phi = solve_pressure_cg(&rhs, self.nx, self.ny);
+        self.last_pressure = phi.iter().map(|value| value / dt).collect();
         // Interior faces only: wall faces keep their velocity under
         // the homogeneous Neumann condition (ghost pressure equal to
         // the boundary-cell pressure gives a zero normal gradient).
@@ -1024,10 +1668,10 @@ impl PicFlip2d {
     /// the packed operator discretises, so the liquid-cell
     /// divergences are driven to zero (air-cell divergences are not
     /// constrained).
-    fn project_free_surface(&mut self, divergences: &[f64]) {
+    fn project_free_surface(&mut self, divergences: &[f64]) -> Vec<f64> {
         let liquid = self.liquid_cells();
         if liquid.len() != self.nx * self.ny {
-            return;
+            return vec![0.0; self.nx * self.ny];
         }
         let mut index_of = vec![-1_i64; self.nx * self.ny];
         let mut packed_rhs: Vec<f64> = Vec::new();
@@ -1038,7 +1682,7 @@ impl PicFlip2d {
             }
         }
         if packed_rhs.is_empty() {
-            return;
+            return vec![0.0; self.nx * self.ny];
         }
         let has_dirichlet =
             (0..liquid.len()).any(|idx| is_free_surface_cell_in(&liquid, self.nx, self.ny, idx));
@@ -1084,6 +1728,134 @@ impl PicFlip2d {
                 self.v[j * self.nx + i] -= grad;
             }
         }
+        phi
+    }
+
+    /// Variable-density (multiphase) pressure projection dispatched
+    /// from [`project_incompressible`](PicFlip2d::project_incompressible):
+    /// harmonic face densities in the CG operator
+    /// (`apply_pressure_operator_weighted` /
+    /// `apply_free_surface_operator_weighted`), right-hand side
+    /// `-div*dx^2/dt`, physical pressure `p` stored in
+    /// `last_pressure`, and correction `u -= (dt/rho_face) grad(p)`
+    /// per face. Wall faces keep their velocity (Neumann) in the
+    /// all-cell path; the free-surface path keeps its Dirichlet
+    /// liquid-air faces (see the module documentation).
+    fn project_variable_density(&mut self, divergences: &[f64], dt: f64) {
+        let (nx, ny, dx) = (self.nx, self.ny, self.dx);
+        let rho_cell = self.cell_phase_densities();
+        let (wx, wy) = self.face_inverse_densities(&rho_cell);
+        if self.free_surface {
+            self.project_free_surface_variable_density(divergences, dt, &wx, &wy);
+            return;
+        }
+        let rhs: Vec<f64> = divergences.iter().map(|div| -div * dx * dx / dt).collect();
+        let pressure = {
+            let apply = |phi: &[f64], out: &mut [f64]| {
+                apply_pressure_operator_weighted(phi, nx, ny, &wx, &wy, out);
+            };
+            solve_weighted_cg(&rhs, true, apply)
+        };
+        self.last_pressure = pressure.clone();
+        for j in 0..ny {
+            for i in 1..nx {
+                let idx = j * (nx + 1) + i;
+                self.u[idx] -=
+                    dt * wx[idx] * (pressure[j * nx + i] - pressure[j * nx + i - 1]) / dx;
+            }
+        }
+        for j in 1..ny {
+            for i in 0..nx {
+                let idx = j * nx + i;
+                self.v[idx] -=
+                    dt * wy[idx] * (pressure[j * nx + i] - pressure[(j - 1) * nx + i]) / dx;
+            }
+        }
+    }
+
+    /// Packed variable-density free-surface projection: liquid
+    /// cells are those containing a particle of either phase, the
+    /// weighted packed operator of
+    /// `apply_free_surface_operator_weighted` is solved with
+    /// right-hand side `-div*dx^2/dt`, and liquid-air faces use
+    /// the half-cell Dirichlet gradient scaled by `dt/rho_face`
+    /// with `rho_face` the adjacent liquid cell density.
+    fn project_free_surface_variable_density(
+        &mut self,
+        divergences: &[f64],
+        dt: f64,
+        wx: &[f64],
+        wy: &[f64],
+    ) {
+        let (nx, ny, dx) = (self.nx, self.ny, self.dx);
+        let liquid = self.liquid_cells();
+        if liquid.len() != nx * ny {
+            self.last_pressure = vec![0.0; nx * ny];
+            return;
+        }
+        let mut index_of = vec![-1_i64; nx * ny];
+        let mut packed_rhs: Vec<f64> = Vec::new();
+        for (idx, &is_liquid) in liquid.iter().enumerate() {
+            if is_liquid {
+                index_of[idx] = packed_rhs.len() as i64;
+                packed_rhs.push(-divergences[idx] * dx * dx / dt);
+            }
+        }
+        if packed_rhs.is_empty() {
+            self.last_pressure = vec![0.0; nx * ny];
+            return;
+        }
+        let has_dirichlet =
+            (0..liquid.len()).any(|idx| is_free_surface_cell_in(&liquid, nx, ny, idx));
+        let packed_pressure = {
+            let apply = |packed: &[f64], out: &mut [f64]| {
+                apply_free_surface_operator_weighted(
+                    packed,
+                    &liquid,
+                    &index_of,
+                    nx,
+                    ny,
+                    (wx, wy),
+                    out,
+                );
+            };
+            solve_weighted_cg(&packed_rhs, !has_dirichlet, apply)
+        };
+        let mut pressure = vec![0.0; nx * ny];
+        for (idx, &is_liquid) in liquid.iter().enumerate() {
+            if is_liquid {
+                pressure[idx] = packed_pressure[index_of[idx] as usize];
+            }
+        }
+        self.last_pressure = pressure.clone();
+        for j in 0..ny {
+            for i in 1..nx {
+                let left = j * nx + i - 1;
+                let right = j * nx + i;
+                let grad = match (liquid[left], liquid[right]) {
+                    (true, true) => (pressure[right] - pressure[left]) / dx,
+                    (true, false) => -2.0 * pressure[left] / dx,
+                    (false, true) => 2.0 * pressure[right] / dx,
+                    (false, false) => 0.0,
+                };
+                let face = j * (nx + 1) + i;
+                self.u[face] -= dt * wx[face] * grad;
+            }
+        }
+        for j in 1..ny {
+            for i in 0..nx {
+                let below = (j - 1) * nx + i;
+                let above = j * nx + i;
+                let grad = match (liquid[below], liquid[above]) {
+                    (true, true) => (pressure[above] - pressure[below]) / dx,
+                    (true, false) => -2.0 * pressure[below] / dx,
+                    (false, true) => 2.0 * pressure[above] / dx,
+                    (false, false) => 0.0,
+                };
+                let face = j * nx + i;
+                self.v[face] -= dt * wy[face] * grad;
+            }
+        }
     }
 
     /// Advance the state by `dt`.
@@ -1106,8 +1878,13 @@ impl PicFlip2d {
     ///    [`PicFlip2d::apply_vorticity_confinement`], strength
     ///    [`vorticity_epsilon`](PicFlip2d::vorticity_epsilon); skipped
     ///    unless it is finite and positive) is added to the faces.
-    ///    The full step order is therefore: scatter, grid forces
-    ///    (gravity, viscosity), vorticity confinement, pressure
+    ///    The optional CSF surface-tension force (see
+    ///    [`PicFlip2d::apply_surface_tension`], strength
+    ///    [`surface_tension`](PicFlip2d::surface_tension); skipped
+    ///    unless multiphase is enabled and it is finite and
+    ///    positive) is then added to the faces. The full step order
+    ///    is therefore: scatter, grid forces (gravity, viscosity),
+    ///    vorticity confinement, surface tension, pressure
     ///    projection, PIC/FLIP blend, advection.
     /// 3. **Pressure projection.** When projection is enabled, the
     ///    face velocities are projected to divergence-free form via
@@ -1134,6 +1911,7 @@ impl PicFlip2d {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        self.projection_dt = dt;
         // 1) Save the previous grid velocity, then scatter particles to it.
         let prev_u = self.u.clone();
         let prev_v = self.v.clone();
@@ -1171,6 +1949,15 @@ impl PicFlip2d {
         //     vorticity_epsilon is finite and positive.
         if self.vorticity_epsilon.is_finite() && self.vorticity_epsilon > 0.0 {
             self.apply_vorticity_confinement(dt);
+        }
+
+        // 2c) CSF surface tension (if enabled): force density
+        //     sigma*kappa*grad(phi_A) added as dt*f/rho_face before
+        //     projection. A no-op unless multiphase is enabled and
+        //     surface_tension is finite and positive (setting a
+        //     positive sigma auto-enables multiphase).
+        if self.multiphase && self.surface_tension.is_finite() && self.surface_tension > 0.0 {
+            self.apply_surface_tension(dt);
         }
 
         // 3) Pressure projection of the grid velocities (if enabled),
@@ -1251,6 +2038,17 @@ impl PicFlip2d {
     /// Y-face grid velocities (`nx * (ny + 1)` values, row-major).
     pub fn v_faces(&self) -> &[f64] {
         &self.v
+    }
+
+    /// Cell pressures from the most recent projection, length
+    /// `nx * ny` row-major (empty if no projection has run and the
+    /// grid was resized by mutating the public fields): physical
+    /// pressure in multiphase mode, scaled potential divided by
+    /// the last step length otherwise; air cells are `0` in
+    /// free-surface mode and the Neumann gauge is zero-mean. Zeros
+    /// until the first projection.
+    pub fn last_pressure(&self) -> &[f64] {
+        &self.last_pressure
     }
 
     /// L2 norm of the cell divergence, `sqrt(sum(div_cell^2))` over
@@ -1830,6 +2628,400 @@ mod tests {
         assert!(
             confined < ke_initial,
             "confined KE {confined} still dissipates vs initial {ke_initial} at epsilon=2"
+        );
+    }
+
+    /// Particles at rest on a 2x2-per-cell lattice filling every
+    /// cell, with phases chosen by particle position.
+    fn filled_grid_particles(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        phase_at: impl Fn([f64; 2]) -> Phase,
+    ) -> (Vec<Particle>, Vec<Phase>) {
+        let mut particles = Vec::new();
+        let mut phases = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                for &oy in &[0.25_f64, 0.75] {
+                    for &ox in &[0.25_f64, 0.75] {
+                        let position = [(i as f64 + ox) * dx, (j as f64 + oy) * dx];
+                        phases.push(phase_at(position));
+                        particles.push(particle(position, [0.0, 0.0]));
+                    }
+                }
+            }
+        }
+        (particles, phases)
+    }
+
+    #[test]
+    fn multiphase_defaults_density_field_and_validation() {
+        // 4x4 grid, dx=0.1: left half phase A, right half phase B,
+        // 4 particles per cell. With rho_a=2, rho_b=3 the diagnostic
+        // density_field is counts*rho/dx^2: 4*2/0.01=800 on the left
+        // and 4*3/0.01=1200 on the right.
+        let (particles, phases) =
+            filled_grid_particles(
+                4,
+                4,
+                0.1,
+                |pos| {
+                    if pos[0] < 0.2 { Phase::A } else { Phase::B }
+                },
+            );
+        let mut sim = PicFlip2d::new(4, 4, 0.1, particles, 0.5).unwrap();
+        assert!(!sim.multiphase, "multiphase defaults off");
+        assert_eq!(sim.surface_tension, 0.0, "surface tension defaults off");
+        assert_eq!(sim.phase_densities(), (1.0, 1.0));
+        assert!(
+            sim.particle_phases().iter().all(|p| *p == Phase::A),
+            "new() defaults every particle to Phase::A"
+        );
+        assert_eq!(sim.last_pressure().len(), 16);
+        assert!(sim.last_pressure().iter().all(|p| *p == 0.0));
+        sim.set_phase_densities(2.0, 3.0).unwrap();
+        assert_eq!(sim.phase_densities(), (2.0, 3.0));
+        for (a, b) in [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+        ] {
+            assert!(
+                matches!(
+                    sim.set_phase_densities(a, b),
+                    Err(PicFlipError::InvalidInput(_))
+                ),
+                "densities {a}/{b} must be rejected"
+            );
+        }
+        assert_eq!(
+            sim.phase_densities(),
+            (2.0, 3.0),
+            "rejected densities leave the stored values unchanged"
+        );
+        assert!(matches!(
+            sim.set_particle_phases(&[Phase::A]),
+            Err(PicFlipError::InvalidInput(_))
+        ));
+        sim.set_particle_phases(&phases).unwrap();
+        assert_eq!(sim.particle_phases(), phases.as_slice());
+        let density = sim.density_field();
+        assert_eq!(density.len(), 16);
+        for j in 0..4 {
+            for i in 0..4 {
+                let expected = if i < 2 { 800.0 } else { 1200.0 };
+                let got = density[j * 4 + i];
+                assert!(
+                    (got - expected).abs() < 1e-9 * expected,
+                    "cell ({i},{j}) density {got} != counts*rho/dx^2 = {expected}"
+                );
+            }
+        }
+        sim.set_multiphase(true);
+        assert!(sim.multiphase);
+        sim.set_surface_tension(0.25);
+        assert_eq!(sim.surface_tension, 0.25);
+        assert!(sim.multiphase);
+        sim.set_surface_tension(0.0);
+        assert_eq!(sim.surface_tension, 0.0);
+        assert!(
+            sim.multiphase,
+            "sigma=0 disables the force but leaves multiphase as set"
+        );
+        sim.set_surface_tension(f64::NAN);
+        assert_eq!(sim.surface_tension, 0.0, "non-finite sigma stores as off");
+    }
+
+    #[test]
+    fn multiphase_projection_reduces_divergence() {
+        use std::f64::consts::PI;
+        // Prescribed divergent sinusoidal faces (zero wall faces, as
+        // in the legacy projection test) on a left-A/right-B grid
+        // with density ratio 10: the harmonic-weighted projection
+        // must still drive the divergence to near zero.
+        let (nx, ny, dx) = (16_usize, 16_usize, 0.1);
+        let (particles, phases) =
+            filled_grid_particles(
+                nx,
+                ny,
+                dx,
+                |pos| {
+                    if pos[0] < 0.8 { Phase::A } else { Phase::B }
+                },
+            );
+        let mut sim = PicFlip2d::new(nx, ny, dx, particles, 0.0).unwrap();
+        sim.set_particle_phases(&phases).unwrap();
+        sim.set_phase_densities(1.0, 10.0).unwrap();
+        sim.set_multiphase(true);
+        let mut u = vec![0.0; (nx + 1) * ny];
+        for j in 0..ny {
+            for i in 0..(nx + 1) {
+                u[j * (nx + 1) + i] = (2.0 * PI * i as f64 / nx as f64).sin()
+                    * (PI * (j as f64 + 0.5) / ny as f64).cos();
+            }
+        }
+        let mut v = vec![0.0; nx * (ny + 1)];
+        for j in 0..(ny + 1) {
+            for i in 0..nx {
+                v[j * nx + i] = -(PI * (i as f64 + 0.5) / nx as f64).cos()
+                    * (2.0 * PI * j as f64 / ny as f64).sin();
+            }
+        }
+        sim.set_face_velocities(&u, &v).unwrap();
+        let before = sim.divergence_l2();
+        assert!(
+            before > 1.0,
+            "preset field should be divergent, got {before}"
+        );
+        sim.project_incompressible();
+        let after = sim.divergence_l2();
+        assert!(
+            after.is_finite() && after * 100.0 < before,
+            "variable-density divergence should drop by more than 100x: {before} -> {after}"
+        );
+        assert_eq!(sim.last_pressure().len(), nx * ny);
+        assert!(
+            sim.last_pressure().iter().all(|p| p.is_finite()),
+            "projected pressures must be finite"
+        );
+        assert!(
+            sim.last_pressure().iter().any(|p| *p != 0.0),
+            "projected pressures must be nonzero for a divergent field"
+        );
+    }
+
+    #[test]
+    fn young_laplace_droplet_pressure_jump() {
+        // Phase-B droplet (radius R = 8 cells) in a phase-A
+        // background filling a 32x32 grid (dx=0.1, domain 3.2) at
+        // rest, equal densities, CSF sigma=0.8. Young-Laplace in 2D
+        // predicts p_inside - p_outside = sigma/R = 1. MEASURED
+        // Measured on this grid: jump = 0.936 vs sigma/R = 1.0
+        // (ratio 0.936, about 6 percent low from CSF smearing and
+        // the coarse curvature), inside the 25 percent bound.
+        let (nx, ny, dx) = (32_usize, 32_usize, 0.1);
+        let centre = [1.6_f64, 1.6_f64];
+        let radius = 0.8_f64;
+        let sigma = 0.8_f64;
+        let (particles, phases) = filled_grid_particles(nx, ny, dx, |pos| {
+            let rel = [pos[0] - centre[0], pos[1] - centre[1]];
+            if rel[0] * rel[0] + rel[1] * rel[1] < radius * radius {
+                Phase::B
+            } else {
+                Phase::A
+            }
+        });
+        let mut sim = PicFlip2d::new(nx, ny, dx, particles, 0.0).unwrap();
+        sim.set_particle_phases(&phases).unwrap();
+        sim.set_phase_densities(1.0, 1.0).unwrap();
+        sim.set_surface_tension(sigma);
+        assert!(sim.multiphase, "positive sigma auto-enables multiphase");
+        for _ in 0..10 {
+            sim.step(0.005);
+        }
+        let pressure = sim.last_pressure();
+        assert_eq!(pressure.len(), nx * ny);
+        assert!(pressure.iter().all(|p| p.is_finite()));
+        let cell = |i: usize, j: usize| pressure[j * nx + i];
+        let centre_pressure = 0.25 * (cell(15, 15) + cell(16, 15) + cell(15, 16) + cell(16, 16));
+        let far_pressure = 0.25 * (cell(0, 0) + cell(31, 0) + cell(0, 31) + cell(31, 31));
+        let jump = centre_pressure - far_pressure;
+        let expected = sigma / radius;
+        assert!(
+            (jump - expected).abs() < 0.25 * expected,
+            "Young-Laplace jump measured {jump} (centre {centre_pressure} - far {far_pressure}) vs sigma/R = {expected} ({:.3} of expected)",
+            jump / expected
+        );
+    }
+
+    #[test]
+    fn two_layer_hydrostatic_interface_stays() {
+        // Lower pool (12 of 16 rows filled, air above) resting on
+        // the floor: bottom 6 rows phase B (rho=2), next 6 rows
+        // phase A (rho=1), gravity -9.81, free-surface projection
+        // (Dirichlet pressure anchor at the surface) and no surface
+        // tension. The variable-density pressure must balance
+        // rho*g per layer, so each phase mean height drifts by
+        // less than one cell over 200 steps at dt=0.002 and speeds
+        // stay small. (A pool resting on the floor is used, as in
+        // free_surface_static_pool_stays_bounded, because this
+        // solver homogeneous-Neumann wall faces are otherwise
+        // through-flow: a uniform gravity field is divergence-free
+        // and no pressure develops. The floor clamp plus the
+        // free-surface anchor is what lets hydrostatic pressure
+        // form here, for either density assignment.)
+        // Measured: phase-mean drift 0.037 (A) / 0.036 (B) over
+        // 200 steps (0.37 cell), mean speed 0.033.
+        let (nx, ny, dx) = (16_usize, 16_usize, 0.1);
+        let mut particles = Vec::new();
+        let mut phases = Vec::new();
+        for j in 0..12_usize {
+            for i in 0..nx {
+                for &oy in &[0.25_f64, 0.75] {
+                    for &ox in &[0.25_f64, 0.75] {
+                        let position = [(i as f64 + ox) * dx, (j as f64 + oy) * dx];
+                        phases.push(if j < 6 { Phase::B } else { Phase::A });
+                        particles.push(particle(position, [0.0, 0.0]));
+                    }
+                }
+            }
+        }
+        let mean_y = |positions: &[[f64; 2]], phases: &[Phase], phase: Phase| -> f64 {
+            let (sum, count) = positions
+                .iter()
+                .zip(phases)
+                .filter(|(_, p)| **p == phase)
+                .fold((0.0, 0_usize), |(s, c), (pos, _)| (s + pos[1], c + 1));
+            sum / count as f64
+        };
+        let initial_positions: Vec<[f64; 2]> = particles.iter().map(|p| p.position).collect();
+        let mean_y_a0 = mean_y(&initial_positions, &phases, Phase::A);
+        let mean_y_b0 = mean_y(&initial_positions, &phases, Phase::B);
+        let mut sim = PicFlip2d::with_free_surface(nx, ny, dx, particles, 0.5, true).unwrap();
+        sim.set_particle_phases(&phases).unwrap();
+        sim.set_phase_densities(1.0, 2.0).unwrap();
+        sim.set_multiphase(true);
+        sim.gravity = [0.0, -9.81];
+        for _ in 0..200 {
+            sim.step(0.002);
+        }
+        let final_positions = sim.positions();
+        let drift_a = (mean_y(&final_positions, &phases, Phase::A) - mean_y_a0).abs();
+        let drift_b = (mean_y(&final_positions, &phases, Phase::B) - mean_y_b0).abs();
+        assert!(
+            drift_a < dx && drift_b < dx,
+            "hydrostatic interface drifted: phase A mean y moved {drift_a}, phase B moved {drift_b} (one cell = {dx})"
+        );
+        let speeds: Vec<f64> = sim
+            .velocities()
+            .iter()
+            .map(|v| {
+                assert!(v.iter().all(|c| c.is_finite()), "velocity finite");
+                (v[0] * v[0] + v[1] * v[1]).sqrt()
+            })
+            .collect();
+        let mean_speed = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        assert!(
+            mean_speed.is_finite() && mean_speed < 0.1,
+            "hydrostatic mean speed {mean_speed} should stay below 0.1"
+        );
+        for pos in &final_positions {
+            assert!(
+                (0.0..=1.6).contains(&pos[0]) && (0.0..=1.6).contains(&pos[1]),
+                "particle left the domain: {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn droplet_density_ratio_10_oscillation_bounded() {
+        // Elliptical phase-B droplet (rho=10) in phase A (rho=1)
+        // with sigma=0.5 and no gravity: surface tension drives a
+        // shape oscillation. It must stay bounded (finite KE and
+        // speeds, particles inside) over 200 steps at dt=0.002.
+        // Measured: KE 0.19 (from 0), max speed 0.022, max particle
+        // displacement 0.0063 - motion is real but strongly damped
+        // at this density ratio and step size.
+        let (nx, ny, dx) = (24_usize, 24_usize, 0.1);
+        let centre = [1.2_f64, 1.2_f64];
+        let (rx, ry) = (0.75_f64, 0.45_f64);
+        let (particles, phases) = filled_grid_particles(nx, ny, dx, |pos| {
+            let ex = (pos[0] - centre[0]) / rx;
+            let ey = (pos[1] - centre[1]) / ry;
+            if ex * ex + ey * ey < 1.0 {
+                Phase::B
+            } else {
+                Phase::A
+            }
+        });
+        let initial_positions: Vec<[f64; 2]> = particles.iter().map(|p| p.position).collect();
+        let mut sim = PicFlip2d::new(nx, ny, dx, particles, 0.5).unwrap();
+        sim.set_particle_phases(&phases).unwrap();
+        sim.set_phase_densities(1.0, 10.0).unwrap();
+        sim.set_surface_tension(0.5);
+        for _ in 0..200 {
+            sim.step(0.002);
+        }
+        let ke = sim.kinetic_energy_particles();
+        assert!(ke.is_finite(), "droplet KE must stay finite, got {ke}");
+        let mut max_speed = 0.0_f64;
+        for v in sim.velocities() {
+            assert!(v.iter().all(|c| c.is_finite()), "velocity finite");
+            max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1]).sqrt());
+        }
+        assert!(
+            max_speed < 3.0,
+            "droplet oscillation speed bounded: max speed {max_speed}, KE {ke}"
+        );
+        let max_displacement = sim
+            .positions()
+            .iter()
+            .zip(&initial_positions)
+            .map(|(p, p0)| ((p[0] - p0[0]).powi(2) + (p[1] - p0[1]).powi(2)).sqrt())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_displacement > 0.05 * dx,
+            "surface tension should actually move the droplet (max displacement {max_displacement})"
+        );
+        for pos in sim.positions() {
+            assert!(
+                (0.0..=2.4).contains(&pos[0]) && (0.0..=2.4).contains(&pos[1]),
+                "particle left the domain: {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiphase_free_surface_combined_pool() {
+        // Lower 8 rows filled (bottom 4 rows B/rho=2, next 4 rows
+        // A/rho=1) in a 16x16 tank with free-surface Dirichlet
+        // faces, multiphase projection and a small sigma: the
+        // combined packed weighted solve must keep the pool
+        // bounded and near-incompressible over liquid cells.
+        let dx = 0.1_f64;
+        let mut particles = Vec::new();
+        let mut phases = Vec::new();
+        for j in 0..8_usize {
+            for i in 0..16_usize {
+                for &oy in &[0.25_f64, 0.75] {
+                    for &ox in &[0.25_f64, 0.75] {
+                        let position = [(i as f64 + ox) * dx, (j as f64 + oy) * dx];
+                        phases.push(if j < 4 { Phase::B } else { Phase::A });
+                        particles.push(particle(position, [0.0, 0.0]));
+                    }
+                }
+            }
+        }
+        let mut sim = PicFlip2d::with_free_surface(16, 16, dx, particles, 0.5, true).unwrap();
+        sim.set_particle_phases(&phases).unwrap();
+        sim.set_phase_densities(1.0, 2.0).unwrap();
+        sim.set_surface_tension(0.05);
+        sim.gravity = [0.0, -9.81];
+        for _ in 0..100 {
+            sim.step(0.002);
+        }
+        for pos in sim.positions() {
+            assert!(
+                (0.0..=1.6).contains(&pos[0]) && (0.0..=1.6).contains(&pos[1]),
+                "particle left the domain: {pos:?}"
+            );
+        }
+        let speeds: Vec<f64> = sim
+            .velocities()
+            .iter()
+            .map(|v| (v[0] * v[0] + v[1] * v[1]).sqrt())
+            .collect();
+        let mean_speed = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        assert!(
+            mean_speed.is_finite() && mean_speed < 0.1,
+            "combined pool mean speed {mean_speed} should stay below 0.1"
+        );
+        let div_liquid = liquid_divergence_l2(&sim);
+        assert!(
+            div_liquid.is_finite() && div_liquid < 0.01,
+            "combined pool liquid divergence L2 {div_liquid} should be near zero"
         );
     }
 }

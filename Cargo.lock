@@ -863,6 +863,7 @@ name = "physis-sim"
 version = "0.2.1"
 dependencies = [
  "physis-discir",
+ "physis-runtime",
 ]
 
 [[package]]

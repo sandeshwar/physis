@@ -211,6 +211,7 @@ below; per-category equivalence with the direct uninterrupted run is:
   selection runs once at leg initialisation and every later chunk forces
   that recorded choice, so a state-dependent diffusion bound cannot
   switch methods mid-run;
+- isotropic-, thermoelasticity- and **anisotropic-elasticity tensor programs — bitwise identical** via the stepper's `tensor::Elasticity2d` branch (anisotropic stiffness seeded from the packed Voigt `c=[C11,C22,C12,C66,C16,C26]`; isotropic-C reproduces the plain isotropic dispatch bitwise — depth round 3);
 - isotropic- and thermoelasticity tensor programs — bitwise identical
   via the stepper's `tensor::Elasticity2d` branch, which steps directly
   through the tensor library seeded from the carried state (bypassing the
@@ -282,7 +283,7 @@ Scope limits: the driver does not schedule work in parallel, perform
 implicit (simultaneous) coupling solves, or remap fields in higher
 dimensions. This is a library-level graph: most scenario couplings in
 `physis-sim` are still bespoke code per scenario (see
-[domains](domains.md)), with one adoption proved (next paragraph).
+[domains](domains.md)), with the grid-exchange adoption and two migrated scenarios proved (next paragraphs).
 
 **Adoption: overlapping-grid heat exchange.** The
 `GridExchangeParticipant` adapters in this module reproduce the legacy
@@ -305,6 +306,8 @@ operator with spatially uniform fields (diffusion flux identically zero
 in both paths, exchange preserves uniformity under this scenario's full
 coverage), so every cell value is directly comparable. The reference
 numbers come from the real legacy public API, not a transcribed copy.
+
+**Scenario adoption (depth round 3).** Two `physis-sim` scenarios now execute internally through the same `run_exchange` driver with **zero measured deviation**: `coastal_flooding` (**bitwise** — reproduces the pre-migration numbers bit-for-bit) and `ocean_ecosystem` (**exact totals**), plus a rollback test proving a mid-round failure restores the migrated participants (see the `scenarios.rs` migration tests). The other six scenarios remain bespoke code. Rationale for retaining the exact-exponential pair generator in the grid-exchange adoption: the legacy overlap exchange is defined by the exact exponential of the two-box ODE (analytic closed form), so the adapter is validated against that closed form — and the migrated scenarios keep their analytic generators — rather than a discretised approximation; an exact generator is the only reference that can certify bitwise/exact adoption.
 
 ## Domain extension registry (in-process only)
 

@@ -1,4 +1,4 @@
-# Meshes: types, import, quality, repair, SDF meshing, refinement, cut cells and remeshing
+# Meshes: types, import, quality, repair, SDF meshing, refinement, cut cells, remeshing and Delaunay generation
 
 The `physis-mesh` crate is the shared mesh vocabulary for Physis: plain
 node/element index buffers, quality diagnostics, a small repair pass,
@@ -7,7 +7,7 @@ brep-entity walker), signed-distance-field (SDF) constructive geometry
 with marching-tetrahedra surface extraction, uniform
 tetrahedral/hexahedral refinement with before/after reports, cut-cell
 volume fractions on structured grids, and Rivara longest-edge adaptive
-remeshing of tetrahedral meshes.
+remeshing of tetrahedral meshes, and 2D Delaunay triangulation by Bowyer-Watson.
 It is dependency-free (standard library only) and works on in-memory
 text or bytes; callers own reading files from disk. The decision record
 is [ADR 0016](adr/0016-mesh-materials-crates.md).
@@ -279,6 +279,17 @@ adaptation of an existing tet mesh by marking — no error estimator, no
 coarsening, no moving-boundary remesh, and no smoothing; `repair`
 still handles weld/flip/remove (above).
 
+## Delaunay mesh generation (2D Bowyer-Watson; depth round 3)
+
+Module: [`delaunay.rs`](../crates/physis-mesh/src/delaunay.rs)  
+API: `delaunay_2d(points) -> Result<TriMesh, DelaunayError>`, `delaunay_2d_with_boundary(points, boundary)`, helpers `circumcircle_contains`, `circumradius`, `convex_hull_area`; errors `DelaunayError::{InvalidInput, DegenerateInput}`.
+
+Formulation: planar Delaunay triangulation by **Bowyer-Watson** — a supertriangle (20x bbox margin) is inserted first, each input point in turn replaces every triangle whose circumcircle contains it (the cavity, plain O(n^2) scan) by triangles joining the point to the cavity boundary edges, and supertriangle-touching triangles are discarded, leaving a triangulation of the **convex hull** of the input points. Output nodes are the input points at `z=0` in input order, every triangle counter-clockwise. The incircle test is the 3x3 determinant in `f64` (query translated to origin) with relative tolerance `1e-12` (nearly cocircular points count as *on* the circle; either diagonal is valid Delaunay, chosen deterministically); triangles at most `1e-12` relative area are never emitted. Validation rejects fewer than three points, non-finite coordinates, duplicates (`<= 1e-14` relative to bbox diagonal) and collinear sets.
+
+Evidence: **empty-circle property verified on 200 random points** (exhaustive check asserted); **hull area exact**; **jittered-grid minimum interior angle 35.7 degrees** — documented as an *interior-jittered* bound for the tested jitter regime, not a general angle guarantee (near-degenerate inputs can still give small hull angles).
+
+Honest limits: **unconstrained boundary** — `delaunay_2d` triangulates the convex hull; no prescribed-boundary recovery/Steiner insertion/sizing/quality optimisation (the `with_boundary` variant takes an explicit loop only). 2D only, O(n^2) scan. Bounded E2 (PM-27).
+
 ## CLI: `physis mesh <file>`
 
 The CLI dispatches on the file extension (`.obj`, `.stl`, `.msh`,
@@ -363,10 +374,7 @@ Per the Phase 4 acceptance criterion — geometry checks identify
 unsupported inputs and document what remains the mesher's
 responsibility — the crate explicitly does **not** provide:
 
-- **General unstructured or hybrid mesh generation.** No Delaunay/Frontal
-  mesher, no advancing-front surface reconstruction, no sizing fields.
-  You supply conforming tets/tris/hexes, or an SDF to extract a surface
-  from; refinement only subdivides what already exists.
+- **General unstructured or hybrid mesh generation beyond 2D Delaunay.** The 2D Bowyer-Watson generator above triangulates the convex hull of a planar point set (unconstrained boundary); there is still no Frontal mesher, no boundary recovery, no sizing fields, no 3D Delaunay, and no volume meshing. You otherwise supply conforming tets/tris/hexes, or an SDF to extract a surface from; refinement only subdivides what already exists.
 - **Full STEP/CAD interchange.** STEP handling stops at point
   collection: every `CARTESIAN_POINT`, plus the subset reachable from
   `MANIFOLD_SOLID_BREP` entities via the brep walker (see ADR 0016 on
@@ -403,6 +411,7 @@ responsibility — the crate explicitly does **not** provide:
 
 ```sh
 cargo test --locked -p physis-mesh
+cargo test --locked -p physis-mesh --lib delaunay
 cargo test --locked -p physis-cli --test mesh_materials_cli
 cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj
 ```

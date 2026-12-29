@@ -322,7 +322,9 @@ fn chunk_program<'a>(
 /// reproducing the direct dispatch's per-step rebuild and plain
 /// elapsed-sum clock bit-for-bit (see `run_elasticity` in the
 /// equations runtime). The temperature field, when present, is
-/// seeded from the carried values and held frozen, as in dispatch.
+/// seeded from the carried values and held frozen, as in dispatch;
+/// an anisotropic stiffness matrix, when present, is seeded from
+/// `dispatch.stiffness`, as in dispatch.
 fn advance_elasticity(
     program: &physis_equations::Program,
     dispatch: &ElasticityDispatch,
@@ -382,6 +384,10 @@ fn advance_elasticity(
         dispatch.lambda,
         dispatch.mu,
     );
+    if let Some(stiffness) = &dispatch.stiffness {
+        sim.set_stiffness_matrix(stiffness)
+            .map_err(|err| StepError::Rejected(err.to_string()))?;
+    }
     sim.set_displacement_values(&displacement);
     if let Some(velocity) = &velocity {
         sim.set_velocity_values(velocity);
@@ -652,8 +658,9 @@ fn attach_session_checkpoint(
 /// state-dependent diffusion bound, and pointwise-algebraic (DAE)
 /// programs are all eligible: the seeded compensated clock, the
 /// pinned integrator and the idempotent re-projection carry the
-/// direct run's numerics across chunks. Isotropic- and
-/// thermoelasticity programs step through the tensor branch and are
+/// direct run's numerics across chunks. Isotropic,
+/// thermoelasticity, and anisotropic elasticity programs step
+/// through the tensor branch and are
 /// likewise eligible. The remaining exclusions are empirical: a
 /// non-dispatchable tensor-law program keeps the direct path (whose
 /// explicit not-executed error must surface verbatim), as does any
@@ -663,7 +670,8 @@ fn session_eligible(program: &physis_equations::Program) -> bool {
     match program.tensor_classification() {
         TensorClassification::TensorLaw { .. } => false,
         TensorClassification::IsotropicElasticity2d { .. }
-        | TensorClassification::ThermoElastic2d { .. } => {
+        | TensorClassification::ThermoElastic2d { .. }
+        | TensorClassification::AnisotropicElasticity2d { .. } => {
             // The tensor branch steps from carried state; eligibility
             // only needs the declared initial state to build.
             physis_equations::run_with_initial_at(program, &[], 0.0, Some(0), |_, _, _| Ok(()))
