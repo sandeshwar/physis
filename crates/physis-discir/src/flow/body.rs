@@ -3,10 +3,11 @@
 //! The immersed body is an ellipse with semi-axes `a` and `b` (a disk of radius
 //! `a` when `b = a`), density `ρ_s` and mass `m = ρ_s π a b` (a unit-thick
 //! two-dimensional domain). Its translation is driven by the reaction to the
-//! Brinkman penalization,
+//! Brinkman penalization plus the pressure force the projection delivers to the
+//! body volume,
 //!
 //! ```text
-//! m dv/dt = -∫_body ρ (v_s - v)/η dV + (ρ_s - ρ_f) π a b g,
+//! m dv/dt = -∫_body ρ (v_s - v)/η dV - F_pressure + (ρ_s - ρ_f) π a b g,
 //! ```
 //!
 //! plus any declared external force [`RigidBody2D::external_force`]. A uniform
@@ -17,11 +18,18 @@
 //! already books as [`FlowImpulse::drag`](super::FlowImpulse). Every face that
 //! touches the body contributes its own control volume, so the sum is a
 //! flux-weighted integral over the immersed interface rather than a centroid
-//! average. By the momentum balance of the penalized region that integral is the
-//! total hydrodynamic force (pressure plus viscous) the fluid exerts on the
-//! body; the second term adds the body's weight against the displaced fluid
-//! (Archimedes). At rest in still fluid both terms vanish, which is what makes a
-//! neutrally buoyant body stay put.
+//! average. The penalization captures the viscous and added-mass traction; the
+//! pressure projection leaves the body faces at their penalized value, so the
+//! pressure force on the body is the separate `F_pressure` impulse reported as
+//! [`FlowStep::body_pressure_impulse`](super::FlowStep::body_pressure_impulse)
+//! (with the force on the body equal to its negative). Together the two terms
+//! are the total hydrodynamic force the fluid exerts on the body; the weight
+//! term adds the body's weight against the displaced fluid (Archimedes). At
+//! rest in still fluid both terms vanish, which is what makes a neutrally
+//! buoyant body stay put. Passing the pressure term is opt-in through
+//! [`RigidBody2D::advance_with_pressure`]; [`RigidBody2D::advance`] keeps the
+//! older penalty-only coupling for callers that already add pressure
+//! explicitly.
 //!
 //! Rotation about the centre is integrated from the same flux-weighted
 //! interface integral: the angular momentum the penalization transferred to the
@@ -355,6 +363,48 @@ impl RigidBody2D {
         added_inertia: f64,
         domain: Option<&Grid2D>,
     ) -> Result<BodyStep, BodyError> {
+        self.advance_with_pressure(
+            dt,
+            fluid_impulse,
+            [0.0; 2],
+            fluid_moment,
+            0.0,
+            added_mass,
+            added_inertia,
+            domain,
+        )
+    }
+
+    /// Advances the body by `dt` with both the Brinkman reaction and the
+    /// pressure impulse the projection delivered to the body volume.
+    ///
+    /// `fluid_impulse` is the momentum the penalty added to the fluid
+    /// ([`super::FlowImpulse::drag`]); the reaction on the body is its negative.
+    /// `pressure_impulse` is the momentum the pressure force delivered to the
+    /// body, i.e. the negative of
+    /// [`super::FlowStep::body_pressure_impulse`]; likewise
+    /// `pressure_moment` is the negative of
+    /// [`super::IncompressibleFlow::body_pressure_moment`]. `fluid_moment` is
+    /// the angular impulse the penalty delivered to the fluid, whose reaction
+    /// is the torque on the body. The remaining arguments are as in
+    /// [`Self::advance`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-positive step, a state that becomes non-finite, or a body
+    /// larger than the domain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_pressure(
+        &mut self,
+        dt: f64,
+        fluid_impulse: [f64; 2],
+        pressure_impulse: [f64; 2],
+        fluid_moment: f64,
+        pressure_moment: f64,
+        added_mass: f64,
+        added_inertia: f64,
+        domain: Option<&Grid2D>,
+    ) -> Result<BodyStep, BodyError> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(BodyError::InvalidStep);
         }
@@ -363,10 +413,14 @@ impl RigidBody2D {
         let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
         let net_weight = (self.density - self.fluid_density) * self.area();
         let force = [
-            -fluid_impulse[0] / dt + net_weight * self.gravity[0] + self.external_force[0],
-            -fluid_impulse[1] / dt + net_weight * self.gravity[1] + self.external_force[1],
+            (-fluid_impulse[0] + pressure_impulse[0]) / dt
+                + net_weight * self.gravity[0]
+                + self.external_force[0],
+            (-fluid_impulse[1] + pressure_impulse[1]) / dt
+                + net_weight * self.gravity[1]
+                + self.external_force[1],
         ];
-        let torque = -fluid_moment / dt;
+        let torque = (-fluid_moment + pressure_moment) / dt;
         let acceleration = [force[0] / effective_mass, force[1] / effective_mass];
         let angular_acceleration = torque / effective_inertia;
         let previous = self.velocity;
@@ -689,5 +743,35 @@ mod tests {
         assert!((step.velocity[1] - expected[1]).abs() < 1e-15);
         assert!(step.centre[0] > 0.5 && step.centre[1] < 0.5);
         assert_eq!(step.torque, 0.0);
+    }
+
+    #[test]
+    fn pressure_impulse_and_moment_reach_the_body_force_and_torque() {
+        let mut ball =
+            RigidBody2D::new([0.5, 0.5], [0.0, 0.0], 0.0, 0.05, 998.0, 998.0, [0.0, 0.0]).unwrap();
+        let dt = 1.0e-3;
+        // Fluid impulse: 20 kg m/s upward (reaction on the body downward).
+        // Pressure impulse: 0.3 N·s upward; moments: fluid +1e-6, pressure
+        // +2e-6 kg m²/s, so the net torque is +1e-3 N·m.
+        let step = ball
+            .advance_with_pressure(dt, [0.0, 20.0], [0.0, 0.3], 1.0e-6, 2.0e-6, 0.0, 0.0, None)
+            .unwrap();
+        assert!((step.force[0]).abs() < 1e-15);
+        assert!(
+            (step.force[1] - (0.3 - 20.0) / dt).abs() < 1e-9,
+            "{:?}",
+            step.force
+        );
+        assert!((step.torque - 1.0e-3).abs() < 1e-12, "{}", step.torque);
+        assert!(step.velocity[1] < 0.0);
+        let no_pressure =
+            RigidBody2D::new([0.5, 0.5], [0.0, 0.0], 0.0, 0.05, 998.0, 998.0, [0.0, 0.0])
+                .unwrap()
+                .advance(dt, [0.0, 20.0], 1.0e-6, 0.0, 0.0, None)
+                .unwrap();
+        assert!(
+            step.velocity[1] > no_pressure.velocity[1],
+            "an upward pressure impulse must reduce the downward acceleration"
+        );
     }
 }

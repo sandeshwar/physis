@@ -2,6 +2,7 @@
 import base64
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,13 @@ import zlib
 import studio
 
 BINARY = Path(os.environ.get("PHYSIS_BINARY", studio.HERE.parents[1] / "target/release/physis")).resolve()
+
+
+def srgb_byte(linear):
+    """sRGB-encode a linear [0, 1] intensity the way the PNG renderer does."""
+    v = min(1.0, max(0.0, linear))
+    encoded = 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+    return int(round(255 * encoded))
 
 
 def initial():
@@ -120,6 +128,56 @@ def decode_png_pixels(png):
 def png_pixel(rows, channels, x, y):
     start = x * channels
     return tuple(rows[y][start:start + channels])
+
+
+def read_repo_file(relative):
+    return (studio.HERE.parents[1] / relative).read_text(encoding="utf8")
+
+
+class SharedConstants(unittest.TestCase):
+    """The studio and the Rust library must agree on the LUT and video settings."""
+
+    def test_inferno_lut_matches_rust_and_is_luminance_monotone(self):
+        source = read_repo_file("crates/physis-io/src/heatmap.rs")
+        block = re.search(r"pub const INFERNO: \[\[u8; 3\]; 256\] = \[(.*?)\n\];", source, re.S)
+        self.assertIsNotNone(block, "INFERNO table not found in heatmap.rs")
+        entries = [tuple(int(part) for part in match)
+                   for match in re.findall(r"\[(\d+), (\d+), (\d+)\]", block.group(1))]
+        self.assertEqual(len(entries), 256)
+        self.assertEqual(tuple(studio.INFERNO), tuple(entries))
+        self.assertEqual(studio.INFERNO[0], (0, 0, 4))
+        self.assertEqual(studio.INFERNO[255], (252, 255, 164))
+        self.assertEqual(studio._inferno(0.0), studio.INFERNO[0])
+        self.assertEqual(studio._inferno(0.5), studio.INFERNO[128])
+        self.assertEqual(studio._inferno(1.0), studio.INFERNO[255])
+        self.assertEqual(studio._inferno(float("nan")), studio.INFERNO[128])
+
+        def linear(channel):
+            value = channel / 255.0
+            return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+        luminance = [0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+                     for r, g, b in studio.INFERNO]
+        for index in range(1, 256):
+            self.assertGreater(luminance[index], luminance[index - 1], f"LUT entry {index}")
+        self.assertGreater(luminance[-1], 0.9)
+
+    def test_video_constants_match_rust(self):
+        source = read_repo_file("crates/physis-io/src/viz.rs")
+        constants = dict(re.findall(r'pub const (VIDEO_[A-Z_]+): &str\s*=\s*"([^"]*)"', source))
+        expected = {
+            "VIDEO_CRF": str(studio.VIDEO_CRF),
+            "VIDEO_PIX_FMT": studio.VIDEO_PIX_FMT,
+            "VIDEO_EVEN_FILTER": studio.VIDEO_EVEN_FILTER,
+            "VIDEO_TAG_FILTER": studio.VIDEO_TAG_FILTER,
+            "VIDEO_FILTER": studio.VIDEO_FILTER,
+        }
+        for key, value in expected.items():
+            self.assertEqual(constants.get(key), value, key)
+        self.assertEqual(studio.VIDEO_FILTER, studio.VIDEO_EVEN_FILTER + "," + studio.VIDEO_TAG_FILTER)
+        for tag in ("bt709", "color_primaries", "color_trc", "colorspace"):
+            self.assertIn(tag, studio.VIDEO_FILTER)
+        self.assertIn("const videoFps=/*VIDEO_FPS*/12", (studio.HERE / "studio.html").read_text(encoding="utf8"))
 
 
 def sphere_density(n=8, radius=2.0):
@@ -320,6 +378,37 @@ class VideoExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 studio.export_video(Path(tmp), Path(tmp) / "out.mp4")
+
+    def probe(self, path):
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,color_space,color_primaries,color_transfer:format=duration",
+             "-of", "default=noprint_wrappers=1", str(path)],
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is not on PATH")
+    def test_export_video_ffprobe_fps_duration_colour_and_even_dimensions(self):
+        # Odd 65x47 frames must be padded to 66x48 for yuv420p; 3 frames at
+        # 12 fps last 0.25 s; H.264 carries BT.709 colour tags.
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = Path(tmp) / "frames"
+            frames.mkdir()
+            for index in range(3):
+                row = bytes((40 * index + 20, 90, 140)) * 65
+                (frames / f"frame_{index:04d}.png").write_bytes(
+                    studio.encode_png(65, 47, [row for _ in range(47)]))
+            out = studio.export_video(frames, Path(tmp) / "out.mp4", fps=12)
+            probe = self.probe(out)
+            self.assertEqual(probe["codec_name"], "h264")
+            self.assertEqual(probe["pix_fmt"], "yuv420p")
+            self.assertEqual((probe["width"], probe["height"]), ("66", "48"))
+            self.assertEqual(probe["r_frame_rate"], "12/1")
+            self.assertEqual(probe["color_space"], "bt709")
+            self.assertEqual(probe["color_primaries"], "bt709")
+            self.assertEqual(probe["color_transfer"], "bt709")
+            self.assertAlmostEqual(float(probe["duration"]), 3 / 12, delta=0.06)
 
 
 class VideoExportWithoutFfmpeg(unittest.TestCase):
@@ -603,36 +692,119 @@ class FieldEndpoints(unittest.TestCase):
         self.assertTrue(reply['image'].startswith('data:image/png;base64,'))
         return base64.b64decode(reply['image'].split(',', 1)[1])
 
-    def test_field_endpoint_first_z_slice_stats_and_png(self):
-        # Shape (nx, ny, nz) = (4, 3, 2): first z slice is 0..11, the
-        # second slice is ~1000, so slice pixels stay near blue (t ~ 0).
-        values = list(range(12)) + [1000 + i for i in range(12)]
+    def test_field_slice_selection_range_lut_and_transparency(self):
+        # Shape (2, 2, 2): slice 0 = 0..3, slice 1 = 10..13.
+        values = [0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0]
+        payload = {'npy_b64': npy_b64((2, 2, 2), values), 'field': 'temperature', 'width': 16}
+        reply = self.post_json('/viz/field', payload)
+        self.assertEqual(reply['shape'], [2, 2, 2])
+        self.assertEqual((reply['slice'], reply['nz'], reply['range']), (0, 2, 'slice'))
+        self.assertEqual((reply['min'], reply['max']), (0.0, 3.0))
+        self.assertEqual((reply['slice_min'], reply['slice_max']), (0.0, 3.0))
+        self.assertEqual((reply['field_min'], reply['field_max']), (0.0, 13.0))
+        self.assertEqual(reply['colorbar']['lut'], 'inferno')
+        self.assertEqual((reply['width'], reply['height']), (16, 16))
+        width, height, color_type, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual((width, height, color_type), (16, 16, 6))
+        # Top-right is slice0[j=1, i=1] = 3 (max -> LUT[255]); bottom-left is 0.
+        self.assertEqual(tuple(rows[0][60:64]), (*studio.INFERNO[255], 255))
+        self.assertEqual(tuple(rows[15][0:4]), (*studio.INFERNO[0], 255))
+        # Select slice z=1 with the whole-field range: colours map to 0..13.
+        reply = self.post_json('/viz/field', {**payload, 'z': 1, 'range': 'field'})
+        self.assertEqual((reply['slice'], reply['range']), (1, 'field'))
+        self.assertEqual((reply['min'], reply['max']), (0.0, 13.0))
+        self.assertEqual((reply['slice_min'], reply['slice_max']), (10.0, 13.0))
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual(tuple(rows[15][0:4]), (*studio._inferno(10.0 / 13.0), 255))
+        self.assertEqual(tuple(rows[0][60:64]), (*studio.INFERNO[255], 255))
+        # Slice-local range rescales slice 1 to its own 10..13 span.
+        reply = self.post_json('/viz/field', {**payload, 'z': 1, 'range': 'slice'})
+        self.assertEqual((reply['min'], reply['max']), (10.0, 13.0))
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual(tuple(rows[15][0:4]), (*studio.INFERNO[0], 255))
+        self.assertEqual(tuple(rows[0][60:64]), (*studio.INFERNO[255], 255))
+        for bad in ({**payload, 'z': 2}, {**payload, 'z': -1}, {**payload, 'z': 1.5},
+                    {**payload, 'range': 'auto'}, {**payload, 'width': 8},
+                    {'npy_b64': npy_b64((2, 2), values[:4]), 'z': 1}):
+            with self.subTest(bad=bad), self.assertRaises(HTTPError) as failed:
+                urlopen(self.request('/viz/field', bad), timeout=5)
+            self.assertEqual(failed.exception.code, 400)
+            failed.exception.close()
+
+    def test_field_nan_constant_area_average_and_alpha(self):
+        # NaN is transparent (never mapped to the low end); constant fields sit
+        # at the ramp midpoint; minification area-averages.
+        values = [0.0, float('nan'), 10.0]
+        reply = self.post_json('/viz/field', {'npy_b64': npy_b64((3, 1), values), 'width': 16})
+        self.assertEqual((reply['width'], reply['height']), (16, 5))
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual(tuple(rows[2][0:4]), (*studio.INFERNO[0], 255))
+        self.assertEqual(rows[2][5 * 4 + 3], 0)   # NaN cell: alpha 0
+        self.assertEqual(rows[2][10 * 4 + 3], 0)  # last pixel of the NaN cell
+        self.assertEqual(tuple(rows[2][11 * 4:11 * 4 + 4]), (*studio.INFERNO[255], 255))
+        # 32x1 [0, 10, 0, 10, ...] -> 16 pixels: area average 5 -> t=0.5 each
+        # (nearest would sample the odd cells at 10 -> LUT[255]).
         reply = self.post_json('/viz/field', {
-            'npy_b64': npy_b64((4, 3, 2), values), 'field': 'density'})
-        self.assertEqual(reply['shape'], [4, 3, 2])
-        self.assertEqual(reply['min'], 0.0)
-        self.assertEqual(reply['max'], 1011.0)
-        self.assertEqual(reply['stats']['min'], 0.0)
-        self.assertEqual(reply['stats']['max'], 1011.0)
-        self.assertEqual(reply['field'], 'density')
-        png = self.png_bytes(reply)
-        self.assertEqual(png[:8], bytes([0x89]) + b"PNG\r\n\x1a\n")
-        width, height, color_type, rows = decode_png_pixels(png)
-        self.assertEqual((width, height, color_type), (4, 3, 2))
-        # Top PNG row is j=2 (value 8, t ~ 0.008): nearly pure blue.
-        top = png_pixel(rows, 3, 0, 0)
-        self.assertGreater(top[2], 200)
-        self.assertLess(top[0], 10)
-        # Bottom-left is j=0, i=0 (value 0, t=0): pure blue.
-        self.assertEqual(png_pixel(rows, 3, 0, 2), (0, 0, 255))
-        # Signed 2D field: exact stats and a mid-ramp bottom-right pixel.
-        reply = self.post_json('/viz/field', {
-            'npy_b64': npy_b64((3, 2), [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0])})
-        self.assertEqual((reply['min'], reply['max']), (-1.0, 4.0))
-        width, height, _ct, rows = decode_png_pixels(self.png_bytes(reply))
-        self.assertEqual((width, height), (3, 2))
-        # Bottom-right is value 1 at t=(1-(-1))/5=0.4: (102, 0, 153).
-        self.assertEqual(png_pixel(rows, 3, 2, 1), (102, 0, 153))
+            'npy_b64': npy_b64((32, 1), [0.0, 10.0] * 16), 'width': 16})
+        self.assertEqual(reply['resampling'], 'area')
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual(tuple(rows[0][0:4]), (*studio.INFERNO[128], 255))
+        self.assertEqual(tuple(rows[0][60:64]), (*studio.INFERNO[128], 255))
+        # Constant field -> midpoint, not the low end.
+        reply = self.post_json('/viz/field', {'npy_b64': npy_b64((2, 2), [5.0] * 4), 'width': 16})
+        self.assertEqual((reply['min'], reply['max']), (5.0, 5.0))
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertEqual(tuple(rows[0][0:4]), (*studio.INFERNO[128], 255))
+        # All-NaN field: transparent, no finite range, empty colourbar ticks.
+        reply = self.post_json('/viz/field', {'npy_b64': npy_b64((2, 2), [float('nan')] * 4), 'width': 16})
+        self.assertIsNone(reply['min'])
+        self.assertIsNone(reply['max'])
+        self.assertEqual(reply['colorbar']['ticks'], [])
+        _w, _h, _ct, rows = decode_png_pixels(self.png_bytes(reply))
+        self.assertTrue(all(rows[y][x * 4 + 3] == 0 for y in range(16) for x in range(16)))
+
+    def test_field_fixed_resolution_aspect_axes_and_sidecar(self):
+        values = [float(i) for i in range(8 * 8)]
+        base = {'npy_b64': npy_b64((8, 8), values), 'field': 'raw', 'width': 320}
+        reply = self.post_json('/viz/field', base)
+        self.assertEqual((reply['width'], reply['height']), (320, 320))
+        self.assertFalse(reply['physical'])
+        self.assertEqual(reply['extent'], [8.0, 8.0])
+        self.assertEqual(reply['axes']['x']['ticks'][1]['label'], '4')
+        self.assertEqual(reply['axes']['y']['ticks'][2]['label'], '8')
+        self.assertEqual(reply['colorbar']['label'], 'raw')
+        # Non-square cells via sidecar: 8x8 cells over 4 m x 2 m -> 2:1 image.
+        meta = {'field': 'temperature', 'unit': 'K', 'axis_unit': 'm', 'origin': [1.0, 2.0],
+                'extent': [4.0, 2.0], 'shape': [8, 8]}
+        reply = self.post_json('/viz/field', {**base, 'meta': meta})
+        self.assertTrue(reply['physical'])
+        self.assertEqual((reply['width'], reply['height']), (320, 160))
+        self.assertEqual(reply['field'], 'temperature')
+        self.assertEqual(reply['unit'], 'K')
+        self.assertEqual(reply['extent'], [4.0, 2.0])
+        self.assertEqual(reply['spacing'], [0.5, 0.25])
+        self.assertEqual(reply['axes']['x']['min'], 1.0)
+        self.assertEqual(reply['axes']['x']['max'], 5.0)
+        self.assertEqual([t['label'] for t in reply['axes']['x']['ticks']], ['1', '3', '5'])
+        self.assertEqual([t['label'] for t in reply['axes']['y']['ticks']], ['2', '3', '4'])
+        self.assertEqual(reply['colorbar']['unit'], 'K')
+        self.assertEqual(reply['colorbar']['label'], 'temperature')
+        self.assertEqual(reply['colorbar']['ticks'][2]['label'], '63')
+        self.assertEqual(reply['colorbar']['range'], 'slice')
+        # Spacing form and a JSON-string sidecar give the same physical layout.
+        reply = self.post_json('/viz/field', {**base, 'meta': json.dumps(
+            {'unit': 'K', 'origin': [1.0, 2.0], 'spacing': [0.5, 0.25]})})
+        self.assertEqual((reply['width'], reply['height']), (320, 160))
+        self.assertEqual(reply['extent'], [4.0, 2.0])
+        self.assertEqual(reply['spacing'], [0.5, 0.25])
+        # Mismatched shape, extent/spacing disagreement and bad types are rejected.
+        for bad in ({'shape': [8, 9]}, {'extent': [4.0, 2.0], 'spacing': [0.5, 0.5]},
+                    {'extent': [4.0]}, {'extent': [-4.0, 2.0]}, {'unit': 3},
+                    {'origin': [0.0, float('nan')]}):
+            with self.subTest(bad=bad), self.assertRaises(HTTPError) as failed:
+                urlopen(self.request('/viz/field', {**base, 'meta': bad}), timeout=5)
+            self.assertEqual(failed.exception.code, 400)
+            failed.exception.close()
 
     def test_field_streamlines_uniform_grid_are_straight(self):
         u = npy_b64((6, 5), [2.0] * 30)
@@ -700,8 +872,9 @@ class FieldEndpoints(unittest.TestCase):
         centre_byte = png_pixel(rows, 1, 4, 4)[0]
         corner_byte = png_pixel(rows, 1, 0, 0)[0]
         self.assertGreater(centre_byte, corner_byte)
-        self.assertAlmostEqual(centre_byte / 255, stats['center'], places=2)
-        self.assertAlmostEqual(corner_byte / 255, stats['corner'], places=2)
+        # PNG bytes are sRGB-encoded; API stats remain linear intensities.
+        self.assertEqual(centre_byte, srgb_byte(stats['center']))
+        self.assertEqual(corner_byte, srgb_byte(stats['corner']))
         # Perf guard and shape agreement, direct and over HTTP.
         big = npy_b64((65, 2, 2), [0.0] * 260)
         with self.assertRaises(ValueError) as raised:
@@ -715,6 +888,38 @@ class FieldEndpoints(unittest.TestCase):
         with self.assertRaises(ValueError):
             studio.apply_viz_raymarch({
                 'density_b64': density, 'shape': [4, 4, 4]})
+
+    def test_field_streamlines_select_z_slice(self):
+        # u = 1 on slice 0 and 2 on slice 1, v = 0: z=1 moves twice as fast.
+        u_values = [1.0] * 16 + [2.0] * 16
+        v_values = [0.0] * 32
+        reply = self.post_json('/viz/field-streamlines', {
+            'u_b64': npy_b64((4, 4, 2), u_values), 'v_b64': npy_b64((4, 4, 2), v_values),
+            'seeds': [[0.5, 0.5]], 'dt': 0.25, 'steps': 4, 'z': 1})
+        self.assertEqual(reply['slice'], 1)
+        self.assertAlmostEqual(reply['lines'][0][-1][0], 0.5 + 4 * 0.25 * 2.0, places=9)
+        with self.assertRaises(HTTPError) as failed:
+            urlopen(self.request('/viz/field-streamlines', {
+                'u_b64': npy_b64((4, 4, 2), u_values),
+                'v_b64': npy_b64((4, 4, 2), v_values), 'z': 2}), timeout=5)
+        self.assertEqual(failed.exception.code, 400)
+        failed.exception.close()
+
+    def test_raymarch_top_row_is_the_up_side(self):
+        # Camera on +x with up = +z. Density fills the upper half (z >= 0.5),
+        # so the image top (row 0) is bright and the bottom is dark. This pins
+        # the Python mirror to the Rust raymarch row order.
+        n = 4
+        values = [4.0 if k >= 2 else 0.0
+                  for k in range(n) for _j in range(n) for _i in range(n)]
+        png, stats = studio._raymarch_image((n, n, n), values, 0.0, 0.0, steps=16)
+        width, height, color_type, rows = decode_png_pixels(png)
+        self.assertEqual((width, height, color_type), (n, n, 0))
+        top = sum(sum(r) for r in rows[:2]) / (2 * width)
+        bottom = sum(sum(r) for r in rows[2:]) / (2 * width)
+        self.assertGreater(top, 200)
+        self.assertGreater(top, 2 * bottom)
+        self.assertEqual(srgb_byte(stats['center']), rows[height // 2][width // 2])
 
     def test_field_endpoint_guards(self):
         payloads = {
@@ -759,7 +964,18 @@ class StudioHtmlViz(unittest.TestCase):
                        'id="field-raymarch"', 'id="field-az"', 'id="field-el"',
                        'id="field-img"', 'id="field-lines"', 'id="field-status"',
                        "/viz/field", "/viz/field-streamlines", "/viz/raymarch",
-                       "Field viewing needs the local studio.py server"):
+                       "Field viewing needs the local studio.py server",
+                       'id="field-z"', 'id="field-range"', 'id="field-width"',
+                       'id="field-meta-file"', 'id="field-plot"', 'id="field-axes"',
+                       'id="field-legend"', 'id="field-colorbar"',
+                       'id="field-colorbar-ticks"', 'id="field-range-note"',
+                       'id="streamline-note"', "illustrative IDW",
+                       "const LUT=/*LUT*/null", "const videoFps=/*VIDEO_FPS*/12",
+                       "devicePixelRatio", "capture=2", "offCtx.drawImage",
+                       "Math.sqrt(3)", "0.88*Math.min(VIEW_W/2,VIEW_H/2)",
+                       "sizeCanvases", "drawFieldAxes", "drawFieldColorbar",
+                       "field-meta-file", "whole-field", "shown slice",
+                       'id="field-viewer"', "fitView"):
             self.assertIn(marker, html)
         scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
         self.assertEqual(len(scripts), 1)

@@ -15,6 +15,14 @@
 //! and defaults it to 0.0, so registries written before the quadratic
 //! coefficient was added (which have no such key) still parse; every
 //! other property key remains required.
+//!
+//! Units are canonicalised through `physis-core` when a library is built:
+//! [`MaterialLibrary::new`] converts convertible non-SI property units
+//! (for example `g/cm^3` to `kg/m^3`) and then validates each record, so a
+//! parsed registry is always serialised back with canonical coherent-SI
+//! units. Records whose units cannot be parsed, have the wrong dimension,
+//! or are not physically admissible are rejected with
+//! [`MaterialError::InvalidRecord`].
 
 use crate::materials::{MaterialClass, MaterialError, MaterialRecord, Property, builtin_library};
 
@@ -37,10 +45,14 @@ pub struct MaterialLibrary {
 
 impl MaterialLibrary {
     /// Create a library at REGISTRY_FORMAT_VERSION from records: every
-    /// record is validated, records are sorted by id for determinism,
-    /// and a duplicate id yields MaterialError::DuplicateId.
+    /// record's property units are first canonicalised into coherent SI
+    /// (see [`MaterialRecord::canonicalize_units`]), then every record is
+    /// validated (including physical admissibility), records are sorted by
+    /// id for determinism, and a duplicate id yields
+    /// MaterialError::DuplicateId.
     pub fn new(mut materials: Vec<MaterialRecord>) -> Result<Self, MaterialError> {
-        for record in &materials {
+        for record in &mut materials {
+            record.canonicalize_units()?;
             record.validate()?;
         }
         materials.sort_by(|a, b| a.id.cmp(&b.id));
@@ -863,10 +875,89 @@ mod tests {
             json.contains("\"temp_coeff2_per_k2\":0"),
             "writer emits temp_coeff2_per_k2: {json}"
         );
+        // The two fitted density models carry nonzero quadratic coefficients.
+        for (id, expected) in [
+            ("water_liquid", -3.84810350310288e-6),
+            ("dry_air", 1.59088751269915e-5),
+        ] {
+            let record = library.get(id).unwrap();
+            assert_eq!(
+                record.property("density").unwrap().temp_coeff2_per_k2,
+                expected
+            );
+        }
         assert_eq!(
             MaterialLibrary::from_json(&json).expect("builtin round-trip parses"),
             library
         );
+    }
+
+    #[test]
+    fn library_new_and_json_parse_canonicalize_convertible_units() {
+        let steel = steel_record();
+        let mut non_si = steel.clone();
+        non_si.properties[0].value = 7.85;
+        non_si.properties[0].unit = "g/cm^3".to_string();
+        non_si.properties[0].uncertainty = 0.05;
+        let library = MaterialLibrary::new(vec![non_si]).expect("convertible-unit library builds");
+        let record = library.get(&steel.id).unwrap();
+        assert_eq!(record.property("density").unwrap().unit, "kg/m^3");
+        assert!((record.property("density").unwrap().value - 7850.0).abs() < 1e-9);
+        assert!((record.property("density").unwrap().uncertainty - 50.0).abs() < 1e-9);
+
+        // JSON path: start from canonical text, substitute a non-SI density
+        // spelling, and confirm the parser canonicalises it back.
+        let json = library.to_json();
+        let density = record.property("density").unwrap();
+        let needle = format!(
+            "{{\"name\":\"density\",\"value\":{},\"unit\":\"kg/m^3\",\"uncertainty\":{},",
+            density.value, density.uncertainty
+        );
+        assert!(json.contains(&needle), "{json}");
+        let non_si_json = json.replace(
+            &needle,
+            r#"{"name":"density","value":7.85,"unit":"g/cm^3","uncertainty":0.05,"#,
+        );
+        let parsed = MaterialLibrary::from_json(&non_si_json).expect("non-SI registry parses");
+        assert_eq!(parsed.get(&steel.id).unwrap(), record);
+        let reserialised = parsed.to_json();
+        assert!(
+            reserialised.contains(r#""unit":"kg/m^3""#),
+            "{reserialised}"
+        );
+        assert!(!reserialised.contains("g/cm^3"), "{reserialised}");
+    }
+
+    #[test]
+    fn registry_and_library_reject_invalid_units_and_inadmissible_records() {
+        let library = MaterialLibrary::new(vec![steel_record()]).expect("subset library");
+        let json = library.to_json();
+        for (from, to) in [
+            (r#""unit":"kg/m^3""#, r#""unit":"kg per m^3""#),
+            (r#""unit":"kg/m^3""#, r#""unit":"Pa""#),
+            (r#""value":7850"#, r#""value":-7850"#),
+        ] {
+            let broken = json.replacen(from, to, 1);
+            assert!(
+                matches!(
+                    MaterialLibrary::from_json(&broken),
+                    Err(MaterialError::InvalidRecord(_))
+                ),
+                "expected InvalidRecord for {to}"
+            );
+        }
+        let mut bad_unit = steel_record();
+        bad_unit.properties[0].unit = "kg per m^3".to_string();
+        assert!(matches!(
+            MaterialLibrary::new(vec![bad_unit]),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+        let mut negative = steel_record();
+        negative.properties[0].value = -1.0;
+        assert!(matches!(
+            MaterialLibrary::new(vec![negative]),
+            Err(MaterialError::InvalidRecord(_))
+        ));
     }
 
     #[test]

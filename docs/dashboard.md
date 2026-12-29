@@ -5,7 +5,7 @@
 - Baseline commit: `15e02cc91cc6` (full: `15e02cc91cc6ff74d8a27fbe961f174c583862b9`)
 - Measured: 2026-12-25 (unix 1798221548) on Apple M4 Max
 - Reason recorded in benchmarks.json: add the 32^3 3D coupled GPU throughput guard; refresh timing baselines after today's TVD, 3D momentum, tiled GPU and reaction work (tau-leap speedup now median of 3 repeats)
-- Workspace tests listed: **2314** (`--tests` flag; default 2314 per the dated README count, `cargo test --workspace -- --list` at 2026-12-29)
+- Workspace tests listed: **2630** (`--tests` flag; default 2630 per the dated README count, `cargo test --workspace -- --list` at 2026-12-29)
 - Status below means the metric has a recorded baseline in benchmarks.json; this dashboard does not re-measure (`cargo run --release -p xtask -- bench --check` does). Values are formatted to 6 significant figures; benchmarks.json holds the full-precision records.
 
 ## Benchmark baselines
@@ -33,7 +33,7 @@
 
 ## Evidence registry
 
-Registry revision: `d48b05e`; total entries: **98** across 5 slices.
+Registry revision: `2026-12-29-review`; total entries: **99** across 5 slices.
 
 | Slice | Entries | Evidence levels |
 | --- | --- | --- |
@@ -41,6 +41,6 @@ Registry revision: `d48b05e`; total entries: **98** across 5 slices.
 | engineering | 7 | E1: 7 |
 | equations | 34 | E1: 6, E2: 27, E3: 1 |
 | execution | 19 | E1: 15, E2: 4 |
-| physical | 30 | E1: 8, E2: 22 |
+| physical | 31 | E1: 8, E2: 23 |
 
-Evidence-level distribution (all slices): E1: 36, E2: 53, E3: 1, n/a: 8. `n/a` marks slices whose entries carry no `evidence_level` field (the constants slice).
+Evidence-level distribution (all slices): E1: 36, E2: 54, E3: 1, n/a: 8. `n/a` marks slices whose entries carry no `evidence_level` field (the constants slice).

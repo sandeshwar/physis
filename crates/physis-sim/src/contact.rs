@@ -26,6 +26,11 @@
 //! of velocity. Detected impacts are refined by bisection along the ballistic
 //! trajectory. Detection is sampled at bounded increments, so very shallow
 //! grazing impacts and dense stacks may need shorter user steps.
+//! Rolling resistance and torsional friction are available as per-body or
+//! per-pair coefficients and default to zero. Per-pair material overrides can
+//! replace the combined friction and restitution of two bodies. Solver
+//! diagnostics report convergence, residuals and whether an iteration cap was
+//! reached; `World::solver_stats()` exposes them after each successful step.
 //!
 //! ```
 //! use physis_sim::contact::{Body, World};
@@ -37,6 +42,7 @@
 //! ```
 
 use crate::geometry::Mesh;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 mod broad;
@@ -51,7 +57,7 @@ mod surface;
 pub use inertia::InertiaTensor;
 pub use link::DistanceLink;
 pub use slider::Slider;
-pub use solver::SolverStats;
+pub use solver::{RestitutionMode, SolverSettings, SolverStats};
 
 type V = [f64; 3];
 
@@ -98,6 +104,17 @@ pub struct Body {
     /// Nonnegative Coulomb coefficient. A pair uses the geometric mean.
     /// Defaults to 0.5.
     pub friction: f64,
+    /// Nonnegative rolling-resistance coefficient. Resists relative rotation
+    /// tangent to the contact plane; the angular impulse is bounded by this
+    /// coefficient times the effective contact radius times the normal
+    /// impulse. A pair uses the larger value. Defaults to zero, which
+    /// preserves the frictionless rolling behavior.
+    pub rolling_friction: f64,
+    /// Nonnegative torsional-friction coefficient. Resists relative spin
+    /// about the contact normal; the angular impulse is bounded by this
+    /// coefficient times the effective contact radius times the normal
+    /// impulse. A pair uses the larger value. Defaults to zero.
+    pub torsional_friction: f64,
 }
 
 impl Body {
@@ -113,6 +130,8 @@ impl Body {
             mesh_inertia_tensor: None,
             restitution: 0.,
             friction: 0.5,
+            rolling_friction: 0.,
+            torsional_friction: 0.,
         }
     }
 
@@ -173,6 +192,10 @@ impl Body {
             || !(0. ..=1.).contains(&self.restitution)
             || self.friction < 0.
             || !self.friction.is_finite()
+            || self.rolling_friction < 0.
+            || !self.rolling_friction.is_finite()
+            || self.torsional_friction < 0.
+            || !self.torsional_friction.is_finite()
         {
             return Err("invalid body state, mass or surface properties".into());
         }
@@ -230,12 +253,51 @@ impl Body {
     }
 }
 
+/// Per-pair surface overrides. Each `Some` value replaces the coefficient
+/// that would otherwise be combined from the two [Body] properties: friction
+/// uses the geometric mean, restitution the smaller value, and rolling and
+/// torsional friction the larger value. Coefficients must be finite;
+/// friction, rolling and torsional values nonnegative, restitution in `0..=1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PairMaterial {
+    pub friction: Option<f64>,
+    pub restitution: Option<f64>,
+    pub rolling_friction: Option<f64>,
+    pub torsional_friction: Option<f64>,
+}
+
+impl PairMaterial {
+    fn check(&self) -> Result<(), String> {
+        let nonnegative = |value: Option<f64>| value.is_none_or(|v| v.is_finite() && v >= 0.);
+        if !nonnegative(self.friction)
+            || !nonnegative(self.rolling_friction)
+            || !nonnegative(self.torsional_friction)
+            || self
+                .restitution
+                .is_some_and(|v| !v.is_finite() || !(0. ..=1.).contains(&v))
+        {
+            return Err(
+                "pair material requires finite nonnegative friction, rolling and torsional values and restitution in [0, 1]"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Number of internal steps and touching pairs processed. A pair in
 /// persistent contact is counted at the start and at each internal step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Step {
     pub substeps: usize,
     pub contacts: usize,
+    /// Number of solver passes in this step that exhausted the position sweep
+    /// budget. Nonzero means the position projection was truncated; inspect
+    /// [World::solver_stats] for the residual and cap-hit count.
+    pub position_cap_hits: usize,
+    /// Number of solver passes in this step that exhausted the velocity sweep
+    /// budget.
+    pub velocity_cap_hits: usize,
 }
 
 /// A collection of rigid bodies. Insertion order fixes the body indices.
@@ -248,6 +310,10 @@ pub struct World {
     cache: solver::Cache,
     stats: SolverStats,
     pair_data: Option<(Arc<convex::Pairs>, f64)>,
+    pair_materials: HashMap<(usize, usize), PairMaterial>,
+    settings: SolverSettings,
+    restitution_mode: RestitutionMode,
+    manifolds: bool,
     time: f64,
 }
 
@@ -261,6 +327,10 @@ impl World {
             cache: solver::Cache::default(),
             stats: SolverStats::default(),
             pair_data: None,
+            pair_materials: HashMap::new(),
+            settings: SolverSettings::default(),
+            restitution_mode: RestitutionMode::default(),
+            manifolds: false,
             time: 0.,
         }
     }
@@ -289,9 +359,95 @@ impl World {
         self.time
     }
 
+    /// Whether primitive cuboid-plane and cuboid-cuboid contacts emit
+    /// multi-point manifolds. Off by default so existing single-point
+    /// results are preserved. Mesh and box solid pairs always use the
+    /// existing multi-point surface manifold solver.
+    pub fn contact_manifolds(&self) -> bool {
+        self.manifolds
+    }
+
+    /// Enable multi-point manifolds for primitive cuboid pairs. Each flat
+    /// face contact then contributes up to four contact points. Changing this
+    /// flag invalidates cached warm starts.
+    pub fn set_contact_manifolds(&mut self, enabled: bool) {
+        if self.manifolds != enabled {
+            self.manifolds = enabled;
+            self.cache.clear();
+        }
+    }
+
+    /// Restitution scheme used by subsequent steps. Defaults to
+    /// [RestitutionMode::VelocityTarget], the existing behavior.
+    pub fn restitution_mode(&self) -> RestitutionMode {
+        self.restitution_mode
+    }
+
+    /// Select the restitution scheme for subsequent steps. Switching schemes
+    /// invalidates cached warm starts so supports settle consistently.
+    pub fn set_restitution_mode(&mut self, mode: RestitutionMode) {
+        if self.restitution_mode != mode {
+            self.restitution_mode = mode;
+            self.cache.clear();
+        }
+    }
+
+    /// Per-step solver budgets. Defaults to adaptive limits; in particular
+    /// the position solve uses at most 128 sweeps for contact-only scenes and
+    /// 256 with links or sliders.
+    pub fn solver_settings(&self) -> SolverSettings {
+        self.settings
+    }
+
+    /// Override the adaptive solver iteration budgets. `None` fields keep the
+    /// default budgets. A budget of zero is rejected. When a position solve
+    /// exhausts its budget, the step still succeeds but reports the truncation
+    /// in [SolverStats::position_converged], [SolverStats::position_cap_hits],
+    /// [SolverStats::position_residual] and [Step::position_cap_hits].
+    pub fn set_solver_settings(&mut self, settings: SolverSettings) -> Result<(), String> {
+        settings.check()?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    /// Set per-pair surface overrides for the unordered body pair `(i, j)`.
+    /// The pair is validated before changing any state; an existing override
+    /// for the same pair is replaced. Warm-start impulses are invalidated.
+    pub fn set_pair_material(
+        &mut self,
+        i: usize,
+        j: usize,
+        material: PairMaterial,
+    ) -> Result<(), String> {
+        if i == j || i >= self.bodies.len() || j >= self.bodies.len() {
+            return Err("pair material requires two distinct existing body indices".into());
+        }
+        material.check()?;
+        self.pair_materials.insert((i.min(j), i.max(j)), material);
+        self.cache.clear();
+        Ok(())
+    }
+
+    /// Per-pair overrides for `(i, j)`, if any have been set.
+    pub fn pair_material(&self, i: usize, j: usize) -> Option<PairMaterial> {
+        self.pair_materials.get(&(i.min(j), i.max(j))).copied()
+    }
+
+    /// Remove any per-pair override for `(i, j)` and return it.
+    pub fn clear_pair_material(&mut self, i: usize, j: usize) -> Option<PairMaterial> {
+        let removed = self.pair_materials.remove(&(i.min(j), i.max(j)));
+        if removed.is_some() {
+            self.cache.clear();
+        }
+        removed
+    }
+
     /// Advance by `dt` seconds. Returns an error without changing the
     /// world on invalid input, unsupported shape pairs, numerical failure,
-    /// or if a step would require more than 65,536 internal steps.
+    /// or if a step would require more than 65,536 internal steps. A solve
+    /// that exhausts an iteration budget still succeeds; check
+    /// [Step::position_cap_hits], [Step::velocity_cap_hits] and
+    /// [World::solver_stats] for the reported truncation and residual.
     pub fn step(&mut self, dt: f64) -> Result<Step, String> {
         let time = self.time + dt;
         if !time.is_finite() || time <= self.time || !norm(self.gravity).is_finite() {
@@ -354,15 +510,27 @@ impl World {
             return Ok(Step {
                 substeps: 1,
                 contacts: 0,
+                position_cap_hits: 0,
+                velocity_cap_hits: 0,
             });
         }
 
         let mut bodies = self.bodies.clone();
         let mut links = self.links.clone();
-        let mut state = solver::State::new(&mut links, &self.sliders, self.cache.clone());
+        let mut state = solver::State::new(
+            &mut links,
+            &self.sliders,
+            &self.pair_materials,
+            self.cache.clone(),
+            self.settings,
+            self.restitution_mode,
+            self.manifolds,
+        );
         let mut report = Step {
             contacts: solver::initial_contacts(&mut bodies, &pairs, &mut state)?,
             substeps: 0,
+            position_cap_hits: 0,
+            velocity_cap_hits: 0,
         };
         let mut predicted = bodies.clone();
         let mut remaining = dt;
@@ -420,12 +588,17 @@ impl World {
             report.substeps += 1;
             remaining -= elapsed;
         }
+        let stats = state.stats;
+        let cache = std::mem::take(&mut state.cache);
+        drop(state);
         self.pair_data = Some((pairs, pair_feature));
-        self.stats = state.stats;
-        self.cache = state.cache;
+        self.stats = stats;
+        self.cache = cache;
         self.bodies = bodies;
         self.links = links;
         self.time = time;
+        report.position_cap_hits = stats.position_cap_hits;
+        report.velocity_cap_hits = stats.velocity_cap_hits;
         Ok(report)
     }
 }

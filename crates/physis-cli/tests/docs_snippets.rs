@@ -1,4 +1,8 @@
-//! Parses every ` ```phys ` block in the docs and every example program.
+//! Parses and checks every ` ```phys ` block in the reference guides and
+//! every example program. The guides include README, language reference,
+//! grammar, quickstart, architecture, `docs/equations.md` and
+//! `docs/simulations.md`; every block in the two equation/simulation guides
+//! is also passed through the static checker.
 //!
 //! Paths are resolved from `CARGO_MANIFEST_DIR` rather than the process working
 //! directory so the test behaves the same under `cargo test --workspace` and
@@ -106,6 +110,8 @@ fn documented_phys_blocks_parse() {
         root.join("docs/grammar.md"),
         root.join("docs/quickstart.md"),
         root.join("docs/architecture.md"),
+        root.join("docs/equations.md"),
+        root.join("docs/simulations.md"),
     ];
     collect_files(&root.join("examples"), "md", &mut documents);
 
@@ -153,6 +159,39 @@ fn equation_guide_heating_converges_to_the_analytic_profile() {
     let coarse = max_error(8);
     let fine = max_error(16);
     assert!(fine < 0.002 && coarse / fine > 3.8, "{coarse} -> {fine}");
+}
+
+/// Every ` ```phys ` block in docs/equations.md and docs/simulations.md
+/// must pass the static checker, not merely parse. Keep this loop dynamic so
+/// a newly added block is covered automatically.
+#[test]
+fn equation_and_simulation_guide_blocks_check_clean() {
+    let root = workspace_root();
+    let mut checked = 0;
+    for (relative, minimum_blocks) in [("docs/equations.md", 2), ("docs/simulations.md", 1)] {
+        let path = root.join(relative);
+        let blocks = phys_blocks(&path);
+        assert!(
+            blocks.len() >= minimum_blocks,
+            "{}: expected at least {minimum_blocks} ```phys blocks, found {}",
+            path.display(),
+            blocks.len()
+        );
+        for (line, source) in blocks {
+            let items = parse(&source)
+                .unwrap_or_else(|errors| panic!("{relative}:{line}: parse failed: {errors:#?}"));
+            let diagnostics = check_items(&items);
+            assert!(
+                diagnostics.is_empty(),
+                "{relative}:{line}: the checker rejected the illustrated program: {diagnostics:#?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 3,
+        "expected at least 3 checked blocks in equations/simulations guides, found {checked}"
+    );
 }
 
 #[test]

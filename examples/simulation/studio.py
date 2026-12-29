@@ -35,6 +35,18 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 
+# Video encoding constants shared with crates/physis-io/src/viz.rs
+# (VIDEO_CRF, VIDEO_PIX_FMT, VIDEO_EVEN_FILTER, VIDEO_TAG_FILTER, VIDEO_FILTER).
+# The studio and the Rust encoder are separate ffmpeg invocations but use the
+# same CRF, pixel format, even-dimension padding, BT.709 tags and exact frame
+# count. The test suite parses viz.rs and checks these values match.
+VIDEO_CRF = 18
+VIDEO_FPS = 12
+VIDEO_PIX_FMT = "yuv420p"
+VIDEO_EVEN_FILTER = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+VIDEO_TAG_FILTER = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+VIDEO_FILTER = VIDEO_EVEN_FILTER + "," + VIDEO_TAG_FILTER
+
 
 def number(x, low, high):
     if type(x) not in (int, float) or not low <= x <= high or not math.isfinite(x):
@@ -735,17 +747,121 @@ def _png_data_url(png_bytes):
     return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
 
-def _colormap_blue_red(t):
-    """Simple linear blue (t=0) to red (t=1) ramp as an RGB tuple."""
-    t = 0.0 if not math.isfinite(t) else min(1.0, max(0.0, t))
-    return (int(round(255 * t)), 0, int(round(255 * (1.0 - t))))
+# Canonical 256-entry inferno LUT as sRGB bytes, from the matplotlib/BIDS
+# "mpl-colormaps" data released under CC0:
+# https://github.com/BIDS/colormap/blob/master/colormaps.py
+# Mirrors physis_io::heatmap::INFERNO (the Rust and Python tables are checked
+# against each other by the tests). The five-stop plasma/inferno hybrid is
+# gone, and the CLI and studio now share one perceptual scale.
+INFERNO = (
+    (0, 0, 4), (1, 0, 5), (1, 1, 6), (1, 1, 8),
+    (2, 1, 10), (2, 2, 12), (2, 2, 14), (3, 2, 16),
+    (4, 3, 18), (4, 3, 20), (5, 4, 23), (6, 4, 25),
+    (7, 5, 27), (8, 5, 29), (9, 6, 31), (10, 7, 34),
+    (11, 7, 36), (12, 8, 38), (13, 8, 41), (14, 9, 43),
+    (16, 9, 45), (17, 10, 48), (18, 10, 50), (20, 11, 52),
+    (21, 11, 55), (22, 11, 57), (24, 12, 60), (25, 12, 62),
+    (27, 12, 65), (28, 12, 67), (30, 12, 69), (31, 12, 72),
+    (33, 12, 74), (35, 12, 76), (36, 12, 79), (38, 12, 81),
+    (40, 11, 83), (41, 11, 85), (43, 11, 87), (45, 11, 89),
+    (47, 10, 91), (49, 10, 92), (50, 10, 94), (52, 10, 95),
+    (54, 9, 97), (56, 9, 98), (57, 9, 99), (59, 9, 100),
+    (61, 9, 101), (62, 9, 102), (64, 10, 103), (66, 10, 104),
+    (68, 10, 104), (69, 10, 105), (71, 11, 106), (73, 11, 106),
+    (74, 12, 107), (76, 12, 107), (77, 13, 108), (79, 13, 108),
+    (81, 14, 108), (82, 14, 109), (84, 15, 109), (85, 15, 109),
+    (87, 16, 110), (89, 16, 110), (90, 17, 110), (92, 18, 110),
+    (93, 18, 110), (95, 19, 110), (97, 19, 110), (98, 20, 110),
+    (100, 21, 110), (101, 21, 110), (103, 22, 110), (105, 22, 110),
+    (106, 23, 110), (108, 24, 110), (109, 24, 110), (111, 25, 110),
+    (113, 25, 110), (114, 26, 110), (116, 26, 110), (117, 27, 110),
+    (119, 28, 109), (120, 28, 109), (122, 29, 109), (124, 29, 109),
+    (125, 30, 109), (127, 30, 108), (128, 31, 108), (130, 32, 108),
+    (132, 32, 107), (133, 33, 107), (135, 33, 107), (136, 34, 106),
+    (138, 34, 106), (140, 35, 105), (141, 35, 105), (143, 36, 105),
+    (144, 37, 104), (146, 37, 104), (147, 38, 103), (149, 38, 103),
+    (151, 39, 102), (152, 39, 102), (154, 40, 101), (155, 41, 100),
+    (157, 41, 100), (159, 42, 99), (160, 42, 99), (162, 43, 98),
+    (163, 44, 97), (165, 44, 96), (166, 45, 96), (168, 46, 95),
+    (169, 46, 94), (171, 47, 94), (173, 48, 93), (174, 48, 92),
+    (176, 49, 91), (177, 50, 90), (179, 50, 90), (180, 51, 89),
+    (182, 52, 88), (183, 53, 87), (185, 53, 86), (186, 54, 85),
+    (188, 55, 84), (189, 56, 83), (191, 57, 82), (192, 58, 81),
+    (193, 58, 80), (195, 59, 79), (196, 60, 78), (198, 61, 77),
+    (199, 62, 76), (200, 63, 75), (202, 64, 74), (203, 65, 73),
+    (204, 66, 72), (206, 67, 71), (207, 68, 70), (208, 69, 69),
+    (210, 70, 68), (211, 71, 67), (212, 72, 66), (213, 74, 65),
+    (215, 75, 63), (216, 76, 62), (217, 77, 61), (218, 78, 60),
+    (219, 80, 59), (221, 81, 58), (222, 82, 56), (223, 83, 55),
+    (224, 85, 54), (225, 86, 53), (226, 87, 52), (227, 89, 51),
+    (228, 90, 49), (229, 92, 48), (230, 93, 47), (231, 94, 46),
+    (232, 96, 45), (233, 97, 43), (234, 99, 42), (235, 100, 41),
+    (235, 102, 40), (236, 103, 38), (237, 105, 37), (238, 106, 36),
+    (239, 108, 35), (239, 110, 33), (240, 111, 32), (241, 113, 31),
+    (241, 115, 29), (242, 116, 28), (243, 118, 27), (243, 120, 25),
+    (244, 121, 24), (245, 123, 23), (245, 125, 21), (246, 126, 20),
+    (246, 128, 19), (247, 130, 18), (247, 132, 16), (248, 133, 15),
+    (248, 135, 14), (248, 137, 12), (249, 139, 11), (249, 140, 10),
+    (249, 142, 9), (250, 144, 8), (250, 146, 7), (250, 148, 7),
+    (251, 150, 6), (251, 151, 6), (251, 153, 6), (251, 155, 6),
+    (251, 157, 7), (252, 159, 7), (252, 161, 8), (252, 163, 9),
+    (252, 165, 10), (252, 166, 12), (252, 168, 13), (252, 170, 15),
+    (252, 172, 17), (252, 174, 18), (252, 176, 20), (252, 178, 22),
+    (252, 180, 24), (251, 182, 26), (251, 184, 29), (251, 186, 31),
+    (251, 188, 33), (251, 190, 35), (250, 192, 38), (250, 194, 40),
+    (250, 196, 42), (250, 198, 45), (249, 199, 47), (249, 201, 50),
+    (249, 203, 53), (248, 205, 55), (248, 207, 58), (247, 209, 61),
+    (247, 211, 64), (246, 213, 67), (246, 215, 70), (245, 217, 73),
+    (245, 219, 76), (244, 221, 79), (244, 223, 83), (244, 225, 86),
+    (243, 227, 90), (243, 229, 93), (242, 230, 97), (242, 232, 101),
+    (242, 234, 105), (241, 236, 109), (241, 237, 113), (241, 239, 117),
+    (241, 241, 121), (242, 242, 125), (242, 244, 130), (243, 245, 134),
+    (243, 246, 138), (244, 248, 142), (245, 249, 146), (246, 250, 150),
+    (248, 251, 154), (249, 252, 157), (250, 253, 161), (252, 255, 164),
+)
 
 
-def _finite_range(values):
-    finite = [value for value in values if math.isfinite(value)]
-    if not finite:
-        raise ValueError("field has no finite values")
-    return float(min(finite)), float(max(finite))
+def _inferno(t):
+    """Map a normalised value to an inferno RGB triple (sRGB bytes)."""
+    if not math.isfinite(t):
+        t = 0.5
+    index = int(round(min(1.0, max(0.0, t)) * 255))
+    return INFERNO[min(255, max(0, index))]
+
+
+def _format_number(value):
+    """Compact tick/range label: scientific outside [1e-3, 1e6), else trimmed."""
+    if value is None or not math.isfinite(value):
+        return "nan"
+    if value == 0:
+        return "0"
+    magnitude = abs(value)
+    if magnitude >= 1e6 or magnitude < 1e-3:
+        return "%.2e" % value
+    text = ("%.4f" % value).rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def _srgb_byte(linear):
+    """Encode a linear intensity in [0, 1] to an sRGB byte (PNG display)."""
+    v = min(1.0, max(0.0, linear))
+    encoded = 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1.0 / 2.4) - 0.055
+    return int(round(255 * encoded))
+
+
+def _finite_bounds(values):
+    """Finite ``(min, max)`` of values, or ``(None, None)`` when there are none."""
+    low = high = None
+    for value in values:
+        if not math.isfinite(value):
+            continue
+        if low is None or value < low:
+            low = value
+        if high is None or value > high:
+            high = value
+    if low is None:
+        return None, None
+    return float(low), float(high)
 
 
 def _normalize_shape(shape, name):
@@ -759,84 +875,302 @@ def _normalize_shape(shape, name):
     return tuple(dims)
 
 
-def _slice_2d(shape, values, name):
-    """Return (nx, ny, first-z-slice values) for a 2D/3D field shape."""
+def _field_dims(shape, name):
     dims = _normalize_shape(shape, name)
-    if len(dims) == 2:
-        nx, ny = dims
-    elif len(dims) == 3:
-        nx, ny, _nz = dims
-    else:
-        raise ValueError(f"{name} shape {dims} must be 2D (nx, ny) or 3D (nx, ny, nz)")
-    if nx <= 0 or ny <= 0:
-        raise ValueError(f"{name} shape {dims} has a zero dimension")
-    expected = nx * ny * (dims[2] if len(dims) == 3 else 1)
+    if len(dims) not in (1, 2, 3):
+        raise ValueError(f"{name} shape {dims} must be 1D (nx,), 2D (nx, ny) or 3D (nx, ny, nz)")
+    for dim in dims:
+        if dim <= 0:
+            raise ValueError(f"{name} shape {dims} has a zero dimension")
+    return dims
+
+
+def _field_slice(shape, values, name, z=0):
+    """Return ``(nx, ny, nz_or_None, slice_values)`` for a 1D/2D/3D field.
+
+    Values are physis-io order (x fastest, then y, then z), so slice ``z`` is
+    ``values[z*nx*ny : (z+1)*nx*ny]``. A 1D field is one row (``ny = 1``); 1D
+    and 2D fields accept only ``z == 0``; a 3D field accepts ``0 <= z < nz``
+    and returns ``nz`` so callers can validate/clamp a slice selector.
+    """
+    dims = _field_dims(shape, name)
+    if type(z) is not int or z < 0:
+        raise ValueError(f"{name} z slice must be a non-negative integer")
+    nx = dims[0]
+    ny = dims[1] if len(dims) > 1 else 1
+    nz = dims[2] if len(dims) == 3 else None
+    if nz is None and z != 0:
+        raise ValueError(f"{name} is a {len(dims)}D field; only z=0 is valid, got {z}")
+    if nz is not None and z >= nz:
+        raise ValueError(f"{name} z slice {z} is out of range for {nz} slices (0..{nz - 1})")
+    expected = nx * ny * (nz if nz is not None else 1)
     if len(values) != expected:
         raise ValueError(f"{name} has {len(values)} values for shape {dims}; expected {expected}")
-    return nx, ny, list(values[:nx * ny])
+    start = z * nx * ny if nz is not None else 0
+    return nx, ny, nz, list(values[start:start + nx * ny])
+
+
+def _slice_2d(shape, values, name, z=0):
+    """Compatibility helper: ``(nx, ny, slice values)`` at ``z`` (default first)."""
+    nx, ny, _nz, sliced = _field_slice(shape, values, name, z)
+    return nx, ny, sliced
+
+
+def _meta_vector(value, name, positive=False):
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"sidecar {name} must be a list of two numbers")
+    out = []
+    for item in value:
+        if type(item) not in (int, float) or not math.isfinite(item):
+            raise ValueError(f"sidecar {name} must contain finite numbers")
+        if positive and item <= 0:
+            raise ValueError(f"sidecar {name} must be positive")
+        out.append(float(item))
+    return out
+
+
+def _parse_field_sidecar(meta, shape, dims, fallback_name):
+    """Validate an optional field sidecar and return physical layout metadata.
+
+    The sidecar is a JSON object (also accepted as a JSON string) that
+    supplies what a bare .npy cannot: ``field``/``unit``/``axis_unit`` names,
+    ``origin`` [x0, y0], and physical ``extent`` [lx, ly] or ``spacing``
+    [dx, dy] (both are lengths; if both are given they must agree with the
+    shape). ``shape``, when present, must match the .npy shape. Without a
+    sidecar the extent is the cell count (dx = dy = 1 index units) and axes
+    are labelled in index/cell units; ``physical`` is False in that case.
+    """
+    nx = dims[0]
+    ny = dims[1] if len(dims) > 1 else 1
+    field = fallback_name
+    unit = None
+    axis_unit = None
+    origin = [0.0, 0.0]
+    extent = None
+    spacing = None
+    if meta is not None:
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError as error:
+                raise ValueError(f"sidecar meta is not valid JSON: {error}") from error
+        if not isinstance(meta, dict):
+            raise ValueError("sidecar meta must be a JSON object")
+        if meta.get("shape") is not None:
+            declared = _normalize_shape(meta.get("shape"), "sidecar shape")
+            if declared != tuple(shape):
+                raise ValueError(f"sidecar shape {list(declared)} does not match field shape {list(shape)}")
+        for key in ("field", "unit", "axis_unit"):
+            if meta.get(key) is not None and (not isinstance(meta[key], str) or not meta[key].strip()):
+                raise ValueError(f"sidecar {key} must be a non-empty string")
+        if meta.get("field") is not None:
+            field = meta["field"]
+        unit = meta.get("unit")
+        axis_unit = meta.get("axis_unit")
+        if meta.get("origin") is not None:
+            origin = _meta_vector(meta["origin"], "origin")
+        if meta.get("extent") is not None:
+            extent = _meta_vector(meta["extent"], "extent", positive=True)
+        if meta.get("spacing") is not None:
+            spacing = _meta_vector(meta["spacing"], "spacing", positive=True)
+        if extent is not None and spacing is not None:
+            for axis, count in ((0, nx), (1, ny)):
+                if abs(extent[axis] - spacing[axis] * count) > 1e-6 * max(1.0, extent[axis]):
+                    raise ValueError("sidecar extent and spacing disagree with the field shape")
+        if extent is None and spacing is not None:
+            extent = [spacing[0] * nx, spacing[1] * ny]
+        if spacing is None and extent is not None:
+            spacing = [extent[0] / nx, extent[1] / ny]
+    physical = extent is not None
+    if extent is None:
+        spacing = [1.0, 1.0]
+        extent = [float(nx), float(ny)]
+    return {"field": field, "unit": unit, "axis_unit": axis_unit, "origin": origin,
+            "extent": extent, "spacing": spacing, "physical": physical}
+
+
+def _field_axes(origin, extent, axis_unit):
+    """Axis ticks at the start, middle and end of the physical extent."""
+    axes = {}
+    for name, start, length in (("x", origin[0], extent[0]), ("y", origin[1], extent[1])):
+        ticks = []
+        for fraction in (0.0, 0.5, 1.0):
+            value = start + length * fraction
+            ticks.append({"value": value, "fraction": fraction, "label": _format_number(value)})
+        axes[name] = {"min": start, "max": start + length, "unit": axis_unit, "ticks": ticks}
+    return axes
+
+
+def _field_colorbar(low, high, unit, label, range_mode):
+    ticks = []
+    if low is not None and high is not None:
+        for fraction in (0.0, 0.5, 1.0):
+            value = low + (high - low) * fraction
+            ticks.append({"value": value, "fraction": fraction, "label": _format_number(value)})
+    return {"min": low, "max": high, "unit": unit, "label": label,
+            "range": range_mode, "lut": "inferno", "ticks": ticks}
+
+
+def _area_average_field(values, nx, ny, width, height, px, py):
+    """Area-weighted mean of finite cells under output pixel (px, py)."""
+    x0 = px * nx / width
+    x1 = (px + 1) * nx / width
+    y0 = (height - 1 - py) * ny / height
+    y1 = (height - py) * ny / height
+    i0 = max(0, int(math.floor(x0)))
+    i1 = min(nx, int(math.ceil(x1)))
+    j0 = max(0, int(math.floor(y0)))
+    j1 = min(ny, int(math.ceil(y1)))
+    scale = 0.0
+    mean = 0.0
+    weight = 0.0
+    for j in range(j0, j1):
+        overlap_y = max(0.0, min(y1, j + 1.0) - max(y0, float(j)))
+        if overlap_y <= 0:
+            continue
+        for i in range(i0, i1):
+            overlap_x = max(0.0, min(x1, i + 1.0) - max(x0, float(i)))
+            w = overlap_x * overlap_y
+            if w <= 0:
+                continue
+            value = values[j * nx + i]
+            if not math.isfinite(value):
+                continue
+            magnitude = abs(value)
+            if magnitude > scale:
+                if scale > 0:
+                    mean *= scale / magnitude
+                scale = magnitude
+            normalised = value / scale if scale > 0 else 0.0
+            weight += w
+            mean += (normalised - mean) * w / weight
+    if weight <= 0:
+        return None
+    return mean * scale
+
+
+def _render_field_slice(values, nx, ny, width, height, low, high):
+    """Render one slice to RGBA PNG rows with the inferno LUT (no text).
+
+    Area-averages when minifying (width < nx or height < ny), otherwise
+    samples nearest cell centres. Non-finite pixels are transparent (alpha 0),
+    never mapped to the low end; a constant or zero-width range maps to the
+    middle of the ramp. Returns (rows, "area"|"nearest").
+    """
+    area = width < nx or height < ny
+    finite_range = low is not None and high is not None
+    span = (high - low) if finite_range else None
+
+    def colour(value):
+        if not math.isfinite(value):
+            return None
+        if span is None or not math.isfinite(span) or span <= 0:
+            t = 0.5
+        else:
+            t = (value - low) / span
+            if not math.isfinite(t):
+                t = 0.5
+        return _inferno(t)
+
+    rows = []
+    for py in range(height):
+        row = bytearray()
+        for px in range(width):
+            if area:
+                value = _area_average_field(values, nx, ny, width, height, px, py)
+                rgb = None if value is None else colour(value)
+            else:
+                i = min(nx - 1, ((2 * px + 1) * nx) // (2 * width))
+                j = min(ny - 1, ((2 * (height - 1 - py) + 1) * ny) // (2 * height))
+                rgb = colour(values[j * nx + i])
+            if rgb is None:
+                row.extend((0, 0, 0, 0))
+            else:
+                row.extend((rgb[0], rgb[1], rgb[2], 255))
+        rows.append(bytes(row))
+    return rows, "area" if area else "nearest"
 
 
 def apply_viz_field(payload):
-    """Return a rendered PNG for a /viz/field request body.
+    """Return a rendered field slice plus legend metadata for /viz/field.
 
-    The payload is {"npy_b64": base64 .npy string, "field": optional
-    name}. Shapes follow the module convention above: 1D (nx,) is
-    one row, 2D is (nx, ny), and 3D (nx, ny, nz) renders its first
-    z slice (k=0), documented here and in the reply stats. Values
-    are normalised by the whole array finite min/max (a constant or
-    non-finite value maps to t=0) through a blue-red ramp. The reply
-    is {"shape", "min", "max", "image" (PNG data URL), "field",
-    "width", "height", "stats"} with stats mirroring shape/min/max.
+    Payload: ``npy_b64`` (required), optional ``field`` name, ``z`` (0-based
+    z-slice for 3D fields; default 0; 1D/2D only accept 0), ``range``
+    (``"slice"``, the default, maps colours to the shown slice's finite
+    min/max; ``"field"`` maps to the whole-array range so slices stay
+    comparable), ``width`` (fixed plot width in pixels, 16..2048; default
+    640, height follows the physical aspect ratio), and ``meta`` (optional
+    sidecar object/JSON string; see _parse_field_sidecar).
+
+    The image uses the canonical 256-entry inferno LUT; NaN/non-finite cells
+    are transparent, a constant field maps to the ramp midpoint. The reply
+    carries ``shape``, ``slice``, ``nz``, ``range``, ``min``/``max`` (range
+    actually mapped), ``field_min``/``field_max``, ``slice_min``/``slice_max``,
+    ``width``/``height``, ``origin``/``extent``/``spacing``/``axis_unit``/
+    ``physical``, ``axes`` (x/y ticks), ``colorbar`` (LUT name, range, unit,
+    ticks), ``resampling`` and ``stats``; the PNG data URL is in ``image``.
     """
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object")
     if "npy_b64" not in payload:
         raise ValueError("Request must include 'npy_b64' (base64 .npy string)")
     shape, values = _decode_b64_npy(payload.get("npy_b64"), "npy_b64")
-    field_name = payload.get("field", "value")
-    if field_name is None:
-        field_name = "value"
-    if not isinstance(field_name, str):
+    fallback = payload.get("field", "value")
+    if fallback is None:
+        fallback = "value"
+    if not isinstance(fallback, str):
         raise ValueError("field must be a string name")
-    dims = _normalize_shape(shape, "field")
-    if len(dims) == 1:
-        nx, ny = dims[0], 1
-        if nx <= 0:
-            raise ValueError(f"field shape {dims} has a zero dimension")
-        slice_values = list(values)
-    elif len(dims) in (2, 3):
-        nx, ny, slice_values = _slice_2d(dims, values, "field")
+    dims = _field_dims(shape, "field")
+    z = payload.get("z", payload.get("slice", 0))
+    nx, ny, nz, slice_values = _field_slice(dims, values, "field", z)
+    range_mode = payload.get("range", "slice")
+    if range_mode not in ("slice", "field"):
+        raise ValueError("range must be 'slice' or 'field'")
+    width = payload.get("width", 640)
+    if type(width) is not int or not 16 <= width <= 2048:
+        raise ValueError("width must be an integer from 16 to 2048")
+    meta = _parse_field_sidecar(payload.get("meta"), shape, dims, fallback)
+    aspect = meta["extent"][0] / meta["extent"][1]
+    height = max(1, int(round(width / aspect)))
+    if height > 4096:
+        raise ValueError(f"field aspect {aspect:.6g} makes a {width}x{height} image; reduce width or supply a sidecar extent")
+    field_low, field_high = _finite_bounds(values)
+    slice_low, slice_high = _finite_bounds(slice_values)
+    if range_mode == "slice":
+        low, high = slice_low, slice_high
     else:
-        raise ValueError(f"field shape {dims} must be 1D, 2D (nx, ny) or 3D (nx, ny, nz)")
-    low, high = _finite_range(values)
-    span = high - low
-    rows = []
-    for j in range(ny - 1, -1, -1):
-        row = bytearray()
-        for i in range(nx):
-            value = slice_values[j * nx + i]
-            t = 0.0 if span == 0 or not math.isfinite(value) else (value - low) / span
-            row.extend(_colormap_blue_red(t))
-        rows.append(bytes(row))
-    image = _png_data_url(encode_png(nx, ny, rows))
-    stats = {"shape": list(dims), "min": low, "max": high, "width": nx, "height": ny}
-    return {"shape": list(dims), "min": low, "max": high, "image": image,
-            "field": field_name, "width": nx, "height": ny, "stats": stats}
+        low, high = field_low, field_high
+    rows, resampling = _render_field_slice(slice_values, nx, ny, width, height, low, high)
+    image = _png_data_url(encode_png(width, height, rows))
+    axes = _field_axes(meta["origin"], meta["extent"], meta["axis_unit"])
+    colorbar = _field_colorbar(low, high, meta["unit"], meta["field"], range_mode)
+    stats = {"shape": list(dims), "min": low, "max": high, "slice": z,
+             "nz": nz, "range": range_mode, "width": width, "height": height,
+             "resampling": resampling}
+    return {"shape": list(dims), "field": meta["field"], "unit": meta["unit"],
+            "slice": z, "nz": nz, "range": range_mode, "min": low, "max": high,
+            "field_min": field_low, "field_max": field_high,
+            "slice_min": slice_low, "slice_max": slice_high,
+            "width": width, "height": height, "image": image,
+            "origin": meta["origin"], "extent": meta["extent"], "spacing": meta["spacing"],
+            "axis_unit": meta["axis_unit"], "physical": meta["physical"],
+            "axes": axes, "colorbar": colorbar, "resampling": resampling,
+            "stats": stats}
 
 
-def compute_field_streamlines(u_shape, u_values, v_shape, v_values, seeds, dt=0.5, steps=40):
+def compute_field_streamlines(u_shape, u_values, v_shape, v_values, seeds, dt=0.5, steps=40, z=0):
     """Streamlines through an explicit (u, v) .npy velocity grid.
 
     Domain mapping (documented, also returned by the endpoint):
     grid velocities sit at cell centres (i+0.5, j+0.5) in index
     coordinates over [0, nx] x [0, ny] (2D shapes (nx, ny); 3D
-    shapes (nx, ny, nz) use their first z slice and both shapes
+    shapes (nx, ny, nz) use slice ``z``, default 0, and both shapes
     must match). Seeds are index coordinates, lines are returned
     in index coordinates, and the JS caller scales them to pixels.
     seeds=None generates a 5x5 grid of cell-centre seeds.
     """
-    nx, ny, u_slice = _slice_2d(u_shape, u_values, "u")
-    vx, vy, v_slice = _slice_2d(v_shape, v_values, "v")
+    nx, ny, _nz, u_slice = _field_slice(u_shape, u_values, "u", z)
+    vx, vy, _vnz, v_slice = _field_slice(v_shape, v_values, "v", z)
     if _normalize_shape(u_shape, "u") != _normalize_shape(v_shape, "v"):
         raise ValueError(f"u and v shapes must match, got {tuple(u_shape)} and {tuple(v_shape)}")
     if seeds is None:
@@ -846,10 +1180,11 @@ def compute_field_streamlines(u_shape, u_values, v_shape, v_values, seeds, dt=0.
 
 
 def apply_viz_field_streamlines(payload):
-    """Return {"lines", "shape", "domain", "stats"} for field streamlines.
+    """Return {"lines", "shape", "domain", "slice", "stats"} for field streamlines.
 
     The payload is {"u_b64", "v_b64", "seeds" (index coordinates),
-    optional "dt" (default 0.5) and "steps" (default 40)}; see
+    optional "dt" (default 0.5), "steps" (default 40) and "z" slice
+    (default 0)}; see
     compute_field_streamlines() for the domain mapping. A missing
     seeds generates a 5x5 seed grid on the server.
     """
@@ -861,14 +1196,15 @@ def apply_viz_field_streamlines(payload):
         raise ValueError("Request must include 'v_b64' (base64 .npy string)")
     u_shape, u_values = _decode_b64_npy(payload.get("u_b64"), "u_b64")
     v_shape, v_values = _decode_b64_npy(payload.get("v_b64"), "v_b64")
-    nx, ny, _slice = _slice_2d(u_shape, u_values, "u")
+    z = payload.get("z", payload.get("slice", 0))
+    nx, ny, _nz, _slice = _field_slice(u_shape, u_values, "u", z)
     lines = compute_field_streamlines(u_shape, u_values, v_shape, v_values,
                                       payload.get("seeds"),
                                       dt=payload.get("dt", 0.5),
-                                      steps=payload.get("steps", 40))
+                                      steps=payload.get("steps", 40), z=z)
     shape = list(_normalize_shape(u_shape, "u"))
     return {"lines": lines, "shape": shape, "domain": [0.0, float(nx), 0.0, float(ny)],
-            "stats": {"shape": shape, "nx": nx, "ny": ny}}
+            "slice": z, "stats": {"shape": shape, "nx": nx, "ny": ny, "slice": z}}
 
 
 def _cross3(a, b):
@@ -929,8 +1265,10 @@ def _raymarch_image(shape, values, azimuth_deg, elevation_deg, steps=64):
     camera direction (cos el cos az, cos el sin az, sin el) with
     az/el converted from degrees, orthographic rays, white emission
     and trilinear density as absorption (negative/non-finite -> 0),
-    image size nx by ny. Perf guard: pure Python, so any dimension
-    over 64 (over 64^3 voxels) is rejected with ValueError.
+    image size nx by ny, row 0 = top (+up), and sRGB-encoded PNG
+    bytes. The returned stats are linear intensities before display
+    encoding. Perf guard: pure Python, so any dimension over 64
+    (over 64^3 voxels) is rejected with ValueError.
     """
     dims = _normalize_shape(shape, "density")
     if len(dims) != 3:
@@ -954,14 +1292,27 @@ def _raymarch_image(shape, values, azimuth_deg, elevation_deg, steps=64):
     up = _cross3(right, forward)
     centre = [0.5, 0.5, 0.5]
     base = [centre[axis] + to_camera[axis] * 2.0 for axis in range(3)]
+    # Fit the projected unit box into the image with square pixels and a 5%
+    # margin, matching the Rust raymarcher.
+    half_s = 0.0
+    half_t = 0.0
+    for dx in (-0.5, 0.5):
+        for dy in (-0.5, 0.5):
+            for dz in (-0.5, 0.5):
+                offset = (dx, dy, dz)
+                half_s = max(half_s, abs(sum(right[axis] * offset[axis] for axis in range(3))))
+                half_t = max(half_t, abs(sum(up[axis] * offset[axis] for axis in range(3))))
+    aspect = nx / ny
+    fit_t = max(half_t * 1.05, half_s * 1.05 / aspect)
+    fit_s = fit_t * aspect
     intensities = []
     rows = []
     for py in range(ny):
-        t = 1.0 - ((py + 0.5) / ny) * 2.0
+        t = (1.0 - ((py + 0.5) / ny) * 2.0) * fit_t
         row_values = []
         row = bytearray()
         for px in range(nx):
-            s = ((px + 0.5) / nx) * 2.0 - 1.0
+            s = (((px + 0.5) / nx) * 2.0 - 1.0) * fit_s
             origin = [base[axis] + right[axis] * s + up[axis] * t for axis in range(3)]
             chord = _box_chord(origin, forward)
             intensity = 0.0
@@ -984,7 +1335,7 @@ def _raymarch_image(shape, values, azimuth_deg, elevation_deg, steps=64):
                             break
             intensity = min(1.0, max(0.0, intensity)) if math.isfinite(intensity) else 0.0
             row_values.append(intensity)
-            row.append(int(round(intensity * 255)))
+            row.append(_srgb_byte(intensity))
         intensities.append(row_values)
         rows.append(bytes(row))
     flat = [value for row_values in intensities for value in row_values]
@@ -999,8 +1350,9 @@ def apply_viz_raymarch(payload):
     The payload is {"density_b64": base64 .npy string, "shape":
     optional [nx, ny, nz] which must match the .npy shape,
     "azimuth_deg" (default 0), "elevation_deg" (default 0,
-    -90..90), optional "steps" (default 64)}. The image is a
-    grayscale PNG data URL; stats are intensities in [0, 1] for the
+    -90..90), optional "steps" (default 64)}. The image is an
+    sRGB-encoded grayscale PNG data URL; stats are linear intensities
+    in [0, 1] before display encoding for the
     centre pixel (row ny//2, col nx//2), the corner pixel (0, 0)
     (top-left), and the whole image min/max.
     """
@@ -1034,7 +1386,7 @@ def _decode_png_frame(value, index):
     return raw
 
 
-def export_video(frames_dir, out_path, fps=12):
+def export_video(frames_dir, out_path, fps=VIDEO_FPS):
     """Encode the PNG frames in frames_dir as an H.264 mp4 at out_path.
 
     Frames are the PNG files in the directory, in filename order;
@@ -1042,6 +1394,11 @@ def export_video(frames_dir, out_path, fps=12):
     video endpoint writes. Raises RuntimeError when ffmpeg is not
     on PATH or encoding fails (never a fake success), and
     ValueError for a missing/empty frames directory or bad fps.
+    Encoding uses the constants shared with the Rust encoder
+    (crates/physis-io/src/viz.rs): libx264 at CRF 18, yuv420p, even
+    width/height via the padding filter, BT.709 colour tags through
+    setparams, faststart, and exactly one output frame per PNG so the
+    duration is frames / fps.
     """
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -1077,8 +1434,9 @@ def export_video(frames_dir, out_path, fps=12):
             lines.append(f"file '{last}'")
             listing.write_text("\n".join(lines) + "\n", encoding="utf8")
             input_args = ["-f", "concat", "-safe", "0", "-i", str(listing)]
-        args = [ffmpeg, "-y", *input_args, "-r", fps_text, "-c:v", "libx264",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dest)]
+        args = [ffmpeg, "-y", *input_args, "-vf", VIDEO_FILTER, "-c:v", "libx264",
+                "-pix_fmt", VIDEO_PIX_FMT, "-crf", str(VIDEO_CRF), "-r", fps_text,
+                "-frames:v", str(len(frames)), "-movflags", "+faststart", str(dest)]
         result = subprocess.run(args, capture_output=True, text=True)
         if result.returncode:
             detail = (result.stderr or result.stdout or "").strip()
@@ -1175,10 +1533,9 @@ class Studio(BaseHTTPRequestHandler):
                 (frames_dir / f"frame_{index:04d}.png").write_bytes(
                     _decode_png_frame(frame, index))
             video = export_video(frames_dir, Path(work) / "studio.mp4",
-                                 payload.get("fps", 12))
+                                 payload.get("fps", VIDEO_FPS))
             data = video.read_bytes()
         return self.respond_bytes(data, "video/mp4", filename="studio.mp4")
-        self.respond(result, "text/csv", stats=stats)
 
 
 def main():
@@ -1190,8 +1547,8 @@ def main():
                         help="encode PNG frames in --frames-dir as an mp4 and exit")
     parser.add_argument("--frames-dir", type=Path,
                         help="directory of frame_0000.png, ... frames for --export-video")
-    parser.add_argument("--video-fps", type=float, default=12,
-                        help="frames per second for --export-video (default 12)")
+    parser.add_argument("--video-fps", type=float, default=VIDEO_FPS,
+                        help=f"frames per second for --export-video (default {VIDEO_FPS:g})")
     args = parser.parse_args()
     if args.export_video is not None:
         if args.frames_dir is None:
@@ -1205,6 +1562,8 @@ def main():
     samples = simulate(binary, scene, stats)
     html = html.replace("/*SAMPLES*/null", json.dumps(samples))
     html = html.replace("/*STATS*/null", json.dumps(stats))
+    html = html.replace("/*LUT*/null", json.dumps([list(rgb) for rgb in INFERNO]))
+    html = html.replace("/*VIDEO_FPS*/12", "%g" % VIDEO_FPS)
     if args.offline:
         with args.offline.open("x", encoding="utf8") as out:
             out.write(html.replace("/*OFFLINE*/false", "true"))

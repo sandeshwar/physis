@@ -185,6 +185,34 @@ pub(crate) fn enforce_velocity_bounds(
     grid: &Grid2D,
     walls: WallMotion,
 ) {
+    enforce_velocity_bounds_impl(u, v, grid, walls, false);
+}
+
+/// Pins no-slip walls, inlets and periodic duplicates while leaving an
+/// outflow face at its stored value.
+///
+/// This is the boundary pass at the start of a prediction step: an outlet
+/// carries the last projected value into the predictor, and the zero-gradient
+/// copy is re-imposed after the predictor (before the projection). Avoiding
+/// the pre-predictor overwrite keeps the stored outlet momentum continuous
+/// across steps so the open-domain momentum ledger can account for boundary
+/// momentum exactly.
+pub(crate) fn enforce_pinned_bounds(
+    u: &mut Scalar2D,
+    v: &mut Scalar2D,
+    grid: &Grid2D,
+    walls: WallMotion,
+) {
+    enforce_velocity_bounds_impl(u, v, grid, walls, true);
+}
+
+fn enforce_velocity_bounds_impl(
+    u: &mut Scalar2D,
+    v: &mut Scalar2D,
+    grid: &Grid2D,
+    walls: WallMotion,
+    preserve_outflow: bool,
+) {
     let bounds = walls.bounds;
     let (nx, ny) = (grid.nx(), grid.ny());
     match bounds.left {
@@ -199,9 +227,11 @@ pub(crate) fn enforce_velocity_bounds(
             }
         }
         FlowBc::Outflow => {
-            for j in 0..ny {
-                let value = u.value(1, j as isize);
-                u.set(0, j, [value]);
+            if !preserve_outflow {
+                for j in 0..ny {
+                    let value = u.value(1, j as isize);
+                    u.set(0, j, [value]);
+                }
             }
         }
         FlowBc::Periodic => {}
@@ -218,9 +248,11 @@ pub(crate) fn enforce_velocity_bounds(
             }
         }
         FlowBc::Outflow => {
-            for j in 0..ny {
-                let value = u.value(nx as isize - 1, j as isize);
-                u.set(nx, j, [value]);
+            if !preserve_outflow {
+                for j in 0..ny {
+                    let value = u.value(nx as isize - 1, j as isize);
+                    u.set(nx, j, [value]);
+                }
             }
         }
         FlowBc::Periodic => {}
@@ -243,9 +275,11 @@ pub(crate) fn enforce_velocity_bounds(
             }
         }
         FlowBc::Outflow => {
-            for i in 0..nx {
-                let value = v.value(i as isize, 1);
-                v.set(i, 0, [value]);
+            if !preserve_outflow {
+                for i in 0..nx {
+                    let value = v.value(i as isize, 1);
+                    v.set(i, 0, [value]);
+                }
             }
         }
         FlowBc::Periodic => {}
@@ -262,9 +296,11 @@ pub(crate) fn enforce_velocity_bounds(
             }
         }
         FlowBc::Outflow => {
-            for i in 0..nx {
-                let value = v.value(i as isize, ny as isize - 1);
-                v.set(i, ny, [value]);
+            if !preserve_outflow {
+                for i in 0..nx {
+                    let value = v.value(i as isize, ny as isize - 1);
+                    v.set(i, ny, [value]);
+                }
             }
         }
         FlowBc::Periodic => {}
@@ -284,8 +320,8 @@ pub(crate) fn enforce_velocity_bounds(
 /// overwrite the pressure correction there and inject a divergence in the last
 /// fluid cell. The zero-gradient condition is applied before the momentum
 /// predictor instead; the projection then updates the outlet face through the
-/// pressure gradient (which is zero at a homogeneous-Neumann outlet, leaving the
-/// face at its predicted value and the divergence at round-off).
+/// pressure gradient of the Dirichlet pressure outlet, so the correction sets
+/// the outlet flux that makes the last cell divergence-free.
 pub(crate) fn enforce_projected_bounds(
     u: &mut Scalar2D,
     v: &mut Scalar2D,

@@ -9,10 +9,11 @@
 //!
 //! Honest framing. Three of the four datasets (Whitaker sphere heat
 //! transfer, flat-plate skin friction, and NACA 0012 lift in the linear
-//! range) are values generated from published correlation equations that
-//! were themselves fitted to experimental data. They are correlation
-//! values, not digitized raw measurements, and they carry no precision
-//! beyond the correlation band stated with each one. The sphere-drag
+//! range) are values generated from the stated equations (published
+//! correlations for Whitaker and flat plate, and a nominal linear lift
+//! slope for NACA 0012). They are correlation/form values, not digitized
+//! raw measurements, and they carry no precision beyond the band stated
+//! with each one. The sphere-drag
 //! table is a digitization, at decade resolution and with approximate
 //! values, of the standard experimental drag curve. Running
 //! [`crate::experiment::compare`] against these fixtures is therefore
@@ -55,12 +56,13 @@
 //!   numbers. Uncertainty: 0.10 * Cd. The crisis location in any
 //!   real flow depends on surface roughness and free-stream
 //!   turbulence, so the tabulated drop is approximate.
-//! - NACA 0012 section lift, linear range only. Source: Abbott and
-//!   Von Doenhoff (1959), Theory of Wing Sections, NACA 0012
-//!   low-speed section data. Quantity: section lift coefficient Cl.
-//!   Represented here only through the quoted linear-range constants,
-//!   zero-lift angle -2.08 degrees and lift slope 0.104 per degree
-//!   (the viscous slope, reduced from the thin-airfoil value).
+//! - NACA 0012 section lift, linear range only. NACA 0012 is a symmetric
+//!   section, so its zero-lift angle is 0 degrees and Cl(0) = 0. The
+//!   -2.08 degree zero-lift angle sometimes quoted nearby belongs to a
+//!   cambered section (such as NACA 2412), not to NACA 0012. This fixture
+//!   represents the linear range only through the nominal lift slope
+//!   0.104 per degree (a viscous slope, reduced from the thin-airfoil
+//!   2*pi rad^-1 ~ 0.1097 per degree), giving Cl = 0.104 * alpha_deg.
 //!   Dataset angles run from -4 to 8 degrees; stall beyond about
 //!   12 degrees is excluded and no Cd polar is included.
 //!   Uncertainty: 0.02 absolute in Cl, as a stated band rather than
@@ -71,7 +73,9 @@ use crate::experiment::Measurement;
 /// Whitaker (1972) Nusselt-number correlation for a heated sphere in
 /// forced convection:
 ///
-/// `Nu = 2 + (0.4 * Re^0.6 + 0.06 * Re^(2/3)) * Pr^0.4 * (mu_inf/mu_s)^0.25`
+/// `Nu = 2 + (0.4 * Re^(1/2) + 0.06 * Re^(2/3)) * Pr^0.4 * (mu_inf/mu_s)^0.25`
+///
+/// The first Reynolds-number exponent is `1/2` (not `0.6`).
 ///
 /// Documented conditions: `3.5 <= Re <= 7.6e4` and
 /// `0.71 <= Pr <= 380`, where `Re` and `Pr` are based on sphere
@@ -83,7 +87,7 @@ use crate::experiment::Measurement;
 /// the caller responsibility. Nonpositive bases therefore follow
 /// ordinary `powf` semantics.
 pub fn whitaker_sphere_nusselt(re: f64, pr: f64, mu_ratio: f64) -> f64 {
-    2.0 + (0.4 * re.powf(0.6) + 0.06 * re.powf(2.0 / 3.0)) * pr.powf(0.4) * mu_ratio.powf(0.25)
+    2.0 + (0.4 * re.sqrt() + 0.06 * re.powf(2.0 / 3.0)) * pr.powf(0.4) * mu_ratio.powf(0.25)
 }
 
 /// Whitaker sphere correlation values as a measurement dataset.
@@ -236,30 +240,32 @@ pub fn sphere_drag_dataset() -> Vec<Measurement> {
 
 /// NACA 0012 section lift coefficient in the linear range:
 ///
-/// `Cl = 0.104 * (alpha_deg + 2.08)`
+/// `Cl = 0.104 * alpha_deg`
 ///
-/// Source and constants: Abbott and Von Doenhoff (1959) NACA 0012
-/// data give a zero-lift angle of -2.08 degrees and a viscous lift
-/// slope of 0.104 per degree, so Cl at zero incidence is about
-/// 0.104 * 2.08 = 0.216, consistent with the published section data
-/// in the linear range. This linear form is the whole content of
-/// the encoding: it is valid only in the linear range (the dataset
+/// NACA 0012 is a symmetric airfoil, so lift is zero at zero incidence
+/// (`alpha_deg = 0`, `Cl(0) = 0`). The slope 0.104 per degree is a nominal
+/// viscous linear-range value, reduced from the thin-airfoil
+/// `2*pi rad^-1` (~0.1097 per degree). The -2.08 degree zero-lift angle
+/// sometimes quoted nearby belongs to a cambered section such as
+/// NACA 2412 and is not used here. This linear form is the whole content
+/// of the encoding: it is valid only in the linear range (the dataset
 /// spans -4 to 8 degrees; stall beyond about 12 degrees is excluded)
 /// and calling this evaluator far outside that range extrapolates
 /// the straight line without any physical claim. No Cd polar is
 /// encoded.
 pub fn naca0012_cl(alpha_deg: f64) -> f64 {
-    0.104 * (alpha_deg + 2.08)
+    0.104 * alpha_deg
 }
 
 /// NACA 0012 linear-range lift values as a measurement dataset.
 ///
 /// Source, quantity, and conditions: see [`naca0012_cl`]. One point
 /// per angle in `[-4, -2, 0, 2, 4, 6, 8]` degrees, generated from
-/// the published linear-range constants (correlation-form values,
-/// not digitized polar points). Each label records the angle of
-/// incidence and the uncertainty is 0.02 absolute in Cl for every
-/// point, as documented in the module provenance summary.
+/// the symmetric zero-lift linear form `Cl = 0.104 * alpha_deg`
+/// (a nominal linear-range value, not digitized polar points). Each
+/// label records the angle of incidence and the uncertainty is 0.02
+/// absolute in Cl for every point, as documented in the module
+/// provenance summary.
 pub fn naca0012_lift_dataset() -> Vec<Measurement> {
     [-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0]
         .iter()
@@ -302,25 +308,33 @@ mod tests {
 
     #[test]
     fn whitaker_evaluator_hand_value_at_re_1e4_pr_0p7() {
-        // Hand value recomputed here from the published constants:
-        // Nu = 2 + (0.4 * Re^0.6 + 0.06 * Re^(2/3)) * Pr^0.4 * mu_ratio^0.25
-        // at Re = 1e4, Pr = 0.7, mu_ratio = 1.
-        let expected = 2.0
-            + (0.4 * 1.0e4f64.powf(0.6) + 0.06 * 1.0e4f64.powf(2.0 / 3.0))
-                * 0.7f64.powf(0.4)
-                * 1.0f64.powf(0.25);
-        assert_close_rel(whitaker_sphere_nusselt(1.0e4, 0.7, 1.0), expected, 1e-12);
-        // The viscosity-ratio factor enters as mu_ratio^0.25; at
-        // mu_ratio = 16 that factor is 2, recomputed the same way.
-        let expected_hot_surface = 2.0
-            + (0.4 * 1.0e4f64.powf(0.6) + 0.06 * 1.0e4f64.powf(2.0 / 3.0))
-                * 0.7f64.powf(0.4)
-                * 16.0f64.powf(0.25);
+        // Whitaker (1972), independently evaluated from the published
+        // correlation:
+        //   Nu = 2 + (0.4*Re^(1/2) + 0.06*Re^(2/3)) * Pr^0.4 * (mu_inf/mu_s)^0.25
+        // At Re = 1e4, Pr = 0.7, mu_inf/mu_s = 1:
+        //   Re^(1/2) = 100, Re^(2/3) = 1e4^(2/3) ~ 464.1588834
+        //   0.4*100 + 0.06*464.1588834 ~ 67.8495329
+        //   Nu ~ 2 + 67.8495329 * 0.7^0.4 ~ 60.82827024695619
+        // These numeric constants were computed independently from the
+        // published formula (e.g. with Python's math.pow), not copied from
+        // the implementation under test. A wrong Re^0.6 exponent would
+        // give ~113.263 at this point and fail the check.
         assert_close_rel(
-            whitaker_sphere_nusselt(1.0e4, 0.7, 16.0),
-            expected_hot_surface,
+            whitaker_sphere_nusselt(1.0e4, 0.7, 1.0),
+            60.828_270_246_956_19,
             1e-12,
         );
+        // The viscosity-ratio factor enters as (mu_inf/mu_s)^0.25; at
+        // mu_inf/mu_s = 16 that factor is 2, so Nu = 2 + 2*(Nu_1 - 2)
+        // ~ 119.65654049391239 (also independently computed).
+        assert_close_rel(
+            whitaker_sphere_nusselt(1.0e4, 0.7, 16.0),
+            119.656_540_493_912_39,
+            1e-12,
+        );
+        let viscosity_factor = (whitaker_sphere_nusselt(1.0e4, 0.7, 16.0) - 2.0)
+            / (whitaker_sphere_nusselt(1.0e4, 0.7, 1.0) - 2.0);
+        assert_close_rel(viscosity_factor, 2.0, 1e-12);
     }
 
     #[test]
@@ -339,14 +353,17 @@ mod tests {
     fn whitaker_dataset_shape_values_and_uncertainty() {
         let dataset = whitaker_sphere_nusselt_dataset(0.7);
         let res: [f64; 5] = [10.0, 100.0, 1_000.0, 10_000.0, 76_000.0];
+        // Independently evaluated from the published Whitaker correlation at
+        // Pr = 0.7 and mu_inf/mu_s = 1, in the same order as `res`.
+        let expected: [f64; 5] = [
+            3.338_195_333_633_571,
+            6.588_949_502_200_677,
+            18.169_527_955_451_322,
+            60.828_270_246_956_194,
+            190.950_246_866_207_7,
+        ];
         assert_eq!(dataset.len(), res.len());
-        for (measurement, &re) in dataset.iter().zip(res.iter()) {
-            // Expected value recomputed from the correlation constants
-            // at mu_ratio = 1, and uncertainty is 0.20 * Nu.
-            let expected = 2.0
-                + (0.4 * re.powf(0.6) + 0.06 * re.powf(2.0 / 3.0))
-                    * 0.7f64.powf(0.4)
-                    * 1.0f64.powf(0.25);
+        for ((measurement, &re), &expected) in dataset.iter().zip(res.iter()).zip(expected.iter()) {
             assert_close_rel(measurement.value, expected, 1e-12);
             assert_close_rel(measurement.uncertainty, 0.20 * expected, 1e-12);
             assert_eq!(
@@ -479,32 +496,39 @@ mod tests {
 
     #[test]
     fn naca0012_slope_zero_lift_and_hand_values() {
-        // All expectations recomputed here from the stated constants:
-        // slope 0.104 per degree, zero lift at alpha = -2.08 degrees.
-        assert_close(naca0012_cl(-2.08), 0.0, 1e-15);
-        assert_close_rel(naca0012_cl(0.0), 0.104 * 2.08, 1e-12);
-        assert_close_rel(naca0012_cl(4.0), 0.104 * (4.0 + 2.08), 1e-12);
+        // NACA 0012 is symmetric: zero lift at alpha = 0 degrees, with a
+        // nominal linear-range slope of 0.104 per degree. The independent
+        // hand values below are -0.416, -0.208, 0, 0.208, 0.416, 0.624, 0.832
+        // at alpha = -4, -2, 0, 2, 4, 6, 8 degrees.
+        assert_close(naca0012_cl(0.0), 0.0, 1e-15);
+        assert_close_rel(naca0012_cl(4.0), 0.416, 1e-12);
+        assert_close_rel(naca0012_cl(-4.0), -0.416, 1e-12);
         let slope = (naca0012_cl(8.0) - naca0012_cl(-4.0)) / 12.0;
         assert_close(slope, 0.104, 1e-15);
+        // A cambered-section offset would make Cl(0) non-zero; explicitly
+        // pin the symmetric values at both ends of the dataset.
+        assert_close_rel(naca0012_cl(8.0), 0.832, 1e-12);
     }
 
     #[test]
     fn naca0012_dataset_shape_values_and_uncertainty() {
         let dataset = naca0012_lift_dataset();
         let alphas = [-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0];
+        // Independent hand values for Cl = 0.104 * alpha_deg.
+        let expected = [-0.416, -0.208, 0.0, 0.208, 0.416, 0.624, 0.832];
         assert_eq!(dataset.len(), alphas.len());
-        for (measurement, &alpha) in dataset.iter().zip(alphas.iter()) {
-            // Expected Cl recomputed here from 0.104 * (alpha + 2.08).
-            let expected = 0.104 * (alpha + 2.08);
-            assert_close_rel(measurement.value, expected, 1e-12);
+        for ((measurement, &alpha), &expected) in
+            dataset.iter().zip(alphas.iter()).zip(expected.iter())
+        {
+            assert_close(measurement.value, expected, 1e-15);
             assert_close(measurement.uncertainty, 0.02, 1e-15);
             assert_eq!(
                 measurement.label,
                 format!("NACA 0012 Cl alpha={alpha:.0} deg")
             );
         }
-        // Cl at zero incidence from the dataset: 0.104 * 2.08.
-        assert_close_rel(dataset[2].value, 0.104 * 2.08, 1e-12);
+        // The symmetric section has zero lift at zero incidence.
+        assert_close(dataset[2].value, 0.0, 1e-15);
     }
 
     #[test]
@@ -515,32 +539,36 @@ mod tests {
         // statistics are exactly trivial.
         let perfect = compare(&truth, &dataset).unwrap();
         assert_eq!(perfect.n, dataset.len());
+        assert_eq!(perfect.n_with_uncertainty, dataset.len());
         assert_eq!(perfect.rmse, 0.0);
         assert_eq!(perfect.bias, 0.0);
-        assert_eq!(perfect.coverage, 1.0);
-        assert_eq!(perfect.chi2_per_dof, 0.0);
+        assert_eq!(perfect.tolerance_coverage, 1.0);
+        assert_eq!(perfect.chi2, 0.0);
+        assert_eq!(perfect.chi2_per_observation, 0.0);
         // Perturbed predictions at 1.3x. With uncertainty 0.20 * Nu
-        // the 2-sigma band is 0.40 * Nu wide, so a 30 percent offset
-        // is still inside the band (coverage stays 1) but the bias,
-        // RMSE, and chi-squared all discriminate: hand values are
+        // the tolerance band is 0.40 * Nu wide, so a 30 percent offset
+        // is still inside the band (tolerance coverage stays 1) but the
+        // bias, RMSE, and chi-squared all discriminate: hand values are
         // bias = 0.3 * mean(Nu), rmse = 0.3 * rms(Nu), and
-        // chi2 per dof = (0.3 / 0.2)^2 = 2.25.
+        // chi2 per observation = (0.3 / 0.2)^2 = 2.25.
         let scaled_1p3: Vec<f64> = truth.iter().map(|v| 1.3 * v).collect();
         let report = compare(&scaled_1p3, &dataset).unwrap();
         assert_close_rel(report.bias, 0.3 * mean(&truth), 1e-12);
         assert_close_rel(report.rmse, 0.3 * root_mean_square(&truth), 1e-12);
-        assert_close(report.chi2_per_dof, 2.25, 1e-12);
-        assert_eq!(report.coverage, 1.0);
-        // Perturbed predictions at 1.5x exceed the 2-sigma band at
-        // every point: coverage drops to 0, bias = 0.5 * mean(Nu),
-        // chi2 per dof = (0.5 / 0.2)^2 = 6.25. The machinery clearly
-        // discriminates once the offset exceeds the stated band.
+        assert_close(report.chi2_per_observation, 2.25, 1e-12);
+        assert_close(report.chi2, 2.25 * dataset.len() as f64, 1e-12);
+        assert_eq!(report.tolerance_coverage, 1.0);
+        // Perturbed predictions at 1.5x exceed the tolerance band at
+        // every point: tolerance coverage drops to 0,
+        // bias = 0.5 * mean(Nu), chi2 per observation = (0.5 / 0.2)^2 =
+        // 6.25. The machinery clearly discriminates once the offset
+        // exceeds the stated band.
         let scaled_1p5: Vec<f64> = truth.iter().map(|v| 1.5 * v).collect();
         let report = compare(&scaled_1p5, &dataset).unwrap();
         assert_close_rel(report.bias, 0.5 * mean(&truth), 1e-12);
         assert_close_rel(report.rmse, 0.5 * root_mean_square(&truth), 1e-12);
-        assert_close(report.chi2_per_dof, 6.25, 1e-12);
-        assert_eq!(report.coverage, 0.0);
+        assert_close(report.chi2_per_observation, 6.25, 1e-12);
+        assert_eq!(report.tolerance_coverage, 0.0);
     }
 
     #[test]
@@ -551,20 +579,23 @@ mod tests {
         // statistics are exactly trivial.
         let perfect = compare(&truth, &dataset).unwrap();
         assert_eq!(perfect.n, dataset.len());
+        assert_eq!(perfect.n_with_uncertainty, dataset.len());
         assert_eq!(perfect.rmse, 0.0);
         assert_eq!(perfect.bias, 0.0);
-        assert_eq!(perfect.coverage, 1.0);
-        assert_eq!(perfect.chi2_per_dof, 0.0);
+        assert_eq!(perfect.tolerance_coverage, 1.0);
+        assert_eq!(perfect.chi2, 0.0);
+        assert_eq!(perfect.chi2_per_observation, 0.0);
         // Perturbed predictions at 1.3x. With uncertainty 0.10 * Cf
-        // the 2-sigma band is 0.20 * Cf wide, so a 30 percent offset
-        // falls outside the band at every point: coverage drops to
-        // 0, and hand-verified values are bias = 0.3 * mean(Cf),
-        // rmse = 0.3 * rms(Cf), chi2 per dof = (0.3 / 0.1)^2 = 9.
+        // the tolerance band is 0.20 * Cf wide, so a 30 percent offset
+        // falls outside the band at every point: tolerance coverage
+        // drops to 0, and hand-verified values are bias = 0.3 * mean(Cf),
+        // rmse = 0.3 * rms(Cf), chi2 per observation = (0.3 / 0.1)^2 = 9.
         let scaled_1p3: Vec<f64> = truth.iter().map(|v| 1.3 * v).collect();
         let report = compare(&scaled_1p3, &dataset).unwrap();
         assert_close_rel(report.bias, 0.3 * mean(&truth), 1e-12);
         assert_close_rel(report.rmse, 0.3 * root_mean_square(&truth), 1e-12);
-        assert_close(report.chi2_per_dof, 9.0, 1e-12);
-        assert_eq!(report.coverage, 0.0);
+        assert_close(report.chi2_per_observation, 9.0, 1e-12);
+        assert_close(report.chi2, 9.0 * dataset.len() as f64, 1e-12);
+        assert_eq!(report.tolerance_coverage, 0.0);
     }
 }

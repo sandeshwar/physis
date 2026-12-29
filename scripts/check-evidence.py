@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the Wave 1 evidence registry slices and, optionally, merge them.
+"""Validate the evidence registry slices and, optionally, merge them.
 
 Run from the repository root:
 
@@ -19,7 +19,13 @@ and fails if docs/evidence-registry.json is missing or differs from it,
 so a slice edit cannot land without regenerating the merged file.
 
 Validation is schema/path/consistency only: this script does not run the
-linked tests or the reproduce commands, and does not prove accuracy.
+linked tests or the reproduce commands, and does not prove accuracy. It does
+enforce that every entry states a validated `review_status`: only the 27
+Wave-1 independently reviewed entries (EQ-01..EQ-05, PM-01..PM-12,
+EX-01..EX-03, EN-01..EN-07; see docs/reviews/wave1-*.md) may be
+`"independent"`; all other entries must be `"provisional"` (owner-assessed,
+not independently reviewed). All slices must carry the same current audit
+revision, and the merged registry must match the slices byte-for-byte.
 """
 import argparse
 import json
@@ -33,7 +39,10 @@ REGISTRY_PATH = ROOT / "docs" / "evidence-registry.json"
 MATRIX_PATH = ROOT / "docs" / "capability-matrix.md"
 MATRIX_REL = "docs/capability-matrix.md"
 REGISTRY_REL = "docs/evidence-registry.json"
-REGISTRY_REVISION = "d48b05e"
+# Shared audit label for the current evidence review (2026-12-29 review at
+# HEAD fc22a10 plus the working-tree fixes). Every slice must carry this
+# revision; the merged registry takes its revision from the slices.
+AUDIT_REVISION = "2026-12-29-review"
 GENERATED_BY = "scripts/check-evidence.py --write-registry"
 
 # slice name (file stem) -> ID prefix. Order is the reporting order for
@@ -48,10 +57,24 @@ EXPECTED_SLICES = {
 ENTRY_PREFIXES = ("EQ-", "PM-", "EX-", "EN-")
 CONST_PREFIX = "CONST-"
 EVIDENCE_LEVELS = {"E0", "E1", "E2", "E3", "E4", "E5", "Unassessed"}
+REVIEW_STATUSES = {"independent", "provisional"}
+# Wave-1 independent review coverage (docs/reviews/wave1-equations.md,
+# wave1-physical.md, wave1-execution-engineering.md). Exactly these entries
+# must be "independent"; every other entry must remain "provisional" until a
+# review covering it is recorded and this table is updated.
+WAVE1_REVIEWED = {
+    "equations": [f"EQ-{i:02d}" for i in range(1, 6)],
+    "physical": [f"PM-{i:02d}" for i in range(1, 13)],
+    "execution": [f"EX-{i:02d}" for i in range(1, 4)],
+    "engineering": [f"EN-{i:02d}" for i in range(1, 8)],
+}
+WAVE1_REVIEWED_IDS = frozenset(
+    entry_id for ids in WAVE1_REVIEWED.values() for entry_id in ids
+)
 
 ENTRY_REQUIRED = [
-    "id", "area", "evidence_level", "level_scope", "formulation_doc",
-    "tests", "reproduce", "limitations", "owner", "next_work",
+    "id", "area", "evidence_level", "level_scope", "review_status",
+    "formulation_doc", "tests", "reproduce", "limitations", "owner", "next_work",
 ]
 CONSTANT_REQUIRED = [
     "id", "name", "symbol", "value", "unit", "uncertainty", "source",
@@ -140,6 +163,7 @@ class Checker:
         self.constants_count = 0
         self.entries_count = 0
         self.slices = {}  # stem -> parsed object (present, parsed slices)
+        self.review_counts = {"independent": 0, "provisional": 0}
 
     def error(self, location, message):
         self.errors.append(f"{location}: {message}")
@@ -213,6 +237,37 @@ class Checker:
                     f"{level} entry: limitations must be non-empty and mention "
                     "measurements/review",
                 )
+
+        status = entry.get("review_status")
+        if "review_status" in entry:
+            if not isinstance(status, str) or status not in REVIEW_STATUSES:
+                self.error(
+                    loc,
+                    f"review_status must be one of {sorted(REVIEW_STATUSES)} "
+                    f"(got {status!r})",
+                )
+            else:
+                expected_status = (
+                    "independent"
+                    if isinstance(raw_id, str) and raw_id in WAVE1_REVIEWED_IDS
+                    else "provisional"
+                )
+                if status != expected_status:
+                    if expected_status == "provisional":
+                        self.error(
+                            loc,
+                            "review_status 'independent' is reserved for the 27 "
+                            "Wave-1 reviewed entries (EQ-01..05, PM-01..12, "
+                            "EX-01..03, EN-01..07); this entry has no independent "
+                            "review recorded",
+                        )
+                    else:
+                        self.error(
+                            loc,
+                            "Wave-1 independently reviewed entry must have "
+                            "review_status 'independent'",
+                        )
+                self.review_counts[status] += 1
 
         for key in ("level_scope", "limitations", "next_work"):
             if level in ("E4", "E5") and key == "limitations":
@@ -334,12 +389,17 @@ class Checker:
                     f"slice field {obj.get('slice')!r} does not match "
                     f"file name {stem!r}",
                 )
-            if "revision" in obj and obj.get("revision") != REGISTRY_REVISION:
-                self.warn(
-                    file_rel,
-                    f"slice revision {obj.get('revision')!r} differs from "
-                    f"registry revision {REGISTRY_REVISION!r}",
-                )
+            if "revision" in obj:
+                revision = obj.get("revision")
+                if not isinstance(revision, str) or not revision.strip():
+                    self.error(file_rel, "revision must be a non-empty string")
+                elif revision != AUDIT_REVISION:
+                    self.error(
+                        file_rel,
+                        f"slice revision {revision!r} does not match the current "
+                        f"audit revision {AUDIT_REVISION!r}; every slice must "
+                        "share the same truthful audit label",
+                    )
 
             n_entries = 0
             n_constants = 0
@@ -368,6 +428,14 @@ class Checker:
             self.entries_count += n_entries
             self.constants_count += n_constants
             print(f"{file_rel}: slice={stem} entries={n_entries} constants={n_constants}")
+
+        missing_reviewed = sorted(WAVE1_REVIEWED_IDS - set(self.seen_ids))
+        for entry_id in missing_reviewed:
+            self.error(
+                "docs/evidence",
+                f"Wave-1 independently reviewed entry {entry_id} is missing "
+                "from the slices",
+            )
         return self.slices
 
     def check_matrix(self):
@@ -422,11 +490,22 @@ class Checker:
         """Merged registry JSON exactly as --write-registry would write it."""
         ordered = {name: self.slices[name] for name in sorted(self.slices)}
         registry = {
-            "revision": REGISTRY_REVISION,
+            "revision": self.shared_revision(),
             "generated_by": GENERATED_BY,
             "slices": ordered,
         }
         return json.dumps(registry, indent=2, sort_keys=True) + "\n"
+
+    def shared_revision(self):
+        """Revision carried by all parsed slices (validated to be identical)."""
+        revisions = {
+            obj.get("revision")
+            for obj in self.slices.values()
+            if isinstance(obj, dict) and isinstance(obj.get("revision"), str)
+        }
+        if len(revisions) == 1:
+            return next(iter(revisions))
+        return AUDIT_REVISION
 
     def check_registry(self):
         """Fail unless the merged registry file matches the slices.
@@ -442,11 +521,22 @@ class Checker:
                 "`python3 scripts/check-evidence.py --write-registry`",
             )
             return False
-        if REGISTRY_PATH.read_text(encoding="utf-8") != self.registry_text():
+        actual = REGISTRY_PATH.read_text(encoding="utf-8")
+        if actual != self.registry_text():
+            detail = ""
+            try:
+                revision = json.loads(actual).get("revision")
+                if revision != self.shared_revision():
+                    detail = (
+                        f" (registry revision {revision!r}, slices revision "
+                        f"{self.shared_revision()!r})"
+                    )
+            except (json.JSONDecodeError, AttributeError):
+                pass
             self.error(
                 REGISTRY_REL,
                 "merged registry differs from the slices in "
-                "docs/evidence/; regenerate it with "
+                "docs/evidence/" + detail + "; regenerate it with "
                 "`python3 scripts/check-evidence.py --write-registry`",
             )
             return False
@@ -537,7 +627,10 @@ def main(argv=None):
 
     summary = (
         f"OK: {checker.entries_count} entries, {checker.constants_count} constants "
-        f"across {len(checker.slices)} slices"
+        f"across {len(checker.slices)} slices, revision "
+        f"{checker.shared_revision()}, review_status independent="
+        f"{checker.review_counts['independent']} provisional="
+        f"{checker.review_counts['provisional']}"
     )
     if matrix_areas is not None:
         summary += f", {matrix_areas} matrix areas checked"

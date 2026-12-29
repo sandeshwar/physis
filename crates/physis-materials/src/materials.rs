@@ -14,7 +14,17 @@
 //!                     + temp_coeff2_per_k2 * (T - REFERENCE_TEMP_K)^2)
 //! ```
 //!
-//! and rejects temperatures outside the applicable range. The
+//! and rejects temperatures outside the applicable range. Units are
+//! validated through `physis-core`: property units must be canonical
+//! coherent SI (for example `kg/m^3`, `Pa`, `W/(m*K)` or `-` for
+//! dimensionless). [`MaterialRecord::canonicalize_units`] converts a
+//! record from convertible non-SI spellings (for example `g/cm^3`) into
+//! canonical SI, and [`MaterialLibrary::new`](crate::registry::MaterialLibrary::new)
+//! applies that conversion before validation. [`MaterialRecord::validate`]
+//! also enforces physical admissibility: positive density and specific
+//! heat, non-negative conductivity and viscosity, positive elastic
+//! moduli, a Poisson ratio in `(-1, 0.5)`, positive absolute temperature
+//! bounds and non-negative absolute pressure bounds. The
 //! [`builtin_library`] function returns the shipped dataset: at least
 //! one material per class, each at revision 1, with typical published
 //! handbook values and a source string naming the kind of reference the
@@ -24,6 +34,8 @@
 
 use std::error::Error;
 use std::fmt;
+
+use physis_core::{Unit, parse_unit};
 
 /// Reference temperature at which all property values are nominal, in kelvin.
 pub const REFERENCE_TEMP_K: f64 = 293.15;
@@ -109,7 +121,10 @@ pub struct Property {
     pub name: String,
     /// Nominal value at [`REFERENCE_TEMP_K`], expressed in `unit`.
     pub value: f64,
-    /// Unit string for `value`, for example `kg/m^3` or `Pa`.
+    /// Canonical SI unit string for `value`, for example `kg/m^3`, `Pa` or
+    /// `-` for dimensionless. Units are parsed and validated through
+    /// `physis-core`; [`MaterialRecord::canonicalize_units`] converts
+    /// convertible spellings before validation.
     pub unit: String,
     /// Typical absolute uncertainty or spread, in the same unit as `value`.
     pub uncertainty: f64,
@@ -129,9 +144,10 @@ pub struct Property {
     /// The value at temperature `T` includes the term
     /// `temp_coeff2_per_k2 * (T - REFERENCE_TEMP_K)^2` alongside the
     /// linear term. A coefficient of zero reduces the temperature model
-    /// to the linear one. Every builtin property currently carries a
-    /// quadratic coefficient of zero; the field exists so individual
-    /// records can model curvature without a format change.
+    /// to the linear one. In the builtin library only the density of
+    /// liquid water and the density of dry air carry nonzero coefficients
+    /// (both linear and quadratic), fitted over their complete applicable
+    /// temperature ranges.
     pub temp_coeff2_per_k2: f64,
 }
 
@@ -156,7 +172,12 @@ pub enum MaterialError {
         /// Inclusive upper bound of the applicable range.
         max: f64,
     },
-    /// A material record is internally inconsistent.
+    /// A material record is internally inconsistent or physically
+    /// inadmissible: an unorderable or non-positive temperature range, a
+    /// non-canonical or unparseable unit, or a property value outside its
+    /// physical domain (negative density, specific heat, conductivity,
+    /// viscosity or elastic modulus, or a Poisson ratio outside
+    /// `(-1, 0.5)`).
     ///
     /// The payload describes the problem found by
     /// [`MaterialRecord::validate`].
@@ -275,13 +296,55 @@ impl MaterialRecord {
         )
     }
 
-    /// Check the internal consistency of this record.
+    /// Convert every property unit into its canonical coherent-SI unit.
     ///
-    /// Requirements: a nonempty id (ignoring surrounding whitespace), a
-    /// revision of at least 1, finite and ordered temperature and pressure
-    /// ranges, finite property values, finite and nonnegative property
-    /// uncertainties, and finite linear and quadratic temperature
-    /// coefficients.
+    /// Known property names are converted to fixed canonical units:
+    /// `density` to `kg/m^3`, `specific_heat` to `J/(kg*K)`,
+    /// `thermal_conductivity` to `W/(m*K)`, `viscosity` to `Pa*s`,
+    /// `youngs_modulus`, `bulk_modulus` and `shear_modulus` to `Pa`,
+    /// `thermal_expansion` to `1/K`, and `poisson_ratio` to `-`
+    /// (dimensionless). `value` and `uncertainty` are scaled by the
+    /// conversion factor computed by `physis-core`; relative temperature
+    /// coefficients (`1/K`) are unchanged by a value-unit conversion.
+    /// Unknown property names are accepted only in coherent SI (unit
+    /// scale 1) and dimensionless units are normalised to `-`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MaterialError::InvalidRecord`] naming the first property
+    /// whose unit cannot be parsed, has the wrong physical dimension, or
+    /// (for an unknown property name) is not coherent SI.
+    pub fn canonicalize_units(&mut self) -> Result<(), MaterialError> {
+        let id = self.id.clone();
+        for property in &mut self.properties {
+            canonicalize_property(&id, property)?;
+        }
+        Ok(())
+    }
+
+    /// Check the internal consistency and physical admissibility of this
+    /// record.
+    ///
+    /// Requirements:
+    ///
+    /// - a nonempty id (ignoring surrounding whitespace) and a revision of
+    ///   at least 1;
+    /// - finite, ordered temperature bounds with `min_temp_k > 0` (kelvin
+    ///   is an absolute scale) and finite, ordered pressure bounds with
+    ///   `min_pressure_pa >= 0`;
+    /// - finite, nonempty, uniquely named properties with finite
+    ///   nonnegative uncertainties and finite linear and quadratic
+    ///   temperature coefficients;
+    /// - units that parse through `physis-core` and are canonical SI for
+    ///   known property names (call [`MaterialRecord::canonicalize_units`]
+    ///   first to convert convertible spellings) or coherent SI (scale 1)
+    ///   for unknown names;
+    /// - physically admissible values at the reference temperature, at both
+    ///   ends of the applicable temperature range and at any interior
+    ///   turning point of a quadratic temperature model: density > 0,
+    ///   specific heat > 0, thermal conductivity >= 0, viscosity >= 0,
+    ///   Young's/bulk/shear modulus > 0, and Poisson ratio strictly between
+    ///   -1 and 0.5.
     ///
     /// # Errors
     ///
@@ -308,6 +371,12 @@ impl MaterialRecord {
                 self.min_temp_k, self.max_temp_k
             )));
         }
+        if self.min_temp_k <= 0.0 {
+            return Err(bad(format!(
+                "temperature range lower bound {} K must be positive (absolute temperature)",
+                self.min_temp_k
+            )));
+        }
         if !self.min_pressure_pa.is_finite()
             || !self.max_pressure_pa.is_finite()
             || self.min_pressure_pa > self.max_pressure_pa
@@ -317,31 +386,23 @@ impl MaterialRecord {
                 self.min_pressure_pa, self.max_pressure_pa
             )));
         }
-        for property in &self.properties {
-            if !property.value.is_finite() {
-                return Err(bad(format!(
-                    "property {} has a non-finite value {}",
-                    property.name, property.value
-                )));
+        if self.min_pressure_pa < 0.0 {
+            return Err(bad(format!(
+                "pressure range lower bound {} Pa must be non-negative",
+                self.min_pressure_pa
+            )));
+        }
+        for (index, property) in self.properties.iter().enumerate() {
+            if property.name.trim().is_empty() {
+                return Err(bad(format!("property at index {index} has an empty name")));
             }
-            if !property.uncertainty.is_finite() || property.uncertainty < 0.0 {
-                return Err(bad(format!(
-                    "property {} has an invalid uncertainty {}",
-                    property.name, property.uncertainty
-                )));
+            if self.properties[..index]
+                .iter()
+                .any(|other| other.name == property.name)
+            {
+                return Err(bad(format!("duplicate property name {}", property.name)));
             }
-            if !property.temp_coeff_per_k.is_finite() {
-                return Err(bad(format!(
-                    "property {} has a non-finite temperature coefficient {}",
-                    property.name, property.temp_coeff_per_k
-                )));
-            }
-            if !property.temp_coeff2_per_k2.is_finite() {
-                return Err(bad(format!(
-                    "property {} has a non-finite quadratic temperature coefficient {}",
-                    property.name, property.temp_coeff2_per_k2
-                )));
-            }
+            validate_property(&self.id, property, self.min_temp_k, self.max_temp_k)?;
         }
         Ok(())
     }
@@ -361,14 +422,226 @@ impl MaterialRecord {
     }
 }
 
+fn bad_property(record_id: &str, property: &str, message: impl fmt::Display) -> MaterialError {
+    MaterialError::InvalidRecord(format!(
+        "material {record_id} property {property}: {message}"
+    ))
+}
+
+/// Canonical coherent-SI unit expected for a known scalar property name.
+fn canonical_unit_for(property: &str) -> Option<&'static str> {
+    match property {
+        "density" => Some("kg/m^3"),
+        "specific_heat" => Some("J/(kg*K)"),
+        "thermal_conductivity" => Some("W/(m*K)"),
+        "viscosity" => Some("Pa*s"),
+        "youngs_modulus" | "bulk_modulus" | "shear_modulus" => Some("Pa"),
+        "thermal_expansion" => Some("1/K"),
+        "poisson_ratio" => Some("-"),
+        _ => None,
+    }
+}
+
+/// Parse a property unit expression, treating `-` and `1` as dimensionless.
+fn parse_property_unit(unit: &str) -> Result<Unit, String> {
+    let trimmed = unit.trim();
+    if trimmed.is_empty() {
+        return Err("unit must be nonempty".to_string());
+    }
+    if trimmed == "-" || trimmed == "1" {
+        return Ok(Unit::dimensionless());
+    }
+    parse_unit(trimmed)
+        .map_err(|error| format!("unit '{unit}' is not a valid unit expression: {error}"))
+}
+
+fn canonicalize_property(record_id: &str, property: &mut Property) -> Result<(), MaterialError> {
+    let name = property.name.clone();
+    let unit_text = property.unit.clone();
+    let source = parse_property_unit(&unit_text)
+        .map_err(|message| bad_property(record_id, &name, message))?;
+    if let Some(target_text) = canonical_unit_for(&name) {
+        let target = parse_property_unit(target_text).map_err(|message| {
+            bad_property(
+                record_id,
+                &name,
+                format!("canonical unit '{target_text}' is invalid: {message}"),
+            )
+        })?;
+        if source.dimension() != target.dimension() {
+            return Err(bad_property(
+                record_id,
+                &name,
+                format!(
+                    "unit '{unit_text}' has dimension {} but {name} requires '{target_text}' (dimension {})",
+                    source.dimension(),
+                    target.dimension()
+                ),
+            ));
+        }
+        let factor = source.scale() / target.scale();
+        if factor != 1.0 {
+            property.value *= factor;
+            property.uncertainty *= factor;
+        }
+        property.unit = target_text.to_string();
+    } else {
+        if source.scale() != 1.0 {
+            return Err(bad_property(
+                record_id,
+                &name,
+                format!(
+                    "unit '{unit_text}' has scale {} relative to coherent SI; unknown property '{name}' must be expressed in coherent SI",
+                    source.scale()
+                ),
+            ));
+        }
+        property.unit = if source.is_dimensionless() {
+            "-".to_string()
+        } else {
+            unit_text.trim().to_string()
+        };
+    }
+    Ok(())
+}
+
+fn check_property_value(name: &str, value: f64, location: &str) -> Result<(), String> {
+    let admissible = match name {
+        "density" | "specific_heat" => value > 0.0,
+        "thermal_conductivity" | "viscosity" => value >= 0.0,
+        "youngs_modulus" | "bulk_modulus" | "shear_modulus" => value > 0.0,
+        "poisson_ratio" => value > -1.0 && value < 0.5,
+        _ => return Ok(()),
+    };
+    if admissible {
+        Ok(())
+    } else {
+        let requirement = match name {
+            "thermal_conductivity" | "viscosity" => "must be non-negative",
+            "poisson_ratio" => "must lie strictly between -1 and 0.5",
+            _ => "must be positive",
+        };
+        Err(format!(
+            "{name} value {value} {location} is physically inadmissible ({requirement})"
+        ))
+    }
+}
+
+fn validate_property(
+    record_id: &str,
+    property: &Property,
+    min_temp_k: f64,
+    max_temp_k: f64,
+) -> Result<(), MaterialError> {
+    let bad = |message: String| bad_property(record_id, &property.name, message);
+    if !property.value.is_finite() {
+        return Err(bad(format!("non-finite value {}", property.value)));
+    }
+    if !property.uncertainty.is_finite() || property.uncertainty < 0.0 {
+        return Err(bad(format!("invalid uncertainty {}", property.uncertainty)));
+    }
+    if !property.temp_coeff_per_k.is_finite() {
+        return Err(bad(format!(
+            "non-finite temperature coefficient {}",
+            property.temp_coeff_per_k
+        )));
+    }
+    if !property.temp_coeff2_per_k2.is_finite() {
+        return Err(bad(format!(
+            "non-finite quadratic temperature coefficient {}",
+            property.temp_coeff2_per_k2
+        )));
+    }
+    let unit_text = property.unit.trim();
+    let source = parse_property_unit(unit_text).map_err(|message| bad(message))?;
+    if let Some(target_text) = canonical_unit_for(&property.name) {
+        let target = parse_property_unit(target_text).map_err(|message| {
+            bad(format!(
+                "canonical unit '{target_text}' is invalid: {message}"
+            ))
+        })?;
+        if source.dimension() != target.dimension() {
+            return Err(bad(format!(
+                "unit '{}' has dimension {} but {} requires '{target_text}' (dimension {})",
+                property.unit,
+                source.dimension(),
+                property.name,
+                target.dimension()
+            )));
+        }
+        let dimensionless_canonical = target_text == "-" && (unit_text == "-" || unit_text == "1");
+        if unit_text != target_text && !dimensionless_canonical {
+            return Err(bad(format!(
+                "unit '{}' is not canonical SI for {}; expected '{target_text}' (call canonicalize_units to convert)",
+                property.unit, property.name
+            )));
+        }
+    } else if source.scale() != 1.0 {
+        return Err(bad(format!(
+            "unit '{}' has scale {} relative to coherent SI; unknown property '{}' must be expressed in coherent SI",
+            property.unit,
+            source.scale(),
+            property.name
+        )));
+    }
+    check_property_value(
+        &property.name,
+        property.value,
+        "at the reference temperature",
+    )
+    .map_err(|message| bad(message))?;
+    let evaluate = |temp_k: f64| -> Result<f64, MaterialError> {
+        let dt = temp_k - REFERENCE_TEMP_K;
+        let value = property.value
+            * (1.0 + property.temp_coeff_per_k * dt + property.temp_coeff2_per_k2 * dt * dt);
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(bad(format!(
+                "temperature model is non-finite at {temp_k} K"
+            )))
+        }
+    };
+    for temp_k in [min_temp_k, max_temp_k] {
+        let value = evaluate(temp_k)?;
+        check_property_value(&property.name, value, &format!("at {temp_k} K"))
+            .map_err(|message| bad(message))?;
+    }
+    if property.temp_coeff2_per_k2 != 0.0 {
+        let turning_point =
+            REFERENCE_TEMP_K - property.temp_coeff_per_k / (2.0 * property.temp_coeff2_per_k2);
+        if turning_point.is_finite() && (min_temp_k..=max_temp_k).contains(&turning_point) {
+            let value = evaluate(turning_point)?;
+            check_property_value(
+                &property.name,
+                value,
+                &format!("at turning point {turning_point} K"),
+            )
+            .map_err(|message| bad(message))?;
+        }
+    }
+    Ok(())
+}
+
 fn prop(name: &str, value: f64, unit: &str, uncertainty: f64, temp_coeff_per_k: f64) -> Property {
+    prop_quadratic(name, value, unit, uncertainty, temp_coeff_per_k, 0.0)
+}
+
+fn prop_quadratic(
+    name: &str,
+    value: f64,
+    unit: &str,
+    uncertainty: f64,
+    temp_coeff_per_k: f64,
+    temp_coeff2_per_k2: f64,
+) -> Property {
     Property {
         name: name.to_string(),
         value,
         unit: unit.to_string(),
         uncertainty,
         temp_coeff_per_k,
-        temp_coeff2_per_k2: 0.0,
+        temp_coeff2_per_k2,
     }
 }
 
@@ -384,17 +657,26 @@ fn prop(name: &str, value: f64, unit: &str, uncertainty: f64, temp_coeff_per_k: 
 ///
 /// Temperature coefficients are zero for nearly every property: within
 /// the stated applicable ranges only two effects are modelled, namely
-/// the density of liquid water (`-2.1e-4` per K around the reference
-/// temperature) and the density of dry air (`-1/REFERENCE_TEMP_K` per K,
-/// the constant-pressure ideal-gas approximation). Because
-/// [`MaterialRecord::property_at`] does not take pressure, the air
-/// density coefficient implicitly assumes approximately constant
-/// pressure. Every other property is treated as temperature
-/// independent inside its applicable range, which is a deliberate
-/// simplification of this dataset rather than a physical claim.
-/// Quadratic temperature coefficients (`temp_coeff2_per_k2`) are zero
-/// for every builtin property, so builtin records currently follow the
-/// linear model above.
+/// the density of liquid water and the density of dry air. Both are
+/// quadratic fits (nonzero `temp_coeff_per_k` and `temp_coeff2_per_k2`)
+/// over their complete applicable ranges:
+///
+/// - liquid water density is a minimax relative-error quadratic fit to
+///   tabulated atmospheric-pressure values over 273.15-373.15 K, with a
+///   maximum relative deviation of about 0.084% (under 0.84 kg/m^3)
+///   against the table; the quadratic cannot reproduce the asymmetric
+///   shape of the 4 degrees Celsius maximum exactly, but matches the
+///   tabulated values there and at both range ends within 0.084%;
+/// - dry air density is a minimax relative-error quadratic fit to the
+///   constant-pressure ideal-gas relation `rho = p / (R_d T)` at
+///   101325 Pa over 180-350 K (`R_d = 287.058 J/(kg*K)`), with a maximum
+///   relative deviation of about 1.2% because `1/T` is not quadratic.
+///   Because [`MaterialRecord::property_at`] does not take pressure, the
+///   fit implicitly assumes roughly 101325 Pa.
+///
+/// Every other builtin property is treated as temperature independent
+/// inside its applicable range, which is a deliberate simplification of
+/// this dataset rather than a physical claim.
 ///
 /// Applicable ranges are deliberately conservative statements of where
 /// the typical values remain representative. Pressure ranges for solids
@@ -549,9 +831,16 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             name: "Liquid water".to_string(),
             class: MaterialClass::Liquid,
             revision: 1,
-            source: "Standard fluid tables at atmospheric pressure (IAPWS formulations and Incropera, Fundamentals of Heat and Mass Transfer); density, heat capacity, and conductivity nominal near 20 degrees Celsius".to_string(),
+            source: "Standard fluid tables at atmospheric pressure (IAPWS-95 density values and Incropera, Fundamentals of Heat and Mass Transfer); heat capacity, conductivity, and bulk modulus nominal near 20 degrees Celsius".to_string(),
             properties: vec![
-                prop("density", 998.2, "kg/m^3", 1.0, -2.1e-4),
+                prop_quadratic(
+                    "density",
+                    998.2,
+                    "kg/m^3",
+                    1.0,
+                    -2.012_059_454_862_32e-4,
+                    -3.848_103_503_102_88e-6,
+                ),
                 prop("specific_heat", 4182.0, "J/(kg*K)", 10.0, 0.0),
                 prop("thermal_conductivity", 0.598, "W/(m*K)", 0.01, 0.0),
                 prop("bulk_modulus", 2.2e9, "Pa", 0.1e9, 0.0),
@@ -561,16 +850,23 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             min_pressure_pa: 1000.0,
             max_pressure_pa: 1.0e8,
             constitutive: "incompressible_newtonian".to_string(),
-            notes: "Liquid range stated at about atmospheric pressure; pressurised water stays liquid above 373.15 K but the properties here are not claimed there. Only density carries a temperature coefficient (-2.1e-4 per K); heat capacity, conductivity, and bulk modulus are nominal at the reference temperature. No viscosity is asserted because its strong temperature dependence does not fit the linear model over this range.".to_string(),
+            notes: "Liquid range stated at about atmospheric pressure; pressurised water stays liquid above 373.15 K but the properties here are not claimed there. Density is a minimax relative-error quadratic fit to tabulated liquid-water density over the complete 273.15-373.15 K range: nominal 998.2 kg/m^3 at 20 C, maximum relative deviation about 0.084% (under 0.84 kg/m^3) against table values, including 0 C, 4 C, and 100 C. A quadratic cannot reproduce the asymmetric shape of the 4 C density maximum exactly (its turning point lies near -6.1 C), although the density value near 4 C is matched within 0.05%. Heat capacity, conductivity, and bulk modulus are nominal at the reference temperature. No viscosity is asserted because its strong temperature dependence is not modelled.".to_string(),
         },
         MaterialRecord {
             id: "dry_air".to_string(),
             name: "Dry air".to_string(),
             class: MaterialClass::Gas,
             revision: 1,
-            source: "Standard dry air tables near atmospheric pressure (Incropera air tables; ideal gas relations)".to_string(),
+            source: "Standard dry air tables near atmospheric pressure (Incropera air tables); density fit to the ideal-gas relation rho = p/(R_d*T) at 101325 Pa with R_d = 287.058 J/(kg*K)".to_string(),
             properties: vec![
-                prop("density", 1.204, "kg/m^3", 0.01, -1.0 / REFERENCE_TEMP_K),
+                prop_quadratic(
+                    "density",
+                    1.204,
+                    "kg/m^3",
+                    0.01,
+                    -3.585_024_547_371_81e-3,
+                    1.590_887_512_699_15e-5,
+                ),
                 prop("specific_heat", 1005.0, "J/(kg*K)", 5.0, 0.0),
                 prop("thermal_conductivity", 0.0257, "W/(m*K)", 0.001, 0.0),
                 prop("viscosity", 1.825e-5, "Pa*s", 0.05e-5, 0.0),
@@ -580,7 +876,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             min_pressure_pa: 100.0,
             max_pressure_pa: 1.0e7,
             constitutive: "ideal_gas_newtonian".to_string(),
-            notes: "Density coefficient -1/293.15 per K is the constant-pressure ideal-gas approximation, so property_at for density implicitly assumes roughly constant pressure. Heat capacity, conductivity, and viscosity are nominal at the reference temperature and are not temperature modelled.".to_string(),
+            notes: "Density is a minimax relative-error quadratic fit to the constant-pressure ideal-gas relation rho = p/(R_d*T) at 101325 Pa over 180-350 K with R_d = 287.058 J/(kg*K). The nominal 1.204 kg/m^3 at 293.15 K agrees with the ideal-gas value 1.2041 kg/m^3; over the range the quadratic deviates from the ideal-gas relation by at most about 1.2% (0.023 kg/m^3 at 180 K), because 1/T is not exactly quadratic. Since property_at takes no pressure argument, density implicitly assumes roughly 101325 Pa. Heat capacity, conductivity, and viscosity are nominal at the reference temperature and are not temperature modelled.".to_string(),
         },
         MaterialRecord {
             id: "soda_lime_glass".to_string(),
@@ -961,16 +1257,236 @@ mod tests {
     }
 
     #[test]
-    fn water_density_at_373k_uses_the_linear_temperature_model_exactly() {
+    fn water_density_matches_tabulated_values_over_273_to_373_k() {
         let water = by_id("water_liquid");
         let density = water.property("density").unwrap();
-        // 373 K minus the 293.15 K reference is 79.85 K, not 80 K; the
-        // expected value is recomputed from the record fields with the
-        // same arithmetic as the implementation.
-        let expected =
-            density.value * (1.0 + density.temp_coeff_per_k * (373.0 - REFERENCE_TEMP_K));
-        assert_eq!(water.property_at("density", 373.0).unwrap(), expected);
+        assert_eq!(density.value, 998.2);
         assert!(density.temp_coeff_per_k < 0.0);
+        assert!(density.temp_coeff2_per_k2 < 0.0);
+        // IAPWS-95 liquid-water density (kg/m^3) at 101325 Pa. The old
+        // linear model gave 981.4 at 373.15 K (+2.4% against this table)
+        // and missed the maximum near 4 C entirely.
+        let table = [
+            (273.15, 999.8425),
+            (277.15, 999.9750),
+            (283.15, 999.7026),
+            (293.15, 998.2071),
+            (323.15, 988.0354),
+            (348.15, 974.8400),
+            (373.15, 958.3521),
+        ];
+        let mut max_relative = 0.0_f64;
+        for (temp_k, expected) in table {
+            let got = water.property_at("density", temp_k).unwrap();
+            let relative = (got - expected).abs() / expected;
+            max_relative = max_relative.max(relative);
+            assert!(
+                relative <= 0.0009,
+                "water density at {temp_k} K: got {got}, table {expected}, relative {relative}"
+            );
+        }
+        assert!(max_relative <= 0.0009, "max relative {max_relative}");
+        // Boundary regression checks: the old linear fit was 2.4% high at
+        // 373.15 K; the quadratic fit stays within 1 kg/m^3 at both range
+        // ends and 0.5 kg/m^3 of the 4 C maximum.
+        let at_zero = water.property_at("density", 273.15).unwrap();
+        assert!(
+            (at_zero - 999.8425).abs() < 1.0,
+            "density at 273.15 K: {at_zero}"
+        );
+        let at_four = water.property_at("density", 277.15).unwrap();
+        assert!(
+            (at_four - 999.9750).abs() < 0.5,
+            "density at 277.15 K: {at_four}"
+        );
+        let at_hundred = water.property_at("density", 373.15).unwrap();
+        assert!(
+            (at_hundred - 958.3521).abs() < 1.0,
+            "density at 373.15 K: {at_hundred}"
+        );
+        // Values stay positive across the whole applicable range.
+        for temp_k in [273.15, 277.15, 293.15, 323.15, 373.15] {
+            assert!(water.property_at("density", temp_k).unwrap() > 950.0);
+        }
+    }
+
+    #[test]
+    fn dry_air_density_tracks_ideal_gas_over_180_to_350_k() {
+        let air = by_id("dry_air");
+        let density = air.property("density").unwrap();
+        assert_eq!(density.value, 1.204);
+        assert!(density.temp_coeff_per_k < 0.0);
+        assert!(density.temp_coeff2_per_k2 > 0.0);
+        // Ideal-gas density rho = p/(R_d T) at 101325 Pa with the dry-air
+        // specific gas constant R_d = 287.058 J/(kg*K). The old linear
+        // model gave 1.669 kg/m^3 at 180 K (-14.9% vs 1.961).
+        let pressure = 101_325.0;
+        let r_dry_air = 287.058;
+        let mut max_relative = 0.0_f64;
+        let mut previous = f64::INFINITY;
+        for index in 0..=34 {
+            let temp_k = 180.0 + 5.0 * index as f64;
+            let ideal = pressure / (r_dry_air * temp_k);
+            let got = air.property_at("density", temp_k).unwrap();
+            let relative = (got - ideal).abs() / ideal;
+            max_relative = max_relative.max(relative);
+            assert!(
+                relative <= 0.0125,
+                "air density at {temp_k} K: got {got}, ideal {ideal}, relative {relative}"
+            );
+            assert!(got < previous, "air density not decreasing at {temp_k} K");
+            previous = got;
+        }
+        assert!(max_relative <= 0.0125, "max relative {max_relative}");
+        let at_180 = air.property_at("density", 180.0).unwrap();
+        let ideal_180 = pressure / (r_dry_air * 180.0);
+        assert!(
+            (at_180 - ideal_180).abs() < 0.025,
+            "air density at 180 K: got {at_180}, ideal {ideal_180}"
+        );
+        let at_350 = air.property_at("density", 350.0).unwrap();
+        let ideal_350 = pressure / (r_dry_air * 350.0);
+        assert!(
+            (at_350 - ideal_350).abs() < 0.015,
+            "air density at 350 K: got {at_350}, ideal {ideal_350}"
+        );
+        assert_eq!(air.property_at("density", REFERENCE_TEMP_K).unwrap(), 1.204);
+    }
+
+    #[test]
+    fn canonicalize_units_converts_convertible_units_and_rejects_bad_ones() {
+        let mut record = by_id("structural_steel");
+        let density = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "density")
+            .unwrap();
+        density.value = 7.85;
+        density.unit = "g/cm^3".to_string();
+        density.uncertainty = 0.05;
+        let modulus = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "youngs_modulus")
+            .unwrap();
+        modulus.value = 200.0;
+        modulus.unit = "GPa".to_string();
+        modulus.uncertainty = 5.0;
+        // Validation rejects non-canonical units; canonicalisation converts.
+        match record.validate() {
+            Err(MaterialError::InvalidRecord(message)) => {
+                assert!(message.contains("canonicalize_units"), "{message}");
+            }
+            other => panic!("expected InvalidRecord for non-SI unit, got {other:?}"),
+        }
+        record.canonicalize_units().unwrap();
+        let density = record.property("density").unwrap();
+        assert_eq!(density.unit, "kg/m^3");
+        assert!((density.value - 7850.0).abs() < 1e-9);
+        assert!((density.uncertainty - 50.0).abs() < 1e-9);
+        let modulus = record.property("youngs_modulus").unwrap();
+        assert_eq!(modulus.unit, "Pa");
+        assert!((modulus.value - 200.0e9).abs() < 1e-3);
+        assert!((modulus.uncertainty - 5.0e9).abs() < 1e-3);
+        assert_eq!(record.property("poisson_ratio").unwrap().unit, "-");
+        record.validate().unwrap();
+
+        // Superscript spelling canonicalises without changing the value.
+        let mut superscript = by_id("structural_steel");
+        superscript.properties[0].unit = "kg/m³".to_string();
+        assert!(superscript.validate().is_err());
+        superscript.canonicalize_units().unwrap();
+        assert_eq!(superscript.property("density").unwrap().unit, "kg/m^3");
+        assert_eq!(superscript.property("density").unwrap().value, 7850.0);
+
+        // Unparseable, dimensionally wrong, and unknown non-SI units reject.
+        let mut bad = by_id("structural_steel");
+        bad.properties[0].unit = "kg per m^3".to_string();
+        assert!(matches!(
+            bad.canonicalize_units(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            bad.validate(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+
+        let mut wrong_dimension = by_id("structural_steel");
+        wrong_dimension.properties[0].unit = "Pa".to_string();
+        assert!(matches!(
+            wrong_dimension.canonicalize_units(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            wrong_dimension.validate(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+
+        let mut unknown_non_si = by_id("structural_steel");
+        unknown_non_si.properties.push(Property {
+            name: "permeability".to_string(),
+            value: 1.0,
+            unit: "cm".to_string(),
+            uncertainty: 0.0,
+            temp_coeff_per_k: 0.0,
+            temp_coeff2_per_k2: 0.0,
+        });
+        assert!(matches!(
+            unknown_non_si.canonicalize_units(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+        assert!(matches!(
+            unknown_non_si.validate(),
+            Err(MaterialError::InvalidRecord(_))
+        ));
+
+        // An unknown property in coherent SI is accepted unchanged.
+        let mut unknown_si = by_id("structural_steel");
+        unknown_si.properties.push(Property {
+            name: "permeability".to_string(),
+            value: 1.0e-12,
+            unit: "m^2".to_string(),
+            uncertainty: 1.0e-13,
+            temp_coeff_per_k: 0.0,
+            temp_coeff2_per_k2: 0.0,
+        });
+        unknown_si.canonicalize_units().unwrap();
+        assert_eq!(unknown_si.property("permeability").unwrap().unit, "m^2");
+        unknown_si.validate().unwrap();
+    }
+
+    #[test]
+    fn canonicalizing_density_unit_keeps_relative_temperature_model() {
+        let original = by_id("water_liquid");
+        let mut record = original.clone();
+        let density = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "density")
+            .unwrap();
+        density.value /= 1000.0;
+        density.uncertainty /= 1000.0;
+        density.unit = "g/cm^3".to_string();
+        record.canonicalize_units().unwrap();
+        record.validate().unwrap();
+        let density = record.property("density").unwrap();
+        assert_eq!(density.unit, "kg/m^3");
+        assert!((density.value - 998.2).abs() < 1e-9);
+        assert!((density.uncertainty - 1.0).abs() < 1e-12);
+        let original_density = original.property("density").unwrap();
+        assert_eq!(density.temp_coeff_per_k, original_density.temp_coeff_per_k);
+        assert_eq!(
+            density.temp_coeff2_per_k2,
+            original_density.temp_coeff2_per_k2
+        );
+        for temp_k in [273.15, 293.15, 373.15] {
+            let got = record.property_at("density", temp_k).unwrap();
+            let expected = original.property_at("density", temp_k).unwrap();
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "at {temp_k} K: {got} vs {expected}"
+            );
+        }
     }
 
     #[test]
@@ -1085,31 +1601,158 @@ mod tests {
     #[test]
     fn documented_temperature_coefficients_are_the_modelled_ones() {
         let water = by_id("water_liquid");
-        assert_eq!(water.property("density").unwrap().temp_coeff_per_k, -2.1e-4);
+        let water_density = water.property("density").unwrap();
+        assert_eq!(water_density.temp_coeff_per_k, -2.01205945486232e-4);
+        assert_eq!(water_density.temp_coeff2_per_k2, -3.84810350310288e-6);
         let air = by_id("dry_air");
-        assert_eq!(
-            air.property("density").unwrap().temp_coeff_per_k,
-            -1.0 / REFERENCE_TEMP_K
-        );
-        // Every other builtin property is temperature independent here.
+        let air_density = air.property("density").unwrap();
+        assert_eq!(air_density.temp_coeff_per_k, -3.58502454737181e-3);
+        assert_eq!(air_density.temp_coeff2_per_k2, 1.59088751269915e-5);
+        // Every other builtin property is temperature independent here; the
+        // two density models carry both linear and quadratic coefficients.
         for record in builtin_library() {
             for property in &record.properties {
                 let modelled = (record.id == "water_liquid" || record.id == "dry_air")
                     && property.name == "density";
-                if !modelled {
+                if modelled {
+                    assert_ne!(
+                        property.temp_coeff_per_k, 0.0,
+                        "{} {} density must carry a fitted linear coefficient",
+                        record.id, property.name
+                    );
+                    assert_ne!(
+                        property.temp_coeff2_per_k2, 0.0,
+                        "{} {} density must carry a fitted quadratic coefficient",
+                        record.id, property.name
+                    );
+                } else {
                     assert_eq!(
                         property.temp_coeff_per_k, 0.0,
                         "{} {} carries an unexpected temperature coefficient",
                         record.id, property.name
                     );
+                    assert_eq!(
+                        property.temp_coeff2_per_k2, 0.0,
+                        "{} {} carries an unexpected quadratic temperature coefficient",
+                        record.id, property.name
+                    );
                 }
-                assert_eq!(
-                    property.temp_coeff2_per_k2, 0.0,
-                    "{} {} carries an unexpected quadratic temperature coefficient",
-                    record.id, property.name
-                );
             }
         }
+    }
+
+    fn assert_invalid_with(record: &MaterialRecord, needle: &str) {
+        match record.validate() {
+            Err(MaterialError::InvalidRecord(message)) => {
+                assert!(
+                    message.contains(needle),
+                    "message {message:?} does not contain {needle:?}"
+                );
+            }
+            other => panic!("expected InvalidRecord containing {needle:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_physically_inadmissible_values() {
+        let steel = by_id("structural_steel");
+
+        let mut record = steel.clone();
+        record.properties[0].value = 0.0;
+        assert_invalid_with(&record, "density");
+        let mut record = steel.clone();
+        record.properties[0].value = -1.0;
+        assert_invalid_with(&record, "density");
+
+        let air = by_id("dry_air");
+        let mut record = air.clone();
+        let specific_heat = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "specific_heat")
+            .unwrap();
+        specific_heat.value = 0.0;
+        assert_invalid_with(&record, "specific_heat");
+        let mut record = air.clone();
+        let specific_heat = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "specific_heat")
+            .unwrap();
+        specific_heat.value = -10.0;
+        assert_invalid_with(&record, "specific_heat");
+
+        let mut record = air.clone();
+        let conductivity = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "thermal_conductivity")
+            .unwrap();
+        conductivity.value = -1.0e-3;
+        assert_invalid_with(&record, "thermal_conductivity");
+        // Zero conductivity and zero viscosity are admissible limits.
+        let mut record = air.clone();
+        for property in &mut record.properties {
+            if property.name == "thermal_conductivity" || property.name == "viscosity" {
+                property.value = 0.0;
+            }
+        }
+        record.validate().unwrap();
+
+        let mut record = air.clone();
+        let viscosity = record
+            .properties
+            .iter_mut()
+            .find(|property| property.name == "viscosity")
+            .unwrap();
+        viscosity.value = -1.0e-5;
+        assert_invalid_with(&record, "viscosity");
+
+        let mut record = steel.clone();
+        record.properties[1].value = 0.0; // youngs_modulus
+        assert_invalid_with(&record, "youngs_modulus");
+        let mut record = steel.clone();
+        record.properties[2].value = 0.5; // poisson_ratio
+        assert_invalid_with(&record, "poisson_ratio");
+        let mut record = steel.clone();
+        record.properties[2].value = -1.0; // poisson_ratio
+        assert_invalid_with(&record, "poisson_ratio");
+    }
+
+    #[test]
+    fn validate_rejects_inadmissible_ranges_and_temperature_models() {
+        let steel = by_id("structural_steel");
+
+        let mut record = steel.clone();
+        record.min_temp_k = 0.0;
+        assert_invalid_with(&record, "temperature range lower bound");
+        let mut record = steel.clone();
+        record.min_temp_k = -10.0;
+        assert_invalid_with(&record, "temperature range lower bound");
+
+        let mut record = steel.clone();
+        record.min_pressure_pa = -1.0;
+        assert_invalid_with(&record, "pressure range lower bound");
+
+        let mut record = steel.clone();
+        record.properties.push(record.properties[0].clone());
+        assert_invalid_with(&record, "duplicate property name");
+
+        // Density turns non-positive at the upper temperature bound.
+        let mut record = steel.clone();
+        record.properties[0].temp_coeff_per_k = -1.0e-2;
+        assert_invalid_with(&record, "density");
+
+        // Endpoints stay positive, but an interior quadratic turning point
+        // dips negative: 1 - 0.025*dt + 1e-4*dt^2 < 0 around 418 K while
+        // both 273.15 K and 600 K remain positive.
+        let mut record = steel.clone();
+        record.min_temp_k = 273.15;
+        record.max_temp_k = 600.0;
+        record.properties[0].value = 10.0;
+        record.properties[0].temp_coeff_per_k = -0.025;
+        record.properties[0].temp_coeff2_per_k2 = 1.0e-4;
+        assert_invalid_with(&record, "turning point");
     }
 
     #[test]

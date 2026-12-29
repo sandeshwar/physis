@@ -285,9 +285,9 @@ appear when the body/fluid declarations request them.
 | `centre_of_mass_height` | m | always | Final centre-of-mass height (the y component). |
 | `initial_centre_of_mass_height` | m | always | Initial centre-of-mass height. |
 | `centre_of_mass` | m | always | Final centre of mass `[x, y, z]`. |
-| `centre_of_mass_velocity` | m/s | always | Mass-weighted centre-of-mass velocity `[vx, vy, vz]`. |
-| `max_speed` | m/s | always | Fastest material point. |
-| `total_mechanical_energy` | J | always | Total mechanical energy (kinetic + elastic + gravitational). |
+| `centre_of_mass_velocity` | m/s | always | Mass-weighted centre-of-mass velocity `[vx, vy, vz]`, from the staggered particle velocity at `t − dt/2`. |
+| `max_speed` | m/s | always | Fastest material point (staggered shadow velocity at `t − dt/2`). |
+| `total_mechanical_energy` | J | always | Kinetic + elastic + gravitational energy. For elastic MPM (including its fluid-coupled run) this is the consistent leapfrog shadow energy: kinetic energy at `velocity_time = t − dt/2` plus mid-step elastic and gravitational potential (`K(v^{n+1/2}) + ½(Wⁿ + Wⁿ⁺¹) + ½(V_gⁿ + V_gⁿ⁺¹)`). Resampled elastic runs and plastic/damage/plastic-damage runs report the instantaneous `K + W + V_g` at `t`. |
 | `mass` | kg | always | Exact particle mass at the end of the run. |
 | `mass_drift` | kg | always | Absolute change in particle mass over the run. |
 | `mass_drift_relative` | 1 | always | Relative change in particle mass over the run. |
@@ -299,6 +299,24 @@ appear when the body/fluid declarations request them.
 | `resample` | — | the body declares `max_stretch` | Particle resampling figures; see [resample](#resample). |
 | `grid` | — | always | `{"nx", "ny", "nz", "dx", "dy", "dz"}`; see [grid](#grid). |
 <!-- /json-report-keys -->
+
+The runtime JSON does not serialize the crate-level audit fields. The elastic
+`StepReport` exposes `velocity_time` (the shadow instant `t − dt/2`; `time` is
+the integer report time), `instantaneous_energy` (the raw `K + W + V_g`) beside
+the shadow `total_energy`, and the grip-work split
+`grip_kinetic_work = Σ ½ m (target² − v_nat²) = ΔK` and
+`grip_override_work = Σ ½ m (target − v_nat)²`. `external_work` is their gross
+sum. `grip_override_work` is the work supplied by the velocity constraint
+beyond `ΔK` (a work surplus delivered to the rest of the body), not physical
+dissipation; only internal damage/plastic work is in `dissipated`. The
+dissipative bodies' reports (`DamageReport`, `PlasticReport`,
+`PlasticDamageReport`) and `ViscoelasticReport` also carry `velocity_time`, and
+the damage/plastic/plastic-damage reports carry the two grip-work fields.
+`DamageReport::total_energy` is the instantaneous sum used for the two-sided
+closure `K + W + V_g − initial − external_work + dissipated = 0` (up to the MPM
+transfer error); the plastic reports expose the component energies, and the
+viscoelastic report includes both equilibrium and Maxwell free energy in
+`elastic_energy` plus accumulated viscous `dissipated`.
 
 ## Population
 
@@ -392,7 +410,7 @@ species declarations (for example `"O2_tissue"`).
 | `mean_equivalent_stress` | Pa | Final mean von Mises stress. |
 | `mean_plastic_strain` | 1 | Final mean equivalent plastic strain. |
 | `max_plastic_strain` | 1 | Largest equivalent plastic strain of any material point. |
-| `dissipated` | J | Accumulated plastic dissipation. |
+| `dissipated` | J | Accumulated internal plastic dissipation (grip override work is not included). |
 
 ### Damage
 
@@ -403,9 +421,9 @@ species declarations (for example `"O2_tissue"`).
 | `band_width` | m | Crack-band width `ℓ_c`. |
 | `mean_damage` | 1 | Mean damage over the body. |
 | `broken_fraction` | 1 | Fraction of material points with `d ≥ 1 − 1e-9`. |
-| `dissipated` | J | Accumulated dissipated energy. |
+| `dissipated` | J | Accumulated internal damage dissipation `Σ ∫ ψ₀ ḋ V₀` (grip override work is not included). |
 | `released` | J | Elastic energy released from its peak. |
-| `elastic_energy` | J | Stored elastic energy at the end of the run. |
+| `elastic_energy` | J | Stored elastic energy `Σ (1 − d) ψ₀ V₀` at the end of the run. |
 | `peak_axial_stress` | Pa | Largest mean axial stress seen over the run. |
 | `mean_axial_stress` | Pa | Final mean axial stress. |
 
@@ -424,10 +442,10 @@ species declarations (for example `"O2_tissue"`).
 | `max_plastic_strain` | 1 | Largest equivalent plastic strain of any material point. |
 | `mean_damage` | 1 | Final mean damage over the body. |
 | `broken_fraction` | 1 | Fraction of material points with `d ≥ 1 − 1e-9`. |
-| `dissipated` | J | Accumulated combined dissipation `D_p + D_d`. |
+| `dissipated` | J | Accumulated internal combined dissipation `D_p + D_d` (grip override work is not included). |
 | `plastic_dissipation` | J | Accumulated degraded plastic work `D_p`. |
-| `damage_dissipation` | J | Accumulated energy released by damage `D_d`. |
-| `elastic_energy` | J | Stored elastic energy at the end of the run. |
+| `damage_dissipation` | J | Accumulated internal damage energy release `D_d`. |
+| `elastic_energy` | J | Stored elastic energy `Σ (1 − d) ψ₀(F_e) V₀` at the end of the run. |
 | `peak_axial_stress` | Pa | Largest mean axial stress seen over the run. |
 | `mean_axial_stress` | Pa | Final mean axial stress. |
 

@@ -734,7 +734,15 @@ fn parse_dataset(text: &str) -> Result<Vec<(String, f64, f64)>, String> {
 /// physis validate <file> --dataset <csv> [--observable field]:
 /// runs the equation program once and compares, per CSV row, the
 /// final mean of the row field against the measurement with
-/// physis_validation::experiment::compare.
+/// physis_validation::experiment::compare. Printed report keys are
+/// `n`, `n_with_uncertainty`, `bias`, `rmse`, `tolerance_coverage`,
+/// `chi2` and `chi2_per_observation`. `tolerance_coverage` is the
+/// fraction of observations inside the stated `2 * uncertainty` band (a
+/// descriptive tolerance fraction, not a statistical 1-sigma/2-sigma
+/// coverage probability); `chi2` is the raw sum of squared normalised
+/// residuals and `chi2_per_observation` divides it by the observation
+/// count, so it is not a reduced chi-square (the fitted-parameter count
+/// is not known here).
 pub(crate) fn validate(path: &Path, dataset: &Path, observable: Option<&str>) -> u8 {
     let text = match fs::read_to_string(dataset) {
         Ok(text) => text,
@@ -803,10 +811,12 @@ pub(crate) fn validate(path: &Path, dataset: &Path, observable: Option<&str>) ->
         None => println!("field: per-row fields"),
     }
     println!("n: {}", report.n);
+    println!("n_with_uncertainty: {}", report.n_with_uncertainty);
     println!("bias: {}", report.bias);
     println!("rmse: {}", report.rmse);
-    println!("coverage: {}", report.coverage);
-    println!("chi2_per_dof: {}", report.chi2_per_dof);
+    println!("tolerance_coverage: {}", report.tolerance_coverage);
+    println!("chi2: {}", report.chi2);
+    println!("chi2_per_observation: {}", report.chi2_per_observation);
     0
 }
 

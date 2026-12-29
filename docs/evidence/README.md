@@ -2,8 +2,9 @@
 
 The evidence registry is the machine-readable companion to the
 hand-maintained [capability matrix](../capability-matrix.md), at revision
-`d48b05e`. Wave 1 (Phase 0, scientific foundations) needs every existing
-solver to have a reproducible example, an owner, a mathematical
+`2026-12-29-review` (the 2026-12-29 evidence audit at HEAD `fc22a10` plus
+the working-tree review fixes). Wave 1 (Phase 0, scientific foundations)
+needs every existing solver to have a reproducible example, an owner, a mathematical
 formulation, limitations, linked tests and an assessed evidence level —
 see [Phase 0](../scientific-roadmap.md#phase-0--scientific-foundations-and-engineering-reliability)
 in the roadmap. This directory is that record, split into one slice JSON
@@ -13,7 +14,7 @@ registry generated from the slices.
 The registry records *where the evidence is and what level was assessed*.
 It does not by itself prove accuracy (see [Honest limits](#honest-limits)).
 
-Wave-1 integration status: the slices were independently reviewed
+Wave-1 integration status: the Wave-1 entries were independently reviewed
 ([equations](../reviews/wave1-equations.md),
 [physical](../reviews/wave1-physical.md),
 [execution/engineering/CI](../reviews/wave1-execution-engineering.md))
@@ -26,6 +27,16 @@ registry in memory and fails if `docs/evidence-registry.json` is
 missing or stale. There is no CI workflow in the tree (a draft was
 removed before push — the push token lacked the `workflow` scope), so
 run the freshness check locally; do not claim CI gating.
+
+**Review status (2026-12-29).** Every entry now carries `review_status`.
+Exactly 27 entries are `independent`: the Wave-1 reviewed set
+EQ-01…EQ-05, PM-01…PM-12, EX-01…EX-03 and EN-01…EN-07. The other 64
+entries are `provisional`: owner-assessed from their linked tests but
+not independently reviewed. The eight constants are a separately
+owner-audited slice and are not counted in the 91 entries or the
+review-status totals. All slices must share the current audit revision
+(`2026-12-29-review`); the checker errors on a mismatch and the merged
+registry takes its revision from the slices.
 
 ## File layout
 
@@ -43,7 +54,8 @@ run the freshness check locally; do not claim CI gating.
 ## Schema
 
 Every slice file is a JSON object with `slice` (must equal the file name)
-and `revision` (currently `d48b05e`), plus `entries` (or `constants`).
+and `revision` (currently `2026-12-29-review`, shared by all slices), plus
+`entries` (or `constants`).
 
 ### Entries (`equations`, `physical`, `execution`, `engineering`)
 
@@ -53,6 +65,7 @@ and `revision` (currently `d48b05e`), plus `entries` (or `constants`).
 | `area` | Area label, aligned with the `Area` column of the same-named row in the [capability matrix](../capability-matrix.md) (see `--check-matrix`). |
 | `evidence_level` | One of `E0`, `E1`, `E2`, `E3`, `E4`, `E5`, `Unassessed`. Definitions: [scientific validation guide](../scientific-validation.md#evidence-levels). |
 | `level_scope` | What the level actually covers: named check, geometry, regime and quantity — not a whole domain. |
+| `review_status` | `independent` or `provisional`. Only the 27 Wave-1 reviewed entries (table above / reviews) may be `independent`; every other entry is `provisional` (owner-assessed, not independently reviewed). The checker errors on any other value or on promoting an unreviewed entry. |
 | `formulation_doc` | Path (repository-root relative) to the formulation doc; must exist. |
 | `tests` | List of paths (repository-root relative) to tests/examples; each must exist. |
 | `reproduce` | Non-empty command/instructions that reproduce the linked check. |
@@ -77,7 +90,7 @@ and `revision` (currently `d48b05e`), plus `entries` (or `constants`).
 
 `docs/evidence-registry.json` is written by
 `scripts/check-evidence.py --write-registry` as
-`{"revision": "d48b05e", "generated_by": "scripts/check-evidence.py --write-registry", "slices": {<slice name>: <slice object>, ...}}`
+`{"revision": "2026-12-29-review", "generated_by": "scripts/check-evidence.py --write-registry", "slices": {<slice name>: <slice object>, ...}}`
 with sorted keys and 2-space indent, so regeneration is deterministic.
 
 ## How to add an entry
@@ -91,6 +104,10 @@ with sorted keys and 2-space indent, so regeneration is deterministic.
    `--check-matrix`; otherwise matrix areas must match exactly or by
    substring). Point `formulation_doc` and every `tests` path at files
    that exist, and write a concrete non-empty `reproduce` command.
+   Set `review_status` to `provisional` unless the entry was covered by a
+   recorded independent review; an `independent` entry requires updating
+   the Wave-1 reviewed table in `scripts/check-evidence.py` (which pins
+   the set to the 27 reviewed IDs) and is rejected otherwise.
 4. For a constant, set `code_locations` to `path` or `path:line` entries
    whose path part exists.
 5. Update the registry and check it (next section). Edit only your slice
@@ -108,9 +125,12 @@ python3 scripts/check-evidence.py --check --check-matrix --check-registry
 
 Modes: with no flags (or `--check`) the script validates the slices
 present in `docs/evidence/*.json` — JSON parses, required keys, unique
-prefixed IDs, allowed evidence levels, existing `formulation_doc` /
-`tests` / `code_locations` paths, non-empty `reproduce` — prints per-slice
-counts, and exits 1 with `file:id` messages on any error.
+prefixed IDs, allowed evidence levels, valid `review_status` matching the
+Wave-1 reviewed set, a shared revision equal to the current audit label
+(`2026-12-29-review`), existing `formulation_doc` / `tests` /
+`code_locations` paths, non-empty `reproduce` — prints per-slice counts and
+the independent/provisional totals, and exits 1 with `file:id` messages on
+any error.
 `--write-registry` additionally merges the slices into
 `docs/evidence-registry.json` (only if validation passes).
 `--check-matrix` additionally verifies, in both directions, that every
@@ -118,7 +138,8 @@ counts, and exits 1 with `file:id` messages on any error.
 matches (normalized whitespace/markdown/case, substring match) and vice
 versa. `--check-registry` additionally regenerates the merged registry in
 memory and fails if `docs/evidence-registry.json` is missing or differs
-from it, so a slice edit cannot land without regenerating the merged file.
+from it (including a revision mismatch), so a slice edit cannot land
+without regenerating the merged file.
 Run everything from the repository root.
 
 Missing slices: the five expected files above are required. If one has not
@@ -145,11 +166,14 @@ validate the vocabulary, so keep role names consistent within a slice.
 
 ## Honest limits
 
-- **Owner-assessed levels, Wave-1 independently reviewed.** Levels were
-  assessed by the owning workstream from the linked tests and then
-  independently reviewed in Wave 1 (see [reviews](../reviews/)); the
-  review corrected overstated scopes (EQ-04, EQ-05) without claiming
-  any E4/E5. An unreviewed claim should be `Unassessed`.
+- **27 independent, 64 provisional entries.** Levels were assessed by the
+  owning workstream from the linked tests. The 27 Wave-1 entries were then
+  independently reviewed (see [reviews](../reviews/)) and corrected where
+  overstated (EQ-04, EQ-05) without claiming any E4/E5. The remaining 64
+  entries carry `review_status: provisional`: their E-level is an
+  owner self-assessment for the named scope, not an independent review
+  result, and should be treated as unconfirmed. The eight constants are
+  owner-audited, not independently reviewed.
 - **No CI workflow in the tree.** The `--check-registry` freshness gate
   and the other engineering gates run locally
   (`scripts/check-evidence.py`, `scripts/fresh-build.sh`). A drafted

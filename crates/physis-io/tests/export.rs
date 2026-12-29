@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use physis_discir::{Grid2D, Grid3D, Location, Location3D, Scalar2D, Scalar3D, Vector3D};
 use physis_io::{
-    HeatmapOptions, Pvd, SeriesWriter, VtiFrame, VtiImage, read_vti, render_heatmap, write_png,
+    FigureOptions, HeatmapOptions, INFERNO, Pvd, Sampling, SeriesWriter, VtiFrame, VtiImage,
+    ramp_color, read_vti, render_heatmap, render_heatmap_figure, write_png,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -158,4 +159,93 @@ fn measures_a_64_cubed_velocity_frame() {
     assert_eq!(back.fields[1].name, "velocity_magnitude");
     assert_eq!(back.fields[0].values[3], 1.0 / 64.0);
     assert_eq!(back.fields[0].values[4], -0.5);
+}
+
+#[test]
+fn inferno_ramp_has_256_monotone_entries_and_figure_keeps_physical_aspect() {
+    // Public API contract: canonical inferno endpoints and rising luminance.
+    assert_eq!(INFERNO.len(), 256);
+    assert_eq!(INFERNO[0], [0, 0, 4]);
+    assert_eq!(INFERNO[255], [252, 255, 164]);
+    assert_eq!(ramp_color(0.0), [0, 0, 4, 255]);
+    assert_eq!(ramp_color(1.0), [252, 255, 164, 255]);
+    let linear = |byte: u8| {
+        let s = f64::from(byte) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut previous = -1.0;
+    for (index, rgb) in INFERNO.iter().enumerate() {
+        let luminance = 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+        assert!(
+            luminance > previous,
+            "inferno entry {index} is not brighter"
+        );
+        previous = luminance;
+    }
+    assert!(previous > 0.9);
+
+    // 0, 10, 10, 0 downsampled to 2 pixels: the default area-averages to 5
+    // (ramp midpoint), while explicit nearest picks cell centres 10 and 0.
+    let grid = Grid2D::new(0.0, 0.0, 4.0, 1.0, 4, 1).unwrap();
+    let mut ramp = Scalar2D::cell(grid);
+    for (i, value) in [0.0, 10.0, 10.0, 0.0].into_iter().enumerate() {
+        ramp.set_value(i, 0, value);
+    }
+    let area = render_heatmap(&ramp, &HeatmapOptions::new(2, 1)).unwrap();
+    assert_eq!(area.pixel(0, 0), ramp_color(0.5));
+    assert_eq!(area.pixel(1, 0), ramp_color(0.5));
+    let nearest = render_heatmap(
+        &ramp,
+        &HeatmapOptions::new(2, 1).with_sampling(Sampling::Nearest),
+    )
+    .unwrap();
+    assert_eq!(nearest.pixel(0, 0), ramp_color(1.0));
+    assert_eq!(nearest.pixel(1, 0), ramp_color(0.0));
+
+    // A 2:1 physical domain sampled by 32x16 cells keeps its aspect in the
+    // annotated figure and carries a separate colourbar run.
+    let grid = Grid2D::new(0.0, 0.0, 2.0, 1.0, 32, 16).unwrap();
+    let field = Scalar2D::from_fn(grid, Location::Cell, |x, y| x + y);
+    let figure = render_heatmap_figure(
+        &field,
+        &FigureOptions::new("temperature").with_size(400, 200),
+    )
+    .unwrap();
+    assert_eq!((figure.width(), figure.height()), (400, 200));
+    let is_lut =
+        |pixel: [u8; 4]| pixel[3] == 255 && INFERNO.contains(&[pixel[0], pixel[1], pixel[2]]);
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for x in 0..figure.width() {
+        let has_colour = (0..figure.height()).any(|y| is_lut(figure.pixel(x, y)));
+        if !has_colour {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == x => *end = x,
+            _ => runs.push((x, x)),
+        }
+    }
+    let wide: Vec<(u32, u32)> = runs.iter().copied().filter(|(a, b)| b - a > 20).collect();
+    assert_eq!(wide.len(), 1, "expected one plot run, got {runs:?}");
+    let (x0, x1) = wide[0];
+    let mut plot_rows = (u32::MAX, 0u32);
+    for y in 0..figure.height() {
+        if (x0..=x1).any(|x| is_lut(figure.pixel(x, y))) {
+            plot_rows = (plot_rows.0.min(y), plot_rows.1.max(y));
+        }
+    }
+    let aspect = (x1 - x0 + 1) as f64 / (plot_rows.1 - plot_rows.0 + 1) as f64;
+    assert!((aspect - 2.0).abs() < 0.08, "plot aspect {aspect}");
+    let legend_pixels = (0..figure.height())
+        .flat_map(|y| (0..figure.width()).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let pixel = figure.pixel(*x, *y);
+            pixel[3] == 255 && !is_lut(pixel)
+        })
+        .count();
+    assert!(legend_pixels > 50, "legend pixels: {legend_pixels}");
 }

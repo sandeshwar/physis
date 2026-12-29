@@ -24,10 +24,22 @@ hr{border:0;border-top:1px solid var(--edge);margin:15px 0}footer{margin-top:18p
 #rods .row{justify-content:space-between;margin:6px 0;padding:5px 8px;background:#152841;border-radius:6px}
 #rods button{padding:2px 8px}#rods input{width:66px}
 #probe-readout{margin:9px 0;padding:9px 10px;background:#0b1929;border-radius:7px;overflow-wrap:anywhere}
-#field-label,#field-v-label{display:block;margin-top:6px}#field-file,#field-v-file{width:100%;margin-top:3px}
+#field-label,#field-v-label,#field-meta-label{display:block;margin-top:6px}#field-file,#field-v-file,#field-meta-file{width:100%;margin-top:3px}
 #field-status{margin:9px 0;padding:9px 10px;background:#0b1929;border-radius:7px;overflow-wrap:anywhere}
-.field-wrap{position:relative;margin-top:9px}#field-img{width:100%;border-radius:9px;background:#0b1929}#field-img[hidden]{display:none}
+.field-wrap{display:flex;flex-direction:column;gap:8px;margin-top:9px}
+.field-plot{width:100%;min-width:0;padding:0 0 24px 44px}.field-plot[hidden]{display:none}
+.field-canvas{position:relative}
+#field-img{display:block;width:100%;height:auto;border-radius:4px;background:#0b1929}#field-img[hidden]{display:none}
+#field-axes{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}#field-axes[hidden]{display:none}
+#field-axes text{fill:#c7d8ea}#field-axes line{stroke:#8ea6bf;stroke-width:1}
 #field-lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}#field-lines[hidden]{display:none}
+.field-legend{width:100%;display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--sub)}.field-legend[hidden]{display:none}
+.field-legend-title{color:#eaf3ff;font-weight:600;font-size:12px;line-height:1.25;overflow-wrap:anywhere}
+.field-colorbar-row{height:72px;display:flex;gap:6px;align-items:stretch;margin-top:2px}
+#field-colorbar{width:18px;height:72px;border-radius:3px;border:1px solid var(--edge)}
+.field-colorbar-ticks{display:flex;flex-direction:column;justify-content:space-between;font:11px/1 monospace;color:#c7d8ea;white-space:nowrap}
+.field-range-note{font-size:11px;color:var(--sub);line-height:1.3}
+.toy{font-size:12px;color:var(--sub);margin:4px 0 0}
 #toolbar{justify-content:space-between;margin-bottom:11px}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .metrics div{background:#0b1929;border-radius:7px;padding:10px;color:var(--sub);font-size:12px}
 output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-top:8px}
@@ -47,6 +59,7 @@ output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-to
 <div class="row"><label><input type="checkbox" id="paths" checked> Trails</label><label><input type="checkbox" id="vectors"> Velocity</label>
 <label><input type="checkbox" id="labels" checked> Labels</label><label><input type="checkbox" id="streamlines"> Streamlines</label>
 <label><input type="checkbox" id="probe"> Probe</label></div></div>
+<p class="toy" id="streamline-note">Scene streamlines are an illustrative IDW blend of body velocities, not fluid data from the solver. Field streamlines (below) advect your loaded u/v fields.</p>
 <canvas width="1120" height="640" id="view" aria-label="Orbiting 3D view of the experiment"></canvas>
 <p class="row"><button id="play">Play</button><button id="prev" aria-label="Previous frame">‹</button><button id="next" aria-label="Next frame">›</button>
 <input id="seek" aria-label="Timeline" type="range" min="0" max="180" step="1" value="0"><span id="clock"></span>
@@ -83,30 +96,39 @@ output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-to
 <div class="muted">The floor is at 0 m. Bounce sets how much normal impact speed is retained.</div>
 </section>
 <hr>
-<section>
+<section id="field-viewer">
 <h2>Field viewer</h2>
 <div class="muted">Density / velocity <code>.npy</code> files written by physis-io. Field viewing needs the local <code>studio.py</code> server: offline <code>file://</code> mode cannot parse <code>.npy</code> here (no JS parser by design), so open this page via <code>python3 examples/simulation/studio.py</code>.</div>
 <label id="field-label">Field / density / u (.npy)<input id="field-file" type="file" accept=".npy"></label>
 <label id="field-v-label">v component (.npy)<input id="field-v-file" type="file" accept=".npy"></label>
+<label id="field-meta-label">Sidecar metadata (.json, optional)<input id="field-meta-file" type="file" accept=".json,application/json"></label>
 <div class="row"><label><input type="checkbox" id="field-streamlines"> Streamlines from field</label></div>
+<div class="trio"><label>Slice z<input id="field-z" type="number" value="0" min="0" step="1" disabled></label><label>Colour range<select id="field-range"><option value="slice">Shown slice</option><option value="field">Whole field</option></select></label><label>Render width<input id="field-width" type="number" value="640" min="16" max="2048" step="1"></label></div>
 <div class="trio"><label>Azimuth (deg)<input id="field-az" type="number" value="45" step="any"></label><label>Elevation (deg)<input id="field-el" type="number" value="30" min="-90" max="90" step="any"></label><button id="field-raymarch">Raymarch</button></div>
-<div class="field-wrap"><img id="field-img" alt="Rendered field slice or raymarched density" hidden><canvas id="field-lines" width="6" height="5" hidden></canvas></div>
-<div id="field-status" role="status">Load a .npy field to render its first slice.</div>
-<div class="muted">Shapes are (nx, ny) / (nx, ny, nz) with x fastest (physis-io order); a 3D field shows its first z slice. Field streamlines use index coordinates over [0,nx] x [0,ny] (velocities at cell centres); the overlay scales them onto the image with y flipped so larger j is up.</div>
+<div class="field-wrap"><div class="field-plot" id="field-plot" hidden><div class="field-canvas"><img id="field-img" alt="Rendered field slice or raymarched density" hidden><canvas id="field-lines" width="6" height="5" hidden></canvas><svg id="field-axes" aria-hidden="true" preserveAspectRatio="none"></svg></div></div>
+<div class="field-legend" id="field-legend" hidden><div class="field-legend-title"><span id="field-colorbar-label">value</span> <span id="field-colorbar-unit"></span></div><div class="field-colorbar-row"><canvas id="field-colorbar" width="24" height="256"></canvas><div class="field-colorbar-ticks" id="field-colorbar-ticks"></div></div><div class="field-range-note" id="field-range-note"></div></div></div>
+<div id="field-status" role="status">Load a .npy field to render its slice with axes and a colourbar.</div>
+<div class="muted">Shapes are (nx,) / (nx, ny) / (nx, ny, nz) with x fastest (physis-io order). A 3D field lets you pick the z slice; range maps either the shown slice or the whole field, and non-finite cells are transparent. The image is rendered at a fixed width (640 px by default, height from the physical aspect) with the inferno LUT — the same 256-entry table as the CLI. Axes and colourbar ticks come from the response. Add a sidecar JSON (<code>{"field","unit","axis_unit","origin","extent"|"spacing","shape"}</code>) to label physical extents and units; without one, axes are cell indices and the extent is the cell count. Field streamlines use index coordinates over [0,nx] x [0,ny] (velocities at cell centres), y flipped, and follow the selected z slice.</div>
 </section>
 </aside>
 </main>
 <footer>Run locally with <code>python3 examples/simulation/studio.py</code> after building Physis. For offline use, save your scene, run <code>physis run scene.phys --csv motion.csv</code> and load the CSV here.</footer>
-<script type="application/json" id="initial">{"duration":1,"bounce":0.25,"gravity":9.81,"friction":0,"bodies":[{"kind":"sphere","data":[-0.8,0,2.2,0.12,0,0,0,0]},{"kind":"sphere","data":[0.8,0,2.2,0.12,0,0,0,0]},{"kind":"sphere","data":[0,0,1.6,0.18,1,0,0,0]},{"kind":"sphere","data":[0,0,3,0.18,2,0,0,-3]}],"links":[[0,2,1.2],[1,2,1.2]]}</script>
+<script type="application/json" id="initial">{"duration":1,"bounce":0.25,"gravity":9.80665,"friction":0,"bodies":[{"kind":"sphere","data":[-0.8,0,2.2,0.12,0,0,0,0]},{"kind":"sphere","data":[0.8,0,2.2,0.12,0,0,0,0]},{"kind":"sphere","data":[0,0,1.6,0.18,1,0,0,0]},{"kind":"sphere","data":[0,0,3,0.18,2,0,0,-3]}],"links":[[0,2,1.2],[1,2,1.2]]}</script>
 <script>
 "use strict";
 const $=id=>document.getElementById(id),view=$('view'),g=view.getContext('2d');
 const palette=['#6af1d1','#93beff','#ffb56a','#e197fc','#fb8392'];
 const builtIn=/*SAMPLES*/null,initialStats=/*STATS*/null;
+// Shared constants: the server replaces the LUT with studio.INFERNO and the
+// frame rate with studio.VIDEO_FPS; both fall back to valid JS when inlined raw.
+const LUT=/*LUT*/null;
+const videoFps=/*VIDEO_FPS*/12;
+const VIEW_W=1120,VIEW_H=640,GRAPH_W=1120,GRAPH_H=108;
+const VIEW_SCALE=Math.min(3,Math.max(2,window.devicePixelRatio||1));
 let scene,selected,frames=[],index=0,playing=false,epoch=0,stamp=0,yaw=-.42,pitch=.44,zoom=1;
 let stats=null,pick=[],center=[0,0,1.5],speeds=[],speedMax=1;
 let streamLines=[],streamToken=0,highlightedId=null;
-let fieldB64='',fieldVB64='',fieldShape=null;
+let fieldB64='',fieldVB64='',fieldShape=null,fieldMeta=null,fieldInfo=null,fieldName='',fieldToken=0;
 const offline=/*OFFLINE*/false || location.protocol==='file:';
 const bodies=()=>scene.bodies;
 const ordered=()=>[...bodies()].sort((a,b)=>Number(a.kind==='box')-Number(b.kind==='box'));
@@ -187,7 +209,8 @@ function telemetry(){
   const canvas=$('graph');canvas.hidden=!frames.length;
   if(!frames.length)return;
   const ctx=canvas.getContext('2d'),color=palette[selected%palette.length];
-  ctx.clearRect(0,0,1120,108);
+  ctx.setTransform(VIEW_SCALE,0,0,VIEW_SCALE,0,0);
+  ctx.clearRect(0,0,GRAPH_W,GRAPH_H);
   ctx.fillStyle=color;ctx.font='500 '+(view.clientWidth<550?27:18)+'px system-ui';
   ctx.fillText('#'+(selected+1)+'  Speed · peak '+speedMax.toFixed(2)+' m/s',12,24);
   ctx.beginPath();ctx.moveTo(12,100);ctx.lineTo(1108,100);ctx.lineWidth=1;ctx.strokeStyle='#31506c';ctx.stroke();
@@ -197,11 +220,30 @@ function telemetry(){
   ctx.beginPath();ctx.moveTo(x,30);ctx.lineTo(x,104);ctx.strokeStyle='#ffffff8a';ctx.lineWidth=2;ctx.stroke();
   ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,100-66*v/(speedMax||1),5,0,Math.PI*2);ctx.fill();
 }
+// Fit the orthographic camera to the full body boxes (a cube reaches
+// sqrt(3)*half-size along its diagonal), not just centre positions or the
+// radius. The projection maps world units to 190*zoom logical pixels around
+// (560, 320); a bounding sphere inside 88% of the half-height stays on screen
+// for every orbit orientation. Exposed separately so the tests can check it.
+function fitView(positions,kinds,sizes){
+  const half=sizes.map((size,index)=>size*(kinds[index]==='box'?Math.sqrt(3):1));
+  const low=[0,1,2].map(k=>Math.min(...positions.map((p,index)=>p[k]-half[index])));
+  const high=[0,1,2].map(k=>Math.max(...positions.map((p,index)=>p[k]+half[index])));
+  const fittedCenter=[0,1,2].map(k=>0.5*(low[k]+high[k]));
+  const extent=Math.max(.001,...positions.map((p,index)=>Math.hypot(...fittedCenter.map((x,k)=>p[k]-x))+half[index]));
+  const fittedZoom=Math.max(.02,Math.min(3,0.88*Math.min(VIEW_W/2,VIEW_H/2)/(190*extent)));
+  return {center:fittedCenter,zoom:fittedZoom};
+}
 function fit(){
-  const positions=ordered().map((o,id)=>frames.length?frames[index][id]:o.data);
-  center=[0,1,2].map(k=>0.5*(Math.min(...positions.map(p=>p[k]))+Math.max(...positions.map(p=>p[k]))));
-  const extent=Math.max(...ordered().map((o,id)=>Math.hypot(...center.map((x,k)=>positions[id][k]-x))+o.data[3]));
-  zoom=Math.max(.02,Math.min(3,1.35/extent));draw();
+  const order=ordered();
+  const positions=order.map((o,id)=>frames.length?frames[index][id]:o.data);
+  const fitted=fitView(positions,order.map(o=>o.kind),order.map(o=>o.data[3]));
+  center=fitted.center;zoom=fitted.zoom;draw();
+}
+function sizeCanvases(){
+  view.width=VIEW_W*VIEW_SCALE;view.height=VIEW_H*VIEW_SCALE;g.setTransform(VIEW_SCALE,0,0,VIEW_SCALE,0,0);
+  const graph=$('graph');graph.width=GRAPH_W*VIEW_SCALE;graph.height=GRAPH_H*VIEW_SCALE;
+  graph.getContext('2d').setTransform(VIEW_SCALE,0,0,VIEW_SCALE,0,0);
 }
 function draw(){
   const c=Math.cos(yaw),s=Math.sin(yaw),a=Math.cos(pitch),b=Math.sin(pitch),k=190*zoom;
@@ -313,11 +355,11 @@ function readCSV(csv,report=null){
 function reset(){
   const examples={
     bridge:JSON.parse($('initial').textContent),
-    balls:{duration:2,bounce:.8,gravity:9.81,friction:.3,links:[],bodies:[
+    balls:{duration:2,bounce:.8,gravity:9.80665,friction:.3,links:[],bodies:[
       {kind:'sphere',data:[-1.2,0,1.55,.24,1,2.4,0,.2]},
       {kind:'sphere',data:[1.2,0,1.55,.24,1,-2.4,0,.2]},
       {kind:'box',data:[0,0,.18,.18,0,0,0,0]}]},
-    pendulum:{duration:4,bounce:0,gravity:9.81,friction:.3,links:[[0,1,0]],bodies:[
+    pendulum:{duration:4,bounce:0,gravity:9.80665,friction:.3,links:[[0,1,0]],bodies:[
       {kind:'box',data:[0,0,2.55,.12,0,0,0,0]},
       {kind:'sphere',data:[1.15,0,1.55,.22,1,0,0,0]}]}
   };
@@ -358,24 +400,33 @@ $('video').onclick=async()=>{
   if(offline)return mark('Export video needs the local studio.py server and ffmpeg.');
   if(!frames.length)return mark('Simulate first, then export the replay as video.');
   const btn=$('video'),original=index,count=frames.length,out=[];
-  btn.disabled=true;stop();mark('Capturing '+count+' frames for video…');
+  btn.disabled=true;stop();mark('Capturing '+count+' frames at 2× for video…');
+  const off=document.createElement('canvas');off.width=VIEW_W;off.height=VIEW_H;
+  const offCtx=off.getContext('2d');
   try{
+    // Supersample: render each frame at 2x the 1120x640 delivery size and
+    // downscale before PNG encoding, so the video is antialiased and the
+    // uploaded payload stays small. FFmpeg then downscales nothing further.
+    const capture=2;
+    view.width=VIEW_W*capture;view.height=VIEW_H*capture;g.setTransform(capture,0,0,capture,0,0);
     for(let f=0;f<count;f++){
       index=f;draw();
-      const blob=await new Promise(resolve=>view.toBlob(resolve,'image/png'));
+      offCtx.setTransform(1,0,0,1,0,0);offCtx.clearRect(0,0,VIEW_W,VIEW_H);
+      offCtx.imageSmoothingEnabled=true;offCtx.imageSmoothingQuality='high';offCtx.drawImage(view,0,0,VIEW_W,VIEW_H);
+      const blob=await new Promise(resolve=>off.toBlob(resolve,'image/png'));
       if(!blob)throw Error('Canvas capture failed');
       out.push(await new Promise((resolve,reject)=>{
         const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
       }));
     }
-    index=original;draw();mark('Encoding video with ffmpeg…');
-    const r=await fetch('/edit/export-video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fps:12,frames:out})});
+    index=original;sizeCanvases();draw();mark('Encoding video with ffmpeg…');
+    const r=await fetch('/edit/export-video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fps:videoFps,frames:out})});
     if(!r.ok)throw Error(await r.text()||'Video export failed');
     const blob=await r.blob(),a=document.createElement('a');
     a.href=URL.createObjectURL(blob);a.download='studio.mp4';a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),1000);
     mark('Saved studio.mp4 ('+count+' frames).');
-  }catch(e){index=original;draw();mark(e.message)}finally{btn.disabled=offline}
+  }catch(e){index=original;sizeCanvases();draw();mark(e.message)}finally{btn.disabled=offline}
 };
 $('csv').onchange=async e=>{
   const ticket=epoch;
@@ -451,12 +502,15 @@ function probeAt(x,y){
   for(const o of pick){const d=Math.hypot(x-o.x,y-o.y);if(d<bestDist){bestDist=d;best=o}}
   const readout=$('probe-readout');
   if(!best){readout.textContent='Probe · no body near the click.';return}
-  const b=bodies()[best.i],w=worldAtHeight(x,y,b.data[2],b.data[1]-center[1]);
-  const dist=Math.hypot(w[0]-b.data[0],w[1]-b.data[1]);
+  const b=bodies()[best.i],state=frames.length?frames[index][ordered().indexOf(b)]:null;
+  // Probe the state shown at the current frame, not the initial scene body.
+  const pos=state?state.slice(0,3):b.data.slice(0,3),vel=state?state.slice(3,6):b.data.slice(5);
+  const w=worldAtHeight(x,y,pos[2],pos[1]-center[1]);
+  const dist=Math.hypot(w[0]-pos[0],w[1]-pos[1]);
   if(dist>1){readout.textContent='Probe · no body within 1.0 m of the click (nearest body #'+(best.i+1)+' is '+dist.toFixed(2)+' m away).';return}
-  const pos=b.data.slice(0,3).map(v=>v.toFixed(2)+' m').join(', ');
-  const vel=b.data.slice(5).map(v=>v.toFixed(2)+' m/s').join(', ');
-  readout.textContent='Probe · body #'+(best.i+1)+' · id '+b.id+' · '+b.kind+' · position ('+pos+') · velocity ('+vel+') · '+(b.kind==='box'?'half-size':'radius')+' '+b.data[3].toFixed(2)+' m · mass '+b.data[4].toFixed(2)+' kg'+(b.data[4]===0?' (fixed)':'')+' · distance from click '+dist.toFixed(2)+' m';
+  const position=pos.map(v=>v.toFixed(2)+' m').join(', ');
+  const velocity=vel.map(v=>v.toFixed(2)+' m/s').join(', ');
+  readout.textContent='Probe · body #'+(best.i+1)+' · id '+b.id+' · '+b.kind+' · position ('+position+') · velocity ('+velocity+') · '+(b.kind==='box'?'half-size':'radius')+' '+b.data[3].toFixed(2)+' m · mass '+b.data[4].toFixed(2)+' kg'+(b.data[4]===0?' (fixed)':'')+' · distance from click '+dist.toFixed(2)+' m';
 }
 function streamlineSeeds(){
   const seeds=[];
@@ -503,12 +557,101 @@ async function refreshStreamlines(){
 function fieldNote(text){$('field-status').textContent=text}
 function fileToB64(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>{const bytes=new Uint8Array(reader.result);let bin='';for(let i=0;i<bytes.length;i+=0x8000)bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+0x8000));resolve(btoa(bin))};reader.onerror=reject;reader.readAsArrayBuffer(file)})}
 async function postField(path,payload){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!r.ok)throw Error(await r.text()||'Field request failed');return r.json()}
+const SVG_NS='http://www.w3.org/2000/svg';
+function svgNode(name,attrs,text){
+  const node=document.createElementNS(SVG_NS,name);
+  for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);
+  if(text!==undefined)node.textContent=text;
+  return node;
+}
+function drawFieldAxes(reply){
+  const svg=$('field-axes'),w=reply.width,h=reply.height;
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);svg.replaceChildren();
+  // SVG user units are image pixels: labels sit outside the image but inside
+  // the padding reserved by .field-plot (left 40px, bottom 22px).
+  // SVG user units follow the image; the image is shown at ~40-80% scale in the
+  // sidebar, so size labels for the displayed width (roughly 11 px on screen).
+  const font=Math.max(14,Math.min(34,Math.round(Math.min(w,h)/17)));
+  const frame='#5b7894',ink='#c7d8ea';
+  svg.append(svgNode('line',{x1:0,y1:h,x2:w,y2:h,stroke:frame}),svgNode('line',{x1:0,y1:0,x2:0,y2:h,stroke:frame}));
+  for(const axis of ['x','y']){
+    const spec=reply.axes[axis],unit=spec.unit?(' '+spec.unit):'';
+    for(const tick of spec.ticks){
+      const label=tick.label+unit;
+      if(axis==='x'){
+        const x=w*tick.fraction;
+        svg.append(svgNode('line',{x1:x,y1:h,x2:x,y2:h+4,stroke:frame}));
+        svg.append(svgNode('text',{x:x,y:h+font+5,'text-anchor':'middle',fill:ink,'font-size':font},label));
+      }else{
+        const y=h*(1-tick.fraction);
+        svg.append(svgNode('line',{x1:0,y1:y,x2:-4,y2:y,stroke:frame}));
+        svg.append(svgNode('text',{x:-6,y:y+font*0.36,'text-anchor':'end',fill:ink,'font-size':font},label));
+      }
+    }
+  }
+}
+function drawFieldColorbar(reply){
+  const canvas=$('field-colorbar'),ctx=canvas.getContext('2d'),w=canvas.width,h=canvas.height;
+  ctx.clearRect(0,0,w,h);
+  if(Array.isArray(LUT)&&LUT.length===256){
+    for(let y=0;y<h;y++){
+      const index=Math.min(255,Math.max(0,Math.round((1-(y+.5)/h)*255))),rgb=LUT[index];
+      ctx.fillStyle='rgb('+rgb[0]+','+rgb[1]+','+rgb[2]+')';ctx.fillRect(0,y,w,1);
+    }
+  }else{ctx.fillStyle='#27405a';ctx.fillRect(0,0,w,h)}
+  const bar=reply.colorbar;
+  $('field-colorbar-label').textContent=bar.label;
+  $('field-colorbar-unit').textContent=bar.unit?'['+bar.unit+']':'';
+  const ticks=$('field-colorbar-ticks'),entries=bar.ticks.slice().reverse();
+  ticks.replaceChildren(...entries.map(t=>{const span=document.createElement('span');span.textContent=t.label;return span}));
+  if(!entries.length){const span=document.createElement('span');span.textContent='no finite data';ticks.replaceChildren(span)}
+  const values=bar.ticks.length?bar.ticks.map(t=>t.label).join(' / ')+(bar.unit?' '+bar.unit:''):'no finite values';
+  const constant=reply.min!==null&&reply.max!==null&&reply.min===reply.max?' · constant: mid-ramp':'';
+  $('field-range-note').textContent='range: '+(reply.range==='field'?'whole field':'shown slice')+' · '+values+constant;
+}
+function describeField(reply,source){
+  const unit=reply.unit?' ['+reply.unit+']':'';
+  const range=reply.min===null||reply.max===null?'no finite values':reply.colorbar.ticks[0].label+' to '+reply.colorbar.ticks[2].label+unit;
+  const slice=reply.shape.length===3?' · z slice '+reply.slice+' of 0..'+(reply.nz-1):'';
+  const extent=reply.physical?('extent '+reply.extent[0]+' × '+reply.extent[1]+(reply.axis_unit?' '+reply.axis_unit:'')):('index extent '+reply.extent[0]+' × '+reply.extent[1]+' cells, no sidecar');
+  const mode=reply.resampling==='area'?'area-average':'nearest';
+  fieldNote('Field '+source+': shape '+reply.shape.join(' × ')+slice+' · '+(reply.range==='field'?'whole-field':'shown-slice')+' range '+range+' · '+mode+' at '+reply.width+'×'+reply.height+' px · '+extent+' · transparent = non-finite');
+}
+function renderFieldReply(reply,source){
+  fieldInfo=reply;fieldShape=reply.shape;
+  const img=$('field-img');img.src=reply.image;img.hidden=false;
+  $('field-plot').hidden=false;$('field-legend').hidden=false;$('field-axes').hidden=false;$('field-lines').hidden=true;
+  drawFieldAxes(reply);drawFieldColorbar(reply);
+  const z=$('field-z');
+  if(reply.shape.length===3){z.disabled=false;z.max=String(reply.nz-1);z.value=String(reply.slice)}
+  else{z.disabled=true;z.value='0';z.removeAttribute('max')}
+  describeField(reply,source);
+}
+function fieldPayload(){
+  const z=Number($('field-z').value),width=Number($('field-width').value);
+  return {npy_b64:fieldB64,field:fieldName,z:Number.isInteger(z)?z:0,range:$('field-range').value,width:Number.isInteger(width)?width:640,meta:fieldMeta};
+}
+let fieldViewToken=0;
+async function refreshFieldView(){
+  if(!fieldB64)return;
+  if(offline){fieldNote('Field viewing needs the local studio.py server (offline file:// mode cannot parse .npy here).');return}
+  const ticket=++fieldViewToken;
+  try{
+    const reply=await postField('/viz/field',fieldPayload());
+    if(ticket!==fieldViewToken)return;
+    renderFieldReply(reply,fieldName);
+    if($('field-streamlines').checked)await refreshFieldStreamlines();
+  }catch(e){if(ticket===fieldViewToken)fieldNote(e.message)}
+}
 function drawFieldLines(lines){
   const canvas=$('field-lines');
-  if(!fieldShape||fieldShape.length<2){canvas.hidden=true;return}
-  const nx=fieldShape[0],ny=fieldShape[1];canvas.width=nx;canvas.height=ny;canvas.hidden=false;
-  const ctx=canvas.getContext('2d');ctx.clearRect(0,0,nx,ny);ctx.strokeStyle='#72f0cd';ctx.lineWidth=Math.max(1,Math.min(nx,ny)/100);ctx.beginPath();
-  for(const line of lines){if(!line.length)continue;ctx.moveTo(line[0][0],ny-line[0][1]);for(const point of line)ctx.lineTo(point[0],ny-point[1])}
+  if(!fieldShape||fieldShape.length<2||!fieldInfo){canvas.hidden=true;return}
+  const nx=fieldShape[0],ny=fieldShape[1],w=fieldInfo.width,h=fieldInfo.height;
+  const scale=Math.min(3,Math.max(2,window.devicePixelRatio||1));
+  canvas.width=w*scale;canvas.height=h*scale;canvas.hidden=false;
+  const ctx=canvas.getContext('2d');ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle='#72f0cd';ctx.lineWidth=Math.max(1.2,Math.min(w,h)/220);ctx.beginPath();
+  for(const line of lines){if(!line.length)continue;ctx.moveTo(line[0][0]*w/nx,h-line[0][1]*h/ny);for(const point of line)ctx.lineTo(point[0]*w/nx,h-point[1]*h/ny)}
   ctx.stroke();
 }
 async function refreshFieldStreamlines(){
@@ -519,9 +662,10 @@ async function refreshFieldStreamlines(){
     if(!fieldShape||fieldShape.length<2)throw Error('Load the field slice first so seeds can be placed.');
     const nx=fieldShape[0],ny=fieldShape[1],seeds=[];
     for(let j=0;j<5;j++)for(let i=0;i<5;i++)seeds.push([(i+.5)*nx/5,(j+.5)*ny/5]);
-    const reply=await postField('/viz/field-streamlines',{u_b64:fieldB64,v_b64:fieldVB64,seeds,dt:.5,steps:40});
+    const z=Number($('field-z').value);
+    const reply=await postField('/viz/field-streamlines',{u_b64:fieldB64,v_b64:fieldVB64,seeds,dt:.5,steps:40,z:Number.isInteger(z)?z:0});
     drawFieldLines(reply.lines);
-    fieldNote('Field streamlines: '+reply.lines.length+' lines over [0,'+nx+'] x [0,'+ny+'] index coordinates.');
+    fieldNote('Field streamlines: '+reply.lines.length+' lines through the loaded u/v fields over [0,'+nx+'] x [0,'+ny+'] index coordinates'+(fieldShape.length===3?' (z='+reply.slice+')':'')+'.');
   }catch(e){fieldNote(e.message)}
 }
 async function loadFieldFile(file,isV){
@@ -529,16 +673,28 @@ async function loadFieldFile(file,isV){
   try{
     if(offline)throw Error('Field viewing needs the local studio.py server (offline file:// mode cannot parse .npy here).');
     const b64=await fileToB64(file);
-    if(isV){fieldVB64=b64;fieldNote('Loaded v component '+file.name+' - tick Streamlines from field with a u file loaded.');if($('field-streamlines').checked)await refreshFieldStreamlines();return}
-    fieldB64=b64;
-    const reply=await postField('/viz/field',{npy_b64:b64,field:file.name});
-    fieldShape=reply.shape;const img=$('field-img');img.src=reply.image;img.hidden=false;$('field-lines').hidden=true;
-    fieldNote('Field '+file.name+': shape '+reply.shape.join(' x ')+', min '+reply.min+', max '+reply.max+(reply.shape.length===3?' (first z slice shown).':'.'));
-    if($('field-streamlines').checked)await refreshFieldStreamlines();
+    if(isV){fieldVB64=b64;fieldNote('Loaded v component '+file.name+' — tick Streamlines from field with a u file loaded.');if($('field-streamlines').checked)await refreshFieldStreamlines();return}
+    fieldB64=b64;fieldName=file.name;$('field-z').value='0';
+    await refreshFieldView();
   }catch(e){fieldNote(e.message)}
 }
 $('field-file').onchange=e=>{loadFieldFile(e.target.files[0],false);e.target.value=''};
 $('field-v-file').onchange=e=>{loadFieldFile(e.target.files[0],true);e.target.value=''};
+$('field-meta-file').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file)return;
+  try{
+    if(file.size>65536)throw Error('Sidecar metadata file too large (limit 64 KB).');
+    const parsed=JSON.parse(await file.text());
+    if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('Sidecar metadata must be a JSON object.');
+    fieldMeta=parsed;
+    if(fieldB64)await refreshFieldView();
+    else fieldNote('Loaded sidecar metadata '+file.name+'; it will label the next .npy field.');
+  }catch(error){fieldNote('Sidecar: '+error.message)}
+};
+$('field-z').onchange=()=>{if(fieldB64)refreshFieldView()};
+$('field-range').onchange=()=>{if(fieldB64)refreshFieldView()};
+$('field-width').onchange=()=>{if(fieldB64)refreshFieldView()};
 $('field-streamlines').onchange=refreshFieldStreamlines;
 $('field-raymarch').onclick=async()=>{
   try{
@@ -548,7 +704,8 @@ $('field-raymarch').onclick=async()=>{
     const az=Number($('field-az').value),el=Number($('field-el').value);
     if(!Number.isFinite(az)||!Number.isFinite(el)||el<-90||el>90)throw Error('Enter a finite azimuth and an elevation from -90 to 90 degrees.');
     const reply=await postField('/viz/raymarch',{density_b64:fieldB64,shape:fieldShape,azimuth_deg:az,elevation_deg:el});
-    const img=$('field-img');img.src=reply.image;img.hidden=false;$('field-lines').hidden=true;
+    const img=$('field-img');img.src=reply.image;img.hidden=false;
+    fieldInfo=null;$('field-plot').hidden=false;$('field-axes').hidden=true;$('field-legend').hidden=true;$('field-lines').hidden=true;
     fieldNote('Raymarch: centre '+reply.stats.center.toFixed(3)+' vs corner '+reply.stats.corner.toFixed(3)+' (azimuth '+az+' deg, elevation '+el+' deg).');
   }catch(e){fieldNote(e.message)}
 };
@@ -623,6 +780,7 @@ view.onpointerup=e=>{
   drag=null;
 };
 view.onwheel=e=>{e.preventDefault();zoom=Math.max(.02,Math.min(3,zoom*Math.exp(-e.deltaY*.001)));draw()};
-window.onresize=draw;
+window.onresize=()=>{sizeCanvases();draw()};
+sizeCanvases();
 reset();
 </script></body></html>

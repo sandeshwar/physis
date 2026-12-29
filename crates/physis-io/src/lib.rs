@@ -10,7 +10,7 @@
 //! | [`vti`] | VTK XML `ImageData` (`.vti`) writers and round-trip reader |
 //! | [`pvd`] | ParaView collection (`.pvd`) index and appending `SeriesWriter` |
 //! | [`png`] | Minimal RGBA PNG encoder built on stored deflate blocks |
-//! | [`heatmap`] | Colour ramp and nearest-neighbour rasteriser for PNG output |
+//! | [`heatmap`] | 256-entry inferno LUT, area-aware rasteriser and annotated figure renderer |
 //!
 //! Two- and three-dimensional fields are both supported: a [`VtiImage`] holds
 //! one scalar over a lattice, and a [`VtiFrame`] holds several point arrays
@@ -46,7 +46,10 @@ pub mod pvd;
 pub mod viz;
 pub mod vti;
 
-pub use heatmap::{HeatmapOptions, RAMP, ramp_color, render_heatmap};
+pub use heatmap::{
+    FigureOptions, HeatmapOptions, INFERNO, RAMP, Sampling, ramp_color, render_heatmap,
+    render_heatmap_figure,
+};
 pub use png::{PngError, RgbaImage, encode_png, write_png};
 pub use pvd::{Pvd, PvdError, PvdFrame, SeriesWriter};
 pub use vti::{

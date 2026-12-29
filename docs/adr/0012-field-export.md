@@ -152,13 +152,29 @@ requires. Stored blocks mean no Huffman code, no match finder, and a stream
 that a test can decode byte-for-byte — exactly the trade this snapshot format
 wants. The deflate overhead is 5 bytes per 65535-byte block (~0.008 %).
 
-The colour ramp is documented in `src/heatmap.rs`: five sRGB stops of an
-inferno-like ramp (`(13,8,135)` → `(84,2,163)` → `(187,55,84)` → `(249,142,8)`
-→ `(252,255,164)`), linearly interpolated and rounded. The field minimum maps
-to 0 and its maximum to 1 (`HeatmapOptions::with_range` pins a shared scale for
-animation frames); a constant field maps to 0.5; non-finite samples are
-transparent. Each output pixel takes the colour of the sample nearest its
-centre. Rows are flipped so `+y` points up.
+The colour table is the canonical 256-entry *inferno* LUT in `src/heatmap.rs`
+(`INFERNO`, sRGB bytes from the CC0 matplotlib `mpl-colormaps` data; `RAMP`
+is an alias for the same `[[u8; 3]; 256]`). `ramp_color` maps `t` to
+`round(t * 255)`; the endpoints are `(0,0,4)` and `(252,255,164)`, and
+relative luminance rises strictly across all 256 entries. This replaces the
+earlier five-stop plasma/inferno hybrid. The field minimum maps to 0 and its
+maximum to 1 (`HeatmapOptions::with_range` pins a shared scale for animation
+frames); a constant field or zero-width range maps to the midpoint (0.5);
+non-finite samples are transparent (alpha 0). Resampling defaults to
+`Sampling::Auto`: when the output is smaller than the grid along either axis,
+each pixel is the area-weighted mean of the finite cells it covers
+(minification); otherwise samples are taken at pixel centres.
+`Sampling::Nearest` and `Sampling::AreaAverage` force one mode. Rows are
+flipped so `+y` points up.
+
+`render_heatmap_figure` (with `FigureOptions`) adds the CLI legend: the
+field is fitted into the outer canvas at its physical aspect ratio
+(`dx * nx` by `dy * ny`) with transparent letterbox padding, a 12-pixel
+inferno colourbar on the right is labelled with the range minimum, midpoint and
+maximum, physical-coordinate x/y ticks are drawn at the start, middle and end,
+and the uppercase field name is the title. Without an explicit size the longer
+plot edge is 512 pixels plus legend margins; a canvas too small for readable
+labels falls back to a plain aspect-fitted heatmap without a legend.
 
 ### 6. Round-trip and structure tests
 
@@ -189,12 +205,25 @@ centre. Rows are flipped so `+y` points up.
 - `png::tests::png_structure_and_pixels_decode_back` — decodes the zlib stream
   (FCHECK, LEN/NLEN complement, Adler-32) and every chunk CRC, then compares
   the unfiltered RGBA rows to the source image.
+- `heatmap::tests::inferno_lut_has_256_entries_and_canonical_endpoints` —
+  256 entries, `(0,0,4)`/`(252,255,164)` endpoints, midpoint, clamping and
+  NaN-to-midpoint behaviour.
+- `heatmap::tests::inferno_luminance_is_strictly_monotone` — relative
+  luminance rises for every one of the 256 entries.
 - `heatmap::tests::known_value_lands_on_expected_pixel` — a min/mid/max field
   at 3×1 yields the three ramp stops at the matching pixels.
+- `heatmap::tests::downsampling_area_averages_and_nearest_is_opt_in` — a
+  4→2 ramp area-averages to the midpoint by default while explicit nearest
+  picks the cell-centre values; further tests cover extreme finite ranges,
+  NaN skipping, transparency, the constant-field midpoint, row order, fixed
+  ranges, zero-size rejection, physical-aspect figures with a colourbar and
+  the small-canvas fallback.
 - `tests/export.rs` — writes a 64×64 Gaussian hot spot as `.vti` and PNG
   (64×64 native and 512×512 scaled), re-reads the `.vti` from disk, and checks
-  the PNG header dimensions. It also measures a 64³ scalar frame, a 10-frame
-  series and a 64³ velocity frame, and re-reads the series index.
+  the PNG header dimensions; a public-API test checks the 256-entry monotone
+  ramp, default area-averaging versus nearest, and a 2:1 physical-aspect
+  figure with a separate colourbar run. It also measures a 64³ scalar frame,
+  a 10-frame series and a 64³ velocity frame, and re-reads the series index.
 
 Measured file sizes for that 64×64 hot spot (an `exp(-r²/2σ²)` bump, σ = 0.08,
 on `[0,1]²`):
@@ -206,7 +235,10 @@ on `[0,1]²`):
 | `hotspot-512.png` (512×512 RGBA, nearest-neighbour) | **1,049,236 bytes** |
 
 The PNG size is close to `width × height × 4 + height` (16,448 and 1,048,576
-bytes respectively) plus the stored-block and chunk overhead, as expected.
+bytes respectively) plus the stored-block and chunk overhead, as expected;
+the stored-deflate output does not depend on the colour values. Annotated
+figures are larger because they add margins and the legend (the default
+hot-sphere CLI figure is 606×564 pixels, 1,367,868 bytes).
 
 ### Measured growth for 3D frames and a series
 
@@ -230,7 +262,8 @@ four times a scalar frame. Nothing is compressed; see *Deferred*.
 
 ```rust
 use physis_io::{
-    HeatmapOptions, SeriesWriter, VtiFrame, VtiImage, render_heatmap, write_png,
+    FigureOptions, HeatmapOptions, SeriesWriter, VtiFrame, VtiImage, render_heatmap,
+    render_heatmap_figure, write_png,
 };
 
 VtiImage::from_scalar(&temperature, "temperature").write("step-0100.vti")?;
@@ -240,6 +273,14 @@ write_png(
     &render_heatmap(&temperature, &HeatmapOptions::new(512, 512))?,
     "step-0100.png",
 )?;
+// Annotated CLI-style figure at physical aspect with axes and a colourbar:
+write_png(
+    &render_heatmap_figure(
+        &temperature,
+        &FigureOptions::new("temperature").with_size(800, 500),
+    )?,
+    "step-0100-figure.png",
+)?;
 
 // The caller writes each frame; the writer only indexes it.
 let mut series = SeriesWriter::create("out", "series.pvd")?;
@@ -247,8 +288,13 @@ series.add_frame(time, "out/frame-0100.vti")?;
 ```
 
 `physis run` writes the final scalar field with `--vti <path>` for both 2D and
-3D runs. For a 2D field, `--png <path>` adds a heatmap at the field resolution
-or at the size selected by `--png-size WxH`.
+3D runs. For a 2D field, `--png <path>` writes the annotated figure
+(`render_heatmap_figure`, field name as title) at the grid's physical aspect
+ratio; `--png-size WxH` sets the outer canvas size (default: a 512-pixel plot
+plus legend margins). Non-square domains keep their aspect and leftover canvas
+is transparent; minification area-averages by default; a canvas too small for
+labels falls back to an aspect-fitted heatmap. `--field NAME` selects the
+scalar; 3D runs reject `--png` and `--png-size` requires `--png`.
 
 `--pvd <dir>` writes `series.pvd` and `frame-0000.vti` in that directory.
 The default series contains the final frame. With `--pvd-every N`, the CLI
@@ -287,6 +333,10 @@ names as they are generated. Velocity frames are available through
 - A solver run can now be inspected: `.vti` for field values and geometry
   (2D or 3D), a `.vti` velocity frame with a magnitude for colouring, a `.pvd`
   index for animation, and PNG for a quick look in a report or PR.
+- PNG output uses a canonical, luminance-monotone 256-entry inferno LUT and
+  defaults to an annotated, physical-aspect figure with axes and a colourbar;
+  `render_heatmap`/`HeatmapOptions` remain for raw RGBA snapshots and pinned
+  colour ranges.
 - The `.vti` writer covers `Scalar2D` and `Scalar3D` on the same lattice rules,
   so a 2D snapshot is the `nz = 1` case of the 3D one; the 2D constructors and
   reader behaviour are unchanged.

@@ -1209,6 +1209,7 @@ struct ProjectionMetrics3D {
     residual: f64,
     max_divergence: f64,
     velocity: StaggeredVelocity3D,
+    pressure: Vec<f64>,
     rebuilt: bool,
 }
 
@@ -1317,6 +1318,7 @@ impl<'a> DeviceProjection3D<'a> {
             z: z_face,
         };
         flow.set_velocity(projected.clone());
+        let pressure = outcome.pressure.clone();
         self.warm_start = Some(outcome.pressure);
         let velocity = projection.velocity();
         let max_divergence = max_divergence_3d(&projected, &self.cpu_grid, region);
@@ -1325,6 +1327,7 @@ impl<'a> DeviceProjection3D<'a> {
             residual: outcome.residual,
             max_divergence,
             velocity,
+            pressure,
             rebuilt,
         })
     }
@@ -2086,27 +2089,48 @@ fn execute_coupled_3d_free(
             &temperature,
             &region_before,
         )?;
-        let mut step = coupled
-            .stage_for_device_projection(&config.cfl, prediction)
+        let mut stage = coupled
+            .stage_for_device_projection_flow(&config.cfl, prediction)
             .map_err(|error| format!("flow step failed: {error}"))?;
         let fluid_pred = coupled.flow().momentum();
         let angular_pred = coupled.flow().angular_momentum();
-        let metrics = projector.project(coupled.flow_mut(), step.flow.dt, &region_before)?;
+        let metrics = projector.project(coupled.flow_mut(), stage.flow.dt, &region_before)?;
         if metrics.rebuilt {
             thermal.rebuild(&capacity, &diffusivity, metrics.velocity.clone())?;
         }
-        let body_after = *coupled.body();
+        let divergence_tolerance = coupled.flow().config().divergence_tolerance;
+        if !metrics.max_divergence.is_finite() || metrics.max_divergence > divergence_tolerance {
+            return Err(format!(
+                "GPU 3D pressure projection left divergence {:e} s^-1 above tolerance {divergence_tolerance:e} s^-1",
+                metrics.max_divergence
+            ));
+        }
+        // Reconstruct the pressure impulse and torque the device projection
+        // delivered to the body faces from its cell-centred potential, with the
+        // same stencil, weights and sign convention as the host `step`.
+        let (body_pressure_impulse, body_pressure_torque) = coupled
+            .flow()
+            .body_pressure_response_from_potential(&metrics.pressure, &region_before, stage.flow.dt)
+            .map_err(|error| format!("body pressure reconstruction failed: {error}"))?;
+        stage.flow.body_pressure_impulse = body_pressure_impulse;
+        stage.flow.body_pressure_torque = body_pressure_torque;
         let fluid_after = coupled.flow().momentum();
         let angular_after = coupled.flow().angular_momentum();
-        step.flow.impulse.pressure = sub3(fluid_after, fluid_pred);
-        step.flow.angular_impulse.pressure = sub3(angular_after, angular_pred);
-        step.flow.angular_impulse.enforcement = [0.0; 3];
-        step.flow.pressure_iterations = metrics.iterations;
-        step.flow.pressure_residual = metrics.residual;
-        step.flow.max_divergence = metrics.max_divergence;
-        step.flow.max_speed = coupled.flow().velocity().max_speed();
-        step.flow.slip_speed =
+        stage.flow.impulse.pressure = sub3(fluid_after, fluid_pred);
+        stage.flow.angular_impulse.pressure = sub3(angular_after, angular_pred);
+        stage.flow.angular_impulse.enforcement = [0.0; 3];
+        stage.flow.pressure_iterations = metrics.iterations;
+        stage.flow.pressure_residual = metrics.residual;
+        stage.flow.max_divergence = metrics.max_divergence;
+        stage.flow.max_speed = coupled.flow().velocity().max_speed();
+        stage.flow.slip_speed =
             slip_speed_3d(coupled.flow().velocity(), &config.grid, &region_before);
+        let step = coupled
+            .finish_device_projection(stage, body_pressure_impulse, body_pressure_torque)
+            .map_err(|error| format!("body step failed: {error}"))?;
+        let body_after = *coupled.body();
+        let pressure_delivered = scale3_3d(body_pressure_impulse, -1.0);
+        let pressure_torque_delivered = scale3_3d(body_pressure_torque, -1.0);
 
         let net_weight = (config.sphere_density - config.density) * body_before.volume();
         let mut expected = [0.0; 3];
@@ -2118,6 +2142,7 @@ fn execute_coupled_3d_free(
             step.flow.impulse.buoyancy,
             scale3_3d(config.body_gravity, net_weight * step.flow.dt),
             scale3_3d(body_before.external_force, step.flow.dt),
+            pressure_delivered,
             step.body.wall_impulse,
             sub3(step.flow.inflow, step.flow.outflow),
         ] {
@@ -2144,6 +2169,7 @@ fn execute_coupled_3d_free(
             angular.inflow,
             scale3_3d(angular.outflow, -1.0),
             angular.enforcement,
+            pressure_torque_delivered,
         ] {
             expected_angular = add3_3d(expected_angular, term);
         }
@@ -2677,27 +2703,39 @@ impl CoupledFlow for DeviceFlow<'_> {
             ));
         }
 
-        flow.set_velocity(velocity_from_slices(
-            &grid,
-            &outcome.velocity_x,
-            &outcome.velocity_y,
-        ));
-        self.warm_start = Some(outcome.pressure);
-
-        let projected = flow.velocity();
-        let momentum_after = flow.momentum();
-        let angular_after = flow.angular_momentum();
-        let divergence = projected.divergence();
+        let projected_velocity =
+            velocity_from_slices(&grid, &outcome.velocity_x, &outcome.velocity_y);
+        let divergence = projected_velocity.divergence();
         let mut max_divergence: f64 = 0.0;
         for (i, j) in grid.iter_cells() {
             if !region.contains(i, j) {
                 max_divergence = max_divergence.max(divergence.value(i as isize, j as isize).abs());
             }
         }
+        let divergence_tolerance = flow.config().divergence_tolerance;
+        if !max_divergence.is_finite() || max_divergence > divergence_tolerance {
+            return Err(format!(
+                "GPU pressure projection left divergence {max_divergence:e} s^-1 above tolerance \
+                 {divergence_tolerance:e} s^-1"
+            ));
+        }
+        // Reconstruct the pressure impulse and moment the projection delivered
+        // to the body faces from the device potential, with the same stencil,
+        // weights and sign conventions as `IncompressibleFlow::step`.
+        let (body_pressure_impulse, body_pressure_moment) = flow
+            .body_pressure_response_from_potential(&outcome.pressure, region, dt)
+            .map_err(|error| format!("GPU body pressure reconstruction failed: {error}"))?;
+        flow.set_velocity(projected_velocity);
+        flow.record_body_pressure_response(body_pressure_impulse, body_pressure_moment);
+        self.warm_start = Some(outcome.pressure);
+
+        let projected = flow.velocity();
+        let momentum_after = flow.momentum();
+        let angular_after = flow.angular_momentum();
         let courant = {
             let mut model =
                 AdvectionDiffusion::uniform(&grid, [0.0, 0.0], flow.config().kinematic_viscosity);
-            model.velocity = velocity_before;
+            model.velocity = projected.clone();
             cfl.local_cfl(&model, dt).max_abs()
         };
 
@@ -2734,7 +2772,7 @@ impl CoupledFlow for DeviceFlow<'_> {
                 enforcement: 0.0,
             },
             penalty_torque: prediction.penalty_torque,
-            body_pressure_impulse: [0.0; 2],
+            body_pressure_impulse,
             inflow: [0.0; 2],
             outflow: [0.0; 2],
         })
@@ -3147,8 +3185,10 @@ fn haloed_field(field: &Scalar2D, grid: GpuGrid) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reaction_note, reaction_uses_device, spatial3d_flags};
+    use super::{DeviceFlow, reaction_note, reaction_uses_device, spatial3d_flags};
     use crate::lower::{ReactionConfig, SpeciesField};
+    use crate::simulate::{CoupledFlow, HostFlow};
+    use physis_discir::flow::{Brinkman, FlowBounds, FlowConfig, IncompressibleFlow, RigidBody2D};
     use physis_discir::{CflControl, Grid2D, Location, Region, Scalar2D};
     use physis_reaction::spatial3d::EdgeDiffusion;
     use physis_reaction::{MassAction, ReactionNetwork, ReactionSpec};
@@ -3239,5 +3279,153 @@ mod tests {
         assert_eq!(before_flags, vec![0, 2]);
         assert_eq!(after_flags, vec![1, 2]);
         assert_ne!(before_flags, after_flags);
+    }
+
+    #[test]
+    fn device_flow_reconstructs_and_delivers_the_body_pressure_force() {
+        let Ok(device) = physis_gpu::Device::new() else {
+            return;
+        };
+        if physis_gpu::PressureProjection::check_limits(&device).is_err() {
+            return;
+        }
+        let grid = Grid2D::square(1.0, 24).unwrap();
+        let config = FlowConfig::new(0.02)
+            .with_density(1.0)
+            .with_brinkman(Brinkman::new(1.0e-3))
+            .with_bounds(FlowBounds::no_slip())
+            .with_pressure_tolerance(1.0e-10);
+        let mut host_flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+        let mut device_solver = IncompressibleFlow::new(grid.clone(), config).unwrap();
+        let body =
+            RigidBody2D::new([0.5, 0.6], [0.0, 0.0], 0.0, 0.08, 2.0, 1.0, [0.0, -9.81]).unwrap();
+        let region = body.region(&grid);
+        for flow in [&mut host_flow, &mut device_solver] {
+            flow.set_velocity_fn(|_, _| [0.2, 0.0]);
+            flow.set_body_pivot(body.centre);
+        }
+        let temperature = Scalar2D::constant(grid.clone(), Location::Cell, 1.0);
+        let cfl = CflControl::new(0.5);
+        let dt = 0.002;
+        let host_step = HostFlow
+            .advance(&mut host_flow, &cfl, dt, &temperature, &region, body.centre)
+            .unwrap();
+        let mut stepper = DeviceFlow::new(&device);
+        let device_step = stepper
+            .advance(
+                &mut device_solver,
+                &cfl,
+                dt,
+                &temperature,
+                &region,
+                body.centre,
+            )
+            .unwrap();
+        assert!(
+            device_step.body_pressure_impulse[0].abs() > 1.0e-9
+                || device_step.body_pressure_impulse[1].abs() > 1.0e-9,
+            "the device step must reconstruct a nonzero body pressure impulse: {:?}",
+            device_step.body_pressure_impulse
+        );
+        let scale = host_step
+            .body_pressure_impulse
+            .iter()
+            .fold(0.0_f64, |max, value| max.max(value.abs()))
+            .max(1.0e-12);
+        for k in 0..2 {
+            let relative =
+                (device_step.body_pressure_impulse[k] - host_step.body_pressure_impulse[k]).abs()
+                    / scale;
+            assert!(
+                relative < 1.0e-5,
+                "pressure impulse component {k} disagrees by {relative:e}: device {:?} vs host {:?}",
+                device_step.body_pressure_impulse,
+                host_step.body_pressure_impulse
+            );
+        }
+        let host_moment = host_flow.body_pressure_moment();
+        let device_moment = device_solver.body_pressure_moment();
+        assert!(
+            (device_moment - host_moment).abs() <= 1.0e-5 * host_moment.abs().max(1.0e-9),
+            "pressure moment disagrees: device {device_moment:e} vs host {host_moment:e}"
+        );
+        // The solver state and the returned FlowStep must agree so the shared
+        // runtime body loop delivers exactly the reconstructed response.
+        assert_eq!(
+            device_solver.body_pressure_impulse(),
+            device_step.body_pressure_impulse
+        );
+        assert_eq!(device_solver.body_pressure_moment(), device_moment);
+
+        // Delivering the pressure share changes the body update relative to the
+        // drag-only legacy path and matches the CPU coupling within tolerance.
+        let added_mass = 4.0 * 1.0 * region.count() as f64 * grid.volume();
+        let added_inertia = body.rotational_added_inertia(1.0, &region, &grid);
+        let mut host_body = body;
+        let mut device_body = body;
+        let mut drag_only = body;
+        host_body
+            .advance_with_pressure(
+                host_step.dt,
+                host_step.impulse.drag,
+                [
+                    -host_step.body_pressure_impulse[0],
+                    -host_step.body_pressure_impulse[1],
+                ],
+                host_step.penalty_torque,
+                -host_moment,
+                added_mass,
+                added_inertia,
+                Some(&grid),
+            )
+            .unwrap();
+        let device_delivered = device_body
+            .advance_with_pressure(
+                device_step.dt,
+                device_step.impulse.drag,
+                [
+                    -device_step.body_pressure_impulse[0],
+                    -device_step.body_pressure_impulse[1],
+                ],
+                device_step.penalty_torque,
+                -device_moment,
+                added_mass,
+                added_inertia,
+                Some(&grid),
+            )
+            .unwrap();
+        let _drag_only_step = drag_only
+            .advance(
+                device_step.dt,
+                device_step.impulse.drag,
+                device_step.penalty_torque,
+                added_mass,
+                added_inertia,
+                Some(&grid),
+            )
+            .unwrap();
+        let net_weight = (2.0 - 1.0) * body.area();
+        for k in 0..2 {
+            let delivered = -device_step.body_pressure_impulse[k];
+            let expected = (-device_step.impulse.drag[k] + delivered) / device_step.dt
+                + net_weight * body.gravity[k];
+            assert!(
+                (device_delivered.force[k] - expected).abs() < 1.0e-9,
+                "body force[{k}] {} does not include the pressure impulse {delivered:e} (expected {expected:e})",
+                device_delivered.force[k]
+            );
+        }
+        assert_ne!(
+            device_body.velocity, drag_only.velocity,
+            "pressure delivery must change the body velocity relative to drag-only"
+        );
+        assert!(
+            (device_body.velocity[1] - host_body.velocity[1]).abs()
+                < 1.0e-5 * host_body.velocity[1].abs().max(1.0e-6),
+            "device body velocity {:?} vs host {:?}",
+            device_body.velocity,
+            host_body.velocity
+        );
+        let _ = _drag_only_step;
     }
 }

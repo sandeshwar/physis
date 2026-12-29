@@ -6,13 +6,14 @@ Blueprint 5.4 models vascular oxygenation and tissue metabolism with two
 declarations this crate has to execute:
 
 ```
-reaction AerobicRespiration over Tissue conserves atoms, energy {
-    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+reaction AerobicRespiration over Tissue conserves atoms {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O
     rate : michaelis_menten(Vmax: 1.2<mol/(m³*s)>, Km: 0.015<mol/m³>, substrate: O2_tissue)
 }
 
 couple CapillaryWall on M = ∂(Vessel ∩ Tissue) {
-    flux(O2)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
+    let permeability : Scalar<m/s> = 5.0e-3<m/s>
+    flux(O2_tissue)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
 }
 ```
 

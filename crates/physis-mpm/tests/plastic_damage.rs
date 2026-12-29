@@ -110,7 +110,7 @@ fn plasticity_off_reproduces_the_scalar_damage_model() {
         assert!(!update.yielded);
         assert_eq!(update.delta_alpha, 0.0);
         assert_eq!(update.plastic_dissipation, 0.0);
-        let strain = equivalent_tensile_strain(&deformation);
+        let strain = equivalent_tensile_strain(&elastic, &deformation);
         peak = peak.max(strain);
         let expected_damage = params.damage(peak);
         assert!(
@@ -155,7 +155,7 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
     let mut state = PlasticState::virgin();
     let mut damage = PlasticDamageState::virgin();
 
-    let steps = 240;
+    let steps = 24000;
     let peak_stretch = 1.12;
     let mut deformation = stretch(1.0);
     let mut previous_stress = combined.stress(&state, &damage, &deformation).unwrap();
@@ -165,6 +165,8 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
     let mut saw_damage = false;
     let mut previous_damage = 0.0_f64;
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
 
     for step in 1..=steps {
         // Load to the peak over the first two thirds, then unload back to one.
@@ -211,6 +213,8 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
             .unwrap();
         let creation = external_work - stored - dissipated;
         max_creation = max_creation.max(creation);
+        max_absorption = max_absorption.max(-creation);
+        worst_closure = worst_closure.max(creation.abs());
 
         deformation = next;
         previous_stress = current_stress;
@@ -223,8 +227,10 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
         "the combined path must leave a residual history"
     );
     assert!(
-        max_creation <= 1e-6 * external_work.max(1.0),
-        "the shared ledger created {max_creation:.3e} J/m³ of energy"
+        worst_closure <= 5e-5 * external_work.max(1.0),
+        "the shared ledger residual was {worst_closure:.3e} J/m³ (range [{:+.3e}, {:+.3e}])",
+        -max_absorption,
+        max_creation
     );
     assert!(dissipated > 0.0, "the combined model must dissipate energy");
 }
@@ -320,6 +326,8 @@ fn combined_body_step_reports_the_summed_dissipation() {
     });
     let mut body = PlasticDamageBody::new(geometry, material, particles, config);
     let mut previous_damage = body.damage();
+    let initial = body.elastic_energy();
+    let mut worst_closure = 0.0_f64;
     for _ in 0..120 {
         let report = body.step().unwrap();
         assert!(
@@ -327,6 +335,11 @@ fn combined_body_step_reports_the_summed_dissipation() {
                 < 1e-12,
             "the report must sum both dissipation channels"
         );
+        let closure = report.kinetic_energy + report.elastic_energy + report.gravitational_energy
+            - initial
+            - report.external_work
+            + report.dissipated;
+        worst_closure = worst_closure.max(closure.abs());
         assert!(report.dissipated.is_finite() && report.dissipated >= 0.0);
         for (now, before) in body.damage().iter().zip(&previous_damage) {
             assert!(*now >= *before - 1e-15, "damage healed");
@@ -341,5 +354,14 @@ fn combined_body_step_reports_the_summed_dissipation() {
     assert_eq!(
         body.dissipated(),
         body.plastic_dissipation() + body.damage_dissipation()
+    );
+    assert!(report.grip_override_work > 0.0);
+    assert!(
+        (report.external_work - report.grip_kinetic_work - report.grip_override_work).abs()
+            <= 1e-12 * report.external_work.abs().max(1.0)
+    );
+    assert!(
+        worst_closure <= 1e-2 * report.dissipated.max(1.0),
+        "combined body ledger residual {worst_closure:.3e} J"
     );
 }

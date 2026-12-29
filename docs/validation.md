@@ -21,8 +21,20 @@ than propagating silently through a statistic.
 | `convergence` | `fit_order`, `study`, `ConvergenceStudy` | Fit an observed order of accuracy from a refinement study by log-log least squares over `(h, error)` pairs the caller measured; `study` runs the fit over a supplied study. A fit needs at least three grids (two positive error proxies) and distinct positive step sizes. |
 | `sensitivity` | `jacobian_fd`, `elementary_effects` | Finite-difference Jacobians of a caller-supplied model, and a simplified Morris elementary-effects screening. Deterministic given the caller-supplied `SimpleRng` seed where randomness is involved. |
 | `uq` | `summarize`, `monte_carlo`, `sobol_first_order`, `UqStats` | Summary statistics with interpolated quantiles, a seeded Monte Carlo driver, and Saltelli pick-freeze first-order Sobol indices. |
-| `experiment` | `compare`, `Measurement`, `ValidationReport` | Compare predictions against labelled measurements with uncertainties: `n`, bias, RMSE, coverage (measurements inside the stated uncertainty) and chi-squared per degree of freedom. |
+| `experiment` | `compare`, `Measurement`, `ValidationReport` | Compare predictions against labelled measurements with stated uncertainty bands: `n`, `n_with_uncertainty`, bias, RMSE, `tolerance_coverage` (fraction within ±2× the stated band), raw `chi2`, `chi2_per_observation` (`chi2/n`), and `reduced_chi2(n_parameters)` (`chi2/(n_with_uncertainty − p)`). |
 | `experiments_data` | `whitaker_sphere_nusselt_dataset`, `flat_plate_skin_friction_dataset`, `sphere_drag_dataset`, `naca0012_lift_dataset` (plus evaluators) | Published-correlation datasets encoded as labelled `Measurement` fixtures with stated uncertainties, for use with `compare` (see the datasets section below). |
+
+The dataset `uncertainty` values are documented **tolerance bands**, not
+standard deviations. `tolerance_coverage` is therefore reported as a
+tolerance-band fraction, not as a statistical 1σ/2σ coverage probability;
+`chi2_per_observation` is not a reduced chi-square (it divides by the
+observation count), and `reduced_chi2(p)` is only meaningful when the
+stated bands are honestly interpreted as standard uncertainties. Exact
+matches with zero uncertainty count in `n` with zero residual; zero-
+uncertainty observations with a non-zero residual are rejected. The CLI
+`physis validate` report exposes `field`, `n`, `n_with_uncertainty`,
+`bias`, `rmse`, `tolerance_coverage`, `chi2`, and
+`chi2_per_observation`.
 
 ```rust
 use physis_validation::{Measurement, compare};
@@ -76,7 +88,7 @@ cargo run --locked -p physis-cli -- inspect path/to/checkpoint.json
 `Measurement` fixtures (value + stated uncertainty) for `compare`:
 
 - **Whitaker sphere Nusselt number** (Whitaker 1972): `Nu = 2 +
-  (0.4 Re^0.6 + 0.06 Re^(2/3)) Pr^0.4 (mu_inf/mu_s)^0.25`, dataset at
+  (0.4 Re^(1/2) + 0.06 Re^(2/3)) Pr^0.4 (mu_inf/mu_s)^0.25`, dataset at
   `Re in [10, 100, 1000, 10000, 76000]` with `mu_inf/mu_s = 1` fixed,
   uncertainty `0.20 * Nu` (a generous band; scatter about the
   correlation is commonly quoted at order tens of percent).
@@ -88,21 +100,28 @@ cargo run --locked -p physis-cli -- inspect path/to/checkpoint.json
   compilation): digitized smooth-sphere `Cd` at decade Reynolds numbers
   `1e2..1e6` including the approximate drag crisis; uncertainty
   `0.10 * Cd`.
-- **NACA 0012 section lift, linear range only** (Abbott & Von
-  Doenhoff 1959): zero-lift angle `-2.08` degrees, slope `0.104` per
-  degree, dataset angles `-4..8` degrees (stall beyond ~12 degrees
-  excluded, no `Cd` polar); uncertainty `0.02` absolute in `Cl`.
+- **NACA 0012 section lift, linear range only**: NACA 0012 is a
+  symmetric section, so zero lift occurs at `0` degrees (`Cl(0) = 0`)
+  and the nominal linear-range lift slope is `0.104` per degree
+  (`Cl = 0.104 * alpha_deg`; the thin-airfoil reference is about
+  `0.11` per degree). The `-2.08` degree zero-lift angle sometimes
+  quoted nearby belongs to the cambered NACA 2412 section and is not
+  used here. The slope is a nominal fixture value, not a digitized
+  section polar. Dataset angles `-4..8` degrees (stall beyond ~12
+  degrees excluded, no `Cd` polar); uncertainty `0.02` absolute in
+  `Cl`.
 
 **Correlation-level honesty.** Three of the four datasets are values
-generated from published correlation equations fitted to experimental
-data — correlation values, not digitized raw measurements, carrying
-no precision beyond the stated correlation band. The sphere-drag
+generated from the stated equations (published correlations for Whitaker
+and flat plate, and a nominal linear lift slope for NACA 0012) —
+correlation/form values, not digitized raw measurements, carrying no
+precision beyond the stated band. The sphere-drag
 table is an approximate decade-resolution digitization. Running
 `compare` against them is therefore correlation-level validation for
 the named quantity and regime: it can show a model reproduces the
 established correlation within the band. The `compare()` tests
 discriminate honestly — perfect predictions pass and perturbed
-predictions fail (e.g. coverage drops when predictions are scaled to
+predictions fail (e.g. tolerance-band coverage drops when predictions are scaled to
 `1.5x` the Whitaker values) — but **no E4 is claimed by this slice**
 (E1 machinery, EQ-34): the worker that landed it claimed no upgrade,
 and none is inferred here.

@@ -6,5 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Versioned material records and a builtin material library for Physis"
 
+[dependencies]
+physis-core.workspace = true
+
 [lints]
 workspace = true

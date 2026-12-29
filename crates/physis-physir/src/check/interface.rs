@@ -75,19 +75,31 @@ pub(crate) fn check_couple(world: &World, couple: &Couple) -> Vec<CheckDiagnosti
                 }
                 let left = scope.translate(lhs);
                 let right = scope.translate(rhs);
-                // Per ADR 0005 §5, opaque `flux(...)` interface equations leave
-                // `flux(...)` calls and undeclared parameters (e.g. `permeability`
-                // in `capillary_o2.phys`) to later stages; still report all other
-                // translation errors and non-flux equation errors.
+                // The `flux(...)` operator itself is still opaque to the
+                // dimension checker, so the unsupported-function error for the
+                // call is skipped. Every identifier in the equation — the
+                // `flux(...)` argument and the permeability and concentrations
+                // it relates — must be declared; undeclared names are reported.
                 let opaque_flux = contains_flux_call(lhs) || contains_flux_call(rhs);
                 for result in [&left, &right] {
                     if let Err(found) = result {
                         let classified = classify_translation(&couple.name, found.clone());
                         let skip = opaque_flux
-                            && (matches!(
-                                classified.kind,
-                                DiagnosticKind::UndefinedReference { .. }
-                            ) || found.message.contains("unsupported function `flux`"));
+                            && (found.message.contains("unsupported function `flux`")
+                                || classified
+                                    .diagnostic
+                                    .message
+                                    .contains("unsupported function `flux`")
+                                // `permeability` is the documented optional wall
+                                // parameter: omitting its declaration means the
+                                // fixed-concentration p -> infinity limit, so
+                                // it is not an undefined name here. Every other
+                                // identifier in the flux equation must resolve.
+                                || matches!(
+                                    &classified.kind,
+                                    DiagnosticKind::UndefinedReference { name }
+                                        if name == "permeability"
+                                ));
                         if !skip {
                             diagnostics.push(classified);
                         }

@@ -74,10 +74,17 @@ the original eight views. Add `--gpu-wave` to require GPU wave propagation.
 Use `--realism` on its own for a three-scene player with rotating
 crosses, rain over warm ground and reacting gas. Use `--fields` on its
 own to explore thermal exchange, current heating, snow, sound and diffraction.
-The 3D fields show a slice just above the middle of each cube. The maps use
-the nearest recorded time and smooth the display between cell centres.
-Open the resulting HTML file locally. Choose an experiment and press Play,
-or drag the slider to inspect a specific time or position.
+The 3D fields show a slice just above the middle of each cube.
+
+The gallery resolves each CSV column by header name (a missing, ragged or
+non-numeric column is an error rather than silently misread data), records
+the simulated times, and derives scene counts, clocks, colour scales and
+labelled colourbars from the run data. Scenes that previously stepped by
+nearest frame now interpolate linearly between recorded frames where
+appropriate (truss fracture stays event-sampled), and canvases render at a
+device-pixel-ratio-aware backing scale. Open the resulting HTML file locally.
+Choose an experiment and press Play, or drag the slider to inspect a specific
+time or position.
 
 ```sh
 cargo build --locked --release -p physis-cli
@@ -86,11 +93,71 @@ python3 examples/simulation/gallery.py --extended --output physis-gallery.html
 python3 examples/simulation/gallery.py --realism --output physis-realism.html
 ```
 
+The offline gallery covers the CSV contract, template assembly, JavaScript
+syntax and (when Chrome is available) headless scene/field-viewer
+screenshots in `python3 examples/simulation/test_gallery.py` (8 tests); the
+studio side is covered by `test_studio.py` (36 tests).
+
 For individual runs, add `target/release` to your PATH or substitute
 `./target/release/physis` for `physis`. Every experiment prints a summary.
 Add `--csv samples.csv` to write the numerical samples to a new file. Use a
 different filename for each run. For time-dependent models, output starts
 at time zero. Options use SI units. Use `--help` after a model name for defaults.
+
+## Cinematic 3D viewer
+
+For a cinematic 3D presentation, `cinematic.py` builds a self-contained
+offline WebGL2 page (no network, external libraries or fonts) from four runs:
+
+```sh
+python3 examples/simulation/cinematic.py --binary target/debug/physis \
+    --output /tmp/physis-cinematic.html
+```
+
+The result is a single ~6.9 MB HTML file embedding the renderer, page shell and
+packed data for:
+
+- **Rigid PBR** (`collide`): five bodies over a slate floor with instanced
+  GGX metallic-roughness shading, procedural environment IBL, a soft PCF
+  shadow map and ACES tone mapping.
+- **Splash** (`splash`): 2,099 WCSPH particles as a screen-space fluid
+  surface (depth splat and bilateral smoothing, reconstructed normals,
+  Fresnel environment reflection, screen-space refraction, Beer–Lambert tint
+  and speed-driven foam).
+- **Gas** (`blast --finite-rate --muscl`, 28³ default): volumetric ray
+  marching with blackbody fire plus soot-like extinction, a Schlieren-style
+  density-gradient line integral, and a false-colour pressure mode.
+- **Weather** (`weather.phys`, 16³ default): volumetric cloud, rain and smoke
+  ray marching with a directional sun, Henyey–Greenstein scattering,
+  extinction and a short light march for self-shadowing.
+
+The page offers play/scrub, orbit cameras, mode buttons, an HUD colour bar and
+legend carrying the packed data ranges, and an "About this view" panel listing
+assumptions and limits. The versioned `physis-cinematic/1` packing quantises
+scalar channels to uint16 over observed CSV min/max and decodes them back to
+physical units, so nothing is clipped or rescaled silently. Use `--scenes`
+for a subset, `--cache DIR` to reuse CSV runs, and `--help` for frame/grid
+options.
+
+**Honest limits.** Lighting, transfer functions and gains are cinematic, not
+calibrated radiative transfer: fire is blackbody emission from temperature
+with products used as a soot proxy (the solver has no soot model), Schlieren is
+an approximate `|grad rho|` line integral, and emission/extinction
+coefficients are visual choices recorded in the scene metadata. Weather uses
+coarse 16³ illustrative fields, not a forecast. The splash particles are coarse
+(5 cm spacing), their surface is a screen-space reconstruction rather than a
+converged free-surface solution, surface tension and air drag are off by
+default, and water absorption is exaggerated for readability. The HUD provides
+data-derived colour bars and legends, not scientific-mode axes; there is no
+SSAO or motion blur, and shocks are smoothed by the grid and trilinear
+sampling.
+
+Tests: `python3 examples/simulation/test_cinematic.py` checks the packed-data
+contract, shader/HTML structure and (when Chrome is available)
+headless-Chrome readiness and screenshots. The documented full run passed 206
+checks; `test_cinematic.py --full --screenshots DIR` additionally builds the
+default gallery and keeps 1440×900 screenshots (the run used
+`/tmp/physis-cinematic-shots`; the full HTML was 6,918,184 bytes).
 
 ## Save an experiment
 

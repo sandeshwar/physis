@@ -7,7 +7,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use physis_io::{HeatmapOptions, SeriesWriter, VtiImage, encode_png, render_heatmap};
+use physis_io::heatmap::{FigureOptions, render_heatmap_figure};
+use physis_io::{SeriesWriter, VtiImage, encode_png};
 
 use crate::simulate::{FinalField, FrameSink};
 
@@ -18,7 +19,10 @@ pub struct ExportOptions {
     pub vti: Option<PathBuf>,
     /// Final 2D field written as a PNG heatmap.
     pub png: Option<PathBuf>,
-    /// Pixel size of the PNG heatmap; the field's own extents when `None`.
+    /// Outer canvas size of the annotated PNG heatmap, e.g. `512x512`. The
+    /// field is fitted at its physical aspect ratio inside this canvas (with
+    /// transparent padding and a colourbar/axes legend), never stretched.
+    /// `None` picks a 512-pixel plot plus legend margins.
     pub png_size: Option<(u32, u32)>,
     /// Directory for a `.vti` frame series and its `.pvd` index.
     pub pvd: Option<PathBuf>,
@@ -245,12 +249,19 @@ fn encode_vti(field: &FinalField) -> Vec<u8> {
 }
 
 fn encode_heatmap(field: &FinalField, size: Option<(u32, u32)>) -> Result<Vec<u8>, String> {
-    let FinalField::TwoD { field, .. } = field else {
+    let FinalField::TwoD { name, field } = field else {
         return Err("a PNG heatmap needs a 2D field".to_owned());
     };
-    let (nx, ny) = field.extents();
-    let (width, height) = size.unwrap_or((nx as u32, ny as u32));
-    let image = render_heatmap(field, &HeatmapOptions::new(width, height))
+    // The figure renderer keeps the grid's physical aspect ratio (`dx * nx` by
+    // `dy * ny`), area-averages when the canvas is below grid resolution,
+    // prints coordinate axes and the field name, and draws an inferno
+    // colourbar labelled with the colour-range endpoints. Canvases too small
+    // for labels fall back to a plain aspect-fitted heatmap.
+    let mut options = FigureOptions::new(name);
+    if let Some((width, height)) = size {
+        options = options.with_size(width, height);
+    }
+    let image = render_heatmap_figure(field, &options)
         .map_err(|error| format!("could not render the heatmap: {error}"))?;
     Ok(encode_png(&image))
 }

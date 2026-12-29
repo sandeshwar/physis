@@ -17,7 +17,7 @@ fn parse_module(source: &str) -> Vec<Item> {
 fn examples_parse_and_round_trip_through_formatter() {
     for (name, source, expected_items) in [
         ("hot_sphere_2d", HOT_SPHERE, 12),
-        ("capillary_o2", CAPILLARY, 8),
+        ("capillary_o2", CAPILLARY, 9),
     ] {
         let items = parse_module(source);
         assert_eq!(items.len(), expected_items, "{name}: item count");
@@ -731,7 +731,7 @@ fn hot_sphere_has_complete_declaration_bodies() {
     assert_eq!(laws.len(), 3);
     assert_eq!(laws[0].name, "FluidMomentum");
     assert_eq!(laws[0].body.len(), 4);
-    assert_eq!(laws[0].conserves, ["momentum"]);
+    assert!(laws[0].conserves.is_empty());
 
     let couples: Vec<&physis_syntax::ast::Couple> = items
         .iter()
@@ -772,14 +772,14 @@ fn reaction_stoichiometry_has_the_blueprint_coefficients() {
             _ => None,
         })
         .expect("reaction declaration");
-    assert_eq!(reaction.conserves, ["atoms", "energy"]);
+    assert_eq!(reaction.conserves, ["atoms"]);
     let coefficients: Vec<Option<&str>> = reaction
         .reactants
         .iter()
         .map(|term| term.coefficient.as_deref())
         .collect();
     assert_eq!(coefficients, [None, Some("6")]);
-    assert_eq!(reaction.products.len(), 3);
+    assert_eq!(reaction.products.len(), 2);
     assert_eq!(reaction.entries.len(), 1);
 }
 

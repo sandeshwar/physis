@@ -251,9 +251,12 @@ pub fn two_stream(g: f64, tau: f64) -> Result<(f64, f64), DomainError> {
 ///
 /// This is a documented simple approximation (similarity-scaled
 /// exponential two-stream), not delta-Eddington: R + T <= 1 with the
-/// remainder absorbed. It reduces to two_stream at omega = 1, gives
-/// R = 0 at omega = 0, and (0, 1) at tau = 0 or in the g = 1
-/// pure-forward limit. Returns (reflectance, transmittance).
+/// remainder absorbed. It reduces to two_stream at omega = 1, and it
+/// enforces the exact limiting cases: at `tau = 0` it is `(0, 1)`; a
+/// purely absorbing slab (`omega = 0`) is Beer–Lambert `(0, e^{-tau})`;
+/// and at `g = 1` all scattering is forward, so only true absorption
+/// attenuates the beam: `(0, e^{-(1 - omega) tau})`. Returns
+/// `(reflectance, transmittance)`.
 pub fn two_stream_atmosphere(
     single_scatter_albedo: f64,
     g: f64,
@@ -262,8 +265,14 @@ pub fn two_stream_atmosphere(
     require_in_range(single_scatter_albedo, "single_scatter_albedo", 0.0, 1.0)?;
     require_in_range(g, "g", -1.0, 1.0)?;
     require_non_negative(tau, "tau")?;
-    if g == 1.0 || tau == 0.0 {
+    if tau == 0.0 {
         return Ok((0.0, 1.0));
+    }
+    if single_scatter_albedo == 0.0 {
+        return Ok((0.0, (-tau).exp()));
+    }
+    if g == 1.0 {
+        return Ok((0.0, (-(1.0 - single_scatter_albedo) * tau).exp()));
     }
     let omega_star = (1.0 - g) * single_scatter_albedo / (1.0 - g * single_scatter_albedo);
     let s = (1.0 - g) * tau;
@@ -437,22 +446,33 @@ mod tests {
         let (r2, t2) = two_stream(0.4, 1.5).unwrap();
         assert_close(r1, r2, 1e-12);
         assert_close(t1, t2, 1e-12);
-        // omega = 0: purely absorbing, no reflection.
+        // omega = 0: exact Beer-Lambert attenuation, no reflection.
         let (ra, ta) = two_stream_atmosphere(0.0, 0.0, 1.0).unwrap();
         assert_close(ra, 0.0, 0.0);
-        assert!(ta > 0.0 && ta < 1.0);
-        // Zero depth and pure forward limits.
+        assert_close(ta, (-1.0_f64).exp(), 1e-12);
+        let (ra, ta) = two_stream_atmosphere(0.0, 0.7, 2.5).unwrap();
+        assert_close(ra, 0.0, 0.0);
+        assert_close(ta, (-2.5_f64).exp(), 1e-12);
+        // Zero depth.
         assert_eq!(two_stream_atmosphere(0.5, 0.2, 0.0).unwrap(), (0.0, 1.0));
-        assert_eq!(two_stream_atmosphere(0.5, 1.0, 5.0).unwrap(), (0.0, 1.0));
+        // With forward scattering (g = 1) only absorption removes light.
+        let (rf, tf) = two_stream_atmosphere(0.5, 1.0, 5.0).unwrap();
+        assert_close(rf, 0.0, 0.0);
+        assert_close(tf, (-2.5_f64).exp(), 1e-12);
+        let (rc, tc) = two_stream_atmosphere(1.0, 1.0, 5.0).unwrap();
+        assert_close(rc, 0.0, 0.0);
+        assert_close(tc, 1.0, 0.0);
         // Deep absorbing slab: R approaches scaled albedo omega* (= omega
         // at g = 0), T -> 0, and R + T <= 1 everywhere on a small grid.
         let (rd, td) = two_stream_atmosphere(0.5, 0.0, 50.0).unwrap();
         assert_close(rd, 0.5, 1e-9);
         assert!(td < 1e-20);
-        for omega in [0.2, 0.6, 1.0] {
-            for tau in [0.5, 3.0] {
-                let (r, t) = two_stream_atmosphere(omega, 0.3, tau).unwrap();
-                assert!(r >= 0.0 && t >= 0.0 && r + t <= 1.0 + 1e-12);
+        for omega in [0.0, 0.2, 0.6, 1.0] {
+            for g in [-0.5, 0.0, 0.3, 0.85, 1.0] {
+                for tau in [0.5, 3.0] {
+                    let (r, t) = two_stream_atmosphere(omega, g, tau).unwrap();
+                    assert!(r >= 0.0 && t >= 0.0 && r + t <= 1.0 + 1e-12);
+                }
             }
         }
     }

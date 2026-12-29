@@ -138,7 +138,7 @@ summary:
 $ ./target/debug/physis check examples/hot_sphere_2d.phys
 ok: 12 items
 $ ./target/debug/physis check examples/capillary_o2.phys
-ok: 8 items
+ok: 9 items
 ```
 
 Syntax errors are `path:line:column: error: message`, with 1-based line and
@@ -776,15 +776,20 @@ diag/species.phys:1:15: error: expected a domain name
 
 The blueprint's atom and charge guarantees enter the checker through this
 declaration: a `formula` binding (a string or identifier, such as
-`formula: "C6H12O6"`) supplies atom counts, and a numeric `charge` binding
-supplies the elementary charge. A species without a formula is not in the
-checker's table, so a reaction that uses it gets an `unknown species` warning
-and skips atom balance for that side. The known species bindings are also
-typed: `D` and `diffusivity` are diffusivities (`m²/s`), and `charge` and
-`atoms` are dimensionless. The text-like properties `title`, `label`, `name`,
-`description`, `units` and `formula` need a string or identifier, and a
-`in`/`over` domain must be declared. Other binding names are accepted as
-arbitrary expressions.
+`formula: "C6H12O6"`) supplies atom counts, and a dimensionless integer-valued
+`charge` expression (for example `charge: 1`, `charge: 1.0` or
+`charge: 2 - 1`) supplies the elementary charge; non-integer or dimensioned
+charges are rejected. The separate `atoms` binding is not supported (use
+`formula`). A species without a formula is not in the checker's table: using
+it in a reaction with a conservation claim is an error; without a claim it is
+reported as a warning and no atom/mass balance is asserted. Builtin species are
+`Glucose` (C6H12O6), `O2`, `CO2`, `H2O`, `ATP` (ATP4-), `ADP` (ADP3-), `Pi`
+(HPO4^2-) and `H` (H+). A species declared in a domain may be referenced with a
+declared domain/body suffix; undeclared suffixes are not stripped. The known
+species bindings are also typed: `D` and `diffusivity` are diffusivities
+(`m²/s`). The text-like properties `title`, `label`, `name`, `description`,
+`units` and `formula` need a string or identifier, and an `in`/`over` domain
+must be declared. Other binding names are accepted as arbitrary expressions.
 
 ### `field`
 
@@ -1079,14 +1084,23 @@ stoich-term   = [ number ] ident ;
 
 A reaction has exactly one stoichiometric equation, followed by ordinary
 bindings such as `rate`. Coefficients are parsed as numeric tokens and must be
-integers for the checker. `conserves` is again a list of names; the checker does
-not use it to choose which balances to perform, because it checks atoms, molar
-mass and charge for every reaction with known species.
+positive integers for the checker (zero, negative and fractional coefficients
+are rejected). `conserves` accepts `atoms`, `mass` and `charge`; other names
+(for example `energy`) are rejected because the solver has no enthalpy model to
+verify them. When a claim is present the checker balances atoms, molar mass and
+charge for known species on both sides; unknown or unformulated species are
+errors under a claim. Without a claim, an unknown species is only a warning and
+no balance is asserted. Reactions whose stated conserved atoms include an
+element missing from the checker's table are rejected as unverifiable.
 
 ```phys
-reaction AerobicRespiration over Tissue conserves atoms, energy {
-    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+reaction AerobicRespiration over Tissue conserves atoms {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O
     rate: michaelis_menten(Vmax: 1.2<mol/(m³*s)>, Km: 0.015<mol/m³>, substrate: O2_tissue)
+}
+
+reaction ATPHydrolysis over Tissue conserves atoms, charge {
+    ATP + H2O -> ADP + Pi + H
 }
 ```
 
@@ -1103,34 +1117,35 @@ diag/reaction.phys:1:28: error: expected `->`
 The checker balances atom counts element by element, compares molar mass from
 the standard atomic weights in `physis-physir`, and compares net charge. The
 reaction's `over` domain set resolves against declared domains and bodies.
-Species come from a small builtin table (`Glucose`, `O2`, `CO2`, `H2O`, and
-`ATP` as a zero-atom energy carrier) plus any `species` declaration with a
-`formula` binding. An unknown species produces a warning and skips atom balance
-for the whole side. A reaction's `activation_energy` binding is typed in
-`J/mol` (for example `activation_energy: 40.0<kJ/mol>`). The text-like
-bindings `title`, `label`, `name`, `description`, `units` and `formula` need a
-string or identifier; other binding names remain uninterpreted.
+Species come from the builtin table (`Glucose`, `O2`, `CO2`, `H2O`, `ATP`,
+`ADP`, `Pi`, `H`) plus any `species` declaration with a `formula` binding. An
+unknown species is a warning only when no conservation claim is present; with a
+claim it is an error and no atom/mass/charge balance is asserted. A reaction's
+`activation_energy` binding is typed in `J/mol` (for example
+`activation_energy: 40.0<kJ/mol>`) but is not consumed by the currently
+supported rate laws. The text-like bindings `title`, `label`, `name`,
+`description`, `units` and `formula` need a string or identifier; other
+binding names remain uninterpreted.
 
-A `rate` binding (with `rate_law` accepted as an alias) is a typed rate law.
-The accepted forms are:
+A `rate` binding is a typed rate law; `rate_law` is not accepted as an alias
+and a reaction may declare only one `rate`. The accepted forms are:
 
-- `arrhenius(A: …, Ea: …, T: …)` — `A` is the rate constant, `Ea` is an
-  activation energy in `J/mol`, and `T` (optional) is a temperature in `K`.
-  `Ea` may be a quantity or the reaction's `activation_energy` binding; if
-  `Ea` is omitted, the `activation_energy` binding is used.
-- `mass_action(k: …)` — `k` has the rate-constant dimension for the reaction's
-  order.
-- `michaelis_menten(Vmax: …, Km: …, substrate: …)` — `Vmax` is a volumetric
-  rate in `mol/(m³*s)`, `Km` is a concentration in `mol/m³`, and `substrate`
-  names a declared or builtin species (or a species-valued field).
+- `mass_action(k: …)` — exactly one `k`, positive, with the rate-constant
+  dimension for the reaction's order; duplicate, unknown or extra arguments
+  are rejected.
+- `michaelis_menten(Vmax: …, Km: …, substrate: …)` — positive `Vmax` (a
+  volumetric rate in `mol/(m³*s)`), positive `Km` (a concentration in
+  `mol/m³`), and `substrate` naming a declared or builtin species (or a
+  species-valued field).
 - A plain expression whose dimension is the reaction's rate constant.
 
 The rate constant is `1/s` for a first-order reaction and `(m³/mol)^(n−1)/s`
 for order `n`, where `n` is the sum of the reactant stoichiometric
-coefficients. A value with any other dimension is rejected, an `Ea` identifier
-must name one of the reaction's bindings, an unknown `substrate` is an
-undefined reference, and an unknown rate-law name is reported. Unknown
-rate-law argument names and untypeable identifiers remain uninterpreted.
+coefficients (positive integers). A value with any other dimension is rejected,
+an unknown `substrate` is an undefined reference, and an unknown rate-law name
+is reported. `arrhenius(...)` is explicitly rejected by the checker because the
+current lowering does not implement it; unknown arguments and untypeable
+identifiers are rejected or remain uninterpreted as documented.
 
 ```phys
 domain Tissue : Volume3D<m>
@@ -1138,8 +1153,7 @@ species A in Tissue { formula: C2H4 }
 species B in Tissue { formula: C2H4 }
 reaction Isomerise over Tissue conserves atoms {
     A -> B
-    activation_energy: 40.0<kJ/mol>
-    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+    rate: mass_action(k: 1.0e10<1/s>)
 }
 ```
 
@@ -1348,8 +1362,10 @@ cover.
   conserved-density time derivative (`∂ρ/∂t - ∇·σ = source`, equivalently
   `∂ρ/∂t = ∇·σ + source`, so an outward flux `J` enters as `σ = -J`), or a
   zero-flux density rate (`∂ρ/∂t == 0`). A claim whose density rate is balanced only by a
-  source or sink is rejected. A source written alongside a divergence is
-  accepted as a balance with sources rather than a strict conservation law.
+  source or sink is rejected, as is a source written alongside a divergence:
+  strict conservation admits no unaccounted source. Both standard balance
+  forms (`∂ρ/∂t = ∇·σ` and `∂ρ/∂t + ∇·J = 0`) are accepted; contradictory signs
+  within one equation are rejected.
   Non-zero boundary terms (surface integrals and surface traces) in a law that
   claims conservation, and named divergences that use different flux symbols,
   are diagnosed because the checker cannot prove their cancellation or
@@ -1377,7 +1393,10 @@ cover.
   flux-continuity equations to match in sign and (when typeable) form and to
   agree in flux dimension and known constitutive symbols with the `conserves`
   laws over the coupled entities, and require a `traction` binding to be a
-  `Vector<Pa>` force per area. The checker cannot decide whether the declared
+  `Vector<Pa>` force per area. An undeclared `permeability` in a wall flux is
+  the documented fixed-concentration limit (`p → ∞`); every other undeclared
+  name in a flux is rejected, so a typo cannot silently take that path.
+  The checker cannot decide whether the declared
   domains/bodies actually touch or overlap geometrically, what a `flux(…)` call
   carries (it remains opaque), whether a couple-local alias denotes the law's
   flux, the orientation of an additive flux difference, or a traction balance
@@ -1406,7 +1425,8 @@ cover.
 - **Thermal and flow models.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
   `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
-  `conserves momentum` (or `conserves mass`) law is present it integrates
+  momentum law with a velocity time derivative is present (whether or not it
+  claims `conserves momentum` or `conserves mass`) it integrates
   incompressible flow with Boussinesq buoyancy reading the temperature field
   and Brinkman no-slip on the body, operator-split as momentum prediction,
   penalization, pressure projection, then energy transport. The coupled
@@ -1417,8 +1437,9 @@ cover.
   declares `gravity: (…)`, `vel`, `omega` or a constant couple `traction` is
   released: the net weight, the declared initial velocity/angular velocity, the
   uniform interface traction (integrated as `traction × 2πR` N on the
-  unit-depth disk) and the momentum the Brinkman
-  penalty removes from the fluid move it, the body region is re-rasterised each
+  unit-depth disk), the momentum the Brinkman penalty removes from the fluid,
+  and the pressure impulse and moment reconstructed from the projected potential
+  move it; the body region is re-rasterised each
   step, and its position, velocity, force, torque, declared traction and
   distance are reported. A body that declares none of them is held at its
   initial position. Without a
@@ -1428,9 +1449,11 @@ cover.
   cell-centred `Grid3D`. A momentum law lowers to the 3D coupled flow path; the
   default grid above the coupled solver's 64,000-cell budget (including the 80³
   example) stays conduction-only, while an explicit `--grid` runs the coupled
-  solve. A body that declares `gravity`, `vel`, `omega` or a constant couple
+  solve. Its momentum operator defaults to the TVD-limited second-order upwind
+  scheme. A body that declares `gravity`, `vel`, `omega` or a constant couple
   `traction` translates and rotates through the grid; a body that declares none
-  of them is held. The declared 3D traction is integrated as `traction × 4πR²`
+  of them is held. The 3D projection delivers the same reconstructed pressure
+  impulse and moment to the body. The declared 3D traction is integrated as `traction × 4πR²`
   N on the sphere. The coupled path puts the momentum prediction, Brinkman penalization, projection
   and thermal diffusion on the device at 32,768 cells or more and keeps them on
   the host below with a note; the 2D coupled path puts the momentum prediction,
@@ -1438,7 +1461,8 @@ cover.
   or more and keeps them on the host below. The 2D and 3D flow lowerings use
   no-slip bounds; a body-less 2D momentum module whose domain declares an
   `inflow` attribute takes the open-channel path (left-side inflow, right-side
-  zero-gradient outflow, homogeneous Dirichlet pressure outlet in 2D), and an
+  zero-gradient outflow, homogeneous Dirichlet pressure outlet in 2D; the 3D
+  open-channel path uses the same outlet treatment), and an
   elastic `SoftBody` that declares `max_stretch` resamples its material points
   when the particle axis exceeds the threshold.
   A single `reaction` declaration

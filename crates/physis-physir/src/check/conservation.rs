@@ -231,11 +231,13 @@ pub(crate) fn check_conservation(
             }
         }
 
-        // Check each equation independently. A valid flux in one equation
-        // cannot justify a reversed sign or an unbalanced source in another.
+        // Both standard balance sign conventions are valid: `∂ρ/∂t = ∇·σ`
+        // with σ = -J, and `∂ρ/∂t + ∇·J = 0`. What is not valid is one
+        // equation that mixes several density rates or several matching
+        // divergences with contradictory signs.
         if balances
             .iter()
-            .any(|balance| !balance.matching.is_empty() && !has_matching_sign(balance))
+            .any(|balance| signs_conflict(&balance.rates) || signs_conflict(&balance.matching))
         {
             diagnostics.push(error(
                 &law.name,
@@ -243,13 +245,18 @@ pub(crate) fn check_conservation(
                     quantity: quantity.clone(),
                 },
                 format!(
-                    "`conserves {quantity}` has the flux divergence with the same sign as the conserved-density time derivative; write the balance as ∂ρ/∂t = ∇·σ + source (or ∂ρ/∂t - ∇·σ = source, e.g. with σ = -J)"
+                    "`conserves {quantity}` has time derivatives or flux divergences with contradictory signs in one equation; use one density rate and one flux orientation"
                 ),
             ));
         }
 
+        // A source or sink is never part of a strict conservation law, even
+        // when a matching flux divergence is also present. Auxiliary equations
+        // in the same law that carry neither the density rate nor the claimed
+        // flux (for example constant checks in the thermal-phase examples) are
+        // not conservation balances and are left alone.
         if balances.iter().any(|balance| {
-            !balance.rates.is_empty() && balance.matching.is_empty() && balance.source
+            balance.source && (!balance.rates.is_empty() || !balance.matching.is_empty())
         }) {
             diagnostics.push(error(
                 &law.name,
@@ -257,7 +264,7 @@ pub(crate) fn check_conservation(
                     quantity: quantity.clone(),
                 },
                 format!(
-                    "`conserves {quantity}` has a non-zero source or sink with no divergence of the claimed flux `{flux}`; a source is not a strict conservation law"
+                    "`conserves {quantity}` has a non-zero source or sink alongside a conserved-density rate or the claimed flux `{flux}`; a source is not a strict conservation law"
                 ),
             ));
         }
@@ -297,19 +304,9 @@ pub(crate) fn check_conservation(
     }
 }
 
-/// Whether an equation carries a matching flux divergence with the balance
-/// sign, or a steady (no density rate) conservation balance.
-fn has_matching_sign(balance: &Balance) -> bool {
-    if balance.matching.is_empty() {
-        return false;
-    }
-    let Some(rate) = balance.rates.first() else {
-        return true;
-    };
-    if balance.rates.iter().any(|other| other != rate) {
-        return false;
-    }
-    balance.matching.iter().any(|sign| *sign != *rate)
+/// Whether a list of signs contains both orientations.
+fn signs_conflict(signs: &[Sign]) -> bool {
+    signs.windows(2).any(|pair| pair[0] != pair[1])
 }
 
 /// Collects the density-rate, matching-divergence and source information of one

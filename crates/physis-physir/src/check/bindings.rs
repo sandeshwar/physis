@@ -20,7 +20,7 @@ use physis_syntax::ast::{
 };
 
 use crate::calculus::rational_exponent;
-use crate::check::world::{World, error};
+use crate::check::world::{World, dimensionless_integer, error};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
 /// A named binding or attribute with a fixed dimension, and the unit text used
@@ -104,10 +104,6 @@ const SPECIES_BINDINGS: &[TypedName] = &[
     },
     TypedName {
         name: "charge",
-        unit: "1",
-    },
-    TypedName {
-        name: "atoms",
         unit: "1",
     },
 ];
@@ -232,18 +228,76 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
     diagnostics
 }
 
-/// Checks that the known bindings of a material match their dimensions.
-pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
-    let mut diagnostics = check_bindings(&material.name, &material.entries, MATERIAL_BINDINGS);
+/// A physical range a material or species binding must lie in.
+#[derive(Debug, Clone, Copy)]
+enum PropertyLimit {
+    /// Strictly positive (densities, heat capacities, reference temperatures,
+    /// elastic moduli).
+    Positive,
+    /// Non-negative (conductivities, viscosities, diffusivities).
+    NonNegative,
+    /// An isotropic Poisson ratio, strictly between `-1` and `0.5`.
+    Poisson,
+}
+
+impl PropertyLimit {
+    fn check(self, value: f64) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err("must be finite".to_string());
+        }
+        match self {
+            PropertyLimit::Positive if value > 0.0 => Ok(()),
+            PropertyLimit::Positive => Err(format!("must be positive, found `{value}`")),
+            PropertyLimit::NonNegative if value >= 0.0 => Ok(()),
+            PropertyLimit::NonNegative => Err(format!("must be non-negative, found `{value}`")),
+            PropertyLimit::Poisson if value > -1.0 && value < 0.5 => Ok(()),
+            PropertyLimit::Poisson => Err(format!(
+                "must lie strictly between -1 and 0.5, found `{value}`"
+            )),
+        }
+    }
+}
+
+/// The physical admissibility rule for a known material binding.
+fn material_property_limit(name: &str) -> Option<PropertyLimit> {
+    Some(match name {
+        "rho" | "rho0" | "cp" | "T_ref" | "E" | "youngs" => PropertyLimit::Positive,
+        "k" | "mu" | "viscosity" | "dynamic_viscosity" | "D" | "diffusivity" => {
+            PropertyLimit::NonNegative
+        }
+        "nu" | "poisson" => PropertyLimit::Poisson,
+        _ => return None,
+    })
+}
+
+/// Checks that the known bindings of a material match their dimensions and
+/// are physically admissible.
+pub(crate) fn check_material(world: &World, material: &Material) -> Vec<CheckDiagnostic> {
+    let material_env = binding_environment(world, MATERIAL_BINDINGS, &material.entries);
+    let mut diagnostics = check_bindings_in(
+        &material.name,
+        None,
+        &material.entries,
+        MATERIAL_BINDINGS,
+        &material_env,
+    );
     check_text_bindings_in(&material.name, None, &material.entries, &mut diagnostics);
-    let material_dimensions = binding_dimensions(&material.entries);
+    let material_constants = constant_bindings(BTreeMap::new(), &material.entries);
+    check_material_limits(
+        &material.name,
+        None,
+        &material.entries,
+        &material_constants,
+        &mut diagnostics,
+    );
     let material_targets = binding_names(&material.entries);
     diagnostics.extend(check_constitutive(
         &material.name,
         None,
         &material_targets,
-        &material_dimensions,
+        &material_env,
         &material.constitutive,
+        &material_constants,
     ));
     let mut seen = std::collections::BTreeSet::new();
     for phase in &material.phases {
@@ -259,11 +313,14 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
                 ),
             ));
         }
+        let mut phase_env = material_env.clone();
+        resolve_binding_dimensions(&phase.entries, &mut phase_env);
         diagnostics.extend(check_bindings_in(
             &material.name,
             Some(&phase.name),
             &phase.entries,
             MATERIAL_BINDINGS,
+            &phase_env,
         ));
         check_text_bindings_in(
             &material.name,
@@ -271,16 +328,23 @@ pub(crate) fn check_material(material: &Material) -> Vec<CheckDiagnostic> {
             &phase.entries,
             &mut diagnostics,
         );
-        let mut phase_dimensions = material_dimensions.clone();
-        phase_dimensions.extend(binding_dimensions(&phase.entries));
+        let phase_constants = constant_bindings(material_constants.clone(), &phase.entries);
+        check_material_limits(
+            &material.name,
+            Some(&phase.name),
+            &phase.entries,
+            &phase_constants,
+            &mut diagnostics,
+        );
         let mut phase_targets = material_targets.clone();
         phase_targets.extend(binding_names(&phase.entries));
         diagnostics.extend(check_constitutive(
             &material.name,
             Some(&phase.name),
             &phase_targets,
-            &phase_dimensions,
+            &phase_env,
             &phase.constitutive,
+            &phase_constants,
         ));
     }
     diagnostics
@@ -291,26 +355,171 @@ fn binding_names(entries: &[Binding]) -> std::collections::BTreeSet<String> {
     entries.iter().map(|binding| binding.name.clone()).collect()
 }
 
-/// The dimensions the checker knows for a material's bindings: the known
-/// material properties plus any binding whose expression is typeable.
-fn binding_dimensions(entries: &[Binding]) -> BTreeMap<String, Dimension> {
-    let mut dimensions = known_material_dimensions();
-    for binding in entries {
-        if let Ok(Some(dimension)) = expression_dimension(&binding.value) {
-            dimensions.insert(binding.name.clone(), dimension);
-        }
+/// Dimensions seeded by the module's declared fields, with the solver's
+/// temperature field `T` typed as kelvin unless a field declaration overrides
+/// it. Constitutive and material expressions see these symbols.
+fn field_seed_dimensions(world: &World) -> BTreeMap<String, Dimension> {
+    let mut dimensions = BTreeMap::new();
+    if let Ok(temperature) = parse_unit("K") {
+        dimensions.insert("T".to_string(), *temperature.dimension());
+    }
+    for (name, dimension) in world.field_dimensions() {
+        dimensions.insert(name.clone(), dimension);
     }
     dimensions
 }
 
-fn known_material_dimensions() -> BTreeMap<String, Dimension> {
-    MATERIAL_BINDINGS
+fn known_dimensions(known: &[TypedName]) -> BTreeMap<String, Dimension> {
+    known
         .iter()
         .filter_map(|spec| {
             let unit = parse_unit(spec.unit).ok()?;
             Some((spec.name.to_string(), *unit.dimension()))
         })
         .collect()
+}
+
+/// The dimension environment for a set of bindings: declared fields and `T`,
+/// the known binding dimensions, and every binding whose expression can be
+/// typed from those.
+fn binding_environment(
+    world: &World,
+    known: &[TypedName],
+    entries: &[Binding],
+) -> BTreeMap<String, Dimension> {
+    let mut dimensions = field_seed_dimensions(world);
+    dimensions.extend(known_dimensions(known));
+    resolve_binding_dimensions(entries, &mut dimensions);
+    dimensions
+}
+
+/// Resolves the declared bindings' own dimensions by fixed point, so a
+/// constitutive target declared through an expression can still be typed.
+fn resolve_binding_dimensions(entries: &[Binding], dimensions: &mut BTreeMap<String, Dimension>) {
+    let mut rounds = entries.len().saturating_mul(2).saturating_add(4);
+    loop {
+        if rounds == 0 {
+            break;
+        }
+        rounds -= 1;
+        let mut progressed = false;
+        for binding in entries {
+            let mut attempt = dimensions.clone();
+            attempt.remove(&binding.name);
+            if let Ok(Some(dimension)) = expression_dimension_with(&binding.value, &attempt)
+                && dimensions.get(&binding.name) != Some(&dimension)
+            {
+                dimensions.insert(binding.name.clone(), dimension);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+/// The constant scalar values of a binding list, resolved by fixed point in
+/// SI units. Bindings that depend on fields or unknown names are skipped.
+fn constant_bindings(
+    mut values: BTreeMap<String, f64>,
+    entries: &[Binding],
+) -> BTreeMap<String, f64> {
+    let mut rounds = entries.len().saturating_mul(2).saturating_add(4);
+    loop {
+        if rounds == 0 {
+            break;
+        }
+        rounds -= 1;
+        let mut progressed = false;
+        for binding in entries {
+            let mut others = values.clone();
+            others.remove(&binding.name);
+            if let Some(value) = evaluate_constant(&binding.value, &others) {
+                if values.get(&binding.name) != Some(&value) {
+                    values.insert(binding.name.clone(), value);
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    values
+}
+
+/// Evaluates a constant scalar expression in SI units.
+fn evaluate_constant(expr: &Expr, values: &BTreeMap<String, f64>) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Quantity { value, unit } => {
+            let unit = parse_unit(&unit.text).ok()?;
+            Some(evaluate_constant(value, values)? * unit.scale())
+        }
+        ExprKind::Ident(name) => values.get(name).copied(),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(-evaluate_constant(expr, values)?),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => evaluate_constant(expr, values),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let left = evaluate_constant(lhs, values)?;
+            let right = evaluate_constant(rhs, values)?;
+            match op {
+                BinOp::Add => Some(left + right),
+                BinOp::Sub => Some(left - right),
+                BinOp::Mul => Some(left * right),
+                BinOp::Div if right != 0.0 => Some(left / right),
+                BinOp::Pow if right.is_finite() && right.fract() == 0.0 => {
+                    if !(-i32::MAX as f64..=i32::MAX as f64).contains(&right) {
+                        return None;
+                    }
+                    Some(left.powi(right as i32))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reports constant material bindings that violate their physical range.
+fn check_material_limits(
+    declaration: &str,
+    phase: Option<&str>,
+    entries: &[Binding],
+    constants: &BTreeMap<String, f64>,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let context = phase
+        .map(|phase| format!(" in phase `{phase}`"))
+        .unwrap_or_default();
+    for binding in entries {
+        let Some(limit) = material_property_limit(&binding.name) else {
+            continue;
+        };
+        let mut others = constants.clone();
+        others.remove(&binding.name);
+        let Some(value) = evaluate_constant(&binding.value, &others) else {
+            continue;
+        };
+        if let Err(detail) = limit.check(value) {
+            let mut diagnostic = error(
+                declaration,
+                DiagnosticKind::MaterialProperty {
+                    binding: binding.name.clone(),
+                    detail: detail.clone(),
+                },
+                format!("binding `{}`{context} {detail}", binding.name),
+            );
+            diagnostic.fill_span(binding.value.span);
+            diagnostics.push(diagnostic);
+        }
+    }
 }
 
 /// Checks each constitutive equation's target and right-hand side against the
@@ -322,6 +531,7 @@ fn check_constitutive(
     targets: &std::collections::BTreeSet<String>,
     dimensions: &BTreeMap<String, Dimension>,
     equations: &[Constitutive],
+    constants: &BTreeMap<String, f64>,
 ) -> Vec<CheckDiagnostic> {
     let context = phase
         .map(|phase| format!(" in phase `{phase}`"))
@@ -365,6 +575,27 @@ fn check_constitutive(
                 &mut diagnostics,
             ),
         }
+        if let Some(limit) = material_property_limit(&equation.target) {
+            let mut others = constants.clone();
+            others.remove(&equation.target);
+            if let Some(value) = evaluate_constant(&equation.value, &others)
+                && let Err(detail) = limit.check(value)
+            {
+                let mut diagnostic = error(
+                    declaration,
+                    DiagnosticKind::MaterialProperty {
+                        binding: equation.target.clone(),
+                        detail: detail.clone(),
+                    },
+                    format!(
+                        "constitutive relation for `{}`{context} {detail}",
+                        equation.target
+                    ),
+                );
+                diagnostic.fill_span(equation.value.span);
+                diagnostics.push(diagnostic);
+            }
+        }
     }
     diagnostics
 }
@@ -372,8 +603,58 @@ fn check_constitutive(
 /// Checks that the known bindings of a species declaration match their
 /// dimensions, and that a species relation names a declared domain.
 pub(crate) fn check_species(world: &World, species: &Species) -> Vec<CheckDiagnostic> {
-    let mut diagnostics = check_bindings(&species.name, &species.entries, SPECIES_BINDINGS);
+    let env = binding_environment(world, SPECIES_BINDINGS, &species.entries);
+    let mut diagnostics = check_bindings_in(
+        &species.name,
+        None,
+        &species.entries,
+        SPECIES_BINDINGS,
+        &env,
+    );
     check_text_bindings_in(&species.name, None, &species.entries, &mut diagnostics);
+    let constants = constant_bindings(BTreeMap::new(), &species.entries);
+    for binding in &species.entries {
+        if binding.name == "atoms" {
+            diagnose_species_property(
+                &species.name,
+                "atoms",
+                "is not supported; declare a `formula` so atom counts come from the formula",
+                binding.value.span,
+                &mut diagnostics,
+            );
+            continue;
+        }
+        if binding.name == "charge"
+            && matches!(
+                expression_dimension_with(&binding.value, &env),
+                Ok(Some(dimension)) if dimension.is_dimensionless()
+            )
+            && let Err(detail) = dimensionless_integer(&binding.value)
+        {
+            diagnose_species_property(
+                &species.name,
+                "charge",
+                &detail,
+                binding.value.span,
+                &mut diagnostics,
+            );
+        }
+        if matches!(binding.name.as_str(), "D" | "diffusivity") {
+            let mut others = constants.clone();
+            others.remove(&binding.name);
+            if let Some(value) = evaluate_constant(&binding.value, &others)
+                && let Err(detail) = PropertyLimit::NonNegative.check(value)
+            {
+                diagnose_species_property(
+                    &species.name,
+                    &binding.name,
+                    &detail,
+                    binding.value.span,
+                    &mut diagnostics,
+                );
+            }
+        }
+    }
     if let Some(domain) = &species.domain
         && !world.domains.contains(domain)
     {
@@ -388,41 +669,63 @@ pub(crate) fn check_species(world: &World, species: &Species) -> Vec<CheckDiagno
     diagnostics
 }
 
+fn diagnose_species_property(
+    declaration: &str,
+    binding: &str,
+    detail: &str,
+    span: Span,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let mut diagnostic = error(
+        declaration,
+        DiagnosticKind::SpeciesProperty {
+            binding: binding.to_string(),
+            detail: detail.to_string(),
+        },
+        format!("binding `{binding}` {detail}"),
+    );
+    diagnostic.fill_span(span);
+    diagnostics.push(diagnostic);
+}
+
 /// Checks that the known bindings of a reaction declaration match their
 /// dimensions and that any `rate` binding is a typed rate law.
 pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDiagnostic> {
-    let mut diagnostics = check_bindings(&reaction.name, &reaction.entries, REACTION_BINDINGS);
+    let dimensions = binding_environment(world, REACTION_BINDINGS, &reaction.entries);
+    let mut diagnostics = check_bindings_in(
+        &reaction.name,
+        None,
+        &reaction.entries,
+        REACTION_BINDINGS,
+        &dimensions,
+    );
     check_text_bindings_in(&reaction.name, None, &reaction.entries, &mut diagnostics);
     if let Some(over) = &reaction.over {
         crate::check::balance::check_domain_set(world, &reaction.name, over, &mut diagnostics);
     }
-    let dimensions = reaction_dimensions(reaction);
-    for rate in reaction
+    for binding in &reaction.entries {
+        if binding.name == "rate_law" {
+            diagnostics.push(rate_law_error(
+                reaction,
+                "`rate_law` is not read by the reaction lowering; rename the binding to `rate`",
+            ));
+        }
+    }
+    let rates: Vec<&Binding> = reaction
         .entries
         .iter()
-        .filter(|binding| matches!(binding.name.as_str(), "rate" | "rate_law"))
-    {
+        .filter(|binding| binding.name == "rate")
+        .collect();
+    if rates.len() > 1 {
+        diagnostics.push(rate_law_error(
+            reaction,
+            "reaction declares more than one `rate` binding",
+        ));
+    }
+    if let Some(rate) = rates.first() {
         check_rate_law(world, reaction, &dimensions, &rate.value, &mut diagnostics);
     }
     diagnostics
-}
-
-/// Dimensions the checker knows for a reaction's bindings: the known
-/// `activation_energy` plus any binding whose expression is typeable. A `rate`
-/// law may refer to these by name.
-fn reaction_dimensions(reaction: &Reaction) -> BTreeMap<String, Dimension> {
-    let mut dimensions = BTreeMap::new();
-    for spec in REACTION_BINDINGS {
-        if let Ok(unit) = parse_unit(spec.unit) {
-            dimensions.insert(spec.name.to_string(), *unit.dimension());
-        }
-    }
-    for binding in &reaction.entries {
-        if let Ok(Some(dimension)) = expression_dimension_with(&binding.value, &dimensions) {
-            dimensions.insert(binding.name.clone(), dimension);
-        }
-    }
-    dimensions
 }
 
 /// Checks a reaction's `rate` binding, either a typed rate-law call or a plain
@@ -434,11 +737,23 @@ fn check_rate_law(
     value: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
+    // An invalid stoichiometric coefficient is reported by the stoichiometry
+    // pass, which also owns the rate constant's order.
+    let Some(order) = reaction_order(reaction) else {
+        return;
+    };
     if let ExprKind::Call { callee, args } = &value.kind {
-        check_rate_law_call(world, reaction, dimensions, callee, args, diagnostics);
+        check_rate_law_call(
+            world,
+            reaction,
+            dimensions,
+            order,
+            callee,
+            args,
+            diagnostics,
+        );
         return;
     }
-    let order = reaction_order(reaction);
     let Some(expected) = rate_constant_dimension(order) else {
         diagnostics.push(rate_law_error(
             reaction,
@@ -472,6 +787,7 @@ fn check_rate_law_call(
     world: &World,
     reaction: &Reaction,
     dimensions: &BTreeMap<String, Dimension>,
+    order: i64,
     callee: &Expr,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
@@ -484,8 +800,8 @@ fn check_rate_law_call(
         return;
     };
     match law.as_str() {
-        "arrhenius" => check_arrhenius(reaction, dimensions, args, diagnostics),
-        "mass_action" => check_mass_action(reaction, dimensions, args, diagnostics),
+        "arrhenius" => check_arrhenius(reaction, dimensions, order, args, diagnostics),
+        "mass_action" => check_mass_action(reaction, dimensions, order, args, diagnostics),
         "michaelis_menten" => check_michaelis_menten(world, reaction, dimensions, args, diagnostics),
         other => diagnostics.push(error(
             &reaction.name,
@@ -502,10 +818,10 @@ fn check_rate_law_call(
 fn check_arrhenius(
     reaction: &Reaction,
     dimensions: &BTreeMap<String, Dimension>,
+    order: i64,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let order = reaction_order(reaction);
     let Some(expected) = rate_constant_dimension(order) else {
         diagnostics.push(rate_law_error(
             reaction,
@@ -606,15 +922,22 @@ fn check_arrhenius(
             "`arrhenius` needs `Ea` or an `activation_energy` binding",
         ));
     }
+    // The checker can type an Arrhenius law, but the reaction lowering only
+    // builds mass-action and Michaelis-Menten rates. Report the unsupported
+    // law at check time rather than letting it pass and fail later.
+    diagnostics.push(rate_law_error(
+        reaction,
+        "`arrhenius` is not supported by the reaction lowering; use `mass_action` or `michaelis_menten`",
+    ));
 }
 
 fn check_mass_action(
     reaction: &Reaction,
     dimensions: &BTreeMap<String, Dimension>,
+    order: i64,
     args: &[Argument],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let order = reaction_order(reaction);
     let Some(expected) = rate_constant_dimension(order) else {
         diagnostics.push(rate_law_error(
             reaction,
@@ -623,46 +946,50 @@ fn check_mass_action(
         return;
     };
     let expected_unit = rate_constant_unit(order);
-    let mut has_k = false;
-    for argument in args {
-        match argument {
-            Argument::Named { name, value }
-                if matches!(name.as_str(), "k" | "rate" | "rate_constant") =>
-            {
-                has_k = true;
-                check_law_argument(
-                    reaction,
-                    &format!("`mass_action` argument `{name}`"),
-                    value,
-                    expected,
-                    &expected_unit,
-                    dimensions,
-                    diagnostics,
-                );
-            }
-            Argument::Named { name, .. } => diagnostics.push(rate_law_error(
-                reaction,
-                &format!("`mass_action` argument `{name}` is not recognized (expected `k`)"),
-            )),
-            Argument::Positional(value) => {
-                has_k = true;
-                check_law_argument(
-                    reaction,
-                    "`mass_action` argument `k`",
-                    value,
-                    expected,
-                    &expected_unit,
-                    dimensions,
-                    diagnostics,
-                );
-            }
-        }
-    }
-    if !has_k {
+    if args.len() != 1 {
         diagnostics.push(rate_law_error(
             reaction,
-            "`mass_action` needs a rate constant `k`",
+            if args.is_empty() {
+                "`mass_action` needs a rate constant `k`"
+            } else {
+                "`mass_action` needs exactly one rate constant `k`"
+            },
         ));
+        return;
+    }
+    match &args[0] {
+        Argument::Named { name, value }
+            if matches!(name.as_str(), "k" | "rate" | "rate_constant") =>
+        {
+            let construct = format!("`mass_action` argument `{name}`");
+            check_law_argument(
+                reaction,
+                &construct,
+                value,
+                expected,
+                &expected_unit,
+                dimensions,
+                diagnostics,
+            );
+            check_positive_law_argument(reaction, &construct, value, diagnostics);
+        }
+        Argument::Named { name, .. } => diagnostics.push(rate_law_error(
+            reaction,
+            &format!("`mass_action` argument `{name}` is not recognized (expected `k`)"),
+        )),
+        Argument::Positional(value) => {
+            let construct = "`mass_action` argument `k`";
+            check_law_argument(
+                reaction,
+                construct,
+                value,
+                expected,
+                &expected_unit,
+                dimensions,
+                diagnostics,
+            );
+            check_positive_law_argument(reaction, construct, value, diagnostics);
+        }
     }
 }
 
@@ -702,6 +1029,12 @@ fn check_michaelis_menten(
                     dimensions,
                     diagnostics,
                 );
+                check_positive_law_argument(
+                    reaction,
+                    "`michaelis_menten` argument `Vmax`",
+                    value,
+                    diagnostics,
+                );
             }
             "Km" => {
                 has_km = true;
@@ -712,6 +1045,12 @@ fn check_michaelis_menten(
                     km,
                     "mol/m³",
                     dimensions,
+                    diagnostics,
+                );
+                check_positive_law_argument(
+                    reaction,
+                    "`michaelis_menten` argument `Km`",
+                    value,
                     diagnostics,
                 );
             }
@@ -762,6 +1101,24 @@ fn check_michaelis_menten(
     }
 }
 
+/// Rejects a literal rate-law argument that is zero, negative or non-finite;
+/// the reaction lowering requires positive rate constants, `Vmax` and `Km`.
+fn check_positive_law_argument(
+    reaction: &Reaction,
+    construct: &str,
+    value: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    if let Some(magnitude) = evaluate_constant(value, &BTreeMap::new())
+        && !(magnitude.is_finite() && magnitude > 0.0)
+    {
+        diagnostics.push(rate_law_error(
+            reaction,
+            &format!("{construct} must be positive and finite, found `{magnitude}`"),
+        ));
+    }
+}
+
 fn check_law_argument(
     reaction: &Reaction,
     construct: &str,
@@ -801,26 +1158,30 @@ fn rate_law_error(reaction: &Reaction, detail: &str) -> CheckDiagnostic {
 }
 
 /// The reaction order used to type its rate constant: the sum of the reactant
-/// stoichiometric coefficients. An unparseable coefficient falls back to one
-/// because the stoichiometry pass reports it separately.
-fn reaction_order(reaction: &Reaction) -> i64 {
-    reaction
-        .reactants
-        .iter()
-        .map(|term| {
-            term.coefficient
-                .as_deref()
-                .and_then(|text| text.parse::<i64>().ok())
-                .filter(|coefficient| *coefficient > 0)
-                .unwrap_or(1)
-        })
-        .fold(0_i64, i64::saturating_add)
-        .max(1)
+/// stoichiometric coefficients, matching the lowering's order. Returns `None`
+/// when a coefficient is not a positive integer, because the stoichiometry
+/// pass owns that diagnostic.
+fn reaction_order(reaction: &Reaction) -> Option<i64> {
+    let mut total = 0_i64;
+    for term in &reaction.reactants {
+        let coefficient = match &term.coefficient {
+            None => 1,
+            Some(text) => match text.parse::<i64>() {
+                Ok(value) if value > 0 => value,
+                _ => return None,
+            },
+        };
+        total = total.saturating_add(coefficient);
+    }
+    Some(total)
 }
 
 fn rate_constant_dimension(order: i64) -> Option<Dimension> {
+    if order < 0 {
+        return None;
+    }
     let per_second = Dimension::dimensionless().div(&Dimension::base(Base::Time))?;
-    if order <= 1 {
+    if order == 1 {
         return Some(per_second);
     }
     let volume_per_mole = Dimension::base(Base::Length)
@@ -831,19 +1192,11 @@ fn rate_constant_dimension(order: i64) -> Option<Dimension> {
 }
 
 fn rate_constant_unit(order: i64) -> String {
-    if order <= 1 {
-        "1/s".to_string()
-    } else {
-        format!("(m³/mol)^{}/s", order - 1)
+    match order {
+        0 => "mol/(m³*s)".to_string(),
+        1 => "1/s".to_string(),
+        _ => format!("(m³/mol)^{}/s", order - 1),
     }
-}
-
-fn check_bindings(
-    declaration: &str,
-    bindings: &[Binding],
-    known: &[TypedName],
-) -> Vec<CheckDiagnostic> {
-    check_bindings_in(declaration, None, bindings, known)
 }
 
 fn check_bindings_in(
@@ -851,6 +1204,7 @@ fn check_bindings_in(
     phase: Option<&str>,
     bindings: &[Binding],
     known: &[TypedName],
+    dimensions: &BTreeMap<String, Dimension>,
 ) -> Vec<CheckDiagnostic> {
     let context = phase
         .map(|phase| format!(" in phase `{phase}`"))
@@ -861,7 +1215,7 @@ fn check_bindings_in(
             continue;
         };
         let expected = parse_unit(spec.unit).expect("declared binding units are valid");
-        match expression_dimension(&binding.value) {
+        match expression_dimension_with(&binding.value, dimensions) {
             Ok(Some(found)) if found != *expected.dimension() => {
                 let mut diagnostic = error(
                     declaration,

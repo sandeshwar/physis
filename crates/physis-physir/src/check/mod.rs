@@ -84,6 +84,36 @@ pub enum DiagnosticKind {
         /// The claimed invariant.
         quantity: String,
     },
+    /// A reaction claims a conservation invariant that stoichiometry cannot
+    /// establish or that the checker does not support.
+    ReactionConservation {
+        /// The claimed invariant.
+        quantity: String,
+    },
+    /// A reaction claims a balance the checker cannot verify, such as molar
+    /// mass for an element without a tabulated atomic weight.
+    UnverifiableBalance {
+        /// The claimed invariant.
+        quantity: String,
+        /// Why the balance cannot be verified.
+        detail: String,
+    },
+    /// A material binding is physically inadmissible, such as a negative
+    /// density or heat capacity.
+    MaterialProperty {
+        /// The binding name.
+        binding: String,
+        /// Why the value was rejected.
+        detail: String,
+    },
+    /// A species binding is malformed or unsupported, such as a non-integer
+    /// charge or the unsupported `atoms` binding.
+    SpeciesProperty {
+        /// The binding name.
+        binding: String,
+        /// Why the binding was rejected.
+        detail: String,
+    },
     /// A `conserves` clause has a non-zero boundary term that the checker
     /// cannot prove cancels.
     ConservationBoundary {
@@ -461,7 +491,7 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 diagnostics.extend(balance::check_domain(&world, domain));
             }
             Item::Material(material) => {
-                diagnostics.extend(bindings::check_material(material));
+                diagnostics.extend(bindings::check_material(&world, material));
             }
             Item::Species(species) => {
                 diagnostics.extend(bindings::check_species(&world, species));

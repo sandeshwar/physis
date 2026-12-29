@@ -203,7 +203,9 @@ fn disabled_resampling_matches_the_plain_mpm_step() {
         let plain_step = plain.step().unwrap();
         let resampled_step = resampled.step().unwrap();
         assert_eq!(resampled_step.resample.splits, 0);
-        assert_eq!(plain_step.total_energy, resampled_step.total_energy);
+        // `ResampledMpm` reports the instantaneous K + W + V_g; the plain
+        // `Mpm` report also exposes it alongside the leapfrog shadow total.
+        assert_eq!(plain_step.instantaneous_energy, resampled_step.total_energy);
         assert_eq!(plain_step.particle_mass, resampled_step.particle_mass);
         for (a, b) in plain.particles().iter().zip(resampled.particles()) {
             assert_eq!(a.position, b.position);

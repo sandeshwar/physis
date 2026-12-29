@@ -23,11 +23,15 @@ index is `VizError::OutOfRange`.
 Emission-absorption volume rendering of a 3D density field in the unit
 box `[0, 1]^3`: orthographic rays parallel to the view direction
 (camera placed by azimuth/elevation from the box centre), trilinearly
-sampled density as the absorption coefficient, white emission.
-Measured check: for uniform density the centre pixel matches the
-analytic transmittance to the six printed decimals in the test
-(`raymarch_uniform_centre_matches_analytic`, measured and analytic
-values printed at 6 decimal places); zero density renders all-zero.
+sampled density as the absorption coefficient, white emission. The view
+is framed to the projected box corners with a 5% margin and square
+pixels; image row 0 is the top (+up). The output of the helper is linear
+intensity; `to_grayscale_rgba` applies the sRGB transfer function when
+writing display bytes.
+Measured check: for uniform density the centre pixel is compared with
+the analytic transmittance (`raymarch_uniform_centre_matches_analytic`,
+printed at 6 decimals; the assertion allows 15% for 64-step quadrature);
+zero density renders all-zero.
 Limits: single scattering-free emission-absorption model, no transfer
 function beyond the caller's density scaling, box-normalised geometry
 (aspect and physical units are the caller's responsibility).
@@ -56,6 +60,62 @@ that uncertainty (e.g. as band/alpha modulation) into an RGBA image;
 overlay displays the caller's uncertainty field; it does not estimate
 one — uncertainty propagation lives in
 [validation](validation.md) (`physis-validation::uq`).
+
+### Heatmaps and annotated figures — `heatmap`
+
+`physis-io::heatmap` (re-exported from the crate root) maps a
+`Scalar2D` to RGBA pixels and, for CLI output, draws a labelled
+figure. Indexing is the same x-fastest convention as above, with the
+image rows flipped so `+y` points up.
+
+- **Colour table.** `INFERNO` is the canonical 256-entry *inferno*
+  table as sRGB bytes under CC0 (the matplotlib `mpl-colormaps`
+  data); `RAMP` is a backwards-compatible alias for the same table.
+  `ramp_color(t)` clamps `t` to `[0, 1]`, indexes
+  `round(t * 255)` and returns RGBA with alpha 255 (NaN maps to the
+  midpoint). The low end is near-black `(0, 0, 4)` and the high end
+  pale yellow `(252, 255, 164)`; relative luminance rises strictly at
+  every entry. This replaces the earlier five-stop plasma/inferno
+  hybrid.
+- **Rasteriser.** `render_heatmap(&field, &HeatmapOptions)` takes
+  `width`, `height`, an optional fixed colour `range` (`with_range`,
+  for shared animation scales) and a `sampling` mode
+  (`Sampling::Auto` is the default: area-average finite source cells
+  under each output pixel when minifying, otherwise sample pixel
+  centres; `Sampling::Nearest` and `Sampling::AreaAverage` force one
+  behaviour). Values outside a fixed range clamp; a constant field (or
+  zero-width range) maps to the ramp midpoint; non-finite cells are
+  transparent (`[0, 0, 0, 0]`); the field's finite minimum and maximum
+  map to 0 and 1 when no range is pinned.
+- **Annotated figure.** `FigureOptions` (`size`, `title`, `range`,
+  `sampling`; `with_size`/`with_range`/`with_sampling`) and
+  `render_heatmap_figure(&field, &options)` produce the CLI figure.
+  The field is fitted into the canvas at its physical aspect ratio
+  `dx * nx : dy * ny` (transparent letterbox padding, never
+  stretched); a 12-pixel inferno colourbar on the right is labelled
+  with the range minimum, midpoint and maximum; the axes carry
+  physical-coordinate ticks at the start, middle and end; and the
+  field name is the uppercase title. `size` is the outer canvas;
+  without it the plot's longer edge is 512 pixels plus legend margins.
+  A canvas too small for readable labels falls back to a plain,
+  aspect-fitted heatmap without a legend. `render_heatmap` remains
+  available for unannotated RGBA snapshots.
+
+`physis run --png PATH` writes this annotated figure for one 2D scalar
+field (`--field NAME` selects it) with the field name as title;
+`--png-size WxH` sets the outer canvas size (default: a 512-pixel plot
+plus legend margins). The physical extent comes from the grid spacing
+and cell count, so non-square domains stay non-square and mismatched
+canvas aspects get transparent padding; area-average downsampling is
+the default when the canvas is below grid resolution. `--png-size`
+requires `--png`, and 3D runs reject `--png` (`--vti`/`--pvd` serve
+3D output). Tests: `heatmap` unit tests cover the 256-entry table and
+strict luminance monotonicity, area averaging versus nearest sampling,
+extreme and NaN values, transparency and the constant-field midpoint,
+row order, fixed ranges, physical-aspect figures with a colourbar and
+the small-canvas fallback; `physis-cli` `export` tests check the PNG
+header, physical aspect, colourbar/axes/title pixels, letterboxing and
+the default legend-sized canvas.
 
 ## Scientific dataset formats (`physis-io::formats`)
 
@@ -144,6 +204,11 @@ API in `physis-io::viz`: `ffmpeg_available()`,
 `encode_video_mp4(frame_paths, fps, output)`,
 `encode_video_from_images(frames, fps, output, scratch)`, and
 `VideoError::{DimensionMismatch, FfmpegUnavailable, FfmpegFailed, Io}`.
+The encoding constants are public and shared with `studio.py`:
+`VIDEO_CRF` (`"18"`), `VIDEO_PIX_FMT` (`"yuv420p"`),
+`VIDEO_EVEN_FILTER`, `VIDEO_TAG_FILTER`, `VIDEO_FILTER`, and
+`STUDIO_VIDEO_FPS` (`12.0`, the studio's rate; the library encoders
+take the caller's `fps`).
 
 Pipeline: frames are handed to the external `ffmpeg` binary (invoked
 through `std::process::Command` only — no ffmpeg dependency at compile
@@ -151,10 +216,15 @@ time or link time) with the **concat demuxer**: a temporary list file
 written beside the output names each frame by absolute path plus a
 `duration 1/fps` directive, with the last frame repeated so its
 duration is honoured, and the list is removed again whether encoding
-succeeds or fails. Encoding is H.264 (`libx264`), `yuv420p`, `crf 18`,
-at the caller's `fps`, with odd frame sizes padded up to even
-dimensions (`yuv420p` requires them); a successful run is verified to
-have produced a non-empty output file. `encode_video_from_images`
+succeeds or fails. Encoding is H.264 (`libx264`), `yuv420p`,
+`crf 18`, with the shared filter chain `VIDEO_FILTER`:
+`VIDEO_EVEN_FILTER` pads odd frame sizes up to even dimensions
+(`yuv420p` requires them), then `VIDEO_TAG_FILTER` applies
+`setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`.
+`-frames:v` is pinned to the frame count so the output has exactly
+that many frames and duration `frames / fps`, and `-movflags
++faststart` moves the index to the front. A successful run is verified
+to have produced a non-empty output file. `encode_video_from_images`
 first writes each in-memory frame as `frameNNNN.png` in the caller's
 scratch directory (all frames must share one size) and then encodes
 those files; the scratch PNGs are left for the caller to inspect.
@@ -168,16 +238,37 @@ are `DimensionMismatch`; a missing frame is an `Io` error (resolved up
 front, not an opaque ffmpeg failure); ffmpeg exiting non-zero, or
 exiting cleanly with no/empty output, is `FfmpegFailed` carrying the
 exit status and captured stderr. The studio's Export video button and
-`studio.py --export-video` CLI use the same pipeline (see
-[studio](studio.md#editing-scenes)).
+`studio.py --export-video` CLI use the same constants, filter chain and
+exact frame count through a separate ffmpeg invocation; the page captures
+each frame at 2× the 1120×640 delivery canvas and downsamples before PNG
+encoding (see [studio](studio.md#editing-scenes)).
 
-Evidence: eight 64x48 gradient frames encode to an MP4 (measured
-~2600 bytes on the landing machine; the test asserts >1000 bytes and
-that no `.concat-` list is left behind), skipping cleanly when ffmpeg
-is unavailable; empty/missing-frame, invalid-fps and mismatched-size
-inputs error as above, and `ffmpeg_available()` matches an independent
-`ffmpeg -version` probe. Process-level E1 (EX-12): the encode path and
-its unavailable/error behaviour, not video quality or playback.
+Evidence: eight 64x48 gradient frames at 8 fps encode to an MP4 (the
+test asserts >1000 bytes and that no `.concat-` list is left behind),
+skipping cleanly when ffmpeg is unavailable; the ffprobe test checks
+H.264, `yuv420p`, BT.709 colour tags, frame rate, duration and even
+dimensions (an odd 65x47 input becomes 66x48), skipping when
+ffmpeg/ffprobe are absent; empty/missing-frame, invalid-fps and
+mismatched-size inputs error as above, and `ffmpeg_available()` matches
+an independent `ffmpeg -version` probe. The Python studio test probes the
+same properties for `studio.py --export-video` (3 frames at 12 fps,
+65x47 frames padded to 66x48, duration 0.25 s). Process-level E1 (EX-12):
+the encode path and its unavailable/error behaviour, not video quality or
+playback.
+
+## Cinematic WebGL2 viewer (separate from these scientific primitives)
+
+`examples/simulation/cinematic.py` builds a self-contained offline WebGL2
+viewer (`renderer.js` + `cinematic.html.in`) for four runs: rigid PBR with
+shadows and IBL, screen-space splash fluid, volumetric gas with blackbody
+fire/Schlieren/pressure modes, and volumetric cloud/rain/smoke. It is a
+cinematic presentation layer, not a scientific plotting mode: transfer
+functions and the blackbody/soot proxy are approximate, weather fields are
+coarse, splash uses 5 cm particles with screen-space reconstruction, and the
+HUD provides legends/colour bars rather than scientific axes; there is no
+SSAO or motion blur. Usage, scenes, limits and tests are in
+[Cinematic 3D viewer](simulations.md#cinematic-3d-viewer).
+
 ## Reproduce
 
 ```sh

@@ -57,6 +57,14 @@ cargo run --release -p physis-cli -- run examples/simulation/wave.phys --backend
 cargo run --release -p physis-cli -- simulate optics --mesh examples/simulation/prism.obj
 ```
 
+For a cinematic presentation of four scenes in one offline WebGL2 page, build
+the [cinematic viewer](docs/simulations.md#cinematic-3d-viewer):
+
+```sh
+python3 examples/simulation/cinematic.py --binary target/debug/physis \
+    --output /tmp/physis-cinematic.html
+```
+
 Specialized solvers also handle flow, spatial reactions, material-point
 mechanics and stochastic populations. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
@@ -109,7 +117,7 @@ to create a standalone replay of the bridge, dam break and pressure wave.
 - `physis check` accepts all sixteen reference examples, including
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
-  `examples/capillary_o2.phys` (`ok: 8 items`),
+  `examples/capillary_o2.phys` (`ok: 9 items`),
   `examples/hot_sphere_3d.phys` (`ok: 12 items`),
   `examples/conduction_2d.phys` (`ok: 10 items`),
   `examples/soft_block_2d.phys` (`ok: 4 items`),
@@ -152,7 +160,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195555141142
+max CFL: 0.015790723704268678
 peak upward velocity above sphere: 0.0007924005597212931 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
@@ -341,9 +349,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2314 tests** at 2026-12-29
-  (2265 library/integration plus 49 doctests; one ignored cylinder
-  refinement), so 2313 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2630 tests** at 2026-12-29
+  (2580 library/integration plus 50 doctests; one ignored cylinder
+  refinement), so 2629 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -365,6 +373,40 @@ See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2026-12-29 (accuracy and realism review): the [review](docs/reviews/accuracy-realism-2026-12-29.md)
+fixes are integrated. Flow: immersed bodies receive the pressure impulse and
+moment in 2D and 3D on both CPU and GPU; the CFL bound accounts for acceleration
+and temperature and reports the post-step Courant number; the absolute
+divergence gate defaults to `1e-4 s^-1`; 3D momentum advection defaults to
+`LimitedSecondOrderUpwind`; SST `ω` production uses `α(ω/k)P_k`; 2D and 3D
+momentum ledgers include boundary pressure and net boundary momentum, and the
+3D outlet is a homogeneous Dirichlet pressure outlet. Checker: strict `conserves`
+rejects unaccounted sources and contradictory signs; reaction conservation
+accepts only `atoms`, `mass` and `charge`, requires known formulas under a
+claim, evaluates charge expressions as integers, and validates material and
+species properties; ATP/ADP/HPO₄²⁻/H⁺ formulas and the `formula` binding replace
+the old atomless table (`atoms` is rejected). MPM: the fracture calibration now
+accounts for total work (`ε_f = 2G_c/(f_t ℓ_c)`), damage uses a multiaxial
+energy-equivalent strain with a tension gate, grip work is reported gross with
+the override work labelled as a work surplus rather than dissipation, and the
+standard linear solid is objective in the reference frame with Maxwell free
+energy and viscous dissipation, two-sided energy closures and a labelled shadow
+velocity. Materials: water and air density fits hold over their stated ranges
+(maximum 0.084% and 1.19% residuals), physical admissibility and SI unit
+canonicalization are enforced, and the validation statistics are renamed
+`chi2_per_observation` / `tolerance_coverage` with an explicit
+`reduced_chi2(p)`. Contact: opt-in box contact manifolds, rolling and torsional
+friction, material pairs, impulse restitution and solver residual/convergence
+diagnostics join the existing solver. Visual: an inferno colour lookup table,
+annotated aspect-fit PNG figures, a field viewer with axes, colourbar and
+slice/field ranges, and data-derived gallery scales replace the old fixed
+encodings; a new offline [cinematic WebGL2 viewer](docs/simulations.md#cinematic-3d-viewer)
+renders rigid PBR, splash, reacting-gas and weather scenes. Evidence: all slices
+carry the `2026-12-29-review` revision (27 independently reviewed), the astro and
+reacting-flow bounds are tightened and guarded (DOM01–DOM08), and the
+claims/evidence audits are refreshed. Remaining bounded limitations are listed
+at the end of the review.
 
 2026-12-25 (language and runtime wave): `physis-syntax` and `physis-physir`
 gained material `phase` blocks, `constitutive` equations with per-binding
@@ -388,10 +430,10 @@ is refreshed to 278 verified rows, and the workspace listed 1777 tests then
 
 2026-12-25 (newest validation wave): `physis-discir` gained inflow/outflow flow
 boundaries and the pressure outlet became a homogeneous Dirichlet condition in
-2D (the 3D projection balances the outlet flux), which removes the singular
+2D and 3D, which removes the singular
 open-domain Poisson problem and keeps the outlet divergence at round-off. The
 new channel fixtures match plane Poiseuille to 0.0827% at mid-channel in 2D and
-0.3485% in 3D, with 3D inlet/outlet flux matching to 2.66e-16. The cylinder
+0.4184% in 3D, with 3D inlet/outlet flux matching to 3.05e-14. The cylinder
 benchmark now uses the parabolic inlet: Re = 100 measures Cd 3.091/St 0.273 on
 the bounded 6-cell/D grid and Cd 3.28/St 0.287 on the 12-cell/D refinement, and
 Re = 200 measures Cd 2.749/St 0.280. Natural convection now includes de Vahl
@@ -413,7 +455,7 @@ and coarse-grid V-cycle: 6.2× at 256² and 59× at 512² against the CPU
 example: a `fluid: Water` body property couples a settling `SoftBody<Rubber>`
 block two-way to the 3D incompressible flow. The coupled advection is now TVD-limited second-order upwind (a
 minmod slope limiter) in the 2D momentum and thermal operators, the 3D thermal
-operator and the CLI's 3D momentum operator (`flow_config_3d` selects
+operator and the 3D momentum operator (`FlowConfig3D` defaults to
 `LimitedSecondOrderUpwind`, matching the 2D coupled path). Across the
 immersed-body temperature jump the limiter
 collapses to first-order upwind, so the buoyant plume stays inside the
@@ -526,7 +568,14 @@ soft body moves under its declared `gravity`. The CLI's 2D and 3D momentum opera
 2D and 3D thermal models advect with a TVD-limited second-order upwind
 reconstruction: the minmod limiter falls back to first-order upwind across the
 immersed-body temperature jump and is second order on smooth monotone fields,
-so the buoyant plume cannot manufacture a new temperature extremum.
+so the buoyant plume cannot manufacture a new temperature extremum; the library
+`FlowConfig3D` default is the same limiter. Immersed bodies in both dimensions
+receive the pressure force and moment reconstructed from the projected potential
+(the GPU paths reconstruct the same response). The 2D and 3D momentum ledgers
+book boundary pressure and net boundary momentum, so open-channel residuals close
+at round-off. The absolute divergence gate defaults to `1e-4 s^-1`; the CFL
+clamp includes acceleration and temperature bounds and the report records the
+post-step Courant number.
 `refine`/`sleep`/`target`
 are advisory notes;
 `refine` is reported as advisory while the explicit `--amr` driver is what
@@ -559,8 +608,7 @@ MPM resampling is selected by an elastic body's `max_stretch` property.
 `--upscale K` (with `--zoom-threshold`) runs the steady
 2D and 3D conduction comparison through `physis-scale`, and `--zoom-runtime`
 runs the unsteady zoom runtime on the same paths; unsteady upscaling outside
-them stays library-level. The 3D momentum operator uses the TVD-limited
-second-order upwind scheme.
+them stays library-level.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
 note and the run stays conduction-only (an explicit `--grid` runs the coupled
@@ -593,7 +641,8 @@ diagnostics carry the offending expression's source span.
   the tiled and adaptive modes, the 3D parity map, the conservation story and
   the not-wired table.
 - [Evidence registry](docs/evidence-registry.json): machine-readable
-  evidence registry (60 entries + 8 constants; 53 capability areas)
+  evidence registry (91 entries + 8 constants; 84 capability areas; 27
+  entries independently reviewed, 64 provisional owner assessments)
   behind the capability matrix, generated from `docs/evidence/*.json`
   and validated by `scripts/check-evidence.py`; see
   `docs/evidence/README.md`.
@@ -602,24 +651,27 @@ diagnostics carry the offending expression's source span.
   commands (`verify`/`converge`/`uncertainty`/`validate`/`benchmark`/
   `inspect`, `compile --explain`).
 - [Distributed execution](docs/distributed.md): halo exchange, scaling
-  metrics, and the explicitly unavailable MPI/multi-GPU backends.
+  metrics, process-pipe and feature-gated MPI transport; multi-GPU
+  adapters remain unavailable.
 - [Physics domains](docs/domains.md): radiation/EOS, thermoelasticity,
   induction, polarisation, Earth/atmosphere/ocean, flight attitude,
   orbital perturbations, ecology, reduced scenarios, MD, quantum and
   astro reference models.
 - [Visualisation and dataset formats](docs/visualization.md): ray
   marching, streamlines, sections, uncertainty overlays; XDMF/Zarr/npy
-  export with HDF5/NetCDF honestly unavailable.
+  export, pure-`std` NetCDF Classic, feature-gated HDF5 writing and PNG/
+  video output.
 - [Reproducibility](docs/reproducibility.md): the clean-checkout build script,
   the stages it runs and the measured cost of a cold build.
 - [Changelog](CHANGELOG.md): what each release contains and the commits behind
   it.
 
-Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all sixteen example programs, and the documented check/run output
-are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
-documentation cannot drift from the parser, checker or CLI without a test
-failure.
+Every ` ```phys ` block in `README.md`, the language reference, grammar,
+quickstart, architecture and `examples/**/*.md`, the example programs, and the
+documented check/run output are exercised by
+`crates/physis-cli/tests/docs_snippets.rs`; guides outside that set (for
+example all blocks in `docs/simulations.md`) are only partly covered and can
+drift unless another test parses them.
 
 ## Crates
 
@@ -637,11 +689,11 @@ Nineteen library crates, the `physis-cli` driver and the `xtask` task runner (20
 | `physis-space` | Sparse Morton-ordered bricks (2D and 3D), 2–4 bucket local time schedule, sleep/wake, 2D/3D octree refinement, and split/merge with conservative reflux |
 | `physis-reaction` | Rate laws, RK4 and stochastic solvers, spatial SSA in 2D and 3D with permeable walls, spatial 3D tau-leaping, 1D reaction–diffusion bridge; supplies the 2D tissue network and the 3D spatial solver for `physis run` |
 | `physis-scale` | Cell upscaling (2D/3D), effective-tensor bounds, on-demand zoom and an unsteady zoom runtime (2D/3D); laminate homogenisation bounds and POD by method of snapshots |
-| `physis-io` | VTK `.vti` and `.pvd` series plus PNG field export; XDMF-subset, Zarr-like store and `.npy` dataset exporters (HDF5/NetCDF `UnsupportedBackend`) and visualisation primitives (ray marching, streamlines, sections, uncertainty) — see [visualization](docs/visualization.md) |
+| `physis-io` | VTK `.vti` and `.pvd` series plus PNG field export; XDMF-subset, Zarr-like store, `.npy`, pure-`std` NetCDF Classic and feature-gated linked HDF5 exporters, and visualisation primitives (ray marching, streamlines, sections, uncertainty) — see [visualization](docs/visualization.md) |
 | `physis-ffi` | C ABI and Python host embedding; CPU-only `check`/`run_file`/`run_source`/`run_source_with_duration` entry points over the shared `physis-runtime` driver that emit the CLI's JSON |
 | `physis-mpm` | 3D material point method for large-deformation soft bodies, with scalar damage and fracture energy |
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
-| `physis-runtime` | Shared lowering (`lower`/`constitutive`) and `simulate` driver used by CLI and FFI, simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps), Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry; the `Session` stepper does not yet drive the CLI run loop |
+| `physis-runtime` | Shared lowering (`lower`/`constitutive`) and `simulate` driver used by CLI and FFI, simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps), Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry; the `Session` stepper drives eligible CPU equation programs in the CLI run loop, while other run kinds remain direct |
 | `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL import, Gmsh 2.2/4.1 ASCII import plus STEP point extraction and brep walker, SDF/CSG marching-tetrahedra meshing, tet/hex refinement, cut-cell volume fractions and Rivara remeshing (see [mesh](docs/mesh.md)) |
 | `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 20-record builtin library with a quadratic-T model, format-v1 JSON registry (pre-quadratic files still parse) and assignment provenance validation (see [materials](docs/materials.md)) |
 | `physis-validation` | Convergence-order fits, finite-difference Jacobians and Morris screening, seeded Monte Carlo/Sobol uncertainty quantification, and experiment comparison — behind the `physis` study commands (see [validation](docs/validation.md)) |

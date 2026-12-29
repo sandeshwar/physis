@@ -1,11 +1,12 @@
 {
   "slice": "physical",
-  "revision": "d48b05e",
+  "revision": "2026-12-29-review",
   "entries": [
     {
       "id": "PM-01",
       "area": "Simulation experiments (`physis simulate` / standalone `experiment`)",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "CLI functional, CSV, SI-conversion and failure-atomicity tests for the entry points; physics levels are those of the domain rows below",
       "formulation_doc": "docs/simulations.md",
       "tests": [
@@ -22,6 +23,7 @@
       "id": "PM-02",
       "area": "Rigid contact and fracture",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "analytic elastic impacts and exact inertia/precession, plus momentum and energy balances (contact, contact_tensor, fracture); no refinement-convergence claim; fracture splitting formulation is in docs/fracture.md, not in the linked contact-solver doc",
       "formulation_doc": "docs/contact-solver.md",
       "tests": [
@@ -38,6 +40,7 @@
       "id": "PM-03",
       "area": "Structures and earthquakes",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "frame mode/critical-load convergence and Newmark quadratic convergence to the closed-form step response (frame, seismic); truss closed-form cases; seismic governing equations (M u'' + C u' + K u = -M 1 a_ground) are in docs/seismic.md, not in the linked truss doc",
       "formulation_doc": "docs/truss.md",
       "tests": [
@@ -54,6 +57,7 @@
       "id": "PM-04",
       "area": "Deformable materials",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "z-bar analytic wave speed, J2 yield and damage-dissipation budget (material_3d); analytic bar wave-speed check (wave_speed)",
       "formulation_doc": "docs/adr/0013-material-point-method.md",
       "tests": [
@@ -70,6 +74,7 @@
       "id": "PM-05",
       "area": "Water and flooding",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "Ritter dam-break convergence and lake-at-rest balance (shallow); hydrostatic/Laplace checks (flood3d); exact droplet ballistics only (liquid)",
       "formulation_doc": "docs/fluids.md",
       "tests": [
@@ -86,6 +91,7 @@
       "id": "PM-06",
       "area": "Gas and reactions",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "Sod convergence to the exact profile (gas); exact mass-action solutions (gas_chemistry); analytic diffusion-length profile (spatial)",
       "formulation_doc": "docs/simulations.md",
       "tests": [
@@ -102,6 +108,7 @@
       "id": "PM-07",
       "area": "Weather",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "equilibrium, settling-flux and water/energy-budget checks (weather, weather_frozen); no observed-weather comparison; vertical-profile initialization is documented in docs/weather-profile.md",
       "formulation_doc": "docs/simulations.md",
       "tests": [
@@ -109,7 +116,7 @@
         "crates/physis-sim/tests/weather_frozen.rs"
       ],
       "reproduce": "cargo test --locked --release -p physis-sim --test weather",
-      "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. Reproduce currently fails 2 of 21 weather tests in the Wave-1 working tree (background_profile humidity at 1e-12 and unstable-layer smoke at 1e-13) after the uncommitted 9.81 to 9.80665 change in crates/physis-sim/src/weather.rs; re-verify green after the constants migration.",
+      "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. The earlier 9.81 to 9.80665 test-failure note is historical: the baseline weather tests pass at the reviewed tree.",
       "owner": "E - Domain-specific physics",
       "next_work": "Terrain forcing and comparison with observed weather remain open."
     },
@@ -117,6 +124,7 @@
       "id": "PM-08",
       "area": "Integrated environments",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "synchronized coupled-scene and CLI frame/export functional tests (coast, environment CLI); tree cantilever analytic displacement (landscape)",
       "formulation_doc": "docs/environment.md",
       "tests": [
@@ -133,13 +141,14 @@
       "id": "PM-09",
       "area": "Marine motion",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "closed-form drag, Archimedes and terminal-speed checks (marine); no convergence or field-data claim",
       "formulation_doc": "docs/marine.md",
       "tests": [
         "crates/physis-sim/tests/marine.rs"
       ],
       "reproduce": "cargo test --locked --release -p physis-sim --test marine",
-      "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. Reproduce currently fails archimedes_force_and_terminal_speed_match_closed_forms in the Wave-1 working tree: buoyancy() now uses 9.80665 while the test expects 9.81 at 1e-12 (uncommitted change in crates/physis-sim/src/marine.rs; code and test agree at slice revision d48b05e); re-verify green after the constants migration.",
+      "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. The earlier 9.81 to 9.80665 test-failure note is historical: the marine Archimedes/terminal-speed check passes at the reviewed tree.",
       "owner": "E - Domain-specific physics",
       "next_work": "Two-way feedback on the water requires further coupling."
     },
@@ -147,6 +156,7 @@
       "id": "PM-10",
       "area": "Electrical and thermal fields",
       "evidence_level": "E1",
+      "review_status": "independent",
       "level_scope": "constant-field/parabolic-slab exact checks and homogeneous-box analytic heating at tested configurations (electrostatic, electrothermal); no refinement study cited",
       "formulation_doc": "docs/simulations.md",
       "tests": [
@@ -162,6 +172,7 @@
       "id": "PM-11",
       "area": "Sound, light and electromagnetic waves",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "second-order convergence to exact duct/plane-wave solutions (acoustics, em); Snell/Fresnel analytic cases only (optics)",
       "formulation_doc": "docs/simulations.md",
       "tests": [
@@ -178,6 +189,7 @@
       "id": "PM-12",
       "area": "Gravity and orbits",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "Kepler return at fourth order plus long-run invariants (orbit); incident-flux/albedo budget checks (solar; the solar.rs budget is the weather-air solar-energy ledger, distinct from the orbit flux/equilibrium checks in orbit.rs)",
       "formulation_doc": "docs/orbit.md",
       "tests": [
@@ -193,6 +205,7 @@
       "id": "PM-13",
       "area": "Mesh import, quality and repair",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "analytic tet/surface volumes (right tet 1/6 and regular tet 1/(6*sqrt(2)) to <1e-12), quality counts for degenerate/inverted/boundary/non-manifold elements, repair (weld/flip/remove/compact) to correct positive volumes, and refinement preserving volume to <1e-12 relative with single-tet max edge 1.4142135624 -> 0.8660254038 (mesh, io, quality, repair, refine); physis mesh CLI functional and rejection tests; bounded to the stated fixtures, no general meshing claim",
       "formulation_doc": "docs/mesh.md",
       "tests": [
@@ -212,6 +225,7 @@
       "id": "PM-14",
       "area": "SDF constructive geometry and meshing",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "exact sphere/box/cylinder distances and CSG signs to 1e-12 (sdf); marching-tetrahedra sphere r=0.5 signed volume 0.5071924682 at resolution 12 (3.13% relative error vs analytic 0.5235987756) -> 0.5194762165 at resolution 24 (0.79%), fine error asserted smaller than coarse; hollow subtraction (0.6 minus offset 0.3 spheres, resolution 20) volume 0.7875451480 vs analytic 0.7916813487 (0.52%)",
       "formulation_doc": "docs/mesh.md",
       "tests": [
@@ -227,6 +241,7 @@
       "id": "PM-15",
       "area": "Versioned materials library",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "functional checks only: 20 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; quadratic-T model (temp_coeff2_per_k2 zero for every builtin property) with linear coefficients pinned exactly for water and air density; format-v1 registry JSON round-trip (writer always emits temp_coeff2_per_k2; parser accepts its omission as zero, format stays v1) with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
       "formulation_doc": "docs/materials.md",
       "tests": [
@@ -244,6 +259,7 @@
       "id": "PM-16",
       "area": "Molecular dynamics",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): NVE argon-like Lennard-Jones fixture measured relative energy drift 3.3e-5 over 2000 steps (asserted <1e-4), momentum relative drift <1e-12, minimum-image pair forces, velocity-Verlet integration (md)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -258,6 +274,7 @@
       "id": "PM-17",
       "area": "Quantum wavepacket propagation",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): split-step Fourier (Strang) TDSE norm drift measured 8e-14 over the tested propagation; harmonic-oscillator half-period sign flip reproduced to 1e-6; exact particle-in-a-box and harmonic spectra (quantum)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -272,13 +289,14 @@
       "id": "PM-18",
       "area": "Astrophysical reference models",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 sinc profile/first zero pi and n=3 first zero 6.89684862 reproduced to ~1e-8 relative in printed fixtures (assertions deliberately looser, <1%/<2%); Schwarzschild perihelion precession within 0.42% of the first-order formula on the tested configuration (astro)",
+      "review_status": "provisional",
+      "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 first zero 3.141592730427 vs pi (2.4e-8 rel.) and n=3 first zero 6.8968486380 vs 6.89684862 (2.6e-9 rel.), with the n=1 profile at xi=1,2,3 within 1.4e-12 relative of sin(xi)/xi; tests assert zeros <1e-6 and profile <1e-9; Schwarzschild perihelion precession 0.0104004288 rad/orbit vs first-order 0.0103568989 (0.42% relative, asserted <0.5%) on the tested configuration (astro)",
       "formulation_doc": "docs/domains.md",
       "tests": [
         "crates/physis-sim/src/astro.rs"
       ],
       "reproduce": "cargo test --locked -p physis-sim --lib astro -- --nocapture",
-      "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate. No stellar evolution, galactic dynamics or cosmology.",
+      "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate (the 0.42% agreement is a consistency check on one configuration, not an independent benchmark or convergence study). No stellar evolution, galactic dynamics or cosmology.",
       "owner": "E - Domain-specific physics",
       "next_work": "Reviewed astrophysical-fluids and stellar-structure spikes."
     },
@@ -286,6 +304,7 @@
       "id": "PM-19",
       "area": "Radiation exchange and equations of state",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): blackbody emissive power, Wien displacement and two-surface enclosure net exchange against analytic values (radiation); van der Waals critical point for CO2 Tc=303.78 K vs 304.1 K experiment (within 0.2%; asserted <2%) and Pc=7.394e6 Pa (eos)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -301,6 +320,7 @@
       "id": "PM-20",
       "area": "Thermoelasticity and electromagnetic induction",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): free thermal strain alpha*dT and fully constrained stress/force -E*alpha*dT (thermoelastic); Faraday/Lenz EMF (incl. N-turn and mutual), solenoid inductance mu0*N^2*A/l, reluctance/flux and 1/2*L*I^2 hand values (induction)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -316,13 +336,14 @@
       "id": "PM-21",
       "area": "Polarisation and radiative transfer",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): Jones rotation/polarizer intensities, polarized Fresnel s/p reflectance-transmittance and two-stream hemispheric reflect/transmit against analytic cases (polarization)",
       "formulation_doc": "docs/domains.md",
       "tests": [
         "crates/physis-sim/src/polarization.rs"
       ],
       "reproduce": "cargo test --locked -p physis-sim --lib polarization -- --nocapture",
-      "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a hemispheric approximation, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
+      "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a similarity-scaled hemispheric approximation with exact Beer-Lambert pure-absorption and pure-forward-scattering limits, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
       "owner": "E - Domain-specific physics",
       "next_work": "Stokes-vector handling for partially polarized light; multi-stream transfer."
     },
@@ -330,6 +351,7 @@
       "id": "PM-22",
       "area": "Earth, atmosphere and ocean models",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): Darcy flux and confined-aquifer 1D head solve with face fluxes, wave1d analytic cases (earth); emission temperature, dry adiabatic lapse rate and potential temperature closed forms (atmosphere); M2/S2/N2/K1/O1 harmonic constituent sums (ocean)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -346,6 +368,7 @@
       "id": "PM-23",
       "area": "Flight attitude dynamics",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): quaternion kinematics coupled to body-frame Euler equations with diagonal inertia, RK4 propagation, torque-free fixture checks (aero6dof)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -360,6 +383,7 @@
       "id": "PM-24",
       "area": "Orbital perturbations",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): first-order secular J2 nodal regression and apsidal precession against closed forms; ISS-like orbit measured -5.02 deg/day nodal rate (asserted within 20% of -5 deg/day) (perturbations)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -374,6 +398,7 @@
       "id": "PM-25",
       "area": "Ecology population dynamics",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): Lotka-Volterra coexistence equilibrium (gamma/delta, alpha/beta) and linearised period 2pi/sqrt(alpha*gamma) near equilibrium, logistic-growth closed form, classic RK4 integration (ecology)",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -388,6 +413,7 @@
       "id": "PM-26",
       "area": "Integrated environment scenarios",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "E1: eight reduced coupled scenarios (coastal flooding, earthquake response, bridge failure, landslide, aircraft flight, ocean ecosystem, planetary environment, wildfire) each carrying internal balance/analytic checks (mass, load equilibrium, equilibrium deflection, integral identities) (scenarios) Depth round 3 migration: coastal_flooding and ocean_ecosystem execute through run_exchange with zero measured deviation (coastal bitwise, ocean exact totals, rollback test); six scenarios remain bespoke (scenarios).",
       "formulation_doc": "docs/domains.md",
       "tests": [
@@ -402,6 +428,7 @@
       "id": "PM-27",
       "area": "Delaunay mesh generation",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): 2D Delaunay by Bowyer-Watson (delaunay_2d/delaunay_2d_with_boundary) - supertriangle insertion, cavity replacement by circumcircle containment (3x3 incircle determinant, 1e-12 tol), trimming to convex hull, CCW triangles, input-order nodes at z=0; empty-circle verified on 200 random points, hull area exact, jittered-grid min interior angle 35.7deg (interior-jittered bound) (delaunay)",
       "formulation_doc": "docs/mesh.md",
       "tests": [
@@ -416,13 +443,14 @@
       "id": "PM-28",
       "area": "Reacting flow",
       "evidence_level": "E2",
-      "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps; propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829, band-asserted); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow).",
+      "review_status": "provisional",
+      "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps (asserted <=1e-10); propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829; test asserts ratio in 0.75-0.90); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow)",
       "formulation_doc": "docs/domains.md",
       "tests": [
         "crates/physis-sim/src/reacting_flow.rs"
       ],
       "reproduce": "cargo test --locked -p physis-sim --lib reacting_flow -- --nocapture",
-      "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is ratio-to-estimate (0.829), not validation against measured flame data; coupling lives in physis-sim, not a discir flow solver.",
+      "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is a bounded ratio (0.829, asserted 0.75-0.90) to a thermal-theory estimate, not validation against measured flame data; coupling lives in physis-sim, not a discir solver.",
       "owner": "E - Domain-specific physics",
       "next_work": "Advective/flow-coupled reacting transport; detailed kinetics and temperature-dependent transport; measured flame-speed datasets."
     },
@@ -430,6 +458,7 @@
       "id": "PM-29",
       "area": "3D Delaunay and prism boundary layers",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): Delaunay3D Bowyer-Watson (supertetrahedron factor 20, circumsphere (1-1e-12) containment, degenerate-tet rule) \u2014 single-tet volume exact, cube corners and cube-plus-face/body-centres fill unit volume, random point sets use every point with empty-sphere asserted, collinear/coplanar/duplicate rejections; prism extrusion along area-weighted vertex normals with geometric growth \u2014 single-triangle exact volume, equal-thickness uniform growth, winding-following direction, cube-layer volume 0.190144 vs naive area*thickness 0.300 and corrected ideal 0.173205 with the vertex-normal deviation documented and asserted (delaunay3d, prism).",
       "formulation_doc": "docs/mesh.md",
       "tests": [
@@ -445,6 +474,7 @@
       "id": "PM-30",
       "area": "STEP planar brep meshing",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): read_step_brep_mesh/read_step_brep_mesh_detailed triangulate ADVANCED_FACE entities on PLANE surfaces with a single usable outer bound (ear-clipping concave loops, CARTESIAN_POINT node deduplication, sense-directed normals); a cube of six planar faces meshes to 8 nodes/12 triangles with signed volume 1.0 to <1e-9 and zero skipped faces; single square, flipped-sense, hole-face skip (counted, empty mesh) and circle-surface skip (counted and named in unsupported_surfaces) asserted (io).",
       "formulation_doc": "docs/mesh.md",
       "tests": [
@@ -459,6 +489,7 @@
       "id": "PM-31",
       "area": "Materials-by-design loop",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded, pipeline demonstration): static T=0 Lennard-Jones FCC virial estimate (md pressure_tensor/fcc_lattice/estimate_uniaxial_moduli; reduced C11=109.4 C12=63.0 E=63.4 nu=0.365 K=78.5, slope SE 0.638) recorded as lj_fcc_argon_model rev 1 (density 1839.78 kg/m3, E=2.671948e9 Pa, nu=0.365382, K=3.308054e9 Pa) in a 21-material registry with round-trip and validated full-coverage beam assignment (n=6, 343 nodes, 1296 elements); P2 FEM imposed-extension check recovers the MD Young modulus within 2.75% (E_check=2.745338e9 Pa, 5% gate); BFGS aspect optimisation meets required stiffness (aspect 1.388712, stiffness 4.008091e8 vs required 4.007922e8 N/m); claim limited to pipeline consistency - MD-estimated modulus recovered by FEM within 2.75pct on the imposed-extension check, not experimental validation of argon (md analytic tests, materials_design example, materials_design_loop driver).",
       "formulation_doc": "docs/materials-design.md",
       "tests": [

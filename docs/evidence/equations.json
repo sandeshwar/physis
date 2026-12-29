@@ -1,11 +1,12 @@
 {
   "slice": "equations",
-  "revision": "d48b05e",
+  "revision": "2026-12-29-review",
   "entries": [
     {
       "id": "EQ-01",
       "area": "Equation compiler",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "smooth-mode convergence (accuracy, optional stencil, two-level 8->16 refinement), analytic mean plus conservation (compiler), exact gyro/oscillator and shared-rate solutions (vector_laws, mass_matrix), and masked conservation (region)",
       "formulation_doc": "docs/equations.md",
       "tests": [
@@ -24,6 +25,7 @@
       "id": "EQ-02",
       "area": "Time integration",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "discrete-mode match and first-order temporal convergence (imex, two dt levels); temporal refinement to the Neumann mode (global_newton, two step counts) plus discrete cross-diffusion solution",
       "formulation_doc": "docs/equations.md",
       "tests": [
@@ -39,6 +41,7 @@
       "id": "EQ-03",
       "area": "Solid heat transfer",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "cosine convergence and affine exactness (tetra); volume and mean preserved on refinement (solid CLI)",
       "formulation_doc": "docs/solid.md",
       "tests": [
@@ -54,6 +57,7 @@
       "id": "EQ-04",
       "area": "Grid exchange",
       "evidence_level": "E2",
+      "review_status": "independent",
       "level_scope": "E2 (bounded) for overlap: analytic exponential exchange rates and energy conservation asserted to ~2e-10 relative (uniform fields, partial cell, hot/cold patch, stiff and zero-conductance limits) across nonmatching 2D/3D grid pairings; no grid-convergence order claimed for non-uniform fields. coupling3d particle transfer asserted against Stokes/Schiller-Naumann terminal velocity within 10% (measured 0.15%) with momentum-ledger closure <1e-10.",
       "formulation_doc": "docs/grid-exchange.md",
       "tests": [
@@ -69,6 +73,7 @@
       "id": "EQ-05",
       "area": "Continuum flow and heat",
       "evidence_level": "E3",
+      "review_status": "independent",
       "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.0910/St 0.2730 vs published 3.22/0.30); the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
       "formulation_doc": "docs/architecture.md",
       "tests": [
@@ -89,6 +94,7 @@
       "id": "EQ-06",
       "area": "DAE integration",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "analytic exponential-decay endpoint (y within 1e-6, z within 1e-10) and nonlinear reciprocal system y=1/(1+t) with constraint residual <1e-10 at stored steps; inconsistent z0 projection (dae)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -103,6 +109,7 @@
       "id": "EQ-07",
       "area": "Tensor elasticity",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "transverse shear standing-mode period errors 2.61% (nx=16), 0.64% (nx=32), 0.16% (nx=64) vs analytic L/c_s=1; rigid-translation null response <1e-14; momentum drift 2.1e-17 over 200 steps (tensor)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -117,6 +124,7 @@
       "id": "EQ-08",
       "area": "Weak-form finite elements",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "manufactured-solution L2 errors n=4/n=6/n=8 = 1.87e-2/8.19e-3/4.58e-3 (ratio err4/err8=4.09 over one h halving, order ~2.0) and variable-conductivity case 1.87e-2 -> 4.56e-3 (fem)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -131,6 +139,7 @@
       "id": "EQ-09",
       "area": "Eigenproblems and optimisation",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "known 2x2/diagonal spectra, SPD reconstruction and orthonormality residuals <1e-11, 1D Laplacian modes vs analytic 2-2cos(pi/6) (eigen); analytic quadratic gradient within 1e-7, BFGS quadratic minimiser within 1e-6 (f<1e-12) and Rosenbrock f<1e-8 (optimize)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -146,6 +155,7 @@
       "id": "EQ-10",
       "area": "Stochastic integrators",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "seeded path reproducibility is exact; pure-diffusion summed variance 2.917 vs exact 3 at t=1, OU long-path variance 0.195 vs stationary 0.2133, GBM means within asserted 15% band of exp(0.5) (measured ~9% low, 400 seeded paths) (stochastic)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -160,6 +170,7 @@
       "id": "EQ-11",
       "area": "Advanced time integration",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "BDF2 decay error ratios in (3,5) per dt halving (order ~2.0) and stiff manufactured error <1e-3 at t=2; velocity-Verlet position error <0.02 at t=10 with energy error below explicit Euler; RK45 decay <1e-7 and oscillator <1e-4 at t=20 (integrators)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -174,6 +185,7 @@
       "id": "EQ-12",
       "area": "Lattice Boltzmann",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "Poiseuille centreline velocity 0.045250 vs analytic 0.045375 (-0.3%, H=11); equilibrium moments match rho/momentum to 1e-13; mass drift <1e-10 over 500 forced steps (lbm)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -188,6 +200,7 @@
       "id": "EQ-13",
       "area": "Smoothed particle hydrodynamics",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "cubic-spline kernel Simpson normalisation 1.000000000000; interior uniform-lattice density ratio 1.000862 vs m/h^2 (+0.09%); pairwise heat drift 1.2e-16 relative and relaxation to uniform mean (sph)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -202,6 +215,7 @@
       "id": "EQ-14",
       "area": "Sparse linear algebra and conditioning",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "CSR matvec matches dense definition to 1e-12 (fixed-seed rectangular), dense round-trip/identity/storage rejection asserted, Gershgorin enclosure exactly [1,3] for [[2,1],[1,2]], PCG Jacobi Poisson recovery max error <1e-9, SSOR 21 vs Jacobi/identity 58 iterations at tol 1e-10 on poisson2d(16) (sparse)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -216,6 +230,7 @@
       "id": "EQ-15",
       "area": "Convergence, sensitivity and uncertainty",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): observed-order log-log least-squares fit reproduces analytic orders on controlled error sequences; finite-difference Jacobian matches analytic derivatives on tested models; simplified Morris screening and first-order Saltelli pick-freeze Sobol indices on tested model functions (convergence, sensitivity, uq)",
       "formulation_doc": "docs/validation.md",
       "tests": [
@@ -232,6 +247,7 @@
       "id": "EQ-16",
       "area": "Experimental validation comparison",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "E1: bias/RMSE/coverage/chi-squared-per-degree-of-freedom arithmetic verified on synthetic labelled measurements with stated uncertainties (experiment); CLI validate path tested end-to-end on a fixture dataset (study_commands)",
       "formulation_doc": "docs/validation.md",
       "tests": [
@@ -247,6 +263,7 @@
       "id": "EQ-17",
       "area": "Homogenisation, POD and model selection",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): laminate parallel (arithmetic) / series (harmonic) identities to 1e-12 on hand values and the 2D cell problem reproducing them to solver tolerance (homogenization); POD method-of-snapshots energy truncation and rank-1 exactness via the physis-equations Jacobi eigensolver (pod); fidelity-selection priority truth table including three-step hysteresis (selection)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -263,6 +280,7 @@
       "id": "EQ-18",
       "area": "DAE classification in the equation compiler",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); nonlinear pointwise laws kept in Program (Program::dae_pointwise()) and solved in-loop by coupled per-cell Newton (FD Jacobian, 50 iterations, scaled tol 1e-12) at initialisation, stages and accepted steps; analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent explicit chain, nonlinear pointwise z*z==y gives y(1)=0.25 within 1e-6 including inconsistent z0=3 and a coupled two-field system, spatial algebraic law (div-grad term) remains a compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification) Depth round 3: spatially coupled Helmholtz laws (canonical forms z == <expr> + a*div(grad z) and additive rearrangements, single field, constant a) are classified (Program::spatial_algebraic()) and solved in-loop; manufactured test asserts against the discrete rate 1/(1+a*lambda_h), not the continuous eigenvalue (classification).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -277,6 +295,7 @@
       "id": "EQ-19",
       "area": "Tensor law classification and elasticity dispatch",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu}/ThermoElastic2d{lambda,mu,alpha} with lame_mu/shear_modulus and alpha/thermal_expansion (optional t_ref) material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; thermoelastic variant dispatches a frozen-temperature slice (temperature scalar in a stress statement): constrained 20 K rise gives exact hydrostatic sigma=-2(lambda+mu)alpha*dT with sigma_xy=0 and bitwise agreement with the direct library run, zero-alpha reproduces plain isotropic bitwise, missing alpha binding classifies as plain isotropic; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification); CLI reachability: isotropic and thermoelastic .phys programs run via physis run to exit 0 and TensorLaw programs exit 2 with the explicit runtime error and no lowering panic (classification_cli) Depth round 3: anisotropic variant AnisotropicElasticity2d{c=[C11,C22,C12,C66,C16,C26]} (required c11,c22,c12,c66, optional c16,c26 default 0, no Lame binding) with Sylvester PD validation; ambiguous Lame+Voigt and alpha+C specifications are compile errors; isotropic-C reproduces the plain isotropic dispatch bitwise; downstream session/lower arms handle the variant (classification).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -293,6 +312,7 @@
       "id": "EQ-20",
       "area": "Discontinuous Galerkin",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): 1D nodal LGL periodic advection-diffusion, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5; SIPG diffusion via with_diffusivity (penalty sigma=10, combined stable_dt min(CFL*h/(a*p^2), CFL*h^2/(nu*(p+1)^4))): pure-diffusion sine amplitude error 8.2e-5 at t=1 with refinement ratio 15.2, advection-diffusion traveling wave L2 1.2e-6, nu=0 bitwise identical to advection-only (dg)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -307,6 +327,7 @@
       "id": "EQ-21",
       "area": "Fourier spectral methods",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): derivative/laplacian spectral accuracy <1e-10 (derivative >100x below same-grid finite difference), heat integrating factor exact (relative <1e-10), advection exact whole-cell shift and analytic half-cell shift (spectral) Depth round 3: nonlinear pseudo-spectral Burgers (burgers_integrate, 2/3-rule dealiased, RK4) landed as separate area EQ-28 (inviscid energy drift 3.46e-15, linear-limit decay 4.95e-9, viscous steepening measured); this row remains the linear-operator evidence.",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -321,6 +342,7 @@
       "id": "EQ-22",
       "area": "PIC/FLIP particle-grid methods",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; incompressible pressure projection on by default in new() (with_projection(false) reproduces the previous unprojected pipeline): sinusoidal divergence L2 ~44 -> ~4e-13 in one projected step (asserted >100x), vigorous projected FLIP retained fraction ~0.175 over 300 steps vs unprojected blow-up ~1e33; gentle-vortex FLIP retention far above PIC; opt-in free-surface pressure (off by default): packed liquid-cell CG with homogeneous Dirichlet phi=0 half-cell faces (coefficient 2, no mean subtraction when a Dirichlet face is present, fully-liquid case identical to the default operator), static pool bounded and slosh rises/bounded; opt-in vorticity confinement (off by default, epsilon=0): Fedkiw force eps*h*w*(Ny,-Nx) applied before projection, confined retained KE measured ~35x the unconfined baseline at eps=2 (asserted >1.2x and < initial; flipped sign would dissipate faster, verifying the Fedkiw sign) (picflip) Depth round 3 (opt-in, off by default): multiphase variable-density projection (harmonic face densities) and CSF (Brackbill) surface tension with documented sign convention (kappa=-div(n_hat), F=sigma*kappa*grad(alpha), auto-enables multiphase for sigma>0); static-droplet Young-Laplace jump measured 0.936 vs sigma/R=1.0 (asserted within 25pct); hydrostatic filled-tank variant rejected in-test (Neumann walls are through-flow; free-surface pool used instead) (picflip).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -335,6 +357,7 @@
       "id": "EQ-23",
       "area": "Algebraic multigrid",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9; anisotropic poisson2d_aniso(16, eps=0.01) is faster than isotropic (7 cycles, mean factor 0.032 to 1e-10, semicoarsening along x) and convection_diffusion_2d (upwind, nonsymmetric) takes 75 plain GMRES(30) iterations vs 6 AMG-preconditioned GMRES iterations at tol 1e-9 (anisotropic Poisson GMRES: 105 vs 6 at 1e-10) (amg) Depth round 3 robustness: rotated-anisotropy 9-point stencil exactly symmetric (poisson2d_aniso_rotated); anonymized strength symmetrisation fix; ILU(0) preconditioner exact on tridiagonal systems (residual 1.9e-15); stationary AMG V-cycle diverges on the tested high-Peclet operator (documented witness) while AMG-GMRES takes 6 iterations vs plain GMRES 99 and ILU-GMRES 7 (amg).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -349,6 +372,7 @@
       "id": "EQ-24",
       "area": "Vector elasticity FEM",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): P1 tetrahedral vector elasticity (-div sigma(u)=f, Voigt K_e=V_e*B^T*C*B, lumped nodal load, Dirichlet by elimination, Jacobi-PCG tol 1e-12) with manufactured-solution L2 errors 0.118/0.0644/0.0275 at n=3/4/6 (strictly decreasing), rigid translation preserved, strain energy positive under deformation and zero for rigid modes, no-Dirichlet-node singular case and invalid Lame parameters (mu<=0, lambda<-mu) rejected (fem_elastic in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -363,6 +387,7 @@
       "id": "EQ-25",
       "area": "Quadratic (P2) finite elements",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): P2 (10-node quadratic tetrahedral) Poisson -div(k grad u)=f by lift of a P1 TetMesh (vertices + deduplicated edge midpoints in fixed local order), barycentric shape functions Ni=Li(2Li-1), Nij=4LiLj, exact degree-2 four-point tetrahedron quadrature for the stiffness integrand, Dirichlet elimination on all P2 nodes, Jacobi-PCG tol 1e-12; manufactured L2 strictly decreasing with err2/err4=7.38 over one h halving (measured order ~3, asserted >5), P1/P2 same-quadrature error ratio 7.06 at n=4 (asserted >3), quadrature exactness to degree 2 and partition of unity asserted (fem_p2 in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -377,6 +402,7 @@
       "id": "EQ-26",
       "area": "2D discontinuous Galerkin",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): 2D tensor-product nodal LGL periodic advection-diffusion on uniform rectangles, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined advective/diffusive stable_dt, CFL=0.1, RK4, nu=0 diffusion terms skipped); degree-2 diagonal advection over one period: L2 refinement ratios 8.98/8.30 at ne=6/12/24 (order ~3), pure-diffusion relative amplitude error 1.3e-4, advection-diffusion traveling decaying wave, integral conserved, constant preserved, nu=0 bitwise advection-only (dg2d)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -391,6 +417,7 @@
       "id": "EQ-27",
       "area": "3D discontinuous Galerkin",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): 3D tensor-product nodal LGL periodic advection-diffusion on uniform boxes, degrees 1-3, lumped tensor-product mass, upwind face fluxes split by normal-velocity sign, SIPG diffusion (sigma=10, combined stable_dt, RK4, nu=0 skipped); degree-2 p2 errors 6.15e-2/1.61e-2/6.32e-3 at ne=4/6/8 (ratios 3.8/2.55 explained by (8/6)^3 scaling), diffusion relative error 1.9e-3, integral conserved, constant preserved (dg3d)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -405,6 +432,7 @@
       "id": "EQ-28",
       "area": "Spectral nonlinear Burgers",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): pseudo-spectral periodic Burgers u_t+u*u_x=nu*u_xx (burgers_integrate) with 2/3-rule dealiasing and RK4 on power-of-two grids; inviscid (nu=0) energy drift 3.46e-15, linear-limit viscous decay error 4.95e-9, viscous steepening measured (spectral burgers_tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -419,6 +447,7 @@
       "id": "EQ-29",
       "area": "P2 vector elasticity FEM",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): P2 (10-node quadratic tet) vector elasticity -div sigma(u)=f on the P1 lift (fem_elastic_p2: barycentric P2 shapes, degree-2 quadrature exact for stiffness, 30x30 Ke, Dirichlet per component on all P2 nodes, Jacobi-PCG 1e-12); manufactured L2 0.0954/0.0275/0.0120 at n=2/3/4 (ratio 7.95), P1-lifted comparison 6.63, rigid translation/rotation preserved (fem_elastic_p2 in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -433,6 +462,7 @@
       "id": "EQ-30",
       "area": "Anisotropic elasticity dispatch",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): TensorClassification::AnisotropicElasticity2d{c=[C11,C22,C12,C66,C16,C26]} (required c11,c22,c12,c66 Pa, optional c16,c26 default 0, no Lame binding) for the isotropic structural pattern; Sylvester PD validation; ambiguous Lame+Voigt and alpha+C are compile errors; dispatch to Elasticity2d with packed stiffness (session/lower arms landed) and isotropic-C bitwise regression vs plain isotropic (classification, tensor)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -449,6 +479,7 @@
       "id": "EQ-31",
       "area": "RANS turbulence closures",
       "evidence_level": "E1",
+      "review_status": "provisional",
       "level_scope": "E1 (source-term tests only): Spalart-Allmaras (cb1 0.1355, cb2 0.622, sigma 2/3, cv1 7.1, cw2 0.3, cw3 2, kappa 0.41; fv1 analytic at chi=1, large-chi asymptote to nu_tilde, positive production) and k-omega SST Wilcox-2006/Menter blending (k/omega eddy viscosity when unlimited, inner-at-wall/outer-far blending limits, Bradshaw limiter nu_t <= k/omega, omega source sign flip at predicted equilibrium; wall pinning SA zero nu_tilde, SST k/omega floors, bounded finite stepped fields, eddy_viscosity_field pointwise agreement) (turbulence).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -463,6 +494,7 @@
       "id": "EQ-32",
       "area": "Implicit Newton-Krylov time integration",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): Jacobian-free Newton-Krylov BDF1/BDF2 (matrix-free FD Jacobian-vector products, restarted GMRES, Eisenstat-Walker forcing, backtracking line search) matches a direct dense solve on a linear BDF2 step to 1.865e-14 (3 Newton, 4 Krylov, 14 rhs evals); 50-step reaction-diffusion matches the dense-Jacobian integrators BDF2 reference to 9.592e-14 (max 7 Newton/step, 583 total Krylov, 1239 rhs evals); stiff manufactured cos error 6.292e-5 at dt=0.1 (asserted <1e-3); blow-up ODE fails NonConverged naming Newton/Krylov/rhs counts (implicit).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -477,6 +509,7 @@
       "id": "EQ-33",
       "area": "DG advection routing in the compiler",
       "evidence_level": "E2",
+      "review_status": "provisional",
       "level_scope": "E2 (bounded): AdvectionClassification routes constant-velocity single-field periodic pure-advection laws to discir DG at degree 2 \u2014 DgAdvection1d per-fiber Dg1d (negative velocity via reflected fiber) matching direct library references bitwise, DgAdvection2d matching direct Dg2d bitwise, LGL-weighted cell averages, nominal-step subdivision; diffusion-containing, source, non-periodic, nonconstant-velocity and zero-velocity laws are not DG-classified; initial-state overrides rejected for DG programs (classification).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
@@ -493,7 +526,8 @@
       "id": "EQ-34",
       "area": "Published correlation datasets",
       "evidence_level": "E1",
-      "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA0012 linear-range lift (Abbott & Von Doenhoff) as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
+      "review_status": "provisional",
+      "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA 0012 symmetric linear-range lift as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
       "formulation_doc": "docs/validation.md",
       "tests": [
         "crates/physis-validation/src/experiments_data.rs",

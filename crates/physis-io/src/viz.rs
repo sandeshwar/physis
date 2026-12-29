@@ -9,11 +9,11 @@
 //! sits in the direction `(cos el cos az, cos el sin az, sin el)` from the box
 //! centre, where `azimuth` and `elevation` are in radians. Rays are
 //! orthographic, parallel to the view direction. Image column `0..dims[0]`
-//! runs along the right vector `u` and image row `0..dims[1]` along the up
-//! vector `v`, both orthonormalised from the view direction (world z is the
-//! preferred up, replaced by world x near the poles). Output is grayscale
-//! emission-absorption: white emission, absorption coefficient equal to the
-//! trilinearly sampled density.
+//! runs along the right vector `u` and image row `0..dims[1]` from top to
+//! bottom along the up vector `v`, both orthonormalised from the view
+//! direction (world z is the preferred up, replaced by world x near the
+//! poles). Output is grayscale emission-absorption: white emission,
+//! absorption coefficient equal to the trilinearly sampled density.
 //!
 //! Streamline convention: the velocity grid spans the unit square
 //! `[0, 1]^2` with samples at `i / (nx - 1)`, `j / (ny - 1)` (a single
@@ -25,7 +25,9 @@ use std::fmt;
 
 use physis_discir::{Grid2D, Location, Scalar2D};
 
-use crate::heatmap::{HeatmapOptions, render_heatmap};
+use crate::heatmap::{
+    HeatmapOptions, area_average_slice, auto_is_area, nearest_index, render_heatmap,
+};
 use crate::png::RgbaImage;
 
 /// Errors returned by the fallible visualisation helpers.
@@ -186,14 +188,16 @@ fn normalize(v: [f64; 3]) -> [f64; 3] {
 /// Orthographic emission-absorption ray marching over the unit box.
 ///
 /// Returns grayscale intensities in `[0, 1]`, row-major, of size
-/// `dims[0] * dims[1]`: one value per image column and row. Each ray is
-/// marched with `steps` samples spread evenly over its chord through the
-/// box (sample spacing `dt = chord_length / steps`); at each sample the
-/// absorption coefficient is the trilinearly sampled density (negative or
-/// non-finite samples count as zero) and the emission is white, so a
-/// uniform density `sigma` yields exactly `1 - exp(-sigma * L)` per ray
-/// with `L` that ray chord length through the box. Rays missing the box
-/// `steps == 0`, or a zero image dimension, yield zeros.
+/// `dims[0] * dims[1]`: one value per image column and row. The view is
+/// framed to the projected unit-box corners with a 5% margin and square
+/// pixels (the box is centred in the image). Each ray is marched with
+/// `steps` samples spread evenly over its chord through the box (sample
+/// spacing `dt = chord_length / steps`); at each sample the absorption
+/// coefficient is the trilinearly sampled density (negative or non-finite
+/// samples count as zero) and the emission is white, so a uniform density
+/// `sigma` yields exactly `1 - exp(-sigma * L)` per ray with `L` that ray
+/// chord length through the box. Rays missing the box, `steps == 0`, or a
+/// zero image dimension, yield zeros.
 ///
 /// # Panics
 ///
@@ -239,10 +243,29 @@ pub fn raymarch_volume(
         centre[1] + to_camera[1] * 2.0,
         centre[2] + to_camera[2] * 2.0,
     ];
+    // Fit the projected unit box into the image, preserving square pixels
+    // and leaving a 5% margin so no face is clipped.
+    let mut half_s = 0.0f64;
+    let mut half_t = 0.0f64;
+    for dx in [-0.5f64, 0.5] {
+        for dy in [-0.5f64, 0.5] {
+            for dz in [-0.5f64, 0.5] {
+                let offset = [dx, dy, dz];
+                let s = right[0] * offset[0] + right[1] * offset[1] + right[2] * offset[2];
+                let t = up[0] * offset[0] + up[1] * offset[1] + up[2] * offset[2];
+                half_s = half_s.max(s.abs());
+                half_t = half_t.max(t.abs());
+            }
+        }
+    }
+    let aspect = width as f64 / height as f64;
+    let fit_t = (half_t * 1.05).max(half_s * 1.05 / aspect);
+    let fit_s = fit_t * aspect;
     for iy in 0..height {
-        let t = ((iy as f64 + 0.5) / height as f64) * 2.0 - 1.0;
+        // Row 0 is the top of the image: +up, matching PNG row order.
+        let t = (1.0 - ((iy as f64 + 0.5) / height as f64) * 2.0) * fit_t;
         for ix in 0..width {
-            let s = ((ix as f64 + 0.5) / width as f64) * 2.0 - 1.0;
+            let s = (((ix as f64 + 0.5) / width as f64) * 2.0 - 1.0) * fit_s;
             let origin = [
                 base[0] + right[0] * s + up[0] * t,
                 base[1] + right[1] * s + up[1] * t,
@@ -405,7 +428,9 @@ pub fn uncertainty_alpha(std: &[f64]) -> Vec<f64> {
 /// Renders `mean` with the crate heatmap ramp and writes the normalised
 /// `std` (see [`uncertainty_alpha`]) into the alpha channel, so uncertain
 /// cells are the most opaque. Resampling to `options` pixels matches
-/// [`render_heatmap`] exactly (nearest neighbour, rows flipped).
+/// [`render_heatmap`] exactly (area average when minifying, nearest
+/// neighbour otherwise, rows flipped); the alpha channel uses the same
+/// footprint and is left transparent where the mean has no finite sample.
 ///
 /// # Errors
 ///
@@ -438,16 +463,22 @@ pub fn render_uncertainty_rgba(
         VizError::DimensionMismatch(format!("cannot render {nx} x {ny} field: {e}"))
     })?;
     let alpha = uncertainty_alpha(std);
-    let sample = |pixel: u32, pixels: u32, samples: usize| {
-        ((2 * u64::from(pixel) + 1) * samples as u64 / (2 * u64::from(pixels))) as usize
-    };
+    let area = auto_is_area(options.sampling, options.width, options.height, nx, ny);
     for py in 0..options.height {
-        let j = sample(options.height - 1 - py, options.height, ny);
         for px in 0..options.width {
-            let i = sample(px, options.width, nx);
-            let a = (alpha[j * nx + i] * 255.0).round().clamp(0.0, 255.0) as u8;
             let mut color = image.pixel(px, py);
-            color[3] = a;
+            if color[3] == 0 {
+                continue;
+            }
+            let a = if area {
+                area_average_slice(&alpha, nx, ny, options.width, options.height, px, py)
+                    .unwrap_or(0.0)
+            } else {
+                let i = nearest_index(px, options.width, nx).min(nx - 1);
+                let j = nearest_index(options.height - 1 - py, options.height, ny).min(ny - 1);
+                alpha[j * nx + i]
+            };
+            color[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             image.set(px, py, color);
         }
     }
@@ -472,8 +503,10 @@ pub fn uncertainty_band_png(
     render_uncertainty_rgba(mean, std, nx, ny, &HeatmapOptions::new(width, height))
 }
 
-/// Converts grayscale values in `[0, 1]` (clamped; non-finite maps to 0)
-/// to an opaque RGBA image of `width` by `height`.
+/// Converts linear grayscale values in `[0, 1]` (clamped; non-finite maps
+/// to 0) to an opaque RGBA image of `width` by `height`, encoding each
+/// value with the sRGB transfer function so PNG viewers display the
+/// intended linear intensity. Zero maps to zero and one maps to 255.
 ///
 /// # Errors
 ///
@@ -489,7 +522,13 @@ pub fn to_grayscale_rgba(gray: &[f64], width: usize, height: usize) -> Result<Rg
     let mut pixels = Vec::with_capacity(gray.len() * 4);
     for &v in gray {
         let byte = if v.is_finite() {
-            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            let linear = v.clamp(0.0, 1.0);
+            let encoded = if linear <= 0.003_130_8 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            (encoded * 255.0).round() as u8
         } else {
             0
         };
@@ -505,7 +544,7 @@ mod tests {
         Axis, VizError, raymarch_volume, render_uncertainty_rgba, section, section_x, section_y,
         section_z, streamlines, to_grayscale_rgba, uncertainty_alpha, uncertainty_band_png,
     };
-    use crate::heatmap::HeatmapOptions;
+    use crate::heatmap::{HeatmapOptions, Sampling};
     use crate::png::encode_png;
 
     #[test]
@@ -556,6 +595,27 @@ mod tests {
         assert_eq!(img.len(), 64);
         assert!(img.iter().all(|&v| (0.0..=1.0).contains(&v)));
         assert!(img.iter().any(|&v| v > 0.0));
+    }
+
+    #[test]
+    fn raymarch_row_zero_is_top_up() {
+        // Camera on +x with up = +z. Density fills the upper half (z >= 0.5).
+        // Row 0 is the image top, so it must be brighter than the bottom.
+        let mut density = vec![0.0; 4 * 4 * 4];
+        for k in 2..4 {
+            for j in 0..4 {
+                for i in 0..4 {
+                    density[(k * 4 + j) * 4 + i] = 4.0;
+                }
+            }
+        }
+        let img = raymarch_volume(&density, [4, 4, 4], 0.0, 0.0, 32);
+        let top: f64 = img[..4].iter().sum();
+        let bottom: f64 = img[12..].iter().sum();
+        assert!(
+            top > bottom,
+            "top row {top} should exceed bottom row {bottom}"
+        );
     }
 
     #[test]
@@ -703,13 +763,37 @@ mod tests {
     }
 
     #[test]
+    fn uncertainty_alpha_resamples_like_the_mean() {
+        // 2x1 -> 1x1 area-averages both mean (to 0.5) and normalised std (to 0.5).
+        let mean = [0.0, 1.0];
+        let std = [0.0, 2.0];
+        let image = render_uncertainty_rgba(&mean, &std, 2, 1, &HeatmapOptions::new(1, 1)).unwrap();
+        assert_eq!(image.pixel(0, 0)[3], 128);
+        // Nearest is explicit opt-in and keeps the per-cell alpha.
+        let nearest = render_uncertainty_rgba(
+            &mean,
+            &std,
+            2,
+            1,
+            &HeatmapOptions::new(2, 1).with_sampling(Sampling::Nearest),
+        )
+        .unwrap();
+        assert_eq!(nearest.pixel(0, 0)[3], 0);
+        assert_eq!(nearest.pixel(1, 0)[3], 255);
+    }
+
+    #[test]
     fn grayscale_rgba_round_trip() {
         let img = to_grayscale_rgba(&[0.0, 0.5, 1.0, 2.0], 2, 2).unwrap();
         assert_eq!(img.pixel(0, 0), [0, 0, 0, 255]);
-        assert_eq!(img.pixel(1, 0), [128, 128, 128, 255]);
+        // sRGB OETF(0.5) = 0.73536..., rounded to 188.
+        assert_eq!(img.pixel(1, 0), [188, 188, 188, 255]);
         assert_eq!(img.pixel(0, 1), [255, 255, 255, 255]);
         assert_eq!(img.pixel(1, 1), [255, 255, 255, 255]);
         assert!(to_grayscale_rgba(&[0.0], 2, 2).is_err());
+        // Mid-grays are brightened, not linearly mapped.
+        let low = to_grayscale_rgba(&[0.1], 1, 1).unwrap();
+        assert!(low.pixel(0, 0)[0] > 26);
     }
 }
 
@@ -808,9 +892,39 @@ fn validate_fps(fps: f64) -> Result<(), VideoError> {
     }
 }
 
+/// H.264 constant-rate factor shared by this encoder and `studio.py`
+/// (`studio.VIDEO_CRF`); both use `18`.
+pub const VIDEO_CRF: &str = "18";
+
+/// Pixel format shared by this encoder and `studio.py` (`yuv420p`).
+pub const VIDEO_PIX_FMT: &str = "yuv420p";
+
+/// The ffmpeg filter that pads odd frame sizes up to even width and height,
+/// as required by `yuv420p`; shared with `studio.py`.
+pub const VIDEO_EVEN_FILTER: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
+
+/// ffmpeg `setparams` filter applied by both encoders: BT.709 primaries,
+/// transfer and matrix with limited (TV) range, so H.264 players do not
+/// guess. `-color_primaries`/`-color_trc` output options alone left those
+/// tags `unknown` with ffmpeg 8 + libx264, hence the filter.
+pub const VIDEO_TAG_FILTER: &str =
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// Complete video filter chain shared with `studio.py` (`VIDEO_FILTER`):
+/// even-dimension padding for `yuv420p`, then the BT.709 tags.
+pub const VIDEO_FILTER: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// Frame rate used by the studio video button and `--video-fps`
+/// (`studio.VIDEO_FPS`). The library encoder takes the caller's rate.
+pub const STUDIO_VIDEO_FPS: f64 = 12.0;
+
 /// Encodes the image files at `frame_paths` (in order) into an MP4 at
 /// `output` with an H.264 (`libx264`) video stream in `yuv420p` at
-/// `crf 18`, played back at `fps` frames per second.
+/// `crf 18`, tagged BT.709, played back at `fps` frames per second. The
+/// constants are shared with `studio.py` through [`VIDEO_CRF`],
+/// [`VIDEO_PIX_FMT`], [`VIDEO_EVEN_FILTER`], [`VIDEO_TAG_FILTER`] and
+/// [`VIDEO_FILTER`]. Exactly `frame_paths.len()` output frames are written, so
+/// the duration is `frames / fps`.
 ///
 /// The frames are handed to ffmpeg with the concat demuxer: a temporary
 /// list file written beside `output` names each frame (by absolute path)
@@ -878,21 +992,22 @@ pub fn encode_video_mp4(
     }
 
     let fps_text = format!("{fps}");
+    let frame_limit = frames.len().to_string();
     let result = Command::new("ffmpeg")
         .args(["-y", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path)
         .args([
             "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            VIDEO_FILTER,
             "-c:v",
             "libx264",
             "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "18",
-            "-r",
+            VIDEO_PIX_FMT,
         ])
+        .args(["-crf", VIDEO_CRF, "-r"])
         .arg(&fps_text)
+        .args(["-frames:v", &frame_limit])
+        .args(["-movflags", "+faststart"])
         .arg(output)
         .stdin(Stdio::null())
         .output();
@@ -978,6 +1093,7 @@ pub fn encode_video_from_images(
 
 #[cfg(test)]
 mod video_tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -987,6 +1103,44 @@ mod video_tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("physis-viz-video-{name}-{}", std::process::id()))
+    }
+
+    fn ffprobe_available() -> bool {
+        Command::new("ffprobe")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn probe_video(path: &std::path::Path) -> BTreeMap<String, String> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,pix_fmt,color_space,color_primaries,color_transfer:format=duration",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffprobe runs");
+        assert!(
+            output.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
     }
 
     fn gradient_frame(width: u32, height: u32, frame: u32) -> RgbaImage {
@@ -1093,5 +1247,57 @@ mod video_tests {
             encode_video_from_images(&[frame, other], 24.0, &output, &dir),
             Err(VideoError::DimensionMismatch(_))
         ));
+    }
+
+    #[test]
+    fn ffprobe_reports_bt709_fps_duration_and_even_dimensions() {
+        if !ffmpeg_available() || !ffprobe_available() {
+            eprintln!("ffmpeg/ffprobe unavailable; skipping video metadata test");
+            return;
+        }
+        let dir = temp_dir("ffprobe");
+        let _ = fs::remove_dir_all(&dir);
+        let output = dir.join("meta.mp4");
+        let frames: Vec<RgbaImage> = (0..8).map(|i| gradient_frame(64, 48, i)).collect();
+        encode_video_from_images(&frames, 8.0, &output, &dir.join("frames")).unwrap();
+        let probe = probe_video(&output);
+        eprintln!("ffprobe meta.mp4: {probe:?}");
+        assert_eq!(probe.get("codec_name").map(String::as_str), Some("h264"));
+        assert_eq!(probe.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+        assert_eq!(probe.get("color_space").map(String::as_str), Some("bt709"));
+        assert_eq!(
+            probe.get("color_primaries").map(String::as_str),
+            Some("bt709")
+        );
+        assert_eq!(
+            probe.get("color_transfer").map(String::as_str),
+            Some("bt709")
+        );
+        assert_eq!(probe.get("width").map(String::as_str), Some("64"));
+        assert_eq!(probe.get("height").map(String::as_str), Some("48"));
+        // 8 frames at 8 fps: one second (the repeated final frame only fixes duration).
+        let rate = probe.get("r_frame_rate").map(String::as_str).unwrap_or("");
+        let expected_rate = "8/1";
+        assert!(
+            rate == expected_rate || rate.starts_with("8/"),
+            "expected 8 fps, ffprobe reported r_frame_rate={rate}"
+        );
+        let duration: f64 = probe
+            .get("duration")
+            .and_then(|text| text.parse().ok())
+            .expect("ffprobe reports a duration");
+        assert!(
+            (duration - 1.0).abs() < 0.2,
+            "duration {duration} s for 8 frames at 8 fps"
+        );
+
+        // Odd frame sizes must be padded so yuv420p stays valid.
+        let odd = dir.join("odd.mp4");
+        let odd_frames: Vec<RgbaImage> = (0..4).map(|i| gradient_frame(65, 47, i)).collect();
+        encode_video_from_images(&odd_frames, 8.0, &odd, &dir.join("odd-frames")).unwrap();
+        let probe = probe_video(&odd);
+        assert_eq!(probe.get("width").map(String::as_str), Some("66"));
+        assert_eq!(probe.get("height").map(String::as_str), Some("48"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

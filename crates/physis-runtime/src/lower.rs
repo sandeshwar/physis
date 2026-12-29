@@ -905,11 +905,7 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
 
     let mut momentum_law: Option<&Law> = None;
     for law in &laws {
-        if law
-            .conserves
-            .iter()
-            .any(|quantity| quantity == "momentum" || quantity == "mass")
-        {
+        if is_momentum_law(law, &fields) {
             if momentum_law.is_some() {
                 return Err(LowerError::new(
                     &law.name,
@@ -2018,7 +2014,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         ));
     }
     let body_shape = body_geometry(body)?;
-    let coupled = resolves_momentum(&laws);
+    let coupled = resolves_momentum(&laws, &fields);
     let couple = couples.first().ok_or_else(|| {
         LowerError::new(
             &body.name,
@@ -2163,11 +2159,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                 fluid_law = Some(law);
                 fluid_temperature = Some(*field);
             }
-        } else if law
-            .conserves
-            .iter()
-            .any(|quantity| quantity == "momentum" || quantity == "mass")
-        {
+        } else if is_momentum_law(law, &fields) {
             if momentum_law.is_some() {
                 return Err(LowerError::new(
                     &law.name,
@@ -2560,7 +2552,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     let traction_force = integrated_traction_force3d(&traction, body_shape.radius);
     let released = body_shape.released() || traction_force.is_some_and(|force| force != [0.0; 3]);
 
-    let coupled = resolves_momentum(&laws);
+    let coupled = resolves_momentum(&laws, &fields);
     let mut notes = Vec::new();
 
     let grid = choose_grid3d(domain, &geometry, &body_shape, cells, coupled)?;
@@ -2702,11 +2694,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
                 fluid_law = Some(law);
                 fluid_temperature = Some(*field);
             }
-        } else if law
-            .conserves
-            .iter()
-            .any(|quantity| quantity == "momentum" || quantity == "mass")
-        {
+        } else if is_momentum_law(law, &fields) {
             if momentum_law.is_some() {
                 return Err(LowerError::new(
                     &law.name,
@@ -6399,14 +6387,40 @@ fn visit_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
     }
 }
 
+/// Whether `law` is a momentum law: either it claims `conserves momentum`/`mass`
+/// or it is an unclaimed law whose body evolves a declared velocity field
+/// (`∂v/∂t` or `Dv/Dt`). The unclaimed form is needed for buoyancy-driven
+/// momentum equations because strict conservation checking rejects an external
+/// force source; the equation itself is still validated by
+/// [`check_momentum_law`] before lowering.
+fn is_momentum_law(law: &Law, fields: &[&Field]) -> bool {
+    if law
+        .conserves
+        .iter()
+        .any(|quantity| quantity == "momentum" || quantity == "mass")
+    {
+        return true;
+    }
+    if !law.conserves.is_empty() {
+        return false;
+    }
+    let mut derived = Vec::new();
+    for statement in &law.body {
+        visit_stmt(statement, &mut |expr| {
+            collect_time_derivative(expr, &mut derived);
+        });
+    }
+    derived.iter().any(|name| {
+        fields
+            .iter()
+            .any(|field| field.ty.name == "Vector" && &field.name == name)
+    })
+}
+
 /// Whether any law evolves momentum or mass, i.e. the module is a coupled
 /// thermal–flow case rather than pure heat conduction.
-fn resolves_momentum(laws: &[&Law]) -> bool {
-    laws.iter().any(|law| {
-        law.conserves
-            .iter()
-            .any(|quantity| quantity == "momentum" || quantity == "mass")
-    })
+fn resolves_momentum(laws: &[&Law], fields: &[&Field]) -> bool {
+    laws.iter().any(|law| is_momentum_law(law, fields))
 }
 
 fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {
@@ -6427,7 +6441,7 @@ fn collect_time_derivative(expr: &Expr, found: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::lower_with_grid;
+    use super::{Config, lower_with_grid};
     use physis_syntax::parse;
 
     #[test]
@@ -6451,5 +6465,46 @@ mod tests {
         // CONST-01: defined standard gravity, exact by definition.
         assert_eq!(super::STANDARD_GRAVITY, [0.0, -9.80665]);
         assert_eq!(super::STANDARD_GRAVITY_3D, [0.0, -9.80665, 0.0]);
+    }
+
+    #[test]
+    fn an_unclaimed_momentum_law_still_lowers_to_coupled_buoyant_flow() {
+        // Both examples carry a momentum law with no `conserves` claim (the
+        // buoyancy source makes strict conservation ill-posed). Lowering must
+        // still classify it as momentum from its velocity time derivative.
+        for source in [
+            include_str!("../../../examples/hot_sphere_2d.phys"),
+            include_str!("../../../examples/hot_sphere_3d.phys"),
+        ] {
+            let items = parse(source).expect("the hot-sphere example parses");
+            // A coarse override keeps the 3D case inside the coupled 3D grid
+            // budget while still exercising the momentum classification.
+            let config = lower_with_grid(&items, Some(32)).expect("the hot-sphere example lowers");
+            match config {
+                Config::Flow(flow) => assert!(
+                    flow.buoyancy.is_some(),
+                    "the unclaimed momentum law must lower to buoyant flow"
+                ),
+                Config::Flow3D(flow) => assert!(
+                    flow.buoyancy.is_some(),
+                    "the unclaimed 3D momentum law must lower to buoyant flow"
+                ),
+                other => panic!(
+                    "unexpected lowering variant: {}",
+                    match other {
+                        Config::Equations(_) => "Equations",
+                        Config::Thermal(_) => "Thermal",
+                        Config::Thermal3D(_) => "Thermal3D",
+                        Config::Flow(_) => "Flow",
+                        Config::Flow3D(_) => "Flow3D",
+                        Config::Channel(_) => "Channel",
+                        Config::Reaction(_) => "Reaction",
+                        Config::ReactionSpatial3D(_) => "ReactionSpatial3D",
+                        Config::Mpm(_) => "Mpm",
+                        Config::Population(_) => "Population",
+                    }
+                ),
+            }
+        }
     }
 }

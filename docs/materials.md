@@ -4,8 +4,9 @@ The `physis-materials` crate owns traceable material data for Physis:
 revisioned property records with sources, uncertainties and applicable
 ranges, a format-versioned JSON registry, and assignment of named
 materials to mesh elements with provenance validation. It is
-dependency-free (standard library only, including its hand-rolled JSON
-codec). The decision record is
+std-only except for the workspace `physis-core` crate, which it uses to
+parse and convert property units; its JSON codec remains hand-rolled.
+The decision record is
 [ADR 0016](adr/0016-mesh-materials-crates.md).
 
 ## Honest limits first
@@ -18,10 +19,11 @@ C30 concrete, USDA Wood Handbook for oak), and each property's
 `uncertainty` is a typical spread across grades, compositions and
 sources — explicitly *not* a standard uncertainty of a single
 measurement, and not fabricated precision. Temperature dependence is
-a quadratic model per property (below); for nearly every builtin
-property both coefficients are zero, meaning temperature independence
-*inside the stated range* is a deliberate simplification of this
-dataset, not a physical claim.
+a quadratic model per property (below); most builtin properties have
+zero coefficients, meaning temperature independence *inside the stated
+range* is a deliberate simplification of this dataset, not a physical
+claim. The exceptions are liquid-water and dry-air density, whose
+linear and quadratic coefficients are fitted over their stated ranges.
 
 ## Record schema
 
@@ -46,10 +48,18 @@ A `Property` is `name` (e.g. `density`, `youngs_modulus`), nominal
 in the same unit, and the temperature-model coefficients
 `temp_coeff_per_k` (`c1`) and `temp_coeff2_per_k2` (`c2`).
 
-`validate()` enforces internal consistency: nonempty id, revision at
-least 1, finite and ordered temperature/pressure ranges, finite
-property values, finite nonnegative uncertainties, finite temperature
-coefficients. Violations are `MaterialError::InvalidRecord`.
+`validate()` enforces internal consistency and physical admissibility:
+nonempty id, revision at least 1, finite and ordered temperature bounds
+with `min_temp_k > 0`, finite pressure bounds with
+`min_pressure_pa >= 0`, nonempty and uniquely named properties with
+finite values, finite nonnegative uncertainties and finite temperature
+coefficients, units that parse through `physis-core` and are canonical
+SI (call `canonicalize_units()` to convert convertible spellings), and
+admissible values at the reference temperature, both range endpoints
+and any quadratic turning point: density > 0, specific heat > 0,
+thermal conductivity >= 0, viscosity >= 0, elastic moduli > 0 and
+Poisson ratio strictly between -1 and 0.5. Violations are
+`MaterialError::InvalidRecord`.
 
 The 13 classes are `metal`, `concrete`, `masonry`, `wood`, `soil`,
 `rock`, `liquid`, `gas`, `glass`, `ceramic`, `polymer`, `composite` and
@@ -66,11 +76,13 @@ value(T) = value * (1 + c1 * (T - REFERENCE_TEMP_K) + c2 * (T - REFERENCE_TEMP_K
 ```
 
 with `c1 = temp_coeff_per_k` and `c2 = temp_coeff2_per_k2`. The
-quadratic coefficient exists so individual records can model curvature
-without a format change; **every builtin property currently carries
-`c2 = 0`**, so builtin records follow the previous linear model
-exactly, and only the two properties below carry a nonzero `c1`.
-`validate()` checks both coefficients are finite.
+quadratic coefficient lets records model curvature without a format
+change. Most builtin properties carry `c1 = c2 = 0` (temperature
+independent within their stated range); only liquid-water density and
+dry-air density carry nonzero `c1` and `c2`, as described below.
+`validate()` checks both coefficients are finite and that the property
+stays physically admissible across the full range, including any
+interior turning point of the quadratic.
 
 and rejects `T` outside the inclusive `[min_temp_k, max_temp_k]` range
 with `MaterialError::OutOfApplicableRange` (`what = "temperature"`,
@@ -80,20 +92,31 @@ lookup. An unknown property name is `MaterialError::NotFound(name)`.
 `validate_at(T, P)` applies the same inclusive checks to both
 temperature and pressure (`what = "pressure"` for the latter).
 
-Only two builtin properties carry a nonzero coefficient, and tests pin
-both exactly:
+Only two builtin density properties carry temperature coefficients,
+and tests pin both the coefficients and endpoint accuracy:
 
-- liquid water density: `-2.1e-4` per K (checked at 373 K against the
-  formula recomputed from the record fields);
-- dry air density: `-1/293.15` per K, the constant-pressure ideal-gas
-  approximation — note `property_at` takes no pressure argument, so
-  this coefficient implicitly assumes roughly constant pressure.
+- **liquid water density** (`water_liquid`): a minimax relative-error
+  quadratic fit to atmospheric-pressure tabulated values over
+  273.15–373.15 K, with `c1 = -2.01205945486232e-4 1/K` and
+  `c2 = -3.84810350310288e-6 1/K²`. Its maximum relative deviation from
+  the reference table is about 0.084% (≤0.84 kg/m³), including at 4 °C
+  and at both endpoints (e.g. ≈957.55 kg/m³ at 373.15 K versus ≈958.35).
+  A quadratic cannot reproduce the asymmetric 4 °C maximum exactly: the
+  fitted turning point lies below 0 °C, but the value error stays within
+  the stated 0.084% across the range. The previous linear coefficient
+  gave ≈981.4 kg/m³ at 373.15 K (+2.4%).
+- **dry air density** (`dry_air`): a minimax relative-error quadratic fit
+  to the constant-pressure ideal-gas relation `rho = p/(R_d T)` at
+  101325 Pa and `R_d = 287.058 J/(kg K)` over 180–350 K, with
+  `c1 = -3.58502454737181e-3 1/K` and `c2 = 1.59088751269915e-5 1/K²`.
+  Its maximum relative deviation is about 1.2% (1/T is not quadratic),
+  versus ≈14.9% for the old linear coefficient at 180 K. Because
+  `property_at` takes no pressure argument, the fit implicitly assumes
+  about 101325 Pa.
 
 Every other builtin property is temperature independent within its
-range. That is the honest extent of the T-dependence in this dataset:
-a linear coefficient per property (mostly zero) plus a quadratic
-coefficient that is zero for every builtin property. There is no
-pressure dependence model at all beyond range checking.
+range. There is no pressure-dependence model at all beyond range
+checking.
 
 ## Builtin catalog (20 materials, all 13 classes)
 
@@ -140,7 +163,8 @@ creeps, and softens near its ~378 K glass transition, hence the
 380 K bound); CFRP values are laminate-averaged in-plane only;
 silicon stiffness is orientation dependent (roughly 130-188 GPa) with
 170 GPa nominal; water viscosity is deliberately not asserted because
-its strong temperature dependence does not fit the linear model.
+its strong temperature dependence is not modelled by this dataset's
+quadratic fit.
 Read the `notes` of the specific record (`physis materials show`
 prints them) before using any number.
 
@@ -169,9 +193,10 @@ rejects unknown, missing or duplicate keys (the omitted
 non-finite numbers, trailing characters and unknown classes
 (`InvalidRecord`), and any `format_version` other than 1
 (`MaterialError::UnsupportedFormat(v)`, tested with 99). Parsed records
-go through `new`, so validation and duplicate-id checks apply on the
-way in. Round-trip (including the omitted-coefficient form), escape
-and by-class tests cover this in `registry.rs`.
+go through `new`, which canonicalizes property units into coherent SI
+and then validates every record and rejects duplicate ids. Round-trip
+(including the omitted-coefficient form), non-SI unit conversion,
+escape and by-class tests cover this in `registry.rs`.
 
 **Revision bump semantics.** A record's `revision` identifies the
 version of its *values*. `bump_revision(id)` increments it (checked
@@ -228,8 +253,8 @@ material, before anything is printed (tested in
 10000 K is outside every builtin range).
 
 Note the asymmetry the CLI inherits from the model: `show
---temperature` evaluates the linear model, but there is no pressure
-argument, because the registry has no pressure-dependence model —
+--temperature` evaluates the quadratic temperature model, but there is
+no pressure argument, because the registry has no pressure-dependence model —
 pressure appears only as an applicable-range check (`validate_at`).
 
 ## Errors
@@ -257,4 +282,3 @@ validation, the quadratic temperature model (with the linear special
 case at its two modelled properties), range inclusivity, JSON
 round-trip/rejection including pre-quadratic files, revision bumping
 and assignment/cover provenance.
-

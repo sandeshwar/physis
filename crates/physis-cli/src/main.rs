@@ -146,10 +146,10 @@ enum Command {
         /// Write the final scalar field as a VTK XML image (.vti)
         #[arg(long, value_name = "PATH")]
         vti: Option<PathBuf>,
-        /// Write the final 2D scalar field as a PNG heatmap
+        /// Write the final 2D scalar field as an annotated PNG figure
         #[arg(long, value_name = "PATH")]
         png: Option<PathBuf>,
-        /// Pixel size of the PNG heatmap, e.g. 512x512
+        /// Outer PNG canvas size, e.g. 1024x768
         #[arg(long, value_name = "WxH")]
         png_size: Option<String>,
         /// Write a .vti frame series indexed by a .pvd in this directory

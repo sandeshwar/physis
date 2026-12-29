@@ -347,7 +347,8 @@ mean, maximum and initial and final integrals. Integrals use cell area in
 integral of capacity times temperature. Compute this separately from the
 reported temperature integral.
 
-`--field NAME` selects a scalar for `--vti`, a 2D `--png` or a `--pvd` time series.
+`--field NAME` selects a scalar for `--vti`, a 2D `--png` annotated figure or a
+`--pvd` time series.
 It defaults to the first evolved field. All scalar summaries remain in the
 report. C and Python hosts receive the same CPU report through
 `physis_run_file` and `physis.run_file`.

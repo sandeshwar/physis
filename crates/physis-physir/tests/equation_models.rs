@@ -182,11 +182,15 @@ law Mix over Slab conserves energy {
 "#;
     clean(source);
     for (bad, detail) in [
-        ("-div(1<m²/s> * grad(second))", "same sign"),
         ("1<W/m³>", "source"),
+        ("div(1<m/s> * grad(second))", "dimension"),
     ] {
         rejected(&source.replace("div(1<m²/s> * grad(second))", bad), detail);
     }
+    clean(&source.replace(
+        "div(1<m²/s> * grad(second))",
+        "-div(1<m²/s> * grad(second))",
+    ));
 }
 
 #[test]

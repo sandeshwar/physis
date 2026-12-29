@@ -1780,20 +1780,37 @@ where
             0.0
         };
         // Translation and rotation are integrated together for a released
-        // body; a held body's fluid reaction is dropped.
+        // body; a held body's fluid reaction is dropped. The pressure impulse
+        // the projection left on the body faces is delivered to the body in the
+        // opposite direction to the field's sign convention.
+        let body_pressure_impulse = if free_body {
+            [
+                -flow_step.body_pressure_impulse[0],
+                -flow_step.body_pressure_impulse[1],
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let body_pressure_moment = if free_body {
+            -flow.body_pressure_moment()
+        } else {
+            0.0
+        };
         let body_step = body
-            .advance(
+            .advance_with_pressure(
                 flow_step.dt,
                 if free_body {
                     flow_step.impulse.drag
                 } else {
                     [0.0, 0.0]
                 },
+                body_pressure_impulse,
                 if free_body {
                     flow_step.penalty_torque
                 } else {
                     0.0
                 },
+                body_pressure_moment,
                 added_mass,
                 added_inertia,
                 if free_body { Some(&config.grid) } else { None },
@@ -1867,6 +1884,8 @@ where
             let external = traction_force.unwrap_or([0.0, 0.0]);
             expected[0] += external[0] * flow_step.dt;
             expected[1] += external[1] * flow_step.dt;
+            expected[0] += body_pressure_impulse[0];
+            expected[1] += body_pressure_impulse[1];
             expected[0] += flow_step.inflow[0] - flow_step.outflow[0];
             expected[1] += flow_step.inflow[1] - flow_step.outflow[1];
             let delta = [
@@ -1895,7 +1914,8 @@ where
             + angular.buoyancy
             + angular.inflow
             - angular.outflow
-            + angular.enforcement;
+            + angular.enforcement
+            + body_pressure_moment;
         let angular_delta = total_angular_after - total_angular_before - expected_angular;
         let angular_scale = total_angular_before
             .abs()

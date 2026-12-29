@@ -89,7 +89,8 @@ fn initial_energy(geometry: &Grid3D, config: MpmConfig) -> f64 {
     let material = NeoHookean::from_youngs(YOUNGS, POISSON, DENSITY).unwrap();
     let mut mpm = Mpm::new(geometry.clone(), material, bar_particles(), config);
     mpm.prime().unwrap();
-    mpm.energies()[3]
+    // Match `ResampledMpm`'s instantaneous K + W + V_g total.
+    mpm.instantaneous_energy()
 }
 
 fn run_baseline(geometry: Grid3D, config: MpmConfig, initial_energy: f64) -> Bound {
@@ -103,7 +104,7 @@ fn run_baseline(geometry: Grid3D, config: MpmConfig, initial_energy: f64) -> Bou
         worst_extent = worst_extent.max(max_extent(mpm.particles()));
         worst_stretch = worst_stretch.max(max_stretch(mpm.particles()));
         worst_total_energy_drift =
-            worst_total_energy_drift.max((mpm.energies()[3] - initial_energy).abs());
+            worst_total_energy_drift.max((mpm.instantaneous_energy() - initial_energy).abs());
     }
     Bound {
         max_extent: worst_extent,

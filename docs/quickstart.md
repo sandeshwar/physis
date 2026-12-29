@@ -111,8 +111,9 @@ note: the coupled run keeps the pressure projection on the host because 6400 cel
 backend: gpu (metal)
 ```
 
-Add `--png PATH` to the run to write the final temperature field as a PNG
-heatmap:
+Add `--png PATH` to the run to write the final temperature field as an
+annotated PNG figure (inferno colour scale, physical-aspect plot, axes, title
+and colourbar):
 
 ```sh
 ./target/release/physis run examples/hot_sphere_2d.phys --png hot_sphere_2d.png
@@ -121,8 +122,15 @@ heatmap:
 The run writes the file and reports its size on stderr:
 
 ```text
-export: hot_sphere_2d.png (25748 bytes)
+export: hot_sphere_2d.png (1367868 bytes)
 ```
+
+The plot keeps the grid's physical aspect ratio (`dx * nx` by `dy * ny`) and
+letterboxes transparently when the canvas has a different aspect; values are
+shown on the shared 256-entry inferno scale. `--png-size WxH` sets the outer
+canvas size (the default is a 512-pixel plot plus legend margins); canvases
+too small for labels fall back to a plain aspect-fitted heatmap. `--field
+NAME` selects the scalar, and 3D runs reject `--png`.
 
 `--vti PATH` writes the final scalar field as a VTK XML image, and `--pvd DIR`
 writes a step-indexed `.vti` series; see
@@ -179,7 +187,7 @@ ok: 12 items
 $ ./target/debug/physis check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
-ok: 8 items
+ok: 9 items
 $ ./target/debug/physis check examples/hot_sphere_3d.phys
 ok: 12 items
 $ ./target/debug/physis check examples/conduction_2d.phys
@@ -267,7 +275,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195539119353
+max CFL: 0.0157907236876587
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
 max velocity: 0.0019743470570060713 m/s
 mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
@@ -279,7 +287,7 @@ max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: -0.0 N*m
+body torque about centre: 0.0 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m
@@ -308,7 +316,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195555141142
+max CFL: 0.015790723704268678
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
 sphere mean temperature: 598.9964179614605 K
 water mean temperature: 293.1517366517497 K
@@ -386,7 +394,7 @@ naming the declaration; a checker error exits `1` before any stepping starts.
 The solver's quantitative validation lives in the crate test suites rather than
 the CLI: `cargo test -p physis-discir` covers the 2D and 3D channel Poiseuille
 flows (inflow/outflow boundaries with a homogeneous Dirichlet pressure outlet in
-2D), the parabolic-inlet cylinder at Re = 100 and 200 (the 12-cell/D refinement
+2D and 3D), the parabolic-inlet cylinder at Re = 100 and 200 (the 12-cell/D refinement
 runs with `--ignored` in release), de Vahl Davis and finite-amplitude
 Rayleigh–Bénard convection, 3D Taylor–Green and Poisson convergence, the 3D
 square duct, temporal order and conjugate convection;
@@ -409,7 +417,9 @@ simulated seconds after the steady-state warm-up and an O₂ conservation residu
 that is zero to about `2.8e-16` relative. The reaction report has no `backend:`
 line, and the run above is the CPU reference. The notes say that the wall is
 integrated as `J = p (c_blood - c_wall)` per boundary face, that diffusion and
-reaction are operator-split, and that CO₂, H₂O and ATP are not tracked.
+reaction are operator-split, and that the reaction's products (CO₂ and H₂O) are
+not tracked by the reference solve. Glucose, the buffered reactant, is reported
+through its constant total; there is no ATP term in the balanced reaction.
 
 `--grid N` applies to this path too, so `--grid 256` runs a 256×256 tissue grid.
 The diffusion step moves to the device at 65,536 cells or more; below that the
@@ -511,7 +521,7 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.0021046618958629375
+max CFL: 0.0020964446116519208
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s

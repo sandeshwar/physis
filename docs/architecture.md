@@ -59,10 +59,10 @@ fallback).
 | `physis-ffi` | C ABI (`physis_check`, `physis_run_file`, `physis_run_source`, `physis_run_source_with_duration`, `physis_version`) and Python host; re-exports `physis_runtime::{lower, simulate}` so the embedded report is the CLI's report via an ordinary dependency | `core`, `syntax`, `physir`, `equations`, `discir`, `reaction`, `mpm`, `runtime` | no (separate CPU-only embed path) |
 | `physis-mpm` | 3D material point method, quadratic B-spline transfer, neo-Hookean elasticity, scalar damage and fracture energy | `discir` | yes (the soft-body MPM path) |
 | `physis-surrogate` | Conservation-bounded learned coarse step (2D/3D): spectral operator, regime check, per-step audit | `discir` | yes, for a 2D conduction or advection–diffusion `surrogate` clause inside its regime and a 3D conduction or coupled thermal–flow clause on the trained 16³ unit cube, including the prescribed Taylor–Green non-uniform velocity |
-| `physis-runtime` | Shared lowering (`lower`/`constitutive`), the `simulate` CPU driver with its `equations` reporting submodule, simulation session lifecycle and checkpoint/restart (clock, step count, pending events, serializable RNG stream, commit-on-success stepping with rollback of rejected steps), the Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry (see [runtime](runtime.md), ADR 0015) | `core`, `discir`, `equations`, `mpm`, `reaction`, `syntax` (optional `surrogate`) | yes, as the shared lowering and simulation driver for CLI and FFI, and for CLI `run --checkpoint-out` / `resume` checkpoints; the `Session` stepper does not yet drive the CLI run loop. Not on the run path as a solver: `Session`, coupling and registry are library-level |
+| `physis-runtime` | Shared lowering (`lower`/`constitutive`), the `simulate` CPU driver with its `equations` reporting submodule, simulation session lifecycle and checkpoint/restart (clock, step count, pending events, serializable RNG stream, commit-on-success stepping with rollback of rejected steps), the Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry (see [runtime](runtime.md), ADR 0015) | `core`, `discir`, `equations`, `mpm`, `reaction`, `syntax` (optional `surrogate`) | yes, as the shared lowering and simulation driver for CLI and FFI, and for CLI `run --checkpoint-out` / `resume` checkpoints; the `Session` stepper drives eligible CPU equation programs in the CLI loop (other run kinds remain direct). Not on the run path as a solver: coupling and registry are library-level |
 | `physis-mesh` | Mesh types, quality diagnostics and repair (weld/flip/remove), OBJ/STL import, Gmsh 2.2 and 4.1 ASCII import (`read_gmsh_any`), STEP `CARTESIAN_POINT` extraction plus a `MANIFOLD_SOLID_BREP` walker, SDF primitives+CSG with marching-tetrahedra meshing, tet/hex refinement with volume-preserving reports, structured-grid cut-cell volume fractions, and Rivara longest-edge adaptive tet remeshing (see [mesh](mesh.md), ADR 0016) | nothing (std only) | no for `physis run`; yes via the `physis mesh` inspection command. The `physis solid` Gmsh path uses it (`read_gmsh_any`); `solid` OBJ/STL loading deliberately stays on the legacy `physis-sim` loaders (documented in [mesh](mesh.md)) |
-| `physis-materials` | Versioned material records (source, uncertainty, applicable T/P ranges, constitutive label, notes), 20-record builtin library covering all 13 classes, quadratic-in-T property model (quadratic coefficient zero for every builtin property), format-v1 JSON registry with record-revision bumping (pre-quadratic files still parse), and material-assignment provenance validation (see [materials](materials.md), ADR 0016) | nothing (std only) | no for `physis run` (no solver consumes assignments yet); yes via the `physis materials list/show` inspection commands |
-| `physis-validation` | Convergence-order fit, finite-difference Jacobian and simplified Morris screening, seeded Monte Carlo with first-order Sobol indices, and experiment comparison (bias/RMSE/coverage/chi-squared) — see [validation](validation.md) | `core` | no for `physis run`; yes via the CLI study commands (`verify`/`converge`/`uncertainty`/`validate`/`benchmark`/`inspect`, `compile --explain`), which are not the run path. Run-based studies support compiled equation programs only |
+| `physis-materials` | Versioned material records (source, uncertainty, applicable T/P ranges, constitutive label, notes), 20-record builtin library covering all 13 classes, quadratic-in-T property model (nonzero fitted coefficients for water/air density; other properties constant), unit canonicalization via `physis-core`, physical-admissibility validation, format-v1 JSON registry with record-revision bumping (pre-quadratic files still parse), and material-assignment provenance validation (see [materials](materials.md), ADR 0016) | `core` (unit parsing/conversion) | no for `physis run` (no solver consumes assignments yet); yes via the `physis materials list/show` inspection commands |
+| `physis-validation` | Convergence-order fit, finite-difference Jacobian and simplified Morris screening, seeded Monte Carlo with first-order Sobol indices, and experiment comparison (bias, RMSE, descriptive tolerance-band coverage, normalized chi-squared and explicit `reduced_chi2`) — see [validation](validation.md) | `core` | no for `physis run`; yes via the CLI study commands (`verify`/`converge`/`uncertainty`/`validate`/`benchmark`/`inspect`, `compile --explain`), which are not the run path. Run-based studies support compiled equation programs only |
 | `physis-distributed` | Transport-agnostic domain layer: 1D decomposition with scoped-thread one-cell halo exchange (bitwise vs serial), weak/strong scaling-efficiency formulas and a measurement helper, and backend adapters (working thread transport; MPI/multi-GPU report `BackendUnavailable`) — see [distributed](distributed.md) | nothing (std only) | no (library-level; complements the `physis-discir` process workers, neither is multi-node execution) |
 | `xtask` | Benchmark measurements and the `bench --check` baseline guard | `clap`, `discir`, `gpu`, `mpm`, `reaction`, `space` | no (repository task) |
 
@@ -103,7 +103,7 @@ and declaration, statement, binding and expression source spans, so semantic
 diagnostics can point at the offending expression, statement or declaration;
 `PartialEq` ignores spans so structural
 round-trips still compare the tree. And the parser accepts more than the runtime executes: `capillary_o2.phys`
-parses and checks (`ok: 8 items`) even though its `SoftVolume3D` domains are
+parses and checks (`ok: 9 items`) even though its `SoftVolume3D` domains are
 not runnable (its `surrogate` solve clause is accepted, with an FVM fallback
 for this geometry).
 
@@ -402,9 +402,9 @@ preconditioned conjugate-gradient solve on a Poisson equation (`flow/pressure.rs
 warm-started from the previous potential; it accepts a relative residual of
 `1e-12` in the CLI. Open domains (`FlowBounds::inflow_outflow()`) use a
 homogeneous Dirichlet pressure on each outlet face (`pressure_bounds` in
-`flow/momentum.rs`), which anchors the gauge and lets the projection adjust the
-outlet flux; no-slip walls and prescribed-velocity inlets stay homogeneous
-Neumann. Without that boundary the open-domain Poisson problem was singular and
+`flow/momentum.rs` for 2D and the matching 3D boundary map), which anchors the
+gauge and lets the projection adjust the outlet flux; no-slip walls and
+prescribed-velocity inlets stay homogeneous Neumann. Without that boundary the open-domain Poisson problem was singular and
 the projected velocity retained a uniform divergence equal to the net flux
 imbalance. Buoyancy is `−β (T − T_ref) g`; the immersed body is a
 Brinkman drag over the `Region` mask.
@@ -427,8 +427,10 @@ step is clamped by `clamp_coupled_dt` (`simulate.rs:1321`), the tightest of the
 flow CFL limit, the thermal diffusion limit, and an acceleration bound
 `dt · 2(|v| + a dt)/dx ≤ max_courant` derived from the hottest cell's buoyant
 acceleration. That acceleration bound is why the coupled example takes 51
-steps with a maximum CFL of `0.0152` rather than a handful at `0.5`: the first
-steps are limited by how fast buoyancy can spin the plume up.
+steps with a maximum CFL of `0.0158` rather than a handful at `0.5`: the first
+steps are limited by how fast buoyancy can spin the plume up. Since the review
+fix, the clamp also includes the buoyancy acceleration and thermal diffusion
+bounds, and the reported Courant number is evaluated after the step.
 
 The 3D conduction path (`execute_thermal3d`) is the same flux-form step on the
 7-point stencil: `Grid3D`, `Scalar3D`, `AdvectionDiffusion3D`,
@@ -445,10 +447,15 @@ Brinkman penalization, pressure projection, then 3D energy
 advection–diffusion with the projected staggered velocity. Its projection is a
 matrix-free geometric-multigrid-preconditioned CG (a symmetric V-cycle on the
 masked seven-point Laplacian, ADR 0006): at 64³ the coarse hierarchy cuts the
-iteration count from 563 to 16. `FlowBounds3D::inflow_outflow()` pins a uniform
-normal speed on inlet faces, extrapolates the outlet, and balances the outlet
-flux after projection (`balance_outflow_flux`), so an open channel conserves
-volume. A `Flow3DBody` adds the body's rigid-body
+iteration count from 563 to 16 (the multigrid hierarchy supports the Dirichlet
+outlet boundary). `FlowBounds3D::inflow_outflow()` pins a uniform normal speed
+on inlet faces and applies a homogeneous Dirichlet pressure on the outlet
+faces, matching the 2D outlet treatment; no global outlet-flux shift is applied.
+An open channel conserves volume with inlet/outlet flux mismatch at round-off.
+Both the 2D and 3D projections reconstruct the pressure impulse and moment
+delivered to an immersed body and pass them to the body advance; the CPU and
+GPU paths reconstruct the same response from the projected potential. A
+`Flow3DBody` adds the body's rigid-body
 degrees of freedom, re-rasterises the `Region3D` each step, and reports the
 body centre, velocity, torque, angular velocity and distance; a body that
 declares `gravity`, `vel` or `omega` is released, while a body that declares
@@ -483,9 +490,10 @@ The scheme is used by the 2D momentum operator (`flow/momentum.rs`, which
 hard-codes the limited face value) and by the 2D and 3D thermal models
 (`IncompressibleFlow::thermal_model` and `IncompressibleFlow3D::thermal_model`).
 The 3D momentum operator takes the scheme from `FlowConfig3D::advection`; the
-3D cavity validation and the CLI's 3D flow configuration
-(`flow_config_3d`/`flow_config_3d_gpu` in `crates/physis-cli/src`) select the
-limited scheme. The GPU coupled thermal kernels (`transport_coupled.wgsl` for
+review made `LimitedSecondOrderUpwind` the `FlowConfig3D` default, so the 3D
+cavity validation and the CLI's 3D flow configuration
+(`flow_config_3d`/`flow_config_3d_gpu` in `crates/physis-cli/src`) run the same
+limited scheme as production. The GPU coupled thermal kernels (`transport_coupled.wgsl` for
 2D and `transport3d_coupled_stage.wgsl` for 3D) implement the same minmod
 reconstruction, and the device and host steps agree to `1.4e-10` after 50 steps
 on the coupled fixture (`2.6e-11` on a smooth field) with a 500-step energy
@@ -517,9 +525,9 @@ The same wave added flow and coupling validation that runs on every change:
   resolution, and the 2D and 3D errors against Ghia at Re = 400 are `0.1342`
   and `0.1648` (asserted bands `< 0.15`, `< 0.15`, `< 0.18`).
 - **3D natural convection** (`natural_convection3d.rs`): a hot sphere in a
-  cold `20³` box takes 61 steps, reaches a peak upward plume of `0.3636 m/s`
-  (mean `0.1911 m/s`), keeps the energy drift at `0`, and gives a Nusselt
-  estimate of `4.70` against the Churchill correlation `6.21` at
+  cold `20³` box takes 61 steps, reaches a peak upward plume of `0.3541 m/s`
+  (mean `0.1882 m/s`), keeps the energy drift at `0`, and gives a Nusselt
+  estimate of `4.71` against the Churchill correlation `6.21` at
   `Ra_D = 6400`, `Pr = 1`.
 - **High-Re cavity** (`flow_cavity_high_re.rs`): the same 32×32 cavity against
   Ghia at `Re = 400` (3162 steps, max `|Δu| = 0.05554`) and `Re = 1000`
@@ -537,7 +545,7 @@ run by `cargo test`:
   between no-slip walls driven through a prescribed-velocity inlet and a
   Dirichlet pressure outlet. A developed channel reaches the analytic parabola
   to `0.0827%` mid-channel L2 error; a uniform plug inlet develops to `0.160%`
-  at the outlet, and outlet flux matches inlet flux to `4.857e-13`. The
+  at the outlet, and outlet flux matches inlet flux to `9.714e-16`. The
   homogeneous Dirichlet outlet pressure is the fix described under the coupled
   flow step.
 - **Cylinder with a parabolic inlet** (`cylinder_drag.rs`): the Schäfer–Turek
@@ -575,7 +583,7 @@ run by `cargo test`:
   coarse/fine error ratio at `2×8×8` vs `2×16×16`.
 - **3D inflow/outflow channel** (`flow3d_inflow.rs`): the uniform stream stays
   uniform to round-off; the developing channel matches the Poiseuille parabola
-  to `0.3485%` mid-channel, with inlet/outlet flux mismatch `2.66e-16` and
+  to `0.4184%` mid-channel, with inlet/outlet flux mismatch `3.05e-14` and
   outlet-layer divergence `9.498e-14 1/s`.
 - **Temporal order** (`mms_temporal.rs`): on a fixed 32² grid the coupled
   operator split is first order in time (`u` order `1.101`/`1.098`, `T` order
@@ -1218,11 +1226,29 @@ Three-dimensional material point method (`crates/physis-mpm`): quadratic
 B-spline particle-to-grid and grid-to-particle transfer with a conservative
 mass scatter, a neo-Hookean constitutive law, and APIC affine velocity in the
 particle state. `damage.rs` adds a per-particle scalar damage `d ∈ [0, 1]` that
-degrades stiffness by `(1 − d)`, driven by the tensile equivalent strain
-`max(0, λ_max(F) − 1)`, with a crack-band softening law that makes a fully
-failed band dissipate exactly `G_c A`. `damage::FractureBody` couples it back
-into the momentum balance and reports the fracture energy against the
-dissipated work (ADR 0013).
+degrades stiffness by `(1 − d)`, driven by the energy-equivalent tensile strain
+`κ = σ_eq/E`, where `σ_eq = √(2 E ψ₀(F))` when the largest principal Kirchhoff
+stress of the undamaged material is positive and at least 10 % of `σ_eq`, and
+`κ = 0` otherwise. That gate excludes compression-dominated states (including
+the Poisson lateral expansion of a compressed bar) and rigid rotation; under
+general 3-D stress the full energy norm enters, so `ψ₀ = ½ E κ²` in every
+state and a fully failed band dissipates `G_c A` independent of triaxiality.
+The crack-band law has onset `ε₀ = f_t/E` and failure `ε_f = 2 G_c/(f_t ℓ_c)`,
+which calibrates the **total** work `½ f_t ε_f = G_c/ℓ_c` (the post-peak
+softening triangle alone is `G_c/ℓ_c − ½ f_t ε₀`); when no softening range is
+left, `ε_f` is clamped to `ε₀`. `damage::FractureBody` couples damage back into
+the momentum balance, reports `damage_dissipation` against `G_c A`, and splits
+grip work into gross `external_work = grip_kinetic_work + grip_override_work`
+(`ΔK` plus the constraint's override work surplus, which is not physical
+dissipation), closing the energy ledger two-sidedly (ADR 0013 §7). The elastic
+`Mpm` report labels the staggered velocity with `velocity_time = t − dt/2` and
+reports `total_energy` as the consistent leapfrog shadow energy (mid-step
+potential, kinetic at `velocity_time`), with `instantaneous_energy` for the raw
+sum; dissipative bodies (`FractureBody`, `PlasticBody`, `PlasticDamageBody`)
+report instantaneous energy for closure. `viscoelastic.rs` adds an objective
+reference-frame standard linear solid with equilibrium and Maxwell free-energy
+branches and a consistent viscous-dissipation ledger, and `tests/material_3d.rs`
+validates the 3-D material against the z-bar fixture.
 
 `coupling.rs` adds a two-way coupling of the particles to an incompressible
 `flow3d::Flow3D`: each particle sees Stokes drag `−6π μ a (vₚ − uₚ)`, the
@@ -1230,17 +1256,20 @@ fluid receives the opposite impulse through the transpose of the sampling
 weights, and the momentum ledger `Σ Δpₚ + Σ Δp_face = 0` is checked every step
 rather than assumed. `plastic_damage.rs` combines the two: the J2 return map
 runs on the effective elastic stress against a yield surface softened by
-`(1 − d)` (Lemaitre coupling), and scalar damage, driven by the elastic
-tensile strain, degrades the returned stress by the same factor; both
-histories and one dissipation ledger are carried per material point. `plasticity.rs` adds a J2 return map and `tests/material_3d.rs`
-validates the 3D material against the z-bar fixture: a uniaxial stress wave
-yields at 1000.0 Pa, leaves the residual axial strain 0.019815 (analytic
-0.019815), tracks the J2 equivalent stress and closes the damage budget
-(peak mean τ_zz 198.39 Pa against f_t 200 Pa, dissipated 5.8985e-3 J against
-G_c·A 5.7600e-3 J). The CLI lowers a `SoftBody` box to material points and
-integrates gravity, elasticity and the declared inelastic or two-way fluid
-coupling; fluid coupling is accepted on an elastic, plastic, damaging or
-plastic-damage body.
+`(1 − d)` (the Lemaitre coupling is implemented via `return_map_scaled` with
+`yield_scale = 1 − d`, and `current_yield_stress` is `(1 − d)(σ_y + H α)`), and
+scalar damage, driven by the energy-equivalent elastic tensile strain rather
+than total deformation, degrades the returned stress by the same factor; both
+histories and one shared internal-dissipation ledger (`D_p + D_d`) are carried
+per material point. `plasticity.rs` adds a J2 return map and
+`tests/material_3d.rs` validates the 3-D material against the z-bar fixture: a
+uniaxial stress wave yields at 1000.0 Pa, leaves the residual axial strain
+0.019815 (analytic 0.019815), tracks the J2 equivalent stress and closes the
+damage budget (peak mean τ_zz 197.717 Pa against f_t 200 Pa, internal damage
+dissipation 5.8888e-3 J against G_c·A 5.7600e-3 J). The CLI lowers a `SoftBody`
+box to material points and integrates gravity, elasticity and the declared
+inelastic or two-way fluid coupling; fluid coupling is accepted on an elastic,
+plastic, damaging or plastic-damage body.
 
 Attach point: it reuses `physis_discir::Grid3D` for its background lattice.
 The CLI's MPM path uses the particle fill, neo-Hookean material, quadratic
@@ -1374,7 +1403,7 @@ runs the coupled solve.
 | --- | --- | --- | --- |
 | General interface traction and held-body motion | `vel`/`omega`/`gravity` and a constant couple `traction` (a `Vector<Pa>` literal) release a body in the coupled 2D and 3D paths (`RigidBody2D`/`RigidBody3D`, translation and interface torque); the declared 2D traction integrates over the unit-depth disk as `traction × 2πR` N on the body and the declared 3D traction over the sphere as `traction × 4πR²` N, both with zero moment about the centre and both reported in text and JSON; a body that declares none of them is held at its initial position | Non-constant (stress-derived, e.g. `sigma · n_out`) `traction` bindings still take the interface traction from the Brinkman penalization force and torque; there is no general surface-traction boundary condition on the fluid | The body and couple notes state whether motion and a declared traction are integrated; `acceptance.rs::a_body_with_a_declared_traction_accelerates_and_reports_the_force`, `a_3d_body_with_a_declared_traction_accelerates_and_reports_the_force`, `a_body_with_a_declared_velocity_moves_without_gravity`, `a_3d_gravity_declared_body_settles_like_the_library` and `the_3d_coupled_run_raises_a_plume_and_conserves_energy` |
 | Tiled and adaptive execution on the GPU | `physis-gpu::DsTiledTransportSolver` runs the 2D `--tiles BX BY` and `physis-gpu::DsTiledTransportSolver3D` runs the 3D `--tiles BX BY BZ` conduction brick layouts on the device (device-side halo gather, every brick advancing together); `physis-gpu::DsAmrTransport2D` and `physis-gpu::DsAmrTransport3D` run the 2D and 3D `--amr` per-level upwind sweeps on the device (multilevel neighbour lookup, `dt / 2^level` subcycling, and a device drain of the coarse–fine register), with the quadtree/octree and the split/merge decisions on the host | The 2D and 3D adaptive GPU paths read their bricks and register back once per interval for the host adaptation; brick-level sleeping and skipped brick-steps exist only on the CPU tiled schedules; the flags reject coupled and reaction lowerings with exit code `2` | `main.rs::run_tiled`/`run_amr`; `gpu::execute_tiled`/`execute_tiled3d`/`execute_amr`/`execute_amr3d`; `physis-gpu` `tests/amr2d.rs` and `tests/amr3d.rs`; `acceptance.rs::tiled_gpu_conduction_matches_the_dense_cpu_and_reports_the_device`; `acceptance.rs::tiled_3d_gpu_conduction_matches_the_dense_cpu_and_reports_the_device`; `acceptance.rs::amr_gpu_conduction_matches_the_cpu_and_reports_the_device`; `acceptance.rs::amr_3d_gpu_conduction_matches_the_cpu_and_reports_the_device`; a `--tiles 2 2 2 --backend gpu` run reports `backend: gpu (metal) (tiled)`, and the 2D/3D `--amr --backend gpu` examples report `backend: gpu (metal) (amr)` |
-| MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and fracture energy, the combined plastic-damage model (`PlasticDamageBody`, J2 effective stress degraded by scalar damage with one shared dissipation ledger), 3D material validation, and two-way coupling to a 3D incompressible flow for elastic, plastic, damaging and plastic-damage bodies; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity, scalar damage or their combination from body properties, and couples any of those bodies to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | The combined coupling is one-way: damage degrades the stress but the J2 yield surface stays on the undamaged effective stress, and damage is driven by the elastic tensile strain rather than the total deformation; a Lemaitre-style `(1 − d)` softening of the yield surface is not implemented | `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `acceptance.rs::mpm_coupled_plastic_block_settles_in_water`; `acceptance.rs::mpm_coupled_damage_block_settles_in_water`; `acceptance.rs::mpm_plastic_damage_body_lowers_and_runs`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` and `plastic_damage` tests |
+| MPM inelastic combinations in the CLI | `physis-mpm` with quadratic B-spline transfer, neo-Hookean elasticity, J2 plasticity, scalar damage and total-`G_c` fracture calibration, the combined plastic-damage model (`PlasticDamageBody`, J2 return map on the effective stress against a `(1 − d)`-softened yield surface — Lemaitre coupling — with one shared internal-dissipation ledger `D_p + D_d`), 3D material validation, and two-way drag coupling to a 3D incompressible flow for elastic, plastic, damaging and plastic-damage bodies; the CLI lowers a `SoftBody<Material>` box to an MPM solve, selects J2 plasticity, scalar damage or their combination from body properties, and couples any of those bodies to a fluid through `fluid: <material>` (`examples/soft_block_fluid_3d.phys`) | The fluid coupling is drag-only (Stokes/Schiller–Naumann, no hydrodynamic pressure/added-mass force), and the combined damage-plasticity parameters have no independent calibration or benchmark beyond the material-point limits and z-bar/plastic-damage fixtures; damage is driven by the elastic energy-equivalent tensile strain `κ = σ_eq/E` rather than total deformation, so plastic flow alone does not open a crack; the yield surface softening and shared ledger are implemented and checked against the softened surface | `acceptance.rs::coupled_soft_block_settles_at_schiller_naumann_terminal_velocity`; `acceptance.rs::mpm_coupled_plastic_block_settles_in_water`; `acceptance.rs::mpm_coupled_damage_block_settles_in_water`; `acceptance.rs::mpm_plastic_damage_body_lowers_and_runs`; `docs_snippets.rs::mpm_soft_block_fluid_run_matches_docs`; the `material_3d` and `plastic_damage` tests |
 | Learned surrogate outside the 2D diffusion, 2D periodic-advection and 3D periodic-advection–diffusion regimes | `physis-surrogate` 2D learned steps for the 32×32 Neumann pure-diffusion and periodic uniform-velocity advection–diffusion regimes, the 3D periodic 16³ uniform-velocity operator/regime/runtime, and the 3D periodic 16³ `NonUniformOperator3D` trained on the divergence-free Taylor–Green vortex (a banded Fourier operator, because the velocity couples modes); the CLI runs a `surrogate` clause in 2D when inside a regime, in 3D conduction, in the held-body, zero-velocity, non-buoyant slice of the 3D coupled thermal–flow path on the trained 16³ unit cube (uniform diffusivity 1e-3 m²/s, uniform capacity, smooth field in `[0.5, 1.5]`, trained step under `max_courant: 0.3`), and in the held-body coupled 3D path driven by `taylor_green(<amplitude>)` (amplitude at most `0.06 m/s`), reporting the regime, FVM agreement and per-step drift | The CLI 2D coupled, MPM and reaction solves report a note and fall back to the FVM reference, as do 3D coupled solves with a moving or buoyant body, an unlisted non-uniform velocity, or a Taylor–Green amplitude above the trained band, 3D solves off the trained unit cube or with non-uniform or other diffusivity or capacity, a field outside the band, or another step; 2D solves fall back off the 32×32 unit grid or outside the trained band. The Taylor–Green surrogate freezes the declared vortex for the energy step; a velocity that evolves under momentum or buoyancy is still outside the regime | `simulate::plan_surrogate_thermal`/`plan_surrogate_thermal3d`/`plan_surrogate_flow3d`; `acceptance.rs::surrogate_advection_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_coupled_inside_regime_runs_with_the_periodic_operator`, `surrogate_3d_coupled_taylor_green_inside_regime_runs_with_the_nonuniform_operator`, `surrogate_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_coupled_outside_regime_falls_back_to_the_fvm_numbers`, `surrogate_3d_coupled_taylor_green_outside_regime_falls_back_to_the_fvm_numbers`; `physis-surrogate` `three_d` and `nonuniform3d` tests |
 | Reaction GPU 3D path | `physis-gpu::ReactionSolver` runs the 2D diffusion, finite-permeability wall exchange and fixed-concentration (Dirichlet) wall exchange, implicit Michaelis–Menten uptake, product species and conservation accumulators on the device at ≥ 65,536 cells, reading the field back only at census; `physis-gpu::SpatialDiffusion3D` runs the 3D spatial reaction solver's exact hybrid continuum diffusion step on the device at ≥ 65,536 cells (`PHYSIS_GPU_SPATIAL3D_MIN_CELLS` overrides) | The 3D spatial reactions, permeable wall exchange and stochastic SSA stay on the host, and tau-leaping stays CPU | `gpu::execute_reaction` in `crates/physis-cli/src/gpu.rs`; `physis-gpu` `tests/reaction.rs`; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu`, `gpu_reaction_dirichlet_wall_matches_the_cpu` and `gpu_spatial_3d_diffusion_matches_the_cpu`; a 3D tissue `--backend gpu` run prints the split note |
 | Unsteady upscaling and zoom outside the 2D/3D conduction paths | `physis-scale` 2D/3D upscaling, bounds, steady zoom and unsteady zoom runtime; `physis run --upscale K` (with `--zoom-threshold`) runs the steady comparison and `--zoom-runtime` runs the unsteady runtime on the 2D and 3D conduction paths through `physis-scale` | Coupled thermal–flow, reaction and MPM lowerings reject both flags with exit code `2`; both run on the CPU and ignore a GPU or surrogate request with a note | `crates/physis-cli/tests/upscale.rs::upscale_reports_bounds_zoom_and_l2_errors`, `upscale_3d_reports_bounds_zoom_and_l2_errors`, `zoom_runtime_2d_reports_rounds_steps_retired_and_l2`, `zoom_runtime_3d_reports_rounds_steps_retired_and_l2`; `physis-scale` `upscale3d`, `zoom3d`, `coarse3d`, `runtime3d` tests |
@@ -1388,9 +1417,9 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | `cargo test --workspace -- --list` lists 2314 tests at 2026-12-29 (2265 library/integration + 49 doctests; one ignored cylinder refinement → 2313 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
+| Workspace tests | `cargo test --workspace -- --list` lists 2630 tests at 2026-12-29 (2580 library/integration + 50 doctests; one ignored cylinder refinement → 2629 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:63` |
-| Coupled hot-sphere result | 598.9964179614548 K sphere, 293.15173665174956 K water, 51 steps, max CFL 0.015210195539119353, zero drift | `physis run --backend cpu` |
+| Coupled hot-sphere result | 598.9964179614548 K sphere, 293.15173665174956 K water, 51 steps, max CFL 0.0157907236876587, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179614605 K sphere, 293.1517366517497 K water, peak 0.0007924005597212931 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
 | Device pressure projection threshold | 65,536 cells (256×256); the 2D coupled momentum predictor uses the same gate | `DEVICE_PROJECTION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run --grid 256 --backend gpu` note |
 | Device vs host path | 1.8× slower at 80², 7.9× faster at 256², 59× faster at 512² end to end (release); CPU vs GPU 6.2× and 59× | measured against the mixed path (device thermal step, host prediction and projection) and the CPU backend (`--steps 2`, best of three); timing-dependent |
@@ -1404,7 +1433,7 @@ steps one uniform grid.
 | 3D GPU speed at 96³ | 0.089 s GPU against 0.301 s CPU (3.4×, release); 48³ is dispatch-bound (0.038 s GPU against 0.021 s CPU) | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent |
 | 2D tiled and adaptive GPU wall clocks | 512², 3 steps: dense CPU 0.066 s, dense GPU 0.039 s, tiled GPU 0.040 s (16 bricks of 128×128, 6 dispatches/step), adaptive GPU 0.310 s against adaptive CPU 0.375 s (4,156 bricks, 20 splits) | `physis run examples/conduction_2d.phys --grid 512 --steps 3 --backend cpu/gpu`, `--tiles 4 4 --backend gpu`, `--amr --backend cpu/gpu`; best of three, timing-dependent |
 | 3D tiled and adaptive GPU wall clocks | 80³, 2 steps: dense CPU 0.166 s, dense GPU 0.060 s, tiled GPU 0.061 s (8 bricks of 40×40×40, 5 dispatches/step), adaptive GPU 0.115 s against adaptive CPU 0.055 s (1,056 bricks, 8 splits) | `physis run examples/hot_sphere_3d.phys --steps 2 --backend cpu/gpu`, `--tiles 2 2 2 --backend gpu`, `--amr --backend cpu/gpu`; best of three, timing-dependent |
-| 3D coupled result at 32³ | 32 steps, 599.5167872880277 K sphere, 293.15005434316697 K water, max CFL 0.0021046618958629375, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
+| 3D coupled result at 32³ | 32 steps, 599.5167872880277 K sphere, 293.15005434316697 K water, max CFL 0.0020964446116519208, mean pressure CG 9.84375, zero drift | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu` |
 | 3D coupled GPU result at 32³ | device momentum prediction and Brinkman penalization, device projection and coupled advection–diffusion against the projected staggered velocity, max CFL 0.0021046618961333423, mean pressure CG 9.75 max 12, energy drift 3.814697265625e-6 J (relative 3.895032077081651e-16), sphere 599.5167872880302 K, water 293.1500543431671 K | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu` |
 | 3D momentum predictor (GPU) | 20³ body-in-fluid: max relative velocity difference 5.9e-14, drag 1.2e-13, torque 5.5e-14 | `physis-gpu` `tests/momentum3d.rs`; `cargo test -p physis-gpu --test momentum3d -- --nocapture` |
 | 3D coupled device threshold | 32,768 cells (32³) for momentum prediction, projection and coupled thermal advection–diffusion | `DEVICE_PROJECTION3D_MIN_CELLS` in `crates/physis-cli/src/gpu.rs` |
@@ -1417,11 +1446,11 @@ steps one uniform grid.
 | 3D Rayleigh–Bénard | interpolated critical Rayleigh number 1677.0 vs continuum 1707.762 (1.8% error); growth -1.39 at Ra=1500, +0.97 at Ra=1800 | `physis-discir` `rayleigh_benard3d` test |
 | 3D lid-driven cavity, Re = 100 | 16³, 594 steps; mid-plane vs 2D max |Δu| 0.0511; 2D vs Ghia 0.0355; 3D vs Ghia 0.0541 | `physis-discir` `flow3d_cavity` test |
 | 3D lid-driven cavity, Re = 400 | 16³, 857 steps, mean CG 6.0 (max 10); mid-plane vs 2D max |Δu| 0.1027; 2D vs Ghia 0.1342; 3D vs Ghia 0.1648 | `physis-discir` `flow3d_cavity_re400` test |
-| 3D natural convection | 20³, 61 steps, plume peak 0.3636 m/s (mean 0.1911 m/s), symmetry < 6e-13, energy drift 0, steady Nu 4.70 vs Churchill 6.21 at Ra_D=6400 | `physis-discir` `natural_convection3d` test |
+| 3D natural convection | 20³, 61 steps, plume peak 0.3541 m/s (mean 0.1882 m/s), symmetry < 6e-13, energy drift 0, steady Nu 4.71 vs Churchill 6.21 at Ra_D=6400 | `physis-discir` `natural_convection3d` test |
 | High-Re cavity | Re = 400: 3162 steps, max |Δu| 0.05554; Re = 1000: 4205 steps, max |Δu| 0.10615 on 32² | `physis-discir` `flow_cavity_high_re` test |
 | 3D MPM coupling | sphere terminal velocity 4.326728e-3 m/s vs Stokes 4.360000e-3 and Schiller–Naumann 4.320076e-3 (0.154% error); worst ledger 1.798e-12 | `physis-mpm` `coupling3d` test |
-| Inflow/outflow channel (2D) | Poiseuille mid-channel L2 error 0.0827%; uniform inlet outlet error 0.160%; outlet/inlet flux mismatch 4.857e-13; outlet-layer divergence 3.670e-13 1/s | `physis-discir` `inflow_outflow_channel` test |
-| Inflow/outflow channel (3D) | uniform stream drift 0; Poiseuille mid-channel L2 error 0.3485%; flux mismatch 2.66e-16; run max divergence 1.531e-10 1/s | `physis-discir` `flow3d_inflow` test |
+| Inflow/outflow channel (2D) | Poiseuille mid-channel L2 error 0.0827%; uniform inlet outlet error 0.160%; outlet/inlet flux mismatch 9.714e-16; outlet-layer divergence 4.760e-15 1/s | `physis-discir` `inflow_outflow_channel` test |
+| Inflow/outflow channel (3D) | uniform stream drift 0; Poiseuille mid-channel L2 error 0.4184%; flux mismatch 3.05e-14; run max divergence 6.028e-11 1/s | `physis-discir` `flow3d_inflow` test |
 | Cylinder at Re = 100 and 200 | Re = 100: Cd 3.0910, St 0.2730 (6 cells/D); refined 12 cells/D: Cd ≈ 3.28, St ≈ 0.287; Re = 200: Cd 2.7490, St 0.2804; uniform inlet drift 0 | `physis-discir` `cylinder_drag` test (`--ignored` for the refined run) |
 | de Vahl Davis cavity | Ra = 1e3: Nu 1.12012 (benchmark 1.118); Ra = 1e4: Nu 2.26813 (benchmark 2.243); |u|max 3.703 / 19.618 on 32² | `physis-discir` `natural_convection_cavity` test |
 | Rayleigh–Bénard at Ra = 5000 | Nu 2.1393 vs Clever & Busse 2.112 (+1.3%); Ra = 3000: Nu 1.6772; +27.6% rise; max speed 18.134 | `physis-discir` `rayleigh_benard_finite_amplitude` test |
@@ -1438,7 +1467,7 @@ steps one uniform grid.
 | 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,454,000,258, inflow 61,177,445,945, outflow 39,275,918,724, consumed 20,276,642,346, after 34,078,885,133 (exact); diffusion length 1.1889276242813098e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
 | 3D spatial tau-leaping (slab) | tissue slab: tau mean 231.22, exact SSA mean 230.25, continuum 232.10 (tau error 0.38%, SSA 0.80%) | `physis-reaction` `spatial3d_tau` test |
 | Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 0.0 | `physis run examples/conduction_2d.phys --amr` |
-| 3D MPM material validation | z-bar J2 yields at 1000.001 Pa, residual ε_zz 0.019815; damage peak 198.390 Pa vs f_t 200 Pa, dissipated 5.8985e-3 J vs G_c·A 5.7600e-3 J; wave speed 9.9863 m/s | `physis-mpm` `material_3d` test |
+| 3D MPM material validation | z-bar J2 yields at 1000.001 Pa, residual ε_zz 0.019815; damage peak 197.717 Pa vs f_t 200 Pa, internal damage dissipation 5.8888e-3 J vs G_c·A 5.7600e-3 J; wave speed 9.9863 m/s | `physis-mpm` `material_3d` test |
 | 3D refine (octree) | 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× vs flat, 0.0 register residual | `physis-space` `refine3d` test |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
 | MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
@@ -1463,7 +1492,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace -- --list 2>&1 | rg -c ': test$'
-2314 listed at 2026-12-29 (2265 library/integration + 49 doctests; one ignored → 2313 non-ignored; listed-only count, see Numbers table)
+2630 listed at 2026-12-29 (2580 library/integration + 50 doctests; one ignored → 2629 non-ignored; listed-only count, see Numbers table)
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0
@@ -1485,7 +1514,7 @@ ok: 12 items
 $ ./target/debug/physis check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/capillary_o2.phys
-ok: 8 items
+ok: 9 items
 $ ./target/debug/physis check examples/conduction_2d.phys
 ok: 10 items
 $ ./target/debug/physis check examples/soft_block_2d.phys
@@ -1563,7 +1592,7 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.0021046618958629375
+max CFL: 0.0020964446116519208
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s
@@ -1639,7 +1668,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195539119353
+max CFL: 0.0157907236876587
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
 max velocity: 0.0019743470570060713 m/s
 mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
@@ -1651,7 +1680,7 @@ max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
 body net force: (0.0, 0.0) N
-body torque about centre: -0.0 N*m
+body torque about centre: 0.0 N*m
 body angular velocity: 0.0 rad/s
 body angle: 0.0 rad
 body distance travelled: 0.0 m
@@ -1678,7 +1707,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195555141142
+max CFL: 0.015790723704268678
 max velocity: 0.0019743470592248724 m/s
 mean upward velocity above sphere: 0.00015403032281311477 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
 peak upward velocity above sphere: 0.0007924005597212931 m/s (0.75 R off the axis)
@@ -1701,7 +1730,8 @@ The reaction run:
 ```text
 note: couple `CapillaryWall`: the permeable wall is integrated as `J = p (c_blood - c_wall)` per boundary face with p = 0.005 m/s and c_blood = 0.01 mol/m³ on the x = 0 face
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
-note: products of `AerobicRespiration` (CO2, H2O, ATP) are not tracked by the reference solve
+note: products of `AerobicRespiration` (CO2, H2O) are not tracked by the reference solve
+note: species `Glucose` has no tissue field; it is held at 1 mol/m³ as a buffered reactant for element accounting
 note: target: the reference CPU solve ignores the accelerator hint
 note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
 grid: 31 x 31 cells (3.2258064516129034e-5 m per cell)
@@ -1718,6 +1748,13 @@ O2 conservation residual: -4.1359030627651384e-25 mol (relative 2.76796779501934
 min tissue O2: 0.0004306222187829417 mol/m³
 mean tissue O2: 0.002613841521526234 mol/m³
 penetration depth: 0.00026406140421257493 m (analytic lambda 0.00025819888974716116 m)
+Glucose total: 9.94219081214489e-7 mol
+CO2 total: 3.468551271306761e-8 mol
+H2O total: 3.468551271306761e-8 mol
+stoichiometry: atoms balance across 1 reaction(s)
+element C: before 6.000000000000001e-6 mol, after 6.000000000000003e-6 mol (supplied 0.0 mol, relative drift 2.8234431575143333e-16)
+element H: before 1.2000000000000002e-5 mol, after 1.2000000000000005e-5 mol (supplied 0.0 mol, relative drift 2.8234431575143333e-16)
+element O: before 6.0745987084691896e-6 mol, after 6.07459870846919e-6 mol (supplied 2.9884040343296243e-9 mol, relative drift 1.3943850250937056e-16)
 ```
 
 The TVD and validation fixtures (stable lines; wall-clock times omitted):

@@ -62,8 +62,12 @@ rotation, horizontal/vertical/angled polarizers, intensity
 `|Ex|^2 + |Ey|^2`, and polarized Fresnel reflectance/transmittance
 (`fresnel_rt_polarized`, s and p separately). Two-stream radiative
 transfer: hemispheric reflect/transmit for asymmetry factor `g` and
-optical depth `tau` (`two_stream`, `two_stream_atmosphere`).
-Complements the unpolarized geometric rays in `optics.rs`, which
+optical depth `tau` (`two_stream`, `two_stream_atmosphere`). The absorbing
+model enforces the exact Beer–Lambert pure-absorption limit (`omega = 0`,
+`T = exp(-tau)`) and the pure-forward-scattering limit (`g = 1`, where only
+absorption attenuates); intermediate cases use the documented
+similarity-scaled two-stream approximation, not a delta-Eddington or
+discrete-ordinates solver. Complements the unpolarized geometric rays in `optics.rs`, which
 carry no polarization state.
 
 ## Earth, atmosphere and ocean (`earth.rs`, `atmosphere.rs`, `ocean.rs`)
@@ -174,22 +178,26 @@ multi-particle, 3D, or self-consistent-field physics.
   with zero softening are rejected.
 - **Lane-Emden polytropes:** `theta'' + (2/xi) theta' + theta^n = 0`
   integrated with RK4 from the centre series solution to the first
-  zero (`0 <= n < 5`). Measured checks: `n = 1` first zero at `pi`
-  and profile against the analytic `sinc` form, `n = 3` first zero at
-  6.89684862 — the printed fixture values reproduce the reference
-  zeros to ~1e-8 relative (the assertions are deliberately looser:
-  `< 1%` / `< 2%`); quote the measured values, not the bounds.
+  zero (`0 <= n < 5`). Measured checks: the `n = 1` first zero is
+  3.141592730427 against `pi` (2.4e-8 relative), the `n = 1` profile at
+  `xi = 1, 2, 3` matches the analytic `sinc` form `sin(xi)/xi` to
+  `<= 1.4e-12` relative, and the `n = 3` first zero is 6.8968486380
+  against 6.89684862 (2.6e-9 relative). The tests now assert
+  `< 1e-6` for both zeros and `< 1e-9` for the profile.
 - **Schwarzschild precession:** perihelion advance from the
   `u(phi)` orbit equation, compared with the first-order formula
-  `6 pi mu / (c^2 a (1 - e^2))` per orbit. Measured agreement is
-  within **0.42%** for the tested configuration (the first-order
-  formula is itself an approximation; the integrator is not the
-  error-free side of that comparison).
+  `6 pi mu / (c^2 a (1 - e^2))` per orbit. For the tested
+  configuration the measured value is 0.0104004288 rad/orbit against
+  0.0103568989 expected, i.e. **0.42%** relative; the test asserts
+  agreement within **0.5%**. The first-order formula is itself an
+  approximation, so this is a consistency check against that
+  approximation on one configuration, not an independent GR benchmark
+  or a convergence study.
 
 ## Reacting flow (`reacting_flow.rs` in `physis-sim`)
 
-Module: [`reacting_flow.rs`](../crates/physis-sim/src/reacting_flow.rs)  
-API: `ReactingFlow1d` + `ReactingFlowParams` over a uniform periodic    
+Module: [`reacting_flow.rs`](../crates/physis-sim/src/reacting_flow.rs)
+API: `ReactingFlow1d` + `ReactingFlowParams` over a uniform periodic
 1D grid carrying temperature `T` (K) and fuel mass fraction `Y`:
 
 ```text
@@ -197,32 +205,34 @@ dT/dt = alpha_T * d2T/dx2 + Q * k(T) * Y
 dY/dt = D_Y * d2Y/dx2 - k(T) * Y,   k(T) = A * exp(-Ea / (R T))
 ```
 
-with separate thermal/species diffusivities and the Arrhenius factor     
-evaluated by `physis_reaction::Arrhenius` (no local copy;                
-`physis-sim -> physis-reaction` is acyclic). There is **no advection**:   
-the front propagates purely by diffusion-assisted ignition, as in a      
-planar laminar premixed flame in a quiescent mixture. Time integration   
-uses **Strang splitting** (half diffusion / full reaction / half         
-diffusion): explicit FTCS diffusion under the `dt * max(alpha_T, D_Y) /   
-dx^2 <= 1/2` bound enforced by the constructor, and a pointwise RK4       
-reaction step substepped so `h * k_max <= 0.05` for the fastest cell      
-(fuel clamped to `[0, 1]` after every substep to guard burnout            
-overshoot; the clamp is inactive when substeps resolve the decay).       
-The heat proxy `H = T + Q (1 - Y)` is invariant under the reaction step   
+with separate thermal/species diffusivities and the Arrhenius factor
+evaluated by `physis_reaction::Arrhenius` (no local copy;
+`physis-sim -> physis-reaction` is acyclic). There is **no advection**:
+the front propagates purely by diffusion-assisted ignition, as in a
+planar laminar premixed flame in a quiescent mixture. Time integration
+uses **Strang splitting** (half diffusion / full reaction / half
+diffusion): explicit FTCS diffusion under the `dt * max(alpha_T, D_Y) /
+dx^2 <= 1/2` bound enforced by the constructor, and a pointwise RK4
+reaction step substepped so `h * k_max <= 0.05` for the fastest cell
+(fuel clamped to `[0, 1]` after every substep to guard burnout
+overshoot; the clamp is inactive when substeps resolve the decay).
+The heat proxy `H = T + Q (1 - Y)` is invariant under the reaction step
 and conserved by periodic diffusion.
 
-Measured evidence: the inert (no-reaction) heat proxy drifts by          
-`1.455e-11` over 100 steps; a propagating flame measures **flame speed   
-0.02768 m/s against a thermal-theory (ZFK-type) estimate of 0.03340 m/s,  
-ratio 0.829** (asserted in a band around the estimate, not equality);     
-fuel/temperature stay bounded and the `900 K` isotherm position           
-interpolates between cells; invalid parameters (grid size, spacing,       
-step, diffusivities, rates) are rejected. Bounded E2 (PM-28). Limits:     
-1D planar, quiescent, prescribed constant diffusivities and single-step   
-first-order kinetics with a fitted `Q`; no advection/flow coupling, no    
-density/velocity coupling, no detailed chemistry or transport            
-coefficients. Reaction-diffusion coupling lives in this `physis-sim`      
-model, not in a `physis-discir` flow solver (see also the pointer in      
+Measured evidence: the inert (no-reaction) heat proxy drifts by
+`1.455e-11` over 100 steps (asserted `<= 1e-10`); a propagating flame
+measures **flame speed 0.02768 m/s against a thermal-theory (ZFK-type)
+estimate of 0.03340 m/s, ratio 0.829** (the test asserts the ratio lies
+in **0.75–0.90**, a bounded comparison to the estimate, not equality or
+validation against measured flame data);
+fuel/temperature stay bounded and the `900 K` isotherm position
+interpolates between cells; invalid parameters (grid size, spacing,
+step, diffusivities, rates) are rejected. Bounded E2 (PM-28). Limits:
+1D planar, quiescent, prescribed constant diffusivities and single-step
+first-order kinetics with a fitted `Q`; no advection/flow coupling, no
+density/velocity coupling, no detailed chemistry or transport
+coefficients. Reaction-diffusion coupling lives in this `physis-sim`
+model, not in a `physis-discir` flow solver (see also the pointer in
 [numerics](numerics.md)).
 
 ## Reproduce

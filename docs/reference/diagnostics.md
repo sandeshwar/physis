@@ -47,11 +47,12 @@ distinguish why that validation failed.
 | --- | --- | --- |
 | `ConservationMissing` | error | A `conserves` clause has no matching divergence or conserved-density time derivative. |
 | `ConservationFluxMismatch` | error | A `conserves` clause has divergences, but only of quantities other than the claimed flux. |
-| `ConservationSign` | error | The flux divergence has the same sign as the conserved-density time derivative. |
-| `ConservationSource` | error | The density rate is balanced by a source or sink with no flux divergence, so it is not a strict conservation law. |
+| `ConservationSign` | error | Contradictory signs: within one equation the conserved-density rates disagree in sign, or multiple matching flux divergences disagree. Both standard balance forms (`∂ρ/∂t = ∇·σ` and `∂ρ/∂t + ∇·J = 0`) are accepted. |
+| `ConservationSource` | error | The equation carries a nonzero source/sink alongside the conserved-density rate or claimed flux divergence; strict conservation does not allow an unaccounted source even when a divergence is also present. |
 | `ConservationBoundary` | error | The clause has a non-zero boundary term whose cancellation the checker cannot prove. |
 | `ConservationFluxSymbol` | error | Matching divergences name different flux symbols, or a boundary flux is not the divergence's flux. |
 | `UnknownConservation` | warning | The checker has no dimension table for the claimed conserved quantity. |
+| `MaterialProperty` | error | A material binding violates physical admissibility (for example nonpositive density/heat capacity/modulus or out-of-range Poisson ratio). |
 
 For example, `law L over Tank conserves energy { ∂T/∂t == 0<K/s> }` reports
 `ConservationMissing`: the law has no energy-density rate or energy-flux
@@ -59,18 +60,23 @@ divergence.
 
 ## Reactions and stoichiometry
 
-Every reaction with known species is balanced for atoms, molar mass and charge.
-The rate law is checked separately.
+A reaction with a `conserves` claim is balanced for atoms, molar mass and charge;
+unknown or unformulated species are errors under a claim (warning only without one).
+The allowed claims are `atoms`, `mass` and `charge`; `energy` and other names are
+rejected. The rate law is checked separately.
 
 | Variant | Severity | Meaning |
 | --- | --- | --- |
 | `AtomImbalance` | error | A reaction does not balance one element; the variant carries the element and the reactant and product atom counts. |
 | `MassImbalance` | error | Reactant and product molar masses (in µg/mol) differ. |
 | `ChargeImbalance` | error | Reactant and product electric charges differ. |
-| `UnknownSpecies` | warning | A species has no formula in the builtin or declared table; atom balance is skipped for that side. |
-| `BadCoefficient` | error | A stoichiometric coefficient is not an integer. |
-| `UnknownRateLaw` | error | A `rate` or `rate_law` binding names a rate law other than `arrhenius`, `mass_action` or `michaelis_menten`. |
-| `RateLaw` | error | A `rate` or `rate_law` is malformed or omits a required argument. |
+| `UnknownSpecies` | error with a conservation claim, warning otherwise | A species has no formula in the builtin or declared table. Under a claim, balances are not silently skipped; without a claim the reference is only advisory. |
+| `BadCoefficient` | error | A stoichiometric coefficient is not a positive integer (zero, negative and fractional coefficients are rejected). |
+| `SpeciesProperty` | error | A species binding is unsupported or invalid (for example the `atoms` binding, which is replaced by `formula`; charges must be finite integers). |
+| `UnknownRateLaw` | error | A `rate` binding names a rate law other than `mass_action`, `michaelis_menten` or a supported plain expression. |
+| `RateLaw` | error | A `rate` binding is malformed, repeats, uses unsupported `arrhenius` or `rate_law`, or has a missing/nonpositive/duplicate argument. |
+| `ReactionConservation` | error | A reaction `conserves` claim names a quantity other than `atoms`, `mass` or `charge` (for example `energy`), or otherwise cannot be checked. |
+| `UnverifiableBalance` | error | A claimed `conserves mass`/`atoms` balance involves an element missing from the checker table, so it cannot be verified. |
 
 `reaction Burn over Tissue { 2 O2 -> O2 }` reports `AtomImbalance` (four oxygen
 atoms on the left, two on the right).

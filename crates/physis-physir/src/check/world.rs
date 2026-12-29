@@ -42,6 +42,8 @@ impl SpeciesInfo {
 pub(crate) struct FieldSite {
     /// The domain named after `over`, with `self` already resolved.
     pub(crate) domain: Option<String>,
+    /// The canonical dimension of the field, when its unit parses.
+    pub(crate) dimension: Option<Dimension>,
 }
 
 /// Every declaration in a module, indexed by name.
@@ -193,14 +195,26 @@ impl World {
         self.declared_species.contains(name)
     }
 
+    /// Every declared field with its canonical dimension.
+    pub(crate) fn field_dimensions(&self) -> impl Iterator<Item = (&String, Dimension)> + '_ {
+        self.fields
+            .iter()
+            .filter_map(|(name, site)| site.dimension.map(|dimension| (name, dimension)))
+    }
+
     /// A species by exact name, then by stripping `_domain` suffixes used for
-    /// field spellings such as `O2_tissue`.
+    /// field spellings such as `O2_tissue`. A suffix is only stripped when it
+    /// names a declared domain, body or population, so an arbitrary spelling
+    /// such as `Glucose_bogus` does not silently alias `Glucose`.
     pub(crate) fn species(&self, name: &str) -> Option<&SpeciesInfo> {
         if let Some(species) = self.species.get(name) {
             return Some(species);
         }
         let mut candidate = name;
-        while let Some((base, _)) = candidate.rsplit_once('_') {
+        while let Some((base, suffix)) = candidate.rsplit_once('_') {
+            if !self.suffix_names_entity(suffix) {
+                break;
+            }
             if let Some(species) = self.species.get(base) {
                 return Some(species);
             }
@@ -209,18 +223,37 @@ impl World {
         None
     }
 
+    fn suffix_names_entity(&self, suffix: &str) -> bool {
+        self.domains
+            .iter()
+            .chain(self.bodies.iter())
+            .chain(self.populations.iter())
+            .any(|name| name.eq_ignore_ascii_case(suffix))
+    }
+
     fn declare_species(&mut self, species: &Species) {
         self.declared_species.insert(species.name.clone());
         let Some(atoms) = species_formula(species) else {
             return;
         };
-        let charge = species_charge(species).unwrap_or(0);
+        // An invalid charge is reported by `bindings::check_species`; the
+        // species stays in the table with a zero charge so atom and mass
+        // balances can still be checked.
+        let charge = species_charge(species).ok().flatten().unwrap_or(0);
         self.species
             .insert(species.name.clone(), SpeciesInfo::from_atoms(atoms, charge));
     }
 
     fn declare_field(&mut self, qualified: &str, field: &Field, domain: Option<String>) {
-        let site = FieldSite { domain };
+        let dimension = if field.ty.reaction.is_some() {
+            None
+        } else {
+            match &field.ty.unit {
+                Some(unit) => parse_unit(&unit.text).ok().map(|unit| *unit.dimension()),
+                None => Some(Dimension::dimensionless()),
+            }
+        };
+        let site = FieldSite { domain, dimension };
         self.fields.insert(qualified.to_string(), site.clone());
         if qualified != field.name {
             self.fields.insert(field.name.clone(), site);
@@ -256,9 +289,12 @@ impl World {
     }
 }
 
-/// The builtin species table. ATP is a coarse-grained energy carrier: the
-/// reference aerobic-respiration reaction treats its 32 ATP as an energy yield,
-/// not as an atom-balanced product, so it carries no atoms or charge here.
+/// The builtin species table. The energy carriers use their real ionic
+/// formulas at physiological pH: ATP is ATP^4- (`C10H12N5O13P3`), ADP is
+/// ADP^3- (`C10H12N5O10P2`), inorganic phosphate is HPO4^2- (`HO4P`) and the
+/// proton is H+. ATP hydrolysis,
+/// `ATP + H2O -> ADP + Pi + H`, therefore balances atoms, mass and charge;
+/// a lumped `Glucose + 6 O2 -> 6 CO2 + 6 H2O + 32 ATP` does not.
 fn builtin_species() -> BTreeMap<String, SpeciesInfo> {
     let mut species = BTreeMap::new();
     let mut insert = |name: &str, formula: &str, charge: i128| {
@@ -270,10 +306,10 @@ fn builtin_species() -> BTreeMap<String, SpeciesInfo> {
     insert("O2", "O2", 0);
     insert("CO2", "CO2", 0);
     insert("H2O", "H2O", 0);
-    species.insert(
-        "ATP".to_string(),
-        SpeciesInfo::from_atoms(BTreeMap::new(), 0),
-    );
+    insert("ATP", "C10H12N5O13P3", -4);
+    insert("ADP", "C10H12N5O10P2", -3);
+    insert("Pi", "HO4P", -2);
+    insert("H", "H", 1);
     species
 }
 
@@ -353,27 +389,85 @@ fn species_formula(species: &Species) -> Option<BTreeMap<String, i128>> {
     })
 }
 
-fn species_charge(species: &Species) -> Option<i128> {
-    species.entries.iter().find_map(|binding| {
-        if binding.name != "charge" {
-            return None;
+fn species_charge(species: &Species) -> Result<Option<i128>, String> {
+    for binding in &species.entries {
+        if binding.name == "charge" {
+            return dimensionless_integer(&binding.value).map(Some);
         }
-        integer_value(&binding.value)
-    })
+    }
+    Ok(None)
 }
 
-fn integer_value(expr: &Expr) -> Option<i128> {
+/// Evaluates a dimensionless expression to an integer, e.g. `1`, `1.0`,
+/// `1<1>` or `-2 + 1`. Used for species charges.
+pub(crate) fn dimensionless_integer(expr: &Expr) -> Result<i128, String> {
+    let value = dimensionless_number(expr)?;
+    if !value.is_finite() {
+        return Err("must be finite".to_string());
+    }
+    if value.fract() != 0.0 {
+        return Err(format!("must be an integer, found `{value}`"));
+    }
+    if value < i128::MIN as f64 || value > i128::MAX as f64 {
+        return Err(format!("is out of range for an integer, found `{value}`"));
+    }
+    Ok(value as i128)
+}
+
+fn dimensionless_number(expr: &Expr) -> Result<f64, String> {
     match &expr.kind {
-        ExprKind::Number(text) => text.parse().ok(),
+        ExprKind::Number(text) => text
+            .parse::<f64>()
+            .map_err(|_| format!("`{text}` is not a number")),
+        ExprKind::Quantity { value, unit } => {
+            let unit = parse_unit(&unit.text)
+                .map_err(|_| format!("unit `{}` is not parseable", unit.text))?;
+            if !unit.dimension().is_dimensionless() {
+                return Err(format!(
+                    "must be dimensionless, found `{}`",
+                    unit.dimension()
+                ));
+            }
+            Ok(dimensionless_number(value)? * unit.scale())
+        }
         ExprKind::Unary {
             op: physis_syntax::ast::UnaryOp::Neg,
             expr,
-        } => integer_value(expr)?.checked_neg(),
+        } => Ok(-dimensionless_number(expr)?),
         ExprKind::Unary {
             op: physis_syntax::ast::UnaryOp::Pos,
             expr,
-        } => integer_value(expr),
-        _ => None,
+        } => dimensionless_number(expr),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let left = dimensionless_number(lhs)?;
+            let right = dimensionless_number(rhs)?;
+            match op {
+                physis_syntax::ast::BinOp::Add => Ok(left + right),
+                physis_syntax::ast::BinOp::Sub => Ok(left - right),
+                physis_syntax::ast::BinOp::Mul => Ok(left * right),
+                physis_syntax::ast::BinOp::Div => {
+                    if right == 0.0 {
+                        Err("divides by zero".to_string())
+                    } else {
+                        Ok(left / right)
+                    }
+                }
+                physis_syntax::ast::BinOp::Pow => {
+                    if right.fract() != 0.0 || !right.is_finite() {
+                        return Err("must use an integer exponent".to_string());
+                    }
+                    if !(-i32::MAX as f64..=i32::MAX as f64).contains(&right) {
+                        return Err("has an out-of-range exponent".to_string());
+                    }
+                    Ok(left.powi(right as i32))
+                }
+                _ => Err("must use `+`, `-`, `*`, `/` or `^`".to_string()),
+            }
+        }
+        ExprKind::Ident(name) => Err(format!(
+            "must be a constant expression; `{name}` is not a value"
+        )),
+        _ => Err("must be a dimensionless numeric expression".to_string()),
     }
 }
 

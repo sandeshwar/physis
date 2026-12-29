@@ -186,7 +186,7 @@ fn uncertainty_rejects_compound_initial_value() {
 }
 
 #[test]
-fn validate_with_temp_csv_prints_coverage() {
+fn validate_with_temp_csv_prints_tolerance_and_chi2_report() {
     let file = example("oscillator.phys");
     let csv = temp_path("dataset", "csv");
     fs::write(
@@ -200,8 +200,70 @@ displacement,0.0,0.001
     assert!(out.status.success(), "{}", stderr(&out));
     let report = stdout(&out);
     assert!(report.contains("n: 1"), "{report}");
-    assert!(report.contains("coverage: "), "{report}");
+    assert!(report.contains("n_with_uncertainty: 1"), "{report}");
+    for key in [
+        "bias: ",
+        "rmse: ",
+        "tolerance_coverage: ",
+        "chi2: ",
+        "chi2_per_observation: ",
+    ] {
+        assert!(report.contains(key), "report missing {key:?}: {report}");
+    }
+    // The old statistical-sounding names must be gone.
+    assert!(!report.contains("chi2_per_dof"), "{report}");
+    assert!(
+        !report.lines().any(|line| line.starts_with("coverage:")),
+        "old coverage key still printed: {report}"
+    );
+    // With one observation, chi2_per_observation equals the raw chi2 sum.
+    let field = |key: &str| -> f64 {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+            .unwrap_or_else(|| panic!("missing {key:?} in {report}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("unparseable {key:?} in {report}"))
+    };
+    let chi2 = field("chi2");
+    let chi2_per_observation = field("chi2_per_observation");
+    assert!((chi2 - chi2_per_observation).abs() < 1e-15);
     let _ = fs::remove_file(&csv);
+}
+
+#[test]
+fn validate_zero_uncertainty_exact_match_reports_zero_chi2() {
+    let file = example("oscillator.phys");
+    let csv = temp_path("dataset-zero", "csv");
+    fs::write(&csv, "field,value,uncertainty\ndisplacement,0.0,1.0\n").unwrap();
+    let out = invoke(&["validate", &arg_of(&file), "--dataset", &arg_of(&csv)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let bias: f64 = report
+        .lines()
+        .find_map(|line| line.strip_prefix("bias: "))
+        .expect("bias line")
+        .parse()
+        .expect("numeric bias");
+    // bias = prediction - 0.0, so substituting bias as the measurement gives
+    // an exact match whose zero uncertainty is handled by the zero-residual
+    // rule: covered, no observations with uncertainty, zero chi2.
+    let exact = temp_path("dataset-exact", "csv");
+    fs::write(
+        &exact,
+        format!("field,value,uncertainty\ndisplacement,{bias},0\n"),
+    )
+    .unwrap();
+    let out = invoke(&["validate", &arg_of(&file), "--dataset", &arg_of(&exact)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("n: 1"), "{report}");
+    assert!(report.contains("n_with_uncertainty: 0"), "{report}");
+    assert!(report.contains("tolerance_coverage: 1"), "{report}");
+    assert!(report.contains("chi2: 0"), "{report}");
+    assert!(report.contains("chi2_per_observation: 0"), "{report}");
+    let _ = fs::remove_file(&csv);
+    let _ = fs::remove_file(&exact);
 }
 
 #[test]

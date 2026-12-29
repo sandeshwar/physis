@@ -42,7 +42,18 @@ include the initial pass, internal substeps and any shortened collision
 trials. `sweep_pairs` counts intersections along the sweep axis.
 `candidate_pairs` counts pairs sent to narrow-phase collision detection.
 `warm_starts` counts reused support impulses. `velocity_sweeps` and
-`position_sweeps` count contact and joint solver iterations.
+`position_sweeps` count contact and joint solver iterations. `contact_points`
+counts solved contacts including every point of a multi-point manifold;
+`velocity_converged`, `position_converged`, `velocity_cap_hits`,
+`position_cap_hits`, `velocity_residual`, `angular_residual`,
+`position_residual` and `max_penetration` report whether each solve finished
+within its budget and how large the remaining error was. `SolverStats::truncated()`
+is true when any budget was exhausted and `SolverStats::warnings()` gives
+readable messages. The step still succeeds on truncation (existing behavior),
+so callers inspecting tall stacks or tight fits should check those fields or
+set explicit budgets through `World::solver_settings` /
+`World::set_solver_settings` (`SolverSettings { velocity_sweeps,
+position_sweeps }`; zero budgets are rejected).
 
 - The sweep axis maximizes scene span divided by summed width. Remaining
   axes reject separated bounds before contact testing. Planes always pass.
@@ -59,8 +70,44 @@ trials. `sweep_pairs` counts intersections along the sweep axis.
   The solver can withdraw this correction during the position solve.
   Rotating
   meshes and multi-point manifolds are recomputed without warm starting.
-  The solver has a finite iteration budget. Monitor gaps and penetration
-  and refine the time step in tall stacks.
+  The solver has a finite iteration budget (128 position sweeps for
+  contact-only scenes and 256 with links/sliders by default). The resulting
+  residuals and cap hits are reported in `SolverStats`; monitor gaps,
+  penetration and truncation warnings and refine the time step in tall
+  stacks.
+
+### Rolling, torsional, pair and manifold options
+
+- **Rolling and torsional resistance:** `Body::rolling_friction` and
+  `Body::torsional_friction` are nonnegative coefficients (default 0, which
+  preserves the previous frictionless rolling/spin behavior). Rolling
+  resistance opposes relative rotation tangent to the contact plane; torsional
+  friction opposes relative spin about the contact normal. Their angular
+  impulses are bounded by the coefficient times the effective contact radius
+  times the normal impulse, so they can stop a rolling or spinning body
+  without creating energy. A pair combines each coefficient with the larger
+  of the two body values, matching how a configured sphere interacts with a
+  default plane.
+- **Per-pair material overrides:** `PairMaterial { friction, restitution,
+  rolling_friction, torsional_friction }` overrides any subset of the
+  combined pair coefficients for one unordered body pair. Use
+  `World::set_pair_material(i, j, material)`,
+  `World::pair_material(i, j)` and `World::clear_pair_material(i, j)`;
+  overrides are validated atomically and invalidate cached warm starts.
+  Friction, rolling and torsional overrides must be finite and nonnegative;
+  restitution must lie in `[0, 1]`.
+- **Multi-point manifolds:** mesh and solid-pair contacts already use
+  manifold support points. `World::set_contact_manifolds(true)` enables
+  multi-point manifolds (up to four supporting corners) for primitive
+  cuboid-plane and cuboid-cuboid contacts as well; it is off by default so
+  existing single-point trajectories stay unchanged.
+- **Restitution mode:** the default `RestitutionMode::VelocityTarget` drives
+  each contact's normal velocity toward `e` times its closing speed.
+  `World::set_restitution_mode(RestitutionMode::Impulse)` selects an
+  impulse-based scheme (inelastic compression, then an `e`-scaled restitution
+  kick, then a locked re-solve). It is opt-in because simultaneous
+  multi-contact impacts can differ from the default scheme; neither mode is
+  a full complementarity/LCP impact solver.
 
 ## Reproduce the sparse-scene benchmark
 

@@ -696,3 +696,94 @@ fn uniform_gravity_does_not_dampen_a_slow_free_fall_collision() {
     near(w.bodies()[0].velocity[0], 0.04, 1e-10);
     near(w.bodies()[1].velocity[0], 0.05, 1e-10);
 }
+
+fn rolling_sphere(rolling: f64) -> World {
+    let mut w = World::new([0., 0., -9.81]);
+    w.add(Body::plane([0., 0., 1.], 0.));
+    let mut b = Body::sphere([0., 0., 0.5], 0.5, 1.);
+    b.friction = 1.;
+    b.rolling_friction = rolling;
+    b.velocity = [1., 0., 0.];
+    b.angular_velocity = [0., 2., 0.];
+    w.add(b);
+    w
+}
+
+#[test]
+fn rolling_resistance_slows_a_rolling_sphere_without_changing_defaults() {
+    // Zero rolling friction keeps ideal rolling motion: v = omega * r.
+    let mut ideal = rolling_sphere(0.);
+    ideal.step(0.5).unwrap();
+    let b = &ideal.bodies()[1];
+    near(b.velocity[0], 1., 1e-9);
+    near(b.angular_velocity[1], 2., 1e-9);
+    near(b.position[0], 0.5, 1e-9);
+    near(b.position[2], 0.5, 1e-9);
+
+    // A solid sphere with rolling-resistance coefficient mu_r decelerates at
+    // (5/7) mu_r g while static friction maintains rolling. For mu_r = 0.1
+    // that is about 0.7 m/s^2; it starts at 1 m/s and stops after ~1.4 s.
+    let mut resisted = rolling_sphere(0.1);
+    resisted.step(1.).unwrap();
+    let b = &resisted.bodies()[1];
+    let speed = b.velocity[0];
+    near(speed, 1. - 5. / 7. * 0.1 * 9.81, 0.05);
+    near(b.angular_velocity[1], speed / 0.5, 0.05);
+    assert!(b.velocity[1].abs() < 1e-9);
+    assert!(b.velocity[2].abs() < 1e-9);
+    assert!(b.angular_velocity[0].abs() < 1e-9);
+    assert!(b.angular_velocity[2].abs() < 1e-9);
+    near(b.position[2], 0.5, 1e-9);
+
+    resisted.step(1.).unwrap();
+    let b = &resisted.bodies()[1];
+    near(b.velocity[0], 0., 1e-9);
+    near(b.angular_velocity[1], 0., 1e-9);
+}
+
+fn spinning_sphere(torsional: f64) -> World {
+    let mut w = World::new([0., 0., -9.81]);
+    w.add(Body::plane([0., 0., 1.], 0.));
+    let mut b = Body::sphere([0., 0., 0.5], 0.5, 1.);
+    b.friction = 0.;
+    b.torsional_friction = torsional;
+    b.angular_velocity = [0., 0., 2.];
+    w.add(b);
+    w
+}
+
+#[test]
+fn torsional_friction_damps_spin_about_the_contact_normal() {
+    // Zero torsional friction preserves free spin of a resting sphere.
+    let mut ideal = spinning_sphere(0.);
+    ideal.step(0.5).unwrap();
+    near(ideal.bodies()[1].angular_velocity[2], 2., 1e-9);
+    near(ideal.bodies()[1].position[2], 0.5, 1e-9);
+
+    // The torsional impulse is capped by mu_t * r * normal impulse. With
+    // mu_t = 0.2, r = 0.5 m, m = 1 kg and I = 2/5 m r^2 = 0.1 kg m^2 the
+    // angular deceleration is mu_t r m g / I = 9.81 rad/s^2.
+    let mut resisted = spinning_sphere(0.2);
+    resisted.step(0.1).unwrap();
+    near(resisted.bodies()[1].angular_velocity[2], 2. - 0.981, 0.03);
+    resisted.step(0.9).unwrap();
+    near(resisted.bodies()[1].angular_velocity[2], 0., 1e-9);
+    near(resisted.bodies()[1].position[2], 0.5, 1e-9);
+}
+
+#[test]
+fn torsional_friction_damps_mesh_spin_with_tensor_inertia() {
+    let mut w = World::new([0., 0., -9.81]);
+    w.add(Body::plane([0., 0., 1.], 0.));
+    let mut b = Body::uniform_mesh(cube(0.5, false), 1.).unwrap();
+    b.position = [0., 0., 0.5];
+    b.friction = 0.;
+    b.torsional_friction = 0.2;
+    b.angular_velocity = [0., 0., 2.];
+    w.add(b);
+    w.step(0.5).unwrap();
+    let b = &w.bodies()[1];
+    near(b.angular_velocity[2], 0., 1e-6);
+    near(b.position[2], 0.5, 1e-9);
+    assert!(b.velocity.iter().all(|v| v.abs() < 1e-9));
+}

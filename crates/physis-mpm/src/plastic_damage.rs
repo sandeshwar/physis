@@ -54,7 +54,7 @@
 
 use physis_discir::Grid3D;
 
-use crate::damage::{FractureParams, equivalent_tensile_strain};
+use crate::damage::{FractureParams, apply_grips, equivalent_tensile_strain};
 use crate::grid::NodeGrid;
 use crate::mat3::{Mat3, dot, norm};
 use crate::particle::Particle;
@@ -132,7 +132,8 @@ impl PlasticDamage {
         let plastic = self
             .plastic
             .return_map_scaled(state, deformation, yield_scale)?;
-        let strain = equivalent_tensile_strain(&plastic.elastic_deformation);
+        let strain =
+            equivalent_tensile_strain(self.plastic.elastic(), &plastic.elastic_deformation);
         let peak = damage.peak_strain.max(strain);
         let previous = damage.damage;
         let next = self.fracture.damage(peak).max(previous).clamp(0.0, 1.0);
@@ -210,6 +211,10 @@ pub struct PlasticDamageReport {
     pub step: usize,
     /// Time at the end of the step (s).
     pub time: f64,
+    /// Time at which the reported particle velocity, kinetic energy and
+    /// `max_speed` are evaluated (s): `time − dt/2` after a step, `time` before
+    /// the first step (the leapfrog shadow velocity).
+    pub velocity_time: f64,
     /// Mean degraded axial stress along the loading axis (Pa).
     pub mean_axial_stress: f64,
     /// Largest degraded axial stress along the loading axis (Pa).
@@ -222,13 +227,18 @@ pub struct PlasticDamageReport {
     pub elastic_energy: f64,
     /// Gravitational potential `−Σ m g·x` (J).
     pub gravitational_energy: f64,
-    /// Accumulated total dissipation `D_p + D_d` (J).
+    /// Accumulated internal dissipation `D_p + D_d` (J).
     pub dissipated: f64,
     /// Accumulated degraded plastic work `D_p` (J).
     pub plastic_dissipation: f64,
     /// Accumulated energy released by damage `D_d` (J).
     pub damage_dissipation: f64,
-    /// Net external work done by the grips (J).
+    /// Accumulated grip kinetic-energy change `Σ ½ m (target² − v_nat²)` (J).
+    pub grip_kinetic_work: f64,
+    /// Accumulated grip override work `Σ ½ m (target − v_nat)²` (J).
+    pub grip_override_work: f64,
+    /// Gross external work done by the grips, `Σ m (target − v_nat) target` (J),
+    /// equal to `grip_kinetic_work + grip_override_work`.
     pub external_work: f64,
     /// Mean equivalent plastic strain over the body.
     pub mean_plastic_strain: f64,
@@ -254,10 +264,13 @@ pub struct PlasticDamageBody {
     damage_states: Vec<PlasticDamageState>,
     config: PlasticDamageConfig,
     time: f64,
+    velocity_time: f64,
     steps: usize,
     primed: bool,
     plastic_dissipation: f64,
     damage_dissipation: f64,
+    grip_kinetic_work: f64,
+    grip_override_work: f64,
     external_work: f64,
 }
 
@@ -279,10 +292,13 @@ impl PlasticDamageBody {
             damage_states: vec![PlasticDamageState::virgin(); count],
             config,
             time: 0.0,
+            velocity_time: 0.0,
             steps: 0,
             primed: false,
             plastic_dissipation: 0.0,
             damage_dissipation: 0.0,
+            grip_kinetic_work: 0.0,
+            grip_override_work: 0.0,
             external_work: 0.0,
         }
     }
@@ -350,7 +366,7 @@ impl PlasticDamageBody {
         Kahan::sum_of(self.particles.iter().map(|p| p.mass))
     }
 
-    /// Accumulated total dissipation `D_p + D_d` (J).
+    /// Accumulated internal dissipation `D_p + D_d` (J).
     pub fn dissipated(&self) -> f64 {
         self.plastic_dissipation + self.damage_dissipation
     }
@@ -365,7 +381,23 @@ impl PlasticDamageBody {
         self.damage_dissipation
     }
 
-    /// Net external work done by the grips (J).
+    /// Accumulated grip kinetic-energy work (J).
+    pub fn grip_kinetic_work(&self) -> f64 {
+        self.grip_kinetic_work
+    }
+
+    /// Accumulated grip override work (J).
+    pub fn grip_override_work(&self) -> f64 {
+        self.grip_override_work
+    }
+
+    /// Time at which the reported particle velocity and kinetic energy are
+    /// evaluated (s): `time − dt/2` after a step, `time` before the first step.
+    pub fn velocity_time(&self) -> f64 {
+        self.velocity_time
+    }
+
+    /// Gross work done by the grips (J).
     pub fn external_work(&self) -> f64 {
         self.external_work
     }
@@ -412,6 +444,7 @@ impl PlasticDamageBody {
         self.update_plastic_damage()?;
         self.time += self.config.dt;
         self.steps += 1;
+        self.velocity_time = self.time - 0.5 * self.config.dt;
         Ok(self.report())
     }
 
@@ -444,6 +477,7 @@ impl PlasticDamageBody {
                 *component -= 0.5 * dt * value;
             }
         }
+        self.velocity_time = self.time - 0.5 * dt;
         self.primed = true;
         Ok(())
     }
@@ -534,26 +568,20 @@ impl PlasticDamageBody {
         let Some(grips) = self.config.grips else {
             return;
         };
-        let axis = self.config.axis.min(2);
-        let mut work = Kahan::new();
-        for node in 0..self.grid.node_count() {
-            let position = self.grid.position(node);
-            let target = if position[axis] <= grips.low_x {
-                Some(grips.left_velocity)
-            } else if position[axis] >= grips.high_x {
-                Some(grips.right_velocity)
-            } else {
-                None
-            };
-            let Some(target) = target else {
-                continue;
-            };
-            let natural = self.grid.velocity(node)[axis];
-            let mass = self.grid.mass(node);
-            work.add(mass * (target - natural) * target);
-            self.grid.velocity_mut(node)[axis] = target;
-        }
-        self.external_work += work.value();
+        let (work, kinetic_work, override_work) =
+            apply_grips(&mut self.grid, grips, self.config.axis);
+        let mut external = Kahan::new();
+        external.add(self.external_work);
+        external.add(work);
+        self.external_work = external.value();
+        let mut kinetic_total = Kahan::new();
+        kinetic_total.add(self.grip_kinetic_work);
+        kinetic_total.add(kinetic_work);
+        self.grip_kinetic_work = kinetic_total.value();
+        let mut override_total = Kahan::new();
+        override_total.add(self.grip_override_work);
+        override_total.add(override_work);
+        self.grip_override_work = override_total.value();
     }
 
     fn gather(&mut self) -> Result<(), PlasticityError> {
@@ -652,6 +680,7 @@ impl PlasticDamageBody {
         PlasticDamageReport {
             step: self.steps,
             time: self.time,
+            velocity_time: self.velocity_time,
             mean_axial_stress: axial_total.value() / volume,
             max_axial_stress: max_axial,
             mean_equivalent_stress: equivalent_total.value() / volume,
@@ -661,6 +690,8 @@ impl PlasticDamageBody {
             dissipated,
             plastic_dissipation: self.plastic_dissipation,
             damage_dissipation: self.damage_dissipation,
+            grip_kinetic_work: self.grip_kinetic_work,
+            grip_override_work: self.grip_override_work,
             external_work: self.external_work,
             mean_plastic_strain: plastic_total.value() / self.particles.len().max(1) as f64,
             max_plastic_strain: max_plastic,

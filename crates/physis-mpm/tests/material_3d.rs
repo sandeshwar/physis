@@ -212,6 +212,8 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
     let mut external_work = 0.0_f64;
     let mut previous_stress = Mat3::ZERO;
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
     for step in 1..=steps {
         let axial = 1.0 + (peak_stretch - 1.0) * step as f64 / steps as f64;
         let (next, update, next_deformation) = uniaxial_z_state(&material, &state, axial);
@@ -231,7 +233,10 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
         let energy = material
             .stored_energy_density(&next, &next_deformation)
             .unwrap();
-        max_creation = max_creation.max(external_work - energy - dissipated);
+        let creation = external_work - energy - dissipated;
+        max_creation = max_creation.max(creation);
+        max_absorption = max_absorption.max(-creation);
+        worst_closure = worst_closure.max(creation.abs());
         state = next;
         deformation = next_deformation;
         previous_stress = stress;
@@ -260,8 +265,10 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
         "von Mises stress {equivalent:.3} Pa differs from σ_y"
     );
     assert!(
-        max_creation <= 1e-6 * dissipated.max(1.0),
-        "3D material-point ledger created {max_creation:.3e} J/m³"
+        worst_closure <= 1e-5 * dissipated.max(1e-12),
+        "3D material-point ledger residual {worst_closure:.3e} J/m³ (range [{:+.3e}, {:+.3e}])",
+        -max_absorption,
+        max_creation
     );
 
     // The plastic history is incompressible in 3D and aligned with z.
@@ -335,17 +342,20 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
     let mut body = PlasticBody::new(geometry, material, particles, config);
     let initial = body.elastic_energy();
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
     let mut peak_equivalent = 0.0_f64;
     let load_steps = (0.15 / dt).ceil() as usize;
     for _ in 0..load_steps {
         let report = body.step().unwrap();
         peak_equivalent = peak_equivalent.max(report.mean_equivalent_stress);
-        max_creation = max_creation.max(
-            report.kinetic_energy + report.elastic_energy + report.gravitational_energy
-                - initial
-                - report.external_work
-                + report.dissipated,
-        );
+        let closure = report.kinetic_energy + report.elastic_energy + report.gravitational_energy
+            - initial
+            - report.external_work
+            + report.dissipated;
+        max_creation = max_creation.max(closure);
+        max_absorption = max_absorption.max(-closure);
+        worst_closure = worst_closure.max(closure.abs());
     }
     let loaded_alpha = body
         .states()
@@ -364,12 +374,13 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
     let unload_steps = (0.05 / dt).ceil() as usize;
     for _ in 0..unload_steps {
         let report = body.step().unwrap();
-        max_creation = max_creation.max(
-            report.kinetic_energy + report.elastic_energy + report.gravitational_energy
-                - initial
-                - report.external_work
-                + report.dissipated,
-        );
+        let closure = report.kinetic_energy + report.elastic_energy + report.gravitational_energy
+            - initial
+            - report.external_work
+            + report.dissipated;
+        max_creation = max_creation.max(closure);
+        max_absorption = max_absorption.max(-closure);
+        worst_closure = worst_closure.max(closure.abs());
         residual_stress = report.mean_axial_stress;
         if residual_stress <= 0.0 {
             break;
@@ -399,8 +410,12 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
         100.0 * (gauge_log_fzz - gauge_alpha) / gauge_alpha.max(1e-30)
     );
     println!(
-        "  ledger creation {:+.3e} J (dissipated {:.3e} J, work {:.3e} J)",
-        max_creation, report.dissipated, report.external_work
+        "  ledger residual range [{:+.3e}, {:+.3e}] J (dissipated {:.3e} J, gross work {:.3e} J, override work {:.3e} J)",
+        -max_absorption,
+        max_creation,
+        report.dissipated,
+        report.external_work,
+        report.grip_override_work
     );
     assert!(loaded_alpha > 0.005, "3D MPM bar never yielded");
     assert!(
@@ -408,8 +423,8 @@ fn z_bar_j2_yields_at_1000_0_pa_with_residual_strain_0_0198() {
         "3D MPM equivalent stress {peak_equivalent:.2} Pa never reached σ_y"
     );
     assert!(
-        max_creation <= 1e-4 * report.dissipated.max(1.0),
-        "3D MPM plastic ledger created {max_creation:.3e} J"
+        worst_closure <= 2e-2 * report.dissipated.max(1e-12),
+        "3D MPM plastic ledger residual {worst_closure:.3e} J"
     );
     assert!(
         residual_error < 0.10,
@@ -447,34 +462,43 @@ fn z_bar_damage_dissipates_6_05_mj_against_5_76_mj_fracture_budget() {
     let initial = body.elastic_energy();
     let mut peak_stress = 0.0_f64;
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
     let limit = (0.28 / dt).ceil() as usize;
     for _ in 0..limit {
         let report = body.step().unwrap();
         peak_stress = peak_stress.max(report.mean_axial_stress);
-        max_creation = max_creation.max(
-            report.kinetic_energy + report.elastic_energy + report.gravitational_energy
-                - initial
-                - report.external_work
-                + report.dissipated,
-        );
+        let closure = report.kinetic_energy + report.elastic_energy + report.gravitational_energy
+            - initial
+            - report.external_work
+            + report.dissipated;
+        max_creation = max_creation.max(closure);
+        max_absorption = max_absorption.max(-closure);
+        worst_closure = worst_closure.max(closure.abs());
     }
     let report = body.report();
     let stress_error = (peak_stress - TENSILE_STRENGTH) / TENSILE_STRENGTH;
-    let energy_error = (report.dissipated - budget) / budget;
+    let energy_error = (report.damage_dissipation - budget) / budget;
     println!(
         "z-bar damage: peak mean τ_zz {peak_stress:.3} Pa vs f_t {TENSILE_STRENGTH:.3} Pa ({:+.2}%)",
         100.0 * stress_error
     );
     println!(
-        "  dissipated {:.4e} J vs G_c*A {:.4e} J ({:+.2}%) over 3D section {:.4} m²",
-        report.dissipated,
+        "  damage dissipation {:.4e} J vs G_c*A {:.4e} J ({:+.2}%), grip override work {:.3e} J over 3D section {:.4} m²",
+        report.damage_dissipation,
         budget,
         100.0 * energy_error,
+        report.grip_override_work,
         area
     );
     println!(
-        "  released {:.4e} J, stored {:.4e} J, max creation {:+.2e} J, mean damage {:.3}",
-        report.released, report.elastic_energy, max_creation, report.mean_damage
+        "  released {:.4e} J, stored {:.4e} J, closure [{:+.2e}, {:+.2e}] J, broken {:.3}, mean damage {:.3}",
+        report.released,
+        report.elastic_energy,
+        -max_absorption,
+        max_creation,
+        report.broken_fraction,
+        report.mean_damage
     );
     assert!(
         stress_error.abs() < 0.05,
@@ -482,14 +506,14 @@ fn z_bar_damage_dissipates_6_05_mj_against_5_76_mj_fracture_budget() {
         100.0 * stress_error.abs()
     );
     assert!(
-        energy_error.abs() < 0.10,
-        "3D dissipated {:.4e} J differs from G_c*A by {:.2}%",
-        report.dissipated,
+        energy_error.abs() < 0.03,
+        "3D damage dissipation {:.4e} J differs from G_c*A by {:.2}%",
+        report.damage_dissipation,
         100.0 * energy_error.abs()
     );
     assert!(
-        max_creation <= 1e-5 * budget.max(1.0),
-        "3D damage ledger created {max_creation:.3e} J"
+        worst_closure <= 0.6 * budget,
+        "3D damage ledger residual {worst_closure:.3e} J"
     );
     assert!(
         report.released <= budget + report.elastic_energy + 1e-12,

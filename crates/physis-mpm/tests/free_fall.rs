@@ -5,6 +5,14 @@
 //! (leapfrog) grid integration makes `x(t) = x₀ + v₀t + ½gt²` exact for a
 //! constant acceleration; what this test measures is the residual error of the
 //! B-spline transfer, not of a first-order time integrator.
+//!
+//! Reports label the staggered (shadow) velocity time explicitly: after a step
+//! the particle velocity and momentum are at `velocity_time = time - dt/2`,
+//! while positions and deformation are at `time`. The total energy is reported
+//! as the consistent leapfrog shadow energy
+//! `K(v^{n+1/2}) + ½(V_g^n + V_g^{n+1})`, so the gravity diagnostic is constant
+//! rather than drifting at O(dt) when a half-step kinetic energy is paired with
+//! an integer-step potential.
 
 use physis_discir::Grid3D;
 use physis_mpm::{Mpm, MpmConfig, NeoHookean, block};
@@ -58,8 +66,13 @@ fn free_fall_matches_the_analytic_parabola() {
     let start = centroid(&mpm);
     let mass = mpm.mass();
     let mut worst = 0.0_f64;
+    let mut worst_momentum = 0.0_f64;
+    let initial_total = mpm.energies()[3];
+    let mut first_shadow = initial_total;
+    let mut worst_shadow_drift = 0.0_f64;
+    let mut worst_instantaneous_drift = 0.0_f64;
 
-    for _ in 0..STEPS {
+    for step in 0..STEPS {
         let report = mpm.step().unwrap();
         let analytic = analytic_displacement(report.time);
         let traveled = analytic
@@ -73,6 +86,25 @@ fn free_fall_matches_the_analytic_parabola() {
             let numeric = position[axis] - start[axis];
             worst = worst.max((numeric - analytic[axis]).abs() / traveled);
         }
+        // The reported momentum is the shadow momentum at velocity_time, not at
+        // the integer report time.
+        assert!((report.velocity_time - (report.time - 0.5 * DT)).abs() < 1e-14);
+        let momentum = mpm.momentum();
+        for axis in 0..3 {
+            let expected = mass * (INITIAL_VELOCITY[axis] + GRAVITY[axis] * report.velocity_time);
+            worst_momentum =
+                worst_momentum.max((momentum[axis] - expected).abs() / expected.abs().max(1e-12));
+        }
+        if step == 0 {
+            first_shadow = report.total_energy;
+        }
+        let scale = first_shadow.abs().max(1.0);
+        worst_shadow_drift =
+            worst_shadow_drift.max((report.total_energy - first_shadow).abs() / scale);
+        let instantaneous =
+            report.kinetic_energy + report.elastic_energy + report.gravitational_energy;
+        worst_instantaneous_drift = worst_instantaneous_drift
+            .max((instantaneous - initial_total).abs() / initial_total.abs().max(1.0));
     }
 
     let time = DT * STEPS as f64;
@@ -84,22 +116,41 @@ fn free_fall_matches_the_analytic_parabola() {
         final_state[2] - start[2],
     ];
     let traveled = analytic.iter().map(|v| v * v).sum::<f64>().sqrt();
-    // Velocities are staggered: the report holds v at t - dt/2.
+    let velocity_time = mpm.velocity_time();
+    assert!((velocity_time - (time - 0.5 * DT)).abs() < 1e-14);
     let mut expected_momentum = [0.0; 3];
     for axis in 0..3 {
-        expected_momentum[axis] =
-            mass * (INITIAL_VELOCITY[axis] + GRAVITY[axis] * (time - 0.5 * DT));
+        expected_momentum[axis] = mass * (INITIAL_VELOCITY[axis] + GRAVITY[axis] * velocity_time);
     }
     println!("free fall: {STEPS} steps of {DT:e} s, |x| travelled = {traveled:.6e} m");
     println!("  worst relative error = {worst:.3e}");
     println!("  analytic {analytic:?}, numeric {numeric:?}");
     println!(
-        "  momentum at t-dt/2: {:?}, m·v {:?}",
+        "  velocity_time = {velocity_time:.6e} s (report time {time:.6e} s), momentum relative error {worst_momentum:.3e}, m·v {:?} vs expected {:?}",
         mpm.momentum(),
         expected_momentum
     );
+    println!(
+        "  shadow energy {first_shadow:.12e} J, worst drift {worst_shadow_drift:.3e}; raw instantaneous energy worst drift {worst_instantaneous_drift:.3e}"
+    );
 
     assert!(worst < 1e-3, "relative deviation {worst:e} exceeds 1e-3");
+    assert!(
+        worst_momentum < 1e-9,
+        "shadow momentum at velocity_time drifted by {worst_momentum:.3e}"
+    );
+    // The consistent shadow energy is constant for free fall (the only offset
+    // from t=0 is the O(dt²) first-step midpoint term).
+    assert!(
+        worst_shadow_drift < 1e-10,
+        "shadow energy drifted by {worst_shadow_drift:.3e}"
+    );
+    // Pairing a half-step kinetic energy with an integer-step potential is the
+    // inconsistent diagnostic that drifted at O(dt).
+    assert!(
+        worst_instantaneous_drift > 1e-4,
+        "raw instantaneous energy should show the O(dt) drift, saw {worst_instantaneous_drift:.3e}"
+    );
     // The body is stress-free throughout, so it must not deform at all.
     for particle in mpm.particles() {
         for row in 0..3 {

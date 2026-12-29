@@ -13,8 +13,8 @@ species O2_blood in Vessel { formula: O2 }
 field O2_blood : Scalar<mol/m³> @Cell over Vessel = 0.01<mol/m³>
 field O2_tissue : Scalar<mol/m³> @Cell over Tissue = 0.0<mol/m³>
 
-reaction AerobicRespiration over Tissue conserves atoms, energy {
-    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+reaction AerobicRespiration over Tissue conserves atoms {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O
     rate : michaelis_menten(Vmax: 5.0e-4<mol/(m³*s)>, Km: 0.1<mol/m³>, substrate: O2_tissue)
 }
 

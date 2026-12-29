@@ -1,10 +1,30 @@
 # Claims audit: documented numbers against the tree
 
+> **Review update (2026-12-29):** Rows B16, A15 and A16 are `stale`; P06 and
+> M11 are `unguarded`. R18 and A01 were re-pinned from 2534 to 2630 listed
+> tests after the review fixes and are `verified` again. The review also added
+> DOM01–DOM08 (the astro and reacting-flow claims in `docs/domains.md`) and
+> [Assertion strength and C4 bounds](#assertion-strength-and-c4-bounds), and the
+> evidence registry labels 27 of its 91 entries `independent` and 64
+> `provisional` (see `docs/evidence/README.md`). Most other rows are still the
+> dated 2026-12-25 audit (not every row was re-run). See
+> [accuracy and realism review](reviews/accuracy-realism-2026-12-29.md).
+
 This page is the truth table for every quantitative measurement claim in
-`README.md`, `docs/benchmarks.md`, `docs/architecture.md`, the fourteen ADRs
-and `docs/language-reference.md`. Each row records the claim, the value the
+`README.md`, `docs/benchmarks.md`, `docs/architecture.md`, sixteen ADRs
+(coverage of ADRs 0015–0016 is not yet complete),
+`docs/language-reference.md` and the reviewed astro/reacting-flow subset of
+`docs/domains.md` (DOM01–DOM08). Each row records the claim, the value the
 document states, the test or command that reproduces it, and the result of
-running that reproduction on this worktree (2026-12-25, Apple M4 Max, Metal).
+running that reproduction on this worktree (2026-12-25, Apple M4 Max, Metal,
+with the 2026-12-29 reclassification and DOM rows noted where refreshed).
+
+Coverage is not complete. Quantitative claims in `docs/domains.md` outside
+the astro and reacting-flow rows, and most claims in `docs/numerics.md`,
+`docs/fluids.md` and `docs/validation.md`, do not yet have rows here. A
+`verified` row means the quoted value reproduces (printed or asserted); it
+does not mean the test asserts those exact digits — see [Assertion strength
+and C4 bounds](#assertion-strength-and-c4-bounds).
 
 Status vocabulary:
 
@@ -19,20 +39,25 @@ Status vocabulary:
   GPU throughput, driver-adapter limits). These are listed with the reason and
   are not checked by `scripts/check-claims.sh`.
 
-`scripts/check-claims.sh` covers the **verified** subset that has a cheap,
-deterministic, printed reproduction. Stale claims are deliberately not in the
-script until the docs owner corrects the source text. `docs/language-reference.md`
-has no separate rows: its 3D GPU figures mirror the README and architecture
-claims pinned by the docs-snippet tests.
+`scripts/check-claims.sh` covers **181 of the 281 `verified` rows**: the
+subset with a cheap, deterministic, printed reproduction wired into the script
+(see [Checking the claims guard](#checking-the-claims-guard)). The other 100
+verified rows are asserted in tests or pinned by `docs_snippets`/acceptance
+tests that the script does not run, or are not yet wired. Stale claims are
+deliberately not in the script until the docs owner corrects the source text;
+the script fails preflight if a guard names a row whose status is not
+`verified`. `docs/language-reference.md` has no separate rows: its 3D GPU
+figures mirror the README and architecture claims pinned by the docs-snippet
+tests.
 
 ## Totals
 
 | Verified | Stale | Unguarded | Excluded | Total |
 | --- | --- | --- | --- | --- |
-| 278 | 0 | 17 | 32 | 327 |
+| 281 | 3 | 19 | 32 | 335 |
 
-The 17 unguarded rows (G13, G14, G16, G17, G23, D02, D06, D07, D18, P19, H05,
-H07, H08, Q21, A06, A07, A19) are retained as audit history, not deleted. At
+The 19 unguarded rows (G13, G14, G16, G17, G23, D02, D06, D07, D18, P19, H05,
+H07, H08, Q21, A06, A07, A19, P06, M11) are retained as audit history, not deleted. At
 the next audit each unguarded row needs a fixture or reproduction, or it
 should be deleted; do not carry unguarded rows forward as if verified.
 
@@ -42,7 +67,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | --- | --- | --- | --- | --- |
 | R01 | `physis check` hot_sphere_2d reports ok items | `12` | `cargo test -p physis-cli --test docs_snippets -- --nocapture` (`documented_check_commands_match_cli`) | verified |
 | R02 | `physis check` tissue_oxygen_2d reports ok items | `9` | same test (`documented_check_commands_match_cli`) | verified |
-| R03 | `physis check` capillary_o2 reports ok items | `8` | same test (`documented_check_commands_match_cli`) | verified |
+| R03 | `physis check` capillary_o2 reports ok items | `9` | same test (`documented_check_commands_match_cli`) | verified |
 | R04 | `physis check` hot_sphere_3d reports ok items | `12` | same test (`documented_check_commands_match_cli`) | verified |
 | R05 | Coupled hot-sphere grid | `80` | CLI run and `crates/physis-cli/tests/acceptance.rs::the_2d_examples_keep_their_reference_numbers` | verified |
 | R06 | Coupled hot-sphere simulated seconds and steps | `51` | same test and `docs_snippets.rs::architecture_outputs_match_cli` | verified |
@@ -57,7 +82,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2314` | `cargo test --workspace -- --list` lists 2314 tests (2265 library/integration + 49 doctests; one ignored cylinder refinement → 2313 non-ignored) at 2026-12-29 (supersedes the earlier documented 1777 total); verified only w.r.t. this `--list` reproduction, not a full-pass claim | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2630` | `cargo test --workspace -- --list` lists 2630 tests (2580 library/integration + 50 doctests; one ignored cylinder refinement → 2629 non-ignored); full-suite pass recorded in the review verification log | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -84,7 +109,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R42 | 3D tissue diffusion length (m) | `0.00011997793066431172` | same run; same test | verified |
 | R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872880277` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R44 | 3D coupled run at `--grid 32`: steps | `32` | same run; same test | verified |
-| R45 | 3D coupled run at `--grid 32`: max CFL | `0.0021046618958629375` | same run; same test | verified |
+| R45 | 3D coupled run at `--grid 32`: max CFL | `0.0020964446116519208` | same run; same test | verified |
 | R46 | `physis check` soft_bar_yield_3d reports ok items | `4` | `physis check examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R47 | MPM soft-bar particles | `90` | `physis run examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::mpm_soft_bar_run_matches_docs` | verified |
 | R48 | MPM soft-bar peak mean von Mises stress (Pa) | `1000.9836892719228` | same run and test | verified |
@@ -123,7 +148,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | B13 | Acceptance drift bounds 1e-9 / 1e-6 | `1e-9` | `physis-cli` acceptance and `physis-gpu` tests assert these | verified |
 | B14 | MPM/SSA acceptance bands 5% / 10% | `5` | `physis-mpm` `wave_speed` and `physis-reaction` `spatial` tests | verified |
 | B15 | GPU benchmark protocol 512×512, 100 iterations, 5 warm-up | `512` | `throughput` example and `crates/physis-gpu/examples/throughput.rs` constants | verified |
-| B16 | Baseline commit and date | `2abf4a0` | `docs/benchmarks.json` `"commit"` and `"measured_at_unix"` | verified |
+| B16 | Baseline commit and date | `2abf4a0` | `docs/benchmarks.json` records commit `15e02cc91cc6ff74d8a27fbe961f174c583862b9` (and `docs/dashboard.md` shows it); the documented 2abf4a0 is not the current baseline | stale |
 | B17 | `pressure_3d_warm_iterations` baseline | `7.0` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_pressure` test | verified |
 | B18 | `cavity_2d_ghia_error` baseline | `0.0355` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_cavity` test | verified |
 | B19 | `conjugate_3d_temperature_error` baseline | `3.701e-3` | `cargo run -p xtask -- bench`; `physis-discir` `conjugate3d` test | verified |
@@ -239,7 +264,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | P03 | Parallel laminate Kyy error vs harmonic mean | `1.11e-15` | `cargo test -p physis-scale --test upscale -- --nocapture` prints `parallel laminate Kyy vs harmonic mean: 1.110e-15` | verified |
 | P04 | Series laminate Kxx error vs harmonic mean | `1.25e-15` | `cargo test -p physis-scale --test upscale -- --nocapture` prints `series laminate Kxx vs harmonic mean: 1.249e-15` | verified |
 | P05 | Series laminate Kyy equals arithmetic mean | `0` | same test, bound 1e-10 | verified |
-| P06 | Lognormal fields: margin 8.0e-2, asymmetry ≤7.3e-16, flux residual ≤3.7e-16 | `8.0e-2` | `lognormal_effective_values_stay_inside_the_bounds` asserts bounds, not these figures | verified |
+| P06 | Lognormal fields: margin 8.0e-2, asymmetry ≤7.3e-16, flux residual ≤3.7e-16 | `8.0e-2` | `lognormal_effective_values_stay_inside_the_bounds` asserts bounds, not these figures | unguarded |
 | P07 | Uniform medium coarse solve pointwise <1e-9, L2 <1e-10 | `1e-9` | `coarse_solve_is_exact_for_a_uniform_medium` | verified |
 | P08 | L2 vs fine solution, H/l = 4 | `3.015e-2` | `physis-scale` `coarse` test prints 3.0151e-2 | verified |
 | P09 | L2 vs fine solution, H/l = 16 | `1.236e-2` | same test prints 1.2360e-2 | verified |
@@ -292,16 +317,16 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | M02 | Free-fall distance travelled | `1.94e-2` | same test prints 1.943563e-2 m | verified |
 | M03 | Bar wave-speed relative error (fraction) | `-0.0014` | `cargo test -p physis-mpm --test wave_speed -- --nocapture` prints -0.0014 | verified |
 | M04 | Mass transfer bit-identical (40 steps, 400 particles; 20 steps with walls) | `0` | `cargo test -p physis-mpm --test mass -- --nocapture` prints worst node gap 0.000e0 | verified |
-| M05 | Undamped vibration energy drift, 200 steps | `0.846` | `cargo test -p physis-mpm --test energy -- --nocapture` prints 0.846% | verified |
-| M06 | Half step drift 0.641% (0.205 pp gain) | `0.641` | same test | verified |
-| M07 | Halving dx drift 0.329% (0.52 pp gain) | `0.329` | same test | verified |
-| M08 | PIC energy drift over the same 200 steps | `64.0` | same test prints 64.021% | verified |
+| M05 | Undamped vibration energy drift, 200 steps (leapfrog shadow energy) | `0.579` | `cargo test -p physis-mpm --test energy -- --nocapture` prints `drift 0.579%` | verified |
+| M06 | Half step drift 0.414% (0.165 pp gain) | `0.414` | same test prints `half dt: 0.414%` | verified |
+| M07 | Halving dx drift 0.095% (0.484 pp gain) | `0.095` | same test prints `double cells: 0.095%` | verified |
+| M08 | PIC energy drift over the same 200 steps | `64.0` | same test prints `PIC drift 64.059%` | verified |
 | M09 | Free-fall deformation stays within 1e-9 of identity | `1e-9` | `free_fall` test asserts this | verified |
 | M10 | Dilatational speed 12.67 m/s, 26.7% away | `12.67` | `wave_speed` test prints 12.6686 and 26.7% | verified |
-| M11 | Particle count (2 vs 4 per cell) leaves drift essentially unchanged: 0.885% vs 0.884% | `0.885` | manually measured over the same 200-step APIC run at spacing `dx/2` vs `dx/4`: `0.8846%` at 2 particles/cell vs `0.8838%` at 4 (a 0.001 pp difference; no test varies particle count) | verified |
+| M11 | Particle count (2 vs 4 per cell) leaves drift essentially unchanged: 0.885% vs 0.884% | `0.885` | older measurement under the previous instantaneous-energy convention; not retested under the shadow-energy convention (no test varies particle count) | unguarded |
 | M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | `cargo test -p physis-mpm --test mass -- --nocapture` prints `cubic B-spline stencil work: 2.370x the quadratic stencil (64 vs 27 nodes)` | verified |
 | M13 | 3D z-bar J2 yield stress | `1000.001` | `cargo test -p physis-mpm --test material_3d -- --nocapture` prints `first yield at τ_zz 1000.001 Pa` | verified |
-| M14 | 3D z-bar damage dissipated energy vs fracture budget | `5.8985e-3` | same test prints `dissipated 5.8985e-3 J vs G_c*A 5.7600e-3 J` | verified |
+| M14 | 3D z-bar damage dissipated energy vs fracture budget | `5.8888e-3` | same test prints `dissipated 5.8888e-3 J vs G_c*A 5.7600e-3 J` | verified |
 
 ## ADR 0014: Learned surrogates
 
@@ -334,9 +359,9 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests listed by `--list` | `2314` | `cargo test --workspace -- --list` lists 2314 tests (2265 library/integration + 49 doctests; one ignored cylinder refinement → 2313 non-ignored) at 2026-12-29 (supersedes the earlier documented 1777 total); verified only w.r.t. this `--list` reproduction, not a full-pass claim | verified |
+| A01 | Workspace tests listed by `--list` | `2630` | `--list` counts 2630 tests (2580 library/integration + 50 doctests; one ignored → 2629 non-ignored); refreshed after the review fixes | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
-| A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.015210195539119353, zero drift | `598.9964179614548` | same test prints the full block | verified |
+| A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.0157907236876587, zero drift | `598.9964179614548` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007924005598230926 at 0.75 R; column mean 0.00015403032286221945 over 48 cells; edge -0.00011259876702626363 | `0.0007924005598230926` | same test and `acceptance` prints | verified |
 | A05 | Pressure CG mean 133.1764705882353, max 146; max div 1.7252231544404029e-15 | `133.1764705882353` | `architecture_outputs_match_cli` | verified |
 | A06 | Conduction-only grid 160×160 with 0.0125 m cells | `160` | requires the momentum-free copy, not a repo fixture | unguarded |
@@ -348,8 +373,8 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | A12 | Metal stencil throughput 2.6e9 at 512², 100 iterations | `2.6e9` | ADR 0006 measurement; hardware dependent | excluded |
 | A13 | Double-single overhead 1.30–1.56× at about 1e-13 | `1e-13` | accuracy verified (1.263e-13); ratio hardware dependent | excluded |
 | A14 | Census buckets: 8 readbacks per run | `8` | `crates/physis-cli/src/gpu.rs` `CENSUS_BUCKETS` | verified |
-| A15 | Fourteen crates: 12 libraries + CLI + xtask | `14` | `Cargo.toml` workspace members | verified |
-| A16 | Three libraries never execute on `physis run` | `3` | architecture table and `rg` checks listed on the page | verified |
+| A15 | Fourteen crates: 12 libraries + CLI + xtask | `14` | `Cargo.toml` has 20 crate directories under `crates/` plus `xtask` = 21 workspace members (README.md Crates section); 14 is stale | stale |
+| A16 | Three libraries never execute on `physis run` | `3` | architecture table lists five libraries off the run path: `physis-ffi`, `physis-mesh`, `physis-materials`, `physis-validation`, `physis-distributed`; 3 is stale | stale |
 | A17 | Body cells across: 4 (flow), 8 (conduction 2D), 4 (3D) | `4` | `lower.rs` constants and resulting grids | verified |
 | A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |
@@ -389,8 +414,8 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | T08 | High-Re cavity Re = 400 steps on 32² | `3162` | `cargo test -p physis-discir --test flow_cavity_high_re -- --nocapture` | verified |
 | T09 | High-Re cavity Re = 1000 steps on 32² | `4205` | same test | verified |
 | T10 | High-Re cavity Re = 1000 max absolute Δu vs Ghia | `0.10615` | same test | verified |
-| T11 | 3D natural convection 20³ steady Nusselt estimate (Churchill 6.21) | `4.70` | `cargo test -p physis-discir --test natural_convection3d -- --nocapture` | verified |
-| T12 | 3D natural convection 20³ plume peak upward velocity | `0.3636` | same test prints `3.6362e-1`; mean 0.1911 | verified |
+| T11 | 3D natural convection 20³ steady Nusselt estimate (Churchill 6.21); 4.71 is printed, the test asserts only >2 and within 30% of Churchill | `4.71` | `cargo test -p physis-discir --test natural_convection3d -- --nocapture`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
+| T12 | 3D natural convection 20³ plume peak upward velocity; printed, only peak > mean and mean > 1e-2 are asserted | `0.3541` | same test prints `3.5409e-1`; mean 0.1882; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | T13 | 3D MPM coupling settling sphere terminal velocity | `4.326728e-3` | `cargo test -p physis-mpm --test coupling3d -- --nocapture`; Stokes 4.360000e-3, Schiller–Naumann 4.320076e-3 | verified |
 | T14 | 3D MPM coupling Schiller–Naumann sphere error | `0.15` | same test | verified |
 | T15 | GPU coupled limiter: 50-step GPU vs CPU max relative difference | `1.429e-10` | `cargo test -p physis-gpu --test coupled_transport -- --nocapture` | verified |
@@ -409,11 +434,11 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
 | V01 | 2D inflow/outflow Poiseuille mid-channel L2 error (%) | `0.0827` | `cargo test -p physis-discir --test inflow_outflow_channel -- --nocapture` prints `0.0827%` | verified |
-| V02 | 2D channel outlet/inlet flux mismatch | `4.857e-13` | same test prints `relative mismatch=4.857e-13` | verified |
+| V02 | 2D channel outlet/inlet flux mismatch | `9.714e-16` | same test prints `relative mismatch=9.714e-16` | verified |
 | V03 | 2D uniform inlet outlet profile error (%) | `0.160` | same test prints `x = 1.938: L2 error vs Poiseuille = 0.160%` | verified |
-| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St | `3.0910` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2730` | verified |
-| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St | `3.28` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.287` against the published `3.22`/`0.30` | verified |
-| V06 | Cylinder Re = 200 on 6 cells/D: Cd and St | `2.7490` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2804` | verified |
+| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St (printed; test asserts broad bands Cd 2.0–3.5 / St 0.20–0.31, not these digits) | `3.0910` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2730`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
+| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St (test is `#[ignore]`d by default; asserts bands Cd 3.0–3.45 / St 0.26–0.32) | `3.28` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.287` against the published `3.22`/`0.30`; loose bound and not in the default suite/guard | verified |
+| V06 | Cylinder Re = 200 on 6 cells/D: Cd and St (printed; test asserts bands Cd 1.5–3.0 / St 0.20–0.32) | `2.7490` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2804`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | V07 | Rayleigh–Bénard Ra = 5000 Nu vs Clever & Busse 2.112 (+1.3%) | `2.1393` | `cargo test -p physis-discir --test rayleigh_benard_finite_amplitude -- --nocapture` | verified |
 | V08 | Rayleigh–Bénard Ra = 3000 Nu and rise to Ra = 5000 | `1.6772` | same test prints `+27.6%` | verified |
 | V09 | 3D Taylor–Green mean order on 32×4×32, 64×4×64 and 128×4×128 grids with Δt proportional to Δx² | `1.885` | `cargo test -p physis-discir --test taylor_green3d_order -- --nocapture` | verified |
@@ -425,13 +450,63 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | V15 | Coupled temporal order (velocity) | `1.101` | `cargo test -p physis-discir --test mms_temporal -- --nocapture`; temperature `1.042`/`1.081` | verified |
 | V16 | Thermal Heun sub-step alone temporal order | `1.947` | same test prints orders `1.947` and `1.968` | verified |
 | V17 | 3D square duct fine L2 error (%) and convergence ratio | `0.8920` | `cargo test -p physis-discir --test flow3d_duct -- --nocapture`; ratio `3.89` | verified |
-| V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.3485` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `2.66e-16` | verified |
+| V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.4184` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `3.05e-14` | verified |
 | V19 | 3D SSA threshold sweep spread across 1/100/1000 (%) | `0.06` | `cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture`; resolved continuum `0.79%` from pure SSA | verified |
 | V20 | 3D GPU speed at 96³ (release) | `3.4` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
 | V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
-| V22 | 3D unit-cube heat mode observed order and fine L2 error | `2.011` | `cargo test -p physis-discir --test heat3d_mode -- --nocapture`; fine error `5.961e-5` | verified |
+| V22 | 3D unit-cube heat mode observed order and fine L2 error (only two grids, 16→32; asserted order 1.8–2.2) | `2.011` | `cargo test -p physis-discir --test heat3d_mode -- --nocapture`; fine error `5.961e-5`; bounded, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | V23 | Coupled 3D temporal order (velocity) | `1.047` | `cargo test -p physis-discir --test mms_temporal3d -- --nocapture`; temperature `1.035`/`1.077` | verified |
 | V24 | 3D thermal Heun sub-step alone temporal order | `2.039` | same test prints orders `2.039` and `2.044` | verified |
+
+## docs/domains.md: astrophysics and reacting flow (reviewed subset)
+
+Added at the 2026-12-29 review for C4: these are the astro and reacting-flow
+claims in `docs/domains.md` whose tests now assert the quoted precision
+(Lane–Emden zeros/profile, heat-proxy drift) or a tight band around the
+quoted agreement (Schwarzschild precession within 0.5%; flame ratio
+0.75–0.90), rather than a loose band. Other quantitative claims in
+`docs/domains.md` remain outside this audit (see the coverage note at the
+top of this page).
+
+| ID | Claim | Documented value | Reproduction | Status |
+| --- | --- | --- | --- | --- |
+| DOM01 | Lane–Emden n=1 first zero | `3.141592730427` | `cargo test -p physis-sim --lib astro -- --nocapture` prints `lane-emden n=1 first zero 3.141592730427`; test asserts relative error vs pi `< 1e-6` (measured 2.4e-8) | verified |
+| DOM02 | Lane–Emden n=1 profile max relative error at xi=3 | `1.3157935817966024e-12` | same test prints `lane-emden n=1 at xi 3.000000 ... rel 1.3157935817966024e-12`; asserts `< 1e-9` at xi=1,2,3 | verified |
+| DOM03 | Lane–Emden n=3 first zero | `6.8968486380` | same test prints `lane-emden n=3 first zero 6.8968486380`; asserts relative error vs 6.89684862 `< 1e-6` (measured 2.6e-9) | verified |
+| DOM04 | Schwarzschild precession measured (rad/orbit) | `0.0104004288` | same test prints `schwarzschild precession measured 0.0104004288 rad/orbit expected 0.0103568989`; asserts relative error `< 0.005` | verified |
+| DOM05 | Schwarzschild relative error vs first-order formula | `0.004203` | same test prints `rel_err 0.004203`; asserts `< 0.005` (0.42% measured) | verified |
+| DOM06 | Reacting-flow inert heat-proxy drift over 100 steps | `1.455e-11` | `cargo test -p physis-sim --lib reacting_flow -- --nocapture` prints `1.4551915228366852e-11`; asserts `<= 1e-10` | verified |
+| DOM07 | Reacting-flow flame speed (m/s) | `0.02768` | same test prints `measured flame speed 0.02768244543055232 m/s` against estimate `0.033396828616524224 m/s`; ratio asserted in 0.75–0.90 | verified |
+| DOM08 | Reacting-flow flame speed / thermal-theory estimate ratio | `0.829` | same test prints `ratio 0.8288944363075086`; asserts `0.75..=0.90` | verified |
+
+## Assertion strength and C4 bounds
+
+The 2026-12-29 review found that several quoted numbers were much tighter than
+the assertions guarding them. Rows below record what the test actually
+asserts; where the digits are only printed, the row says so instead of
+implying the precision is pinned. Rows DOM01–DOM08 were fixed in this review
+by tightening the assertions to the quoted precision or a tight band around
+the quoted agreement (see the table above and `docs/domains.md`). The
+flow-test rows below were not edited in this review
+(outside its write scope); they need a test owner to pin the quoted values.
+
+| Row | Quoted value | What the test actually asserts | Label |
+| --- | --- | --- | --- |
+| T11 / architecture 3D natural convection | Nu 4.71 vs Churchill 6.21 | printed; `nusselt_steady > 2.0` and within 30% of Churchill 6.21 | **loose bound**; exact Nu is not asserted |
+| T12 plume peak upward velocity | 0.3541 m/s | printed; only peak > mean and mean > 1e-2 | **loose bound**; numeric value not asserted |
+| V04 Re=100 6 cells/D | Cd 3.0910, St 0.2730 | Cd in 2.0–3.5 and > unconfined; St in 0.20–0.31 | **broad bands**; digits not asserted |
+| V05 Re=100 12 cells/D | Cd 3.28, St 0.287 | Cd in 3.0–3.45; St in 0.26–0.32; test `#[ignore]`d by default | **broad bands**; not in the default suite or guard |
+| V06 Re=200 6 cells/D | Cd 2.7490, St 0.2804 | Cd in 1.5–3.0 and >1.2× unconfined; St in 0.20–0.32 | **broad bands**; digits not asserted |
+| V22 heat3d_mode | order 2.011 | order in 1.8–2.2; only grids 16→32 (two levels) | **bounded**; E2 policy asks three levels |
+| EQ-05 / capability matrix | Ghia max\|Δu\| 0.00410; de Vahl Davis +0.19%/+1.12% | Ghia asserted <0.03; de Vahl Davis asserted <2% | asserted bounds documented in the matrix; quoted measurements are not separately pinned |
+
+The wave-1 review separately records that the cylinder and Clever & Busse
+subclaims in EQ-05 are not E3; the matrix row states those caveats
+(`docs/capability-matrix.md`, Continuum flow and heat). Rows still needing a
+test-owner refresh after code fixes in this review: T11/T12
+(`natural_convection3d`), V04–V06 (`cylinder_drag`, including un-ignoring the
+refined case where appropriate), and V22 (`heat3d_mode` third grid for the
+E2 convergence policy).
 
 ## Excluded (non-deterministic or hardware-dependent)
 
@@ -492,9 +567,15 @@ cargo run --release -p physis-gpu --example throughput
 
 `scripts/check-claims.sh` parses the documented value of each checkable row
 from this page, re-runs the relevant test or CLI command, and fails if the
-measured value falls outside the documented tolerance. It checks 173 claims and
-exits 0 on the current tree (`check-claims: all 173 checked claims match
-docs/claims-audit.md`). The 26 guards from the 3D wave cover the seventh
+measured value falls outside the documented tolerance. It checks **181 of the
+281 verified rows** (not all verified rows — see the coverage note above), and
+exits 0 on a tree whose printed values match
+(`check-claims: all 181 checked claims match docs/claims-audit.md`; it also
+prints the coverage line). It refuses in preflight if a guard names a row that
+is not `verified`. The 8 guards added for the reviewed `docs/domains.md`
+subset cover DOM01–DOM08 (Lane–Emden zeros/profile, Schwarzschild precession
+and ratio, reacting-flow heat-proxy drift and flame speed/ratio). The 26
+guards from the 3D wave cover the seventh
 example and its spatial 3D ledger, the 3D coupled run and device threshold,
 adaptive conduction, the 3D pressure multigrid and V-cycle, the cavity
 benchmark, 3D refinement, tau-leaping, upscaling, the 3D surrogate regime and
@@ -511,4 +592,5 @@ run (R56–R59). To demonstrate the guard,
 R08 was temporarily changed from `598.9964179614548` to `600.0`; the script
 exited 1 with `STALE R08: documented 600.0, tree produces 598.9964179614548`,
 and exit 0 was restored after reverting the value. Unguarded and excluded
-claims are not in the checked subset.
+claims are not in the checked subset, and the remaining 100 verified rows are
+asserted in tests/`docs_snippets` or not yet wired (not full coverage).

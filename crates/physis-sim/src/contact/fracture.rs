@@ -68,6 +68,8 @@ impl Body {
             piece.angular_velocity = self.angular_velocity;
             piece.restitution = self.restitution;
             piece.friction = self.friction;
+            piece.rolling_friction = self.rolling_friction;
+            piece.torsional_friction = self.torsional_friction;
             piece.check()?;
         }
         Ok(pieces)

@@ -5,7 +5,7 @@ experiment collide {
     sphere: (0<m>, 0<m>, 3<m>, 0.18<m>, 2<kg>, 0<m/s>, 0<m/s>, -3<m/s>),
     link: (0, 2, 1<m>, 1.2<N*s>),
     link: (1, 2, 1<m>, 1.2<N*s>),
-    gravity: 9.81<m/s²>,
+    gravity: 9.80665<m/s²>,
     restitution: 0.25,
     friction: 0,
     floor: 0<m>,

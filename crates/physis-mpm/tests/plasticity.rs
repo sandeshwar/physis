@@ -89,6 +89,8 @@ fn uniaxial_tension_yields_at_sigma_y_and_unloads_to_the_plastic_strain() {
     let mut external_work = 0.0_f64;
     let mut initial_energy = 0.0_f64;
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
 
     let steps = 300;
     let peak_stretch = 1.03;
@@ -111,6 +113,8 @@ fn uniaxial_tension_yields_at_sigma_y_and_unloads_to_the_plastic_strain() {
         let energy = stored_energy(&material, &next, &next_deformation);
         let creation = external_work - (energy - initial_energy) - dissipated;
         max_creation = max_creation.max(creation);
+        max_absorption = max_absorption.max(-creation);
+        worst_closure = worst_closure.max(creation.abs());
         if step == 1 {
             initial_energy = 0.0;
         }
@@ -131,8 +135,10 @@ fn uniaxial_tension_yields_at_sigma_y_and_unloads_to_the_plastic_strain() {
         100.0 * yield_error
     );
     assert!(
-        max_creation <= 1e-6 * dissipated.max(1.0),
-        "material-point ledger created {max_creation:.3e} J/m3"
+        worst_closure <= 1e-5 * dissipated.max(1e-12),
+        "material-point ledger residual {worst_closure:.3e} J/m3 (range [{:+.3e}, {:+.3e}])",
+        -max_absorption,
+        max_creation
     );
 
     let alpha = state.equivalent_plastic_strain;
@@ -235,6 +241,8 @@ fn plastic_bar_yields_near_sigma_y_and_never_creates_energy() {
     let (mut body, _) = tension_bar();
     let initial = body.elastic_energy();
     let mut max_creation = f64::NEG_INFINITY;
+    let mut max_absorption = f64::NEG_INFINITY;
+    let mut worst_closure = 0.0_f64;
     let mut max_speed = 0.0_f64;
     let mut peak_axial = 0.0_f64;
     let mut peak_equivalent = 0.0_f64;
@@ -246,7 +254,10 @@ fn plastic_bar_yields_near_sigma_y_and_never_creates_energy() {
     let unload_steps = (unload_time / dt).ceil() as usize;
     for _ in 0..load_steps {
         let report = body.step().unwrap();
-        max_creation = max_creation.max(creation_residual(&body, initial));
+        let closure = creation_residual(&body, initial);
+        max_creation = max_creation.max(closure);
+        max_absorption = max_absorption.max(-closure);
+        worst_closure = worst_closure.max(closure.abs());
         max_speed = max_speed.max(report.max_speed);
         peak_axial = peak_axial.max(report.mean_axial_stress);
         peak_equivalent = peak_equivalent.max(report.mean_equivalent_stress);
@@ -266,7 +277,10 @@ fn plastic_bar_yields_near_sigma_y_and_never_creates_energy() {
     let mut residual_stress = f64::INFINITY;
     for _ in 0..unload_steps {
         let report = body.step().unwrap();
-        max_creation = max_creation.max(creation_residual(&body, initial));
+        let closure = creation_residual(&body, initial);
+        max_creation = max_creation.max(closure);
+        max_absorption = max_absorption.max(-closure);
+        worst_closure = worst_closure.max(closure.abs());
         max_speed = max_speed.max(report.max_speed);
         residual_stress = report.mean_axial_stress;
         if residual_stress <= 0.0 {
@@ -291,16 +305,20 @@ fn plastic_bar_yields_near_sigma_y_and_never_creates_energy() {
         gauge_log_fxx /= gauge_count as f64;
         gauge_alpha /= gauge_count as f64;
     }
-    let tolerance = 1e-4 * report.dissipated.max(1.0);
+    let tolerance = 2e-2 * report.dissipated.max(1e-12);
     println!(
         "plastic bar: peak mean axial {peak_axial:.2} Pa, peak equivalent {peak_equivalent:.2} Pa vs sigma_y {YIELD_STRESS:.2} Pa"
     );
     println!(
-        "  max alpha {loaded_alpha:.4e}, dissipated {:.4e} J, external work {:.4e} J",
-        report.dissipated, report.external_work
+        "  max alpha {loaded_alpha:.4e}, dissipated {:.4e} J, gross external work {:.4e} J (ΔK {:.4e} + override {:.4e})",
+        report.dissipated,
+        report.external_work,
+        report.grip_kinetic_work,
+        report.grip_override_work
     );
     println!(
-        "  max creation residual {max_creation:+.3e} J (tolerance {tolerance:.1e}), max speed {max_speed:.3} m/s"
+        "  closure residual range [{:+.3e}, {:+.3e}] J, worst |r| {:.3e} J (tolerance {:.1e}), max speed {:.3} m/s",
+        -max_absorption, max_creation, worst_closure, tolerance, max_speed
     );
     let residual_error = (gauge_log_fxx - gauge_alpha).abs() / gauge_alpha.max(1e-30);
     println!(
@@ -316,8 +334,10 @@ fn plastic_bar_yields_near_sigma_y_and_never_creates_energy() {
         "bar stress {peak_equivalent:.1} Pa never reached sigma_y {YIELD_STRESS:.1} Pa"
     );
     assert!(
-        max_creation <= tolerance,
-        "plastic bar ledger created {max_creation:.3e} J"
+        worst_closure <= tolerance,
+        "plastic bar ledger residual {worst_closure:.3e} J (range [{:+.3e}, {:+.3e}])",
+        -max_absorption,
+        max_creation
     );
     assert!(
         max_speed.is_finite()

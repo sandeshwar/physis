@@ -140,7 +140,7 @@ consumed O₂ agree to `2.6e-8` relative. That pair is not a fresh-build stage.
 ### Output checked by the run
 
 - All three example checks print their documented counts: `ok: 12 items`,
-  `ok: 9 items`, `ok: 8 items`.
+  `ok: 12 items`, `ok: 9 items`, `ok: 9 items`.
 - The hot-sphere CPU run matches every deterministic line of the quickstart
   report block, including all `note:` lines and the drift/temperature values.
   Only `elapsed:` is exempt.
@@ -177,7 +177,9 @@ pushing are:
   then `cargo run --release -p xtask -- bench --check`.
 
 `scripts/fresh-build.sh` bundles the fmt/clippy stages locally, and
-`scripts/check-claims.sh` guards the documented numbers. A drafted GitHub
+`scripts/check-claims.sh` re-runs the deterministic, printed subset of the
+claims audit (181 of the 281 verified rows at the 2026-12-29 review; it is
+not full coverage of the audit). A drafted GitHub
 Actions workflow implementing this matrix was removed before push (the
 push token lacked the `workflow` scope); re-adding it requires such a
 token.
@@ -258,15 +260,15 @@ Without an adapter:
   fresh artifacts.
 - **No cold-build warnings.** The build, clippy and test logs contained no
   `warning:` lines; an incremental build would not have changed that here.
-- **Test counts reconciled.** The README once said `cargo test --workspace`
-  passes 407 tests. The first clean run measured **530** on `7961e19` (506
-  library/integration plus 24 doctests). The 3D wave has since added the
-  coupled 3D, MPM, Rayleigh–Bénard, high-Re cavity, natural-convection and TVD
-  flux tests: the current figure is **805** (771 library/integration plus 34
-  doctests, 0 failed, 0 ignored), which this run reproduces from the clean
-  copy. The 530 and 538 figures are historical, not the current count; README,
-  `docs/architecture.md` and `docs/claims-audit.md` still pin the pre-TVD
-  count of 767 and need refreshing to 805.
+- **Test counts reconciled for this historical run.** The README once said
+  `cargo test --workspace` passes 407 tests. The first clean run measured
+  **530** on `7961e19` (506 library/integration plus 24 doctests). This clean
+  run at `64bc4f2` measured **805** (771 library/integration plus 34 doctests,
+  0 failed, 0 ignored). That figure is historical: on 2026-12-29 the workspace
+  lists 2630 tests (2580 library/integration plus 50 doctests, one ignored),
+  and README, `docs/architecture.md`, the dashboard and `docs/claims-audit.md`
+  have been refreshed to that count. A fresh `fresh-build.sh` run is still
+  needed to record a current clean-checkout full pass.
 - **A target-path assumption.** The quickstart shows `./target/debug/physis`.
   That is correct for the default target directory but not when
   `CARGO_TARGET_DIR` is relocated, as this script does; the script therefore

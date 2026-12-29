@@ -468,7 +468,9 @@ mod tests {
             PI,
             solution.xi.len()
         );
-        assert!(((zero - PI) / PI).abs() < 0.01);
+        // RK4 at step 1e-3 reaches ~2.4e-8 relative on this fixture; the
+        // asserted bound leaves ~40x headroom for platform rounding only.
+        assert!(((zero - PI) / PI).abs() < 1e-6);
         assert_eq!(*solution.xi.last().unwrap(), zero);
         assert_eq!(*solution.theta.last().unwrap(), 0.0);
         for &target in &[1.0f64, 2.0, 3.0] {
@@ -488,7 +490,9 @@ mod tests {
                 "lane-emden n=1 at xi {xi:.6} theta {:.12} exact sin/xi {exact:.12} rel {rel:e}",
                 solution.theta[best]
             );
-            assert!(rel < 0.02);
+            // The tested profile points agree with the analytic sinc form to
+            // <=1.4e-12 relative; assert <1e-9.
+            assert!(rel < 1e-9);
         }
     }
 
@@ -497,7 +501,8 @@ mod tests {
         let zero = lane_emden_first_zero(3.0).unwrap();
         let expected = 6.89684862;
         println!("lane-emden n=3 first zero {zero:.10} expected {expected}");
-        assert!(((zero - expected) / expected).abs() < 0.02);
+        // Measured relative error is ~2.6e-9; assert <1e-6.
+        assert!(((zero - expected) / expected).abs() < 1e-6);
     }
 
     #[test]
@@ -509,7 +514,10 @@ mod tests {
         println!(
             "schwarzschild precession measured {measured:.10} rad/orbit expected {expected:.10} rel_err {rel:.6}"
         );
-        assert!(rel < 0.25);
+        // Measured agreement is 0.42% (0.004203); assert within 0.5% rather
+        // than the previous 25% factor, while keeping headroom for the
+        // first-order formula's own approximation and platform rounding.
+        assert!(rel < 0.005);
     }
 
     #[test]

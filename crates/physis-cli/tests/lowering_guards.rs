@@ -223,10 +223,14 @@ fn mass_action_units_must_match_the_reaction_order() {
         );
         assert!(output.stdout.is_empty());
     }
-    rejected(
-        &source.replace("1.0<1/s>", "1.0<1/s>, k: 1.0<1/s>"),
-        "exactly one rate constant",
+    let duplicate = invoke("run", &source.replace("1.0<1/s>", "1.0<1/s>, k: 1.0<1/s>"));
+    let duplicate_error = String::from_utf8_lossy(&duplicate.stderr);
+    assert_eq!(duplicate.status.code(), Some(1), "{duplicate_error}");
+    assert!(
+        duplicate_error.contains("exactly one rate constant"),
+        "{duplicate_error}"
     );
+    assert!(duplicate.stdout.is_empty());
     let product_total = |source: &str| {
         let output = invoke("run", source);
         assert!(

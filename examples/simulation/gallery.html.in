@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Physis · Eight experiments</title>
+<title>Physis · simulations</title>
 <style>
 *{box-sizing:border-box}body{background:#070e19;color:#eaf2fa;font:16px/1.55 system-ui,sans-serif;margin:auto;max-width:1250px;padding:3vw}
 header,footer,.controls,.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
@@ -19,11 +19,11 @@ footer{border-top:1px solid #334359;padding-top:16px;margin-top:16px}
 @media(max-width:810px){main{display:block}nav{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:15px}button{padding:8px 3px;font-size:13px;text-align:center}.controls,.top{gap:7px}#play{min-width:70px}.controls button{padding:7px 9px}#time{font-size:13px;min-width:76px}}
 </style>
 </head><body>
-<header><strong>PHYSIS</strong><small>Eight experiments &nbsp; / &nbsp; /*BACKEND*/</small></header>
+<header><strong>PHYSIS</strong><small><span id="view-title">/*VIEW*/</span> &nbsp;·&nbsp; <span id="count"></span> &nbsp;/&nbsp; /*BACKEND*/</small></header>
 <main><nav id="nav" aria-label="Choose a simulation"></nav>
 <section>
 <div class="top"><h1 id="name"></h1><span id="value"></span></div>
-<canvas width="1000" height="568" id="view" aria-label="Simulation results" role="img"></canvas>
+<canvas width="2000" height="1136" id="view" aria-label="Simulation results" role="img"></canvas>
 <div class="controls">
 <button id="play">Play</button>
 <input type="range" id="seek" min="0" max="1000" step="1" value="0" aria-label="Timeline">
@@ -31,18 +31,29 @@ footer{border-top:1px solid #334359;padding-top:16px;margin-top:16px}
 </div>
 <p id="about"></p>
 </section></main>
-<footer>Measured samples from Physis. Playback speed varies by experiment. The mesh, ray and voltage views explore static results.</footer>
+<footer>Measured samples from Physis. Playback speed varies by experiment. Every scalar field is drawn with a labelled colour scale; time labels come from the simulated sample times. The mesh, ray and voltage views explore static or probe-position results.</footer>
 <script>
 "use strict";
 const packed=/*MEASUREMENTS*/;
+const TIMES=/*TIMES*/{};
+const INFERNO=/*LUT*/null;
 const data={};
 for(const [key,payload] of Object.entries(packed)){
   data[key]=new Float32Array(Uint8Array.from(atob(payload),x=>x.charCodeAt(0)).buffer);
 }
+const LOGICAL_W=1000,LOGICAL_H=568;
+const SCALE=Math.min(3,Math.max(2,window.devicePixelRatio||1));
 const el=id=>document.getElementById(id);
-const ctx=el('view').getContext('2d');
+const canvas=el('view'),ctx=canvas.getContext('2d');
+canvas.width=LOGICAL_W*SCALE;canvas.height=LOGICAL_H*SCALE;ctx.setTransform(SCALE,0,0,SCALE,0,0);
 const ink='#e4f1ff',muted='#9db4cb',teal='#6bf8d5',gold='#ffbc73',blue='#65a7ff';
-const clamp=x=>Math.max(0,Math.min(x,1));
+const clamp=x=>Math.max(0,Math.min(1,x));
+function fmt(value,digits=3){
+  if(!Number.isFinite(value))return '—';
+  const magnitude=Math.abs(value);
+  if(magnitude!==0&&(magnitude>=1e5||magnitude<1e-2))return value.toExponential(Math.max(1,digits-1)).replace('e+','e');
+  return String(Number(value.toPrecision(digits)));
+}
 function text(x,y,s,color=ink,size=21,align='left'){
   ctx.font='500 '+size+'px "Open Sans", system-ui, sans-serif';
   ctx.textAlign=align;ctx.fillStyle=color;ctx.fillText(s,x,y);
@@ -57,13 +68,62 @@ function dot(x,y,r,color){
   ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);ctx.fill();
 }
 function background(){
-  const g=ctx.createLinearGradient(0,0,0,568);
+  const g=ctx.createLinearGradient(0,0,0,LOGICAL_H);
   g.addColorStop(0,'#101f36');g.addColorStop(1,'#091320');
-  ctx.fillStyle=g;ctx.fillRect(0,0,1000,568);
+  ctx.fillStyle=g;ctx.fillRect(0,0,LOGICAL_W,LOGICAL_H);
+}
+const UNIT_SCALE={s:1,ms:1e3,ns:1e9,fs:1e15};
+function simTime(name,t,unit='s',fallbackSeconds=1,digits=3){
+  const list=TIMES[name],scale=UNIT_SCALE[unit]||1;
+  let seconds=t*fallbackSeconds;
+  if(Array.isArray(list)&&list.length>=2){const start=list[0],end=list[list.length-1];seconds=start+(end-start)*t}
+  return (seconds*scale).toFixed(digits)+' '+unit;
+}
+function simDuration(name,unit,fallbackText){
+  const list=TIMES[name];
+  if(!Array.isArray(list)||list.length<2)return fallbackText;
+  return fmt((list[list.length-1]-list[0])*(UNIT_SCALE[unit]||1),3)+' '+unit;
 }
 function sample(values,rowSize,position){
+  const last=Math.max(0,values.length/rowSize-1);
+  position=Math.max(0,Math.min(last,position));
   const j=Math.floor(position),w=position-j;
   return i=>values[rowSize*j+i]*(1-w)+(w?values[rowSize*(j+1)+i]*w:0);
+}
+function sampleNearest(values,rowSize,position){
+  const last=Math.max(0,values.length/rowSize-1);
+  const j=Math.max(0,Math.min(last,Math.round(position)));
+  return i=>values[rowSize*j+i];
+}
+function packedRange(name,stride,offset=0,scale=1){
+  const a=data[name];let lo=Infinity,hi=-Infinity;
+  if(!a)return [0,1];
+  for(let i=offset;i<a.length;i+=stride){const v=a[i]*scale;if(Number.isFinite(v)){if(v<lo)lo=v;if(v>hi)hi=v}}
+  return Number.isFinite(lo)&&Number.isFinite(hi)&&hi>=lo?[lo,hi]:[0,1];
+}
+function rampColor(t){
+  if(!Array.isArray(INFERNO)||INFERNO.length!==256)return 'rgb(80,100,120)';
+  const c=INFERNO[Math.max(0,Math.min(255,Math.round(clamp(t)*255)))];
+  return 'rgb('+c[0]+','+c[1]+','+c[2]+')';
+}
+function hColorbar(x,y,w,colorFn,ticks,label=''){
+  const h=10;
+  for(let i=0;i<w;i++){const c=colorFn(i/Math.max(1,w-1));ctx.fillStyle='rgb('+c.map(v=>Math.round(Math.max(0,Math.min(255,v)))).join(',')+')';ctx.fillRect(x+i,y,1,h)}
+  ctx.strokeStyle='#5b7894';ctx.lineWidth=1;ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+  for(const [f,lab] of ticks){
+    const tx=x+f*(w-1);line([[tx,y+h],[tx,y+h+4]],'#8ea6bf',1);
+    text(tx,y+h+18,lab,'#c7d8ea',12,f===0?'left':f===1?'right':'center');
+  }
+  if(label)text(x,y-6,label,'#9db4cb',13);
+}
+function vColorbar(x,y,w,h,colorFn,ticks,label=''){
+  for(let row=0;row<h;row++){const c=colorFn(1-row/Math.max(1,h-1));ctx.fillStyle='rgb('+c.map(v=>Math.round(Math.max(0,Math.min(255,v)))).join(',')+')';ctx.fillRect(x,y+row,w,1)}
+  ctx.strokeStyle='#5b7894';ctx.lineWidth=1;ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+  for(const [f,lab] of ticks){
+    const ty=y+h-1-f*(h-1);line([[x+w,ty],[x+w+4,ty]],'#8ea6bf',1);
+    text(x+w+8,ty+4,lab,'#c7d8ea',12,'left');
+  }
+  if(label)text(x,y-8,label,'#9db4cb',13);
 }
 function sprite(r,color){
   const c=document.createElement('canvas');c.width=c.height=2*r;
@@ -73,8 +133,41 @@ function sprite(r,color){
 }
 const water=[sprite(20,'#4190ee'),sprite(20,'#47c9fc'),sprite(20,'#76f5e4')];
 const balls=[sprite(100,'#61f5c9'),sprite(100,'#ffac58')];
+function heatmap(n,color,x,y,width,height=width){
+  const tmp=document.createElement('canvas');tmp.width=tmp.height=n;
+  const g=tmp.getContext('2d'),im=g.createImageData(n,n);
+  for(let k=0;k<n*n;k++){const rgb=color(k);im.data.set([Math.round(rgb[0]),Math.round(rgb[1]),Math.round(rgb[2]),255],4*((n-1-Math.floor(k/n))*n+k%n))}
+  g.putImageData(im,0,0);ctx.imageSmoothingEnabled=true;
+  ctx.drawImage(tmp,x,y,width,height);
+}
+// --- Run-derived scales (never a fixed cutoff that clips the packed data) ---
+const blastRange=data.blast?(()=>{
+  let low=0,high=0;
+  for(const raw of data.blast){const p=raw/1000-100;if(p<0)low=Math.max(low,-p);else high=Math.max(high,p)}
+  return {low,high};
+})():{low:0,high:0};
+const burnRange=data.burn?(()=>{
+  let low=0,high=0;
+  for(let i=1;i<data.burn.length;i+=3){const p=(data.burn[i]-1e5)/1e5;if(p<0)low=Math.max(low,-p);else high=Math.max(high,p)}
+  return {low,high};
+})():{low:0,high:0};
+const reactionTemp=packedRange('reaction',3,2);
+const reactionProductMax=(()=>{
+  const a=data.reaction;let peak=0;if(!a)return 0;
+  for(let i=0;i<a.length;i+=3){const density=a[i];if(density>0)peak=Math.max(peak,a[i+1]/density)}
+  return peak;
+})();
+const gasStats=data.viscous?(()=>{
+  let pressure=0,speed=0;const a=data.viscous;
+  for(let i=0;i<a.length;i+=3){pressure=Math.max(pressure,Math.abs(a[i]/1000-100));speed=Math.max(speed,Math.hypot(a[i+1],a[i+2]))}
+  return {pressure,speed};
+})():{pressure:0,speed:0};
+let wavePeakB=0;
+if(data.wave)for(let i=1;i<data.wave.length;i+=2)wavePeakB=Math.max(wavePeakB,Math.abs(data.wave[i]));
+
 function splash(t){
-  const v=sample(data.splash,2099*3,t*64);
+  const frames=Math.max(0,data.splash.length/(2099*3)-1);
+  const v=sample(data.splash,2099*3,t*frames);
   const project=(x,y,z)=>[500+470*(x-.6)+225*(y-.4),431+64*(x-.6)-126*(y-.4)-436*z];
   function edge(x,y,X,Y,z){line([project(x,y,z),project(X,Y,z)],'#436783',1.6)}
   for(let i=0;i<=12;i++)edge(i/10,0,i/10,.8,0);
@@ -86,78 +179,100 @@ function splash(t){
   }
   points.sort((a,b)=>b[2]-a[2]);
   for(const [x,y,,z] of points)ctx.drawImage(water[z>.27?2:z>.17?1:0],x-13,y-13,26,26);
-  text(36,47,'2,099 water particles',teal);text(965,530,'1.2 × 0.8 m tank',muted,20,'right');
+  const particles=data.splash.length/3/65;
+  text(36,47,particles.toLocaleString('en-US')+' water particles',teal);text(965,530,'1.2 × 0.8 m tank',muted,20,'right');
 }
 function collide(t){
-  const pos=sample(data.collide,6,240*t);
+  const frames=Math.max(0,data.collide.length/6-1);
+  const pos=sample(data.collide,6,frames*t);
   ctx.fillStyle='#1b3450';ctx.fillRect(48,466,904,7);
   text(55,514,'Floor',muted);
   for(let i=0;i<2;i++){
     const xy=p=>[500+230*p(2*i),466-230*p(2*i+1)];
     const trail=[];
-    for(let j=0;j<=Math.floor(240*t);j++)trail.push(xy(sample(data.collide,6,j)));
+    for(let j=0;j<=Math.floor(frames*t);j++)trail.push(xy(sample(data.collide,6,j)));
     line(trail,i?'#f7a55785':'#6bffda85',3);
     const [x,y]=xy(pos);dot(x,466,7,'#89b5cf');
     ctx.drawImage(balls[i],x-46,y-46,92,92);
   }
   text(42,54,'Two spheres · 1 kg each',ink,22);
-  text(958,54,'Gravity  9.81 m/s²',muted,21,'right');
+  text(958,54,'Gravity  9.80665 m/s²',muted,21,'right');
 }
-function heatmap(n,color,x,y,width){
-  const tmp=document.createElement('canvas');tmp.width=tmp.height=n;
-  const g=tmp.getContext('2d'),im=g.createImageData(n,n);
-  for(let k=0;k<n*n;k++)im.data.set([...color(k),255],4*((n-1-Math.floor(k/n))*n+k%n));
-  g.putImageData(im,0,0);ctx.imageSmoothingEnabled=true;
-  ctx.drawImage(tmp,x,y,width,width);
-}
-function weather(t,cells=data.weather,frames=96){
+function weather(t,cells=data.weather,frames=null){
+  frames=frames??Math.max(0,cells.length/(48*48*3)-1);
   const a=sample(cells,48*48*3,frames*t);
-  text(50,64,'Smoke',gold,24);text(528,64,'Cloud and rain',teal,24);
+  let smokeMax=0,cloudMax=0,rainMax=0;
+  for(let i=0;i<48*48;i++){
+    smokeMax=Math.max(smokeMax,a(3*i));
+    cloudMax=Math.max(cloudMax,a(3*i+1));
+    rainMax=Math.max(rainMax,a(3*i+2));
+  }
+  const smokeColor=t=>{const m=Math.sqrt(clamp(t));return [12+243*m,33+157*m,54+45*m]};
+  const cloudColor=t=>{const c=Math.sqrt(clamp(t));const base=[12,33,54];return base.map((b,j)=>b+(247-b)*c*[1,.98,.95][j])};
+  const rainColor=t=>{const r=Math.sqrt(clamp(t));const base=[12,33,54],rain=[70,135,255];return base.map((b,j)=>b+(rain[j]-b)*r)};
+  const smoke=smokeMax>0?i=>smokeColor(a(3*i)/smokeMax):()=>smokeColor(0);
+  text(50,52,'Smoke',gold,24);text(528,52,'Cloud and rain',teal,24);
+  heatmap(48,i=>smokeColor(a(3*i)/(smokeMax||1)),50,66,400);
   heatmap(48,i=>{
-    const m=Math.sqrt(clamp(a(3*i)*1.1));
-    return [12+243*m,33+157*m,54+45*m];
-  },50,90,420);
-  heatmap(48,i=>{
-    const c=Math.sqrt(clamp(a(3*i+1)/0.00048)),r=Math.sqrt(clamp(a(3*i+2)/0.00020));
-    return [12+c*240,33+c*220+r*98,54+c*200+r*231];
-  },528,90,420);
-  text(50,545,'Ground to 1 km',muted,19);text(528,545,'White cloud   /   Blue rain',muted,19);
+    const cv=Math.sqrt(clamp(a(3*i+1)/(cloudMax||1))),rv=Math.sqrt(clamp(a(3*i+2)/(rainMax||1)));
+    const base=[12,33,54],cloud=[247,251,255],rain=[70,135,255];
+    return base.map((b,j)=>{
+      const cloudMix=b+(cloud[j]-b)*cv;
+      return Math.round(Math.max(0,Math.min(255,cloudMix+(rain[j]-cloudMix)*rv*.9)));
+    });
+  },528,66,400);
+  hColorbar(50,472,400,smokeColor,[[0,'0'],[1,fmt(smokeMax)]],'Smoke tracer');
+  hColorbar(528,472,193,cloudColor,[[0,'0'],[1,fmt(cloudMax)]],'Cloud (kg/kg)');
+  hColorbar(735,472,193,rainColor,[[0,'0'],[1,fmt(rainMax)]],'Rain (kg/kg)');
+  text(50,530,'Ground to 1 km',muted,19);
+  text(528,530,'Square-root scales normalised to this frame',muted,16);
 }
 function blast(t){
-  const a=sample(data.blast,28*28,t*32);
+  const frames=Math.max(0,data.blast.length/(28*28)-1);
+  const a=sample(data.blast,28*28,t*frames);
   const pressure=i=>a(i)/1000;
+  const belowPeak=Math.max(blastRange.low,1),abovePeak=Math.max(blastRange.high,1);
+  const belowColor=q=>[13+25*q,33+148*q,54+183*q];
+  const aboveColor=q=>[13+242*q,33+146*q*q,54+34*q*q];
   heatmap(28,i=>{
     const p=pressure(i)-100;
-    const q=clamp(Math.log1p(Math.abs(p))/Math.log(100));
-    return p<0?[13+25*q,33+148*q,54+183*q]:[13+320*q,33+146*q*q,54+34*q*q];
-  },62,67,440);
-  text(554,150,'Gas pressure',ink,29);
-  text(554,210,'Above 100 kPa',gold,22);
-  text(554,255,'Below 100 kPa',blue,22);
-  text(554,370,'Peak on this slice',muted);
+    if(p<0)return belowColor(clamp(Math.log1p(-p)/Math.log1p(belowPeak)));
+    return aboveColor(clamp(Math.log1p(p)/Math.log1p(abovePeak)));
+  },62,66,420);
+  text(554,130,'Gas pressure',ink,29);
+  text(554,185,'Above 100 kPa',gold,22);
+  text(554,225,'Below 100 kPa',blue,22);
+  text(554,330,'Peak on this slice',muted,20);
   const peak=Math.max(...Array.from({length:784},(_,i)=>pressure(i)));
-  text(554,420,peak.toFixed(1)+' kPa',ink,36);
-  text(64,545,'Near the middle of the cube',muted,18);
+  text(554,380,peak.toFixed(1)+' kPa',ink,36);
+  text(554,440,'100 kPa is ambient.',muted,18);
+  hColorbar(62,492,200,belowColor,[[0,'100 kPa'],[1,fmt(100-blastRange.low,4)+' kPa']],'Below 100 kPa');
+  hColorbar(282,492,200,aboveColor,[[0,'100 kPa'],[1,fmt(100+blastRange.high,4)+' kPa']],'Above 100 kPa');
+  text(62,538,'Mid-cube slice · log1p scale spans this run\'s pressure range',muted,16);
 }
 function wave(t){
-  const a=sample(data.wave,320,144*t);
+  const frames=Math.max(0,data.wave.length/320-1);
+  const a=sample(data.wave,320,frames*t);
+  const bScale=wavePeakB>0?1/wavePeakB:0;
   for(let k=0;k<2;k++){
     const y=250+223*k,col=k?gold:teal;
     text(68,y-152,k?'Magnetic field · nanoteslas':'Electric field · volts per metre',col,24);
-    const points=Array.from({length:160},(_,i)=>[70+(i+.5*k)*860/160,y-120*a(i*2+k)*(k?299792458:1)]);
+    const points=Array.from({length:160},(_,i)=>[70+(i+.5*k)*860/160,y-120*a(i*2+k)*(k?bScale:1)]);
     line([[70,y],[930,y]],'#47647c',2);
     line([[70,y],...points,[930,y]],col+'22',1,true);
     line(points,col,4);
     const peak=Math.max(...Array.from({length:160},(_,i)=>a(i*2+k)));
-    text(930,y-150,'Peak  '+(peak*(k?1e9:1)).toFixed(3),ink,22,'right');
+    text(930,y-150,k?'Peak  '+(peak*1e9).toFixed(3)+' nT':'Peak  '+peak.toFixed(3)+' V/m',ink,20,'right');
   }
   text(70,526,'0 m',muted);text(930,526,'1 m',muted,21,'right');
 }
 function plates(t){
   const left=110,top=88,w=780,h=350;
+  const range=packedRange('plates',2,0),low=range[0],high=range[1],span=high-low||1;
+  const voltageColor=t=>[20+148*t,64+60*t,107+80*(1-t)];
   for(let i=0;i<=16;i++){
-    const v=data.plates[2*i]/5;
-    ctx.fillStyle='rgb('+[20+148*v,64+60*v,107+80*(1-v)].join(',')+')';
+    const v=clamp((data.plates[2*i]-low)/span);
+    ctx.fillStyle='rgb('+voltageColor(v).map(Math.round).join(',')+')';
     ctx.fillRect(left+w*i/17,top,Math.ceil(w/17),h);
   }
   for(const x of [left,left+w]){ctx.fillStyle=x===left?gold:blue;ctx.fillRect(x-6,top-14,12,h+28)}
@@ -166,11 +281,13 @@ function plates(t){
     line([[left+50,y],[838,y]],ink,2);
     line([[824,y-8],[838,y],[824,y+8]],ink,3);
   }
-  const i=Math.round(16*t),x=left+w*i/16;
+  const last=Math.max(0,Math.min(16,data.plates.length/2-1));
+  const pos=clamp(t)*last,a=sample(data.plates,2,pos),x=left+w*pos/16;
   line([[x,top-22],[x,top+h+22]],teal,5);
-  text(100,53,'5 V',gold);text(900,53,'0 V',blue,21,'right');
-  text(96,519,'Voltage  '+data.plates[2*i].toFixed(3)+' V',teal,24);
-  text(904,519,'Field  '+data.plates[2*i+1].toFixed(1)+' V/m',ink,24,'right');
+  text(100,53,fmt(high,4)+' V',gold);text(900,53,fmt(low,4)+' V',blue,21,'right');
+  text(96,519,'Voltage  '+a(0).toFixed(3)+' V',teal,24);
+  text(904,519,'Field  '+a(1).toFixed(1)+' V/m',ink,24,'right');
+  hColorbar(left,466,300,voltageColor,[[0,fmt(low,4)+' V'],[0.5,fmt((low+high)/2,4)+' V'],[1,fmt(high,4)+' V']],'Voltage between plates');
 }
 function mesh(t){
   const c=Math.cos(2*Math.PI*t+.6),s=Math.sin(2*Math.PI*t+.6),v=data.mesh;
@@ -184,16 +301,21 @@ function mesh(t){
     }
     surfaces.push([p,depth]);
   }
-  for(const [p,d] of surfaces.sort((a,b)=>b[1]-a[1])){
+  // Draw far surfaces first: depth increases toward the camera, so ascending
+  // order leaves the front faces on top.
+  for(const [p,d] of surfaces.sort((a,b)=>a[1]-b[1])){
     line(p,d>0?'#1e465f':'#247986',1,true);line([...p,p[0]],teal,2.2);
   }
-  text(40,51,'prism.obj',teal,24);text(960,525,'6 vertices   /   8 triangles',muted,21,'right');
+  const vertices=new Set();
+  for(let i=0;i<v.length;i+=3)vertices.add(v[i]+','+v[i+1]+','+v[i+2]);
+  text(40,51,'prism.obj',teal,24);text(960,525,vertices.size+' vertices   /   '+(v.length/9)+' triangles',muted,21,'right');
 }
 function optics(t){
   const p=(x,y)=>[500+x*207,263-y*207],v=data.optics;
   const tri=[p(-1,-.75),p(1,-.75),p(0,.75)];
   line(tri,'#225171',1,true);line([...tri,tri[0]],'#81cef0',3);
-  const path=[p(-2,.4),p(v[0],v[1]),p(v[6],v[7]),p(v[12],v[13]),p(v[12]+.58*v[14],v[13]+.58*v[15])];
+  const entry=p(v[0],v[1]),internal=p(v[6],v[7]),exit=p(v[12],v[13]);
+  const path=[p(-2,.4),entry,internal,exit,p(v[12]+.58*v[14],v[13]+.58*v[15])];
   for(let j=0;j<4;j++){
     const q=clamp(t*4-j);
     if(q===0)continue;
@@ -203,14 +325,19 @@ function optics(t){
     if(j<3 && q===1)dot(...to,6,ink);
   }
   text(55,74,'Air',muted,23);text(480,350,'Glass',ink,25,'center');
-  text(692,169,'Internal reflection',teal,21);
-  line([[580,206],[675,163]],teal,1);
+  // The leader points at the data's second hit (the internal reflection);
+  // its label and the total-internal-reflection flag both come from the CSV.
+  const internalReflection=v[10]>.5;
+  const label=internalReflection?'Total internal reflection':'Refraction inside the glass';
+  const lx=Math.min(850,Math.max(90,internal[0]+140)),ly=Math.max(46,internal[1]-86);
+  text(lx,ly,label,teal,21);
+  line([[lx+4,ly+8],internal],teal,1);
   const transmitted=(1-v[5])*(1-v[17]);
   text(940,517,'Transmitted power  '+(100*transmitted).toFixed(1)+'%',gold,21,'right');
 }
 function prisms(t) {
-  // The two copies have locked orientations and move along the z axis.
-  const v=sample(data.prisms,4,t*40), surfaces=[];
+  const frames=Math.max(0,data.prisms.length/4-1);
+  const v=sample(data.prisms,4,t*frames), surfaces=[];
   for(let b=0;b<2;b++){
     const z0=v(2*b),color=b?gold:teal;
     for(let i=0;i<data.mesh.length;i+=9){
@@ -230,71 +357,93 @@ function prisms(t) {
   }
   text(43,49,'Same mass  ·  1 kg each',ink,22);
   text(958,49,'Elastic collision',muted,21,'right');
-  // Velocity jumps at contact. Display the nearest computed sample.
-  const j=4*Math.round(t*40);
+  // Velocity jumps at contact, so display the nearest computed sample.
+  const j=4*Math.round(t*frames);
   const speed=i=>data.prisms[j+2*i+1].toFixed(2)+' m/s';
   text(46,529,'A   '+speed(0),teal,25);
   text(954,529,'B   '+speed(1),gold,25,'right');
   text(500,529,'Velocity along the track',muted,19,'center');
 }
 function cloud3d(t) {
-  const v=sample(data.cloud3d,3*4096,24*t);
+  const frames=Math.max(0,data.cloud3d.length/(3*4096)-1);
+  const v=sample(data.cloud3d,3*4096,frames*t);
   const project=(x,y,z)=>[376+424*(x-.5)+224*(y-.5),453+82*(x-.5)-119*(y-.5)-337*z];
   for(let j=0;j<=8;j++){
     line([project(0,j/8,0),project(1,j/8,0)],'#304b65',1);
     line([project(j/8,0,0),project(j/8,1,0)],'#304b65',1);
   }
   for(const x of [0,1])for(const y of [0,1])line([project(x,y,0),project(x,y,1)],'#304b65',1);
+  let smokeMax=0,cloudMax=0,rainMax=0;
+  for(let i=0;i<4096;i++){
+    smokeMax=Math.max(smokeMax,v(3*i));
+    cloudMax=Math.max(cloudMax,v(3*i+1));
+    rainMax=Math.max(rainMax,v(3*i+2));
+  }
+  const smokeColor=t=>{const a=Math.sqrt(clamp(t));return [12+243*a,33+157*a,54+45*a]};
+  const cloudColor=t=>{const a=Math.sqrt(clamp(t));return [12+222*a,33+208*a,54+201*a]};
+  const rainColor=t=>{const a=Math.sqrt(clamp(t));return [12+89*a,33+134*a,54+201*a]};
   const points=[];
   let mass=0,height=0;
   for(let i=0;i<4096;i++){
     const x=(i%16+.5)/16,y=(Math.floor(i/16)%16+.5)/16,z=(Math.floor(i/256)+.5)/16;
     const s=v(3*i),c=v(3*i+1),r=v(3*i+2);
     mass+=s;height+=s*z;
-    if(s>1e-4||c>1e-7||r>1e-7)points.push([...project(x,y,z),y-.53*x-.43*z,s,c,r]);
+    if(s>0||c>0||r>0)points.push([...project(x,y,z),y-.53*x-.43*z,s,c,r]);
   }
   for(const [x,y,,s,c,r] of points.sort((a,b)=>b[2]-a[2])){
-    const smoke=clamp(Math.sqrt(Math.max(s,0)));
-    if(smoke>.01){ctx.globalAlpha=.44*smoke;dot(x,y,9+13*smoke,gold)}
-    if(c>1e-7){ctx.globalAlpha=.84*Math.sqrt(clamp(c/.0004));dot(x,y,18,ink)}
-    if(r>1e-7){ctx.globalAlpha=.91*Math.sqrt(clamp(r/.00005));line([[x,y],[x-2,y+11]],blue,4)}
+    const smoke=smokeMax>0?Math.sqrt(clamp(s/smokeMax)):0;
+    if(smoke>0){ctx.globalAlpha=.44*smoke;dot(x,y,9+13*smoke,gold)}
+    if(c>0){ctx.globalAlpha=.84*Math.sqrt(clamp(c/(cloudMax||1)));dot(x,y,18,ink)}
+    if(r>0){ctx.globalAlpha=.91*Math.sqrt(clamp(r/(rainMax||1)));line([[x,y],[x-2,y+11]],blue,4)}
   }
   ctx.globalAlpha=1;
   text(40,49,'1 km cube  ·  wind 1.5 m/s',ink,22);
-  text(725,135,'Smoke',gold,24);
-  text(725,181,'Cloud',ink,24);
-  text(725,227,'Rain',blue,24);
-  text(725,359,'Mean smoke height',muted,20);
-  text(725,411,Math.round(height/mass*1000)+' m',teal,34);
+  text(725,124,'Smoke',gold,22);
+  hColorbar(725,132,180,smokeColor,[[0,'0'],[1,fmt(smokeMax)]],'');
+  text(725,186,'Cloud',ink,22);
+  hColorbar(725,194,180,cloudColor,[[0,'0'],[1,fmt(cloudMax)+' kg/kg']],'');
+  text(725,248,'Rain',blue,22);
+  hColorbar(725,256,180,rainColor,[[0,'0'],[1,fmt(rainMax)+' kg/kg']],'');
+  text(725,330,'Mean smoke height',muted,20);
+  text(725,382,Math.round((mass>0?height/mass:0)*1000)+' m',teal,34);
 }
 function burn(t){
-  const v=sample(data.burn,3*4096,t*12);
+  const frames=Math.max(0,data.burn.length/(3*4096)-1);
+  const v=sample(data.burn,3*4096,frames*t);
   const k=i=>3*(8*256+i);
-  let reserve=0;
-  for(let i=0;i<4096;i++)reserve+=v(3*i+2)*250000/4096;
-  const heat=Math.max(0,(data.burn[2]*250000-reserve)/1000);
-  text(50,64,'Mixture burned',gold,24);
-  text(528,64,'Gas pressure',teal,24);
+  let initial=0,reserve=0;
+  for(let i=0;i<4096;i++){initial+=data.burn[3*i+2]*250000/4096;reserve+=v(3*i+2)*250000/4096}
+  const heat=Math.max(0,(initial-reserve)/1000);
+  const peakP=Math.max(Math.abs(burnRange.low),Math.abs(burnRange.high),1e-9);
+  const burnColor=t=>[12+242*t,33+158*t*t,54+24*t];
+  const pressureColor=t=>{
+    if(t<.5){const q=Math.sqrt(clamp((.5-t)/.5));return [15+26*q,33+141*q,54+192*q]}
+    const q=Math.sqrt(clamp((t-.5)/.5));return [13+242*q,33+175*q*q,54+34*q*q];
+  };
+  text(50,56,'Mixture burned',gold,24);text(528,56,'Gas pressure',teal,24);
   heatmap(16,i=>{
-    const b=clamp(1-v(k(i)+2)/v(k(i)));
-    return [12+242*b,33+158*b*b,54+24*b];
-  },50,90,420);
+    const density=v(k(i)),unburned=v(k(i)+2);
+    return burnColor(1-(density>0?unburned/density:0));
+  },50,80,400);
   heatmap(16,i=>{
     const p=(v(k(i)+1)-1e5)/1e5;
-    const q=clamp(Math.sqrt(Math.abs(p)));
-    return p<0?[15+26*q,33+141*q,54+192*q]:[13+331*q,33+175*q*q,54+34*q*q];
-  },528,90,420);
-  text(50,545,'Heat released  '+heat.toFixed(2)+' kJ',gold,20);
-  text(528,545,'Orange above 100 kPa, blue below',muted,19);
+    return pressureColor(p<0?.5-.5*Math.sqrt(clamp(-p/peakP)):.5+.5*Math.sqrt(clamp(p/peakP)));
+  },528,80,400);
+  hColorbar(50,486,400,burnColor,[[0,'0'],[0.5,'0.5'],[1,'1']],'Burned fraction');
+  hColorbar(528,486,400,pressureColor,[[0,fmt(-peakP*100)+' kPa'],[0.5,'100 kPa'],[1,'+'+fmt(peakP*100)+' kPa']],'Pressure relative to 100 kPa');
+  text(50,540,'Heat released  '+heat.toFixed(2)+' kJ',gold,20);
+  text(528,540,'Mid-cube slice · diverging pressure scale',muted,18);
 }
 function rotors(t){
-  const a=sample(data.rotors,16,90*t),faces=[];
-  for(let x=-2;x<=2;x+=.25)line([[500+220*x,80],[500+220*x,480]],'#20334c');
-  for(let y=-1;y<=1;y+=.25)line([[60,280+200*y],[940,280+200*y]],'#20334c');
+  const frames=Math.max(0,data.rotors.length/16-1);
+  const a=sample(data.rotors,16,frames*t),faces=[];
+  const speed=b=>a(8*b+3).toFixed(2)+' rad/s';
+  for(let x=-2;x<=2;x+=.25)line([[500+220*x,69],[500+220*x,491]],'#20334c');
+  for(let y=-1;y<=1;y+=.25)line([[60,280-176*y],[940,280-176*y]],'#20334c');
   for(let b=0;b<2;b++){
     const v=i=>a(8*b+i);
     // Normalize the interpolated quaternion before rotating the OBJ vertices.
-    const norm=Math.hypot(v(4),v(5),v(6),v(7));
+    let norm=Math.hypot(v(4),v(5),v(6),v(7));if(!(norm>0))norm=1;
     const [w,x,y,z]=[4,5,6,7].map(i=>v(i)/norm);
     function project(i){
       const [u,h,r]=data.cross.subarray(i,i+3);
@@ -315,221 +464,268 @@ function rotors(t){
   }
   text(50,49,'Two solid crosses',ink,24);
   text(950,49,'2.1 kg each',muted,21,'right');
-  const speed=b=>data.rotors[16*Math.round(90*t)+8*b+3].toFixed(2)+' rad/s';
   text(50,535,speed(0),teal,24);
   text(500,535,'Spin about the vertical axis',muted,20,'center');
   text(950,535,speed(1),gold,24,'right');
 }
 function reaction(t){
-  const a=sample(data.reaction,24*24*3,24*t);
-  text(50,64,'Gas temperature',gold,24);
-  text(528,64,'Reaction products',teal,24);
+  const frames=Math.max(0,data.reaction.length/(24*24*3)-1);
+  const a=sample(data.reaction,24*24*3,frames*t);
+  const tempColor=t=>{const h=Math.sqrt(clamp(t));return [12+243*h,33+180*h*h,54+40*h]};
+  const productColor=t=>{const h=Math.sqrt(clamp(t));return [12+84*h,33+220*h,54+164*h]};
+  const tempSpan=Math.max(reactionTemp[1]-reactionTemp[0],1e-9),productSpan=Math.max(reactionProductMax,1e-9);
+  text(50,56,'Gas temperature',gold,24);text(528,56,'Reaction products',teal,24);
   let peak=0,products=0;
   heatmap(24,i=>{
-    const temp=a(3*i+2);
-    peak=Math.max(peak,temp);
-    const h=clamp(Math.sqrt(Math.max(0,temp-290)/880));
-    return [12+390*h,33+180*h*h,54+40*h];
-  },50,90,420);
+    const temp=a(3*i+2);peak=Math.max(peak,temp);
+    return tempColor((temp-reactionTemp[0])/tempSpan);
+  },50,80,400);
   heatmap(24,i=>{
-    const f=a(3*i+1)/a(3*i);
-    products=Math.max(products,f);
-    const h=clamp(Math.sqrt(f/.3));
-    return [12+84*h,33+220*h,54+164*h];
-  },528,90,420);
-  text(50,545,'Peak on slice   '+Math.round(peak)+' K',gold,20);
-  text(528,545,'Peak mass fraction   '+(100*products).toFixed(2)+'%',teal,20);
+    const f=a(3*i+1)/(a(3*i)||1);products=Math.max(products,f);
+    return productColor(f/productSpan);
+  },528,80,400);
+  hColorbar(50,486,400,tempColor,[[0,fmt(reactionTemp[0])+' K'],[0.5,fmt((reactionTemp[0]+reactionTemp[1])/2)+' K'],[1,fmt(reactionTemp[1])+' K']],'Temperature');
+  hColorbar(528,486,400,productColor,[[0,'0'],[0.5,fmt(reactionProductMax*50,3)+' %'],[1,fmt(reactionProductMax*100,3)+' %']],'Products (% of mass)');
+  text(50,540,'Peak on slice   '+Math.round(peak)+' K',gold,20);
+  text(528,540,'Peak mass fraction   '+(100*products).toFixed(2)+'%',teal,20);
 }
-const models=[
-  ['Splash','Water drop and pool','0.80 s · 3D',splash,'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. This run leaves air drag and surface tension off.',t=>(.8*t).toFixed(3)+' s'],
-  ['Impact','Colliding spheres','2 s · 3D',collide,'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>(2*t).toFixed(3)+' s'],
-  ['Cloud','Warm air rising','240 s · 2D',weather,'Both panels show the same air. A warm plume carries smoke up, cools and forms cloud. Some water turns into rain and falls. Colours are scaled separately to reveal small amounts.',t=>(240*t).toFixed(1)+' s'],
-  ['Pressure','Expanding gas','0.60 ms · 3D',blast,'Gas starts at eight times ambient pressure in a sphere. The colour scale compresses the pressure range so you can see the outgoing shock and the low pressure behind it.',t=>(.6*t).toFixed(3)+' ms'],
-  ['Wave','Light in a vacuum','2.40 ns · 1D',wave,'One electromagnetic pulse travels across a metre. The electric and magnetic samples are half a cell and half a step apart. Each plot uses its own vertical scale.',t=>(2.401661485*t).toFixed(3)+' ns'],
-  ['Voltage','Charged plates','Static · 3D',plates,'Move the probe across a one-centimetre gap. Voltage falls steadily, so the field between the plates is uniform. Arrows show the direction a positive charge would accelerate.',t=>(10*Math.round(t*16)/16).toFixed(3)+' mm'],
-  ['Mesh','Imported prism','OBJ · 3D',mesh,'Turn the imported solid to inspect its triangular faces. The same shape works as a flow obstacle and a transparent optical element.',t=>Math.round(360*t)+'°'],
-  ['Glass','A ray through a prism','Ray path · 3D',optics,'The ray bends at entry, reflects completely inside the glass and bends again at exit. The drawing reveals the path segment by segment. It does not represent travel time.',t=>Math.round(100*t)+'%']
-];
-if(data.prisms){
-  models.push(
-    ['Prisms','Two moving prisms','2 s · 3D',prisms,'The flat faces of two identical imported objects meet. They exchange velocities and move apart. Their orientation stays fixed. The signs show the two directions along the track.',t=>(2*t).toFixed(3)+' s'],
-    ['Wind','Wind and a rising plume','120 s · 3D',cloud3d,'Each coloured mark represents a grid cell. Wind carries smoke sideways while buoyancy lifts it. White marks show condensed cloud water and blue marks show rain. The colour scales differ.',t=>(120*t).toFixed(1)+' s'],
-    ['Burning','Heat from burning gas','0.60 ms · 3D',burn,'Both maps show a slice near the centre of the sealed box. Hot gas consumes a finite supply of premixed reactant. The left map shows the local fraction consumed. Heat released is integrated over the whole box.',t=>(.6*t).toFixed(3)+' ms']
-  );
-}
-if(data.rotors){
-  models.length=0;
-  models.push(
-    ['Collision','Rotating crosses','1.5 s · 3D',rotors,'The two crosses have open corners. Contact on one arm changes the spin and the direction of travel. The signs below show which way each object turns around the vertical axis.',t=>(1.5*t).toFixed(3)+' s'],
-    ['Warm rain','Clouds over warm ground','240 s · 2D',t=>weather(t,data.cloud,60),'The ground adds heat and water vapour. Wind carries the rising air to the right. White shows cloud droplets and blue shows falling rain, which collects more droplets on the way down. Air leaving one side returns on the other.',t=>(240*t).toFixed(1)+' s'],
-    ['Combustion','Reacting gas','0.6 ms · 3D',reaction,'A slice near the middle of a sealed cube. Fuel reacts faster in hot gas, using up oxidizer and leaving products behind. Bright colours reveal the hottest gas and the highest proportion of products on separate scales.',t=>(.6*t).toFixed(3)+' ms']
-  );
-}
-// Field views use the nearest saved frame, including the last short interval.
-if(data.layers){
-  const warm=u=>[18+236*Math.sqrt(u),43+135*u*u,135-75*u];
-  const cool=u=>[12+120*u,31+200*u,56+190*u];
-  function pair(name,n,frames,left,right){
-    return t=>{
-      const a=sample(data[name],n*n*2,Math.round(t*frames));
-      [left,right].forEach(([label,unit,scale,low,high,decimals,palette,mean],side)=>{
-        const x=50+478*side;
-        let value=mean?0:-Infinity;
-        text(x,58,label,ink,25);
-        heatmap(n,i=>{
-          const v=a(2*i+side)*scale;
-          value=mean?value+v/(n*n):Math.max(value,v);
-          return palette(clamp((v-low)/(high-low)));
-        },x,81,420);
-        text(x,542,(mean?'Mean   ':'Peak   ')+value.toFixed(decimals)+' '+unit,teal,22);
-        text(x+420,542,low+' – '+high,muted,18,'right');
-      });
-    };
+function pair(name,n,frames,left,right,shared,clockFn){
+  frames=Math.max(1,data[name].length/(2*n*n)-1);
+  const leftRange=packedRange(name,2,0),rightRange=packedRange(name,2,1);
+  let sharedRange=null;
+  if(shared){
+    const lo=Math.min(leftRange[0],rightRange[0]),hi=Math.max(leftRange[1],rightRange[1]);
+    sharedRange=[lo,hi];
   }
-  function slits(name,n,frames,unit){
-    return t=>{
-      const a=sample(data[name],n*n*2,Math.round(t*frames));
-      let peak=0;
+  const specs=[
+    {spec:left,range:sharedRange||leftRange,side:0},
+    {spec:right,range:sharedRange||rightRange,side:1},
+  ];
+  return t=>{
+    const a=sample(data[name],n*n*2,frames*t);
+    for(const {spec,range,side} of specs){
+      const [label,unit,scale,palette,decimals,mean]=spec;
+      const x=50+478*side,low=range[0],high=range[1],span=high-low;
+      let value=mean?0:-Infinity;
+      text(x,52,label,ink,25);
       heatmap(n,i=>{
-        if(!a(2*i))return [198,208,220];
-        const v=a(2*i+1);
-        peak=Math.max(peak,Math.abs(v));
-        const h=Math.sqrt(clamp(Math.abs(v)));
-        return v>0?[10+400*h,23+208*h,42+46*h]:[10+65*h,23+270*h,42+420*h];
-      },30,24,520);
-      text(605,98,'Largest amplitude',muted,23);
-      text(605,153,peak.toFixed(4)+' '+unit,ink,38);
-      for(const [i,label,color] of [[0,'Positive',gold],[1,'Negative',blue],[2,'Screen',ink]]){
-        dot(618,246+i*52,10,color);text(646,254+i*52,label,ink,22);
-      }
-      text(605,450,'Brightness highlights',muted,21);
-      text(605,482,'even faint waves.',muted,21);
-    };
-  }
-  const clock=(frames,end,unit)=>t=>(Math.round(t*frames)*end/frames).toFixed(3)+' '+unit;
-  models.length=0;
-  models.push(
-    ['Heat exchange','Heat flow between layers','1 s · 2D',
-      pair('layers',24,20,['Hot layer','K',1,285,325,2,warm,true],['Cold layer','K',1,285,325,2,warm,true]),
-      'Heat flows from left to right. Warming the cold layer by one degree takes twice as much energy as warming the hot layer. Watch the hot layer lose two degrees for each degree the cold layer gains. Both maps share one temperature scale.',clock(20,1,'s')],
-    ['Electricity','Current heats a solid','1 cm cube · slice',
-      pair('electrothermal',12,12,['Temperature','K',1,300,320,2,warm],['Electrical heating','MW/m³',1e-6,9.7,10.1,3,cool]),
-      'Current flows from left to right. The initial hot spot spreads out while the current adds heat throughout the block. Warmer material resists the current more. The right map magnifies small differences in heating power per unit volume. The numbers describe the slice shown here.',clock(12,1,'s')],
-    ['Snow','From cloud ice to snow','1 km · vertical slice',
-      pair('snow',32,96,['Cloud ice','mg/kg',1e6,0,350,1,cool],['Falling snow','mg/kg',1e6,0,85,1,cool]),
-      'Cold, damp air forms ice crystals. Some of the ice becomes snow that falls through the moving air. Bright areas hold more ice or snow per kilogram of dry air. The two maps use different scales.',clock(96,480,'s')],
-    ['Sound','Sound through two openings','1 m cube · slice',slits('sound',32,11,'Pa'),
-      'A pulse of pressure expands from the left. Part reflects off a rigid wall. The rest passes through two openings and spreads out. Orange shows compressed air and blue shows lower pressure. The outer walls reflect sound too.',clock(11,44*.5/32/343*1000,'ms')],
-    ['Light','Light through two openings','3 µm · 2D',slits('diffraction',120,38,'V/m'),
-      'The electric field changes direction as the wave travels. The screen blocks most of the pulse. Waves from the two openings overlap, reinforcing or cancelling each other. The colours show the direction of the field. A femtosecond is a millionth of a billionth of a second.',clock(38,152*.5*3e-6/120/299792458*1e15,'fs')]
-  );
+        const v=a(2*i+side)*scale;
+        value=mean?value+v/(n*n):Math.max(value,v);
+        return palette(clamp(span>0?(v-low*scale)/(span*scale):0.5));
+      },x,66,400);
+      hColorbar(x,472,400,t=>palette(clamp(t)),[[0,fmt(low*scale,4)+' '+unit],[0.5,fmt((low+span/2)*scale,4)],[1,fmt(high*scale,4)+' '+unit]],'');
+      text(x,530,(mean?'Mean   ':'Peak   ')+value.toFixed(decimals)+' '+unit,teal,22);
+    }
+  };
 }
-if(data.truss){
-  const span=63*8;
-  function frame(t){
-    const end=data.truss.length/span-1;
-    if(t>=1)return end;
-    let k=0;
-    while(k<end && data.truss[span*(k+1)]<=t*.6+1e-8)k++;
+function slits(name,n,frames,unit,clockFn){
+  frames=Math.max(1,data[name].length/(2*n*n)-1);
+  return t=>{
+    const position=frames*t;
+    const a=sample(data[name],n*n*2,position);
+    const mask=sampleNearest(data[name],n*n*2,position);
+    let peak=0;
+    for(let i=0;i<n*n;i++)if(mask(2*i))peak=Math.max(peak,Math.abs(a(2*i+1)));
+    const positive=h=>[10+245*h,23+167*h,42+38*h];
+    const negative=h=>[10+50*h,23+122*h,42+213*h];
+    const diverging=t=>{
+      if(t<.5)return negative(Math.sqrt(clamp((.5-t)/.5)));
+      return positive(Math.sqrt(clamp((t-.5)/.5)));
+    };
+    heatmap(n,i=>{
+      if(!mask(2*i))return [198,208,220];
+      const v=a(2*i+1),h=peak>0?Math.sqrt(clamp(Math.abs(v)/peak)):0;
+      return v>=0?positive(h):negative(h);
+    },30,70,480);
+    vColorbar(524,100,10,360,diverging,[[0,'-'+fmt(peak)+' '+unit],[0.5,'0'],[1,'+'+fmt(peak)+' '+unit]],'Field');
+    text(612,100,'Largest on this frame',muted,21);
+    text(612,144,fmt(peak)+' '+unit,ink,34);
+    for(const [i,label,color] of [[0,'Positive',gold],[1,'Negative',blue]]){
+      dot(624,238+i*44,9,color);text(648,246+i*44,label,ink,21);
+    }
+    text(612,380,'Square-root brightness;',muted,18);
+    text(612,410,'normalised to this slice peak.',muted,18);
+    text(612,470,'Screen cells are grey.',muted,18);
+  };
+}
+const TRUSS_SPAN=63*8;
+let trussStressMax=null;
+function trussFrame(t){
+  const times=TIMES.truss;
+  if(Array.isArray(times)&&times.length>1){
+    if(t>=1)return times.length-1;
+    const target=t*times[times.length-1];let k=0;
+    while(k+1<times.length&&times[k+1]<=target+1e-9)k++;
     return k;
   }
-  function truss(t){
-    const k=frame(t),a=sample(data.truss,span,k);
-    const pt=(x,z)=>[60+22*x,277-22*z];
-    const time=a(0);
-    const load=800*Math.sin(Math.PI*clamp((time-.2)/.15))**2;
-    let lost=0,stress=0;
-    for(let j=-4;j<=4;j+=2){
-      line([pt(0,j),pt(40,j)],'#293e55');
-      text(48,pt(0,j)[1]+6,j+' m',muted,14,'right');
-    }
-    for(const x of [60,940]){
-      line([[x,277],[x-14,298],[x+14,298]],muted,1,true);
-      line([[x-23,301],[x+23,301]],muted,3);
-    }
-    for(let i=0;i<span;i+=8){
-      const p=pt(a(i+1),a(i+2)),q=pt(a(i+3),a(i+4)),stressMPa=a(i+5)*1e-6;
-      const failed=a(i+7)>0;
-      if(!failed)stress=Math.max(stress,Math.abs(stressMPa));
-      if(failed){
-        lost++;
-        ctx.setLineDash([4,8]);line([p,q],'#fb7686',2);ctx.setLineDash([]);
-      }else{
-        const color=stressMPa<0?blue:gold;
-        line([p,q],color,2+5*clamp(Math.abs(stressMPa)/250));
-        if(a(i+6)>.001)dot((p[0]+q[0])/2,(p[1]+q[1])/2,5,'#fb7686');
-      }
-      for(const r of [p,q])dot(...r,3.4,ink);
-    }
-    text(59,52,'Vertical load',muted,19);text(59,96,load.toFixed(0)+' kN',ink,35);
-    text(410,52,'Peak axial stress',muted,19);text(410,96,stress.toFixed(1)+' MPa',ink,35);
-    text(780,52,'Broken bars',muted,19);text(780,96,lost+' / 63',lost?'#fb7686':teal,35);
-    if(load>1){
-      const y=pt(20,a(31*8+2))[1]-12;
-      line([[500,y-30-62*load/800],[500,y]],teal,4);
-      line([[491,y-14],[500,y],[509,y-14]],teal,4);
-    }
-    for(const [x,color,label] of [[60,gold,'Tension'],[260,blue,'Compression'],[510,'#fb7686','Damage'],[719,'#fb7686','Broken span']]){
-      if(x===719)ctx.setLineDash([5,5]);
-      if(x===510)dot(x+14,469,5,color);else line([[x,469],[x+30,469]],color,4);
-      ctx.setLineDash([]);text(x+41,475,label,ink,18);
-    }
-    text(60,529,'Thicker lines show higher stress. The dashed gaps carry no force.',muted,20);
-  }
-  function flood(t){
-    const a=sample(data.flood,5000*4,Math.round(30*t));
-    let vol=0,peak=0;
-    for(let i=0;i<5000;i++){
-      const b=a(4*i),h=a(4*i+1);
-      vol+=h*.01;
-      peak=Math.max(peak,Math.hypot(a(4*i+2),a(4*i+3)));
-      const v=clamp(h);
-      ctx.fillStyle=h<.001?'rgb('+(65+230*b)+','+(61+170*b)+','+(56+130*b)+')':
-        'rgb('+(32+82*v)+','+(79+161*v)+','+(142+84*v)+')';
-      ctx.fillRect(50+9*(i%100),68+9*(49-Math.floor(i/100)),9,9);
-    }
-    text(50,42,'Volume  '+vol.toFixed(3)+' m³',teal,23);
-    text(950,42,'Fastest flow  '+peak.toFixed(2)+' m/s',ink,22,'right');
-    text(50,550,'Dry ground',muted,19);text(500,550,'Shallow water',blue,19,'center');text(950,550,'1 m deep',teal,19,'right');
-  }
-  function gas(t){
-    const a=sample(data.viscous,1200,Math.round(t*12));
-    let peak=0;
-    for(let i=0;i<400;i++){
-      const pressure=a(3*i)/1000;
-      peak=Math.max(peak,pressure);
-      const d=clamp(Math.sqrt(Math.abs(pressure-100)/300));
-      ctx.fillStyle=pressure>=100?'rgb('+(25+230*d)+','+(44+147*d)+','+(70+35*d)+')':
-         'rgb(25,'+(44+140*d)+','+(70+185*d)+')';
-      const x=32+(i%20)*25,y=34+(19-Math.floor(i/20))*25;
-      ctx.fillRect(x,y,25,25);
-      const u=a(3*i+1),v=a(3*i+2),len=Math.hypot(u,v);
-      if(len>1){
-        const l=10*clamp(Math.sqrt(len/170))/len;
-        line([[x+12,y+12],[x+12+l*u,y+12-l*v]],ink,1.6);
-      }
-    }
-    text(587,116,'Peak slice pressure',muted,23);
-    text(587,170,peak.toFixed(1)+' kPa',ink,42);
-    text(587,260,'Above 100 kPa',gold,23);
-    text(587,304,'Below 100 kPa',blue,23);
-    text(587,413,'White strokes show',muted,20);
-    text(587,443,'motion in the slice.',muted,20);
-  }
-  models.length=0;
-  models.push(
-    ['Bridge','A bridge under a pulse load','40 m span',truss,
-     'A brief downward load reaches 800 kN at midspan. Watch the central bars stretch and the load shift as they break. The pin joints transfer axial forces. This example omits bending and buckling.',t=>data.truss[span*frame(t)].toFixed(4)+' s'],
-    ['Flood','A wave crosses a dry basin','10 × 5 m',flood,
-     'Water rushes around a raised island. Brighter shades show deeper water. The solver tracks the moving shoreline and keeps the total volume constant. Depths below 1 mm appear dry.',t=>(Math.round(30*t)*.03).toFixed(2)+' s'],
-    ['Gas','A pressure wave in a sealed box','1 m cube',gas,
-     'An initially compressed pocket expands. The slice passes just above the middle of the cube. Both the pressure colours and velocity strokes use a square-root scale for visibility.',t=>(Math.round(12*t)/30).toFixed(3)+' ms']
-  );
+  const end=data.truss.length/TRUSS_SPAN-1;
+  if(t>=1)return end;
+  let k=0;while(k<end&&data.truss[TRUSS_SPAN*(k+1)]<=t*.6+1e-8)k++;return k;
 }
-function draw(k,t){background();models[k][3](t)}
-// Interface
+function trussClock(t){
+  const k=trussFrame(t),list=TIMES.truss;
+  const time=Array.isArray(list)&&list.length?list[Math.min(k,list.length-1)]:data.truss[TRUSS_SPAN*k];
+  return time.toFixed(4)+' s';
+}
+function truss(t){
+  const span=TRUSS_SPAN,bars=span/8;
+  if(trussStressMax===null){
+    trussStressMax=0;
+    for(let k=0;k*span<data.truss.length;k++)for(let i=0;i<span;i+=8)trussStressMax=Math.max(trussStressMax,Math.abs(data.truss[k*span+i+5]));
+    if(!(trussStressMax>0))trussStressMax=1;
+  }
+  const k=trussFrame(t),a=sample(data.truss,span,k);
+  const pt=(x,z)=>[60+22*x,277-22*z];
+  const time=a(0);
+  const load=800*Math.sin(Math.PI*clamp((time-.2)/.15))**2;
+  let lost=0,stress=0;
+  for(let j=-4;j<=4;j+=2){
+    line([pt(0,j),pt(40,j)],'#293e55');
+    text(48,pt(0,j)[1]+6,j+' m',muted,14,'right');
+  }
+  for(const x of [60,940]){
+    line([[x,277],[x-14,298],[x+14,298]],muted,1,true);
+    line([[x-23,301],[x+23,301]],muted,3);
+  }
+  for(let i=0;i<span;i+=8){
+    const p=pt(a(i+1),a(i+2)),q=pt(a(i+3),a(i+4)),stressMPa=a(i+5)*1e-6;
+    const failed=a(i+7)>0;
+    if(!failed)stress=Math.max(stress,Math.abs(stressMPa));
+    if(failed){
+      lost++;
+      ctx.setLineDash([4,8]);line([p,q],'#fb7686',2);ctx.setLineDash([]);
+    }else{
+      const color=stressMPa<0?blue:gold;
+      line([p,q],color,2+6*clamp(Math.abs(stressMPa)/(trussStressMax*1e-6)));
+      if(a(i+6)>.001)dot((p[0]+q[0])/2,(p[1]+q[1])/2,5,'#fb7686');
+    }
+    for(const r of [p,q])dot(...r,3.4,ink);
+  }
+  text(59,52,'Vertical load',muted,19);text(59,96,load.toFixed(0)+' kN',ink,35);
+  text(410,52,'Peak axial stress',muted,19);text(410,96,stress.toFixed(1)+' MPa',ink,35);
+  text(780,52,'Broken bars',muted,19);text(780,96,lost+' / '+bars,lost?'#fb7686':teal,35);
+  if(load>1){
+    const y=pt(20,a(31*8+2))[1]-12;
+    line([[500,y-30-62*load/800],[500,y]],teal,4);
+    line([[491,y-14],[500,y],[509,y-14]],teal,4);
+  }
+  for(const [x,color,label] of [[60,gold,'Tension'],[260,blue,'Compression'],[510,'#fb7686','Damage'],[719,'#fb7686','Broken span']]){
+    if(x===719)ctx.setLineDash([5,5]);
+    if(x===510)dot(x+14,469,5,color);else line([[x,469],[x+30,469]],color,4);
+    ctx.setLineDash([]);text(x+41,475,label,ink,18);
+  }
+  text(60,529,'Thicker lines show |stress| (0–'+(trussStressMax*1e-6).toFixed(0)+' MPa). Dashed gaps carry no force.',muted,19);
+}
+function flood(t){
+  const frames=Math.max(0,data.flood.length/(5000*4)-1);
+  const a=sample(data.flood,5000*4,frames*t);
+  let vol=0,peak=0;
+  const waterColor=v=>[32+82*v,79+161*v,142+84*v];
+  for(let i=0;i<5000;i++){
+    const bed=a(4*i),h=a(4*i+1);
+    vol+=h*.01;
+    peak=Math.max(peak,Math.hypot(a(4*i+2),a(4*i+3)));
+    ctx.fillStyle=h<.001?'rgb('+(65+230*bed)+','+(61+170*bed)+','+(56+130*bed)+')':'rgb('+waterColor(clamp(h)).map(Math.round).join(',')+')';
+    ctx.fillRect(70+8*(i%100),70+8*(49-Math.floor(i/100)),8,8);
+  }
+  text(70,50,'Volume  '+vol.toFixed(3)+' m³',teal,23);
+  text(930,50,'Fastest flow  '+peak.toFixed(2)+' m/s',ink,22,'right');
+  hColorbar(70,478,400,waterColor,[[0,'0'],[0.5,'0.5'],[1,'1']],'Water depth (m)');
+  dot(528,486,7,'rgb(122,106,86)');text(544,492,'Dry ground (earth colours)',muted,17);
+  text(70,540,'Depths below 1 mm count as dry.',muted,18);
+}
+function gas(t){
+  const frames=Math.max(0,data.viscous.length/(3*400)-1);
+  const a=sample(data.viscous,3*400,frames*t);
+  let peak=0;
+  const lowColor=q=>[25,44+140*q,70+185*q];
+  const highColor=q=>[25+230*q,44+147*q,70+35*q];
+  const diverging=t=>{
+    if(t<.5)return lowColor(Math.sqrt(clamp((.5-t)/.5)));
+    return highColor(Math.sqrt(clamp((t-.5)/.5)));
+  };
+  for(let i=0;i<400;i++){
+    const pressure=a(3*i)/1000;peak=Math.max(peak,pressure);
+    const d=gasStats.pressure>0?Math.sqrt(clamp(Math.abs(pressure-100)/gasStats.pressure)):0;
+    ctx.fillStyle=pressure>=100?'rgb('+highColor(d).map(Math.round).join(',')+')':'rgb('+lowColor(d).map(Math.round).join(',')+')';
+    const x=40+(i%20)*20,y=56+(19-Math.floor(i/20))*20;
+    ctx.fillRect(x,y,20,20);
+    const u=a(3*i+1),v=a(3*i+2),len=Math.hypot(u,v);
+    if(len>1){
+      const l=10*clamp(Math.sqrt(len/Math.max(gasStats.speed,1)))/len;
+      line([[x+10,y+10],[x+10+l*u,y+10-l*v]],ink,1.6);
+    }
+  }
+  text(490,110,'Peak slice pressure',muted,22);
+  text(490,158,peak.toFixed(1)+' kPa',ink,38);
+  text(490,232,'Above 100 kPa',gold,22);
+  text(490,270,'Below 100 kPa',blue,22);
+  text(490,350,'White strokes show',muted,19);
+  text(490,380,'slice motion (√|v|).',muted,19);
+  hColorbar(40,476,400,diverging,[[0,fmt(100-gasStats.pressure,4)+' kPa'],[0.5,'100 kPa'],[1,fmt(100+gasStats.pressure,4)+' kPa']],'Pressure (kPa)');
+  text(40,540,'Square-root colour scale; slice just above mid-height.',muted,17);
+}
+
+// --- Scene registry: each scene appears only when its packed data exists ---
+const models=[];
+const warm=u=>[18+236*Math.sqrt(u),43+135*u*u,135-75*u];
+const cool=u=>[12+120*u,31+200*u,56+190*u];
+if(data.splash)models.push(['Splash','Water drop and pool',simDuration('splash','s','0.80 s')+' · 3D',splash,
+  'Each dot represents a small volume of water. Watch the falling blob push water upward and throw droplets clear of the pool. This run leaves air drag and surface tension off.',t=>simTime('splash',t,'s',0.8,3),0]);
+if(data.collide)models.push(['Impact','Colliding spheres',simDuration('collide','s','2 s')+' · 3D',collide,
+  'Two balls meet in midair, rebound and hit the floor. The lines follow their centres. Each bounce returns 80% of the normal impact speed.',t=>simTime('collide',t,'s',2,3),0]);
+if(data.weather)models.push(['Cloud','Warm air rising',simDuration('weather','s','240 s')+' · 2D',weather,
+  'Both panels show the same air. A warm plume carries smoke up, cools and forms cloud. Some water turns into rain and falls. Each panel is normalised to its own frame maximum and labelled with a colourbar; cloud and rain are in kg/kg.',t=>simTime('weather',t,'s',240,1),0]);
+if(data.blast)models.push(['Pressure','Expanding gas',simDuration('blast','ms','0.60 ms')+' · 3D',blast,
+  'Gas starts at eight times ambient pressure in a sphere. The logarithmic colour scales span the run\'s pressure range on each side of 100 kPa, so you can see the outgoing shock and the low pressure behind it.',t=>simTime('blast',t,'ms',0.6e-3,3),0]);
+if(data.wave)models.push(['Wave','Light in a vacuum',simDuration('wave','ns','2.40 ns')+' · 1D',wave,
+  'One electromagnetic pulse travels across a metre. The electric and magnetic samples are half a cell and half a step apart. Each trace uses its own vertical scale; the magnetic field is plotted in nanoteslas.',t=>simTime('wave',t,'ns',2.401661485e-9,3),0]);
+if(data.plates)models.push(['Voltage','Charged plates','Static · 3D',plates,
+  'Move the probe across a one-centimetre gap. Voltage falls steadily, so the field between the plates is uniform. Arrows show the direction a positive charge would accelerate.',t=>(10*clamp(t)).toFixed(3)+' mm',.5,'Probe position']);
+if(data.mesh)models.push(['Mesh','Imported prism','OBJ · 3D',mesh,
+  'Turn the imported solid to inspect its triangular faces. The same shape works as a flow obstacle and a transparent optical element.',t=>Math.round(360*t)+'°',1,'Rotation']);
+if(data.optics)models.push(['Glass','A ray through a prism','Ray path · 3D',optics,
+  'The ray bends at entry, reflects completely inside the glass and bends again at exit. The drawing reveals the path segment by segment. It does not represent travel time.',t=>Math.round(100*t)+'%',0,'Ray progress']);
+if(data.prisms&&data.mesh)models.push(['Prisms','Two moving prisms',simDuration('prisms','s','2 s')+' · 3D',prisms,
+  'The flat faces of two identical imported objects meet. They exchange velocities and move apart. Their orientation stays fixed. The signs show the two directions along the track.',t=>simTime('prisms',t,'s',2,3),0]);
+if(data.cloud3d)models.push(['Wind','Wind and a rising plume',simDuration('cloud3d','s','120 s')+' · 3D',cloud3d,
+  'Each coloured mark represents a grid cell. Wind carries smoke sideways while buoyancy lifts it. White marks show condensed cloud water and blue marks show rain. Each quantity has its own run-derived colourbar; cloud and rain are in kg/kg.',t=>simTime('cloud3d',t,'s',120,1),0]);
+if(data.burn)models.push(['Burning','Heat from burning gas',simDuration('burn','ms','0.60 ms')+' · 3D',burn,
+  'Both maps show a slice near the centre of the sealed box. Hot gas consumes a finite supply of premixed reactant. The left map shows the local fraction consumed; the diverging pressure scale is centred on ambient 100 kPa. Heat released is integrated over the whole box.',t=>simTime('burn',t,'ms',0.6e-3,3),0]);
+if(data.rotors)models.push(['Collision','Rotating crosses',simDuration('rotors','s','1.5 s')+' · 3D',rotors,
+  'The two crosses have open corners. Contact on one arm changes the spin and the direction of travel. The signs below show which way each object turns around the vertical axis.',t=>simTime('rotors',t,'s',1.5,3),0]);
+if(data.cloud)models.push(['Warm rain','Clouds over warm ground',simDuration('cloud','s','240 s')+' · 2D',t=>weather(t,data.cloud),
+  'The ground adds heat and water vapour. Wind carries the rising air to the right. White shows cloud droplets and blue shows falling rain, which collects more droplets on the way down. Air leaving one side returns on the other.',t=>simTime('cloud',t,'s',240,1),0]);
+if(data.reaction)models.push(['Combustion','Reacting gas',simDuration('reaction','ms','0.6 ms')+' · 3D',reaction,
+  'A slice near the middle of a sealed cube. Fuel reacts faster in hot gas, using up oxidizer and leaving products behind. Temperature and product mass fraction are drawn with run-wide scales and labelled colourbars.',t=>simTime('reaction',t,'ms',0.6e-3,3),0]);
+if(data.layers)models.push(['Heat exchange','Heat flow between layers',simDuration('layers','s','1 s')+' · 2D',
+  pair('layers',24,20,['Hot layer','K',1,warm,2,true],['Cold layer','K',1,warm,2,true],true,t=>simTime('layers',t,'s',1,3)),
+  'Heat flows from left to right. Warming the cold layer by one degree takes twice as much energy as warming the hot layer. Watch the hot layer lose two degrees for each degree the cold layer gains. Both maps share one run-derived temperature scale.',t=>simTime('layers',t,'s',1,3),0]);
+if(data.electrothermal)models.push(['Electricity','Current heats a solid','1 cm cube · slice',
+  pair('electrothermal',12,12,['Temperature','K',1,warm,2,false],['Electrical heating','MW/m³',1e-6,cool,3,false],false,t=>simTime('electrothermal',t,'s',1,3)),
+  'Current flows from left to right. The initial hot spot spreads out while the current adds heat throughout the block. Warmer material resists the current more. Both panels use run-derived ranges; the right map shows heating power per unit volume in MW/m³.',t=>simTime('electrothermal',t,'s',1,3),0]);
+if(data.snow)models.push(['Snow','From cloud ice to snow','1 km · vertical slice',
+  pair('snow',32,96,['Cloud ice','mg/kg',1e6,cool,1,false],['Falling snow','mg/kg',1e6,cool,1,false],false,t=>simTime('snow',t,'s',480,3)),
+  'Cold, damp air forms ice crystals. Some of the ice becomes snow that falls through the moving air. Bright areas hold more ice or snow per kilogram of dry air. The two maps use separate run-derived scales.',t=>simTime('snow',t,'s',480,3),0]);
+if(data.sound)models.push(['Sound','Sound through two openings','1 m cube · slice',
+  slits('sound',32,11,'Pa',t=>simTime('sound',t,'ms',2.0e-3,3)),
+  'A pulse of pressure expands from the left. Part reflects off a rigid wall. The rest passes through two openings and spreads out. Orange shows compressed air and blue shows lower pressure; the diverging colourbar is normalised to the slice peak. The outer walls reflect sound too.',t=>simTime('sound',t,'ms',2.0e-3,3),0]);
+if(data.diffraction)models.push(['Light','Light through two openings','3 µm · 2D',
+  slits('diffraction',120,38,'V/m',t=>simTime('diffraction',t,'fs',6.34e-15,3)),
+  'The electric field changes direction as the wave travels. The screen blocks most of the pulse. Waves from the two openings overlap, reinforcing or cancelling each other. Colours show field direction and are normalised to the slice peak on the labelled colourbar. A femtosecond is a millionth of a billionth of a second.',t=>simTime('diffraction',t,'fs',6.34e-15,3),0]);
+if(data.truss)models.push(['Bridge','A bridge under a pulse load','40 m span',truss,
+  'A brief downward load reaches 800 kN at midspan. Watch the central bars stretch and the load shift as they break. The pin joints transfer axial forces. This example omits bending and buckling.',trussClock,0]);
+if(data.flood)models.push(['Flood','A wave crosses a dry basin','10 × 5 m',flood,
+  'Water rushes around a raised island. Brighter shades show deeper water, with a labelled depth colourbar. The solver tracks the moving shoreline and keeps the total volume constant. Depths below 1 mm appear dry.',t=>simTime('flood',t,'s',0.9,2),0]);
+if(data.viscous)models.push(['Gas','A pressure wave in a sealed box','1 m cube',gas,
+  'An initially compressed pocket expands. The slice passes just above the middle of the cube. Pressure uses a run-derived square-root diverging colourbar around 100 kPa; velocity strokes use a square-root scale.',t=>simTime('gas',t,'ms',0.4e-3,3),0]);
+
+// --- Interface ---
 let active=0,position=0,playing=false,previous=0,pending=0;
 const nav=el('nav'),seek=el('seek'),play=el('play');
+el('count').textContent=models.length+' experiments';
+document.title='Physis · '+models.length+' experiments';
+function draw(k,t){background();models[k][3](t)}
 function render(){
   draw(active,position);
   seek.value=position*1000;
@@ -537,11 +733,11 @@ function render(){
   play.textContent=playing?'Pause':position>=1?'Replay':'Play';
 }
 function select(k){
-  active=k;position=k===5 ? .5 : k===7 ? 1 : 0;playing=false;
+  active=k;position=models[k][6]||0;playing=false;
   [...nav.children].forEach((button,i)=>button.setAttribute('aria-pressed',i===k));
   el('name').textContent=models[k][1];el('value').textContent=models[k][2];
   el('about').textContent=models[k][4];el('view').setAttribute('aria-label',models[k][1]);
-  seek.setAttribute('aria-label',k===5?'Probe position':k===6?'Rotation':'Playback');
+  seek.setAttribute('aria-label',models[k][7]||'Playback');
   render();
 }
 for(const [k,m] of models.entries()){
@@ -561,6 +757,6 @@ play.onclick=()=>{
   playing=!playing;previous=performance.now();render();
   if(playing)pending=requestAnimationFrame(tick);
 };
-select(0);
+if(models.length)select(0);else text(60,90,'No scene data in this gallery.',ink,24);
 </script>
 </body></html>

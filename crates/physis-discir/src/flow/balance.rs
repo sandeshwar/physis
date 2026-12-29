@@ -6,12 +6,16 @@
 //! term of a step changes that sum by a bookkeeping impulse, and the residual
 //!
 //! ```text
-//! residual = (P_final - P_initial) - Σ impulses
+//! residual = (P_final - P_initial) - Σ impulses - (inflow - outflow)
 //! ```
 //!
-//! therefore isolates the truncation error of the scheme. A closed or periodic
-//! boundary carries no net convective momentum flux, so `in - out = 0`; the
-//! individual in/out magnitudes are still reported.
+//! therefore isolates the truncation error of the scheme. The `pressure`
+//! impulse includes the boundary pressure force the projection applies at an
+//! outlet, and `inflow`/`outflow` are the signed momentum fluxes entering and
+//! leaving through non-periodic boundary faces (with cross-velocity transport
+//! and reversed flow handled with the same sign convention). In a closed or
+//! periodic domain the net boundary momentum is zero; for open domains it is
+//! an explicit term of the budget instead of being omitted.
 //!
 //! [`ConservationReport`]: crate::conservation::ConservationReport
 
@@ -72,6 +76,8 @@ impl MomentumReport {
     pub fn residual_relative(&self) -> f64 {
         let scale = magnitude(self.initial)
             .max(magnitude(self.final_momentum))
+            .max(magnitude(self.inflow))
+            .max(magnitude(self.outflow))
             .max(magnitude(self.pressure))
             .max(magnitude(self.advective))
             .max(magnitude(self.viscous))
@@ -173,6 +179,10 @@ impl MomentumBalance {
         add(&mut total, &self.impulse.body);
         add(&mut total, &self.impulse.buoyancy);
         add(&mut total, &self.impulse.drag);
+        add(&mut total, &self.inflow);
+        for k in 0..2 {
+            total[k] -= self.outflow[k];
+        }
         let mut residual = [0.0; 2];
         for k in 0..2 {
             residual[k] = accumulated[k] - total[k];

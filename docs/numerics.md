@@ -32,7 +32,7 @@ only to the named check, regime and quantity, never to a whole domain.
 
 ## DAE integration (semi-explicit index-1)
 
-Module: [`crates/physis-equations/src/dae.rs`](../crates/physis-equations/src/dae.rs)  
+Module: [`crates/physis-equations/src/dae.rs`](../crates/physis-equations/src/dae.rs)
 API: `solve_semi_explicit(f, g, y0, z0, t0, dt, steps) -> DaeSolution`.
 
 Formulation: `y' = f(t, y, z)`, `0 = g(t, y, z)` with differential `y` and
@@ -58,7 +58,7 @@ independent of `z` is a singular Jacobian. Bounded E2 (EQ-06).
 
 ## Tensor elasticity (2D periodic linear)
 
-Module: [`crates/physis-equations/src/tensor.rs`](../crates/physis-equations/src/tensor.rs)  
+Module: [`crates/physis-equations/src/tensor.rs`](../crates/physis-equations/src/tensor.rs)
 API: `Elasticity2d` with `strain`, `stress`, `acceleration`, `step`,
 `stable_dt`, `total_momentum`.
 
@@ -84,7 +84,7 @@ strictly decreasing under refinement. Bounded E2 (EQ-07).
 
 Modules: [`compile.rs`](../crates/physis-equations/src/compile.rs),
 [`lib.rs`](../crates/physis-equations/src/lib.rs)
-(`TensorClassification`), [`runtime.rs`](../crates/physis-equations/src/runtime.rs)  
+(`TensorClassification`), [`runtime.rs`](../crates/physis-equations/src/runtime.rs)
 API: `Program::algebraic_eliminated()`, `Program::dae_pointwise()`,
 `Program::tensor_classification()`;
 tests: [`classification.rs`](../crates/physis-equations/tests/classification.rs)
@@ -203,7 +203,7 @@ executed from `.phys` today. Anisotropic dispatch (depth round 3) is documented 
 
 ## Weak-form finite elements (P1 Poisson)
 
-Module: [`crates/physis-equations/src/fem.rs`](../crates/physis-equations/src/fem.rs)  
+Module: [`crates/physis-equations/src/fem.rs`](../crates/physis-equations/src/fem.rs)
 API: `TetMesh`, `unit_cube_tet_mesh(n)`, `solve_poisson`, `l2_error`.
 
 Formulation: weak form of `-div(k grad u) = f`, P1 tetrahedra. Gradients
@@ -227,7 +227,7 @@ constant-boundary preservation, zero solution, and mesh rejection are
 asserted. Bounded E2 (EQ-08).
 ## Vector elasticity FEM (P1, library)
 
-Module: [`crates/physis-equations/src/fem_elastic.rs`](../crates/physis-equations/src/fem_elastic.rs)  
+Module: [`crates/physis-equations/src/fem_elastic.rs`](../crates/physis-equations/src/fem_elastic.rs)
 API: `ElasticityParams { lambda, mu }` (validated), `solve_elasticity`,
 `strain_energy`, `l2_error`; tests are the in-module tests in that file.
 
@@ -261,7 +261,7 @@ for the eligibility bounds and restrictions.
 
 ## Quadratic finite elements (P2 Poisson, library)
 
-Module: [`fem_p2.rs`](../crates/physis-equations/src/fem_p2.rs)  
+Module: [`fem_p2.rs`](../crates/physis-equations/src/fem_p2.rs)
 API: `P2Mesh`, `lift_to_p2(mesh)`, `solve_poisson_p2(mesh, k, f, dirichlet)`,
 `l2_error_p2(mesh, nodal, exact)`; tests are the in-module tests in that file.
 
@@ -298,7 +298,7 @@ Bounded E2 (EQ-25).
 
 ## Vector elasticity FEM (P2, library; depth round 3)
 
-Module: [`crates/physis-equations/src/fem_elastic_p2.rs`](../crates/physis-equations/src/fem_elastic_p2.rs)  
+Module: [`crates/physis-equations/src/fem_elastic_p2.rs`](../crates/physis-equations/src/fem_elastic_p2.rs)
 API: `solve_elasticity_p2`, `strain_energy_p2`, `l2_error_p2` (on the `fem_p2::P2Mesh` lift of a P1 `TetMesh`).
 
 Formulation: static isotropic linear elasticity `-div(sigma(u)) = f` with piecewise-quadratic (10-node) tetrahedra — the quadratic counterpart of P1 `fem_elastic` (EQ-24), built on the scalar P2 machinery: vertex shapes `Ni = Li(2Li-1)`, edge shapes `Nij = 4LiLj`, four-point degree-2 quadrature (exact for the constant-coefficient stiffness integrand), `Ke = sum_q V w_q B_q^T C B_q` (30x30 per element, Voigt `C` matching `fem_elastic`), Dirichlet by elimination per component on all P2 nodes (vertices + edge midpoints), Jacobi-PCG to `1e-12`. At least one Dirichlet node is required (pure-Neumann is singular, rigid-body null modes) and Lame parameters are validated as in P1.
@@ -307,7 +307,7 @@ Evidence: manufactured-solution L2 errors **0.0954 / 0.0275 / 0.0120 at n=2/3/4*
 
 ## Eigenproblems and optimisation
 
-Modules: [`eigen.rs`](../crates/physis-equations/src/eigen.rs), [`optimize.rs`](../crates/physis-equations/src/optimize.rs)  
+Modules: [`eigen.rs`](../crates/physis-equations/src/eigen.rs), [`optimize.rs`](../crates/physis-equations/src/optimize.rs)
 API: `symmetric_eigen`, `laplacian1d_modes`, `residual`, `reconstruct`;
 `numerical_gradient`, `bfgs`, `OptResult`.
 
@@ -332,7 +332,7 @@ within `1e-7`; BFGS reaches the quadratic minimiser (`|x-x*| < 1e-6`,
 
 ## Stochastic integrators (Euler-Maruyama / Milstein)
 
-Module: [`crates/physis-equations/src/stochastic.rs`](../crates/physis-equations/src/stochastic.rs)  
+Module: [`crates/physis-equations/src/stochastic.rs`](../crates/physis-equations/src/stochastic.rs)
 API: `euler_maruyama_step`, `milstein_step`, `simulate_euler_maruyama`,
 `simulate_milstein`, `simulate_stochastic`.
 
@@ -358,7 +358,7 @@ functional/statistical checks, not an order study: E1 (EQ-10).
 
 ## Advanced time integration (BDF2 / velocity Verlet / RK45)
 
-Module: [`crates/physis-discir/src/integrators.rs`](../crates/physis-discir/src/integrators.rs)  
+Module: [`crates/physis-discir/src/integrators.rs`](../crates/physis-discir/src/integrators.rs)
 API: `bdf2_integrate`, `velocity_verlet_integrate`, `rk45_integrate`.
 
 Formulation: fixed-step BDF2 (one implicit-Euler starter; Newton with
@@ -380,58 +380,59 @@ below explicit Euler; RK45 decay error `< 1e-7` and oscillator error
 
 ## Implicit Newton-Krylov time integration (matrix-free BDF1/BDF2)
 
-Module: [`implicit.rs`](../crates/physis-discir/src/implicit.rs)  
-API: `bdf1_integrate` / `bdf2_integrate` (Jacobian-free Newton-Krylov   
-over plain `Vec<f64>` states), `ImplicitConfig` tolerances/budgets,   
-`gmres_matvec` restarted GMRES over a matvec closure; errors           
+Module: [`implicit.rs`](../crates/physis-discir/src/implicit.rs)
+API: `bdf1_integrate` / `bdf2_integrate` (Jacobian-free Newton-Krylov
+over plain `Vec<f64>` states), `ImplicitConfig` tolerances/budgets,
+`gmres_matvec` restarted GMRES over a matvec closure; errors
 `ImplicitError::{NonConverged, DimensionMismatch, InvalidInput}`.
 
-Formulation: each implicit step solves the BDF residual equation       
-(BDF1: `(y - y_curr)/dt - rhs(t_new, y) = 0`; BDF2:                    
-`(3y - 4y_curr + y_prev)/(2 dt) - rhs(t_new, y) = 0`) by Newton         
-iteration. The correction equation `(alpha I - J_rhs) delta = -R(y)`   
-(`alpha = 1/dt` for BDF1, `3/(2 dt)` for BDF2) is solved inexactly by   
-restarted GMRES (modified Gram-Schmidt Arnoldi with one               
-reorthogonalisation pass, Givens rotations, Eisenstat-Walker forcing)  
-using only matrix-free forward-difference Jacobian-vector products     
-`J_R v = alpha v - (rhs(t_new, y + s v) - rhs(t_new, y))/s` with        
-`s = fd_step * (1 + ||y||) / ||v||` (`fd_step = 1e-7` default); no      
-Jacobian matrix is ever formed. A backtracking line search (up to 40   
-halvings) rejects corrections that fail to reduce the residual or     
-produce non-finite values. Convergence is declared on the scaled max   
-residual `max_i |R_i| / (1 + |y_i|)`; every failure reports Newton,     
+Formulation: each implicit step solves the BDF residual equation
+(BDF1: `(y - y_curr)/dt - rhs(t_new, y) = 0`; BDF2:
+`(3y - 4y_curr + y_prev)/(2 dt) - rhs(t_new, y) = 0`) by Newton
+iteration. The correction equation `(alpha I - J_rhs) delta = -R(y)`
+(`alpha = 1/dt` for BDF1, `3/(2 dt)` for BDF2) is solved inexactly by
+restarted GMRES (modified Gram-Schmidt Arnoldi with one
+reorthogonalisation pass, Givens rotations, Eisenstat-Walker forcing)
+using only matrix-free forward-difference Jacobian-vector products
+`J_R v = alpha v - (rhs(t_new, y + s v) - rhs(t_new, y))/s` with
+`s = fd_step * (1 + ||y||) / ||v||` (`fd_step = 1e-7` default); no
+Jacobian matrix is ever formed. A backtracking line search (up to 40
+halvings) rejects corrections that fail to reduce the residual or
+produce non-finite values. Convergence is declared on the scaled max
+residual `max_i |R_i| / (1 + |y_i|)`; every failure reports Newton,
 Krylov and right-hand-side counts via `ImplicitError::NonConverged`.
 
-Evidence (measured): on a linear BDF2 step the Newton-Krylov result     
-matches a direct dense solve to `1.865e-14` (3 Newton iterations, 4     
-Krylov iterations, 14 rhs evaluations); on a 50-step reaction-diffusion 
-problem the final state matches the dense-Jacobian `integrators` BDF2  
-reference to `9.592e-14` (max 7 Newton iterations per step, 583 total   
-Krylov iterations, 1239 rhs evaluations); the stiff manufactured       
-solution `cos(2)` case gives error `6.292e-5` at `dt = 0.1` (asserted   
-`< 1e-3`); a blow-up ODE fails honestly with `NonConverged` naming the  
+Evidence (measured): on a linear BDF2 step the Newton-Krylov result
+matches a direct dense solve to `1.865e-14` (3 Newton iterations, 4
+Krylov iterations, 14 rhs evaluations); on a 50-step reaction-diffusion
+problem the final state matches the dense-Jacobian `integrators` BDF2
+reference to `9.592e-14` (max 7 Newton iterations per step, 583 total
+Krylov iterations, 1239 rhs evaluations); the stiff manufactured
+solution `cos(2)` case gives error `6.292e-5` at `dt = 0.1` (asserted
+`< 1e-3`); a blow-up ODE fails honestly with `NonConverged` naming the
 counts. Bounded E2 (EQ-32).
 
-Limits: fixed-step BDF1/BDF2 over caller-supplied right-hand sides on   
-`Vec<f64>` states; finite-difference Jacobian-vector products only (no  
-analytic Jacobians, no preconditioner beyond the Krylov solve itself),  
-no adaptive stepping. The dense finite-difference counterpart remains  
-`integrators::bdf2_integrate`; the two agree to Newton tolerance on the 
+Limits: fixed-step BDF1/BDF2 over caller-supplied right-hand sides on
+`Vec<f64>` states; finite-difference Jacobian-vector products only (no
+analytic Jacobians, no preconditioner beyond the Krylov solve itself),
+no adaptive stepping. The dense finite-difference counterpart remains
+`integrators::bdf2_integrate`; the two agree to Newton tolerance on the
 same discrete equations.
 
 ## Reacting flow (pointer)
 
-`physis-sim` carries a 1D planar premixed reacting-flow slice           
-(Strang splitting: diffusion / Arrhenius reaction / diffusion, flame    
-speed measured at ratio 0.829 of the thermal-theory estimate, heat-     
-proxy conservation `1.5e-11`); see [domains](domains.md#reacting-flow-reacting_flowrs-in-physis-sim)  
-and [`reacting_flow.rs`](../crates/physis-sim/src/reacting_flow.rs). It  
-is a `physis-sim` model using `physis-reaction` Arrhenius rates, not a  
+`physis-sim` carries a 1D planar premixed reacting-flow slice
+(Strang splitting: diffusion / Arrhenius reaction / diffusion, flame
+speed measured at ratio 0.829 of the thermal-theory estimate, asserted
+in 0.75–0.90, heat-proxy drift 1.455e-11 over 100 steps, asserted
+<= 1e-10); see [domains](domains.md#reacting-flow-reacting_flowrs-in-physis-sim)
+and [`reacting_flow.rs`](../crates/physis-sim/src/reacting_flow.rs). It
+is a `physis-sim` model using `physis-reaction` Arrhenius rates, not a
 `physis-discir` flow-solver coupling. Bounded E2 (PM-28).
 
 ## Lattice Boltzmann (D2Q9 BGK)
 
-Module: [`crates/physis-discir/src/lbm.rs`](../crates/physis-discir/src/lbm.rs)  
+Module: [`crates/physis-discir/src/lbm.rs`](../crates/physis-discir/src/lbm.rs)
 API: `Lbm2d::new` (channel), `Lbm2d::new_periodic`, `equilibrium`,
 `set_uniform`, `density`, `velocity`, `total_mass`, `step(force)`.
 
@@ -455,7 +456,7 @@ steps; Poiseuille centreline measured 0.045250 vs analytic 0.045375
 
 ## Smoothed particle hydrodynamics (kernel density + heat diffusion)
 
-Module: [`crates/physis-discir/src/sph.rs`](../crates/physis-discir/src/sph.rs)  
+Module: [`crates/physis-discir/src/sph.rs`](../crates/physis-discir/src/sph.rs)
 API: `cubic_spline_kernel`, `cubic_spline_grad_factor`, `Sph2d` with
 `density_summation`, `step`, `total_heat`, `mean_temperature`, `variance`.
 
@@ -482,50 +483,50 @@ checks without a hydrodynamic PDE solution: E1 (EQ-13).
 
 ## RANS turbulence closures (Spalart-Allmaras and k-omega SST, library source terms)
 
-Module: [`turbulence.rs`](../crates/physis-discir/src/turbulence.rs)  
-API: `SpalartAllmaras` and `KOomegaSst` closures over cell-centred     
-`Scalar2D` fields on `Grid2D`; `source_terms`, `production_terms`,       
-`diffusion_coeffs`, `eddy_viscosity` / `eddy_viscosity_at`, and          
-`eddy_viscosity_field` (SA and SST) returning the eddy-viscosity field  
-a caller feeds into its own viscosity/diffusivity field; explicit-Euler 
-steppers with upwind advection and face-averaged diffusion; errors      
-`TurbulenceError`. Standard published constants throughout (SA:          
-`cb1 = 0.1355`, `cb2 = 0.622`, `sigma = 2/3`, `cv1 = 7.1`, `cw2 = 0.3`,   
-`cw3 = 2`, `kappa = 0.41`; SST Wilcox-2006 inner/outer sets with Menter   
+Module: [`turbulence.rs`](../crates/physis-discir/src/turbulence.rs)
+API: `SpalartAllmaras` and `KOomegaSst` closures over cell-centred
+`Scalar2D` fields on `Grid2D`; `source_terms`, `production_terms`,
+`diffusion_coeffs`, `eddy_viscosity` / `eddy_viscosity_at`, and
+`eddy_viscosity_field` (SA and SST) returning the eddy-viscosity field
+a caller feeds into its own viscosity/diffusivity field; explicit-Euler
+steppers with upwind advection and face-averaged diffusion; errors
+`TurbulenceError`. Standard published constants throughout (SA:
+`cb1 = 0.1355`, `cb2 = 0.622`, `sigma = 2/3`, `cv1 = 7.1`, `cw2 = 0.3`,
+`cw3 = 2`, `kappa = 0.41`; SST Wilcox-2006 inner/outer sets with Menter
 F1/F2 blending and the Bradshaw limiter `nu_t <= k/omega`).
 
-**Honest coupling boundary.** These are library source-term and         
-stepping components, **not a coupled RANS solve**: the momentum solver  
-in `flow` takes a single scalar kinematic viscosity and does not        
-consume a spatially varying eddy viscosity. Callers couple the models   
-by feeding `eddy_viscosity_field` into their own viscosity/diffusivity  
-field (for example the per-cell diffusivity of                          
-`flux::AdvectionDiffusion`) and supplying strain/vorticity magnitude,   
-velocity and wall distance each step; computing the wall-distance field 
-and near-wall asymptotics beyond the stated wall conditions (zero       
-`nu_tilde` on a wall mask for SA; floors for `k`/`omega` on masked cells 
-for SST) are the caller's responsibility. Documented approximations: SA  
-diffusion neglects the `cb2 |grad nu_tilde|^2` term; the SST            
-cross-diffusion term `2 (1 - F1) sigma_w2 (1/omega) grad(k).grad(omega)` 
-is omitted (including its cap inside `arg1`). Stepping is explicit      
-Euler; the caller chooses a stable `dt` (the steppers reject            
+**Honest coupling boundary.** These are library source-term and
+stepping components, **not a coupled RANS solve**: the momentum solver
+in `flow` takes a single scalar kinematic viscosity and does not
+consume a spatially varying eddy viscosity. Callers couple the models
+by feeding `eddy_viscosity_field` into their own viscosity/diffusivity
+field (for example the per-cell diffusivity of
+`flux::AdvectionDiffusion`) and supplying strain/vorticity magnitude,
+velocity and wall distance each step; computing the wall-distance field
+and near-wall asymptotics beyond the stated wall conditions (zero
+`nu_tilde` on a wall mask for SA; floors for `k`/`omega` on masked cells
+for SST) are the caller's responsibility. Documented approximations: SA
+diffusion neglects the `cb2 |grad nu_tilde|^2` term; the SST
+cross-diffusion term `2 (1 - F1) sigma_w2 (1/omega) grad(k).grad(omega)`
+is omitted (including its cap inside `arg1`). Stepping is explicit
+Euler; the caller chooses a stable `dt` (the steppers reject
 non-positive/non-finite or grid-mismatched input but do not substep).
 
-Evidence: 11 in-module tests check SA `fv1` at `chi = 1` against the     
-analytic value, large-`chi` asymptote and positive production, SST      
-`k/omega` eddy viscosity when unlimited, inner/outer blending limits,   
-the omega-source sign flip at the predicted equilibrium, uniform-field  
-step growth, wall pinning/floors, finite/bounded stepped fields,        
-input rejection and `eddy_viscosity_field` pointwise agreement. **E1    
-(EQ-31): source-term tests only — there is no coupled momentum solve and 
-no turbulence validation in this slice.** Next: a coupled flat-plate /   
-channel solve compared against the published-correlation datasets in    
-[validation](validation.md) (that solver-vs-dataset wiring is what would 
+Evidence: 11 in-module tests check SA `fv1` at `chi = 1` against the
+analytic value, large-`chi` asymptote and positive production, SST
+`k/omega` eddy viscosity when unlimited, inner/outer blending limits,
+the omega-source sign flip at the predicted equilibrium, uniform-field
+step growth, wall pinning/floors, finite/bounded stepped fields,
+input rejection and `eddy_viscosity_field` pointwise agreement. **E1
+(EQ-31): source-term tests only — there is no coupled momentum solve and
+no turbulence validation in this slice.** Next: a coupled flat-plate /
+channel solve compared against the published-correlation datasets in
+[validation](validation.md) (that solver-vs-dataset wiring is what would
 raise the level; see the datasets section there).
 
 ## Sparse linear algebra and conditioning (CSR-PCG)
 
-Module: [`crates/physis-discir/src/sparse.rs`](../crates/physis-discir/src/sparse.rs)  
+Module: [`crates/physis-discir/src/sparse.rs`](../crates/physis-discir/src/sparse.rs)
 API: `CsrMatrix` (`new`, `from_dense`, `to_dense`, `identity`, `matvec`,
 `try_matvec`, `diagonal`, `nnz`), `JacobiPreconditioner`/`apply_jacobi`,
 `ssor_apply`, `pcg`, `poisson2d`, diagnostics `gershgorin_bounds`,
@@ -555,7 +556,7 @@ iterations vs 58 for Jacobi (= identity there, as the test explains).
 Bounded E2 (EQ-14).
 ## Discontinuous Galerkin (1D nodal LGL periodic advection-diffusion)
 
-Module: [`dg.rs`](../crates/physis-discir/src/dg.rs)  
+Module: [`dg.rs`](../crates/physis-discir/src/dg.rs)
 API: `Dg1d::new(n_elements, degree, length, speed)` (degree 1-4,
 positive length; speed `a >= 0`), `with_diffusivity(nu)`, `set_initial`,
 `step`/`run`/`run_until`, `stable_dt(cfl)`, `dt`, `nu`/`diffusivity`,
@@ -606,7 +607,7 @@ validation, the combined `stable_dt`, and LGL node/weight checks
 
 ## Discontinuous Galerkin (2D tensor-product nodal LGL periodic advection-diffusion)
 
-Module: [`dg2d.rs`](../crates/physis-discir/src/dg2d.rs)  
+Module: [`dg2d.rs`](../crates/physis-discir/src/dg2d.rs)
 API: `Dg2d::new(n_elements_x, n_elements_y, degree, length_x, length_y,
 velocity, nu)` (degrees 1-3, positive lengths, finite velocity of either
 sign, `nu >= 0`), `with_diffusivity(nu)`, `set_initial`,
@@ -656,7 +657,7 @@ Bounded E2 (EQ-26).
 
 ## Discontinuous Galerkin (3D tensor-product nodal LGL periodic advection-diffusion; depth round 3)
 
-Module: [`dg3d.rs`](../crates/physis-discir/src/dg3d.rs)  
+Module: [`dg3d.rs`](../crates/physis-discir/src/dg3d.rs)
 API: `Dg3d::new(nx, ny, nz, degree, lengths, velocity, nu)` (degrees 1-3), `with_diffusivity(nu)`, `set_initial`, `step`/`run`, `stable_dt(cfl)`, `solution`, `total_integral`, `l2_error`.
 
 Formulation: linear advection-diffusion `u_t + a*u_x + b*u_y + c*u_z = nu*(u_xx+u_yy+u_zz)` on the periodic box `[0,Lx]x[0,Ly]x[0,Lz]`, uniform rectangular elements, tensor-product LGL nodes `(p+1)^3` per element, lumped tensor-product mass, upwind face fluxes split by the normal-velocity sign per face orientation, SIPG diffusion (`sigma=10`, combined advective/diffusive `stable_dt`, RK4; `nu=0` bitwise advection-only). LGL helpers are duplicated locally (the `dg.rs`/`dg2d.rs` ones are private), as in 2D.
@@ -665,46 +666,46 @@ Evidence: degree-2 **p2 errors 6.15e-2 / 1.61e-2 / 6.32e-3 at ne=4/6/8** element
 
 ## DG advection routing in the equation compiler
 
-Classification: `AdvectionClassification` in                   
-[`lib.rs`](../crates/physis-equations/src/lib.rs) (computed in         
-[`compile.rs`](../crates/physis-equations/src/compile.rs), executed in  
-[`runtime.rs`](../crates/physis-equations/src/runtime.rs)). Linear       
-advection laws with constant effective velocity on periodic grids are   
-classified and routed to the `physis-discir` DG solvers instead of the 
-finite-volume path, at degree 2, bitwise against a direct library       
+Classification: `AdvectionClassification` in
+[`lib.rs`](../crates/physis-equations/src/lib.rs) (computed in
+[`compile.rs`](../crates/physis-equations/src/compile.rs), executed in
+[`runtime.rs`](../crates/physis-equations/src/runtime.rs)). Linear
+advection laws with constant effective velocity on periodic grids are
+classified and routed to the `physis-discir` DG solvers instead of the
+finite-volume path, at degree 2, bitwise against a direct library
 reference (asserted):
 
-- `DgAdvection1d { velocity, axis }`: velocity parallel to one           
-  coordinate axis. Fibers along that axis decouple exactly for            
-  constant-coefficient periodic pure advection, and each fiber is        
-  advanced with one `Dg1d` solver (**fiber caveat: the language has no   
-  1D domain type — `Volume2D`/`Volume3D` only — so in practice this     
-  arises from single-axis velocity on 2D/3D periodic grids, one fiber    
-  per transverse cell line; a true 1D grid would have one fiber**).       
-  A negative velocity integrates the reflected fiber (element order      
-  reversed, results reversed back) because `Dg1d` requires a             
+- `DgAdvection1d { velocity, axis }`: velocity parallel to one
+  coordinate axis. Fibers along that axis decouple exactly for
+  constant-coefficient periodic pure advection, and each fiber is
+  advanced with one `Dg1d` solver (**fiber caveat: the language has no
+  1D domain type — `Volume2D`/`Volume3D` only — so in practice this
+  arises from single-axis velocity on 2D/3D periodic grids, one fiber
+  per transverse cell line; a true 1D grid would have one fiber**).
+  A negative velocity integrates the reflected fiber (element order
+  reversed, results reversed back) because `Dg1d` requires a
   nonnegative speed.
-- `DgAdvection2d { velocity }`: a 2D grid whose velocity has both        
-  components nonzero, advanced with one `Dg2d` solver. A 3D grid with    
-  two or three nonzero components is **not** classified (`None`, finite- 
+- `DgAdvection2d { velocity }`: a 2D grid whose velocity has both
+  components nonzero, advanced with one `Dg2d` solver. A 3D grid with
+  two or three nonzero components is **not** classified (`None`, finite-
   volume path).
 
-Cell values are LGL-weighted nodal averages over each element (the     
-same per-cell base state the finite-volume path starts from); the       
-nominal step is the solve block's fixed/maximum `dt` when set, else the 
-DG stable step, subdivided internally into DG stable substeps.         
-Diffusion-containing, source-bearing, non-periodic, masked,            
-multi-field, nonconstant-velocity and zero-velocity laws are not DG-    
-classified. **Initial-state overrides are rejected for DG-classified   
-programs** (as for elasticity dispatch), so chunked Session drivers     
-keep the direct `run` path authoritative for DG programs; use the      
-`physis-discir` DG library APIs directly for custom states. Bounded E2  
-(EQ-33; `classification` tests `dg1d_*`, `dg2d_*`,                         
+Cell values are LGL-weighted nodal averages over each element (the
+same per-cell base state the finite-volume path starts from); the
+nominal step is the solve block's fixed/maximum `dt` when set, else the
+DG stable step, subdivided internally into DG stable substeps.
+Diffusion-containing, source-bearing, non-periodic, masked,
+multi-field, nonconstant-velocity and zero-velocity laws are not DG-
+classified. **Initial-state overrides are rejected for DG-classified
+programs** (as for elasticity dispatch), so chunked Session drivers
+keep the direct `run` path authoritative for DG programs; use the
+`physis-discir` DG library APIs directly for custom states. Bounded E2
+(EQ-33; `classification` tests `dg1d_*`, `dg2d_*`,
 `dg_dispatch_rejects_initial_overrides`).
 
 ## Fourier spectral methods (1D periodic)
 
-Module: [`spectral.rs`](../crates/physis-discir/src/spectral.rs)  
+Module: [`spectral.rs`](../crates/physis-discir/src/spectral.rs)
 API: `SpectralSolver1d::new(n, length)` (`n` a nonzero power of two),
 `derivative`, `laplacian`, `heat_step`, `advect`; `C64`, `fft`/`ifft`.
 
@@ -731,7 +732,7 @@ decay); advection by whole cells recovers the exact permutation
 
 ## PIC/FLIP particle-grid methods (2D MAC, incompressible projection on by default)
 
-Module: [`picflip.rs`](../crates/physis-discir/src/picflip.rs)  
+Module: [`picflip.rs`](../crates/physis-discir/src/picflip.rs)
 API: `PicFlip2d::new(nx, ny, dx, particles, flip_alpha)` (projection
 on), `PicFlip2d::with_projection(..., projection)`,
 `set_projection_enabled`, `project_incompressible`, `divergence_l2`,
@@ -829,7 +830,7 @@ only, never a general incompressible-flow accuracy claim.
 ## Algebraic multigrid (smoothed aggregation, SPD)
 
 Module: [`amg.rs`](../crates/physis-discir/src/amg.rs) (on the CSR
-storage of EQ-14)  
+storage of EQ-14)
 API: `build_hierarchy(a, max_levels, min_coarse_size)`, `AmgHierarchy`
 (`levels`, `sizes()`), `vcycle`, `solve_amg(a, b, tol, max_cycles)`,
 `jacobi_sweep` (standalone smoother), `AmgResult`; robustness builders

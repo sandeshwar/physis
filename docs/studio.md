@@ -23,7 +23,10 @@ numeric values for up to 24 spheres or axis-aligned cubes and 48 rods.
   and compare their speed after contact.
 
 Click a body or use **Selected object**. Drag to orbit, scroll to zoom and
-press **Fit** to frame the current positions. Use **Velocity** to show each
+press **Fit** to frame the full body boxes (a cube reaches its diagonal
+half-extent, not just its centre and radius). Canvases render at
+`min(3, max(2, devicePixelRatio))` backing scale so lines and text stay
+crisp on high-density displays. Use **Velocity** to show each
 body's instantaneous velocity scaled to 0.2 s. **Trails** draws the last
 48 sample intervals. The view uses orthographic projection and centre-depth
 sorting. Check another angle if bodies appear to overlap.
@@ -89,25 +92,36 @@ CLI). Two actions stay server-only offline and say so: **Simulate**
 (disabled) and **Export video** (disabled, titled "needs the local
 studio.py server and ffmpeg").
 
-**Video export.** The page's **Export video** button captures the
-canvas frame-by-frame as PNG data URLs and posts them (at 12 fps) to
-`POST /edit/export-video`, which encodes them with ffmpeg and returns
-the MP4 as a `studio.mp4` download. The same encoder is available
-without the browser as `python3 examples/simulation/studio.py
+**Video export.** The page's **Export video** button captures the replay
+at 12 fps (`STUDIO_VIDEO_FPS`), supersampling each frame at 2× the
+1120×640 delivery canvas and downscaling with high-quality smoothing
+before PNG encoding, then posts the PNG data URLs to
+`POST /edit/export-video`. That endpoint encodes them with ffmpeg and
+returns the MP4 as a `studio.mp4` download. The same encoder is
+available without the browser as `python3 examples/simulation/studio.py
 --export-video out.mp4 --frames-dir DIR [--video-fps N]`, encoding the
 `frame_0000.png, ...` files in DIR in filename order (a concat-list
-fallback handles non-sequential names). Both need an `ffmpeg`
-executable on PATH and fail honestly when it is missing (a
+fallback handles non-sequential names). Both invocations use the
+constants shared with the Rust encoder in `physis-io::viz`
+(`VIDEO_CRF = 18`, `yuv420p`, even-dimension padding, BT.709 colour tags
+via `setparams`, `+faststart`, and the exact frame count so duration is
+`frames / fps`), but they are separate ffmpeg calls. Both need an
+`ffmpeg` executable on PATH and fail honestly when it is missing (a
 `RuntimeError` / HTTP 500, never a fake MP4); see
 [visualisation](visualization.md#video-export-mp4-via-ffmpeg) for the
 library pipeline.
 
-Evidence: `test_studio` (tests incl. streamlines endpoint, `python3 -m unittest test_studio`
-in `examples/simulation`) covers copy-on-write add/remove/move/velocity,
-id non-reuse after delete, save/load round-trip, the live edit and
-export-video endpoints, and the missing-ffmpeg error. Process-level
-E1 (EX-11 for editing, EX-12 for video): functional round-trips only,
-no claim about collision physics.
+Evidence: `test_studio` (36 tests; `python3 -m unittest test_studio`
+in `examples/simulation`) covers copy-on-write
+add/remove/move/velocity, id non-reuse after delete, save/load
+round-trip, the live edit and export-video endpoints, the
+missing-ffmpeg error, video constants matching Rust, ffprobe
+codec/fps/duration/BT.709/even-dimension checks, streamlines, probe and
+field-viewer endpoints, and a script-syntax/page-control check.
+Process-level E1 (EX-11 for editing, EX-12 for video, EX-19 for the
+field viewer): functional round-trips only, no claim about collision
+physics or rendering quality. `test_gallery.py` adds headless-Chrome
+checks of the live page when Chrome is available.
 
 ## Streamlines, probe and highlight (depth round 3)
 
@@ -128,38 +142,76 @@ conventions matching `physis-io` field dims/values: 2D `(nx, ny)`,
 with decreasing `j`. A pure-Python `.npy` parser (`parse_npy_bytes`)
 and PNG encoder (`encode_png`) need no packages. Endpoints:
 
-- `POST /viz/field` (`apply_viz_field`): renders a heatmap PNG (data
-  URL in the JSON reply, with shape/min/max stats). 1D shapes render
-  as one row; 3D shapes render their first z slice (`k = 0`, stated in
-  the reply stats); values normalise by the whole-array finite
-  min/max through a blue-red ramp.
+- `POST /viz/field` (`apply_viz_field`): renders one slice as an RGBA
+  PNG data URL plus legend metadata. Payload: `npy_b64` (required),
+  optional `field` name, `z` (or `slice`; 0-based z-slice for 3D
+  fields, default 0; 1D/2D accept only 0), `range` (`"slice"`, the
+  default, maps colours to the shown slice's finite min/max;
+  `"field"` maps to the whole-array range so slices stay comparable),
+  `width` (fixed plot width 16–2048, default 640; height follows the
+  physical aspect ratio) and `meta` (optional sidecar object or JSON
+  string with `field`, `unit`, `axis_unit`, `origin`, and `extent` or
+  `spacing`; `shape`, if present, must match). The reply carries
+  `shape`, `field`, `unit`, `slice`, `nz`, `range`, mapped
+  `min`/`max`, `field_min`/`field_max`, `slice_min`/`slice_max`,
+  `width`/`height`, the `image` data URL, `origin`/`extent`/
+  `spacing`/`axis_unit`/`physical`, `axes` (x/y start/middle/end
+  ticks), `colorbar` (inferno LUT name, range mode, unit and
+  min/mid/max ticks), `resampling` (`"area"` or `"nearest"`) and
+  `stats`. Colours use the canonical 256-entry inferno LUT shared
+  with the CLI; NaN/non-finite cells are transparent, a constant field
+  maps to the ramp midpoint, and minification area-averages finite
+  cells. Without a sidecar the extent is the cell count in index units
+  (`physical: false`) and axes are labelled in cell indices. 1D shapes
+  render as one row.
 - `POST /viz/field-streamlines` (`apply_viz_field_streamlines`):
   advects seeds through caller-supplied `u`/`v` `.npy` fields
   (RK4 via `compute_field_streamlines`, with the domain mapping
   documented in its docstring) and returns polylines plus shape/domain/
-  stats.
+  stats. Optional `z` (or `slice`) selects the same z-slice for 3D
+  `u`/`v` shapes, which must match; the reply reports the chosen
+  `slice`.
 - `POST /viz/raymarch` (`apply_viz_raymarch`): grayscale
   emission-absorption raymarching of a 3D density `.npy` (unit box
-  `[0, 1]^3`, orthographic rays, trilinear density).
+  `[0, 1]^3`, orthographic rays, trilinear density, projected framing
+  with 5% margin and top row `+up`).
   **Honest provenance: this raymarcher is a Python implementation in
   the studio mirroring the `physis_io::viz::raymarch_volume`
-  conventions** (same unit-box/camera/centre-pixel semantics) — it is
-  not a call into the Rust library. Pure-Python performance is guarded:
+  conventions** (same unit-box/camera/framing, top-row +up order and
+  sRGB PNG encoding; returned stats stay linear) — it is not a call
+  into the Rust library. Pure-Python performance is guarded:
   any dimension over 64 (over `64^3` voxels) is rejected with a
   downsample instruction; steps are bounded to 1–256.
+
+**UI.** The page adds field upload (`.npy`), optional sidecar JSON,
+z-slice, colour-range (shown slice or whole field) and render-width
+controls, plus an SVG axes overlay and colourbar/legend built from the
+reply metadata; status text reports shape, slice, range mode,
+resampling, pixel size and physical extent and notes that transparent
+pixels are non-finite. Field streamlines are drawn on the same canvas
+in index coordinates and follow the selected z slice. Collision-scene
+streamlines are labelled as an illustrative IDW toy field, not solver
+data. Canvases are device-pixel-ratio aware.
 
 **Server-required offline.** Field viewing needs this server running:
 the offline `file://` page says so instead of parsing `.npy` in
 JavaScript, and no field view is faked offline. Tests
-(`test_field_endpoint_first_z_slice_stats_and_png`,
+(`test_field_slice_selection_range_lut_and_transparency`,
+`test_field_nan_constant_area_average_and_alpha`,
+`test_field_fixed_resolution_aspect_axes_and_sidecar`,
 `test_field_streamlines_uniform_grid_are_straight`,
+`test_field_streamlines_select_z_slice`,
 `test_raymarch_endpoint_centre_brighter_than_corner`,
-`test_field_endpoint_guards`) cover the first-z-slice rendering,
-uniform-field streamlines, centre-vs-corner raymarch brightness and
-the guard rejections. E1 process evidence (EX-19): endpoint/function
-behaviour, not rendering quality. The scene-schema raymarch remains
-skipped for the rationale above; general GUI viewer polish is
-remaining Phase 10 work.
+`test_raymarch_top_row_is_the_up_side`,
+`test_field_endpoint_guards`) cover slice/range/inferno/NaN behaviour,
+constant/area-average/LUT stability, fixed resolution/aspect/axes and
+sidecar metadata, z-selected streamlines, raymarch orientation and
+guard rejections. `test_gallery.py` adds a headless-Chrome check of the
+controls, SVG axes, colourbar, slice/range updates and a screenshot
+(skips without Chrome). E1 process evidence (EX-19):
+endpoint/function behaviour, not rendering quality. The scene-schema
+raymarch remains skipped for the rationale above; general GUI viewer
+polish is remaining Phase 10 work.
 
 ## Read the measurements
 
@@ -190,9 +242,14 @@ is missing, and command timing and contact counts remain blank.
 
 Run `python3 examples/simulation/test_studio.py` (or
 `python3 -m unittest test_studio` in `examples/simulation`) after a
-release build to test command validation, body ID ordering, origin
-checks, replay data, scene editing and video export from the actual
-CLI. The video tests skip when ffmpeg is not on PATH.
+release build to run its 36 tests covering command validation, body ID
+ordering, origin checks, replay data, scene editing, streamlines, the
+field viewer and video export from the actual CLI. Video metadata tests
+skip when `ffmpeg`/`ffprobe` are not on PATH.
+`python3 examples/simulation/test_gallery.py` adds 8 tests for CSV
+column resolution, template wiring, JS syntax and headless-Chrome
+gallery/field-viewer checks (the browser and syntax checks skip when
+Chrome/node are unavailable).
 
 ## Library visualisation primitives (not the studio editor)
 

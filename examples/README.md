@@ -39,7 +39,7 @@ ok: 12 items
 $ cargo run --quiet -p physis-cli -- check examples/tissue_oxygen_2d.phys
 ok: 9 items
 $ cargo run --quiet -p physis-cli -- check examples/capillary_o2.phys
-ok: 8 items
+ok: 9 items
 $ cargo run --quiet -p physis-cli -- check examples/hot_sphere_3d.phys
 ok: 12 items
 $ cargo run --quiet -p physis-cli -- check examples/conduction_2d.phys
@@ -89,7 +89,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195539119353
+max CFL: 0.0157907236876587
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
 max velocity: 0.0019743470570060713 m/s
 mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
@@ -115,7 +115,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015210195555141142
+max CFL: 0.015790723704268678
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
 sphere mean temperature: 598.9964179614605 K
 water mean temperature: 293.1517366517497 K

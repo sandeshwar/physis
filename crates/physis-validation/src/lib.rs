@@ -14,8 +14,9 @@
 //! - [`uq`]: summary statistics with interpolated quantiles, a seeded
 //!   Monte Carlo driver, and Saltelli pick-freeze first-order Sobol indices;
 //! - [`experiment`]: compare predictions against labelled measurements
-//!   with uncertainties (RMSE, bias, coverage, chi-squared per degree of
-//!   freedom).
+//!   with stated uncertainty/tolerance bands (RMSE, bias, tolerance-band
+//!   coverage fraction, chi-squared per observation, and an explicit-count
+//!   reduced chi-square).
 //!
 //! Every fallible entry point returns [`ValidationError`]; nothing in this
 //! crate panics on bad user input, and non-finite values are rejected
@@ -34,6 +35,9 @@
 //! .unwrap();
 //! assert_eq!(report.n, 2);
 //! assert_eq!(report.bias, -0.25);
+//! assert_eq!(report.n_with_uncertainty, 2);
+//! assert_eq!(report.tolerance_coverage, 1.0);
+//! assert!(report.chi2_per_observation >= 0.0);
 //! ```
 
 pub mod convergence;

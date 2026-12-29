@@ -485,7 +485,8 @@ mod tests {
         let after = heat_proxy(&flow);
         let drift = (after - before).abs();
         println!("inert heat proxy drift over 100 steps: {drift:e}");
-        assert!(drift <= 1e-9, "heat proxy drift {drift:e} exceeds 1e-9");
+        // Measured drift is 1.455e-11; assert <=1e-10 (about 7x headroom).
+        assert!(drift <= 1e-10, "heat proxy drift {drift:e} exceeds 1e-10");
     }
 
     fn flame_params() -> ReactingFlowParams {
@@ -546,9 +547,12 @@ mod tests {
             "measured flame speed {measured_speed} m/s, thermal theory estimate {estimated_speed} m/s, ratio {}",
             measured_speed / estimated_speed
         );
+        // The measured ratio is 0.8289; guard the quoted value to 0.75-0.90
+        // rather than the former factor-two band around the estimate.
+        let ratio = measured_speed / estimated_speed;
         assert!(
-            measured_speed > 0.5 * estimated_speed && measured_speed < 2.0 * estimated_speed,
-            "measured speed {measured_speed} m/s not within a factor two of estimate {estimated_speed} m/s"
+            (0.75..=0.90).contains(&ratio),
+            "measured speed {measured_speed} m/s gives ratio {ratio:.4} to estimate {estimated_speed} m/s, outside the asserted 0.75-0.90 band"
         );
     }
 

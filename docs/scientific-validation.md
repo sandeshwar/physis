@@ -2,8 +2,13 @@
 
 This guide defines the evidence policy proposed in the
 [scientific roadmap](scientific-roadmap.md). The [capability matrix](capability-matrix.md)
-links to existing implementations and tests. Formal evidence reviews and an
-automatically generated registry are planned work.
+links to existing implementations and tests. A generated evidence registry
+exists (`scripts/check-evidence.py`): 91 entries plus 8 constants at audit
+revision `2026-12-29-review`. Every entry records a `review_status`: 27
+entries from the Wave-1 slices (EQ-01…EQ-05, PM-01…PM-12, EX-01…EX-03,
+EN-01…EN-07) are `independent`; the other 64 are `provisional` owner
+assessments and have not been independently reviewed. The eight constants
+are separately owner-audited and are not counted in the entry totals.
 
 **Verification** asks whether the implementation solves its stated equations
 correctly. **Validation** asks how well those equations represent observations
@@ -26,8 +31,10 @@ precision. Higher levels require the applicable evidence at lower levels.
 | E4 | Experimentally validated | Independent physical measurements, quantified uncertainties and documented agreement for the stated use |
 | E5 | Application qualified | Independent expert review, defined operating limits, application-specific assurance and any required approvals |
 
-An unreviewed claim stays **unassessed**. An unavailable backend stays
-**unverified**. A passing benchmark for one geometry or output cannot
+An unassessed claim stays **Unassessed**. An owner-assessed level on a
+`provisional` registry entry is not an independent review result and should
+be treated as unconfirmed until a review covering that entry is recorded. An
+unavailable backend stays **unverified**. A passing benchmark for one geometry or output cannot
 qualify a different geometry, output or coupled system. Reassess affected
 evidence when a method, implementation, dataset or operating regime changes.
 

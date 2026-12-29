@@ -104,11 +104,18 @@ impl IncompressibleFlow {
         };
         let (inflow, outflow) =
             boundary_momentum_flux(&velocity.x, &velocity.y, grid, config.bounds, rho, dt);
+        let max_divergence = velocity.divergence().max_abs();
+        if !max_divergence.is_finite() || max_divergence > config.divergence_tolerance {
+            return Err(FlowError::DivergenceExceeded {
+                max_divergence,
+                tolerance: config.divergence_tolerance,
+            });
+        }
         let step = FlowStep {
             dt,
             pressure_iterations,
             pressure_residual,
-            max_divergence: velocity.divergence().max_abs(),
+            max_divergence,
             courant: self.courant(&self.velocity.x, &self.velocity.y, dt, cfl),
             max_speed: velocity.max_speed(),
             slip_speed: 0.0,

@@ -25,22 +25,31 @@
 //!   solve ([`pressure`]); its iterations are reported on [`FlowStep`]. Each
 //!   step warm-starts from the previous pressure potential, which keeps the
 //!   iteration count small when the field evolves slowly. The projection is
-//!   accepted when the relative CG residual drops below
-//!   [`FlowConfig::pressure_tolerance`] (default `1e-11`), after which the
-//!   divergence over the evolved domain is at round-off, well below `1e-9 s⁻¹`.
+//!   accepted only when both the relative CG residual is below
+//!   [`FlowConfig::pressure_tolerance`] (default `1e-11`) and the absolute
+//!   post-projection divergence over the fluid cells is below
+//!   [`FlowConfig::divergence_tolerance`] (default `1e-4 s⁻¹`); otherwise the
+//!   step fails with [`FlowError::PressureFailed`] or
+//!   [`FlowError::DivergenceExceeded`] and leaves the state unchanged. The
+//!   relative-residual condition alone is not sufficient on large steps: the
+//!   projection error scales as `dt` times the Poisson residual.
 //! - **Buoyancy** adds `-β (T - T_ref) g` ([`Buoyancy`]).
 //! - **Immersed no-slip** is a Brinkman drag over a [`crate::grid::Region`]
 //!   ([`Brinkman`]); the residual slip decays linearly with the penalty time.
 //!   The penalty is set toward the body's own velocity, and the momentum sink
 //!   it leaves on the fluid is the force the fluid exerts on the body.
-//! - **Body motion** is a [`RigidBody2D`] driven by that penalty reaction and
+//! - **Body motion** is a [`RigidBody2D`] driven by that penalty reaction, the
+//!   pressure impulse and moment the projection delivers to the body faces, and
 //!   its net weight: position, velocity, orientation and angular velocity
 //!   advance on the flow's own step, the region is re-rasterised from the
-//!   rotated geometry each step, and the penalty's force and torque drive the
-//!   body. The tank walls confine the body.
-//! - **Stability** clamps `dt` to the existing [`CflControl`] limit — the same
-//!   advection-plus-diffusion bound used for scalar transport, with `ν` as the
-//!   diffusivity.
+//!   rotated geometry each step, and the hydrodynamic force and torque drive
+//!   the body. The tank walls confine the body.
+//! - **Stability** clamps `dt` to the [`CflControl`] advection-plus-diffusion
+//!   bound used for scalar transport (with `ν` as the diffusivity) together
+//!   with a quadratic acceleration bound for [`FlowConfig::body_force`] and
+//!   buoyancy, so a fluid at rest under a strong body force still has a finite
+//!   stable step. The reported [`FlowStep::courant`] is evaluated from the
+//!   post-step velocity.
 //! - **Momentum accounting** is a face-weighted impulse budget in the style of
 //!   [`crate::conservation::ConservationReport`] ([`MomentumReport`]).
 //!
@@ -198,6 +207,13 @@ pub struct FlowConfig {
     pub pressure_tolerance: f64,
     /// Cap on conjugate-gradient iterations.
     pub pressure_max_iterations: usize,
+    /// Absolute acceptance threshold on the post-projection divergence
+    /// `max |div v|` over the fluid cells, in s⁻¹ (default `1e-4`).
+    ///
+    /// A step whose post-projection divergence exceeds this value is rejected
+    /// with [`FlowError::DivergenceExceeded`], even when the relative Poisson
+    /// residual is inside [`Self::pressure_tolerance`].
+    pub divergence_tolerance: f64,
 }
 
 impl FlowConfig {
@@ -216,6 +232,7 @@ impl FlowConfig {
             inflow_profile: InflowProfile::Uniform,
             pressure_tolerance: 1.0e-11,
             pressure_max_iterations: 4000,
+            divergence_tolerance: 1.0e-4,
         }
     }
 
@@ -281,6 +298,13 @@ impl FlowConfig {
         self.pressure_tolerance = tolerance;
         self
     }
+
+    /// Sets the absolute post-projection divergence acceptance threshold in
+    /// s⁻¹.
+    pub fn with_divergence_tolerance(mut self, tolerance: f64) -> Self {
+        self.divergence_tolerance = tolerance;
+        self
+    }
 }
 
 /// Why a flow operation could not be carried out.
@@ -308,6 +332,14 @@ pub enum FlowError {
         iterations: usize,
         /// Relative residual reached.
         residual: f64,
+    },
+    /// The post-projection divergence exceeded the configured absolute
+    /// tolerance even though the Poisson solve met its relative residual.
+    DivergenceExceeded {
+        /// Largest `|div v|` over the fluid cells after the projection, in s⁻¹.
+        max_divergence: f64,
+        /// Configured [`FlowConfig::divergence_tolerance`], in s⁻¹.
+        tolerance: f64,
     },
     /// A configuration parameter was invalid or inconsistent.
     InvalidConfig(&'static str),
@@ -340,6 +372,13 @@ impl std::fmt::Display for FlowError {
             } => write!(
                 f,
                 "pressure solve stopped after {iterations} iterations at relative residual {residual:e}"
+            ),
+            FlowError::DivergenceExceeded {
+                max_divergence,
+                tolerance,
+            } => write!(
+                f,
+                "post-projection divergence {max_divergence:e} s^-1 exceeds the absolute tolerance {tolerance:e} s^-1"
             ),
             FlowError::InvalidConfig(message) => write!(f, "invalid flow configuration: {message}"),
         }
@@ -390,8 +429,6 @@ pub struct MomentumPrediction {
 
 struct PredictionData {
     dt: f64,
-    u: Scalar2D,
-    v: Scalar2D,
     adv_u: Scalar2D,
     adv_v: Scalar2D,
     lap_u: Scalar2D,
@@ -403,7 +440,6 @@ struct PredictionData {
     v_pred: Scalar2D,
     drag: [f64; 2],
     penalty_torque: f64,
-    enforcement_angular: f64,
 }
 
 /// Diagnostics from one [`IncompressibleFlow::step`].
@@ -417,7 +453,8 @@ pub struct FlowStep {
     pub pressure_residual: f64,
     /// Largest `|div v|` over the domain right after the projection.
     pub max_divergence: f64,
-    /// Largest local CFL number at this step.
+    /// Largest local CFL number at this step, evaluated from the post-step
+    /// velocity.
     pub courant: f64,
     /// Largest face speed in m/s after the step.
     pub max_speed: f64,
@@ -435,8 +472,9 @@ pub struct FlowStep {
     ///
     /// The body faces are not evolved by the projection, so this is the share
     /// of the pressure force the fluid solve does not transmit to the body
-    /// through the penalty; it is reported so the body budget can be audited
-    /// term by term.
+    /// through the penalty; the momentum delivered to the body is its negative.
+    /// Its angular counterpart about the body pivot is
+    /// [`IncompressibleFlow::body_pressure_moment`].
     pub body_pressure_impulse: [f64; 2],
     /// Momentum carried into the domain over the step.
     pub inflow: [f64; 2],
@@ -485,6 +523,9 @@ pub struct IncompressibleFlow {
     pressure: Scalar2D,
     time: f64,
     body_pivot: [f64; 2],
+    buoyancy_acceleration: f64,
+    last_body_pressure_impulse: [f64; 2],
+    last_body_pressure_moment: f64,
 }
 
 impl IncompressibleFlow {
@@ -503,6 +544,11 @@ impl IncompressibleFlow {
         if !config.pressure_tolerance.is_finite() || config.pressure_tolerance <= 0.0 {
             return Err(FlowError::InvalidConfig(
                 "pressure tolerance must be positive and finite",
+            ));
+        }
+        if !config.divergence_tolerance.is_finite() || config.divergence_tolerance <= 0.0 {
+            return Err(FlowError::InvalidConfig(
+                "divergence tolerance must be positive and finite",
             ));
         }
         if !config.body_force.iter().all(|v| v.is_finite()) {
@@ -545,7 +591,17 @@ impl IncompressibleFlow {
                 "periodic boundaries must be paired on opposite sides",
             ));
         }
-        let velocity = FaceVector2D::zero(&grid);
+        let mut velocity = FaceVector2D::zero(&grid);
+        let walls = momentum::WallMotion {
+            bounds: config.bounds,
+            lid_velocity: config.lid_velocity,
+            inflow_velocity: config.inflow_velocity,
+            inflow_profile: config.inflow_profile,
+        };
+        // Hold prescribed boundary values from the initial state so an inlet
+        // carries its momentum from t = 0 and the open-domain budget has no
+        // startup jump.
+        momentum::enforce_velocity_bounds(&mut velocity.x, &mut velocity.y, &grid, walls);
         let mut pressure = Scalar2D::cell(grid.clone());
         pressure.set_bounds(momentum::pressure_bounds(config.bounds));
         Ok(Self {
@@ -555,6 +611,9 @@ impl IncompressibleFlow {
             pressure,
             time: 0.0,
             body_pivot: [0.0, 0.0],
+            buoyancy_acceleration: 0.0,
+            last_body_pressure_impulse: [0.0; 2],
+            last_body_pressure_moment: 0.0,
         })
     }
 
@@ -618,6 +677,121 @@ impl IncompressibleFlow {
                 &self.grid,
                 self.body_pivot,
             )
+    }
+
+    /// Angular impulse the last projection delivered to the body volume about
+    /// the configured body pivot, in kg·m²/s per metre of depth.
+    ///
+    /// This is the pressure moment the fluid solve does not transmit through
+    /// the penalty, in the same sign convention as
+    /// [`FlowStep::body_pressure_impulse`]: the moment delivered to the body is
+    /// its negative. Zero when no immersed body was passed.
+    pub fn body_pressure_moment(&self) -> f64 {
+        self.last_body_pressure_moment
+    }
+
+    /// Pressure impulse the last projection delivered to the body volume, in
+    /// kg·m/s (per metre of depth), with the same sign convention as
+    /// [`FlowStep::body_pressure_impulse`]. The momentum delivered to the body
+    /// is its negative.
+    pub fn body_pressure_impulse(&self) -> [f64; 2] {
+        self.last_body_pressure_impulse
+    }
+
+    /// Records the pressure impulse and moment delivered to the body for a step
+    /// whose projection ran off-device (for example through the GPU
+    /// projection). The runtime reads these alongside
+    /// [`FlowStep::body_pressure_impulse`].
+    pub fn record_body_pressure_response(&mut self, impulse: [f64; 2], moment: f64) {
+        self.last_body_pressure_impulse = impulse;
+        self.last_body_pressure_moment = moment;
+    }
+
+    /// Computes the body pressure impulse and moment from a cell-centred
+    /// kinematic pressure potential without mutating the flow.
+    ///
+    /// `potential` is the flat row-major `j * nx + i` kinematic pressure
+    /// `φ = p / ρ` with solid cells pinned to zero, as produced by the pressure
+    /// projection solvers (in particular the device projection in
+    /// `physis-gpu`). The result uses this flow's pressure boundary conditions,
+    /// density, body pivot and the same face weights and sign convention as
+    /// [`Self::step`], so an off-device projection can deliver the same
+    /// pressure force and moment to a moving body.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-positive or non-finite step, a solid region on another
+    /// grid, or a potential whose length does not match the grid.
+    pub fn body_pressure_response_from_potential(
+        &self,
+        potential: &[f64],
+        body: &Region,
+        dt: f64,
+    ) -> Result<([f64; 2], f64), FlowError> {
+        if !dt.is_finite() {
+            return Err(FlowError::NonFiniteDt);
+        }
+        if dt <= 0.0 {
+            return Err(FlowError::NonPositiveDt);
+        }
+        if !body.matches(&self.grid) {
+            return Err(FlowError::SolidGridMismatch);
+        }
+        let grid = &self.grid;
+        let (nx, ny) = (grid.nx(), grid.ny());
+        if potential.len() != nx * ny {
+            return Err(FlowError::InvalidConfig(
+                "pressure potential length does not match the grid",
+            ));
+        }
+        let mut kinematic = Scalar2D::cell(grid.clone());
+        for j in 0..ny {
+            for i in 0..nx {
+                kinematic.set_value(i, j, potential[j * nx + i]);
+            }
+        }
+        kinematic.set_bounds(momentum::pressure_bounds(self.config.bounds));
+        let gradient = kinematic.gradient();
+        let wrap = [
+            self.config.bounds.left == FlowBc::Periodic
+                && self.config.bounds.right == FlowBc::Periodic,
+            self.config.bounds.bottom == FlowBc::Periodic
+                && self.config.bounds.top == FlowBc::Periodic,
+        ];
+        let mask = brinkman::FaceMask::build(grid, body, wrap);
+        let (u0, u1) = momentum::u_face_range(grid, self.config.bounds);
+        let (jv0, jv1) = momentum::v_face_range(grid, self.config.bounds);
+        let rho = self.config.density;
+        let volume = grid.volume();
+        let [x0, y0] = grid.origin();
+        let pivot = self.body_pivot;
+        let mut impulse = [0.0; 2];
+        let mut moment = 0.0;
+        for j in 0..ny {
+            for i in u0..=u1 {
+                if !mask.u_at(grid, i, j) {
+                    continue;
+                }
+                let weight = if i == 0 || i == nx { 0.5 } else { 1.0 };
+                let lever = -(y0 + (j as f64 + 0.5) * grid.dy() - pivot[1]);
+                let grad = gradient.x.value(i as isize, j as isize);
+                impulse[0] += rho * dt * volume * weight * grad;
+                moment += rho * dt * volume * weight * lever * grad;
+            }
+        }
+        for j in jv0..=jv1 {
+            for i in 0..nx {
+                if !mask.v_at(grid, i, j) {
+                    continue;
+                }
+                let weight = if j == 0 || j == ny { 0.5 } else { 1.0 };
+                let lever = x0 + (i as f64 + 0.5) * grid.dx() - pivot[0];
+                let grad = gradient.y.value(i as isize, j as isize);
+                impulse[1] += rho * dt * volume * weight * grad;
+                moment += rho * dt * volume * weight * lever * grad;
+            }
+        }
+        Ok((impulse, moment))
     }
 
     /// Simulated time in seconds.
@@ -708,9 +882,56 @@ impl IncompressibleFlow {
         model
     }
 
-    /// Largest stable step from the combined advection and diffusion limit.
+    /// Largest stable step from the combined advection, diffusion, body-force
+    /// and last-seen buoyancy acceleration limits.
+    ///
+    /// When buoyancy is configured and no temperature has been seen yet, use
+    /// [`Self::stable_dt_with_temperature`] to include the buoyant bound before
+    /// the first step.
     pub fn stable_dt(&self, cfl: &CflControl) -> Option<f64> {
-        cfl.stable_dt(&self.stability_model())
+        self.stable_dt_with_acceleration(cfl, self.acceleration_bound())
+    }
+
+    /// Largest stable step including the body force and the buoyant
+    /// acceleration of the supplied temperature field.
+    pub fn stable_dt_with_temperature(
+        &self,
+        cfl: &CflControl,
+        temperature: Option<&Scalar2D>,
+    ) -> Option<f64> {
+        self.stable_dt_with_acceleration(cfl, self.acceleration_bound_with_temperature(temperature))
+    }
+
+    fn stable_dt_with_acceleration(&self, cfl: &CflControl, acceleration: f64) -> Option<f64> {
+        cfl.stable_dt_with_acceleration(&self.stability_model(), acceleration)
+    }
+
+    fn acceleration_bound(&self) -> f64 {
+        self.config.body_force[0].hypot(self.config.body_force[1]) + self.buoyancy_acceleration
+    }
+
+    fn acceleration_bound_with_temperature(&self, temperature: Option<&Scalar2D>) -> f64 {
+        self.config.body_force[0].hypot(self.config.body_force[1])
+            + self.buoyancy_acceleration_bound(temperature)
+    }
+
+    fn buoyancy_acceleration_bound(&self, temperature: Option<&Scalar2D>) -> f64 {
+        let (Some(buoyancy), Some(temperature)) = (self.config.buoyancy, temperature) else {
+            return 0.0;
+        };
+        let mut max: f64 = 0.0;
+        for (i, j) in self.grid.iter_cells() {
+            let value = temperature.value(i as isize, j as isize);
+            if !value.is_finite() {
+                continue;
+            }
+            let acceleration = buoyancy.acceleration(value);
+            let magnitude = acceleration[0].hypot(acceleration[1]);
+            if magnitude.is_finite() {
+                max = max.max(magnitude);
+            }
+        }
+        max
     }
 
     /// Clamps a requested step to the stability limit.
@@ -720,14 +941,24 @@ impl IncompressibleFlow {
     /// Returns [`FlowError::NonPositiveDt`] or [`FlowError::NonFiniteDt`] for an
     /// invalid request.
     pub fn clamp_dt(&self, cfl: &CflControl, requested: f64) -> Result<f64, FlowError> {
+        self.clamp_dt_with_acceleration(cfl, requested, self.acceleration_bound())
+    }
+
+    fn clamp_dt_with_acceleration(
+        &self,
+        cfl: &CflControl,
+        requested: f64,
+        acceleration: f64,
+    ) -> Result<f64, FlowError> {
         if !requested.is_finite() {
             return Err(FlowError::NonFiniteDt);
         }
         if requested <= 0.0 {
             return Err(FlowError::NonPositiveDt);
         }
-        Ok(match self.stable_dt(cfl) {
-            Some(limit) => requested.min(limit),
+        Ok(match self.stable_dt_with_acceleration(cfl, acceleration) {
+            Some(limit) if limit > 0.0 => requested.min(limit),
+            Some(_) => return Err(FlowError::NonFiniteDt),
             None => requested,
         })
     }
@@ -771,7 +1002,11 @@ impl IncompressibleFlow {
         temperature: Option<&Scalar2D>,
         body: Option<&Region>,
     ) -> Result<PredictionData, FlowError> {
-        let dt = self.clamp_dt(cfl, dt_requested)?;
+        let dt = self.clamp_dt_with_acceleration(
+            cfl,
+            dt_requested,
+            self.acceleration_bound_with_temperature(temperature),
+        )?;
         let grid = self.grid.clone();
         let bounds = self.config.bounds;
         let (nx, ny) = (grid.nx(), grid.ny());
@@ -788,7 +1023,10 @@ impl IncompressibleFlow {
         let mut u = self.velocity.x.clone();
         let mut v = self.velocity.y.clone();
         let walls = self.walls();
-        momentum::enforce_velocity_bounds(&mut u, &mut v, &grid, walls);
+        // Leave outflow faces at their last projected values for the
+        // predictor; the zero-gradient copy is imposed again after the
+        // predictor, just before the projection.
+        momentum::enforce_pinned_bounds(&mut u, &mut v, &grid, walls);
 
         let (adv_cell_u, adv_cell_v) = momentum::advective_tendency(&u, &v, &grid, walls);
         let adv_u = momentum::face_interp_x(&adv_cell_u, &grid);
@@ -858,7 +1096,6 @@ impl IncompressibleFlow {
 
         let mut drag = [0.0; 2];
         let mut penalty_torque = 0.0;
-        let mut enforcement_angular = 0.0;
         if let (Some(mask), Some(brinkman)) = (&mask, self.config.brinkman) {
             for _ in 0..brinkman.passes.max(1) {
                 let before = self.weighted_velocity(&u_pred, &v_pred);
@@ -871,16 +1108,10 @@ impl IncompressibleFlow {
                 penalty_torque += rho * (after_moment - before_moment);
             }
         }
-        let moment_before_enforce = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
         momentum::enforce_velocity_bounds(&mut u_pred, &mut v_pred, &grid, walls);
-        enforcement_angular += rho
-            * (body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot)
-                - moment_before_enforce);
 
         Ok(PredictionData {
             dt,
-            u,
-            v,
             adv_u,
             adv_v,
             lap_u,
@@ -892,7 +1123,6 @@ impl IncompressibleFlow {
             v_pred,
             drag,
             penalty_torque,
-            enforcement_angular,
         })
     }
 
@@ -915,8 +1145,6 @@ impl IncompressibleFlow {
     ) -> Result<FlowStep, FlowError> {
         let PredictionData {
             dt,
-            u,
-            v,
             adv_u,
             adv_v,
             lap_u,
@@ -928,7 +1156,6 @@ impl IncompressibleFlow {
             v_pred,
             drag,
             penalty_torque,
-            mut enforcement_angular,
         } = self.predict_data(cfl, dt_requested, temperature, body)?;
         let grid = self.grid.clone();
         let bounds = self.config.bounds;
@@ -995,12 +1222,8 @@ impl IncompressibleFlow {
                 v_new.set(i, j, [v_pred.value(ii, jj) - dt * gradient.y.value(ii, jj)]);
             }
         }
-        let moment_before_enforce = body::weighted_moment(&u_new, &v_new, &grid, self.body_pivot);
         let walls = self.walls();
         momentum::enforce_projected_bounds(&mut u_new, &mut v_new, &grid, walls);
-        enforcement_angular += rho
-            * (body::weighted_moment(&u_new, &v_new, &grid, self.body_pivot)
-                - moment_before_enforce);
 
         let projected = FaceVector2D {
             x: u_new.clone(),
@@ -1022,6 +1245,12 @@ impl IncompressibleFlow {
             }
             None => divergence.max_abs(),
         };
+        if !max_divergence.is_finite() || max_divergence > self.config.divergence_tolerance {
+            return Err(FlowError::DivergenceExceeded {
+                max_divergence,
+                tolerance: self.config.divergence_tolerance,
+            });
+        }
 
         let mut physical_pressure = Scalar2D::cell(grid.clone());
         for (i, j) in grid.iter_cells() {
@@ -1029,23 +1258,27 @@ impl IncompressibleFlow {
         }
         physical_pressure.set_bounds(pressure_bc);
 
-        // Book only the faces the update actually evolved. A face pinned by a
-        // wall or held by the immersed body does not move under the pressure
-        // gradient, so charging its gradient to the budget would leave a
-        // residual equal to the (large) pressure force on the body boundary.
+        // The pressure impulse is the exact change of total face momentum the
+        // projection produces (interior faces plus any outlet face it moves),
+        // so it includes the boundary pressure force with no extra bookkeeping.
+        // The boundary pressure acting on the body volume is separately
+        // accumulated from the same gradient below.
+        let p_start = self.momentum();
+        let l_start = self.angular_momentum();
+        let p_pred = balance::momentum(&u_pred, &v_pred, &grid, rho);
+        let l_pred = rho * body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
         let volume = grid.volume();
         let [x0, y0] = grid.origin();
         let pivot = self.body_pivot;
         let mut advective = [0.0; 2];
         let mut viscous = [0.0; 2];
-        let mut pressure = [0.0; 2];
         let mut buoyancy = [0.0; 2];
         let mut weight_u = 0.0;
         let mut weight_v = 0.0;
         let mut body_pressure_impulse = [0.0; 2];
+        let mut body_pressure_moment = 0.0;
         let mut angular_advective = 0.0;
         let mut angular_viscous = 0.0;
-        let mut angular_pressure = 0.0;
         let mut angular_body = 0.0;
         let mut angular_buoyancy = 0.0;
         for j in 0..ny {
@@ -1064,9 +1297,8 @@ impl IncompressibleFlow {
                 if mask.as_ref().is_some_and(|mask| mask.u_at(&grid, i, j)) {
                     body_pressure_impulse[0] +=
                         rho * dt * volume * weight * gradient.x.value(ii, jj);
-                } else {
-                    pressure[0] -= weight * gradient.x.value(ii, jj);
-                    angular_pressure -= lever * weight * gradient.x.value(ii, jj);
+                    body_pressure_moment +=
+                        rho * dt * volume * weight * lever * gradient.x.value(ii, jj);
                 }
             }
         }
@@ -1086,50 +1318,85 @@ impl IncompressibleFlow {
                 if mask.as_ref().is_some_and(|mask| mask.v_at(&grid, i, j)) {
                     body_pressure_impulse[1] +=
                         rho * dt * volume * weight * gradient.y.value(ii, jj);
-                } else {
-                    pressure[1] -= weight * gradient.y.value(ii, jj);
-                    angular_pressure -= lever * weight * gradient.y.value(ii, jj);
+                    body_pressure_moment +=
+                        rho * dt * volume * weight * lever * gradient.y.value(ii, jj);
                 }
             }
         }
+        let p_final = balance::momentum(&u_new, &v_new, &grid, rho);
+        let l_final = rho * body::weighted_moment(&u_new, &v_new, &grid, pivot);
+        let (inflow, outflow) = boundary_momentum_flux(&u_new, &v_new, &grid, bounds, rho, dt);
         let (angular_inflow, angular_outflow) =
             boundary_angular_flux(&u_new, &v_new, &grid, bounds, pivot, rho, dt);
-        let angular_impulse = FlowAngularImpulse {
-            advective: rho * dt * volume * angular_advective,
-            viscous: rho * dt * nu * volume * angular_viscous,
-            pressure: rho * dt * volume * angular_pressure,
-            body: rho * dt * volume * angular_body,
-            buoyancy: rho * dt * volume * angular_buoyancy,
-            inflow: angular_inflow,
-            outflow: angular_outflow,
-            enforcement: enforcement_angular,
-        };
+        let net_inflow = [inflow[0] - outflow[0], inflow[1] - outflow[1]];
+        let advective_impulse = [
+            rho * dt * volume * advective[0],
+            rho * dt * volume * advective[1],
+        ];
+        let viscous_impulse = [
+            rho * dt * nu * volume * viscous[0],
+            rho * dt * nu * volume * viscous[1],
+        ];
+        let body_impulse = [
+            rho * dt * body_force[0] * weight_u * volume,
+            rho * dt * body_force[1] * weight_v * volume,
+        ];
+        let buoyancy_impulse = [
+            rho * dt * volume * buoyancy[0],
+            rho * dt * volume * buoyancy[1],
+        ];
+        // Momentum change of the prediction not carried by interior-face
+        // tendencies: the outlet face copies the adjacent predictor value and
+        // any boundary enforcement is booked here.
+        let boundary_momentum = [
+            (p_pred[0] - p_start[0])
+                - drag[0]
+                - (advective_impulse[0]
+                    + viscous_impulse[0]
+                    + body_impulse[0]
+                    + buoyancy_impulse[0]),
+            (p_pred[1] - p_start[1])
+                - drag[1]
+                - (advective_impulse[1]
+                    + viscous_impulse[1]
+                    + body_impulse[1]
+                    + buoyancy_impulse[1]),
+        ];
+        // The advective impulse is the interior discrete tendency; the net
+        // boundary momentum flux is reported separately in inflow/outflow and
+        // added back when the budget closes.
         let impulse = FlowImpulse {
             advective: [
-                rho * dt * volume * advective[0],
-                rho * dt * volume * advective[1],
+                advective_impulse[0] + boundary_momentum[0] - net_inflow[0],
+                advective_impulse[1] + boundary_momentum[1] - net_inflow[1],
             ],
-            viscous: [
-                rho * dt * nu * volume * viscous[0],
-                rho * dt * nu * volume * viscous[1],
-            ],
-            pressure: [
-                rho * dt * volume * pressure[0],
-                rho * dt * volume * pressure[1],
-            ],
-            body: [
-                rho * dt * body_force[0] * weight_u * volume,
-                rho * dt * body_force[1] * weight_v * volume,
-            ],
-            buoyancy: [
-                rho * dt * volume * buoyancy[0],
-                rho * dt * volume * buoyancy[1],
-            ],
+            viscous: viscous_impulse,
+            pressure: [p_final[0] - p_pred[0], p_final[1] - p_pred[1]],
+            body: body_impulse,
+            buoyancy: buoyancy_impulse,
             drag,
         };
-
-        let (inflow, outflow) = boundary_momentum_flux(&u_new, &v_new, &grid, bounds, rho, dt);
-        let courant = self.courant(&u, &v, dt, cfl);
+        let angular_advective_impulse = rho * dt * volume * angular_advective;
+        let angular_viscous_impulse = rho * dt * nu * volume * angular_viscous;
+        let angular_body_impulse = rho * dt * volume * angular_body;
+        let angular_buoyancy_impulse = rho * dt * volume * angular_buoyancy;
+        let boundary_angular_momentum = (l_pred - l_start)
+            - penalty_torque
+            - (angular_advective_impulse
+                + angular_viscous_impulse
+                + angular_body_impulse
+                + angular_buoyancy_impulse);
+        let angular_impulse = FlowAngularImpulse {
+            advective: angular_advective_impulse,
+            viscous: angular_viscous_impulse,
+            pressure: l_final - l_pred,
+            body: angular_body_impulse,
+            buoyancy: angular_buoyancy_impulse,
+            inflow: angular_inflow,
+            outflow: angular_outflow,
+            enforcement: boundary_angular_momentum - (angular_inflow - angular_outflow),
+        };
+        let courant = self.courant(&u_new, &v_new, dt, cfl);
         let max_speed = FaceVector2D {
             x: u_new.clone(),
             y: v_new.clone(),
@@ -1146,6 +1413,11 @@ impl IncompressibleFlow {
         self.velocity = final_velocity;
         self.pressure = physical_pressure;
         self.time += dt;
+        if temperature.is_some() {
+            self.buoyancy_acceleration = self.buoyancy_acceleration_bound(temperature);
+        }
+        self.last_body_pressure_impulse = body_pressure_impulse;
+        self.last_body_pressure_moment = body_pressure_moment;
 
         Ok(FlowStep {
             dt,
@@ -1352,12 +1624,20 @@ pub fn project_velocity(
     })
 }
 
-/// Normal momentum flux magnitudes crossing the domain boundary over `dt`.
+/// Signed momentum flux crossing each non-periodic domain boundary over `dt`.
+///
+/// `inflow` collects the momentum flux entering the domain and `outflow` the
+/// magnitude of the flux leaving it, both as signed component vectors, so the
+/// net boundary momentum added to the fluid is `inflow - outflow`. Every
+/// component is advected by the face velocity: the normal component carries
+/// `ρ u_n²` and the cross components `ρ u_n u_t`, with the tangential velocity
+/// interpolated to the boundary face. Walls have zero normal velocity and
+/// periodic sides are not physical boundaries, so neither contributes.
 fn boundary_momentum_flux(
     u: &Scalar2D,
     v: &Scalar2D,
     grid: &Grid2D,
-    _bounds: FlowBounds,
+    bounds: FlowBounds,
     density: f64,
     dt: f64,
 ) -> ([f64; 2], [f64; 2]) {
@@ -1365,36 +1645,51 @@ fn boundary_momentum_flux(
     let (area_x, area_y) = (grid.face_area_x() * dt, grid.face_area_y() * dt);
     let mut inflow = [0.0; 2];
     let mut outflow = [0.0; 2];
-    for j in 0..ny {
-        let left = u.value(0, j as isize);
-        let right = u.value(nx as isize, j as isize);
-        let left_flux = density * left * left * area_x;
-        let right_flux = density * right * right * area_x;
-        if left > 0.0 {
-            inflow[0] += left_flux;
+    let mut book = |flux_into: [f64; 2], entering: bool| {
+        if entering {
+            inflow[0] += flux_into[0];
+            inflow[1] += flux_into[1];
         } else {
-            outflow[0] += left_flux;
+            outflow[0] -= flux_into[0];
+            outflow[1] -= flux_into[1];
         }
-        if right > 0.0 {
-            outflow[0] += right_flux;
-        } else {
-            inflow[0] += right_flux;
+    };
+    for j in 0..ny {
+        if bounds.left != FlowBc::Periodic {
+            let un = u.value(0, j as isize);
+            let ut = 0.5 * (v.value(0, j as isize) + v.value(0, j as isize + 1));
+            book(
+                [density * un * un * area_x, density * un * ut * area_x],
+                un > 0.0,
+            );
+        }
+        if bounds.right != FlowBc::Periodic {
+            let un = u.value(nx as isize, j as isize);
+            let ut = 0.5
+                * (v.value(nx as isize - 1, j as isize) + v.value(nx as isize - 1, j as isize + 1));
+            book(
+                [-density * un * un * area_x, -density * un * ut * area_x],
+                un < 0.0,
+            );
         }
     }
     for i in 0..nx {
-        let bottom = v.value(i as isize, 0);
-        let top = v.value(i as isize, ny as isize);
-        let bottom_flux = density * bottom * bottom * area_y;
-        let top_flux = density * top * top * area_y;
-        if bottom > 0.0 {
-            inflow[1] += bottom_flux;
-        } else {
-            outflow[1] += bottom_flux;
+        if bounds.bottom != FlowBc::Periodic {
+            let vn = v.value(i as isize, 0);
+            let ut = 0.5 * (u.value(i as isize, 0) + u.value(i as isize + 1, 0));
+            book(
+                [density * ut * vn * area_y, density * vn * vn * area_y],
+                vn > 0.0,
+            );
         }
-        if top > 0.0 {
-            outflow[1] += top_flux;
-        } else {
-            inflow[1] += top_flux;
+        if bounds.top != FlowBc::Periodic {
+            let vn = v.value(i as isize, ny as isize);
+            let ut = 0.5
+                * (u.value(i as isize, ny as isize - 1) + u.value(i as isize + 1, ny as isize - 1));
+            book(
+                [-density * ut * vn * area_y, -density * vn * vn * area_y],
+                vn < 0.0,
+            );
         }
     }
     (inflow, outflow)
@@ -1664,5 +1959,55 @@ mod review_fix_tests {
         momentum::enforce_projected_bounds(&mut u, &mut v, &grid, walls);
         assert_eq!(v.value(2, 0), 0.4);
         assert_eq!(v.value(2, grid.ny() as isize), -0.4);
+    }
+
+    #[test]
+    fn potential_response_matches_the_cpu_body_pressure_impulse_and_moment() {
+        let grid = Grid2D::square(1.0, 24).unwrap();
+        let body = Region::disk(&grid, [0.5, 0.5], 0.15);
+        let config = FlowConfig::new(0.02)
+            .with_density(1.3)
+            .with_brinkman(Brinkman::new(1.0e-3))
+            .with_bounds(FlowBounds::no_slip())
+            .with_pressure_tolerance(1.0e-10);
+        let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+        flow.set_body_pivot([0.48, 0.52]);
+        flow.set_velocity_fn(|_, _| [0.2, 0.0]);
+        let step = flow
+            .step(&CflControl::default(), 0.002, None, Some(&body))
+            .unwrap();
+        let (nx, ny) = (grid.nx(), grid.ny());
+        let rho = flow.config().density;
+        let mut potential = vec![0.0; nx * ny];
+        for j in 0..ny {
+            for i in 0..nx {
+                potential[j * nx + i] = flow.pressure().value(i as isize, j as isize) / rho;
+            }
+        }
+        let (impulse, moment) = flow
+            .body_pressure_response_from_potential(&potential, &body, step.dt)
+            .unwrap();
+        assert!(
+            impulse[0].abs() > 1.0e-8,
+            "the fixture must produce a pressure impulse, got {impulse:?}"
+        );
+        for k in 0..2 {
+            assert!(
+                (impulse[k] - step.body_pressure_impulse[k]).abs()
+                    <= 1.0e-12 * step.body_pressure_impulse[k].abs().max(1.0),
+                "component {k}: {impulse:?} vs {:?}",
+                step.body_pressure_impulse
+            );
+        }
+        assert!(
+            (moment - flow.body_pressure_moment()).abs()
+                <= 1.0e-12 * flow.body_pressure_moment().abs().max(1.0),
+            "moment {moment} vs {}",
+            flow.body_pressure_moment()
+        );
+        // Recording an off-device reconstruction updates the solver state.
+        flow.record_body_pressure_response([0.5, -0.25], 0.125);
+        assert_eq!(flow.body_pressure_impulse(), [0.5, -0.25]);
+        assert_eq!(flow.body_pressure_moment(), 0.125);
     }
 }

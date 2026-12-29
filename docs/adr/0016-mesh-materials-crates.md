@@ -24,9 +24,10 @@ reports and checkpoints use small hand-written codecs for fixed schemas.
 
 ## Decision
 
-Two new dependency-free crates, `physis-mesh` and `physis-materials`,
-std-only, with the CLI consuming them through two inspection commands.
-Solvers and the existing `solid` path are unchanged.
+Two new crates, `physis-mesh` (std-only) and `physis-materials` (std plus
+the workspace's `physis-core` for unit parsing/conversion), with the CLI
+consuming them through two inspection commands. Solver paths and the
+existing `solid` path are otherwise unchanged.
 
 - **`physis-mesh`** owns:`TetMesh`/`TriMesh`/`HexMesh` index buffers and
   signed-volume helpers; `quality` diagnostics (`tet_quality`,
@@ -40,7 +41,8 @@ Solvers and the existing `solid` path are unchanged.
   Kuhn-decomposed grid; and `refine` red/trilinear subdivision with
   volume-preserving `RefinementReport`s.
 - **`physis-materials`** owns: `MaterialRecord`/`Property` with nominal
-  values at 293.15 K, a linear temperature-coefficient model, inclusive
+  values at 293.15 K, a quadratic temperature-coefficient model (most
+  properties constant; water and dry-air density fitted), inclusive
   applicable temperature/pressure ranges, and per-record source,
   constitutive label and notes; a 14-record builtin library spanning
   all 13 material classes at revision 1 (handbook nominal values with
@@ -101,9 +103,8 @@ Solvers and the existing `solid` path are unchanged.
 - **Certified-grade material data.** No measurement-with-uncertainty
   campaign backs the builtin values, so no E4/E5-style claim is made;
   the records state handbook-typical provenance and typical-spread
-  uncertainties in-band, and the temperature model is one linear
-  coefficient per property (nonzero for exactly two builtin density
-  properties).
+  uncertainties in-band, and the temperature model is quadratic per
+  property (nonzero only for the two fitted builtin density properties).
 
 ## Consequences
 
@@ -126,4 +127,3 @@ Solvers and the existing `solid` path are unchanged.
   repair and SDF meshing at E2; materials registry at E1) backed by
   PM-13..PM-15 in the evidence registry. No other solver consumes these
   crates yet, so no existing numerical path changes behaviour.
-

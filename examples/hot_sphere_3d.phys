@@ -20,7 +20,9 @@ body Sphere : RigidBody<Steel> {
     field T_s : Scalar<K> @Cell over self = 600.0<K>
 }
 
-law FluidMomentum(m: Water) over Tank \ Sphere conserves momentum {
+// Buoyancy is an external body force, so the momentum balance is not a strict
+// conservation law and makes no `conserves momentum` claim.
+law FluidMomentum(m: Water) over Tank \ Sphere {
     let sigma : SymTensor<Pa> = -p * I + m.mu * (∇v + (∇v)^T)
     let f_buoy : Vector<N/m³> = m.rho0 * g * (1.0 - m.beta * (T - m.T_ref))
     m.rho0 * (∂v/∂t + (v · ∇)v) == ∇ · sigma + f_buoy

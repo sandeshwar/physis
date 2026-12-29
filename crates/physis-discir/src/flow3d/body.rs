@@ -2,21 +2,29 @@
 //!
 //! The immersed body is a sphere of radius `a`, density `ρ_s` and mass
 //! `m = ρ_s · 4/3 π a³`. Its translation is driven by the reaction to the
-//! Brinkman penalization,
+//! Brinkman penalization plus the pressure force the projection delivers to the
+//! body volume,
 //!
 //! ```text
-//! m dv/dt = -∫_body ρ (v_s - v)/η dV + (ρ_s - ρ_f) · 4/3 π a³ · g,
+//! m dv/dt = -∫_body ρ (v_s - v)/η dV - F_pressure + (ρ_s - ρ_f) · 4/3 π a³ · g,
 //! ```
 //!
 //! where the volume integral is the face-weighted momentum sink the flow step
 //! books as [`FlowImpulse3D::drag`](super::FlowImpulse3D). Every face that
 //! touches a body cell contributes its own control volume, so the sum is the
-//! discrete force of the fluid on the sphere, plus any declared external force
-//! [`RigidBody3D::external_force`]. A uniform interface traction `t` on the
-//! sphere's surface enters as that force, `F = t ∮ dA = t · 4πa²` for a sphere,
-//! and has zero moment about the centre, so it adds no torque. At rest in still
-//! fluid both terms vanish, which is what makes a neutrally buoyant sphere stay
-//! put.
+//! discrete Brinkman traction; the pressure projection leaves the body faces at
+//! their penalized value, so the pressure force on the sphere is the separate
+//! impulse reported as [`FlowStep3D::body_pressure_impulse`](super::FlowStep3D)
+//! (with the force on the body equal to its negative). Together they are the
+//! hydrodynamic force the fluid exerts on the sphere, plus any declared
+//! external force [`RigidBody3D::external_force`]. A uniform interface traction
+//! `t` on the sphere's surface enters as that force, `F = t ∮ dA = t · 4πa²` for
+//! a sphere, and has zero moment about the centre, so it adds no torque. At
+//! rest in still fluid both terms vanish, which is what makes a neutrally
+//! buoyant sphere stay put. Passing the pressure term is opt-in through
+//! [`RigidBody3D::advance_with_pressure`]; [`RigidBody3D::advance`] keeps the
+//! older penalty-only coupling for callers that already add pressure
+//! explicitly.
 //!
 //! The sphere's velocity, centre and [`Region3D`] are advanced with the flow's
 //! own step, `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, and the mask is
@@ -284,6 +292,47 @@ impl RigidBody3D {
         added_inertia: f64,
         domain: Option<&Grid3D>,
     ) -> Result<BodyStep3D, BodyError3D> {
+        self.advance_with_pressure(
+            dt,
+            fluid_impulse,
+            [0.0; 3],
+            fluid_torque,
+            [0.0; 3],
+            added_mass,
+            added_inertia,
+            domain,
+        )
+    }
+
+    /// Advances the body by `dt` with both the Brinkman reaction and the
+    /// pressure impulse the projection delivered to the body volume.
+    ///
+    /// `fluid_impulse` is the momentum the penalty added to the fluid
+    /// ([`super::FlowImpulse3D::drag`]); the reaction on the body is its
+    /// negative. `pressure_impulse` is the momentum the pressure force
+    /// delivered to the body, i.e. the negative of
+    /// [`super::FlowStep3D::body_pressure_impulse`]; likewise
+    /// `pressure_torque` is the negative of
+    /// [`super::FlowStep3D::body_pressure_torque`]. `fluid_torque` is the
+    /// angular impulse the penalty delivered to the fluid. The remaining
+    /// arguments are as in [`Self::advance`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-positive step, a state that becomes non-finite, or a body
+    /// larger than the domain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_with_pressure(
+        &mut self,
+        dt: f64,
+        fluid_impulse: [f64; 3],
+        pressure_impulse: [f64; 3],
+        fluid_torque: [f64; 3],
+        pressure_torque: [f64; 3],
+        added_mass: f64,
+        added_inertia: f64,
+        domain: Option<&Grid3D>,
+    ) -> Result<BodyStep3D, BodyError3D> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(BodyError3D::InvalidStep);
         }
@@ -294,9 +343,10 @@ impl RigidBody3D {
         let mut force = [0.0; 3];
         let mut torque = [0.0; 3];
         for k in 0..3 {
-            force[k] =
-                -fluid_impulse[k] / dt + net_weight * self.gravity[k] + self.external_force[k];
-            torque[k] = -fluid_torque[k] / dt;
+            force[k] = (-fluid_impulse[k] + pressure_impulse[k]) / dt
+                + net_weight * self.gravity[k]
+                + self.external_force[k];
+            torque[k] = (-fluid_torque[k] + pressure_torque[k]) / dt;
         }
         let previous = self.velocity;
         let mut velocity = [0.0; 3];
@@ -492,6 +542,28 @@ impl From<BodyError3D> for Flow3DBodyError {
     }
 }
 
+/// Saved pre-projection state for a device-projected coupled 3D body step.
+///
+/// Produced by [`Flow3DBody::stage_for_device_projection_flow`] and consumed
+/// by [`Flow3DBody::finish_device_projection`]. The staged [`FlowStep3D`] holds
+/// the pre-projection diagnostics; the caller runs the device projector on the
+/// flow, updates the staged step's projection diagnostics, reconstructs the
+/// pressure response with
+/// [`IncompressibleFlow3D::body_pressure_response_from_potential`], and passes
+/// both to the finish method.
+#[derive(Clone, Debug)]
+pub struct Flow3DBodyStage {
+    /// Staged flow step before the external pressure projection.
+    pub flow: FlowStep3D,
+    region_before: Region3D,
+    added_mass: f64,
+    added_inertia: f64,
+    carried_mass: f64,
+    carried_inertia: f64,
+    total_before: [f64; 3],
+    total_angular_before: [f64; 3],
+}
+
 /// A rigid sphere coupled to an [`IncompressibleFlow3D`].
 ///
 /// The flow configuration must carry a [`Brinkman3D`](super::Brinkman3D)
@@ -652,29 +724,66 @@ impl Flow3DBody {
         &mut self,
         advance: impl FnOnce(&mut IncompressibleFlow3D, &Region3D) -> Result<FlowStep3D, FlowError3D>,
     ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
-        self.stage_body()?;
-        let density = self.flow.config().density;
-        let added_mass = self.body.added_mass(density, &self.region, &self.grid);
-        let added_inertia = self
-            .body
-            .rotational_added_inertia(density, &self.region, &self.grid);
-        let carried_mass = self.body.mass() + added_mass;
-        let carried_inertia = self.body.moment_of_inertia() + added_inertia;
+        let stage = self.begin_stage(advance)?;
+        let pressure_impulse = stage.flow.body_pressure_impulse;
+        let pressure_torque = stage.flow.body_pressure_torque;
+        self.finish_device_projection(stage, pressure_impulse, pressure_torque)
+    }
 
-        let fluid_before = self.flow.momentum();
-        let body_before = scale3(self.body.velocity, carried_mass);
-        let total_before = add3(fluid_before, body_before);
-        let fluid_angular_before = self.flow.angular_momentum();
-        let body_angular_before = scale3(self.body.angular_velocity, carried_inertia);
-        let total_angular_before = add3(fluid_angular_before, body_angular_before);
+    /// Stages the flow half of a device-projected coupled step without
+    /// advancing the body.
+    ///
+    /// The caller computes the momentum prediction (typically on the device),
+    /// runs the pressure projection, updates the staged step's projection
+    /// diagnostics, reconstructs the pressure response with
+    /// [`IncompressibleFlow3D::body_pressure_response_from_potential`], and then
+    /// calls [`Self::finish_device_projection`]. Keeping the body advance in
+    /// the finish step lets the reconstructed pressure impulse and torque drive
+    /// the body exactly as on the host.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a body that has left the domain or an invalid staged prediction.
+    pub fn stage_for_device_projection_flow(
+        &mut self,
+        cfl: &CflControl3D,
+        prediction: MomentumPrediction3D,
+    ) -> Result<Flow3DBodyStage, Flow3DBodyError> {
+        self.begin_stage(|flow, _| flow.stage_for_device_projection(cfl, prediction))
+    }
 
-        let flow_step = advance(&mut self.flow, &self.region)?;
-        let body_step = self.body.advance(
+    /// Advances the body and closes the coupled audits after an external
+    /// projector has updated the flow staged by
+    /// [`Self::stage_for_device_projection_flow`].
+    ///
+    /// `body_pressure_impulse` and `body_pressure_torque` use the field
+    /// convention of [`FlowStep3D::body_pressure_impulse`] and
+    /// [`FlowStep3D::body_pressure_torque`]: the momentum delivered to the body
+    /// is their negative. They are recorded on the returned flow step and
+    /// included in the body force, body torque and both coupled audits.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a body that leaves the domain or a non-finite body update.
+    pub fn finish_device_projection(
+        &mut self,
+        mut stage: Flow3DBodyStage,
+        body_pressure_impulse: [f64; 3],
+        body_pressure_torque: [f64; 3],
+    ) -> Result<Flow3DBodyStep, Flow3DBodyError> {
+        stage.flow.body_pressure_impulse = body_pressure_impulse;
+        stage.flow.body_pressure_torque = body_pressure_torque;
+        let flow_step = stage.flow;
+        let pressure_impulse = scale3(flow_step.body_pressure_impulse, -1.0);
+        let pressure_torque = scale3(flow_step.body_pressure_torque, -1.0);
+        let body_step = self.body.advance_with_pressure(
             flow_step.dt,
             flow_step.impulse.drag,
+            pressure_impulse,
             flow_step.penalty_torque,
-            added_mass,
-            added_inertia,
+            pressure_torque,
+            stage.added_mass,
+            stage.added_inertia,
             Some(&self.grid),
         )?;
 
@@ -686,11 +795,11 @@ impl Flow3DBody {
             }
             .into());
         }
-        let region_changed = next_region != self.region;
+        let region_changed = next_region != stage.region_before;
         self.region = next_region;
 
         let fluid_after = self.flow.momentum();
-        let body_after = scale3(self.body.velocity, carried_mass);
+        let body_after = scale3(self.body.velocity, stage.carried_mass);
         let total_after = add3(fluid_after, body_after);
 
         let net_weight = (self.body.density - self.body.fluid_density) * self.body.volume();
@@ -703,6 +812,7 @@ impl Flow3DBody {
             flow_step.impulse.buoyancy,
             scale3(self.body.gravity, net_weight * flow_step.dt),
             scale3(self.body.external_force, flow_step.dt),
+            pressure_impulse,
             body_step.wall_impulse,
             scale3(
                 [
@@ -719,14 +829,14 @@ impl Flow3DBody {
         }
         let mut momentum_residual = [0.0; 3];
         for k in 0..3 {
-            momentum_residual[k] = total_after[k] - total_before[k] - expected[k];
+            momentum_residual[k] = total_after[k] - stage.total_before[k] - expected[k];
         }
-        let momentum_scale = magnitude3(total_before)
+        let momentum_scale = magnitude3(stage.total_before)
             .max(magnitude3(total_after))
             .max(magnitude3(expected));
 
         let fluid_angular_after = self.flow.angular_momentum();
-        let body_angular_after = scale3(self.body.angular_velocity, carried_inertia);
+        let body_angular_after = scale3(self.body.angular_velocity, stage.carried_inertia);
         let total_angular_after = add3(fluid_angular_after, body_angular_after);
         let angular = flow_step.angular_impulse;
         let boundary_angular = add3(angular.inflow, scale3(angular.outflow, -1.0));
@@ -739,6 +849,7 @@ impl Flow3DBody {
             angular.buoyancy,
             boundary_angular,
             angular.enforcement,
+            pressure_torque,
         ] {
             for k in 0..3 {
                 expected_angular[k] += term[k];
@@ -747,9 +858,9 @@ impl Flow3DBody {
         let mut angular_residual = [0.0; 3];
         for k in 0..3 {
             angular_residual[k] =
-                total_angular_after[k] - total_angular_before[k] - expected_angular[k];
+                total_angular_after[k] - stage.total_angular_before[k] - expected_angular[k];
         }
-        let angular_scale = magnitude3(total_angular_before)
+        let angular_scale = magnitude3(stage.total_angular_before)
             .max(magnitude3(total_angular_after))
             .max(magnitude3(expected_angular));
 
@@ -761,6 +872,39 @@ impl Flow3DBody {
             momentum_scale,
             angular_residual,
             angular_scale,
+        })
+    }
+
+    fn begin_stage(
+        &mut self,
+        advance: impl FnOnce(&mut IncompressibleFlow3D, &Region3D) -> Result<FlowStep3D, FlowError3D>,
+    ) -> Result<Flow3DBodyStage, Flow3DBodyError> {
+        self.stage_body()?;
+        let density = self.flow.config().density;
+        let added_mass = self.body.added_mass(density, &self.region, &self.grid);
+        let added_inertia = self
+            .body
+            .rotational_added_inertia(density, &self.region, &self.grid);
+        let carried_mass = self.body.mass() + added_mass;
+        let carried_inertia = self.body.moment_of_inertia() + added_inertia;
+        let region_before = self.region.clone();
+        let fluid_before = self.flow.momentum();
+        let total_before = add3(fluid_before, scale3(self.body.velocity, carried_mass));
+        let fluid_angular_before = self.flow.angular_momentum();
+        let total_angular_before = add3(
+            fluid_angular_before,
+            scale3(self.body.angular_velocity, carried_inertia),
+        );
+        let flow = advance(&mut self.flow, &region_before)?;
+        Ok(Flow3DBodyStage {
+            flow,
+            region_before,
+            added_mass,
+            added_inertia,
+            carried_mass,
+            carried_inertia,
+            total_before,
+            total_angular_before,
         })
     }
 
@@ -841,5 +985,39 @@ mod tests {
         assert!((step.velocity[2] - expected[2]).abs() < 1e-15);
         assert!(step.centre[0] > 0.5 && step.centre[1] < 0.5 && step.centre[2] > 0.5);
         assert_eq!(step.torque, [0.0; 3]);
+    }
+
+    #[test]
+    fn pressure_impulse_and_torque_reach_the_3d_body() {
+        let mut ball =
+            RigidBody3D::new([0.5, 0.5, 0.5], [0.0; 3], 0.05, 998.0, 998.0, [0.0; 3]).unwrap();
+        let dt = 1.0e-3;
+        let step = ball
+            .advance_with_pressure(
+                dt,
+                [0.0, 20.0, 0.0],
+                [0.0, 0.3, 0.0],
+                [0.0, 0.0, 1.0e-6],
+                [0.0, 0.0, 2.0e-6],
+                0.0,
+                0.0,
+                None,
+            )
+            .unwrap();
+        assert!(
+            (step.force[1] - (0.3 - 20.0) / dt).abs() < 1e-9,
+            "{:?}",
+            step.force
+        );
+        assert!((step.torque[2] - 1.0e-3).abs() < 1e-12, "{:?}", step.torque);
+        assert!(step.velocity[1] < 0.0);
+        let drag_only = RigidBody3D::new([0.5, 0.5, 0.5], [0.0; 3], 0.05, 998.0, 998.0, [0.0; 3])
+            .unwrap()
+            .advance(dt, [0.0, 20.0, 0.0], [0.0, 0.0, 1.0e-6], 0.0, 0.0, None)
+            .unwrap();
+        assert!(
+            step.velocity[1] > drag_only.velocity[1],
+            "an upward pressure impulse must reduce the downward acceleration"
+        );
     }
 }

@@ -16,6 +16,14 @@
 //! Velocities live on the staggered (half-step) grid, which makes the update a
 //! leapfrog integrator: for a body under constant gravity and no stress the
 //! particle trajectory is the exact parabola, not a first-order Euler one.
+//! After a step the particle state holds positions and `F` at the integer time
+//! `t` and the **shadow velocity** `v^{n+1/2}` at `t − dt/2`; reports label that
+//! instant as [`StepReport::velocity_time`]. The reported `total_energy` is the
+//! consistent leapfrog shadow energy
+//! `K(v^{n+1/2}) + ½(W^n + W^{n+1}) + ½(V_g^n + V_g^{n+1})`, which removes the
+//! O(dt) diagnostic drift of pairing a half-step kinetic energy with an
+//! integer-step potential; `instantaneous_energy` is the raw sum of the three
+//! reported components at `time`.
 
 use std::fmt;
 
@@ -107,16 +115,27 @@ pub struct StepReport {
     pub step: usize,
     /// Time at the end of the step (s).
     pub time: f64,
+    /// Time at which the reported particle velocity, momentum and kinetic
+    /// energy are evaluated (s). The leapfrog solver carries the shadow
+    /// velocity at `time − dt/2`, so this is `time − dt/2` after a step and
+    /// equals `time` before the first step.
+    pub velocity_time: f64,
     /// Particle momentum `Σ m v` (kg·m/s).
     pub momentum: [f64; 3],
-    /// Kinetic energy `Σ ½ m |v|²` (J).
+    /// Shadow kinetic energy `Σ ½ m |v|²` at `velocity_time` (J).
     pub kinetic_energy: f64,
     /// Strain energy `Σ V⁰ ψ(F)` (J).
     pub elastic_energy: f64,
     /// Gravitational potential `-Σ m g·x` (J).
     pub gravitational_energy: f64,
-    /// Sum of the three energies (J).
+    /// Consistent leapfrog shadow total energy,
+    /// `K(v^{n+1/2}) + ½(W^n + W^{n+1}) + ½(V_g^n + V_g^{n+1})` (J), with `W`
+    /// the elastic energy and `V_g` the gravitational potential. This is the
+    /// conserved diagnostic under a constant gravitational field.
     pub total_energy: f64,
+    /// Instantaneous sum of the three reported components,
+    /// `kinetic_energy + elastic_energy + gravitational_energy` (J).
+    pub instantaneous_energy: f64,
     /// Largest particle displacement since the initial state (m).
     pub max_displacement: f64,
     /// Momentum in the particle state immediately after the scatter.
@@ -141,8 +160,11 @@ pub struct Mpm {
     config: MpmConfig,
     initial_positions: Vec<[f64; 3]>,
     time: f64,
+    velocity_time: f64,
     steps: usize,
     primed: bool,
+    energy_before_elastic: f64,
+    energy_before_potential: f64,
 }
 
 impl Mpm {
@@ -155,16 +177,23 @@ impl Mpm {
     ) -> Self {
         let initial_positions = particles.iter().map(|p| p.position).collect();
         let grid = NodeGrid::new(geometry);
-        Self {
+        let mut mpm = Self {
             grid,
             material,
             particles,
             config,
             initial_positions,
             time: 0.0,
+            velocity_time: 0.0,
             steps: 0,
             primed: false,
-        }
+            energy_before_elastic: 0.0,
+            energy_before_potential: 0.0,
+        };
+        let (stored, potential) = mpm.stored_and_potential();
+        mpm.energy_before_elastic = stored;
+        mpm.energy_before_potential = potential;
+        mpm
     }
 
     /// The background node grid.
@@ -197,6 +226,12 @@ impl Mpm {
         self.time
     }
 
+    /// Time at which the reported particle velocity and kinetic energy are
+    /// evaluated (s): `time − dt/2` after a step, `time` before the first step.
+    pub fn velocity_time(&self) -> f64 {
+        self.velocity_time
+    }
+
     /// Steps completed so far.
     pub fn steps(&self) -> usize {
         self.steps
@@ -216,8 +251,28 @@ impl Mpm {
         out
     }
 
-    /// Kinetic, elastic and gravitational energy, and their sum.
+    /// Kinetic, elastic and gravitational energy, and the consistent leapfrog
+    /// shadow total.
+    ///
+    /// Index 3 is `K(v^{n+1/2}) + ½(W^n + W^{n+1}) + ½(V_g^n + V_g^{n+1})`, which
+    /// is conserved to O(dt²) by the leapfrog step; the instantaneous sum of
+    /// the components is returned separately by [`Self::instantaneous_energy`].
     pub fn energies(&self) -> [f64; 4] {
+        let (kinetic, elastic, potential) = self.energy_components();
+        let total = kinetic
+            + 0.5 * (self.energy_before_elastic + elastic)
+            + 0.5 * (self.energy_before_potential + potential);
+        [kinetic, elastic, potential, total]
+    }
+
+    /// Instantaneous sum `K + W + V_g` at the integer time (J).
+    pub fn instantaneous_energy(&self) -> f64 {
+        let (kinetic, elastic, potential) = self.energy_components();
+        kinetic + elastic + potential
+    }
+
+    /// Kinetic, elastic and gravitational components at the current state (J).
+    fn energy_components(&self) -> (f64, f64, f64) {
         let mut kinetic = Kahan::new();
         let mut elastic = Kahan::new();
         let mut potential = Kahan::new();
@@ -232,8 +287,13 @@ impl Mpm {
             let height = dot(self.config.gravity, particle.position);
             potential.add(-particle.mass * height);
         }
-        let total = kinetic.value() + elastic.value() + potential.value();
-        [kinetic.value(), elastic.value(), potential.value(), total]
+        (kinetic.value(), elastic.value(), potential.value())
+    }
+
+    /// Stored elastic and gravitational energies at the current state (J).
+    fn stored_and_potential(&self) -> (f64, f64) {
+        let (_, elastic, potential) = self.energy_components();
+        (elastic, potential)
     }
 
     /// Largest displacement since the initial state (m).
@@ -277,6 +337,7 @@ impl Mpm {
                 *component -= 0.5 * dt * value;
             }
         }
+        self.velocity_time = self.time - 0.5 * dt;
         self.primed = true;
         Ok(())
     }
@@ -303,6 +364,9 @@ impl Mpm {
 
     /// Advances one step and returns the drift audit.
     pub fn step(&mut self) -> Result<StepReport, StepError> {
+        let (before_elastic, before_potential) = self.stored_and_potential();
+        self.energy_before_elastic = before_elastic;
+        self.energy_before_potential = before_potential;
         self.prime()?;
         let dt = self.config.dt;
         let audit = self.scatter()?;
@@ -310,6 +374,7 @@ impl Mpm {
         self.gather(dt)?;
         self.time += dt;
         self.steps += 1;
+        self.velocity_time = self.time - 0.5 * dt;
         Ok(self.report(audit))
     }
 
@@ -392,6 +457,7 @@ impl Mpm {
 
     fn report(&self, audit: ScatterAudit) -> StepReport {
         let [kinetic, elastic, gravitational, total] = self.energies();
+        let instantaneous_energy = kinetic + elastic + gravitational;
         let momentum = self.momentum();
         let grid_momentum = self.grid.total_momentum();
         let mut scale: f64 = 0.0;
@@ -403,11 +469,13 @@ impl Mpm {
         StepReport {
             step: self.steps,
             time: self.time,
+            velocity_time: self.velocity_time,
             momentum,
             kinetic_energy: kinetic,
             elastic_energy: elastic,
             gravitational_energy: gravitational,
             total_energy: total,
+            instantaneous_energy,
             max_displacement: self.max_displacement(),
             scattered_momentum: audit.particle_momentum,
             particle_mass: audit.particle_mass,

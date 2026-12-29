@@ -2,6 +2,12 @@
 # Re-run the deterministic, printed subset of docs/claims-audit.md and fail if
 # any documented value no longer matches the tree.
 #
+# This is NOT full coverage of the audit's verified rows. Only the rows wired
+# to a check_sed below are checked; the script prints checked-vs-verified
+# coverage at the end (see docs/claims-audit.md "Checking the claims guard"
+# for what is and is not covered). It exits 2 in preflight if a guard names a
+# row that is missing or whose status is not `verified`.
+#
 # Expected values are read from the "Documented value" column of the audit
 # table, so editing a claim to a wrong value makes this script exit non-zero.
 # Hardware-dependent and unguarded claims are intentionally not checked here;
@@ -75,6 +81,23 @@ check_sed() {
     fi
 }
 
+# Preflight: every guard must name a row that exists and is marked verified.
+preflight=0
+while read -r id; do
+    [ -n "$id" ] || continue
+    row="$(grep -E "^\| ${id} \|" "$AUDIT" | head -n1 || true)"
+    if [ -z "$row" ]; then
+        echo "check-claims: guard $id has no row in $AUDIT" >&2
+        exit 2
+    fi
+    status="$(printf '%s\n' "$row" | awk -F'|' '{s=$(NF-1); gsub(/^ +| +$/, "", s); print s}')"
+    if [ "$status" != "verified" ]; then
+        echo "check-claims: guard $id has status '$status', not verified" >&2
+        exit 2
+    fi
+    preflight=$((preflight + 1))
+done < <(grep '^check_sed ' "$0" | awk '{print $2}' | sort -u)
+
 cargo build --quiet -p physis-cli
 
 run_cached bench "cargo run --quiet -p xtask -- bench"
@@ -143,6 +166,8 @@ run_cached mpmcouple "cargo test --quiet -p physis-mpm --test coupling3d -- --no
 run_cached gpucoup "cargo test --quiet -p physis-gpu --test coupled_transport -- --nocapture --skip smooth"
 run_cached gpucoupsmooth "cargo test --quiet -p physis-gpu --test coupled_transport coupled_step_matches_the_cpu_thermal_model_on_a_smooth_field -- --nocapture"
 run_cached tissue3dtau "./target/debug/physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu"
+run_cached astro "cargo test --quiet -p physis-sim --lib astro -- --nocapture"
+run_cached react "cargo test --quiet -p physis-sim --lib reacting_flow -- --nocapture"
 
 # docs/benchmarks.md baselines (deterministic CPU metrics from xtask bench)
 check_sed B01 bench '"advection_2d_order": ([^,]+)' 0.2 abs
@@ -225,7 +250,7 @@ check_sed A31 cavity 'cavity Re=100 n=32: ([0-9]+) steps' 0 abs
 check_sed A28 flow3dp 'n=64.3: cold ([0-9]+)' 0 abs
 check_sed A29 proj3dc 'coarse ([0-9]+) iters' 0 abs
 check_sed M13 mpmmat 'first yield at τ_zz ([-0-9.eE+]+) Pa' 1e-9 rel
-check_sed M14 mpmmat 'dissipated ([-0-9.eE+]+) J vs G_c' 1e-9 rel
+check_sed M14 mpmmat 'dissipation ([-0-9.eE+]+) J vs G_c' 1e-9 rel
 check_sed S08 space3d 'refined: splits ([0-9]+) merges' 0 abs
 check_sed K14 tau3d 'tau mean O2=([0-9.]+)' 1e-9 rel
 check_sed P21 scale3d 'layered_x \(series along x\): rel err xx ([-0-9.eE+]+)' 1e-9 rel
@@ -327,6 +352,16 @@ check_sed T22 tissue3dtau 'O2 outflow through wall: ([0-9]+) molecules' 0 abs
 check_sed T23 tissue3dtau 'O2 consumed by respiration: ([0-9]+) molecules' 0 abs
 check_sed T24 tissue3dtau 'O2 molecules after: ([0-9]+)' 0 abs
 
+# docs/domains.md reviewed subset: astro and reacting flow (C4 precision rows)
+check_sed DOM01 astro 'lane-emden n=1 first zero ([0-9.]+)' 1e-9 rel
+check_sed DOM02 astro 'lane-emden n=1 at xi 3\.000000 theta [0-9.]+ exact sin/xi [0-9.]+ rel ([0-9.eE+-]+)' 1e-6 rel
+check_sed DOM03 astro 'lane-emden n=3 first zero ([0-9.]+)' 1e-9 rel
+check_sed DOM04 astro 'schwarzschild precession measured ([0-9.]+) rad/orbit' 1e-9 rel
+check_sed DOM05 astro 'schwarzschild precession measured [0-9.]+ rad/orbit expected [0-9.]+ rel_err ([0-9.eE+-]+)' 1e-6 rel
+check_sed DOM06 react 'inert heat proxy drift over 100 steps: ([0-9.eE+-]+)' 0.001 rel
+check_sed DOM07 react 'measured flame speed ([0-9.]+) m/s' 0.001 rel
+check_sed DOM08 react 'measured flame speed [0-9.]+ m/s, thermal theory estimate [0-9.]+ m/s, ratio ([0-9.]+)' 0.001 rel
+
 # New benchmark baselines (deterministic CPU metrics)
 check_sed B17 bench '"pressure_3d_warm_iterations": ([^,]+)' 0.5 abs
 check_sed B18 bench '"cavity_2d_ghia_error": ([^,]+)' 0.001 abs
@@ -355,4 +390,6 @@ if [ "$fail" -ne 0 ]; then
     echo "check-claims: FAILED ($checked claims checked)" >&2
     exit 1
 fi
+verified_total="$(grep -cE '^\| [A-Za-z0-9]+ \|.*\| verified \|$' "$AUDIT" || true)"
 echo "check-claims: all $checked checked claims match $AUDIT"
+echo "check-claims: coverage $checked of $verified_total verified rows ($preflight guard ids preflighted; unguarded and excluded rows are not checked; see $AUDIT)"

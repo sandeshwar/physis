@@ -39,7 +39,7 @@ fn the_2d_examples_keep_their_item_counts_and_diagnostics() {
     for (source, expected) in [
         (HOT_SPHERE_2D, 12),
         (TISSUE_OXYGEN_2D, 9),
-        (CAPILLARY_O2, 8),
+        (CAPILLARY_O2, 9),
     ] {
         let items = items(source);
         assert_eq!(items.len(), expected);

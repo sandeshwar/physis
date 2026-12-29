@@ -7,13 +7,52 @@ use physis_syntax::ast::{Reaction, StoichTerm};
 use crate::check::world::{SpeciesInfo, World, error, warning};
 use crate::check::{CheckDiagnostic, DiagnosticKind};
 
-/// Checks one reaction's atom, mass and charge balance.
+/// Reaction claims the stoichiometric checker can establish. A reaction's
+/// `conserves` clause only makes a stoichiometric statement; `energy` is a
+/// law quantity, not a reaction invariant.
+const REACTION_CONSERVATIONS: [&str; 3] = ["atoms", "mass", "charge"];
+
+/// Checks one reaction's atom, mass and charge balance, and validates its
+/// `conserves` claims.
 pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
-    let Some(reactants) = side(world, reaction, &reaction.reactants, &mut diagnostics) else {
+    let mut claims_mass = false;
+    for quantity in &reaction.conserves {
+        match quantity.as_str() {
+            "atoms" => {}
+            "mass" => claims_mass = true,
+            "charge" => {}
+            _ => diagnostics.push(error(
+                &reaction.name,
+                DiagnosticKind::ReactionConservation {
+                    quantity: quantity.clone(),
+                },
+                format!(
+                    "`conserves {quantity}` is not a reaction stoichiometry invariant; supported reaction claims are `atoms`, `mass` and `charge`"
+                ),
+            )),
+        }
+    }
+    let claims_balance = reaction
+        .conserves
+        .iter()
+        .any(|quantity| REACTION_CONSERVATIONS.contains(&quantity.as_str()));
+    let Some(reactants) = side(
+        world,
+        reaction,
+        &reaction.reactants,
+        claims_balance,
+        &mut diagnostics,
+    ) else {
         return diagnostics;
     };
-    let Some(products) = side(world, reaction, &reaction.products, &mut diagnostics) else {
+    let Some(products) = side(
+        world,
+        reaction,
+        &reaction.products,
+        claims_balance,
+        &mut diagnostics,
+    ) else {
         return diagnostics;
     };
 
@@ -40,17 +79,27 @@ pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDia
         }
     }
 
-    if let (Some(left), Some(right)) = (reactants.molar_mass, products.molar_mass)
-        && left != right
-    {
-        diagnostics.push(error(
+    match (reactants.molar_mass, products.molar_mass) {
+        (Some(left), Some(right)) if left != right => diagnostics.push(error(
             &reaction.name,
             DiagnosticKind::MassImbalance {
                 reactants: left,
                 products: right,
             },
             format!("molar mass is {left} µg/mol on the left and {right} µg/mol on the right"),
-        ));
+        )),
+        (None, _) | (_, None) if claims_mass => {
+            let detail = "a species formula contains an element without a tabulated atomic weight";
+            diagnostics.push(error(
+                &reaction.name,
+                DiagnosticKind::UnverifiableBalance {
+                    quantity: "mass".to_string(),
+                    detail: detail.to_string(),
+                },
+                format!("claimed `conserves mass` cannot be verified: {detail}"),
+            ));
+        }
+        _ => {}
     }
 
     if reactants.charge != products.charge {
@@ -80,6 +129,7 @@ fn side(
     world: &World,
     reaction: &Reaction,
     terms: &[StoichTerm],
+    claims_balance: bool,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) -> Option<Side> {
     let mut atoms = BTreeMap::new();
@@ -94,13 +144,26 @@ fn side(
         };
         let Some(species) = world.species(&term.species) else {
             if unknown.insert(term.species.clone()) {
-                diagnostics.push(warning(
-                    &reaction.name,
-                    DiagnosticKind::UnknownSpecies {
-                        name: term.species.clone(),
-                    },
-                    format!("unknown species `{}`: atom balance skipped", term.species),
-                ));
+                if claims_balance {
+                    diagnostics.push(error(
+                        &reaction.name,
+                        DiagnosticKind::UnknownSpecies {
+                            name: term.species.clone(),
+                        },
+                        format!(
+                            "unknown species `{}`: the claimed reaction balance cannot be verified without a formula",
+                            term.species
+                        ),
+                    ));
+                } else {
+                    diagnostics.push(warning(
+                        &reaction.name,
+                        DiagnosticKind::UnknownSpecies {
+                            name: term.species.clone(),
+                        },
+                        format!("unknown species `{}`: atom balance skipped", term.species),
+                    ));
+                }
             }
             complete = false;
             continue;
@@ -182,7 +245,17 @@ fn coefficient(
     match &term.coefficient {
         None => Some(1),
         Some(text) => match text.parse::<i128>() {
-            Ok(value) => Some(value),
+            Ok(value) if value > 0 => Some(value),
+            Ok(value) => {
+                diagnostics.push(error(
+                    reaction,
+                    DiagnosticKind::BadCoefficient { text: text.clone() },
+                    format!(
+                        "stoichiometric coefficient `{text}` must be a positive integer (found {value})"
+                    ),
+                ));
+                None
+            }
             Err(_) => {
                 diagnostics.push(error(
                     reaction,

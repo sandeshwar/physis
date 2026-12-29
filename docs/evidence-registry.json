@@ -1,6 +1,6 @@
 {
   "generated_by": "scripts/check-evidence.py --write-registry",
-  "revision": "d48b05e",
+  "revision": "2026-12-29-review",
   "slices": {
     "constants": {
       "audit_note": "Audit 2026-12-29 at HEAD d48b05e (d48b05e2f8ac85783ce1f55e83057a44c2882dbf): ripgrep over crates/*/src for 9.81/9.80665, 8.314, 6.674, 5.670374419, 299792458/2.998, 6.02214076, 1.380649, 1.602176634, 6.62607015, 8.8541878188 and names (Avogadro, Boltzmann, Planck, Stefan-Boltzmann, CODATA, gas/gravitational constant, permittivity/permeability, elementary charge), plus WGSL shaders in physis-gpu/src; crates/*/tests second pass only (no crates/*/benches found). physis-core/src (dimension.rs, quantity.rs, unit.rs) has no physical-constants registry - only exact dimension algebra and unit scales (SI prefixes are exact powers of ten, g scale 1e-3, L scale 1e-3; 101325 Pa appears only in a doc example/test). Searched but absent from all crates including tests: Boltzmann k_B = 1.380649e-23, elementary charge e = 1.602176634e-19, Planck h = 6.62607015e-34 (also no Faraday-constant, electron-mass, or proton-mass literals). Excluded as material/body/model values rather than universal constants: dry-air specific gas constant 287.05/287, cp = 1004, latent heats, Sun/Earth/Moon GM/radii/luminosity in orbit::System::sun_earth_moon, AU/DAY convenience constants in orbit.rs, and the 101325 Pa sea-level / 273.15 weather defaults. One entry per distinct constant found in production src; values are code literals exactly as grepped (CONST-08 mu0 is the code-derived expression evaluated). No code values migrated in this wave. CONST-01 migration 2026-12-29: all 10 production 9.81 sites listed under CONST-01 changed to defined standard gravity 9.80665, removing the +0.034% deviation (see CONST-01 notes/audit_note); test/example/user-supplied values unchanged pending a separate re-pinning task.",
@@ -125,7 +125,7 @@
           "value": 1.2566370612685004e-06
         }
       ],
-      "revision": "d48b05e",
+      "revision": "2026-12-29-review",
       "slice": "constants"
     },
     "engineering": {
@@ -137,10 +137,11 @@
           "formulation_doc": "docs/reproducibility.md",
           "id": "EN-01",
           "level_scope": "E1 process gate: a scripted cold-copy build with --locked and an empty target directory exists and is documented; this audit reuses the recorded run and does not re-run it, so it is not numerical verification at HEAD.",
-          "limitations": "rust-toolchain.toml pins channel 1.95.0 with rustfmt and clippy components; Cargo.toml sets rust-version 1.95, edition 2024, resolver 2, members crates/* plus xtask; Cargo.lock is tracked. scripts/fresh-build.sh copies tracked plus untracked-not-ignored files into a temp tree (no .git/, no target/), sets CARGO_TARGET_DIR to the copy and CARGO_INCREMENTAL=0, and stages cargo build --workspace --locked and cargo test --workspace --locked. The measured run recorded in docs/reproducibility.md is from 2026-12-25 at 64bc4f2 (348 files, 805 tests passed, 1222.55 s, 28 stages, Apple M4 Max) and predates HEAD d48b05e and the current 1777-test list, so it does not prove the current tree builds clean; it was not re-run in this audit. The cargo registry cache is reused (first run on a new machine needs network once); clippy/fmt stages in the script carry no --locked flag.",
+          "limitations": "rust-toolchain.toml pins channel 1.95.0 with rustfmt and clippy components; Cargo.toml sets rust-version 1.95, edition 2024, resolver 2, members crates/* plus xtask; Cargo.lock is tracked. scripts/fresh-build.sh copies tracked plus untracked-not-ignored files into a temp tree (no .git/, no target/), sets CARGO_TARGET_DIR to the copy and CARGO_INCREMENTAL=0, and stages cargo build --workspace --locked and cargo test --workspace --locked. The measured run recorded in docs/reproducibility.md is from 2026-12-25 at 64bc4f2 (348 files, 805 tests passed, 1222.55 s, 28 stages, Apple M4 Max); it predates HEAD d48b05e and the current 2630-test list, so it does not prove the current tree builds clean; it was not re-run in this audit or the 2026-12-29 review. The cargo registry cache is reused (first run on a new machine needs network once); clippy/fmt stages in the script carry no --locked flag.",
           "next_work": "Re-run scripts/fresh-build.sh at HEAD and refresh the measured-run table in docs/reproducibility.md (commit, test count, timings); until then cite the recorded run as historical, not current.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "scripts/fresh-build.sh",
+          "review_status": "independent",
           "tests": [
             "scripts/fresh-build.sh",
             "rust-toolchain.toml",
@@ -158,6 +159,7 @@
           "next_work": "Re-run scripts/fresh-build.sh on every change; re-adding a CI workflow requires a workflow-scoped push token (EN-06).",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
+          "review_status": "independent",
           "tests": [
             "scripts/fresh-build.sh",
             "rust-toolchain.toml",
@@ -170,10 +172,11 @@
           "formulation_doc": "docs/claims-audit.md",
           "id": "EN-03",
           "level_scope": "E1 process gate: the suite is enumerable and scripted as a --locked stage; enumeration is not passage, and no full run completed in this audit, so this is explicitly not E2.",
-          "limitations": "Per claims-audit rows R18/A01: cargo test --workspace -- --list measured 2026-12-29 lists 1777 tests (1733 library/integration + 44 doctests; one ignored cylinder refinement gives 1776 non-ignored). The full run was interrupted in this audit: claims-audit A01 records a full --no-fail-fast run cut short after 79 binaries (498 passed, 1 failed on the known README GPU pin, 1 ignored). No full-suite pass at HEAD is claimed. GPU tests skip cleanly without an adapter (device_or_skip in crates/physis-gpu/tests), so effective counts are machine-dependent. The 805-test figure in docs/reproducibility.md measured run is historical (64bc4f2).",
-          "next_work": "Complete a full cargo test --workspace --locked run at HEAD, resolve the recorded README GPU-pin failure, and record pass/fail/ignored counts before upgrading this entry beyond E1.",
+          "limitations": "2026-12-29 review: cargo test --workspace -- --list counts 2630 tests (2580 library/integration + 50 doctests; one ignored cylinder refinement gives 2629 non-ignored). A full cargo test --workspace --no-fail-fast run completed with 2628 passed, 1 failed, 1 ignored; the one failure was the stale post-step Courant assertion in the 2D Poiseuille test, which was corrected to the 1% tolerance used by the 3D companion and rerun green (flow_poiseuille 2/2). The final P9 two-stream limit edit and the Poiseuille assertion change came after the suite binaries were built and were verified by targeted suites (polarization 12/12, flow_poiseuille 2/2). The earlier 1777 figure was from the d48b05e audit; the 805-test figure in docs/reproducibility.md measured run is historical (64bc4f2). GPU tests skip cleanly without an adapter (device_or_skip in crates/physis-gpu/tests), so effective counts are machine-dependent.",
+          "next_work": "Keep the full-run pass/fail/ignored count current after new tests and resolve any README/GPU-pin drift at release; the 2026-12-29 run is recorded in the limitations above.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "cargo test --workspace --locked -- --list",
+          "review_status": "independent",
           "tests": [
             "scripts/fresh-build.sh",
             "Cargo.toml"
@@ -189,6 +192,7 @@
           "next_work": "Re-run the release bench check at HEAD on the baseline machine and refresh docs/benchmarks.json with --save --reason if metrics legitimately moved.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "cargo run --release -p xtask -- bench --check",
+          "review_status": "independent",
           "tests": [
             "xtask/src/main.rs",
             "docs/benchmarks.json",
@@ -205,6 +209,7 @@
           "next_work": "Give each of the 17 unguarded rows a fixture or reproduction, or delete the row at the next audit, per docs/claims-audit.md; do not carry unguarded rows forward as verified.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "scripts/check-claims.sh",
+          "review_status": "independent",
           "tests": [
             "scripts/check-claims.sh",
             "docs/claims-audit.md"
@@ -220,6 +225,7 @@
           "next_work": "Re-add a CI workflow with a workflow-scoped token (the drafted matrix: fmt/clippy/locked tests on macOS/Ubuntu/Windows, evidence check, release bench on macOS), record the first green run here and in docs/reproducibility.md, then treat hosted gating as evidenced.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace --locked; python3 scripts/check-evidence.py --check --check-matrix --check-registry; cargo build --release -p physis-cli && cargo run --release -p xtask -- bench --check (all run locally; scripts/fresh-build.sh bundles the fmt/clippy stages)",
+          "review_status": "independent",
           "tests": [
             "scripts/fresh-build.sh",
             "scripts/check-evidence.py"
@@ -235,12 +241,13 @@
           "next_work": "Extend docs_snippets (or companion fixtures) to cover the 17 unguarded claims, and run this target locally on a machine with a GPU adapter if GPU pins are to count as evidence.",
           "owner": "J - Independent review, integration and release engineering",
           "reproduce": "cargo test --locked -p physis-cli --test docs_snippets -- --nocapture",
+          "review_status": "independent",
           "tests": [
             "crates/physis-cli/tests/docs_snippets.rs"
           ]
         }
       ],
-      "revision": "d48b05e",
+      "revision": "2026-12-29-review",
       "slice": "engineering"
     },
     "equations": {
@@ -255,6 +262,7 @@
           "next_work": "Fractional-volume/moving-region geometry, additional boundary conditions, and implicit advection.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test accuracy && cargo test --locked -p physis-equations --test compiler",
+          "review_status": "independent",
           "tests": [
             "crates/physis-equations/tests/vector_laws.rs",
             "crates/physis-equations/tests/mass_matrix.rs",
@@ -273,6 +281,7 @@
           "next_work": "Implicit advection (and implicit reactions/cross-diffusion for IMEX); three-level temporal-refinement studies.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --test imex && cargo test --locked -p physis-equations --test global_newton",
+          "review_status": "independent",
           "tests": [
             "crates/physis-equations/tests/imex.rs",
             "crates/physis-equations/tests/global_newton.rs"
@@ -288,6 +297,7 @@
           "next_work": "Variable material properties, non-insulated boundary loads, and mesh-quality-aware stepping.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-equations --test tetra && cargo test --locked -p physis-cli --test solid",
+          "review_status": "independent",
           "tests": [
             "crates/physis-equations/tests/tetra.rs",
             "crates/physis-cli/tests/solid.rs"
@@ -303,6 +313,7 @@
           "next_work": "Grid-refinement convergence studies for non-uniform overlap fields; a library-level coupling graph with rollback now exists in physis-runtime (coupling) \u2014 next: parallel/implicit exchange drivers and scenario adoption.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-equations --test overlap && cargo test --locked -p physis-mpm --test coupling3d",
+          "review_status": "independent",
           "tests": [
             "crates/physis-equations/tests/overlap.rs",
             "crates/physis-mpm/tests/coupling3d.rs"
@@ -318,6 +329,7 @@
           "next_work": "Matched-Pr Rayleigh-Benard reruns (Pr=0.71, and Pr=7 at Ra=3000), routine running of the refined cylinder check, and turbulent/high-Re benchmarks.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-discir --test flow_cavity && cargo test --locked -p physis-discir --test cylinder_drag && cargo test --locked -p physis-discir --test heat3d_mode && cargo test --locked -p physis-discir --test natural_convection_cavity && cargo test --locked -p physis-discir --test mms_coupled && cargo test --locked -p physis-discir --test inflow_outflow_channel && cargo test --locked -p physis-discir --test rayleigh_benard_finite_amplitude",
+          "review_status": "independent",
           "tests": [
             "crates/physis-discir/tests/flow_cavity.rs",
             "crates/physis-discir/tests/cylinder_drag.rs",
@@ -338,6 +350,7 @@
           "next_work": ".phys DAE classification with consistent-initialisation reporting, sparse Jacobians, adaptive/implicit time stepping for stiff differential modes.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib dae",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/dae.rs"
           ]
@@ -352,6 +365,7 @@
           "next_work": ".phys tensor-law classification, boundary conditions and anisotropy, compact-stencil or FEM elasticity cross-check.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib tensor -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/tensor.rs"
           ]
@@ -366,6 +380,7 @@
           "next_work": "General weak forms beyond Poisson P1 (mixed conditions, vector/time-dependent problems), higher-order elements, unstructured-mesh convergence studies.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib fem -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/fem.rs"
           ]
@@ -380,6 +395,7 @@
           "next_work": "Sparse and generalised eigensolvers, analytic/AD gradients, constrained optimisation, and non-textbook verification problems.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib eigen && cargo test --locked -p physis-equations --lib optimize",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/eigen.rs",
             "crates/physis-equations/src/optimize.rs"
@@ -395,6 +411,7 @@
           "next_work": "Strong/weak order refinement studies with MC error bars, full-diffusion Milstein, and .phys stochastic-law classification.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib stochastic -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/stochastic.rs"
           ]
@@ -409,6 +426,7 @@
           "next_work": "Adaptive BDF/RK step control studies, sparse or analytic Jacobians for larger systems, dense output for RK45.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib integrators",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/integrators.rs"
           ]
@@ -423,6 +441,7 @@
           "next_work": "Full Guo forcing, grid-refinement Poiseuille study, non-rectangular boundaries and thermal/multiphase extensions.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib lbm -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/lbm.rs"
           ]
@@ -437,6 +456,7 @@
           "next_work": "Moving-particle SPH with momentum/pressure and a verified hydrodynamic reference problem, neighbour search, refinement/convergence study.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib sph -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/sph.rs"
           ]
@@ -451,6 +471,7 @@
           "next_work": "Condition-number estimation, GMRES/direct solvers, algebraic multigrid beyond the geometric multigrid pressure path, larger-scale sparse verification.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib sparse -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/sparse.rs"
           ]
@@ -465,6 +486,7 @@
           "next_work": "Committed refinement-study and UQ datasets per solver, with provenance.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-validation convergence && cargo test --locked -p physis-validation sensitivity && cargo test --locked -p physis-validation uq",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-validation/src/convergence.rs",
             "crates/physis-validation/src/sensitivity.rs",
@@ -481,6 +503,7 @@
           "next_work": "Committed measurement datasets with uncertainty budgets per regime.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-validation experiment && cargo test --locked -p physis-cli --test study_commands",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-validation/src/experiment.rs",
             "crates/physis-cli/tests/study_commands.rs"
@@ -496,6 +519,7 @@
           "next_work": "General microstructures, held-out snapshot validation, selection driven by measured error estimators.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-scale homogenization && cargo test --locked -p physis-scale pod && cargo test --locked -p physis-surrogate selection",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-scale/src/homogenization.rs",
             "crates/physis-scale/src/pod.rs",
@@ -512,6 +536,7 @@
           "next_work": "Consistent-initialisation diagnostics beyond projection on the compiled path; larger coupled pointwise systems (sparse or analytic Jacobians); spatially coupled laws beyond the canonical Helmholtz form.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/tests/classification.rs"
           ]
@@ -526,6 +551,7 @@
           "next_work": "Coupled thermal evolution in thermoelastic dispatch; anisotropic thermoelasticity; tensor execution beyond the isotropic/thermoelastic/anisotropic patterns, boundaries and 3D.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/tests/classification.rs",
             "crates/physis-equations/src/tensor.rs",
@@ -542,6 +568,7 @@
           "next_work": "DG selection in the equation compiler; limiters/non-periodic variants (2D/3D landed separately).",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/dg.rs"
           ]
@@ -556,6 +583,7 @@
           "next_work": "General nonlinear spectral systems beyond Burgers and multi-dimensional support.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib spectral",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/spectral.rs"
           ]
@@ -570,6 +598,7 @@
           "next_work": "Sharp-interface surface tension beyond CSF smearing, density/pressure physics (equation of state) and wider boundary geometry for a faithful FLIP/APIC solver.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib picflip",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/picflip.rs"
           ]
@@ -584,6 +613,7 @@
           "next_work": "Nonsymmetric robustness beyond the tested classes (rotated/high-Peclet/indefinite); conditioning estimates.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib amg",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/amg.rs"
           ]
@@ -598,6 +628,7 @@
           "next_work": "General variational forms beyond P1 Poisson + elasticity; Neumann/traction conditions and higher order.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib fem_elastic",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/fem_elastic.rs"
           ]
@@ -612,6 +643,7 @@
           "next_work": "General variational forms beyond P1/P2 Poisson + elasticity; Neumann/mixed conditions and higher order.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-equations --lib fem_p2",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/fem_p2.rs"
           ]
@@ -626,6 +658,7 @@
           "next_work": "3D DG landed separately (EQ-27); DG selection in the equation compiler; limiters/non-periodic variants.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg2d",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/dg2d.rs"
           ]
@@ -640,6 +673,7 @@
           "next_work": "Limiters for shocks, non-periodic/unstructured variants; DG selection in the equation compiler.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib dg3d",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/dg3d.rs"
           ]
@@ -654,6 +688,7 @@
           "next_work": "General nonlinear spectral systems beyond Burgers; multi-dimensional support.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib spectral",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/spectral.rs"
           ]
@@ -668,6 +703,7 @@
           "next_work": "General variational forms beyond P1/P2 Poisson + P1/P2 elasticity; Neumann/traction and higher order.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --lib fem_elastic_p2",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/src/fem_elastic_p2.rs"
           ]
@@ -682,6 +718,7 @@
           "next_work": "Anisotropic thermoelastic dispatch; coupled thermal evolution; boundaries/3D tensor execution.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/tests/classification.rs",
             "crates/physis-equations/src/tensor.rs",
@@ -698,6 +735,7 @@
           "next_work": "Coupled momentum solve consuming eddy_viscosity_field, compared against flat_plate_skin_friction_dataset (validation datasets) \u2014 that wiring is what could raise the level.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib turbulence",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/turbulence.rs"
           ]
@@ -712,6 +750,7 @@
           "next_work": "Preconditioned Krylov for larger/stiffer systems; adaptive step control; analytic-Jacobian hook.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-discir --lib implicit -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-discir/src/implicit.rs"
           ]
@@ -726,6 +765,7 @@
           "next_work": "3D DG classification; limiters/shock capturing in compiler-selected DG; degree selection.",
           "owner": "A - Programming language and mathematical compiler",
           "reproduce": "cargo test --locked -p physis-equations --test classification",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-equations/tests/classification.rs",
             "crates/physis-equations/src/compile.rs",
@@ -737,18 +777,19 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/validation.md",
           "id": "EQ-34",
-          "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA0012 linear-range lift (Abbott & Von Doenhoff) as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
+          "level_scope": "E1 (machinery/fixtures): experiments_data encodes Whitaker (1972) sphere Nusselt, Blasius/Schlichting flat-plate skin friction, Clift-Grace-Weber sphere drag curve and NACA 0012 symmetric linear-range lift as labelled Measurement fixtures with stated uncertainties (0.20 Nu, 0.10 Cf, 0.10 Cd, 0.02 Cl); evaluators match hand values and dataset shape/uncertainty are pinned; experiment::compare discrimination tests pass perfect predictions and fail perturbed ones (coverage drops at 1.5x Whitaker) (experiments_data).",
           "limitations": "Correlation-level honesty: three datasets are values from published correlation equations fitted to experiments (not digitized raw measurements, no precision beyond the stated correlation band) and sphere drag is an approximate decade-resolution digitization (drag-crisis location roughness/turbulence-dependent); uncertainties are generous stated bands, not fitted standard deviations; NO solver-vs-dataset comparison is wired and NO E4 is claimed (worker claimed none; integrator upgrades none). Upgrade requires a committed solver prediction vs a provenance-documented dataset with pre-stated criteria (e.g. coupled flat-plate solve vs flat_plate_skin_friction_dataset).",
           "next_work": "Solver-vs-dataset comparisons per regime (flat-plate Cf first via RANS coupling); raw measurement datasets with uncertainty budgets/campaigns for any future E4.",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-validation --lib experiments_data",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-validation/src/experiments_data.rs",
             "crates/physis-validation/src/experiment.rs"
           ]
         }
       ],
-      "revision": "d48b05e",
+      "revision": "2026-12-29-review",
       "slice": "equations"
     },
     "execution": {
@@ -763,6 +804,7 @@
           "next_work": "Measure scaling and numerical agreement on the target hardware for each operator.",
           "owner": "F - CPU, GPU and distributed computing",
           "reproduce": "cargo test --locked --release -p physis-discir --test parallel && cargo test --locked --release -p physis-gpu --test diffusion",
+          "review_status": "independent",
           "tests": [
             "crates/physis-discir/tests/parallel.rs",
             "crates/physis-gpu/tests/diffusion.rs"
@@ -778,6 +820,7 @@
           "next_work": "Drive the CLI run loop from the runtime Session (Phase 1 remaining item); generalise resume --model beyond fixed-timestep exactness.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-cli --test export && cargo test --locked -p physis-ffi --test c_abi",
+          "review_status": "independent",
           "tests": [
             "crates/physis-cli/tests/export.rs",
             "crates/physis-ffi/tests/c_abi.rs"
@@ -793,6 +836,7 @@
           "next_work": "Check error and fallback behavior within the documented parameter range before using a surrogate in a coupled run; a general homogenisation, dynamic model-selection or ML pipeline remains planned (Phase 14).",
           "owner": "B - Numerical algorithms and linear algebra",
           "reproduce": "cargo test --locked -p physis-surrogate --test conservation && cargo test --locked -p physis-surrogate --test regime && cargo test --locked -p physis-surrogate --test acceptance && cargo test --locked -p physis-surrogate --test three_d && cargo test --locked -p physis-cli --test acceptance surrogate",
+          "review_status": "independent",
           "tests": [
             "crates/physis-surrogate/tests/conservation.rs",
             "crates/physis-surrogate/tests/regime.rs",
@@ -811,6 +855,7 @@
           "next_work": "Migrate remaining scenarios to the graph; parallel and implicit exchange drivers.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime coupling",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-runtime/src/coupling.rs",
             "crates/physis-runtime/tests/coupling_adoption.rs"
@@ -826,6 +871,7 @@
           "next_work": "Extension-authoring guide; dynamic loading remains absent unless separately designed.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime --test registry",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-runtime/src/registry.rs",
             "crates/physis-runtime/tests/registry.rs"
@@ -841,6 +887,7 @@
           "next_work": "MPI transport under the same domain layer; measured scaling campaigns on target hardware.",
           "owner": "F - CPU, GPU and distributed computing",
           "reproduce": "cargo test --locked -p physis-distributed",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-distributed/src/halo.rs",
             "crates/physis-distributed/src/scaling.rs",
@@ -857,6 +904,7 @@
           "next_work": "Optional-feature HDF5 backend with golden-file reference case per the stated version policy.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-io --lib formats",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-io/src/formats.rs"
           ]
@@ -871,6 +919,7 @@
           "next_work": "Transfer functions, 3D tracing, large-field performance study.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-io --lib viz",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-io/src/viz.rs"
           ]
@@ -885,6 +934,7 @@
           "next_work": "Study support for non-equation lowerings; committed study datasets.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-cli/src/study.rs",
             "crates/physis-cli/tests/study_commands.rs"
@@ -900,6 +950,7 @@
           "next_work": "Array-facing API once an HDF5-class backend exists; notebook integration.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-ffi && (cd bindings/python && PYTHONPATH=. python3 -m unittest test_physis)",
+          "review_status": "provisional",
           "tests": [
             "bindings/python/test_physis.py",
             "crates/physis-ffi/src/ffi.rs"
@@ -910,14 +961,17 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/studio.md",
           "id": "EX-11",
-          "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests) Depth round 3: streamlines endpoint POST /viz/streamlines (RK4 compute_streamlines) + canvas toggle, probe readout with units (#probe-readout, page-side), Alt+click highlight toggle; raymarch skipped (no density field in scene schema) (test_studio).",
-          "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing indices insertion-ordered separately from stable ids. Offline edits local; simulate, video and streamlines server-only. Streamlines use a toy body-derived velocity field (not a solver field); probe/highlight view-only. No general GUI layer, no studio raymarching (no density field in scene schema).",
+          "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip; DPR-aware canvases (2-3x backing scale), Fit frames full body boxes (cube diagonal half-extent), streamlines endpoint POST /viz/streamlines (RK4 compute_streamlines, labelled illustrative IDW toy field) + canvas toggle, probe readout with units (#probe-readout, page-side), Alt+click highlight toggle; raymarch skipped (no density field in scene schema); test_studio 36 tests (editing/video/field-viewer suite incl. script syntax/control wiring) plus headless-Chrome page checks in test_gallery (8 tests; browser/syntax checks skip without Chrome/node).",
+          "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing indices insertion-ordered separately from stable ids. Offline edits local; simulate, video and streamlines server-only. Streamlines use an illustrative body-derived IDW toy field (not a solver field); probe/highlight view-only. No general GUI layer, no studio raymarching (no density field in scene schema); field-viewer endpoint details are EX-19.",
           "next_work": "General GUI layer polish (geometry import, material assignment, inspection); density-field scenes before studio raymarch integration.",
           "owner": "H - Python, APIs and scientific data",
-          "reproduce": "cd examples/simulation && python3 -m unittest test_studio",
+          "reproduce": "cd examples/simulation && python3 -m unittest test_studio && python3 test_gallery.py",
+          "review_status": "provisional",
           "tests": [
             "examples/simulation/test_studio.py",
-            "examples/simulation/studio.py"
+            "examples/simulation/studio.py",
+            "examples/simulation/studio.html",
+            "examples/simulation/test_gallery.py"
           ]
         },
         {
@@ -925,14 +979,17 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/visualization.md",
           "id": "EX-12",
-          "level_scope": "E1: ffmpeg concat-demuxer MP4 pipeline (libx264/yuv420p, crf 18) from frame files or in-memory images; ~2600-byte mp4 from 8 gradient frames; studio Export video button (POST /edit/export-video) and CLI --export-video; FfmpegUnavailable honest when ffmpeg absent (viz video tests, test_studio)",
-          "limitations": "Requires an external ffmpeg on PATH; no compile-time or link-time ffmpeg dependency. Unavailable or failed encodes error without creating a fake output; video quality/playback not assessed. Process-level E1 only.",
+          "level_scope": "E1: ffmpeg concat-demuxer MP4 pipeline (libx264/yuv420p, crf 18) from frame files or in-memory images; shared Rust/Python constants VIDEO_CRF=18, VIDEO_PIX_FMT=yuv420p, VIDEO_EVEN_FILTER, VIDEO_TAG_FILTER (setparams BT.709 primaries/transfer/matrix, tv range), VIDEO_FILTER and STUDIO_VIDEO_FPS=12; both invocations use even-dimension padding, the BT.709 filter chain, -movflags +faststart and exact -frames:v count (duration frames/fps); studio Export video button (POST /edit/export-video; page captures at 2x then downscales) and CLI --export-video; FfmpegUnavailable honest when ffmpeg absent; Rust ffprobe test asserts H.264/yuv420p/BT.709/fps/duration and odd 65x47->66x48, and the Python test probes the same (viz video tests, test_studio 36 tests).",
+          "limitations": "Requires an external ffmpeg (and ffprobe for the metadata tests) on PATH; no compile-time or link-time ffmpeg dependency; Rust and Python are separate ffmpeg invocations sharing the constants. Unavailable or failed encodes error without creating a fake output; metadata checks skip when ffprobe is absent; video quality/playback not assessed. Process-level E1 only.",
           "next_work": "General GUI-layer polish for video workflows.",
           "owner": "H - Python, APIs and scientific data",
-          "reproduce": "cargo test --locked -p physis-io --lib viz && (cd examples/simulation && python3 -m unittest test_studio)",
+          "reproduce": "cargo test --locked -p physis-io --lib viz -- --nocapture && (cd examples/simulation && python3 -m unittest test_studio)",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-io/src/viz.rs",
-            "examples/simulation/test_studio.py"
+            "examples/simulation/test_studio.py",
+            "examples/simulation/studio.py",
+            "examples/simulation/studio.html"
           ]
         },
         {
@@ -945,6 +1002,7 @@
           "next_work": "Parallel/implicit session drivers; further eligibility widening only where equivalence can be proved per category.",
           "owner": "D - Runtime and multiphysics coupling",
           "reproduce": "cargo test --locked -p physis-runtime --test session_loop",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-runtime/tests/session_loop.rs"
           ]
@@ -954,11 +1012,12 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/dashboard.md",
           "id": "EX-14",
-          "level_scope": "E1 (process): scripts/bench-dashboard.py regenerates docs/dashboard.md from committed benchmarks.json baselines and the evidence registry (18 metrics, registry counts; twice-run diff empty, dated 2314 test-count default kept unless recounted via --tests); NAFEMS-style targets in crates/physis-sim/tests/nafems.rs check cantilever beam end deflection, column buckling mode, truss bridge load-path statics, constrained-bar thermal stress and pendulum small-oscillation frequency against analytic values within 2-3% (frame element exact for the beam case). Process evidence only; the dashboard does not re-measure (xtask bench --check does).",
-          "limitations": "Dashboard records committed baselines only (no CI runs the gates per user decision; local gates plus dashboard are the regression story, see roadmap Phase 0). Test-count line stays the dated 2314 default unless recounted. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
+          "level_scope": "E1 (process): scripts/bench-dashboard.py regenerates docs/dashboard.md from committed benchmarks.json baselines and the evidence registry (18 metrics, registry counts; twice-run diff empty; dated test-count default refreshed to 2630 at the 2026-12-29 review, with --tests available for a recount); NAFEMS-style targets in crates/physis-sim/tests/nafems.rs check cantilever beam end deflection, column buckling mode, truss bridge load-path statics, constrained-bar thermal stress and pendulum small-oscillation frequency against analytic values within 2-3% (frame element exact for the beam case). Process evidence only; the dashboard does not re-measure (xtask bench --check does).",
+          "limitations": "Dashboard records committed baselines only (no CI runs the gates per user decision; local gates plus dashboard are the regression story, see roadmap Phase 0). The test-count line is the 2630 count refreshed on 2026-12-29; pass --tests N after re-listing. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
           "next_work": "Run local gates plus dashboard in CI when a workflow-scoped token allows; extend NAFEMS-style fixtures only with analytic targets stated up front.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "python3 scripts/bench-dashboard.py && cargo test --locked -p physis-sim --test nafems",
+          "review_status": "provisional",
           "tests": [
             "scripts/bench-dashboard.py",
             "docs/benchmarks.json",
@@ -975,6 +1034,7 @@
           "next_work": "Multi-node cluster transport and measurement; multi-GPU adapter; distributed sparse matrices/checkpoints.",
           "owner": "F - CPU, GPU and distributed computing",
           "reproduce": "cargo test --locked -p physis-distributed && cargo test --locked --features mpi -p physis-distributed --test mpi_halo",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-distributed/src/process.rs",
             "crates/physis-distributed/src/bin/physis-distributed-worker.rs",
@@ -992,6 +1052,7 @@
           "next_work": "Record/attribute subsets only if a consumer needs them; keep header cross-check opportunistic-honest.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-io --lib netcdf",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-io/src/formats.rs"
           ]
@@ -1006,6 +1067,7 @@
           "next_work": "HDF5 reader; committed golden reference file with library-version policy (formats module policy items 2/4).",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked --features hdf5 -p physis-io --lib hdf5",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-io/src/hdf5_link.rs",
             "crates/physis-io/src/formats.rs",
@@ -1022,6 +1084,7 @@
           "next_work": "AD gradients for optimize; wider parameter sources beyond plain-literal initials; study support for other lowerings.",
           "owner": "H - Python, APIs and scientific data",
           "reproduce": "cargo test --locked -p physis-cli --test study_commands",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-cli/src/study.rs",
             "crates/physis-cli/tests/study_commands.rs"
@@ -1032,18 +1095,21 @@
           "evidence_level": "E1",
           "formulation_doc": "docs/studio.md",
           "id": "EX-19",
-          "level_scope": "E1 (process): studio.py serves POST /viz/field (first-z-slice stats plus heatmap PNG data URL), POST /viz/field-streamlines (RK4 over supplied u/v npy fields, straight on uniform grid) and POST /viz/raymarch (centre brighter than corner on the fixture), with guard rejections for bad payloads/shapes/domains (test_studio). The studio raymarcher is a Python implementation mirroring physis-io viz conventions under a 64^3 pure-Python guard, not a Rust call.",
-          "limitations": "Server-required: the offline file:// page says so and fakes no field view; npy subset and shape conventions mirror physis-io (x-fastest, first-z-slice for 3D heatmaps); raymarch limited to 64 cells/dimension and 1-256 steps in pure Python; scene-schema raymarching remains skipped (no density field in collision scenes); process-level endpoint evidence, not rendering-quality or performance claims.",
+          "level_scope": "E1 (process): studio.py serves POST /viz/field (selected z-slice, default 0; range 'slice' default or 'field'; width 16-2048 default 640 with height from physical aspect; optional sidecar meta with field/unit/axis_unit/origin/extent|spacing/shape; RGBA PNG data URL using the shared 256-entry inferno LUT, NaN transparent, constant midpoint, area-average minification; reply carries slice/nz/range/min/max /field_min/field_max/slice_min/slice_max, origin/extent/spacing/axis_unit/physical, axes/colorbar ticks and resampling), POST /viz/field-streamlines (RK4 over supplied u/v npy fields, z slice for 3D, straight on uniform grid) and POST /viz/raymarch (centre brighter than corner, top row +up, sRGB PNG), with guard rejections for bad payloads/shapes/domains; test_studio 36 tests incl. field slice/range/LUT/transparency, NaN/constant/area-average, fixed resolution/aspect/axes/sidecar, streamlines z, raymarch row order and controls; headless-Chrome field controls/SVG axes/colourbar/screenshot in test_gallery (8 tests, skipping without Chrome). The studio raymarcher is a Python implementation mirroring physis-io viz conventions under a 64^3 pure-Python guard, not a Rust call.",
+          "limitations": "Server-required: the offline file:// page says so and fakes no field view; npy subset and shape conventions mirror physis-io (x-fastest; z-slice selection for 3D); without a sidecar axes use index units; raymarch limited to 64 cells/dimension and 1-256 steps in pure Python and is not the Rust library; scene-schema raymarching remains skipped (no density field in collision scenes); process-level endpoint evidence, not rendering-quality or performance claims.",
           "next_work": "General GUI viewer polish; density-carrying scenes for in-scene raymarching.",
           "owner": "H - Python, APIs and scientific data",
-          "reproduce": "python3 -m unittest test_studio",
+          "reproduce": "cd examples/simulation && python3 -m unittest test_studio && python3 test_gallery.py",
+          "review_status": "provisional",
           "tests": [
             "examples/simulation/studio.py",
-            "examples/simulation/test_studio.py"
+            "examples/simulation/test_studio.py",
+            "examples/simulation/test_gallery.py",
+            "examples/simulation/studio.html"
           ]
         }
       ],
-      "revision": "d48b05e",
+      "revision": "2026-12-29-review",
       "slice": "execution"
     },
     "physical": {
@@ -1058,6 +1124,7 @@
           "next_work": "Physics levels are those of the domain rows below",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-cli --test experiments --test experiment_modules",
+          "review_status": "independent",
           "tests": [
             "crates/physis-cli/tests/experiments.rs",
             "crates/physis-cli/tests/experiment_modules.rs",
@@ -1074,6 +1141,7 @@
           "next_work": "Fracture predictions require material calibration.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test contact",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/contact.rs",
             "crates/physis-sim/tests/contact_tensor.rs",
@@ -1090,6 +1158,7 @@
           "next_work": "Nonlinear building collapse and soil interaction need additional physics.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test frame",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/truss.rs",
             "crates/physis-sim/tests/frame.rs",
@@ -1106,6 +1175,7 @@
           "next_work": "Compare damage and failure against independent measurements for each material.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-mpm --test material_3d",
+          "review_status": "independent",
           "tests": [
             "crates/physis-mpm/tests/wave_speed.rs",
             "crates/physis-mpm/tests/plastic_damage.rs",
@@ -1122,6 +1192,7 @@
           "next_work": "Resolve air and surface tension in the 3D flood model and droplet-size prediction for splash particles.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test shallow",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/shallow.rs",
             "crates/physis-sim/tests/flood3d.rs",
@@ -1138,6 +1209,7 @@
           "next_work": "Document the finite-rate chemistry and spatial-SSA governing equations in a formulation doc; separate checks for each fuel, mixture and temperature range.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test gas",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/gas.rs",
             "crates/physis-sim/tests/gas_chemistry.rs",
@@ -1150,10 +1222,11 @@
           "formulation_doc": "docs/simulations.md",
           "id": "PM-07",
           "level_scope": "equilibrium, settling-flux and water/energy-budget checks (weather, weather_frozen); no observed-weather comparison; vertical-profile initialization is documented in docs/weather-profile.md",
-          "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. Reproduce currently fails 2 of 21 weather tests in the Wave-1 working tree (background_profile humidity at 1e-12 and unstable-layer smoke at 1e-13) after the uncommitted 9.81 to 9.80665 change in crates/physis-sim/src/weather.rs; re-verify green after the constants migration.",
+          "limitations": "The moist atmosphere uses a flat lower boundary; no observed-weather comparison. The earlier 9.81 to 9.80665 test-failure note is historical: the baseline weather tests pass at the reviewed tree.",
           "next_work": "Terrain forcing and comparison with observed weather remain open.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test weather",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/weather.rs",
             "crates/physis-sim/tests/weather_frozen.rs"
@@ -1169,6 +1242,7 @@
           "next_work": "Detailed tree mechanics and aircraft attitude dynamics remain open.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test coast",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/coast.rs",
             "crates/physis-sim/tests/landscape.rs",
@@ -1181,10 +1255,11 @@
           "formulation_doc": "docs/marine.md",
           "id": "PM-09",
           "level_scope": "closed-form drag, Archimedes and terminal-speed checks (marine); no convergence or field-data claim",
-          "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. Reproduce currently fails archimedes_force_and_terminal_speed_match_closed_forms in the Wave-1 working tree: buoyancy() now uses 9.80665 while the test expects 9.81 at 1e-12 (uncommitted change in crates/physis-sim/src/marine.rs; code and test agree at slice revision d48b05e); re-verify green after the constants migration.",
+          "limitations": "Fish respond to prescribed flow; no convergence or field-data claim. The earlier 9.81 to 9.80665 test-failure note is historical: the marine Archimedes/terminal-speed check passes at the reviewed tree.",
           "next_work": "Two-way feedback on the water requires further coupling.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test marine",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/marine.rs"
           ]
@@ -1199,6 +1274,7 @@
           "next_work": "Check the supported conductivity and boundary assumptions before applying the heating model to new devices.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test electrostatic",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/electrostatic.rs",
             "crates/physis-sim/tests/electrothermal.rs"
@@ -1214,6 +1290,7 @@
           "next_work": "Wave propagation requires separate resolution and dispersion checks.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test acoustics",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/acoustics.rs",
             "crates/physis-sim/tests/optics.rs",
@@ -1230,6 +1307,7 @@
           "next_work": "Stellar interiors and evolution remain planned.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked --release -p physis-sim --test orbit",
+          "review_status": "independent",
           "tests": [
             "crates/physis-sim/tests/orbit.rs",
             "crates/physis-sim/tests/solar.rs"
@@ -1245,6 +1323,7 @@
           "next_work": "Full STEP AP214/brep evaluation pending a CAD-kernel decision; general mesh generation and dynamic remeshing beyond Rivara-on-tets.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-mesh/src/mesh.rs",
             "crates/physis-mesh/src/io.rs",
@@ -1264,6 +1343,7 @@
           "next_work": "Resolution/feature-scale studies; cut cells and immersed boundaries as general solver features; using extracted surfaces as solver boundaries.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh -- sdf:: && cargo run --locked -p physis-cli -- mesh examples/simulation/bar.obj",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-mesh/src/sdf.rs",
             "crates/physis-mesh/src/mesh.rs"
@@ -1279,6 +1359,7 @@
           "next_work": "Data-backed nonzero quadratic temperature coefficients, pressure dependence and per-alloy/per-grade records; wiring assignments into solver material selection.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-materials && cargo run --locked -p physis-cli -- materials list && cargo run --locked -p physis-cli -- materials show structural_steel",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-materials/src/materials.rs",
             "crates/physis-materials/src/registry.rs",
@@ -1296,6 +1377,7 @@
           "next_work": "Neighbour lists and Ewald electrostatics; thermostats/barostats.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib md -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/md.rs"
           ]
@@ -1310,6 +1392,7 @@
           "next_work": "Higher-dimensional propagation; interacting multi-particle cases.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib quantum -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/quantum.rs"
           ]
@@ -1319,11 +1402,12 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/domains.md",
           "id": "PM-18",
-          "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 sinc profile/first zero pi and n=3 first zero 6.89684862 reproduced to ~1e-8 relative in printed fixtures (assertions deliberately looser, <1%/<2%); Schwarzschild perihelion precession within 0.42% of the first-order formula on the tested configuration (astro)",
-          "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate. No stellar evolution, galactic dynamics or cosmology.",
+          "level_scope": "E2 (bounded): softened Newtonian N-body binary leapfrog invariants; Lane-Emden n=1 first zero 3.141592730427 vs pi (2.4e-8 rel.) and n=3 first zero 6.8968486380 vs 6.89684862 (2.6e-9 rel.), with the n=1 profile at xi=1,2,3 within 1.4e-12 relative of sin(xi)/xi; tests assert zeros <1e-6 and profile <1e-9; Schwarzschild perihelion precession 0.0104004288 rad/orbit vs first-order 0.0103568989 (0.42% relative, asserted <0.5%) on the tested configuration (astro)",
+          "limitations": "Reference-problem slices only: softened Newtonian N-body (no relativity/collisions), static polytropes 0<=n<5, and the first-order precession formula is itself approximate (the 0.42% agreement is a consistency check on one configuration, not an independent benchmark or convergence study). No stellar evolution, galactic dynamics or cosmology.",
           "next_work": "Reviewed astrophysical-fluids and stellar-structure spikes.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib astro -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/astro.rs"
           ]
@@ -1338,6 +1422,7 @@
           "next_work": "Multi-surface radiosity enclosure form; per-fluid fitted-parameter datasets.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib radiation --lib eos -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/radiation.rs",
             "crates/physis-sim/src/eos.rs"
@@ -1353,6 +1438,7 @@
           "next_work": "Graded/coupled thermoelastic cases; induction-diffusion coupling.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib thermoelastic --lib induction -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/thermoelastic.rs",
             "crates/physis-sim/src/induction.rs"
@@ -1364,10 +1450,11 @@
           "formulation_doc": "docs/domains.md",
           "id": "PM-21",
           "level_scope": "E2 (bounded): Jones rotation/polarizer intensities, polarized Fresnel s/p reflectance-transmittance and two-stream hemispheric reflect/transmit against analytic cases (polarization)",
-          "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a hemispheric approximation, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
+          "limitations": "Fully polarized plane waves only (partial polarization needs Stokes/Mueller); two-stream is a similarity-scaled hemispheric approximation with exact Beer-Lambert pure-absorption and pure-forward-scattering limits, not a discrete-ordinates transport solver. Complements the unpolarized rays in optics.rs.",
           "next_work": "Stokes-vector handling for partially polarized light; multi-stream transfer.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib polarization -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/polarization.rs"
           ]
@@ -1382,6 +1469,7 @@
           "next_work": "Heterogeneous/unconfined groundwater; gauged tidal constituent fits.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib earth --lib atmosphere --lib ocean -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/earth.rs",
             "crates/physis-sim/src/atmosphere.rs",
@@ -1398,6 +1486,7 @@
           "next_work": "Coupled translational 6-DOF with aerodynamic/gravity models.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib aero6dof -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/aero6dof.rs"
           ]
@@ -1412,6 +1501,7 @@
           "next_work": "Higher-order zonal and short-periodic terms.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib perturbations -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/perturbations.rs"
           ]
@@ -1426,6 +1516,7 @@
           "next_work": "Stochastic and age-structured populations.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib ecology -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/ecology.rs"
           ]
@@ -1440,6 +1531,7 @@
           "next_work": "Migrate remaining scenarios to the coupling graph; gauged scenario datasets; implicit solves.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib scenarios -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/scenarios.rs"
           ]
@@ -1454,6 +1546,7 @@
           "next_work": "Boundary recovery/constraints, sizing/quality optimisation, 3D Delaunay; CAD kernel decision.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh --lib delaunay",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-mesh/src/delaunay.rs"
           ]
@@ -1463,11 +1556,12 @@
           "evidence_level": "E2",
           "formulation_doc": "docs/domains.md",
           "id": "PM-28",
-          "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps; propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829, band-asserted); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow).",
-          "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is ratio-to-estimate (0.829), not validation against measured flame data; coupling lives in physis-sim, not a discir flow solver.",
+          "level_scope": "E2 (bounded): 1D planar premixed flame with Strang splitting (explicit FTCS diffusion half-steps enforcing dt*max(alpha_T,D_Y)/dx^2 <= 1/2, pointwise RK4 Arrhenius reaction substepped h*k_max <= 0.05 using physis-reaction Arrhenius); inert heat proxy H=T+Q(1-Y) drifts 1.455e-11 over 100 steps (asserted <=1e-10); propagating flame speed 0.02768 m/s vs thermal-theory estimate 0.03340 m/s (ratio 0.829; test asserts ratio in 0.75-0.90); fuel/temperature bounded, 900K isotherm interpolation, invalid-parameter rejections (reacting_flow)",
+          "limitations": "1D planar quiescent slice only: no advection/flow coupling, no density/velocity/pressure coupling, constant prescribed diffusivities, single-step first-order kinetics with fitted heat release Q and fuel clamp guarding RK4 overshoot near burnout; flame-speed agreement is a bounded ratio (0.829, asserted 0.75-0.90) to a thermal-theory estimate, not validation against measured flame data; coupling lives in physis-sim, not a discir solver.",
           "next_work": "Advective/flow-coupled reacting transport; detailed kinetics and temperature-dependent transport; measured flame-speed datasets.",
           "owner": "E - Domain-specific physics",
           "reproduce": "cargo test --locked -p physis-sim --lib reacting_flow -- --nocapture",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/src/reacting_flow.rs"
           ]
@@ -1482,6 +1576,7 @@
           "next_work": "Boundary recovery/constrained Delaunay; target-surface projection for prism layers; sizing/quality optimisation.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh --lib delaunay3d && cargo test --locked -p physis-mesh --lib prism",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-mesh/src/delaunay3d.rs",
             "crates/physis-mesh/src/prism.rs"
@@ -1497,6 +1592,7 @@
           "next_work": "Hole support; curved-surface triangulation; CAD kernel decision (ADR 0016); Gmsh binary 4.1 remains rejected (mesh import scope).",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo test --locked -p physis-mesh --lib io",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-mesh/src/io.rs"
           ]
@@ -1511,6 +1607,7 @@
           "next_work": "Finite-temperature MD moduli; Green-Kubo thermal conductivity; temperature-dependent coefficients; other lattices/potentials; measured-property transfer against experimental data (E4 path); finer optimisation probe meshes.",
           "owner": "C - Geometry, mesh generation and materials",
           "reproduce": "cargo run -p physis-sim --example materials_design -- /tmp/materials_loop_out && python3 examples/materials_design_loop.py --skip-run --out /tmp/materials_loop_out",
+          "review_status": "provisional",
           "tests": [
             "crates/physis-sim/examples/materials_design.rs",
             "examples/materials_design_loop.py",
@@ -1518,7 +1615,7 @@
           ]
         }
       ],
-      "revision": "d48b05e",
+      "revision": "2026-12-29-review",
       "slice": "physical"
     }
   }

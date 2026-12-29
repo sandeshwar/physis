@@ -2,18 +2,21 @@
 domain Tissue : SoftVolume3D<mm> [adaptive: 5um..200um]
 domain Vessel : TubeNetwork3D<mm> embedded_in Tissue
 
+species O2_tissue in Tissue { formula: O2, D: 2.0e-9<m²/s> }
+species O2_blood in Vessel { formula: O2 }
+
 field O2_blood : Scalar<mol/m³> @Cell over Vessel
 field O2_tissue : Scalar<mol/m³> @Cell over Tissue
-field ATP : Scalar<mol/m³> @Cell over Tissue
 
-reaction AerobicRespiration over Tissue conserves atoms, energy {
-    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O + 32 ATP
+reaction AerobicRespiration over Tissue conserves atoms {
+    Glucose + 6 O2_tissue -> 6 CO2 + 6 H2O
     rate : michaelis_menten(Vmax: 1.2<mol/(m³*s)>, Km: 0.015<mol/m³>, substrate: O2_tissue)
 }
 
 couple CapillaryWall on M = ∂(Vessel ∩ Tissue) {
+    let permeability : Scalar<m/s> = 5.0e-3<m/s>
     // Permeability-driven diffusive flux across the endothelial membrane.
-    flux(O2)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
+    flux(O2_tissue)|_M == permeability * (O2_blood|_M - O2_tissue|_M)
 }
 
 solve TissueMetabolism for 60.0<s> {

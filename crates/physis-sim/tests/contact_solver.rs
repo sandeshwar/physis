@@ -1,4 +1,4 @@
-use physis_sim::contact::{Body, World};
+use physis_sim::contact::{Body, PairMaterial, RestitutionMode, SolverSettings, World};
 fn near(x: f64, y: f64) {
     assert!((x - y).abs() < 1e-9, "{x} != {y}");
 }
@@ -169,4 +169,400 @@ fn sphere_stack_at_decimal_coordinates_keeps_stationary_supports() {
     w.step(dt).unwrap();
     near(w.bodies()[0].position[2], 0.1 + 0.5 * 9.81 * dt * dt);
     near(w.bodies()[0].velocity[2], 9.81 * dt);
+}
+
+#[test]
+fn solver_reports_convergence_residuals_and_iteration_counts() {
+    let mut w = World::new([0., 0., -9.81]);
+    w.add(Body::plane([0., 0., 1.], 0.));
+    w.add(Body::sphere([0., 0., 0.5], 0.5, 1.));
+    assert_eq!(w.solver_settings(), SolverSettings::default());
+    w.step(1. / 60.).unwrap();
+    let stats = w.solver_stats();
+    assert!(stats.velocity_sweeps > 0 && stats.position_sweeps > 0);
+    assert!(stats.velocity_converged);
+    assert!(stats.position_converged);
+    assert_eq!(stats.velocity_cap_hits, 0);
+    assert_eq!(stats.position_cap_hits, 0);
+    assert!(stats.velocity_residual <= 1e-12);
+    assert!(stats.position_residual <= 1e-12);
+    assert!(stats.contact_points >= 2);
+    assert_eq!(stats.angular_residual, 0.);
+    assert!(!stats.truncated());
+    assert!(stats.warnings().is_empty());
+    // Failed steps do not overwrite diagnostics, matching prior behavior.
+    assert!(w.step(-1.).is_err());
+    assert_eq!(stats, w.solver_stats());
+}
+
+#[test]
+fn exhausted_position_budget_reports_cap_hit_and_residual() {
+    let overlapping = || {
+        let mut w = World::new([0.; 3]);
+        w.add(Body::plane([0., 0., 1.], 0.));
+        w.add(Body::cuboid([0., 0., 0.4], [0.5; 3], 1.));
+        w
+    };
+    let mut capped = overlapping();
+    capped
+        .set_solver_settings(SolverSettings {
+            position_sweeps: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let step = capped.step(1. / 240.).unwrap();
+    let stats = capped.solver_stats();
+    assert!(step.position_cap_hits >= 1);
+    assert_eq!(stats.position_cap_hits, step.position_cap_hits);
+    assert!(!stats.position_converged);
+    assert!(stats.position_residual > 1e-12);
+    assert!(stats.max_penetration > 0.);
+    assert!(stats.truncated());
+    assert!(!stats.warnings().is_empty());
+    assert!(stats.velocity_converged);
+    for body in capped.bodies() {
+        assert!(body.position.iter().all(|v| v.is_finite()));
+    }
+
+    let mut converged = overlapping();
+    converged.step(1. / 240.).unwrap();
+    let stats = converged.solver_stats();
+    assert!(stats.position_converged);
+    assert_eq!(stats.position_cap_hits, 0);
+    assert!(stats.position_residual <= 1e-12);
+}
+
+#[test]
+fn exhausted_velocity_budget_reports_cap_hit_and_residual() {
+    let sphere = || {
+        let mut w = World::new([0., 0., -9.81]);
+        w.add(Body::plane([0., 0., 1.], 0.));
+        let mut b = Body::sphere([0., 0., 0.5], 0.5, 1.);
+        b.velocity = [0.2, 0., 0.];
+        w.add(b);
+        w
+    };
+    let mut capped = sphere();
+    capped
+        .set_solver_settings(SolverSettings {
+            velocity_sweeps: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let step = capped.step(1. / 60.).unwrap();
+    let stats = capped.solver_stats();
+    assert!(step.velocity_cap_hits >= 1);
+    assert_eq!(stats.velocity_cap_hits, step.velocity_cap_hits);
+    assert!(!stats.velocity_converged);
+    assert!(stats.velocity_residual > 1e-12);
+    assert!(stats.truncated());
+    assert!(!stats.warnings().is_empty());
+    assert!(stats.position_converged);
+
+    let mut defaults = sphere();
+    defaults.step(1. / 60.).unwrap();
+    let stats = defaults.solver_stats();
+    assert!(stats.velocity_converged);
+    assert_eq!(stats.velocity_cap_hits, 0);
+}
+
+#[test]
+fn solver_settings_validate_and_reject_zero_budgets() {
+    let mut w = World::new([0.; 3]);
+    assert_eq!(w.restitution_mode(), RestitutionMode::VelocityTarget);
+    assert!(!w.contact_manifolds());
+    assert_eq!(w.solver_settings(), SolverSettings::default());
+    for settings in [
+        SolverSettings {
+            position_sweeps: Some(0),
+            ..Default::default()
+        },
+        SolverSettings {
+            velocity_sweeps: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert!(w.set_solver_settings(settings).is_err());
+        assert_eq!(w.solver_settings(), SolverSettings::default());
+    }
+}
+
+#[test]
+fn pair_material_overrides_restitution_and_friction() {
+    let collision = |override_: Option<PairMaterial>| {
+        let mut w = World::new([0.; 3]);
+        for (x, v) in [(-0.6, 1.), (0.6, -1.)] {
+            let mut b = Body::sphere([x, 0., 0.], 0.5, 1.);
+            b.velocity[0] = v;
+            b.restitution = 0.;
+            b.friction = 0.;
+            w.add(b);
+        }
+        if let Some(material) = override_ {
+            w.set_pair_material(0, 1, material).unwrap();
+            assert_eq!(w.pair_material(1, 0), Some(material));
+        }
+        w.step(0.5).unwrap();
+        (w.bodies()[0].velocity[0], w.bodies()[1].velocity[0])
+    };
+    let (left, right) = collision(None);
+    near(left, 0.);
+    near(right, 0.);
+    let elastic = PairMaterial {
+        restitution: Some(1.),
+        friction: Some(0.5),
+        ..Default::default()
+    };
+    let (left, right) = collision(Some(elastic));
+    near(left, -1.);
+    near(right, 1.);
+    // An explicit empty override leaves combined body coefficients intact.
+    let (left, right) = collision(Some(PairMaterial::default()));
+    near(left, 0.);
+    near(right, 0.);
+}
+
+#[test]
+fn pair_material_override_applies_friction_and_rolling_to_a_contact() {
+    let slide = |material: Option<PairMaterial>| {
+        let mut w = World::new([0., 0., -9.81]);
+        w.add(Body::plane([0., 0., 1.], 0.));
+        let mut b = Body::sphere([0., 0., 0.5], 0.5, 1.);
+        b.friction = 0.;
+        b.velocity = [1., 0., 0.];
+        w.add(b);
+        if let Some(material) = material {
+            w.set_pair_material(0, 1, material).unwrap();
+        }
+        w.step(0.1).unwrap();
+        let b = &w.bodies()[1];
+        (b.velocity[0], b.angular_velocity[1])
+    };
+    let (speed, spin) = slide(None);
+    near(speed, 1.);
+    near(spin, 0.);
+    let (speed, spin) = slide(Some(PairMaterial {
+        friction: Some(0.5),
+        ..Default::default()
+    }));
+    assert!(
+        speed < 0.8,
+        "friction override did not slow sliding: {speed}"
+    );
+    assert!(
+        spin > 0.1,
+        "friction override did not spin the sphere: {spin}"
+    );
+
+    let spinning = |material: Option<PairMaterial>| {
+        let mut w = World::new([0., 0., -9.81]);
+        w.add(Body::plane([0., 0., 1.], 0.));
+        let mut b = Body::sphere([0., 0., 0.5], 0.5, 1.);
+        b.friction = 0.;
+        b.angular_velocity = [0., 0., 2.];
+        w.add(b);
+        if let Some(material) = material {
+            w.set_pair_material(0, 1, material).unwrap();
+        }
+        w.step(0.5).unwrap();
+        w.bodies()[1].angular_velocity[2]
+    };
+    near(spinning(None), 2.);
+    let decayed = spinning(Some(PairMaterial {
+        torsional_friction: Some(0.2),
+        ..Default::default()
+    }));
+    assert!(
+        decayed < 0.5,
+        "torsional override did not damp spin: {decayed}"
+    );
+}
+
+#[test]
+fn invalid_pair_material_and_body_coefficients_are_rejected_atomically() {
+    let mut w = World::new([0.; 3]);
+    w.add(Body::sphere([0.; 3], 0.5, 1.));
+    w.add(Body::sphere([2.; 3], 0.5, 1.));
+    for material in [
+        PairMaterial {
+            friction: Some(-1.),
+            ..Default::default()
+        },
+        PairMaterial {
+            friction: Some(f64::NAN),
+            ..Default::default()
+        },
+        PairMaterial {
+            restitution: Some(1.1),
+            ..Default::default()
+        },
+        PairMaterial {
+            restitution: Some(f64::NAN),
+            ..Default::default()
+        },
+        PairMaterial {
+            rolling_friction: Some(-0.1),
+            ..Default::default()
+        },
+        PairMaterial {
+            torsional_friction: Some(f64::INFINITY),
+            ..Default::default()
+        },
+    ] {
+        assert!(w.set_pair_material(0, 1, material).is_err());
+    }
+    assert!(w.set_pair_material(0, 0, PairMaterial::default()).is_err());
+    assert!(w.set_pair_material(0, 2, PairMaterial::default()).is_err());
+    assert_eq!(w.pair_material(0, 1), None);
+    let valid = PairMaterial {
+        friction: Some(0.3),
+        ..Default::default()
+    };
+    w.set_pair_material(0, 1, valid).unwrap();
+    assert_eq!(w.pair_material(1, 0), Some(valid));
+    assert_eq!(w.clear_pair_material(1, 0), Some(valid));
+    assert_eq!(w.pair_material(0, 1), None);
+
+    for bad in [-1., f64::NAN, f64::INFINITY] {
+        for field in 0..2 {
+            {
+                let body = w.body_mut(0).unwrap();
+                if field == 0 {
+                    body.rolling_friction = bad;
+                } else {
+                    body.torsional_friction = bad;
+                }
+            }
+            assert!(w.step(0.01).is_err());
+            {
+                let body = w.body_mut(0).unwrap();
+                if field == 0 {
+                    body.rolling_friction = 0.;
+                } else {
+                    body.torsional_friction = 0.;
+                }
+            }
+        }
+    }
+    assert_eq!(w.time(), 0.);
+}
+
+#[test]
+fn opt_in_primitive_manifolds_add_contact_patch_points() {
+    let settle = |manifolds: bool| {
+        let mut w = World::new([0.; 3]);
+        w.add(Body::plane([0., 0., 1.], 0.));
+        w.add(Body::cuboid([0., 0., 0.5], [0.5; 3], 1.));
+        assert!(!w.contact_manifolds());
+        w.set_contact_manifolds(manifolds);
+        assert_eq!(w.contact_manifolds(), manifolds);
+        let step = w.step(1e-6).unwrap();
+        (w, step)
+    };
+    let (single, single_step) = settle(false);
+    assert_eq!(single.solver_stats().contact_points, 2);
+    assert_eq!(single_step.contacts, 2);
+    let (patch, patch_step) = settle(true);
+    assert_eq!(patch.solver_stats().contact_points, 8);
+    assert_eq!(patch_step.contacts, 2);
+    assert_eq!(patch.solver_stats().warm_starts, 0);
+    near(patch.bodies()[1].position[2], 0.5);
+    near(patch.bodies()[1].velocity[2], 0.);
+    assert!(patch.solver_stats().position_converged);
+    assert!(patch.solver_stats().velocity_converged);
+
+    // A slanted plane supports an edge of the box: two contact points.
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let mut slanted = World::new([0.; 3]);
+    slanted.add(Body::plane([s, 0., s], -s));
+    slanted.add(Body::cuboid([0.; 3], [0.5; 3], 1.));
+    slanted.set_contact_manifolds(true);
+    slanted.step(1e-6).unwrap();
+    assert_eq!(slanted.solver_stats().contact_points, 4);
+    near(slanted.bodies()[1].position[2], 0.);
+}
+
+#[test]
+fn opt_in_box_pair_manifold_preserves_elastic_momentum() {
+    let mut w = World::new([0.; 3]);
+    for (x, v) in [(-0.6, 1.), (0.6, -1.)] {
+        let mut b = Body::cuboid([x, 0., 0.], [0.5; 3], 1.);
+        b.velocity[0] = v;
+        b.restitution = 1.;
+        b.friction = 0.;
+        w.add(b);
+    }
+    w.set_contact_manifolds(true);
+    w.step(0.5).unwrap();
+    near(w.bodies()[0].velocity[0], -1.);
+    near(w.bodies()[1].velocity[0], 1.);
+    let stats = w.solver_stats();
+    assert!(stats.contact_points >= 4);
+    assert!(stats.velocity_converged);
+    assert!(stats.position_converged);
+}
+
+#[test]
+fn impulse_restitution_is_opt_in_and_preserves_elastic_momentum() {
+    for mode in [RestitutionMode::VelocityTarget, RestitutionMode::Impulse] {
+        let mut w = World::new([0.; 3]);
+        let mut left = Body::sphere([-0.6, 0., 0.], 0.5, 1.);
+        left.velocity[0] = 1.;
+        left.restitution = 1.;
+        w.add(left);
+        let mut right = Body::sphere([0.6, 0., 0.], 0.5, 1.);
+        right.velocity[0] = -1.;
+        right.restitution = 1.;
+        w.add(right);
+        w.set_restitution_mode(mode);
+        assert_eq!(w.restitution_mode(), mode);
+        w.step(0.5).unwrap();
+        near(w.bodies()[0].velocity[0], -1.);
+        near(w.bodies()[1].velocity[0], 1.);
+        let stats = w.solver_stats();
+        assert!(stats.velocity_converged);
+        assert!(stats.position_converged);
+    }
+}
+
+#[test]
+fn impulse_restitution_recovers_elastic_release_height() {
+    let mut w = World::new([0., 0., -9.81]);
+    let mut floor = Body::plane([0., 0., 1.], 0.);
+    floor.restitution = 1.;
+    w.add(floor);
+    let mut b = Body::sphere([0., 0., 1.73], 0.5, 1.);
+    b.restitution = 1.;
+    w.add(b);
+    w.set_restitution_mode(RestitutionMode::Impulse);
+    w.step(2. * (2. * 1.23_f64 / 9.81).sqrt()).unwrap();
+    near(w.bodies()[1].position[2], 1.73);
+    near(w.bodies()[1].velocity[2], 0.);
+}
+
+#[test]
+fn impulse_restitution_handles_simultaneous_contacts_without_energy_gain() {
+    let mut w = World::new([0.; 3]);
+    for (x, v) in [(-1.2, 2.), (0., 0.), (1.2, -2.)] {
+        let mut b = Body::sphere([x, 0., 0.], 0.5, 1.);
+        b.velocity[0] = v;
+        b.restitution = 1.;
+        b.friction = 0.;
+        w.add(b);
+    }
+    w.set_restitution_mode(RestitutionMode::Impulse);
+    w.step(0.5).unwrap();
+    let velocities: Vec<_> = w.bodies().iter().map(|b| b.velocity[0]).collect();
+    near(velocities[0], -2.);
+    near(velocities[1], 0.);
+    near(velocities[2], 2.);
+    let energy = w
+        .bodies()
+        .iter()
+        .map(|b| 0.5 * b.mass * b.velocity[0] * b.velocity[0])
+        .sum::<f64>();
+    near(energy, 4.);
+    let stats = w.solver_stats();
+    assert!(stats.velocity_converged);
+    assert!(stats.position_converged);
 }

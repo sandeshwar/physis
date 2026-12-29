@@ -25,7 +25,7 @@ target/release/physis run examples/simulation/truss.phys --csv bars.csv --profil
   life in cycles and the exponent. Omit all three for elasticity alone.
 * Each `pulse` gives one node, three peak force components in newtons
   and a start and end in seconds. The force varies as sin² over that
-  interval, and simultaneous pulses add. Gravity defaults to 9.81 m/s².
+  interval, and simultaneous pulses add. Gravity defaults to 9.80665 m/s².
 * `duration` and `max_dt` are in seconds. The integrator subdivides each
   output interval to satisfy the elastic stability limit, the time step
   ceiling and at least 32 steps per pulse. Changing `frames` can affect

@@ -2,14 +2,51 @@
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
 use super::{
-    Body, DistanceLink, Shape, Slider, V, add, advance_orientation,
+    Body, DistanceLink, PairMaterial, Shape, Slider, V, add, advance_orientation,
     convex::{Pair, Pairs},
     cross, dot, norm, rotate, scale, sub, surface, unrotate,
 };
+use std::collections::HashMap;
+
+/// Restitution formulation used when resolving impacts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestitutionMode {
+    /// Drive each contact's relative normal velocity toward `e` times its
+    /// closing speed at detection. This is the default and preserves existing
+    /// trajectories.
+    #[default]
+    VelocityTarget,
+    /// Solve inelastic compression first, then apply a restitution impulse
+    /// `e` times the accumulated compression impulse and re-solve without
+    /// allowing contacts to withdraw that impulse. Opt-in; simultaneous
+    /// multi-contact impacts can differ from the default scheme.
+    Impulse,
+}
+
+/// Optional iteration budgets overriding the solver's adaptive limits.
+/// `None` keeps the default adaptive budget. Zero budgets are rejected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SolverSettings {
+    /// Hard upper bound on velocity sweeps per solve. `None` uses the default
+    /// adaptive budget, including rotational scaling for mesh contacts.
+    pub velocity_sweeps: Option<usize>,
+    /// Hard upper bound on position sweeps per solve. `None` uses 128 sweeps
+    /// for contact-only scenes and 256 with links or sliders.
+    pub position_sweeps: Option<usize>,
+}
+
+impl SolverSettings {
+    pub(super) fn check(&self) -> Result<(), String> {
+        if self.velocity_sweeps == Some(0) || self.position_sweeps == Some(0) {
+            return Err("solver sweep budgets must be positive".into());
+        }
+        Ok(())
+    }
+}
 
 /// Work counters for the most recent step, including the initial contact
 /// pass and trial passes which were shortened to land on an impact.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolverStats {
     /// Pairs whose intervals intersected on the sweep axis.
     pub sweep_pairs: usize,
@@ -21,6 +58,78 @@ pub struct SolverStats {
     pub velocity_sweeps: usize,
     /// Total overlap and joint projection sweeps on positions.
     pub position_sweeps: usize,
+    /// Contact constraints solved, including every point of a manifold.
+    pub contact_points: usize,
+    /// Whether every velocity solve finished within its sweep budget.
+    pub velocity_converged: bool,
+    /// Whether every position solve finished within its sweep budget.
+    pub position_converged: bool,
+    /// Number of velocity solves that exhausted their sweep budget.
+    pub velocity_cap_hits: usize,
+    /// Number of position solves that exhausted their sweep budget.
+    pub position_cap_hits: usize,
+    /// Largest remaining linear contact correction in the final velocity
+    /// sweep (m/s). The solver stops when every contact correction is at most
+    /// `1e-12`; a larger value after a full budget signals truncation.
+    pub velocity_residual: f64,
+    /// Largest remaining angular contact correction in the final velocity
+    /// sweep (rad/s), from torsional and rolling friction.
+    pub angular_residual: f64,
+    /// Largest remaining contact position correction in the final position
+    /// sweep (m). The solver stops when every correction is at most `1e-12`.
+    pub position_residual: f64,
+    /// Largest contact overlap depth observed during the final position sweep
+    /// (m).
+    pub max_penetration: f64,
+}
+
+impl Default for SolverStats {
+    fn default() -> Self {
+        Self {
+            sweep_pairs: 0,
+            candidate_pairs: 0,
+            warm_starts: 0,
+            velocity_sweeps: 0,
+            position_sweeps: 0,
+            contact_points: 0,
+            velocity_converged: true,
+            position_converged: true,
+            velocity_cap_hits: 0,
+            position_cap_hits: 0,
+            velocity_residual: 0.,
+            angular_residual: 0.,
+            position_residual: 0.,
+            max_penetration: 0.,
+        }
+    }
+}
+
+impl Eq for SolverStats {}
+
+impl SolverStats {
+    /// True when any solve pass in the step exhausted its sweep budget.
+    pub fn truncated(&self) -> bool {
+        self.position_cap_hits > 0 || self.velocity_cap_hits > 0
+    }
+
+    /// Human-readable descriptions of exhausted solve budgets. Empty when
+    /// every velocity and position pass converged.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.position_cap_hits > 0 {
+            warnings.push(format!(
+                "position solver hit its sweep cap {} time(s); residual {:.3e} m, max penetration {:.3e} m",
+                self.position_cap_hits, self.position_residual, self.max_penetration
+            ));
+        }
+        if self.velocity_cap_hits > 0 {
+            warnings.push(format!(
+                "velocity solver hit its sweep cap {} time(s); residual {:.3e} m/s, angular {:.3e} rad/s",
+                self.velocity_cap_hits, self.velocity_residual, self.angular_residual
+            ));
+        }
+        warnings
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +137,8 @@ pub(super) struct Support {
     normal: V,
     impulse: f64,
     tangent: V,
+    rolling: V,
+    torsion: f64,
     duration: f64,
 }
 
@@ -36,25 +147,85 @@ pub(super) type Cache = std::collections::HashMap<(usize, usize), Support>;
 pub(super) struct State<'a> {
     links: &'a mut [DistanceLink],
     sliders: &'a [Slider],
+    materials: &'a HashMap<(usize, usize), PairMaterial>,
     stops: Vec<f64>,
     bounds: Vec<super::broad::Bounds>,
     pub cache: Cache,
     pub stats: SolverStats,
+    settings: SolverSettings,
+    restitution_mode: RestitutionMode,
+    manifolds: bool,
 }
 
 impl<'a> State<'a> {
-    pub fn new(links: &'a mut [DistanceLink], sliders: &'a [Slider], cache: Cache) -> Self {
+    pub fn new(
+        links: &'a mut [DistanceLink],
+        sliders: &'a [Slider],
+        materials: &'a HashMap<(usize, usize), PairMaterial>,
+        cache: Cache,
+        settings: SolverSettings,
+        restitution_mode: RestitutionMode,
+        manifolds: bool,
+    ) -> Self {
         Self {
             links,
             sliders,
+            materials,
             stops: vec![0.; sliders.len()],
             bounds: Vec::new(),
             cache,
             stats: SolverStats::default(),
+            settings,
+            restitution_mode,
+            manifolds,
         }
     }
     pub fn linked(&self) -> bool {
         !self.sliders.is_empty() || self.links.iter().any(|l| !l.broken)
+    }
+    fn material(&self, i: usize, j: usize, a: &Body, b: &Body) -> Material {
+        let overrides = self.materials.get(&(i.min(j), i.max(j)));
+        Material::for_pair(a, b, overrides)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Material {
+    friction: f64,
+    restitution: f64,
+    rolling: f64,
+    torsional: f64,
+}
+
+impl Material {
+    // Keep the default geometric-mean arithmetic identical to earlier
+    // releases so existing scenes produce bit-for-bit unchanged trajectories.
+    fn for_pair(a: &Body, b: &Body, overrides: Option<&PairMaterial>) -> Self {
+        let mut material = Self {
+            friction: a.friction.sqrt() * b.friction.sqrt(),
+            restitution: a.restitution.min(b.restitution),
+            // New coefficients default to zero on every body. Using the
+            // larger value lets a single configured body resist motion
+            // against a default plane or partner without requiring both
+            // sides to opt in.
+            rolling: a.rolling_friction.max(b.rolling_friction),
+            torsional: a.torsional_friction.max(b.torsional_friction),
+        };
+        if let Some(values) = overrides {
+            if let Some(value) = values.friction {
+                material.friction = value;
+            }
+            if let Some(value) = values.restitution {
+                material.restitution = value;
+            }
+            if let Some(value) = values.rolling_friction {
+                material.rolling = value;
+            }
+            if let Some(value) = values.torsional_friction {
+                material.torsional = value;
+            }
+        }
+        material
     }
 }
 
@@ -280,6 +451,17 @@ impl Lever {
         }
     }
 
+    // Effective inverse inertia about a unit axis for angular impulses.
+    fn angular_inverse_along(self, axis: V) -> f64 {
+        if self.inverse == 0. {
+            return 0.;
+        }
+        match self.tensor {
+            Some(tensor) => dot(axis, tensor.apply(axis)),
+            None => self.inverse * dot(axis, axis),
+        }
+    }
+
     fn impulse(self, b: &mut Body, j: V) {
         if b.mass > 0. {
             b.velocity = add(b.velocity, scale(j, b.inverse_mass()));
@@ -293,6 +475,17 @@ impl Lever {
             }
         }
     }
+
+    fn angular_impulse(self, b: &mut Body, tau: V) {
+        if b.mass == 0. || self.inverse == 0. {
+            return;
+        }
+        let spin = match self.tensor {
+            Some(tensor) => tensor.apply(tau),
+            None => scale(tau, self.inverse),
+        };
+        b.angular_velocity = add(b.angular_velocity, spin);
+    }
 }
 
 struct Contact<'p> {
@@ -303,11 +496,23 @@ struct Contact<'p> {
     position_impulse: f64,
     normal: V,
     target: f64,
+    // Restitution coefficient applied by the opt-in impulse scheme after the
+    // compression solve; zero for contacts that do not restore velocity.
+    restitution: f64,
+    // Set once the impulse scheme has added its restitution kick so the
+    // normal solve may only add impulse, never withdraw the kick.
+    restitution_locked: bool,
+    friction: f64,
+    rolling_friction: f64,
+    torsional_friction: f64,
+    radius: f64,
     first: Lever,
     second: Lever,
     pair: Option<&'p Pair>,
     normal_impulse: f64,
     tangent_impulse: V,
+    rolling_impulse: V,
+    torsion_impulse: f64,
 }
 
 impl Contact<'_> {
@@ -330,7 +535,7 @@ impl Contact<'_> {
             ),
             ratio,
         );
-        let limit = a.friction.sqrt() * b.friction.sqrt() * normal;
+        let limit = self.friction * normal;
         let mag = norm(tangent);
         if !normal.is_finite() || !mag.is_finite() || !limit.is_finite() {
             return false;
@@ -338,15 +543,56 @@ impl Contact<'_> {
         if mag > limit {
             tangent = scale(tangent, limit / mag);
         }
+        let mut rolling = [0.; 3];
+        let mut torsion = 0.;
+        if self.rolling_friction > 0. {
+            let mut value = scale(
+                sub(
+                    old.rolling,
+                    scale(self.normal, dot(old.rolling, self.normal)),
+                ),
+                ratio,
+            );
+            let magnitude = norm(value);
+            let rolling_limit = self.rolling_friction * self.radius * normal;
+            if !magnitude.is_finite() || !rolling_limit.is_finite() {
+                return false;
+            }
+            if magnitude > rolling_limit {
+                value = scale(value, rolling_limit / magnitude);
+            }
+            rolling = value;
+        }
+        if self.torsional_friction > 0. {
+            let value = old.torsion * ratio;
+            let torsion_limit = self.torsional_friction * self.radius * normal;
+            if !value.is_finite() || !torsion_limit.is_finite() {
+                return false;
+            }
+            torsion = value.clamp(-torsion_limit, torsion_limit);
+        }
         self.normal_impulse = normal;
         self.tangent_impulse = tangent;
+        self.rolling_impulse = rolling;
+        self.torsion_impulse = torsion;
         let j = add(scale(self.normal, normal), tangent);
         self.first.impulse(a, j);
         self.second.impulse(b, scale(j, -1.));
+        if rolling != [0.; 3] {
+            self.first.angular_impulse(a, rolling);
+            self.second.angular_impulse(b, scale(rolling, -1.));
+        }
+        if torsion != 0. {
+            let tau = scale(self.normal, torsion);
+            self.first.angular_impulse(a, tau);
+            self.second.angular_impulse(b, scale(tau, -1.));
+        }
         true
     }
 
-    fn solve(&mut self, a: &mut Body, b: &mut Body) -> Result<bool, String> {
+    // Returns the remaining linear (m/s) and angular (rad/s) corrections made
+    // in this sweep so the caller can test convergence and report residuals.
+    fn solve(&mut self, a: &mut Body, b: &mut Body) -> Result<(f64, f64), String> {
         let n = self.normal;
         let (first, second) = (self.first, self.second);
         let inv = a.inverse_mass() + b.inverse_mass();
@@ -356,7 +602,11 @@ impl Contact<'_> {
         if !increment.is_finite() || !normal_inv.is_finite() {
             return Err("non-finite normal impulse".into());
         }
-        let jn = (self.normal_impulse + increment).max(0.);
+        let jn = if self.restitution_locked {
+            (self.normal_impulse + increment).max(self.normal_impulse)
+        } else {
+            (self.normal_impulse + increment).max(0.)
+        };
         let djn = jn - self.normal_impulse;
         self.normal_impulse = jn;
         first.impulse(a, scale(n, djn));
@@ -372,7 +622,7 @@ impl Contact<'_> {
         let vt = sub(v, scale(n, dot(v, n)));
         let mut jt = sub(self.tangent_impulse, scale(vt, 1. / bound));
         let magnitude = norm(jt);
-        let limit = a.friction.sqrt() * b.friction.sqrt() * jn;
+        let limit = self.friction * jn;
         if !magnitude.is_finite() || !limit.is_finite() || !bound.is_finite() {
             return Err("non-finite friction impulse".into());
         }
@@ -383,7 +633,56 @@ impl Contact<'_> {
         self.tangent_impulse = jt;
         first.impulse(a, djt);
         second.impulse(b, scale(djt, -1.));
-        Ok((djn.abs() + norm(djt)) * bound > 1e-12)
+
+        let linear = (djn.abs() + norm(djt)) * bound;
+        let mut angular: f64 = 0.;
+        if self.torsional_friction > 0. || self.rolling_friction > 0. {
+            if self.torsional_friction > 0. {
+                let inverse = first.angular_inverse_along(n) + second.angular_inverse_along(n);
+                if inverse > 0. {
+                    let spin = dot(sub(a.angular_velocity, b.angular_velocity), n);
+                    let limit = self.torsional_friction * self.radius * jn;
+                    let next = (self.torsion_impulse - spin / inverse).clamp(-limit, limit);
+                    let dt = next - self.torsion_impulse;
+                    if !dt.is_finite() || !limit.is_finite() || !inverse.is_finite() {
+                        return Err("non-finite torsional impulse".into());
+                    }
+                    self.torsion_impulse = next;
+                    first.angular_impulse(a, scale(n, dt));
+                    second.angular_impulse(b, scale(n, -dt));
+                    angular = angular.max((dt * inverse).abs());
+                }
+            }
+            if self.rolling_friction > 0. {
+                let w = sub(a.angular_velocity, b.angular_velocity);
+                let roll = sub(w, scale(n, dot(w, n)));
+                let magnitude = norm(roll);
+                let limit = self.rolling_friction * self.radius * jn;
+                let mut next = self.rolling_impulse;
+                if magnitude > 0. {
+                    let direction = scale(roll, 1. / magnitude);
+                    let inverse = first.angular_inverse_along(direction)
+                        + second.angular_inverse_along(direction);
+                    if inverse > 0. {
+                        next = sub(next, scale(direction, magnitude / inverse));
+                    }
+                }
+                next = sub(next, scale(n, dot(next, n)));
+                let current = norm(next);
+                if !limit.is_finite() || !current.is_finite() {
+                    return Err("non-finite rolling impulse".into());
+                }
+                if current > limit {
+                    next = scale(next, limit / current);
+                }
+                let droll = sub(next, self.rolling_impulse);
+                self.rolling_impulse = next;
+                first.angular_impulse(a, droll);
+                second.angular_impulse(b, scale(droll, -1.));
+                angular = angular.max(norm(droll) * (first.inverse + second.inverse));
+            }
+        }
+        Ok((linear, angular))
     }
 }
 
@@ -427,6 +726,118 @@ fn support_slop(a: &Body, b: &Body) -> f64 {
     1e-10 * size(a).min(size(b))
 }
 
+// Effective radius used as the lever arm for rolling and torsional friction.
+// A fixed plane has no rotational arm; two finite arms combine harmonically.
+fn effective_radius(first: &Lever, second: &Lever) -> f64 {
+    let a = norm(first.arm);
+    let b = norm(second.arm);
+    if a > 0. && b > 0. {
+        a * b / (a + b)
+    } else {
+        a.max(b)
+    }
+}
+
+// Multi-point contact patch for axis-aligned cuboid pairs. The solver locks
+// cuboid orientation, so a flat support can share its load across the face
+// corners. This is opt-in because distributing contacts changes single-point
+// warm starts and trajectories; the existing default path stays untouched.
+fn primitive_manifold(a: &Body, b: &Body, normal: V, depth: f64, out: &mut Vec<surface::Point>) {
+    match (&a.shape, &b.shape) {
+        (Shape::Cuboid { half_extents: ha }, Shape::Cuboid { half_extents: hb }) => {
+            let mut axis = 0;
+            for k in 1..3 {
+                if normal[k].abs() > normal[axis].abs() {
+                    axis = k;
+                }
+            }
+            let (u, v) = match axis {
+                0 => (1, 2),
+                1 => (0, 2),
+                _ => (0, 1),
+            };
+            let interval = |ca: f64, ha: f64, cb: f64, hb: f64| {
+                ((ca - ha).max(cb - hb), (ca + ha).min(cb + hb))
+            };
+            let (lo_u, hi_u) = interval(a.position[u], ha[u], b.position[u], hb[u]);
+            let (lo_v, hi_v) = interval(a.position[v], ha[v], b.position[v], hb[v]);
+            let coordinates = |lo: f64, hi: f64| -> ([f64; 2], usize) {
+                let tolerance = 128. * f64::EPSILON * (1. + lo.abs().max(hi.abs()));
+                if hi - lo <= tolerance {
+                    ([0.5 * (lo + hi), 0.], 1)
+                } else {
+                    ([lo, hi], 2)
+                }
+            };
+            let (us, nu) = coordinates(lo_u, hi_u);
+            let (vs, nv) = coordinates(lo_v, hi_v);
+            let sign = normal[axis];
+            let face_a = a.position[axis] - sign * ha[axis];
+            let face_b = b.position[axis] + sign * hb[axis];
+            let middle = 0.5 * (face_a + face_b);
+            for &u_value in &us[..nu] {
+                for &v_value in &vs[..nv] {
+                    let mut position = [0.; 3];
+                    position[axis] = middle;
+                    position[u] = u_value;
+                    position[v] = v_value;
+                    out.push(surface::Point {
+                        normal,
+                        position,
+                        depth: depth.max(0.),
+                    });
+                }
+            }
+        }
+        (Shape::Cuboid { half_extents: h }, Shape::Plane { normal: n, offset }) => {
+            box_plane_manifold(a, b, *h, *n, *offset, 1., normal, out);
+        }
+        (Shape::Plane { normal: n, offset }, Shape::Cuboid { half_extents: h }) => {
+            box_plane_manifold(b, a, *h, *n, *offset, -1., normal, out);
+        }
+        _ => {}
+    }
+}
+
+fn box_plane_manifold(
+    box_body: &Body,
+    plane_body: &Body,
+    half: V,
+    plane_normal: V,
+    offset: f64,
+    sign: f64,
+    contact_normal: V,
+    out: &mut Vec<surface::Point>,
+) {
+    let tolerance = 64. * f64::EPSILON;
+    let signs = |value: f64| -> ([f64; 2], usize) {
+        if value.abs() <= tolerance {
+            ([-1., 1.], 2)
+        } else {
+            ([-value.signum(), 0.], 1)
+        }
+    };
+    let (sx, nx) = signs(plane_normal[0]);
+    let (sy, ny) = signs(plane_normal[1]);
+    let (sz, nz) = signs(plane_normal[2]);
+    debug_assert_eq!(scale(plane_normal, sign), contact_normal);
+    for &x in &sx[..nx] {
+        for &y in &sy[..ny] {
+            for &z in &sz[..nz] {
+                let local = [x * half[0], y * half[1], z * half[2]];
+                let world = add(box_body.position, local);
+                let overlap = offset - dot(plane_normal, sub(world, plane_body.position));
+                let position = add(world, scale(plane_normal, 0.5 * overlap));
+                out.push(surface::Point {
+                    normal: contact_normal,
+                    position,
+                    depth: overlap.max(0.),
+                });
+            }
+        }
+    }
+}
+
 fn candidates<'p>(
     bodies: &[Body],
     dv: V,
@@ -449,6 +860,7 @@ fn candidates<'p>(
             }
             state.stats.candidate_pairs += 1;
             let pair = pairs.get(i, j);
+            let material = state.material(i, j, a, b);
             let mut points = Vec::new();
             let Overlap { normal, depth } = detect(a, b, pair, &mut points)?;
             if depth < 0.
@@ -456,6 +868,9 @@ fn candidates<'p>(
                     || dot(sub(a.velocity, b.velocity), normal).abs() > 1.5 * norm(dv))
             {
                 continue;
+            }
+            if state.manifolds && points.is_empty() && pair.is_none_or(|p| p.solids.is_none()) {
+                primitive_manifold(a, b, normal, depth, &mut points);
             }
             let num = points.len().max(1);
             for index in 0..num {
@@ -473,28 +888,48 @@ fn candidates<'p>(
                 } else {
                     0.
                 };
-                let target = if closing > 1.5 * resting_kick {
-                    a.restitution.min(b.restitution) * closing
-                } else {
-                    0.
+                let active = closing > 1.5 * resting_kick;
+                let (target, restitution) = match state.restitution_mode {
+                    RestitutionMode::VelocityTarget => (
+                        if active {
+                            material.restitution * closing
+                        } else {
+                            0.
+                        },
+                        0.,
+                    ),
+                    RestitutionMode::Impulse => {
+                        (0., if active { material.restitution } else { 0. })
+                    }
                 };
+                let resting = target == 0. && restitution == 0.;
+                let radius = effective_radius(&first, &second);
                 contacts.push(Contact {
                     i,
                     j,
                     leader: index == 0,
-                    support: target == 0.
+                    support: resting
+                        && num == 1
                         && dv != [0.; 3]
                         && closing.abs() <= 1.5 * norm(dv)
                         && !matches!(a.shape, Shape::Mesh(_))
                         && !matches!(b.shape, Shape::Mesh(_)),
                     normal,
                     target,
+                    restitution,
+                    restitution_locked: false,
+                    friction: material.friction,
+                    rolling_friction: material.rolling,
+                    torsional_friction: material.torsional,
+                    radius,
                     first,
                     second,
                     pair,
                     position_impulse: 0.,
                     normal_impulse: 0.,
                     tangent_impulse: [0.; 3],
+                    rolling_impulse: [0.; 3],
+                    torsion_impulse: 0.,
                 });
             }
         }
@@ -642,8 +1077,8 @@ fn resolve(
         }
         state.cache.clear();
     }
-    let links = &mut *state.links;
     state.stops.fill(0.);
+    state.stats.contact_points += contacts.len();
     if contacts.is_empty() && !linked {
         return Ok(0);
     }
@@ -656,45 +1091,66 @@ fn resolve(
     // momentum, especially at the two ends of a long supporting edge. Scale
     // the iteration budget by their effective inverse-mass ratio. Most
     // contacts exit early once the velocity corrections are negligible.
-    let mut velocity_sweeps = sweeps;
-    for c in &contacts {
-        if c.pair.is_some_and(|p| p.solids.is_some())
-            || c.first.tensor.is_some()
-            || c.second.tensor.is_some()
-        {
-            let inv = bodies[c.i].inverse_mass() + bodies[c.j].inverse_mass();
-            let rotation = c.first.inverse * dot(c.first.arm, c.first.arm)
-                + c.second.inverse * dot(c.second.arm, c.second.arm);
-            velocity_sweeps =
-                velocity_sweeps.max((64. * rotation / inv).clamp(512., 32768.) as usize);
-        }
-    }
-    for iteration in 0..velocity_sweeps {
-        state.stats.velocity_sweeps += 1;
-        let mut changed = false;
-        for contact in &mut contacts {
-            let [a, b] = bodies
-                .get_disjoint_mut([contact.i, contact.j])
-                .expect("distinct contacts");
-            changed |= contact.solve(a, b)?;
-        }
-        for link in links.iter_mut() {
-            changed |= link.velocity(bodies)?;
-        }
-        for (slider, stop) in state.sliders.iter().zip(&mut state.stops) {
-            changed |= slider.velocity(bodies, stop)?;
-        }
-        if !changed {
-            break;
-        }
-        // Only use the position predictor for unchanged support loads.
-        // A fresh impact or the first iterations of a settling stack can
-        // otherwise over-correct before the position solver converges.
-        if iteration == 0 {
-            for c in &mut contacts {
-                c.position_impulse = 0.;
+    let mut velocity_sweeps = state.settings.velocity_sweeps.unwrap_or(sweeps);
+    if state.settings.velocity_sweeps.is_none() {
+        for c in &contacts {
+            if c.pair.is_some_and(|p| p.solids.is_some())
+                || c.first.tensor.is_some()
+                || c.second.tensor.is_some()
+            {
+                let inv = bodies[c.i].inverse_mass() + bodies[c.j].inverse_mass();
+                let rotation = c.first.inverse * dot(c.first.arm, c.first.arm)
+                    + c.second.inverse * dot(c.second.arm, c.second.arm);
+                velocity_sweeps =
+                    velocity_sweeps.max((64. * rotation / inv).clamp(512., 32768.) as usize);
             }
         }
+    }
+    let position_sweeps = state.settings.position_sweeps.unwrap_or(sweeps);
+    let (converged, linear, angular) =
+        velocity_phase(bodies, &mut contacts, state, velocity_sweeps, true)?;
+    state.stats.velocity_converged &= converged;
+    if !converged {
+        state.stats.velocity_cap_hits += 1;
+    }
+    state.stats.velocity_residual = state.stats.velocity_residual.max(linear);
+    state.stats.angular_residual = state.stats.angular_residual.max(angular);
+
+    // Opt-in impulse-based restitution: after the inelastic compression
+    // solve, add e times the compression impulse and re-solve without letting
+    // contacts withdraw that kick. The default velocity-target path above is
+    // untouched and bit-for-bit unchanged.
+    if state.restitution_mode == RestitutionMode::Impulse
+        && contacts
+            .iter()
+            .any(|c| c.restitution > 0. && c.normal_impulse > 0.)
+    {
+        for contact in contacts.iter_mut() {
+            if contact.restitution > 0. && contact.normal_impulse > 0. {
+                let kick = contact.restitution * contact.normal_impulse;
+                if !kick.is_finite() {
+                    return Err("non-finite restitution impulse".into());
+                }
+                if kick > 0. {
+                    let [a, b] = bodies
+                        .get_disjoint_mut([contact.i, contact.j])
+                        .expect("distinct contacts");
+                    let impulse = scale(contact.normal, kick);
+                    contact.first.impulse(a, impulse);
+                    contact.second.impulse(b, scale(impulse, -1.));
+                    contact.normal_impulse += kick;
+                    contact.restitution_locked = true;
+                }
+            }
+        }
+        let (converged, linear, angular) =
+            velocity_phase(bodies, &mut contacts, state, velocity_sweeps, false)?;
+        state.stats.velocity_converged &= converged;
+        if !converged {
+            state.stats.velocity_cap_hits += 1;
+        }
+        state.stats.velocity_residual = state.stats.velocity_residual.max(linear);
+        state.stats.angular_residual = state.stats.angular_residual.max(angular);
     }
     for c in &contacts {
         if c.support && c.normal_impulse > 0. {
@@ -704,12 +1160,14 @@ fn resolve(
                     normal: c.normal,
                     impulse: c.normal_impulse,
                     tangent: c.tangent_impulse,
+                    rolling: c.rolling_impulse,
+                    torsion: c.torsion_impulse,
                     duration,
                 },
             );
         }
     }
-    for link in links.iter_mut() {
+    for link in state.links.iter_mut() {
         link.finish();
     }
     // Only positions change here. A bias added to the normal impulse would
@@ -722,10 +1180,14 @@ fn resolve(
         a.position = add(a.position, scale(j, a.inverse_mass()));
         b.position = sub(b.position, scale(j, b.inverse_mass()));
     }
-    let mut unconverged = false;
-    for _ in 0..sweeps {
+    let mut position_converged = false;
+    let mut last_position: f64 = 0.;
+    let mut last_penetration: f64 = 0.;
+    for _ in 0..position_sweeps {
         state.stats.position_sweeps += 1;
         let mut changed = false;
+        let mut sweep_correction: f64 = 0.;
+        let mut penetration: f64 = 0.;
         for contact in contacts.iter_mut().filter(|p| p.leader) {
             let [a, b] = bodies
                 .get_disjoint_mut([contact.i, contact.j])
@@ -756,20 +1218,31 @@ fn resolve(
                 a.position = add(a.position, scale(correction, wa / (wa + wb)));
                 b.position = sub(b.position, scale(correction, wb / (wa + wb)));
                 changed |= change.abs() > 1e-12;
+                sweep_correction = sweep_correction.max(change.abs());
+                penetration = penetration.max(depth.max(0.));
             }
         }
-        for link in links.iter() {
+        for link in state.links.iter() {
             changed |= link.project(bodies)?;
         }
         for slider in state.sliders {
             changed |= slider.project(bodies)?;
         }
-        unconverged = changed;
+        last_position = sweep_correction;
+        last_penetration = penetration;
         if !changed {
+            position_converged = true;
             break;
         }
     }
-    for link in links.iter() {
+    let unconverged = !position_converged;
+    state.stats.position_converged &= position_converged;
+    if !position_converged {
+        state.stats.position_cap_hits += 1;
+    }
+    state.stats.position_residual = state.stats.position_residual.max(last_position);
+    state.stats.max_penetration = state.stats.max_penetration.max(last_penetration);
+    for link in state.links.iter() {
         link.check(bodies)?;
     }
     for slider in state.sliders {
@@ -788,7 +1261,8 @@ fn resolve(
             {
                 return Err("slider and contact constraints did not converge".into());
             }
-            let Some(link) = links
+            let Some(link) = state
+                .links
                 .iter()
                 .find(|l| !l.broken && (l.bodies.contains(&c.i) || l.bodies.contains(&c.j)))
             else {
@@ -803,4 +1277,52 @@ fn resolve(
         body.check()?;
     }
     Ok(contacts.iter().filter(|p| p.leader).count())
+}
+
+fn velocity_phase(
+    bodies: &mut [Body],
+    contacts: &mut [Contact<'_>],
+    state: &mut State<'_>,
+    budget: usize,
+    clear_position: bool,
+) -> Result<(bool, f64, f64), String> {
+    let mut converged = false;
+    let mut last_linear: f64 = 0.;
+    let mut last_angular: f64 = 0.;
+    for iteration in 0..budget {
+        state.stats.velocity_sweeps += 1;
+        let mut changed = false;
+        let mut linear: f64 = 0.;
+        let mut angular: f64 = 0.;
+        for contact in contacts.iter_mut() {
+            let [a, b] = bodies
+                .get_disjoint_mut([contact.i, contact.j])
+                .expect("distinct contacts");
+            let (l, w) = contact.solve(a, b)?;
+            changed |= l > 1e-12 || w > 1e-12;
+            linear = linear.max(l);
+            angular = angular.max(w);
+        }
+        for link in state.links.iter_mut() {
+            changed |= link.velocity(bodies)?;
+        }
+        for (slider, stop) in state.sliders.iter().zip(&mut state.stops) {
+            changed |= slider.velocity(bodies, stop)?;
+        }
+        last_linear = linear;
+        last_angular = angular;
+        if !changed {
+            converged = true;
+            break;
+        }
+        // Only use the position predictor for unchanged support loads.
+        // A fresh impact or the first iterations of a settling stack can
+        // otherwise over-correct before the position solver converges.
+        if clear_position && iteration == 0 {
+            for c in contacts.iter_mut() {
+                c.position_impulse = 0.;
+            }
+        }
+    }
+    Ok((converged, last_linear, last_angular))
 }

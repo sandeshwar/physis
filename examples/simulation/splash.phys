@@ -1,6 +1,6 @@
 experiment splash {
     duration: 800<ms>,
     frames: 48,
-    gravity: 9.81<m/s²>,
+    gravity: 9.80665<m/s²>,
     viscosity: 1<mm²/s>
 }

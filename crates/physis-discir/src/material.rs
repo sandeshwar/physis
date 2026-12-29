@@ -30,6 +30,15 @@ pub enum MaterialError {
         /// The conversion failure reported by `physis-core`.
         source: QuantityError,
     },
+    /// A property value is not physically admissible.
+    NonPhysical {
+        /// Name of the offending property.
+        property: &'static str,
+        /// The offending value, converted to SI units.
+        value: f64,
+        /// Short description of the required condition.
+        requirement: &'static str,
+    },
 }
 
 impl fmt::Display for MaterialError {
@@ -41,6 +50,14 @@ impl fmt::Display for MaterialError {
                     "material property `{property}` is not convertible: {source}"
                 )
             }
+            MaterialError::NonPhysical {
+                property,
+                value,
+                requirement,
+            } => write!(
+                f,
+                "material property `{property}` value {value} is not physically admissible: must be {requirement}"
+            ),
         }
     }
 }
@@ -50,10 +67,27 @@ impl std::error::Error for MaterialError {}
 impl Material {
     /// Builds a material from dimensionally checked properties.
     ///
+    /// Properties are converted to SI through [`physis_core`] and checked for
+    /// physical admissibility: density must be positive; heat capacity,
+    /// conductivity and dynamic viscosity must be non-negative; thermal
+    /// expansion must be finite; reference temperature must be non-negative,
+    /// and strictly positive whenever thermal expansion is nonzero (a buoyant
+    /// thermal model references absolute temperature). Any material with a
+    /// thermal model must have a strictly positive heat capacity. A pure
+    /// flow-only material may pass zero heat capacity, conductivity, thermal
+    /// expansion and reference temperature — the sentinel used by the
+    /// open-channel lowering, which needs only density and viscosity. A zero
+    /// reference temperature with zero thermal expansion is accepted as an
+    /// offset reference for pure-conduction or nondimensional setups (the
+    /// existing nondimensional conjugate-convection fixture); negative values
+    /// are never accepted.
+    ///
     /// # Errors
     ///
     /// Returns [`MaterialError::Property`] when a property cannot be converted
     /// into kg/m³, J/(kg·K), W/(m·K), Pa·s, 1/K and K respectively.
+    /// Returns [`MaterialError::NonPhysical`] when a converted value fails the
+    /// admissibility checks above.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &'static str,
@@ -64,14 +98,28 @@ impl Material {
         thermal_expansion: &Quantity,
         reference_temperature: &Quantity,
     ) -> Result<Self, MaterialError> {
+        let density = to_si(density, "kg/m^3", "density")?;
+        let heat_capacity = to_si(heat_capacity, "J/(kg*K)", "heat_capacity")?;
+        let conductivity = to_si(conductivity, "W/(m*K)", "conductivity")?;
+        let dynamic_viscosity = to_si(dynamic_viscosity, "Pa*s", "dynamic_viscosity")?;
+        let thermal_expansion = to_si(thermal_expansion, "1/K", "thermal_expansion")?;
+        let reference_temperature = to_si(reference_temperature, "K", "reference_temperature")?;
+        check_admissible(
+            density,
+            heat_capacity,
+            conductivity,
+            dynamic_viscosity,
+            thermal_expansion,
+            reference_temperature,
+        )?;
         Ok(Self {
             name,
-            density: to_si(density, "kg/m^3", "density")?,
-            heat_capacity: to_si(heat_capacity, "J/(kg*K)", "heat_capacity")?,
-            conductivity: to_si(conductivity, "W/(m*K)", "conductivity")?,
-            dynamic_viscosity: to_si(dynamic_viscosity, "Pa*s", "dynamic_viscosity")?,
-            thermal_expansion: to_si(thermal_expansion, "1/K", "thermal_expansion")?,
-            reference_temperature: to_si(reference_temperature, "K", "reference_temperature")?,
+            density,
+            heat_capacity,
+            conductivity,
+            dynamic_viscosity,
+            thermal_expansion,
+            reference_temperature,
         })
     }
 
@@ -149,6 +197,94 @@ impl Material {
     pub fn thermal_diffusivity(&self) -> f64 {
         self.conductivity / self.volumetric_heat_capacity()
     }
+}
+
+fn require(
+    property: &'static str,
+    value: f64,
+    condition: bool,
+    requirement: &'static str,
+) -> Result<(), MaterialError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(MaterialError::NonPhysical {
+            property,
+            value,
+            requirement,
+        })
+    }
+}
+
+fn check_admissible(
+    density: f64,
+    heat_capacity: f64,
+    conductivity: f64,
+    dynamic_viscosity: f64,
+    thermal_expansion: f64,
+    reference_temperature: f64,
+) -> Result<(), MaterialError> {
+    require(
+        "density",
+        density,
+        density.is_finite() && density > 0.0,
+        "positive and finite",
+    )?;
+    require(
+        "heat_capacity",
+        heat_capacity,
+        heat_capacity.is_finite() && heat_capacity >= 0.0,
+        "non-negative and finite",
+    )?;
+    require(
+        "conductivity",
+        conductivity,
+        conductivity.is_finite() && conductivity >= 0.0,
+        "non-negative and finite",
+    )?;
+    require(
+        "dynamic_viscosity",
+        dynamic_viscosity,
+        dynamic_viscosity.is_finite() && dynamic_viscosity >= 0.0,
+        "non-negative and finite",
+    )?;
+    require(
+        "thermal_expansion",
+        thermal_expansion,
+        thermal_expansion.is_finite(),
+        "finite",
+    )?;
+    require(
+        "reference_temperature",
+        reference_temperature,
+        reference_temperature.is_finite() && reference_temperature >= 0.0,
+        "non-negative and finite",
+    )?;
+    // A pure flow-only material (for example the open-channel lowering, which
+    // binds only density and viscosity) carries zero thermal placeholders and
+    // a zero reference temperature. Everything else is thermally active and
+    // must have positive heat capacity and an absolute reference temperature.
+    let flow_only = heat_capacity == 0.0
+        && conductivity == 0.0
+        && thermal_expansion == 0.0
+        && reference_temperature == 0.0;
+    if !flow_only {
+        require(
+            "heat_capacity",
+            heat_capacity,
+            heat_capacity > 0.0,
+            "positive for any material with a thermal model (only a pure flow-only material may use zero)",
+        )?;
+    }
+    if thermal_expansion != 0.0 {
+        require(
+            "reference_temperature",
+            reference_temperature,
+            reference_temperature > 0.0,
+            "positive for a buoyant material with nonzero thermal expansion (kelvin is an absolute scale)",
+        )?;
+    }
+    Ok(())
 }
 
 fn to_si(quantity: &Quantity, unit: &str, property: &'static str) -> Result<f64, MaterialError> {
@@ -244,5 +380,98 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn build(
+        density: f64,
+        heat_capacity: f64,
+        conductivity: f64,
+        dynamic_viscosity: f64,
+        thermal_expansion: f64,
+        reference_temperature: f64,
+    ) -> Result<Material, MaterialError> {
+        let quantity = |value: f64, unit: &str| Quantity::new(value, parse_unit(unit).unwrap());
+        Material::new(
+            "Test",
+            &quantity(density, "kg/m^3"),
+            &quantity(heat_capacity, "J/(kg*K)"),
+            &quantity(conductivity, "W/(m*K)"),
+            &quantity(dynamic_viscosity, "Pa*s"),
+            &quantity(thermal_expansion, "1/K"),
+            &quantity(reference_temperature, "K"),
+        )
+    }
+
+    fn assert_nonphysical(result: Result<Material, MaterialError>, property: &str) {
+        match result {
+            Err(MaterialError::NonPhysical { property: got, .. }) => assert_eq!(got, property),
+            other => panic!("expected NonPhysical({property}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_nonphysical_properties() {
+        assert_nonphysical(build(0.0, 1000.0, 1.0, 0.0, 0.0, 300.0), "density");
+        assert_nonphysical(build(-1.0, 1000.0, 1.0, 0.0, 0.0, 300.0), "density");
+        assert_nonphysical(build(f64::NAN, 1000.0, 1.0, 0.0, 0.0, 300.0), "density");
+        // Zero heat capacity is rejected once any thermal property is active.
+        assert_nonphysical(build(1.0, 0.0, 1.0, 0.0, 0.0, 300.0), "heat_capacity");
+        assert_nonphysical(build(1.0, -1.0, 1.0, 0.0, 0.0, 300.0), "heat_capacity");
+        assert_nonphysical(build(1.0, 1000.0, -1.0, 0.0, 0.0, 300.0), "conductivity");
+        assert_nonphysical(
+            build(1.0, 1000.0, 1.0, -0.1, 0.0, 300.0),
+            "dynamic_viscosity",
+        );
+        assert_nonphysical(
+            build(1.0, 1000.0, 1.0, 0.0, f64::NAN, 300.0),
+            "thermal_expansion",
+        );
+        assert_nonphysical(
+            build(1.0, 1000.0, 1.0, 0.0, 0.0, -10.0),
+            "reference_temperature",
+        );
+        assert_nonphysical(
+            build(1.0, 1000.0, 1.0, 0.0, 0.0, f64::INFINITY),
+            "reference_temperature",
+        );
+        // A buoyant material (nonzero thermal expansion) needs an absolute
+        // positive reference temperature; zero is not accepted there.
+        assert_nonphysical(
+            build(1.0, 1000.0, 1.0, 0.0, 1.0e-4, 0.0),
+            "reference_temperature",
+        );
+        assert_nonphysical(build(1.0, 0.0, 0.0, 0.0, 0.0, 300.0), "heat_capacity");
+
+        let error = build(-1.0, 1000.0, 1.0, 0.0, 0.0, 300.0).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("density"), "{text}");
+        assert!(text.contains("positive"), "{text}");
+    }
+
+    #[test]
+    fn accepts_zero_transport_limits_and_the_flow_only_sentinel() {
+        // An insulating, inviscid thermal material is admissible.
+        let insulating = build(1.0, 1000.0, 0.0, 0.0, 0.0, 300.0).unwrap();
+        assert_eq!(insulating.conductivity(), 0.0);
+        assert_eq!(insulating.dynamic_viscosity(), 0.0);
+        assert_eq!(insulating.reference_temperature(), 300.0);
+
+        // Pure-conduction / nondimensional materials may use zero as an
+        // offset reference temperature (no thermal expansion references an
+        // absolute scale).
+        let offset = build(1.0, 1000.0, 1.0, 0.0, 0.0, 0.0).unwrap();
+        assert_eq!(offset.reference_temperature(), 0.0);
+        let buoyant = build(1.0, 1000.0, 1.0, 0.0, 1.0e-4, 300.0).unwrap();
+        assert_eq!(buoyant.thermal_expansion(), 1.0e-4);
+        assert_eq!(buoyant.reference_temperature(), 300.0);
+
+        // The flow-only lowering passes zero thermal placeholders and T_ref = 0;
+        // only density and viscosity are meaningful.
+        let flow_only = build(1000.0, 0.0, 0.0, 1.0e-3, 0.0, 0.0).unwrap();
+        assert_eq!(flow_only.density(), 1000.0);
+        assert_eq!(flow_only.dynamic_viscosity(), 1.0e-3);
+        assert_eq!(flow_only.heat_capacity(), 0.0);
+        assert_eq!(flow_only.conductivity(), 0.0);
+        assert_eq!(flow_only.reference_temperature(), 0.0);
     }
 }

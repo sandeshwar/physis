@@ -291,46 +291,63 @@ law Fake over Tank conserves momentum { ∇ · (∇T) == 0<K/m²> }
 }
 
 #[test]
-fn conserves_energy_with_the_wrong_flux_sign_is_reported() {
+fn conserves_energy_accepts_both_balance_sign_conventions() {
+    for equation in [
+        "m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T)",
+        "m.rho0 * m.cp * ∂T/∂t == -(∇ · (m.k * ∇T))",
+        "m.rho0 * m.cp * ∂T/∂t + ∇ · (m.k * ∇T) == 0<W/m³>",
+    ] {
+        let source = format!(
+            r#"
+domain Tank : Volume3D<m>
+material Water {{ rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }}
+field T : Scalar<K> @Cell over Tank = 293.15<K>
+law Balanced(m: Water) over Tank conserves energy {{
+    {equation}
+}}
+"#
+        );
+        assert_eq!(diagnostics(&source), Vec::new(), "{equation}");
+    }
+}
+
+#[test]
+fn a_source_alongside_a_matching_divergence_is_still_rejected() {
     let source = r#"
 domain Tank : Volume3D<m>
 material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
 field T : Scalar<K> @Cell over Tank = 293.15<K>
 law Fake(m: Water) over Tank conserves energy {
-    m.rho0 * m.cp * ∂T/∂t == -(∇ · (m.k * ∇T))
+    m.rho0 * m.cp * ∂T/∂t == ∇ · (m.k * ∇T) + 12345<W/m³>
 }
 "#;
     let found = diagnostics(source);
-    let sign = found
-        .iter()
-        .find(|diagnostic| {
-            matches!(
-                &diagnostic.kind,
-                DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
-            )
-        })
-        .expect("the wrong flux sign is reported");
     assert!(
-        sign.diagnostic.message.contains("same sign"),
-        "{}",
-        sign.diagnostic.message
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::ConservationSource { quantity } if quantity == "energy"
+        )),
+        "{found:#?}"
     );
 }
 
 #[test]
-fn conserves_energy_with_the_same_side_flux_sign_is_reported() {
+fn auxiliary_equations_do_not_make_a_conserving_law_a_source() {
     let source = r#"
-domain Tank : Volume3D<m>
-material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
+domain Tank : Volume2D<m>
+material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)>, T_ref: 293.15<K> }
+field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
 field T : Scalar<K> @Cell over Tank = 293.15<K>
-law Fake(m: Water) over Tank conserves energy {
-    m.rho0 * m.cp * ∂T/∂t + ∇ · (m.k * ∇T) == 0<W/m³>
+law Heat(m: Water) over Tank conserves energy {
+    m.rho0 * m.cp * (∂T/∂t + v · ∇T) == ∇ · (m.k * ∇T)
+    let vx : Scalar<m/s> = v[0]
+    let alpha : Scalar<m²/s> = m.k / (m.rho0 * m.cp)
+    vx == 0<m/s>
+    alpha == 1.437e-7<m²/s>
+    T == 293.15<K>
 }
 "#;
-    assert!(contains(source, |kind| matches!(
-        kind,
-        DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
-    )));
+    assert_eq!(diagnostics(source), Vec::new());
 }
 
 #[test]
@@ -1115,7 +1132,7 @@ reaction Ferment over Tank conserves atoms {
 fn an_unknown_species_is_only_a_warning() {
     let source = r#"
 domain Tank : Volume3D<m>
-reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
+reaction Mystery over Tank { Unobtainium -> Glucose }
 "#;
     let found = diagnostics(source);
     assert!(
@@ -1128,6 +1145,157 @@ reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
             diagnostic.diagnostic.severity == physis_physir::Severity::Warning
         })
     );
+}
+
+#[test]
+fn an_unknown_species_is_an_error_when_a_balance_is_claimed() {
+    let source = r#"
+domain Tank : Volume3D<m>
+reaction Mystery over Tank conserves atoms { Unobtainium -> Glucose }
+"#;
+    let found = diagnostics(source);
+    let unknown = found
+        .iter()
+        .find(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::UnknownSpecies { .. }))
+        .expect("unknown species is reported");
+    assert_eq!(unknown.diagnostic.severity, physis_physir::Severity::Error);
+}
+
+#[test]
+fn an_undeclared_suffix_does_not_alias_a_builtin_species() {
+    let source = r#"
+domain Tank : Volume3D<m>
+reaction Mystery over Tank conserves atoms { Glucose_bogus -> Glucose }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::UnknownSpecies { name } if name == "Glucose_bogus"
+        ) && diagnostic.diagnostic.severity
+            == physis_physir::Severity::Error),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_declared_domain_suffix_still_resolves_a_builtin_species() {
+    let source = r#"
+domain Tissue : Volume3D<m>
+reaction Uptake over Tissue conserves atoms { O2_tissue -> O2_tissue }
+"#;
+    assert_eq!(diagnostics(source), Vec::new());
+}
+
+#[test]
+fn reaction_conserves_rejects_unsupported_quantities() {
+    let source = r#"
+domain Tank : Volume3D<m>
+reaction Respire over Tank conserves atoms, energy {
+    Glucose + 6 O2 -> 6 CO2 + 6 H2O
+}
+"#;
+    let found = diagnostics(source);
+    let unsupported = found
+        .iter()
+        .find(|diagnostic| {
+            matches!(
+                &diagnostic.kind,
+                DiagnosticKind::ReactionConservation { quantity } if quantity == "energy"
+            )
+        })
+        .expect("an unsupported reaction conservation quantity is reported");
+    assert_eq!(
+        unsupported.diagnostic.severity,
+        physis_physir::Severity::Error
+    );
+}
+
+#[test]
+fn atp_has_a_real_formula_and_charge() {
+    let lumped = r#"
+domain Tissue : Volume3D<m>
+reaction Respire over Tissue conserves atoms {
+    Glucose + 6 O2 -> 6 CO2 + 6 H2O + 32 ATP
+}
+"#;
+    assert!(contains(lumped, |kind| matches!(
+        kind,
+        DiagnosticKind::AtomImbalance { element, .. } if element == "C" || element == "H" || element == "P"
+    )));
+
+    let hydrolysis = r#"
+domain Tissue : Volume3D<m>
+reaction Hydrolysis over Tissue conserves atoms, mass, charge {
+    ATP + H2O -> ADP + Pi + H
+}
+"#;
+    assert_eq!(diagnostics(hydrolysis), Vec::new());
+}
+
+#[test]
+fn species_atoms_binding_is_rejected() {
+    let source = r#"
+domain Tank : Volume3D<m>
+species O2 in Tank { formula: O2, atoms: 2 }
+"#;
+    let found = diagnostics(source);
+    assert!(
+        found.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::SpeciesProperty { binding, .. } if binding == "atoms"
+        )),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn charge_expressions_are_evaluated_as_integers() {
+    // `1.0` and `1<1>` used to be read as zero charge, so the imbalance passed.
+    for charge in ["1", "1.0", "1<1>", "2 - 1", "-2 + 3"] {
+        let source = format!(
+            r#"
+domain Tank : Volume3D<m>
+species Ion in Tank {{ formula: H, charge: {charge} }}
+species Atom in Tank {{ formula: H, charge: 0 }}
+reaction Bad over Tank conserves charge {{ Ion -> Atom }}
+"#
+        );
+        assert!(
+            contains(&source, |kind| matches!(
+                kind,
+                DiagnosticKind::ChargeImbalance { reactants, products }
+                    if *reactants == 1 && *products == 0
+            )),
+            "charge `{charge}` should evaluate to 1"
+        );
+    }
+}
+
+#[test]
+fn non_integer_and_dimensioned_charges_are_rejected() {
+    for charge in ["1.5", "1/2", "1<m>", "\"1\""] {
+        let source = format!(
+            r#"
+domain Tank : Volume3D<m>
+species Ion in Tank {{ formula: H, charge: {charge} }}
+"#
+        );
+        let found = diagnostics(&source);
+        assert!(
+            found.iter().any(|diagnostic| matches!(
+                &diagnostic.kind,
+                DiagnosticKind::SpeciesProperty { binding, .. } if binding == "charge"
+            ) || matches!(
+                &diagnostic.kind,
+                DiagnosticKind::BindingDimension { binding, .. } if binding == "charge"
+            ) || matches!(
+                &diagnostic.kind,
+                DiagnosticKind::Dimensional { .. }
+            )),
+            "charge `{charge}` must be rejected: {found:#?}"
+        );
+    }
 }
 
 #[test]
@@ -1189,11 +1357,6 @@ fn a_reaction_rate_law_is_typed() {
 domain Tissue : Volume3D<m>
 species A in Tissue { formula: C2H4 }
 species B in Tissue { formula: C2H4 }
-reaction Respire over Tissue conserves atoms {
-    A -> B
-    activation_energy: 40.0<kJ/mol>
-    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
-}
 reaction Isomerise over Tissue conserves atoms {
     A -> B
     rate: 0.5<1/s>
@@ -1207,7 +1370,7 @@ reaction IsomeriseMassAction over Tissue conserves atoms {
 }
 
 #[test]
-fn a_reaction_arrhenius_law_uses_the_reaction_activation_energy() {
+fn a_reaction_arrhenius_law_is_rejected_as_unsupported_by_lowering() {
     let source = r#"
 domain Tissue : Volume3D<m>
 species A in Tissue { formula: C2H4 }
@@ -1218,7 +1381,18 @@ reaction Respire over Tissue conserves atoms {
     rate: arrhenius(A: 1.0e10<1/s>)
 }
 "#;
-    assert_eq!(diagnostics(source), Vec::new());
+    let found = diagnostics(source);
+    let unsupported = found
+        .iter()
+        .find(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::RateLaw { detail } if detail.contains("arrhenius") && detail.contains("not supported")
+        ))
+        .unwrap_or_else(|| panic!("expected an unsupported-arrhenius diagnostic, got {found:#?}"));
+    assert_eq!(
+        unsupported.diagnostic.severity,
+        physis_physir::Severity::Error
+    );
 }
 
 #[test]
@@ -1337,7 +1511,7 @@ material Water {
     k: 0.60<W/(m*K)>, beta: 2.1e-4<1/K>, T_ref: 293.15<K>,
     E: 200.0<GPa>, nu: 0.3
 }
-species O2 in Channel { formula: O2, D: 2.0e-9<m²/s>, charge: 0, atoms: 2 }
+species O2 in Channel { formula: O2, D: 2.0e-9<m²/s>, charge: 0 }
 "#;
     assert_eq!(diagnostics(source), Vec::new());
 }
@@ -1591,25 +1765,6 @@ reaction Overflow over Tank {{
 
 #[test]
 fn conservation_sign_message_and_multiple_rates_and_product_divergence() {
-    let wrong_sign = r#"
-domain Tank : Volume3D<m>
-material Water { rho0: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)> }
-field T : Scalar<K> @Cell over Tank = 293.15<K>
-law Bad(m: Water) over Tank conserves energy {
-    m.rho0 * m.cp * ∂T/∂t + ∇ · (m.k * ∇T) == 0<W/m³>
-}
-"#;
-    let found = diagnostics(wrong_sign);
-    let sign = found
-        .iter()
-        .find(|d| matches!(&d.kind, DiagnosticKind::ConservationSign { .. }))
-        .expect("ConservationSign expected");
-    assert!(
-        sign.diagnostic.message.contains("∂ρ/∂t = ∇·σ + source"),
-        "{}",
-        sign.diagnostic.message
-    );
-
     let product_div = r#"
 domain Tank : Volume3D<m>
 field e : Scalar<J/m³> @Cell over Tank = 1<J/m³>
@@ -1633,10 +1788,16 @@ law Bad over Tank conserves energy {
     ∂e1/∂t - ∂e2/∂t == ∇ · J
 }
 "#;
-    assert!(contains(conflicting_rates, |kind| matches!(
-        kind,
-        DiagnosticKind::ConservationSign { quantity } if quantity == "energy"
-    )));
+    let found = diagnostics(conflicting_rates);
+    let sign = found
+        .iter()
+        .find(|d| matches!(&d.kind, DiagnosticKind::ConservationSign { quantity } if quantity == "energy"))
+        .expect("ConservationSign expected");
+    assert!(
+        sign.diagnostic.message.contains("contradictory signs"),
+        "{}",
+        sign.diagnostic.message
+    );
 }
 
 #[test]

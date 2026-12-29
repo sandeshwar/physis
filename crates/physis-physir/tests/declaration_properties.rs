@@ -38,7 +38,7 @@ species O2_tissue in Tank { formula: O2, label: "oxygen", diffusivity: 2.0e-9<m^
 reaction Respire over Tank conserves atoms {
     O2_tissue -> O2_tissue
     activation_energy: 40.0<kJ/mol>
-    rate: arrhenius(A: 1.0e10<1/s>, Ea: activation_energy)
+    rate: mass_action(k: 1.0e10<1/s>)
 }
 body Ball : RigidBody<Steel> {
     shape: Sphere3D(radius: 1<cm>), pos: (0.5, 0.5, 0.5)<m>,
@@ -144,7 +144,16 @@ fn undeclared_species_and_reaction_targets_are_reported() {
 
 #[test]
 fn rate_law_references_are_resolved() {
-    let missing_energy = CLEAN_MODULE.replace("Ea: activation_energy", "Ea: missing_energy");
+    let missing_energy = r#"
+domain Tissue : Volume3D<m>
+species A in Tissue { formula: C2H4 }
+species B in Tissue { formula: C2H4 }
+reaction R over Tissue conserves atoms {
+    A -> B
+    activation_energy: 40.0<kJ/mol>
+    rate: arrhenius(A: 1.0e10<1/s>, Ea: missing_energy)
+}
+"#;
     assert!(has_kind(&missing_energy, |kind| matches!(
         kind,
         DiagnosticKind::UndefinedReference { name } if name == "missing_energy"

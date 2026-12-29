@@ -88,11 +88,16 @@
 //! nu_t = a1 k / max(a1 omega, S F2)   (Bradshaw limiter, hence nu_t <= k/omega)
 //! ```
 //!
-//! Coefficients blend as `phi = F1 phi1 + (1 - F1) phi2`. The Wilcox-form
-//! production terms are `Pk_prod = min(nu_t S^2, production_limiter *
-//! beta_star k omega)` (default limiter 10, the usual stagnation-point
-//! cap) and `Pw_prod = alpha S^2`; destructions are
-//! `beta_star k omega` and `beta omega^2`.
+//! Coefficients blend as `phi = F1 phi1 + (1 - F1) phi2`. The production
+//! terms are `Pk_prod = min(nu_t S^2, production_limiter * beta_star k omega)`
+//! (default limiter 10, the usual stagnation-point cap) and the Menter SST
+//! omega production `Pw_prod = alpha (omega / k) Pk_prod`, with `k` and `omega`
+//! floored at the model's positivity floors and the ratio guarded at zero so
+//! `Pw_prod` stays finite; destructions are `beta_star k omega` and
+//! `beta omega^2`. Using the limited `Pk_prod` in `Pw_prod` is what makes the
+//! omega production consistent with the `k` production once either the
+//! production limiter or the Bradshaw limiter is active; in the unlimited
+//! `nu_t = k/omega` shear equilibrium it reduces to `alpha S^2`.
 //! [`KOomegaSst::production_terms`] returns those productions, while
 //! [`KOomegaSst::source_terms`] returns the net sources
 //! `(Pk_prod - beta_star k omega, Pw_prod - beta omega^2, nu_t)` that the
@@ -893,9 +898,11 @@ impl KOomegaSst {
 
     /// Production terms `(Pk_prod, Pw_prod, nu_t)` before destruction.
     ///
-    /// `Pk_prod = min(nu_t S^2, production_limiter * beta_star k omega)`
-    /// and `Pw_prod = alpha S^2` with blended `alpha` and the `F2`-limited
-    /// `nu_t`.
+    /// `Pk_prod = min(nu_t S^2, production_limiter * beta_star k omega)` and
+    /// `Pw_prod = alpha (omega / k) Pk_prod` with blended `alpha` and the
+    /// `F2`-limited `nu_t`. The `omega / k` ratio uses the model's `k` floor
+    /// (or `1e-12` if a zero floor is configured); for non-positive `k` the
+    /// production is zero rather than a non-finite ratio.
     pub fn production_terms(
         &self,
         k: f64,
@@ -915,7 +922,12 @@ impl KOomegaSst {
         } else {
             pk_raw
         };
-        let pw_prod = blended.alpha * strain * strain;
+        let k_floor = positive_or(self.k_floor, 1.0e-12);
+        let pw_prod = if kk > 0.0 {
+            blended.alpha * (om / kk.max(k_floor)) * pk_prod
+        } else {
+            0.0
+        };
         (pk_prod, pw_prod, nu_t)
     }
 
@@ -1206,6 +1218,46 @@ mod tests {
         let (pk_prod, pw_prod, nut) = model.production_terms(k, omega_eq, strain, dist, nu);
         assert!(pk_prod >= 0.0 && pw_prod > 0.0 && nut > 0.0);
         assert!(nut <= k / omega_eq);
+    }
+
+    #[test]
+    fn ko_omega_production_uses_the_limited_k_production() {
+        let model = KOomegaSst::new();
+        // Strong strain activates the k-production limiter, so the SST omega
+        // production alpha (omega/k) Pk must follow the limited Pk rather than
+        // the raw alpha S^2.
+        let (k, omega, strain, dist, nu) = (1.0, 5.0, 10.0, 10.0, 1.0e-5);
+        let (pk_prod, pw_prod, nut) = model.production_terms(k, omega, strain, dist, nu);
+        let pk_raw = nut * strain * strain;
+        let cap = model.production_limiter * model.beta_star * k * omega;
+        assert!(
+            pk_raw > cap,
+            "the fixture must activate the production limiter: raw {pk_raw}, cap {cap}"
+        );
+        assert!((pk_prod - cap).abs() < 1e-12, "pk_prod {pk_prod} vs {cap}");
+        let alpha = model.blended(k, omega, dist, nu).alpha;
+        let expected = alpha * (omega / k) * pk_prod;
+        assert!(
+            (pw_prod - expected).abs() < 1e-12,
+            "Pw {pw_prod} vs alpha*(omega/k)*Pk {expected}"
+        );
+        let raw_alpha_s2 = alpha * strain * strain;
+        assert!(
+            pw_prod < 0.5 * raw_alpha_s2,
+            "the limiter must lower Pw: {pw_prod} vs alpha S^2 {raw_alpha_s2}"
+        );
+
+        // Zero and floor-level states stay finite (safe floors).
+        let (pk_zero, pw_zero, _) = model.production_terms(0.0, omega, strain, dist, nu);
+        assert_eq!(pk_zero, 0.0);
+        assert_eq!(pw_zero, 0.0);
+        let (_, pw_small_k, _) = model.production_terms(1.0e-20, omega, strain, dist, nu);
+        assert!(pw_small_k.is_finite(), "pw at tiny k = {pw_small_k}");
+        let (_, pw_zero_omega, _) = model.production_terms(k, 0.0, strain, dist, nu);
+        assert!(
+            pw_zero_omega.is_finite(),
+            "pw at zero omega = {pw_zero_omega}"
+        );
     }
 
     #[test]

@@ -624,6 +624,37 @@ impl CflControl3D {
         }
     }
 
+    /// Largest stable step including a uniform acceleration bound, such as a
+    /// body force or buoyancy, in m/s².
+    ///
+    /// The end-of-step CFL `2 (|v| + a dt) dt / h <= max_courant` gives the
+    /// quadratic bound `a dt² + |v| dt - max_courant h / 2 <= 0`, the same
+    /// bound the runtime's 3D coupled clamp uses; `h` is the smallest cell
+    /// size. A non-positive or non-finite acceleration leaves the
+    /// velocity-and-diffusion limit unchanged; a positive acceleration always
+    /// yields a finite limit, even for a fluid at rest.
+    pub fn stable_dt_with_acceleration(
+        &self,
+        model: &AdvectionDiffusion3D,
+        acceleration: f64,
+    ) -> Option<f64> {
+        let base = self.stable_dt(model);
+        if !acceleration.is_finite() || acceleration <= 0.0 {
+            return base;
+        }
+        let grid = model.diffusivity.grid();
+        let cell = grid.dx().min(grid.dy()).min(grid.dz());
+        let mut velocity = model.velocity.clone();
+        velocity.apply_boundary();
+        let speed = velocity.max_speed();
+        let budget = 2.0 * acceleration * self.max_courant * cell;
+        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * acceleration);
+        Some(match base {
+            Some(limit) => limit.min(accelerated),
+            None => accelerated,
+        })
+    }
+
     /// Clamps a requested step to the stability limit.
     ///
     /// # Errors
@@ -644,6 +675,36 @@ impl CflControl3D {
             Some(limit) => requested.min(limit),
             None => requested,
         })
+    }
+
+    /// Clamps a requested step to the velocity, diffusion and acceleration
+    /// stability limit (see [`Self::stable_dt_with_acceleration`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError`] for an invalid request or when no positive
+    /// step can satisfy the stability limit.
+    pub fn clamp_dt_with_acceleration(
+        &self,
+        requested: f64,
+        model: &AdvectionDiffusion3D,
+        acceleration: f64,
+    ) -> Result<f64, StepError> {
+        if !requested.is_finite() {
+            return Err(StepError::NonFiniteDt);
+        }
+        if requested <= 0.0 {
+            return Err(StepError::NonPositiveDt);
+        }
+        Ok(
+            match self.stable_dt_with_acceleration(model, acceleration) {
+                Some(limit) if limit <= 0.0 => {
+                    return Err(StepError::InvalidProperty("no positive stable time step"));
+                }
+                Some(limit) => requested.min(limit),
+                None => requested,
+            },
+        )
     }
 }
 
