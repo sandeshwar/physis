@@ -8,6 +8,12 @@ numerical code; the blueprint in
 [the specification](Physis_%20Blueprint%20for%20a%20Physics-Native%20Programming%20Language%20%26%20Reality%20Simulation%20Architecture.md)
 describes that target.
 
+The [scientific roadmap](docs/scientific-roadmap.md) describes how Physis
+will support reproducible, coupled simulations across physical scales.
+Use the [capability matrix](docs/capability-matrix.md) to find working
+models, reference tests and limitations. The [scientific validation guide](docs/scientific-validation.md)
+explains what evidence a prediction needs for a particular use.
+
 Physis compiles coupled scalar and vector equations into finite-volume solvers
 on 2D and 3D boxes. The CPU solver supports explicit and implicit diffusion.
 The compiler can separate [mixed rates of change](examples/equations/coupled_rates.phys).
