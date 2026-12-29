@@ -308,9 +308,9 @@ impl RateLaw {
 
     /// Event rate in `1/s` for a well-mixed volume holding `counts` molecules.
     ///
-    /// The law is evaluated at `counts / volume` and scaled by the volume, which
-    /// is exact for the extensive mass-action and power laws and is the
-    /// extensive reading of the Michaelis–Menten and Arrhenius laws.
+    /// Evaluates the extensive law for distinct substrate slots. For a
+    /// reaction, use [`crate::ReactionNetwork::propensities`] to also enforce
+    /// stoichiometry and count distinct molecules of repeated species.
     #[must_use]
     pub fn propensity(&self, counts: &[u64], volume: f64) -> f64 {
         let concentrations: Vec<f64> = counts.iter().map(|n| *n as f64 / volume).collect();

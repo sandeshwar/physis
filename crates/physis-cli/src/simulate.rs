@@ -6,7 +6,9 @@
 //! `physis_gpu::DsTransportSolver`), reads the field back at census intervals
 //! and accumulates the conservation totals in `f64` on the host.
 
-#![allow(unexpected_cfgs)]
+#[path = "moving.rs"]
+pub(crate) mod moving;
+use moving::Remap;
 
 use std::fmt;
 use std::time::Duration;
@@ -22,8 +24,8 @@ use physis_discir::tiled3d::{TiledDomain3D, TiledRunReport3D};
 use physis_discir::{
     AdvectionDiffusion, AdvectionDiffusion3D, AdvectionScheme, Bc, Bounds, Bounds3D, CflControl,
     CflControl3D, ConservationLedger, ConservationLedger3D, ConservationReport, FaceVector3D,
-    FluxBalance, Grid3D, HeatCapacity, HeatCapacity3D, KahanSum, Region, Region3D, Scalar2D,
-    Scalar3D, TimeScheme,
+    FluxBalance, Grid2D, Grid3D, HeatCapacity, KahanSum, Region, Region3D, Scalar2D, Scalar3D,
+    TimeScheme,
 };
 #[cfg(feature = "surrogate")]
 use physis_surrogate::Field as SurrogateField;
@@ -43,9 +45,8 @@ use physis_mpm::coupling::{Coupling, CouplingConfig, DragModel};
 use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_reaction::spatial3d::{SpatialRunReport, SpatialSsa3, WallSide3};
-use physis_reaction::{Formula, RateLaw, Wall, element_imbalance, element_totals, relative_drift};
+use physis_reaction::{RateLaw, Reaction, Wall, element_imbalance, element_totals, relative_drift};
 
-#[cfg(feature = "surrogate")]
 use crate::lower::SurrogateClause;
 use crate::lower::{
     AVOGADRO, Config, FlowThermal3DConfig, FlowThermalConfig, MpmCase, MpmFluid, MpmModel,
@@ -213,7 +214,6 @@ pub struct SurrogateAudit {
 }
 
 /// The accepted-regime verdict for a `surrogate` clause.
-#[cfg(feature = "surrogate")]
 #[derive(Clone, Debug)]
 pub enum SurrogateResolution {
     /// No `surrogate` clause was declared for a covered solve.
@@ -263,10 +263,9 @@ pub struct AmrOutcome {
 
 /// Honest statement about what adaptive brick refinement costs on one CPU
 /// thread and what it solves.
-pub const AMR_NOTE: &str = "adaptive bricks carry one scalar with uniform velocity and mean \
-     diffusivity, so the run is a resolvability demonstration rather than a speedup; the \
-     refined bricks track the temperature front and the coarse-fine register conserves the \
-     temperature integral";
+pub const AMR_NOTE: &str = "adaptive bricks track the temperature front with local heat \
+     capacities and conductivities. The coarse-fine register conserves energy. Reported \
+     material means are diagnostics. This run measures refinement and does not estimate speedup.";
 
 /// A completed `--tiles` run.
 #[derive(Debug)]
@@ -371,6 +370,8 @@ pub struct FlowOutcome {
     pub body_angular_velocity: f64,
     /// Final orientation of the body, rad.
     pub body_angle: f64,
+    /// Represented material volumes and the separate heat remapping audit.
+    pub(crate) remap: Remap,
     /// Worst per-step relative residual of the body + fluid momentum budget.
     pub momentum_residual: f64,
     /// Worst per-step relative residual of the body + fluid angular-momentum
@@ -416,6 +417,8 @@ pub struct FlowOutcome3D {
     pub body_travel: f64,
     /// Whether the body was held at its initial position.
     pub body_held: bool,
+    /// Represented material volumes and the separate heat remapping audit.
+    pub(crate) remap: Remap,
     /// Worst per-step relative residual of the body + fluid momentum budget.
     pub momentum_residual: f64,
     /// Worst per-step relative residual of the body + fluid angular-momentum
@@ -537,11 +540,11 @@ pub struct ElementReport {
     /// Element symbol, e.g. `C`, `H`, `O` or `P`.
     pub element: String,
     /// Total amount at the start of the accounting horizon, including the
-    /// element content of any species supplied through the capillary wall.
+    /// element content supplied by the capillary wall and buffered reactants.
     pub before: f64,
     /// Total amount at the end of the run.
     pub after: f64,
-    /// Element amount supplied through the capillary wall during accounting.
+    /// Element amount supplied by the wall and buffered reactants during accounting.
     pub supplied: f64,
     /// `|after - before| / max(|before|, |after|)`.
     pub relative_drift: f64,
@@ -795,18 +798,9 @@ pub(crate) trait CoupledThermal {
     /// Advances the temperature by `dt` with the projected velocity.
     fn advance(
         &mut self,
-        flow: &IncompressibleFlow,
+        model: &AdvectionDiffusion,
         capacity: &HeatCapacity,
-        diffusivity: &Scalar2D,
         dt: f64,
-    ) -> Result<(), String>;
-    /// Re-syncs after the body region or the piecewise materials changed.
-    fn sync(
-        &mut self,
-        flow: &IncompressibleFlow,
-        capacity: &HeatCapacity,
-        diffusivity: &Scalar2D,
-        region: &Region,
     ) -> Result<(), String>;
     /// The conservation record for the run so far.
     fn conservation(&mut self, capacity: &HeatCapacity) -> Result<ConservationReport, String>;
@@ -883,28 +877,16 @@ impl CoupledThermal for CpuThermal {
 
     fn advance(
         &mut self,
-        flow: &IncompressibleFlow,
-        capacity: &HeatCapacity,
-        diffusivity: &Scalar2D,
+        model: &AdvectionDiffusion,
+        _capacity: &HeatCapacity,
         dt: f64,
     ) -> Result<(), String> {
-        let model = flow.thermal_model(capacity.field(), diffusivity);
         let energy_step = self
             .temperature
-            .advance(&model, dt)
+            .advance(model, dt)
             .map_err(|error| format!("energy step failed: {error}"))?;
         self.ledger.account_flux(&energy_step.fluxes, dt);
         self.temperature = energy_step.state;
-        Ok(())
-    }
-
-    fn sync(
-        &mut self,
-        _flow: &IncompressibleFlow,
-        _capacity: &HeatCapacity,
-        _diffusivity: &Scalar2D,
-        _region: &Region,
-    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -920,13 +902,11 @@ fn execute_flow(
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
-    let temperature = config.temperature.clone();
-    let capacity = config.capacity.clone();
     execute_coupled(
         config,
         step_cap,
         sink,
-        move |_, _, _, _| Ok(CpuThermal::new(temperature.clone(), &capacity)),
+        |_, capacity, _| Ok(CpuThermal::new(config.temperature.clone(), capacity)),
         HostFlow,
     )
 }
@@ -942,7 +922,7 @@ pub(crate) fn execute_coupled<T, F, S>(
 ) -> Result<Outcome, String>
 where
     T: CoupledThermal,
-    F: FnOnce(&IncompressibleFlow, &HeatCapacity, &Scalar2D, &Region) -> Result<T, String>,
+    F: FnOnce(&IncompressibleFlow, &HeatCapacity, &Scalar2D) -> Result<T, String>,
     S: CoupledFlow,
 {
     let mut flow_config = FlowConfig::new(config.kinematic_viscosity)
@@ -981,17 +961,9 @@ where
 
     let mut capacity = config.capacity.clone();
     let mut diffusivity = config.diffusivity.clone();
-    let mut thermal = make_thermal(&flow, &capacity, &diffusivity, &region)?;
+    let mut thermal = make_thermal(&flow, &capacity, &diffusivity)?;
 
-    // The hottest cell drives the largest buoyant acceleration; the field only
-    // cools, so this bound stays valid for the whole run.
-    let max_acceleration = config
-        .buoyancy
-        .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(thermal.temperature().max_abs());
-            deviation[0].hypot(deviation[1])
-        })
-        .unwrap_or(0.0);
+    let max_acceleration = moving::buoyancy_limit_2d(config);
 
     let body_mass = body.mass();
     let body_inertia = body.moment_of_inertia();
@@ -1008,9 +980,7 @@ where
     let mut max_slip_speed: f64 = 0.0;
     let mut max_pressure_iterations = 0usize;
     let mut total_pressure_iterations = 0usize;
-    // Energy carried by the solid as the material rasterisation slides with the
-    // body: the swap at fixed temperature is an internal transfer, not a flux.
-    let mut material_swap_energy = KahanSum::new();
+    let mut remap = Remap::new(region.count(), config.grid.cell_count());
     let mut momentum_residual: f64 = 0.0;
     let mut angular_momentum_residual: f64 = 0.0;
 
@@ -1040,9 +1010,16 @@ where
         )?;
         // A free body must not cross more than a CFL share of a cell in one
         // step, so its region is re-rasterised smoothly rather than jumping.
-        let body_speed = body.velocity[0].hypot(body.velocity[1]);
-        if free_body && body_speed > 0.0 {
-            dt = dt.min(config.cfl.max_courant * cell / body_speed);
+        let budget = config.cfl.max_courant * cell;
+        if free_body {
+            dt = moving::body_dt(
+                body.velocity,
+                body.gravity,
+                body.density,
+                body.fluid_density,
+                budget,
+                dt,
+            );
         }
         if !(dt.is_finite() && dt > 0.0) {
             return Err("the coupled time step with a moving body became invalid".to_owned());
@@ -1051,25 +1028,15 @@ where
         let added_inertia = body.rotational_added_inertia(config.density, &region, &config.grid);
         let carried_inertia = body_inertia + added_inertia;
         flow.set_body_velocity(if free_body { body.velocity } else { [0.0, 0.0] });
+        // Torque may spin up a held disk after release. The heat flux must
+        // use the same moving interface as this momentum predictor.
+        let moving_surface = free_body || body.angular_velocity != 0.;
         flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
         let fluid_momentum_before = flow.momentum();
         let body_momentum_before = [body_mass * body.velocity[0], body_mass * body.velocity[1]];
         let fluid_angular_before = flow.angular_momentum();
         let body_angular_before = carried_inertia * body.angular_velocity;
-        let region_before = region.clone();
-
-        let flow_step = flow_stepper.advance(
-            &mut flow,
-            &config.cfl,
-            dt,
-            thermal.temperature(),
-            &region,
-            body.centre,
-        )?;
-
-        thermal.advance(&flow, &capacity, &diffusivity, flow_step.dt)?;
-
         // The penalized faces carry the displaced fluid with the body. Count
         // that mass so the explicit partitioned update stays stable.
         let added_mass = if free_body {
@@ -1079,20 +1046,54 @@ where
         };
         // Rotation is integrated even when translation is held; only the
         // translational reaction is dropped for a held body.
-        let body_step = body
-            .advance(
-                flow_step.dt,
-                if free_body {
-                    flow_step.impulse.drag
-                } else {
-                    [0.0, 0.0]
-                },
-                flow_step.penalty_torque,
-                added_mass,
-                added_inertia,
-                if free_body { Some(&config.grid) } else { None },
-            )
-            .map_err(|error| format!("body step failed: {error}"))?;
+        // Trial on a snapshot for a translating body. Drag is known only
+        // after prediction. A rejected step must leave heat and its ledger
+        // untouched as well as the momentum state.
+        let before = free_body.then(|| flow.clone());
+        let (flow_step, body_step) = loop {
+            let step = flow_stepper.advance(
+                &mut flow,
+                &config.cfl,
+                dt,
+                thermal.temperature(),
+                &region,
+                body.centre,
+            )?;
+            let mut trial = body;
+            let motion = trial
+                .advance(
+                    step.dt,
+                    if free_body {
+                        step.impulse.drag
+                    } else {
+                        [0.0; 2]
+                    },
+                    step.penalty_torque,
+                    added_mass,
+                    added_inertia,
+                    free_body.then_some(&config.grid),
+                )
+                .map_err(|error| format!("body step failed: {error}"))?;
+            if let Some(saved) = &before
+                && motion.displacement > budget
+            {
+                flow.clone_from(saved);
+                dt = step.dt * 0.5;
+                continue;
+            }
+            body = trial;
+            break (step, motion);
+        };
+
+        let mut model = flow.thermal_model(capacity.field(), &diffusivity);
+        if moving_surface {
+            model.velocity =
+                moving::relative_velocity(flow.velocity(), &region, thermal.temperature())?;
+        }
+        let substeps = moving::thermal_steps(flow_step.dt, config.cfl.stable_dt(&model))?;
+        for _ in 0..substeps {
+            thermal.advance(&model, &capacity, flow_step.dt / f64::from(substeps))?;
+        }
         let next_region = body.region(&config.grid);
         if free_body && (!body.within(&config.grid) || next_region.is_empty()) {
             return Err(format!(
@@ -1105,28 +1106,16 @@ where
                 time + flow_step.dt
             ));
         }
-        let region_changed = next_region != region;
-
-        if free_body || region_changed {
-            // Re-rasterise the piecewise materials under the new body region and
-            // book the energy the material swap moved. The steel body is treated
-            // as isothermal (its conduction is far faster than the interface
-            // exchange), so its heat travels with it instead of being left
-            // behind on the Eulerian grid.
-            let solid_mean = mean_temperature(thermal.temperature(), &region);
-            let energy_before = capacity.energy(thermal.temperature());
-            for (i, j) in next_region.cells() {
-                thermal.temperature_mut().set_value(i, j, solid_mean);
-            }
-            let (next_capacity, next_diffusivity) = phase_fields(config, &next_region);
-            let energy_after = next_capacity.energy(thermal.temperature());
-            material_swap_energy.add(energy_after - energy_before);
-            capacity = next_capacity;
-            diffusivity = next_diffusivity;
+        if next_region != region {
+            remap.move_2d(
+                config,
+                &region,
+                &next_region,
+                thermal.temperature_mut(),
+                &mut capacity,
+                &mut diffusivity,
+            )?;
             region = next_region;
-            thermal.sync(&flow, &capacity, &diffusivity, &region)?;
-        } else {
-            region = region_before;
         }
 
         if free_body {
@@ -1170,6 +1159,9 @@ where
                 .hypot(total_before[1])
                 .max(total_after[0].hypot(total_after[1]))
                 .max(expected[0].hypot(expected[1]))
+                // At rest on the floor, gravity and the wall cancel. Keep
+                // the scale of those impulses before their cancellation.
+                .max(body_step.wall_impulse[0].hypot(body_step.wall_impulse[1]))
                 .max(f64::MIN_POSITIVE);
             momentum_residual = momentum_residual.max(delta[0].hypot(delta[1]) / scale);
         }
@@ -1222,9 +1214,6 @@ where
     }
 
     let mut conservation = thermal.conservation(&capacity)?;
-    // The material swap is an accounted internal transfer, so the flux-form
-    // drift stays at round-off while the solid slides through the grid.
-    conservation.energy_drift -= material_swap_energy.value();
     conservation.mass_initial = config.mass;
     conservation.mass_final = config.mass;
     conservation.mass_drift = 0.0;
@@ -1260,6 +1249,7 @@ where
             body_travel: body.travelled,
             body_angular_velocity: body.angular_velocity,
             body_angle: body.angle,
+            remap,
             momentum_residual,
             angular_momentum_residual,
             mean_pressure_iterations: if steps == 0 {
@@ -1279,29 +1269,6 @@ where
     })
 }
 
-/// Rebuilds the piecewise volumetric heat capacity and thermal diffusivity for
-/// a body region, so the material rasterisation follows the moving body.
-fn phase_fields(config: &FlowThermalConfig, region: &Region) -> (HeatCapacity, Scalar2D) {
-    let grid = &config.grid;
-    let fluid = region.complement();
-    let mut capacity = HeatCapacity::zeroed(grid);
-    capacity.assign(region, &config.solid_material);
-    capacity.assign(&fluid, &config.fluid_material);
-    let mut conductivity = Scalar2D::cell(grid.clone());
-    for (i, j) in fluid.cells() {
-        conductivity.set_value(i, j, config.fluid_material.conductivity());
-    }
-    for (i, j) in region.cells() {
-        conductivity.set_value(i, j, config.solid_material.conductivity());
-    }
-    let mut diffusivity = Scalar2D::cell(grid.clone());
-    for (i, j) in grid.iter_cells() {
-        let (ii, jj) = (i as isize, j as isize);
-        diffusivity.set_value(i, j, conductivity.value(ii, jj) / capacity.at(ii, jj));
-    }
-    (capacity, diffusivity)
-}
-
 /// The 3D flow configuration shared by the host and device paths.
 fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
     let mut flow_config = FlowConfig3D::new(config.kinematic_viscosity)
@@ -1314,33 +1281,6 @@ fn flow_config_3d(config: &FlowThermal3DConfig) -> FlowConfig3D {
         flow_config = flow_config.with_buoyancy(buoyancy);
     }
     flow_config
-}
-
-/// Rebuilds the piecewise volumetric heat capacity and thermal diffusivity for
-/// the moving 3D body, so the material rasterisation follows it.
-pub(crate) fn phase_fields_3d(
-    config: &FlowThermal3DConfig,
-    region: &Region3D,
-) -> (HeatCapacity3D, Scalar3D) {
-    let grid = &config.grid;
-    let fluid = region.complement();
-    let mut capacity = HeatCapacity3D::zeroed(grid);
-    capacity.assign(region, &config.solid_material);
-    capacity.assign(&fluid, &config.fluid_material);
-    let mut conductivity = Scalar3D::cell(grid.clone());
-    for (i, j, k) in fluid.cells() {
-        conductivity.set_value(i, j, k, config.fluid_material.conductivity());
-    }
-    for (i, j, k) in region.cells() {
-        conductivity.set_value(i, j, k, config.solid_material.conductivity());
-    }
-    let mut diffusivity = Scalar3D::cell(grid.clone());
-    for (i, j, k) in grid.iter_cells() {
-        let heat_capacity = capacity.at(i as isize, j as isize, k as isize);
-        let value = conductivity.value(i as isize, j as isize, k as isize) / heat_capacity;
-        diffusivity.set_value(i, j, k, value);
-    }
-    (capacity, diffusivity)
 }
 
 /// Turns a 3D conservation report into the shared report type.
@@ -1408,15 +1348,7 @@ fn execute_flow3d_held(
     let mut ledger = ConservationLedger3D::new();
     ledger.begin_energy(&temperature, &capacity);
 
-    // The hottest cell drives the largest buoyant acceleration; the field only
-    // cools, so this bound stays valid for the whole run.
-    let max_acceleration = config
-        .buoyancy
-        .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(temperature.max_abs());
-            deviation[0].hypot(deviation[1]).hypot(deviation[2])
-        })
-        .unwrap_or(0.0);
+    let max_acceleration = moving::buoyancy_limit_3d(config);
 
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon;
@@ -1448,11 +1380,15 @@ fn execute_flow3d_held(
             .map_err(|error| format!("flow step failed: {error}"))?;
 
         let model = flow.thermal_model(capacity.field(), &diffusivity);
-        let energy_step = temperature
-            .advance(&model, flow_step.dt)
-            .map_err(|error| format!("energy step failed: {error}"))?;
-        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
-        temperature = energy_step.state;
+        let substeps = moving::thermal_steps(flow_step.dt, config.cfl.stable_dt(&model))?;
+        let thermal_dt = flow_step.dt / f64::from(substeps);
+        for _ in 0..substeps {
+            let energy_step = temperature
+                .advance(&model, thermal_dt)
+                .map_err(|error| format!("energy step failed: {error}"))?;
+            ledger.account_flux(&energy_step.fluxes, thermal_dt);
+            temperature = energy_step.state;
+        }
 
         time = advance_time(time, flow_step.dt, horizon)?;
         steps += 1;
@@ -1507,6 +1443,7 @@ fn execute_flow3d_held(
             body_torque: [0.0; 3],
             body_travel: 0.0,
             body_held: true,
+            remap: Remap::new(sphere.count(), config.grid.cell_count()),
             momentum_residual: 0.0,
             angular_momentum_residual: 0.0,
             mean_pressure_iterations: if steps == 0 {
@@ -1555,15 +1492,9 @@ fn execute_flow3d_free(
     let mut diffusivity = config.diffusivity.clone();
     let mut ledger = ConservationLedger3D::new();
     ledger.begin_energy(&temperature, &capacity);
-    let mut material_swap_energy = KahanSum::new();
+    let mut remap = Remap::new(region.count(), config.grid.cell_count());
 
-    let max_acceleration = config
-        .buoyancy
-        .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(temperature.max_abs());
-            deviation[0].hypot(deviation[1]).hypot(deviation[2])
-        })
-        .unwrap_or(0.0);
+    let max_acceleration = moving::buoyancy_limit_3d(config);
 
     let cell = config.grid.dx().min(config.grid.dy()).min(config.grid.dz());
     let horizon = config.duration;
@@ -1585,54 +1516,46 @@ fn execute_flow3d_free(
         }
         let remaining = horizon - time;
         let pre_step_model = coupled.flow().thermal_model(capacity.field(), &diffusivity);
-        let mut dt = clamp_coupled_dt3d(
+        let dt = clamp_coupled_dt3d(
             coupled.flow(),
             &pre_step_model,
             &config.cfl,
             max_acceleration,
             remaining,
         )?;
-        // Keep the body from crossing more than a CFL share of a cell in one
-        // step, so the mask is re-rasterised smoothly rather than jumping.
-        let body_speed = coupled
-            .body()
-            .velocity
-            .iter()
-            .fold(0.0_f64, |speed, v| speed.hypot(*v));
-        if body_speed > 0.0 {
-            dt = dt.min(config.cfl.max_courant * cell / body_speed);
-        }
-        if !(dt.is_finite() && dt > 0.0) {
-            return Err("the coupled time step with a moving body became invalid".to_owned());
-        }
-
-        let step = coupled
-            .step(&config.cfl, dt, Some(&temperature))
-            .map_err(|error| format!("flow step failed: {error}"))?;
+        let step = moving::advance_body_3d(&mut coupled, &config.cfl, &temperature, cell, dt)?;
         let flow_step = step.flow;
         momentum_residual = momentum_residual.max(step.momentum_residual_relative());
         angular_momentum_residual = angular_momentum_residual.max(step.angular_residual_relative());
 
-        let model = coupled.flow().thermal_model(capacity.field(), &diffusivity);
-        let energy_step = temperature
-            .advance(&model, flow_step.dt)
-            .map_err(|error| format!("energy step failed: {error}"))?;
-        ledger.account_flux(&energy_step.fluxes, flow_step.dt);
-        temperature = energy_step.state;
+        let model = moving::thermal_model_3d(
+            coupled.flow(),
+            &region,
+            &temperature,
+            &capacity,
+            &diffusivity,
+        )?;
+        let substeps = moving::thermal_steps(flow_step.dt, config.cfl.stable_dt(&model))?;
+        let thermal_dt = flow_step.dt / f64::from(substeps);
+        for _ in 0..substeps {
+            let energy_step = temperature
+                .advance(&model, thermal_dt)
+                .map_err(|error| format!("energy step failed: {error}"))?;
+            ledger.account_flux(&energy_step.fluxes, thermal_dt);
+            temperature = energy_step.state;
+        }
 
-        let next_region = coupled.region().clone();
-        if next_region != region {
-            let solid_mean = mean_temperature3d(&temperature, &region);
-            let energy_before = capacity.energy(&temperature);
-            for (i, j, k) in next_region.cells() {
-                temperature.set_value(i, j, k, solid_mean);
-            }
-            let (next_capacity, next_diffusivity) = phase_fields_3d(config, &next_region);
-            let energy_after = next_capacity.energy(&temperature);
-            material_swap_energy.add(energy_after - energy_before);
-            capacity = next_capacity;
-            diffusivity = next_diffusivity;
-            region = next_region;
+        let next_region = coupled.region();
+        if *next_region != region {
+            remap.move_3d(
+                config,
+                &region,
+                next_region,
+                &mut temperature,
+                &mut capacity,
+                &mut diffusivity,
+            )?;
+            region.clone_from(next_region);
         }
 
         time = advance_time(time, flow_step.dt, horizon)?;
@@ -1655,8 +1578,7 @@ fn execute_flow3d_free(
         }
     }
 
-    let mut report = ledger.finish(None, Some((&temperature, &capacity)));
-    report.energy_drift -= material_swap_energy.value();
+    let report = ledger.finish(None, Some((&temperature, &capacity)));
     let sphere_mean = mean_temperature3d(&temperature, &region);
     let water_mean = mean_temperature3d(&temperature, &region.complement());
     let body = *coupled.body();
@@ -1690,6 +1612,7 @@ fn execute_flow3d_free(
             body_torque: body.torque,
             body_travel: body.travelled,
             body_held: false,
+            remap,
             momentum_residual,
             angular_momentum_residual,
             mean_pressure_iterations: if steps == 0 {
@@ -1879,11 +1802,17 @@ fn execute_thermal(
     step_cap: Option<u32>,
     sink: &mut dyn FrameSink,
 ) -> Result<Outcome, String> {
+    if let Some(clause) = &config.surrogate {
+        return execute_thermal_fallback(config, step_cap, clause, SURROGATE_DISABLED.into(), sink);
+    }
     execute_thermal_fvm(config, step_cap, sink)
 }
 
+#[cfg(not(feature = "surrogate"))]
+const SURROGATE_DISABLED: &str =
+    "this build has the surrogate feature disabled, falling back to the FVM reference";
+
 /// Runs the reference FVM when the learned operator cannot cover the problem.
-#[cfg(feature = "surrogate")]
 fn execute_thermal_fallback(
     config: &ThermalConfig,
     step_cap: Option<u32>,
@@ -1904,7 +1833,6 @@ fn execute_thermal_fallback(
 /// Resolves a configuration's `surrogate` clause against the shipped operator's
 /// accepted regime, so the caller can avoid dispatching a surrogate solve to
 /// the GPU backend.
-#[cfg(feature = "surrogate")]
 pub fn resolve_surrogate(config: &Config, step_cap: Option<u32>) -> SurrogateResolution {
     match config {
         Config::Thermal(thermal) => match &thermal.surrogate {
@@ -1916,6 +1844,15 @@ pub fn resolve_surrogate(config: &Config, step_cap: Option<u32>) -> SurrogateRes
         },
         _ => SurrogateResolution::NotRequested,
     }
+}
+
+#[cfg(not(feature = "surrogate"))]
+fn plan_surrogate_thermal(
+    _: &ThermalConfig,
+    _: &SurrogateClause,
+    _: Option<u32>,
+) -> Result<(), String> {
+    Err(SURROGATE_DISABLED.into())
 }
 
 /// Checks whether a 2D conduction problem lies inside the learned regime.
@@ -2240,11 +2177,9 @@ fn execute_thermal_fvm(
 /// Runs the 2D conduction thermal configuration with adaptive brick
 /// refinement by at most `step_cap` coarse intervals.
 ///
-/// The adaptive driver carries one scalar per brick, a uniform velocity and a
-/// uniform diffusivity, so the piecewise conductivity and capacity of the
-/// thermal module are reduced to their grid averages and the initial field is
-/// sampled onto the base brick grid. The coarse interval uses the same CFL
-/// limit as the tiled path; each level-`l` brick subcycles by `2^l`.
+/// The base grid supplies the temperature, conductivity and capacity for
+/// each refined cell. Each level subcycles at its own resolution. The
+/// reported material averages are diagnostics only.
 ///
 /// # Errors
 ///
@@ -2325,7 +2260,8 @@ pub fn execute_amr(
         ..AmrConfig::default()
     };
     let mut domain = AmrDomain::adaptive(amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?
+        .with_thermal_fields(&config.diffusivity, config.capacity.field())?;
     let report = domain.run(intervals);
 
     Ok(AmrOutcome {
@@ -2389,10 +2325,9 @@ pub fn execute_tiled(
 /// Runs the 3D conduction thermal configuration with adaptive brick
 /// refinement by at most `step_cap` coarse intervals.
 ///
-/// Like the 2D adaptive driver, the piecewise conductivity and capacity are
-/// reduced to their grid averages and the initial field is sampled onto the
-/// base brick grid; the coarse interval uses the same CFL limit as the dense
-/// thermal path and each level-`l` brick subcycles by `2^l`.
+/// The base grid supplies the temperature, conductivity and capacity for
+/// each refined cell. Each level subcycles at its own resolution. The
+/// reported material averages are diagnostics only.
 ///
 /// # Errors
 ///
@@ -2484,7 +2419,8 @@ pub fn execute_amr3d(
         ..AmrConfig3D::default()
     };
     let mut domain = AmrDomain3D::adaptive(amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?
+        .with_thermal_fields(&config.diffusivity, config.capacity.field())?;
     let report = domain.run(intervals);
 
     Ok(Amr3dOutcome {
@@ -3150,11 +3086,11 @@ where
         .iter()
         .map(|field| field.initial.clone())
         .collect();
-    let mut bounds = Bounds::neumann();
-    if !config.permeability.is_finite() {
-        bounds.left = Bc::Dirichlet(config.wall_value);
-    }
-    for field in &mut state {
+    for (kind, field) in state.iter_mut().enumerate() {
+        let mut bounds = Bounds::neumann();
+        if kind == config.substrate && !config.permeability.is_finite() {
+            bounds.left = Bc::Dirichlet(config.wall_value);
+        }
         field.set_bounds(bounds);
     }
 
@@ -3176,8 +3112,10 @@ where
     let warmup_tolerance = 1e-10 * config.wall_value;
     let warmup_limit = 400_000;
     let mut warmup_steps = 0;
+    let mut extents = vec![KahanSum::new(); config.network.reactions().len()];
     loop {
-        let (next, _, _) = advance_reaction_step(config, &state, &models, &mut diffuse, dt)?;
+        let (next, _, _) =
+            advance_reaction_step(config, &state, &models, &mut diffuse, dt, &mut extents)?;
         let change = max_change(
             &state[config.substrate],
             &next[config.substrate],
@@ -3190,6 +3128,7 @@ where
         }
     }
 
+    extents.fill(KahanSum::new());
     let initial_totals = species_totals(&state);
     let o2_initial = initial_totals[config.substrate];
     let horizon = config.duration;
@@ -3206,7 +3145,7 @@ where
         }
         let step = dt.min(horizon - time);
         let (next, step_balance, step_consumed) =
-            advance_reaction_step(config, &state, &models, &mut diffuse, step)?;
+            advance_reaction_step(config, &state, &models, &mut diffuse, step, &mut extents)?;
         supplied.add(step_balance.inflow - step_balance.outflow);
         consumed += step_consumed;
         max_courant = max_courant.max(cfl_rate * step);
@@ -3245,8 +3184,16 @@ where
     };
 
     let species_names = config.network.species().to_vec();
-    let supply_element =
-        supplied_element_content(&config.formulas[config.substrate], supplied_total);
+    let supply_element = element_totals(
+        &config.formulas,
+        &species_supply(
+            &config.network,
+            config.substrate,
+            supplied_total,
+            &config.buffered,
+            extents.iter().map(KahanSum::value),
+        ),
+    );
     let mut before = element_totals(&config.formulas, &initial_totals);
     for (element, amount) in &supply_element {
         *before.entry(element.clone()).or_insert(0.0) += amount;
@@ -3335,11 +3282,10 @@ fn execute_reaction_spatial3d(
     let grid = config.grid.clone();
     let volume = grid.cell_volume();
     let species = config.network.species_count();
+    let active = config.network.clone().with_buffers(&config.buffered);
     let mut solver = match engine {
-        SpatialEngine::Exact => {
-            SpatialSsa3::with_threshold(config.network.clone(), grid.clone(), SEED, 1)
-        }
-        SpatialEngine::Tau => SpatialSsa3::new(config.network.clone(), grid.clone(), SEED),
+        SpatialEngine::Exact => SpatialSsa3::with_threshold(active, grid.clone(), SEED, 1),
+        SpatialEngine::Tau => SpatialSsa3::new(active, grid.clone(), SEED),
     }
     .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
     let initial = config
@@ -3462,7 +3408,7 @@ fn execute_reaction_spatial3d(
             *total += step.events_by_reaction[index] + step.continuum_by_reaction[index];
         }
     }
-    let ledger_exact = spatial_ledger_exact(&report, &config.network);
+    let ledger_exact = spatial_ledger_exact(&report, solver.network());
     let mut consumed = 0_u64;
     for (index, reaction) in config.network.reactions().iter().enumerate() {
         let delta = reaction.delta(config.substrate);
@@ -3525,8 +3471,16 @@ fn execute_reaction_spatial3d(
         .iter()
         .map(|molecules| *molecules as f64 / AVOGADRO)
         .collect();
-    let supply_moles = net_moles;
-    let supply_element = supplied_element_content(&config.formulas[config.substrate], supply_moles);
+    let supply_element = element_totals(
+        &config.formulas,
+        &species_supply(
+            &config.network,
+            config.substrate,
+            net_moles,
+            &config.buffered,
+            firings.iter().map(|&n| n as f64 / AVOGADRO),
+        ),
+    );
     let mut element_before = element_totals(&config.formulas, &initial_totals);
     for (element, amount) in &supply_element {
         *element_before.entry(element.clone()).or_insert(0.0) += amount;
@@ -3715,15 +3669,23 @@ fn species_totals(state: &[Scalar2D]) -> Vec<f64> {
     state.iter().map(Scalar2D::volume_integral).collect()
 }
 
-fn supplied_element_content(
-    formula: &Formula,
-    supplied: f64,
-) -> std::collections::BTreeMap<String, f64> {
-    formula
-        .atoms()
-        .iter()
-        .map(|(element, count)| (element.clone(), f64::from(*count) * supplied))
-        .collect()
+/// The wall supplies only its substrate. A fixed reservoir replaces
+/// exactly the net amount used by the accepted reactions.
+fn species_supply(
+    network: &physis_reaction::ReactionNetwork,
+    substrate: usize,
+    wall: f64,
+    buffered: &[usize],
+    extents: impl Iterator<Item = f64>,
+) -> Vec<f64> {
+    let mut supply = vec![0.0; network.species_count()];
+    supply[substrate] = wall;
+    for (reaction, extent) in network.reactions().iter().zip(extents) {
+        for &kind in buffered {
+            supply[kind] -= reaction.delta(kind) as f64 * extent;
+        }
+    }
+    supply
 }
 
 /// One operator-split step: diffuse every mobile species, apply the capillary
@@ -3734,6 +3696,7 @@ fn advance_reaction_step<D>(
     models: &[Option<AdvectionDiffusion>],
     diffuse: &mut D,
     dt: f64,
+    extents: &mut [KahanSum],
 ) -> Result<(Vec<Scalar2D>, FluxBalance, f64), String>
 where
     D: FnMut(&Scalar2D, &AdvectionDiffusion, f64) -> ReactionDiffusion,
@@ -3783,68 +3746,93 @@ where
             config.network.reactions()[0].law(),
             RateLaw::MichaelisMenten(_)
         ) {
-        react_single_michaelis_menten(config, &mut next, dt)?
+        react_single_michaelis_menten(config, &mut next, dt, &mut extents[0])?
     } else {
-        react_network(config, &mut next, dt)?
+        react_network(config, &mut next, dt, extents)?
     };
 
     Ok((next, primary_balance, consumed))
 }
 
-/// The single-reaction Michaelis–Menten path: the implicit Euler update on the
-/// substrate, with the other species advanced by the same event extent.
+/// Each reaction has one extent for all participants. Its rate law may
+/// depend on only one of the necessary reactants.
+fn limit_extent(
+    reaction: &Reaction,
+    buffered: &[usize],
+    requested: f64,
+    concentration: impl Fn(usize) -> f64,
+) -> f64 {
+    if reaction
+        .substrates()
+        .iter()
+        .any(|&(kind, n)| n > 0 && concentration(kind) == 0.0)
+    {
+        return 0.0;
+    }
+    let mut extent = requested;
+    for &(kind, delta) in reaction.net() {
+        if delta < 0 && !buffered.contains(&kind) {
+            extent = extent.min(concentration(kind) / -delta as f64);
+        }
+    }
+    extent
+}
+
+/// Implicit Euler for the primary substrate, limited by all finite co-reactants.
 fn react_single_michaelis_menten(
     config: &ReactionConfig,
     next: &mut [Scalar2D],
     dt: f64,
+    total_extent: &mut KahanSum,
 ) -> Result<f64, String> {
     let reaction = &config.network.reactions()[config.reaction_index];
-    let expanded = reaction.expanded_substrates();
-    let mut values = vec![0.0; expanded.len()];
-    let reactions_per_substrate = -config.substrate_delta as f64;
+    let coefficient = -config.substrate_delta as f64;
     let volume = config.grid.volume();
-    let net: Vec<(usize, i64)> = reaction.net().to_vec();
     let mut consumed = 0.0;
 
     for (i, j) in config.region.cells() {
-        let old = next[config.substrate].value(i as isize, j as isize);
-        if old <= 0.0 {
+        let cell = |kind: usize| next[kind].value(i as isize, j as isize);
+        let old = cell(config.substrate);
+        if old == 0.0 {
             continue;
         }
-        values.fill(0.0);
-        for (slot, &species) in expanded.iter().enumerate() {
-            if species == config.substrate {
-                values[slot] = old;
-            }
-        }
-        let rate = reaction.law().rate(&values);
-        if !rate.is_finite() {
-            return Err("the reaction rate became non-finite".to_string());
-        }
-
-        // Implicit Euler for dc/dt = -n Vmax c/(Km + c), positive root of
-        // (c_new - c)(Km + c_new) + n Vmax dt c_new = 0.
-        let a = config.km - old + dt * reactions_per_substrate * config.vmax;
+        // Positive root of (c_new - c)(Km + c_new) + n Vmax dt c_new = 0.
+        let a = config.km - old + dt * coefficient * config.vmax;
         let discriminant = a * a + 4.0 * config.km * old;
+        if old < 0.0 || !discriminant.is_finite() {
+            return Err("invalid concentration or non-finite reaction step".to_string());
+        }
         let updated = (0.5 * (-a + discriminant.sqrt())).clamp(0.0, old);
+        let requested = (old - updated) / coefficient;
+        let extent = limit_extent(reaction, &config.buffered, requested, cell);
+        // Preserve the implicit root when the co-reactants are plentiful.
+        let updated = if extent < requested {
+            old - extent * coefficient
+        } else {
+            updated
+        };
         consumed += (old - updated) * volume;
-        let extent = (old - updated) / reactions_per_substrate;
+        total_extent.add(extent * volume);
         next[config.substrate].set_value(i, j, updated);
-        for &(species, delta) in &net {
-            if species == config.substrate {
+        for &(kind, delta) in reaction.net() {
+            if kind == config.substrate || config.buffered.contains(&kind) {
                 continue;
             }
-            let current = next[species].value(i as isize, j as isize);
-            next[species].set_value(i, j, (current + extent * delta as f64).max(0.0));
+            let current = next[kind].value(i as isize, j as isize);
+            next[kind].set_value(i, j, (current + extent * delta as f64).max(0.0));
         }
     }
-
     Ok(consumed)
 }
 
 /// The general path for a multi-reaction network: every cell advances the
 /// whole network with sub-stepped RK4.
-fn react_network(config: &ReactionConfig, next: &mut [Scalar2D], dt: f64) -> Result<f64, String> {
+fn react_network(
+    config: &ReactionConfig,
+    next: &mut [Scalar2D],
+    dt: f64,
+    extents: &mut [KahanSum],
+) -> Result<f64, String> {
     let network = &config.network;
     let species_count = network.species_count();
     let volume = config.grid.volume();
@@ -3868,7 +3856,7 @@ fn react_network(config: &ReactionConfig, next: &mut [Scalar2D], dt: f64) -> Res
             cell[species] = next[species].value(i as isize, j as isize);
         }
         let before_primary = cell[config.substrate];
-        rk4_network(network, &mut cell, h, substeps)?;
+        rk4_network(config, &mut cell, h, substeps, extents)?;
         for species in 0..species_count {
             next[species].set_value(i, j, cell[species]);
         }
@@ -3878,36 +3866,57 @@ fn react_network(config: &ReactionConfig, next: &mut [Scalar2D], dt: f64) -> Res
     Ok(consumed)
 }
 
+/// Integrate the rate of each reaction. Bound its extent before applying
+/// stoichiometry, including at intermediate stages. Independently clipping
+/// species would retain products of reactions that could not take place.
 fn rk4_network(
-    network: &physis_reaction::ReactionNetwork,
+    config: &ReactionConfig,
     state: &mut [f64],
     h: f64,
     substeps: usize,
+    extents: &mut [KahanSum],
 ) -> Result<(), String> {
-    let count = state.len();
-    let derivative = |values: &[f64]| -> Result<Vec<f64>, String> {
+    let network = &config.network;
+    network
+        .check_state(state)
+        .map_err(|error| error.to_string())?;
+    let apply = |values: &mut [f64],
+                 rates: &[f64],
+                 dt: f64,
+                 mut totals: Option<&mut [KahanSum]>|
+     -> Result<(), String> {
+        for (r, reaction) in network.reactions().iter().enumerate() {
+            let requested = rates[r] * dt;
+            if !requested.is_finite() {
+                return Err("non-finite reaction extent".to_string());
+            }
+            let extent = limit_extent(reaction, &config.buffered, requested, |s| values[s]);
+            for &(kind, delta) in reaction.net() {
+                if !config.buffered.contains(&kind) {
+                    values[kind] = (values[kind] + delta as f64 * extent).max(0.0);
+                }
+            }
+            if let Some(sums) = totals.as_deref_mut() {
+                sums[r].add(extent * config.grid.volume());
+            }
+        }
         network
-            .derivatives(values)
-            .map_err(|error| format!("reaction network derivative failed: {error}"))
+            .check_state(values)
+            .map_err(|error| error.to_string())
     };
-    let mut stage = vec![0.0; count];
+    let mut stage = vec![0.0; state.len()];
     for _ in 0..substeps {
-        let k1 = derivative(state)?;
-        for i in 0..count {
-            stage[i] = (state[i] + 0.5 * h * k1[i]).max(0.0);
+        let mut rates = network.reaction_rates(state);
+        let mut combined = rates.clone();
+        for (step, weight) in [(0.5, 2.0), (0.5, 2.0), (1.0, 1.0)] {
+            stage.copy_from_slice(state);
+            apply(&mut stage, &rates, step * h, None)?;
+            rates = network.reaction_rates(&stage);
+            for (sum, rate) in combined.iter_mut().zip(&rates) {
+                *sum += weight * rate;
+            }
         }
-        let k2 = derivative(&stage)?;
-        for i in 0..count {
-            stage[i] = (state[i] + 0.5 * h * k2[i]).max(0.0);
-        }
-        let k3 = derivative(&stage)?;
-        for i in 0..count {
-            stage[i] = (state[i] + h * k3[i]).max(0.0);
-        }
-        let k4 = derivative(&stage)?;
-        for i in 0..count {
-            state[i] = (state[i] + h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])).max(0.0);
-        }
+        apply(state, &combined, h / 6.0, Some(extents))?;
     }
     Ok(())
 }
@@ -3992,6 +4001,68 @@ pub(crate) fn mean_temperature3d(temperature: &Scalar3D, region: &Region3D) -> f
     total.value() / count as f64
 }
 
+fn fmt_grid_2d(f: &mut fmt::Formatter<'_>, grid: &Grid2D) -> fmt::Result {
+    write!(
+        f,
+        "grid: {} x {} cells ({:?}",
+        grid.nx(),
+        grid.ny(),
+        grid.dx()
+    )?;
+    if grid.dy() != grid.dx() {
+        write!(f, " x {:?}", grid.dy())?;
+    }
+    writeln!(f, " m per cell)")
+}
+
+fn grid_json_2d(grid: &Grid2D) -> String {
+    let dy = if grid.dy() == grid.dx() {
+        String::new()
+    } else {
+        format!(", \"dy\": {}", json_number(grid.dy()))
+    };
+    format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}{dy}}},\n",
+        grid.nx(),
+        grid.ny(),
+        json_number(grid.dx())
+    )
+}
+
+fn fmt_grid_3d(f: &mut fmt::Formatter<'_>, grid: &Grid3D) -> fmt::Result {
+    write!(
+        f,
+        "grid: {} x {} x {} cells ({:?}",
+        grid.nx(),
+        grid.ny(),
+        grid.nz(),
+        grid.dx()
+    )?;
+    if grid.dy() != grid.dx() || grid.dz() != grid.dx() {
+        write!(f, " x {:?} x {:?}", grid.dy(), grid.dz())?;
+    }
+    writeln!(f, " m per cell)")
+}
+
+fn grid_json_3d(grid: &Grid3D, compact: bool) -> String {
+    let extra = if compact && grid.dx() == grid.dy() && grid.dx() == grid.dz() {
+        String::new()
+    } else {
+        format!(
+            ", \"dy\": {}, \"dz\": {}",
+            json_number(grid.dy()),
+            json_number(grid.dz())
+        )
+    };
+    format!(
+        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}{extra}}},\n",
+        grid.nx(),
+        grid.ny(),
+        grid.nz(),
+        json_number(grid.dx())
+    )
+}
+
 /// Prints which solver ran and, for surrogate steps, the conservation audit.
 fn fmt_surrogate(f: &mut fmt::Formatter<'_>, surrogate: &SurrogateOutcome) -> fmt::Result {
     writeln!(f, "surrogate target: {}", surrogate.target)?;
@@ -4046,14 +4117,7 @@ impl Report<'_> {
         let outcome = self.outcome;
         let mpm = outcome.mpm.expect("an MPM run has MPM figures");
         let gravity = config.config.gravity;
-        writeln!(
-            f,
-            "grid: {} x {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.nz(),
-            config.grid.dx()
-        )?;
+        fmt_grid_3d(f, &config.grid)?;
         writeln!(f, "backend: {}", outcome.backend)?;
         writeln!(
             f,
@@ -4195,14 +4259,7 @@ impl Report<'_> {
     fn fmt_thermal3d(&self, f: &mut fmt::Formatter<'_>, config: &Thermal3DConfig) -> fmt::Result {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
-        writeln!(
-            f,
-            "grid: {} x {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.nz(),
-            config.grid.dx()
-        )?;
+        fmt_grid_3d(f, &config.grid)?;
         writeln!(f, "backend: {}", outcome.backend)?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
@@ -4227,13 +4284,7 @@ impl Report<'_> {
     fn fmt_thermal(&self, f: &mut fmt::Formatter<'_>, config: &ThermalConfig) -> fmt::Result {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
-        writeln!(
-            f,
-            "grid: {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.dx()
-        )?;
+        fmt_grid_2d(f, &config.grid)?;
         writeln!(f, "backend: {}", outcome.backend)?;
         if let Some(surrogate) = &outcome.surrogate {
             fmt_surrogate(f, surrogate)?;
@@ -4262,13 +4313,7 @@ impl Report<'_> {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
         let flow = outcome.flow.expect("a coupled run has flow figures");
-        writeln!(
-            f,
-            "grid: {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.dx()
-        )?;
+        fmt_grid_2d(f, &config.grid)?;
         writeln!(f, "backend: {}", outcome.backend)?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
@@ -4325,6 +4370,19 @@ impl Report<'_> {
         )?;
         writeln!(f, "body angle: {:?} rad", flow.body_angle)?;
         writeln!(f, "body distance travelled: {:?} m", flow.body_travel)?;
+        if flow.body_travel > 0.0 {
+            writeln!(
+                f,
+                "remap energy residual: {:?} J",
+                flow.remap.residual.value()
+            )?;
+            writeln!(
+                f,
+                "cell volume weights (solid, fluid): {:?}, {:?}",
+                flow.remap.solid_weight(),
+                flow.remap.fluid_weight()
+            )?;
+        }
         writeln!(
             f,
             "momentum residual: {:?} (worst, body + fluid, relative, per step)",
@@ -4356,14 +4414,7 @@ impl Report<'_> {
         let outcome = self.outcome;
         let conservation = &outcome.conservation;
         let flow = outcome.flow3d.expect("a coupled 3D run has flow figures");
-        writeln!(
-            f,
-            "grid: {} x {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.nz(),
-            config.grid.dx()
-        )?;
+        fmt_grid_3d(f, &config.grid)?;
         writeln!(f, "backend: {}", outcome.backend)?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
@@ -4427,6 +4478,19 @@ impl Report<'_> {
             flow.body_torque[0], flow.body_torque[1], flow.body_torque[2]
         )?;
         writeln!(f, "body distance travelled: {:?} m", flow.body_travel)?;
+        if flow.body_travel > 0.0 {
+            writeln!(
+                f,
+                "remap energy residual: {:?} J",
+                flow.remap.residual.value()
+            )?;
+            writeln!(
+                f,
+                "cell volume weights (solid, fluid): {:?}, {:?}",
+                flow.remap.solid_weight(),
+                flow.remap.fluid_weight()
+            )?;
+        }
         writeln!(
             f,
             "body + fluid momentum residual: {:?} (relative)",
@@ -4455,13 +4519,7 @@ impl Report<'_> {
             .reaction
             .as_ref()
             .expect("a reaction run has oxygen figures");
-        writeln!(
-            f,
-            "grid: {} x {} cells ({:?} m per cell)",
-            config.grid.nx(),
-            config.grid.ny(),
-            config.grid.dx()
-        )?;
+        fmt_grid_2d(f, &config.grid)?;
         writeln!(f, "steps: {}", outcome.steps)?;
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
@@ -4628,13 +4686,7 @@ pub struct AmrReport<'a> {
 impl fmt::Display for AmrReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let report = &self.outcome.report;
-        writeln!(
-            f,
-            "grid: {} x {} cells ({:?} m per cell)",
-            self.config.grid.nx(),
-            self.config.grid.ny(),
-            self.config.grid.dx()
-        )?;
+        fmt_grid_2d(f, &self.config.grid)?;
         writeln!(f, "backend: cpu (amr)")?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
@@ -4645,6 +4697,7 @@ impl fmt::Display for AmrReport<'_> {
             report.mass_drift(),
             report.mass_drift_relative()
         )?;
+        writeln!(f, "net boundary heat: {:?} J", report.boundary_heat)?;
         writeln!(
             f,
             "energy drift: {:?} (relative {:?})",
@@ -4703,6 +4756,10 @@ pub fn amr_to_json(outcome: &AmrOutcome, config: &ThermalConfig) -> String {
         json_number(report.mass_drift_relative())
     ));
     out.push_str(&format!(
+        "  \"boundary_heat\": {},\n",
+        json_number(report.boundary_heat)
+    ));
+    out.push_str(&format!(
         "  \"energy_drift\": {},\n",
         json_number(report.energy_drift())
     ));
@@ -4710,12 +4767,7 @@ pub fn amr_to_json(outcome: &AmrOutcome, config: &ThermalConfig) -> String {
         "  \"energy_drift_relative\": {},\n",
         json_number(report.energy_drift_relative())
     ));
-    out.push_str(&format!(
-        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-        config.grid.nx(),
-        config.grid.ny(),
-        json_number(config.grid.dx())
-    ));
+    out.push_str(&grid_json_2d(&config.grid));
     out.push_str("  \"amr\": {\n");
     out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
     out.push_str(&format!(
@@ -4772,14 +4824,7 @@ pub struct Amr3dReport<'a> {
 impl fmt::Display for Amr3dReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let report = &self.outcome.report;
-        writeln!(
-            f,
-            "grid: {} x {} x {} cells ({:?} m per cell)",
-            self.config.grid.nx(),
-            self.config.grid.ny(),
-            self.config.grid.nz(),
-            self.config.grid.dx()
-        )?;
+        fmt_grid_3d(f, &self.config.grid)?;
         writeln!(f, "backend: cpu (amr)")?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
@@ -4790,6 +4835,7 @@ impl fmt::Display for Amr3dReport<'_> {
             report.mass_drift(),
             report.mass_drift_relative()
         )?;
+        writeln!(f, "net boundary heat: {:?} J", report.boundary_heat)?;
         writeln!(
             f,
             "energy drift: {:?} (relative {:?})",
@@ -4849,6 +4895,10 @@ pub fn amr3d_to_json(outcome: &Amr3dOutcome, config: &Thermal3DConfig) -> String
         json_number(report.mass_drift_relative())
     ));
     out.push_str(&format!(
+        "  \"boundary_heat\": {},\n",
+        json_number(report.boundary_heat)
+    ));
+    out.push_str(&format!(
         "  \"energy_drift\": {},\n",
         json_number(report.energy_drift())
     ));
@@ -4856,13 +4906,7 @@ pub fn amr3d_to_json(outcome: &Amr3dOutcome, config: &Thermal3DConfig) -> String
         "  \"energy_drift_relative\": {},\n",
         json_number(report.energy_drift_relative())
     ));
-    out.push_str(&format!(
-        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
-        config.grid.nx(),
-        config.grid.ny(),
-        config.grid.nz(),
-        json_number(config.grid.dx())
-    ));
+    out.push_str(&grid_json_3d(&config.grid, true));
     out.push_str("  \"amr\": {\n");
     out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
     out.push_str(&format!(
@@ -4920,13 +4964,7 @@ impl fmt::Display for TiledReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let report = &self.outcome.report;
         let levels = report.level_distribution();
-        writeln!(
-            f,
-            "grid: {} x {} cells ({:?} m per cell)",
-            self.config.grid.nx(),
-            self.config.grid.ny(),
-            self.config.grid.dx()
-        )?;
+        fmt_grid_2d(f, &self.config.grid)?;
         writeln!(f, "backend: cpu (tiled)")?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
@@ -5024,12 +5062,7 @@ pub fn tiled_to_json(outcome: &TiledOutcome, config: &ThermalConfig) -> String {
         "  \"energy_drift_relative\": {},\n",
         json_number(report.energy_drift_relative())
     ));
-    out.push_str(&format!(
-        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-        config.grid.nx(),
-        config.grid.ny(),
-        json_number(config.grid.dx())
-    ));
+    out.push_str(&grid_json_2d(&config.grid));
     out.push_str("  \"tiling\": {\n");
     out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
     out.push_str(&format!(
@@ -5091,14 +5124,7 @@ impl fmt::Display for Tiled3dReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let report = &self.outcome.report;
         let levels = report.level_distribution();
-        writeln!(
-            f,
-            "grid: {} x {} x {} cells ({:?} m per cell)",
-            self.config.grid.nx(),
-            self.config.grid.ny(),
-            self.config.grid.nz(),
-            self.config.grid.dx()
-        )?;
+        fmt_grid_3d(f, &self.config.grid)?;
         writeln!(f, "backend: cpu (tiled)")?;
         writeln!(f, "steps: {}", report.intervals)?;
         writeln!(f, "simulated seconds: {:?}", self.outcome.simulated_seconds)?;
@@ -5198,13 +5224,7 @@ pub fn tiled3d_to_json(outcome: &Tiled3dOutcome, config: &Thermal3DConfig) -> St
         "  \"energy_drift_relative\": {},\n",
         json_number(report.energy_drift_relative())
     ));
-    out.push_str(&format!(
-        "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}}},\n",
-        config.grid.nx(),
-        config.grid.ny(),
-        config.grid.nz(),
-        json_number(config.grid.dx())
-    ));
+    out.push_str(&grid_json_3d(&config.grid, true));
     out.push_str("  \"tiling\": {\n");
     out.push_str(&format!("    \"bricks\": {},\n", report.bricks));
     out.push_str(&format!(
@@ -5338,15 +5358,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"water_mean_temperature\": {},\n",
                 json_number(outcome.water_mean)
             ));
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                config.grid.nz(),
-                json_number(config.grid.dx()),
-                json_number(config.grid.dy()),
-                json_number(config.grid.dz())
-            ));
+            out.push_str(&grid_json_3d(&config.grid, false));
         }
         Config::Thermal(config) => {
             out.push_str(&format!(
@@ -5373,12 +5385,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"water_mean_temperature\": {},\n",
                 json_number(outcome.water_mean)
             ));
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                json_number(config.grid.dx())
-            ));
+            out.push_str(&grid_json_2d(&config.grid));
         }
         Config::Flow(config) => {
             let flow = outcome.flow.expect("a coupled run has flow figures");
@@ -5479,6 +5486,12 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(flow.momentum_residual)
             ));
             out.push_str(&format!(
+                "  \"remap_energy_residual\": {},\n  \"solid_volume_weight\": {},\n  \"fluid_volume_weight\": {},\n",
+                json_number(flow.remap.residual.value()),
+                json_number(flow.remap.solid_weight()),
+                json_number(flow.remap.fluid_weight())
+            ));
+            out.push_str(&format!(
                 "  \"angular_momentum_residual\": {},\n",
                 json_number(flow.angular_momentum_residual)
             ));
@@ -5486,12 +5499,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"operator_split\": {},\n",
                 json_string(FLOW_SPLIT)
             ));
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                json_number(config.grid.dx())
-            ));
+            out.push_str(&grid_json_2d(&config.grid));
         }
         Config::Flow3D(config) => {
             let flow = outcome.flow3d.expect("a coupled 3D run has flow figures");
@@ -5596,6 +5604,12 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(flow.momentum_residual)
             ));
             out.push_str(&format!(
+                "  \"remap_energy_residual\": {},\n  \"solid_volume_weight\": {},\n  \"fluid_volume_weight\": {},\n",
+                json_number(flow.remap.residual.value()),
+                json_number(flow.remap.solid_weight()),
+                json_number(flow.remap.fluid_weight())
+            ));
+            out.push_str(&format!(
                 "  \"angular_momentum_residual\": {},\n",
                 json_number(flow.angular_momentum_residual)
             ));
@@ -5603,15 +5617,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 "  \"operator_split\": {},\n",
                 json_string(FLOW_SPLIT)
             ));
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                config.grid.nz(),
-                json_number(config.grid.dx()),
-                json_number(config.grid.dy()),
-                json_number(config.grid.dz())
-            ));
+            out.push_str(&grid_json_3d(&config.grid, false));
         }
         Config::Reaction(config) => {
             let oxygen = outcome
@@ -5700,12 +5706,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 ));
             }
             out.push_str("],\n");
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"dx\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                json_number(config.grid.dx())
-            ));
+            out.push_str(&grid_json_2d(&config.grid));
         }
         Config::ReactionSpatial3D(config) => {
             let spatial = outcome
@@ -5903,15 +5904,7 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                     coupling.pressure_iterations
                 ));
             }
-            out.push_str(&format!(
-                "  \"grid\": {{\"nx\": {}, \"ny\": {}, \"nz\": {}, \"dx\": {}, \"dy\": {}, \"dz\": {}}},\n",
-                config.grid.nx(),
-                config.grid.ny(),
-                config.grid.nz(),
-                json_number(config.grid.dx()),
-                json_number(config.grid.dy()),
-                json_number(config.grid.dz())
-            ));
+            out.push_str(&grid_json_3d(&config.grid, false));
         }
     }
     out.push_str("  \"notes\": [");

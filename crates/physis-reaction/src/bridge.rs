@@ -34,7 +34,7 @@
 //! *continuum* otherwise. Reactions in stochastic cells are simulated exactly
 //! with the Gillespie method over the step; reactions in continuum cells use the
 //! ODE rate, materialised into integer firings through a fractional residual.
-//! Diffusion is exact binomial hopping between two stochastic cells and a
+//! Diffusion uses joint hopping between stochastic neighbours and a
 //! rounded deterministic flux on every other edge (the residual is carried, so
 //! no molecules are created or destroyed). Every update moves an integer number
 //! of molecules between two cells, so the total molecule count is conserved
@@ -534,6 +534,8 @@ pub struct HybridBridge {
     reaction_residual: Vec<Vec<f64>>,
     /// Fractional diffusive transfer per edge and species.
     edge_residual: Vec<Vec<f64>>,
+    /// Unapplied (incoming, outgoing) transfers at the next cell, by species.
+    edge_exchange: Vec<(u64, u64)>,
     previous_regions: Vec<bool>,
     flips: usize,
     stochastic_events: usize,
@@ -566,6 +568,7 @@ impl HybridBridge {
             counts: initial.to_vec(),
             reaction_residual: vec![vec![0.0; reactions]; grid.cells],
             edge_residual: vec![vec![0.0; species]; grid.cells.saturating_sub(1)],
+            edge_exchange: vec![(0, 0); species],
             previous_regions,
             net,
             grid,
@@ -598,7 +601,7 @@ impl HybridBridge {
     /// Total molecules across all cells and species.
     #[must_use]
     pub fn total_molecules(&self) -> u64 {
-        self.species_totals().iter().sum()
+        self.counts.iter().flatten().sum()
     }
 
     /// How many region switches have happened so far.
@@ -664,17 +667,10 @@ impl HybridBridge {
             let expected = volume * rate * dt;
             let residual = &mut self.reaction_residual[cell][reaction_index];
             *residual += expected;
-            let mut firings = residual.floor().max(0.0) as u64;
-            if firings > 0 {
-                // Never consume more molecules than the cell holds.
-                for &(species, delta) in reaction.net() {
-                    if delta < 0 {
-                        let available = self.counts[cell][species] / delta.unsigned_abs();
-                        firings = firings.min(available);
-                    }
-                }
-            }
-            *residual -= firings as f64;
+            let requested = residual.floor() as u64;
+            let firings = requested.min(reaction.firing_limit(&self.counts[cell]));
+            // Unavailable reactions cannot be banked as future events.
+            *residual = residual.fract();
             if firings == 0 {
                 continue;
             }
@@ -690,50 +686,54 @@ impl HybridBridge {
     }
 
     fn diffuse(&mut self, dt: f64) {
-        let species = self.net.species_count();
-        let volume = self.grid.cell_volume();
-        let hop_probability =
-            1.0 - (-self.grid.diffusivity * dt / (self.grid.dx * self.grid.dx)).exp();
-        let mut transfers = vec![0_i64; (self.grid.cells) * species];
-        for cell in 0..self.grid.cells.saturating_sub(1) {
-            let stochastic_edge = self.is_stochastic(cell) && self.is_stochastic(cell + 1);
-            for s in 0..species {
-                if stochastic_edge {
-                    let forwards = binomial(&mut self.rng, self.counts[cell][s], hop_probability);
-                    let backwards =
-                        binomial(&mut self.rng, self.counts[cell + 1][s], hop_probability);
-                    transfers[cell * species + s] -= forwards as i64;
-                    transfers[(cell + 1) * species + s] += forwards as i64;
-                    transfers[(cell + 1) * species + s] -= backwards as i64;
-                    transfers[cell * species + s] += backwards as i64;
+        let courant = self.grid.diffusivity * dt / self.grid.dx.powi(2);
+        let p = -(-courant).exp_m1();
+        // Finalise each cell only after both of its faces have been sampled.
+        // The next cell still holds its original count, with the first face's
+        // transfers deferred in edge_exchange. Only existing donors may hop.
+        let mut previous_stochastic = false;
+        for left in 0..self.grid.cells - 1 {
+            let right = left + 1;
+            let stochastic = self.is_stochastic(left) && self.is_stochastic(right);
+            for (s, exchange) in self.edge_exchange.iter_mut().enumerate() {
+                let (incoming, outgoing) = *exchange;
+                let available = self.counts[left][s] - outgoing;
+                let neighbour = self.counts[right][s];
+                let (forwards, backwards) = if stochastic {
+                    // Condition on not having hopped to the left. This
+                    // samples mutually exclusive destinations with the same
+                    // marginal probability p on each stochastic face.
+                    let right_p = if previous_stochastic {
+                        p / (1.0 - p)
+                    } else {
+                        p
+                    };
+                    (
+                        binomial(&mut self.rng, available, right_p),
+                        binomial(&mut self.rng, neighbour, p),
+                    )
                 } else {
-                    let c_left = self.counts[cell][s] as f64 / volume;
-                    let c_right = self.counts[cell + 1][s] as f64 / volume;
-                    let flux = self.grid.diffusivity * (c_left - c_right) / self.grid.dx;
-                    let expected = flux * self.grid.area * dt;
-                    let residual = &mut self.edge_residual[cell][s];
-                    *residual += expected;
-                    let mut moved = residual.trunc() as i64;
-                    if moved > 0 {
-                        moved = moved.min(self.counts[cell][s] as i64);
-                    } else if moved < 0 {
-                        moved = moved.max(-(self.counts[cell + 1][s] as i64));
+                    let residual = &mut self.edge_residual[left][s];
+                    *residual += courant * (self.counts[left][s] as f64 - neighbour as f64);
+                    if *residual >= 0.0 {
+                        let moved = (*residual as u64).min(available);
+                        *residual -= moved as f64;
+                        (moved, 0)
+                    } else {
+                        let moved = (-*residual as u64).min(neighbour);
+                        *residual += moved as f64;
+                        (0, moved)
                     }
-                    *residual -= moved as f64;
-                    transfers[cell * species + s] -= moved;
-                    transfers[(cell + 1) * species + s] += moved;
-                }
+                };
+                self.counts[left][s] = available - forwards + incoming + backwards;
+                *exchange = (forwards, backwards);
             }
+            previous_stochastic = stochastic;
         }
-        for cell in 0..self.grid.cells {
-            for s in 0..species {
-                let delta = transfers[cell * species + s];
-                if delta >= 0 {
-                    self.counts[cell][s] += delta as u64;
-                } else {
-                    self.counts[cell][s] -= delta.unsigned_abs().min(self.counts[cell][s]);
-                }
-            }
+        let last = &mut self.counts[self.grid.cells - 1];
+        for (count, exchange) in last.iter_mut().zip(&mut self.edge_exchange) {
+            let (incoming, outgoing) = std::mem::take(exchange);
+            *count = *count - outgoing + incoming;
         }
     }
 
@@ -745,22 +745,18 @@ impl HybridBridge {
     pub fn step(&mut self, dt: f64) -> Result<HybridStep, BridgeError> {
         self.grid.check_dt(dt)?;
         let total_before = self.total_molecules();
-        let regions: Vec<bool> = (0..self.grid.cells)
-            .map(|c| self.is_stochastic(c))
-            .collect();
-        let flips = regions
-            .iter()
-            .zip(&self.previous_regions)
-            .filter(|(now, before)| now != before)
-            .count();
-        if flips > 0 {
-            self.flips += flips;
+        let mut flips = 0;
+        let mut stochastic_cells = 0;
+        for cell in 0..self.grid.cells {
+            let stochastic = self.is_stochastic(cell);
+            flips += usize::from(self.previous_regions[cell] != stochastic);
+            stochastic_cells += usize::from(stochastic);
+            self.previous_regions[cell] = stochastic;
         }
-        self.previous_regions = regions.clone();
-        let stochastic_cells = regions.iter().filter(|s| **s).count();
+        self.flips += flips;
 
-        for (cell, &stochastic) in regions.iter().enumerate() {
-            if stochastic {
+        for cell in 0..self.grid.cells {
+            if self.previous_regions[cell] {
                 self.react_stochastic(cell, dt)?;
             } else {
                 self.react_continuum(cell, dt)?;

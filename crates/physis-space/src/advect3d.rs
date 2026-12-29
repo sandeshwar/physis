@@ -10,7 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::key3d::{Cell3, Key3};
-use crate::schedule3d::{Plan3, Schedule3, max_gradient};
+use crate::schedule3d::{Plan3, Schedule3};
 use crate::space3d::Space3;
 
 /// Face orientation.
@@ -263,17 +263,16 @@ pub fn run3(
 
 /// Plans one master interval and subcycles every bucket, flushing each bucket
 /// at its own boundary. Mirrors [`crate::advect::step_interval`] in 3D.
+///
+/// Activity can only coarsen a step up to the upwind CFL limit. If necessary,
+/// the finest tick is subdivided to preserve the requested interval duration.
 pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Advection3) -> Plan3 {
-    let plan = {
-        let space_ref: &Space3 = space;
-        schedule.plan_interval(space_ref, &mut |key, tile| {
-            max_gradient(space_ref, *key, tile)
-        })
-    };
-    let dt = schedule.config().dt;
     let dx = scheme.dx;
+    let limit = crate::schedule::StepLimit::upwind(schedule.config().dt, dx, &scheme.velocity);
+    let plan = schedule.plan_advection(space, limit, scheme.velocity);
+    let dt = schedule.config().dt / f64::from(limit.subdivisions);
     let levels = usize::from(schedule.bucket_levels());
-    let master = schedule.master_substeps();
+    let master = schedule.master_substeps() * limit.subdivisions;
 
     let mut index: BTreeMap<Cell3, usize> = BTreeMap::new();
     let mut cells: Vec<Cell3> = Vec::new();
@@ -303,6 +302,11 @@ pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Adv
             for key in plan.bucket(bucket) {
                 carried.add_tile_tracked(space, *key, scheme.velocity, &mut changed);
             }
+        }
+        // A tile that wakes joins bucket zero until the next replan. Its
+        // interior fluxes change after each update just like any fine tile.
+        for &key in &woken {
+            carried.add_tile_tracked(space, key, scheme.velocity, &mut changed);
         }
         loop {
             let newly: Vec<Key3> = schedule
@@ -395,7 +399,7 @@ pub fn step_interval3(space: &mut Space3, schedule: &mut Schedule3, scheme: &Adv
             }
             schedule.record_bucket_steps(bucket, keys.len());
         }
-        schedule.record_skipped(plan.asleep.saturating_sub(woken.len()));
+        schedule.record_sleep(plan.asleep, woken.len());
     }
     plan
 }

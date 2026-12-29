@@ -48,8 +48,8 @@ pub struct Setup3D {
 ///
 /// # Errors
 ///
-/// Returns [`RegimeError3D`] if the velocity lies outside the speed band or a
-/// generated field leaves the state regime.
+/// Returns [`RegimeError3D`] if the lattice or training set is invalid, the
+/// velocity lies outside the speed band or a field leaves the state regime.
 pub fn advection_setup_3d(
     n: usize,
     velocity: [f64; 3],
@@ -57,8 +57,13 @@ pub fn advection_setup_3d(
     train_samples: usize,
     held_out_samples: usize,
 ) -> Result<Setup3D, RegimeError3D> {
-    let solver = Solver3D::advection_diffusion(n, 1.0, velocity, ALPHA_3D);
+    if train_samples == 0 {
+        return Err(RegimeError3D::EmptyTrainingSet);
+    }
+    let basis = FourierBasis3D::new(n, n, n, K_BAND_3D).map_err(RegimeError3D::InvalidBasis)?;
     let regime = Regime3D::periodic(n, n, n, K_BAND_3D, MAX_SPEED_3D);
+    regime.check_velocity(velocity)?;
+    let solver = Solver3D::advection_diffusion(n, 1.0, velocity, ALPHA_3D);
     let dataset = Dataset3D::generate(
         &solver,
         &regime,
@@ -67,7 +72,6 @@ pub fn advection_setup_3d(
         held_out_samples,
         SEED_3D,
     )?;
-    let basis = FourierBasis3D::new(n, n, n, K_BAND_3D).expect("valid lattice");
     let mut operator = AdvectionOperator3D::new(basis, regime, velocity)?;
     let training = train_advection_3d(&mut operator, &dataset.train, config);
     Ok(Setup3D {

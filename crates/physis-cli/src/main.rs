@@ -289,12 +289,8 @@ fn run(path: &Path, options: RunOptions) -> u8 {
     // thermal run whose grid is below the device threshold (or whose wall needs
     // a Dirichlet face) stays on the host and says why, without requiring an
     // adapter.
-    #[cfg(feature = "surrogate")]
     let surrogate_resolution = simulate::resolve_surrogate(&config, steps);
-    #[cfg(feature = "surrogate")]
     let surrogate_run = matches!(surrogate_resolution, simulate::SurrogateResolution::Run);
-    #[cfg(not(feature = "surrogate"))]
-    let surrogate_run = false;
     // Preflight only kernels the selected grid will dispatch. An unsupported
     // projection must follow the same auto/explicit policy as device acquisition.
     let acquire = || {
@@ -444,7 +440,6 @@ fn run(path: &Path, options: RunOptions) -> u8 {
             return 2;
         }
     };
-    #[cfg(feature = "surrogate")]
     if outcome.surrogate.is_none()
         && let simulate::SurrogateResolution::Fallback(reason) = &surrogate_resolution
     {

@@ -3,7 +3,7 @@
 //! The 3D schedule mirrors [`crate::schedule::Schedule`] and shares its
 //! bucket rule ([`crate::schedule::bucket_for_activity`]): a brick's local
 //! activity picks the coarsest bucket whose power-of-two step keeps
-//! `activity * step` inside the CFL budget, and quiet bricks sleep until a
+//! `activity * step` inside the activity budget, and quiet bricks sleep until a
 //! boundary flux wakes them. Only the key and brick types differ, plus the
 //! halo that the activity measure walks.
 
@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use crate::key3d::{Cell3, Key3};
 use crate::schedule::{
-    DEFAULT_BUCKETS, MAX_BUCKETS, ScheduleConfig, ScheduleStats, WorkReport, bucket_for_activity,
+    DEFAULT_BUCKETS, MAX_BUCKETS, ScheduleConfig, ScheduleStats, StepLimit, WorkReport,
+    bucket_for_activity,
 };
 use crate::space3d::{Space3, Tile3};
 
@@ -164,6 +165,29 @@ impl Schedule3 {
         space: &Space3,
         activity: &mut dyn FnMut(&Key3, &Tile3) -> f64,
     ) -> Plan3 {
+        self.plan_interval_inner(space, activity, StepLimit::UNRESTRICTED)
+    }
+
+    pub(crate) fn plan_advection(
+        &mut self,
+        space: &Space3,
+        limit: StepLimit,
+        velocity: [f64; 3],
+    ) -> Plan3 {
+        let awake = self.config.sleep_activity;
+        self.plan_interval_inner(
+            space,
+            &mut |_, tile| transport_gradient(space, tile, velocity, awake),
+            limit,
+        )
+    }
+
+    fn plan_interval_inner(
+        &mut self,
+        space: &Space3,
+        activity: &mut dyn FnMut(&Key3, &Tile3) -> f64,
+        limit: StepLimit,
+    ) -> Plan3 {
         let mut plan = Plan3 {
             deeper: vec![Vec::new(); usize::from(self.buckets - 2)],
             ..Plan3::default()
@@ -193,7 +217,7 @@ impl Schedule3 {
                 asleep += 1;
                 continue;
             }
-            match self.bucket_for_activity(activity) {
+            match self.bucket_for_activity(activity).min(limit.max_bucket) {
                 0 => plan.fine.push(key),
                 1 => plan.coarse.push(key),
                 b => plan.deeper[b - 2].push(key),
@@ -209,7 +233,8 @@ impl Schedule3 {
         }
         self.stats.bucket_tiles = tiles;
         let live: u64 = tiles.iter().sum();
-        self.stats.all_finest_tile_steps += live * u64::from(self.master_substeps());
+        self.stats.all_finest_tile_steps +=
+            live * u64::from(self.master_substeps() * limit.subdivisions);
         self.plan = plan.clone();
         plan
     }
@@ -250,26 +275,41 @@ impl Schedule3 {
         }
     }
 
-    pub(crate) fn record_skipped(&mut self, bricks: usize) {
-        self.stats.skipped_tile_steps += bricks as u64;
+    pub(crate) fn record_sleep(&mut self, initial: usize, woken: usize) {
+        // The plan accounted only for tiles awake at the interval start.
+        self.stats.all_finest_tile_steps += woken as u64;
+        self.stats.skipped_tile_steps += (initial - woken) as u64;
     }
 }
 
 /// Default activity measure: the largest value difference between a brick's
 /// cells and their stored six-way neighbours (a discrete max gradient).
 pub fn max_gradient(space: &Space3, _key: Key3, tile: &Tile3) -> f64 {
+    transport_gradient(space, tile, [0.0; 3], 0.)
+}
+
+fn transport_gradient(space: &Space3, tile: &Tile3, velocity: [f64; 3], awake: f64) -> f64 {
     let mut activity = 0.0f64;
     for (cell, value) in tile.cells() {
-        for neighbour in [
+        for (face, neighbour) in [
             Cell3::new(cell.x + 1, cell.y, cell.z),
             Cell3::new(cell.x - 1, cell.y, cell.z),
             Cell3::new(cell.x, cell.y + 1, cell.z),
             Cell3::new(cell.x, cell.y - 1, cell.z),
             Cell3::new(cell.x, cell.y, cell.z + 1),
             Cell3::new(cell.x, cell.y, cell.z - 1),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(other) = space.get(neighbour) {
                 activity = activity.max((other - value).abs());
+            } else if velocity[face / 2] != 0.0 {
+                // The wall face has zero flux even when all interior values
+                // agree. The normal transport still changes the edge cell.
+                // Keep the tile awake without inflating its gradient for
+                // bucket selection. The separate CFL limit bounds the step.
+                activity = activity.max(value.abs().min(awake));
             }
         }
     }

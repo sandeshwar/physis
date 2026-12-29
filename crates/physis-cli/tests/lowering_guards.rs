@@ -266,3 +266,48 @@ fn momentum_equations_must_match_the_projection_solver() {
         }
     }
 }
+
+#[test]
+fn conflicting_arguments_cannot_silently_override_physical_inputs() {
+    rejected(
+        &CONDUCTION.replace("radius: 5<cm>", "radius: 5<cm>, radius: 6<cm>"),
+        "duplicate argument `radius`",
+    );
+    rejected(
+        &CONDUCTION.replace("max_courant: 0.5", "max_courant: 0.1, max_courant: 0.9"),
+        "duplicate argument `max_courant`",
+    );
+    rejected(
+        &TISSUE.replace("Km:", "Km: 1<mol/m³>, Km:"),
+        "duplicate argument `Km`",
+    );
+}
+
+#[test]
+fn relative_solver_tolerances_require_dimensionless_values() {
+    let source = CONDUCTION.replace(
+        "    timestep",
+        "    surrogate FluidThermal via learned_operator(error_bound: 1e-3)\n    timestep",
+    );
+    rejected(
+        &source.replace("error_bound: 1e-3", "error_bound: 5<Pa>"),
+        "`error_bound`",
+    );
+    rejected(
+        &source.replace("error_bound: 1e-3", "error_bound: 1, error_bound: 0.1"),
+        "duplicate argument `error_bound`",
+    );
+    rejected(
+        &source.replace("max_courant: 0.5", "max_courant: 0.5<s>"),
+        "`max_courant`",
+    );
+    let output = invoke(
+        "run",
+        &source.replace("error_bound: 1e-3", "error_bound: 1<mm/m>"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

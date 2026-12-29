@@ -175,8 +175,9 @@ pub fn advection_setup(
     velocity: [f64; 2],
     config: &AdvectionTrainConfig,
 ) -> Result<AdvectionSetup, RegimeError> {
-    let solver = Solver::advection_diffusion(LATTICE, LATTICE, 1.0, velocity, ALPHA);
     let regime = Regime::advection(LATTICE, LATTICE, K_BAND, MAX_SPEED);
+    regime.check_velocity(velocity)?;
+    let solver = Solver::advection_diffusion(LATTICE, LATTICE, 1.0, velocity, ALPHA);
     let dataset = Dataset::generate(
         &solver,
         &regime,

@@ -154,9 +154,8 @@ agree to `1.5e-8` relative. That pair is not a fresh-build stage.
 - `xtask bench --check` reports every CPU metric inside its band.
 
 In this debug build `xtask` deliberately skips `gpu_f32_throughput` and
-`tau_leap_speedup` because they need an optimised build; the other ten metrics
-are checked. CI runs the same check from a release build, where the throughput
-metrics are measured too.
+`tau_leap_speedup` because they need an optimised build. Run
+`cargo run --release -p xtask -- bench --check` to measure throughput too.
 
 ## Requirements
 
@@ -174,8 +173,10 @@ metrics are measured too.
 
 ### A GPU (Metal on macOS)
 
-The thermal GPU path needs a Metal-capable adapter. On this machine it is the
-Apple M4 Max, so all GPU tests and the documented `--backend gpu` command run.
+The thermal GPU path needs a compatible wgpu adapter. The reference run
+used Metal on an Apple M4 Max. The script probes the selected backend and
+compares it with both GPU run reports, so a working GL, Vulkan or DX12
+backend can pass the same checks.
 Without an adapter:
 
 - The GPU tests in `physis-gpu` and the CLI GPU acceptance test print

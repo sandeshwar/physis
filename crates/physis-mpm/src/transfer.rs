@@ -68,6 +68,14 @@ pub struct Stencil {
 /// one, so the weights still sum to one and mass is conserved even when a
 /// particle drifts into the outer half-cell.
 pub fn stencil(grid: &NodeGrid, position: [f64; 3]) -> Stencil {
+    centred_stencil(grid, position).0
+}
+
+// APIC must measure the affine part about the weighted node centroid in
+// both directions. Clamping merges neighbours, shifting that centroid away
+// from the particle, but preserves separability and diagonal covariance.
+fn centred_stencil(grid: &NodeGrid, position: [f64; 3]) -> (Stencil, [[f64; 3]; 3]) {
+    let mut offsets = [[0.; 3]; 3];
     let geometry = grid.geometry();
     let origin = geometry.origin();
     let steps = [geometry.dx(), geometry.dy(), geometry.dz()];
@@ -82,6 +90,13 @@ pub fn stencil(grid: &NodeGrid, position: [f64; 3]) -> Stencil {
             cells[direction],
             position[direction],
         );
+        // Work in cells relative to the middle node. Subtracting absolute
+        // world coordinates loses the fractional centroid on a distant grid.
+        let [lo, mid, hi] = indices;
+        let low = -((mid - lo) as f64);
+        let high = (hi - mid) as f64;
+        let mean = low * w[0] + high * w[2];
+        offsets[direction] = [low, 0., high].map(|x| (x - mean) * steps[direction]);
         axis[direction] = indices;
         weights[direction] = w;
         slopes[direction] = d;
@@ -105,7 +120,16 @@ pub fn stencil(grid: &NodeGrid, position: [f64; 3]) -> Stencil {
             }
         }
     }
-    out
+    (out, offsets)
+}
+
+// Invert the (a * 3 + b) * 3 + c ordering used to pack the stencil.
+fn slot_offset(offsets: &[[f64; 3]; 3], slot: usize) -> [f64; 3] {
+    [
+        offsets[0][slot / 9],
+        offsets[1][slot / 3 % 3],
+        offsets[2][slot % 3],
+    ]
 }
 
 impl Stencil {
@@ -201,13 +225,10 @@ pub fn scatter(
     scheme: TransferScheme,
 ) -> Option<ScatterAudit> {
     grid.clear();
-    let mut node_mass = vec![0.0_f64; grid.node_count()];
-    let mut node_compensation = vec![0.0_f64; grid.node_count()];
     let mut particle_mass = ExactSum::new();
     let mut transferred_mass = ExactSum::new();
     let mut particle_momentum = [crate::sum::Kahan::new(); 3];
     let mut shares = [0.0_f64; STENCIL];
-    let mut split = ExactSum::new();
     let mut residual = ExactSum::new();
 
     for particle in particles {
@@ -215,27 +236,19 @@ pub fn scatter(
         for (axis, total) in particle_momentum.iter_mut().enumerate() {
             total.add(particle.mass * particle.velocity[axis]);
         }
-        let stencil = stencil(grid, particle.position);
-        split.reset();
+        let (stencil, offsets) = centred_stencil(grid, particle.position);
+        residual.reset();
         for (share, weight) in shares.iter_mut().zip(stencil.weights.iter()) {
             *share = particle.mass * weight;
-            split.add(*share);
+            residual.add(-*share);
         }
         // The exact rounding residual of the split goes back to the particle's
         // heaviest node, so `Σ_nodes mass == Σ_particles mass` bit for bit.
-        residual.reset();
-        for share in &shares {
-            residual.add(-*share);
-        }
         residual.add(particle.mass);
         let heaviest_node = stencil.nodes[stencil.heaviest()];
         for part in residual.parts() {
             transferred_mass.add(*part);
-            add_compensated(
-                &mut node_mass[heaviest_node],
-                &mut node_compensation[heaviest_node],
-                *part,
-            );
+            grid.add_mass(heaviest_node, *part);
         }
 
         let stress = material.kirchhoff_stress(&particle.deformation)?;
@@ -243,16 +256,11 @@ pub fn scatter(
             let node = stencil.nodes[slot];
             let share = *share;
             transferred_mass.add(share);
-            add_compensated(&mut node_mass[node], &mut node_compensation[node], share);
+            grid.add_mass(node, share);
 
             let mut velocity = particle.velocity;
             if scheme.uses_affine() {
-                let offset = [
-                    grid.position(node)[0] - particle.position[0],
-                    grid.position(node)[1] - particle.position[1],
-                    grid.position(node)[2] - particle.position[2],
-                ];
-                let affine = particle.affine.mul_vec(offset);
+                let affine = particle.affine.mul_vec(slot_offset(&offsets, slot));
                 for (component, increment) in velocity.iter_mut().zip(affine) {
                     *component += increment;
                 }
@@ -270,16 +278,8 @@ pub fn scatter(
         }
     }
 
-    for (node, (mass, compensation)) in node_mass.iter().zip(node_compensation.iter()).enumerate() {
-        grid.set_mass(node, mass + compensation);
-    }
     let mut node_total = crate::sum::Kahan::new();
-    node_total.extend(
-        node_mass
-            .iter()
-            .zip(node_compensation.iter())
-            .map(|(a, b)| a + b),
-    );
+    node_total.extend(grid.finish_mass().iter().copied());
     Some(ScatterAudit {
         particle_mass: particle_mass.value(),
         transferred_mass: transferred_mass.value(),
@@ -292,16 +292,6 @@ pub fn scatter(
     })
 }
 
-fn add_compensated(total: &mut f64, compensation: &mut f64, value: f64) {
-    let sum = *total + value;
-    *compensation += if total.abs() >= value.abs() {
-        (*total - sum) + value
-    } else {
-        (value - sum) + *total
-    };
-    *total = sum;
-}
-
 /// Grid-to-particle gather, followed by advection of position and `F`.
 ///
 /// For a particle at `x_p` the stencil nodes are `x_i`, so
@@ -309,7 +299,8 @@ fn add_compensated(total: &mut f64, compensation: &mut f64, value: f64) {
 /// ```text
 /// v_p    = Σ w_ip v_i
 /// ∇v_p   = Σ v_i ⊗ ∇w_ip
-/// C_p    = Σ w_ip v_i (x_i - x_p)ᵀ · diag(Σ w_ip (x_i - x_p)²)⁻¹     (APIC)
+/// r_i    = x_i - Σ w_jp x_j
+/// C_p    = Σ w_ip v_i r_iᵀ · diag(Σ w_ip r_i²)⁻¹     (APIC)
 /// x_p   += dt v_p
 /// F_p   += dt ∇v_p F_p
 /// ```
@@ -327,7 +318,7 @@ pub fn gather(
     scheme: TransferScheme,
 ) -> Option<()> {
     for particle in particles.iter_mut() {
-        let stencil = stencil(grid, particle.position);
+        let (stencil, offsets) = centred_stencil(grid, particle.position);
         let mut velocity = [0.0; 3];
         let mut gradient = Mat3::ZERO;
         let mut affine_numerator = Mat3::ZERO;
@@ -340,11 +331,10 @@ pub fn gather(
             }
             let kernel_gradient = stencil.gradients[slot];
             gradient = gradient + Mat3::outer(node_velocity, kernel_gradient);
-            let offset = [
-                grid.position(stencil.nodes[slot])[0] - particle.position[0],
-                grid.position(stencil.nodes[slot])[1] - particle.position[1],
-                grid.position(stencil.nodes[slot])[2] - particle.position[2],
-            ];
+            if !scheme.uses_affine() {
+                continue;
+            }
+            let offset = slot_offset(&offsets, slot);
             affine_numerator = affine_numerator + Mat3::outer(node_velocity, offset).scale(weight);
             for (value, distance) in moment.iter_mut().zip(offset) {
                 *value += weight * distance * distance;
@@ -352,7 +342,7 @@ pub fn gather(
         }
         particle.velocity = velocity;
         if scheme.uses_affine() {
-            // The moment matrix is diagonal by the symmetry of the kernel, so
+            // The moment matrix is diagonal by separability of the kernel, so
             // the least-squares fit normalises column by column.
             let mut affine = Mat3::ZERO;
             for (row, numerator_row) in affine_numerator.rows.iter().enumerate() {
@@ -391,6 +381,103 @@ mod tests {
 
     fn grid() -> NodeGrid {
         NodeGrid::new(Grid3D::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 8, 8, 8).unwrap())
+    }
+
+    #[test]
+    fn clamped_apic_transfers_preserve_translation_and_affine_momentum() {
+        use crate::{Mpm, MpmConfig};
+        let material = NeoHookean::from_youngs(2e5, 0.3, 1000.).unwrap();
+        for x in [0.0, 0.01, 0.25, 0.99, 1.0] {
+            let mut nodes = grid();
+            let mut particle = Particle::at_rest([x, 0.5, 1.0 - x], 1., 0.001);
+            particle.velocity = [0., 1., 0.];
+            let mut body = Mpm::new(
+                nodes.geometry().clone(),
+                material,
+                vec![particle],
+                MpmConfig::new(0.0001),
+            );
+            for _ in 0..3 {
+                let audit = body.step().unwrap();
+                assert!(audit.transfer_momentum_drift < 1e-13, "{audit:?}");
+                assert!((body.particles()[0].velocity[1] - 1.).abs() < 1e-13);
+                assert!(
+                    body.particles()[0].affine.rows[1]
+                        .iter()
+                        .all(|v| v.abs() < 1e-12)
+                );
+            }
+            particle.affine.rows[1] = [3., 0., -2.];
+            let audit = scatter(&[particle], &mut nodes, &material, TransferScheme::Apic).unwrap();
+            let momentum: f64 = (0..nodes.node_count()).map(|i| nodes.momentum(i)[1]).sum();
+            assert!((momentum - audit.particle_momentum[1]).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn apic_is_centred_at_translated_faces_and_corners() {
+        let origin = 1.0e9;
+        let geometry = Grid3D::new(
+            origin,
+            -origin,
+            origin,
+            origin + 1.,
+            -origin + 1.,
+            origin + 1.,
+            8,
+            8,
+            8,
+        )
+        .unwrap();
+        let mut nodes = NodeGrid::new(geometry);
+        let material = NeoHookean::from_youngs(2e5, 0.3, 1000.).unwrap();
+        let translation = [0.75, 1., -0.25];
+        for position in [
+            [0.01, 0.5, 0.5],
+            [0.5, 0.01, 0.5],
+            [0.5, 0.99, 0.5],
+            [0.5, 0.5, 0.99],
+            [0., 0., 0.],
+            [1., 1., 1.],
+            [0.01, 0.99, 0.02],
+        ] {
+            let world = std::array::from_fn(|d| nodes.geometry().origin()[d] + position[d]);
+            let mut particle = Particle::at_rest(world, 0.7, 0.0007);
+            for node in 0..nodes.node_count() {
+                *nodes.velocity_mut(node) = translation;
+            }
+            gather(
+                std::slice::from_mut(&mut particle),
+                &nodes,
+                0.,
+                TransferScheme::Apic,
+            )
+            .unwrap();
+            for (axis, expected) in translation.iter().enumerate() {
+                assert!((particle.velocity[axis] - expected).abs() < 1e-14);
+                assert!(
+                    particle.affine.rows[axis].iter().all(|v| v.abs() < 1e-12),
+                    "at {position:?}: {:?}",
+                    particle.affine
+                );
+            }
+
+            particle.affine.rows = [[1., 2., 3.], [4., 0., -1.], [-1., 0.5, -2.]];
+            let audit = scatter(&[particle], &mut nodes, &material, TransferScheme::Apic).unwrap();
+            assert_eq!(
+                audit.particle_mass.to_bits(),
+                audit.transferred_mass.to_bits()
+            );
+            for axis in 0..3 {
+                let momentum: f64 = (0..nodes.node_count())
+                    .map(|node| nodes.momentum(node)[axis])
+                    .sum();
+                assert!(
+                    (momentum - audit.particle_momentum[axis]).abs() < 1e-14,
+                    "at {position:?}, axis {axis}"
+                );
+            }
+        }
     }
 
     #[test]

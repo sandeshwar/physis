@@ -58,6 +58,8 @@ pub(crate) struct World {
     pub(crate) populations: BTreeSet<String>,
     /// Declared laws.
     pub(crate) laws: BTreeSet<String>,
+    /// Named stress tensors that can supply boundary tractions.
+    pub(crate) stresses: BTreeSet<String>,
     /// Declared reactions.
     pub(crate) reactions: BTreeSet<String>,
     /// Builtin and declared species.
@@ -78,6 +80,7 @@ impl World {
             bodies: BTreeSet::new(),
             populations: BTreeSet::new(),
             laws: BTreeSet::new(),
+            stresses: BTreeSet::new(),
             reactions: BTreeSet::new(),
             species: builtin_species(),
             fields: BTreeMap::new(),
@@ -108,6 +111,9 @@ impl World {
                 }
                 Item::Law(law) => {
                     world.laws.insert(law.name.clone());
+                    if let Some(name) = super::momentum_stress_binding(law) {
+                        world.stresses.insert(name.to_owned());
+                    }
                 }
                 Item::Reaction(reaction) => {
                     world.reactions.insert(reaction.name.clone());

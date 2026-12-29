@@ -14,6 +14,35 @@ crates**, and **Stages 4–5 (hardware backend for the whole stack and the
 scale/renormalisation runtime) have not been attempted** beyond the slices
 listed below.
 
+## Unreleased
+
+- Moving rigid bodies conserve phase heat as the grid mask changes. Reports
+  include remapping residuals and the cell-volume weights used to integrate
+  exported fields. CPU and GPU paths share the displacement limit.
+- Adaptive heat solves retain per-cell material properties. The energy ledger
+  accounts for heat crossing the outer boundary.
+- Particle transfers preserve translation at grid walls. Sparse advection
+  observes the upwind stability limit and refreshes newly active tiles.
+- Explicit reactant inventories limit reactions. Omitted co-reactants use
+  a reported reservoir. Stochastic reactions and diffusion reserve available
+  molecules before changing counts.
+- The compiler checks spatial derivatives, initializers, interface conditions
+  and reaction declarations. Formatting preserves unary equation boundaries.
+- Host bindings and the CLI enable the same learned operator by default.
+  Unsupported spectral sizes return an error. Grid reports preserve unequal
+  axis spacing and upscaling supports single-cell axes.
+- Fine adaptive steps now sample the same coarse state throughout each time
+  window. This prevents artificial hot and cold cells at refinement boundaries.
+- Wall contact balances volume and momentum. The solver accounts for cold
+  bodies when limiting buoyancy steps and follows torque-induced rotation.
+- Sparse reaction grids retain fractional transfers as they grow. Concurrent
+  reaction channels share one inventory and wall settings can be replaced.
+- Cyclic properties and ambiguous bindings produce diagnostics. Signed
+  quantities preserve their units. Surrogate validation rejects incompatible
+  grids, spectral bands and training inputs.
+- See the [review and verification results](docs/code-review.md) for regression
+  tests, measurements and build-tool changes.
+
 ## 0.2.0 — 2026-12-24
 
 The first tagged release, covering the 215 commits landed since the Stage 1

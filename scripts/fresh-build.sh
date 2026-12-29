@@ -9,7 +9,7 @@
 # stale artifact, a generated file, a previous build) fails here.
 #
 # Optional dependencies (cc for the C embedding example, python3 for the
-# bindings, a Metal-capable GPU for the GPU commands) are reported and skipped
+# bindings, a compute adapter for the GPU commands) are reported and skipped
 # when absent; everything else must pass.
 #
 # Usage: scripts/fresh-build.sh
@@ -329,32 +329,41 @@ require_line "capillary run" \
 
 # --- GPU (skipped when no adapter exists) ----------------------------------
 
-try_stage "quickstart: hot-sphere --backend gpu" \
-    "$BIN" run examples/hot_sphere_2d.phys --backend gpu --steps 1
-if [ "$STAGE_STATUS" -eq 3 ]; then
-    require_line "hot-sphere --backend gpu" "no usable GPU adapter"
-    skip "hot-sphere --backend gpu" "no Metal adapter (exit 3)"
-elif [ "$STAGE_STATUS" -ne 0 ]; then
-    fail_stage "hot-sphere --backend gpu" 0 "$STAGE_STATUS" \
-        "$BIN run examples/hot_sphere_2d.phys --backend gpu --steps 1"
+# Probe through the library independently of the two CLI reports. The
+# published Metal snapshots are checked separately by docs_snippets.rs.
+try_stage "GPU adapter selection" \
+    cargo run --quiet --locked -p physis-gpu --example adapter
+adapter_status=$STAGE_STATUS
+if [ "$adapter_status" -eq 3 ]; then
+    require_line "GPU adapter selection" "no usable GPU adapter"
+elif [ "$adapter_status" -ne 0 ]; then
+    fail_stage "GPU adapter selection" 0 "$adapter_status" "cargo run -p physis-gpu --example adapter"
 else
-    require_line "hot-sphere --backend gpu" "backend: gpu (metal)"
-    require_line "hot-sphere --backend gpu" \
-        "the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins"
+    gpu_backend=$(grep -E '^backend: gpu \([[:alnum:]_]+\)$' "$STAGE_LOG") ||
+        assert_fail "adapter probe did not identify a GPU backend"
 fi
 
-try_stage "quickstart: 3D hot-sphere --backend gpu" \
-    "$BIN" run examples/hot_sphere_3d.phys --backend gpu --steps 1
-if [ "$STAGE_STATUS" -eq 3 ]; then
-    require_line "3D hot-sphere --backend gpu" "no usable GPU adapter"
-    skip "3D hot-sphere --backend gpu" "no Metal adapter (exit 3)"
-elif [ "$STAGE_STATUS" -ne 0 ]; then
-    fail_stage "3D hot-sphere --backend gpu" 0 "$STAGE_STATUS" \
-        "$BIN run examples/hot_sphere_3d.phys --backend gpu --steps 1"
-else
-    require_line "3D hot-sphere --backend gpu" "backend: gpu (metal)"
-    require_line "3D hot-sphere --backend gpu" "the 3D thermal step runs on the device"
-fi
+check_gpu_run() {
+    local name="$1" example="$2" note="$3"
+    try_stage "quickstart: $name" "$BIN" run "$example" --backend gpu --steps 1
+    if [ "$STAGE_STATUS" -ne "$adapter_status" ]; then
+        fail_stage "$name" "$adapter_status" "$STAGE_STATUS" \
+            "$BIN run $example --backend gpu --steps 1"
+    fi
+    if [ "$STAGE_STATUS" -eq 3 ]; then
+        require_line "$name" "no usable GPU adapter"
+        skip "$name" "no usable GPU adapter (exit 3)"
+    else
+        grep -Fxq -- "$gpu_backend" "$STAGE_LOG" ||
+            assert_fail "$name: expected $gpu_backend from adapter selection"
+        require_line "$name" "$note"
+    fi
+}
+
+check_gpu_run "hot-sphere --backend gpu" examples/hot_sphere_2d.phys \
+    "the coupled run keeps the pressure projection on the host because 6400 cells is below the 65536 cell threshold where the device solve wins"
+check_gpu_run "3D hot-sphere --backend gpu" examples/hot_sphere_3d.phys \
+    "the 3D thermal step runs on the device"
 
 # --- optional host paths ---------------------------------------------------
 

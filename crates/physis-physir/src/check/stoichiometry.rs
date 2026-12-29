@@ -10,10 +10,14 @@ use crate::check::{CheckDiagnostic, DiagnosticKind};
 /// Checks one reaction's atom, mass and charge balance.
 pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
-    let Some(reactants) = side(world, reaction, &reaction.reactants, &mut diagnostics) else {
-        return diagnostics;
-    };
-    let Some(products) = side(world, reaction, &reaction.products, &mut diagnostics) else {
+    if let Some(over) = &reaction.over {
+        super::balance::check_domain_set(world, &reaction.name, over, &mut diagnostics);
+    }
+    // Missing formula data prevents balancing but never hides an invalid
+    // coefficient or an unknown species on the opposite side.
+    let reactants = side(world, reaction, &reaction.reactants, &mut diagnostics);
+    let products = side(world, reaction, &reaction.products, &mut diagnostics);
+    let (Some(reactants), Some(products)) = (reactants, products) else {
         return diagnostics;
     };
 

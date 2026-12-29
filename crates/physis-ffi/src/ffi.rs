@@ -360,16 +360,16 @@ fn write_json(json: &str, json_out: *mut c_char, json_len: *mut usize) -> c_int 
 }
 
 #[cfg(test)]
+#[path = "../../../scripts/cargo_artifact.rs"]
+mod cargo_artifact;
+
+#[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use super::render_report_within;
-
-    /// The only field that legitimately differs between two runs of the same
-    /// physics: wall-clock time.
-    const VOLATILE: &[&str] = &["elapsed_seconds"];
 
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -379,42 +379,9 @@ mod tests {
             .to_path_buf()
     }
 
-    fn target_dir() -> PathBuf {
-        std::env::current_exe()
-            .expect("test binary path")
-            .parent()
-            .and_then(Path::parent)
-            .expect("test binary lives under target/<profile>/deps")
-            .to_path_buf()
-    }
-
-    /// Builds `physis` on demand so the CLI side of the comparison is always
-    /// the binary compiled from the sources in this checkout, never a
-    /// previously installed one.
     fn cli_binary() -> PathBuf {
-        let name = if cfg!(windows) {
-            "physis.exe"
-        } else {
-            "physis"
-        };
-        let target = target_dir();
-        let binary = target.join(name);
-        if !binary.is_file() {
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let mut build = Command::new(cargo);
-            build
-                .args(["build", "-p", "physis-cli", "--target-dir"])
-                .arg(target.parent().expect("target profile directory"))
-                .current_dir(repo_root());
-            if target.file_name().is_some_and(|name| name == "release") {
-                build.arg("--release");
-            }
-            let status = build
-                .status()
-                .expect("run cargo to build the physis binary");
-            assert!(status.success(), "cargo build -p physis-cli failed");
-        }
-        binary
+        super::cargo_artifact::build(&repo_root(), None, Some(cfg!(feature = "surrogate")))
+            .expect("build the matching CLI from the current checkout")
     }
 
     fn cli_report(path: &Path, steps: u32) -> String {
@@ -432,72 +399,62 @@ mod tests {
         String::from_utf8(output.stdout).expect("the report is UTF-8")
     }
 
-    /// Splits one report object into its top-level `"key": value` fields.
-    ///
-    /// `simulate::to_json` writes one field per line, so a line-wise split is
-    /// enough for a field-by-field comparison and needs no JSON dependency.
-    fn fields(json: &str) -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
-        for line in json.lines() {
-            let Some(rest) = line.trim().strip_prefix('"') else {
-                continue;
-            };
-            let Some((key, value)) = rest.split_once("\": ") else {
-                continue;
-            };
-            let value = value.strip_suffix(',').unwrap_or(value).trim();
-            map.insert(key.to_string(), value.to_string());
+    fn assert_equivalent_reports(path: &Path, steps: u32) -> Value {
+        let physics = |report: String| {
+            let mut value: Value = serde_json::from_str(&report).unwrap();
+            assert!(
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("elapsed_seconds")
+                    .is_some()
+            );
+            value
+        };
+        let host = physics(render_report_within(path, Some(steps)).unwrap());
+        let cli = physics(cli_report(path, steps));
+        assert_eq!(host, cli, "host and CLI reports disagree");
+        host
+    }
+
+    #[test]
+    fn host_reports_the_selected_surrogate_or_an_explicit_fallback() {
+        // The fixture lasts 1.5 trained steps. A cap of one fits the
+        // learned operator, while the full duration needs a partial step.
+        let path = repo_root().join("crates/physis-ffi/tests/fixtures/surrogate.phys");
+        let host = assert_equivalent_reports(&path, 1);
+        #[cfg(feature = "surrogate")]
+        {
+            assert_eq!(host["solver"], "surrogate (learned_operator)");
+            assert!(host["surrogate_audit"].is_object());
+            let full = assert_equivalent_reports(&path, 2);
+            assert_eq!(full["solver"], "fvm (reference finite-volume)");
+            assert!(
+                full["surrogate_fallback"]
+                    .as_str()
+                    .unwrap()
+                    .contains("partial")
+            );
         }
-        map
+        #[cfg(not(feature = "surrogate"))]
+        assert!(
+            host["surrogate_fallback"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
     }
 
     #[test]
     fn host_report_matches_the_cli_field_by_field() {
         let path = repo_root().join("examples/hot_sphere_2d.phys");
-        let host = render_report_within(&path, Some(1)).expect("the host path runs the example");
-        let cli = cli_report(&path, 1);
+        let host = assert_equivalent_reports(&path, 1);
 
-        let mut host = fields(&host);
-        let mut cli = fields(&cli);
-        for volatile in VOLATILE {
-            host.remove(*volatile);
-            cli.remove(*volatile);
-        }
-
-        assert_eq!(
-            host.keys().collect::<Vec<_>>(),
-            cli.keys().collect::<Vec<_>>(),
-            "the host report and `physis run` disagree on which fields exist"
-        );
-        for (key, value) in &cli {
-            assert_eq!(
-                host.get(key),
-                Some(value),
-                "field `{key}` differs: host {:?}, cli {value}",
-                host.get(key)
-            );
-        }
-
-        // The equivalence above would also hold if both sides regressed to the
-        // thermal-only lowering, so pin the coupled shape explicitly.
-        assert_eq!(
-            host.get("backend").map(String::as_str),
-            Some("\"cpu\""),
-            "the host path is CPU-only and must say so"
-        );
-        assert_eq!(
-            host.get("grid").map(String::as_str),
-            Some("{\"nx\": 80, \"ny\": 80, \"dx\": 0.025}"),
-            "the coupled flow grid resolves the body with 4 cells across"
-        );
-        assert!(
-            host.contains_key("plume_cells"),
-            "the coupled flow figures (plume, pressure, divergence) must be present"
-        );
-        assert_eq!(
-            host.get("operator_split").map(String::as_str),
-            Some(format!("\"{}\"", crate::simulate::FLOW_SPLIT).as_str()),
-            "the coupled operator split must be reported"
-        );
+        // Also pin the coupled shape so both callers cannot silently
+        // regress to the thermal-only solver together.
+        assert_eq!(host["backend"], "cpu");
+        assert_eq!(host["grid"], json!({"nx": 80, "ny": 80, "dx": 0.025}));
+        assert!(host.get("plume_cells").is_some());
+        assert_eq!(host["operator_split"], crate::simulate::FLOW_SPLIT);
     }
 }

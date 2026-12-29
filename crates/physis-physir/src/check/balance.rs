@@ -3,7 +3,9 @@
 use physis_core::{Base, Dimension, parse_unit};
 use physis_syntax::ast::{Body, Domain, DomainSet, Expr, Field, Law, Member, Stmt, TypeRef};
 
-use crate::calculus::{Equation, Term, check_equation, check_forms, check_frames, divergence_form};
+use crate::calculus::{
+    Equation, Term, TermKind, check_equation, check_forms, check_frames, divergence_form,
+};
 use crate::check::conservation::check_conservation;
 use crate::check::geometry::{
     BoxError, DimensionConflict, body_property, body_shape, box_attribute, coordinate_unit,
@@ -416,6 +418,50 @@ pub(crate) fn check_field(world: &World, declaration: &str, field: &Field) -> Ve
             ),
         ));
     }
+    if let (Some(init), Some(form)) = (&field.init, known_form) {
+        match world
+            .scope
+            .translate_initializer(init, field.ty.unit.as_ref())
+        {
+            Err(found) => diagnostics.push(classify_translation(declaration, found)),
+            Ok(term) => {
+                let declared = match &field.ty.unit {
+                    Some(unit) => parse_unit(&unit.text).ok().map(|u| *u.dimension()),
+                    None => Some(Dimension::dimensionless()),
+                };
+                if let Some(left) = declared
+                    && left != term.dimension()
+                {
+                    diagnostics.push(error(
+                        declaration,
+                        DiagnosticKind::DimensionMismatch {
+                            left,
+                            right: term.dimension(),
+                        },
+                        format!(
+                            "field `{}` has dimension `{left}` but its initializer has `{}`",
+                            field.name,
+                            term.dimension()
+                        ),
+                    ));
+                }
+                if form != term.form() {
+                    let detail = format!(
+                        "field `{}` is a {form} but its initializer is a {}",
+                        field.name,
+                        term.form()
+                    );
+                    diagnostics.push(error(
+                        declaration,
+                        DiagnosticKind::TopologicalForm {
+                            detail: detail.clone(),
+                        },
+                        detail,
+                    ));
+                }
+            }
+        }
+    }
     if let Some(over) = &field.over
         && !world.is_spatial_entity(over)
         && over != "self"
@@ -595,7 +641,7 @@ fn check_removed_fields(
     }
 }
 
-fn check_annotation(
+pub(crate) fn check_annotation(
     declaration: &str,
     name: &str,
     ty: &TypeRef,
@@ -780,9 +826,7 @@ pub(crate) fn divergences(equations: &[Equation]) -> Vec<crate::calculus::Diverg
 /// Re-exported for the conservation check: whether any subterm is a time
 /// derivative.
 pub(crate) fn has_time_derivative(term: &Term) -> bool {
-    matches!(
-        term.kind(),
-        crate::calculus::TermKind::Partial { .. }
-            | crate::calculus::TermKind::MaterialDerivative(_)
-    ) || term.kind().children().into_iter().any(has_time_derivative)
+    matches!(term.kind(), TermKind::MaterialDerivative(_))
+        || matches!(term.kind(), TermKind::Partial { var, .. } if var == "t")
+        || term.kind().children().into_iter().any(has_time_derivative)
 }

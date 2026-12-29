@@ -3,6 +3,9 @@
 
 #![allow(unsafe_code)]
 
+#[path = "../../../scripts/cargo_artifact.rs"]
+mod cargo_artifact;
+
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 use std::fs::{self, File};
@@ -78,14 +81,6 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn target_dir() -> PathBuf {
-    let exe = std::env::current_exe().expect("test binary path");
-    exe.parent()
-        .and_then(Path::parent)
-        .expect("test binary lives under target/<profile>/deps")
-        .to_path_buf()
-}
-
 /// `cargo test` only links the `rlib`; the static and shared libraries that the
 /// C and Python callers load are not artifacts of a test run. They are rebuilt
 /// on every call rather than only when a file is missing: a library left over
@@ -99,10 +94,7 @@ fn target_dir() -> PathBuf {
 /// the artifact exists. A rebuild replaces the library, so without the lock a
 /// test in another process can hold a path that is briefly absent mid-replace.
 fn ensure_ffi_library(library_name: &str) -> PathBuf {
-    let target = target_dir();
-    let _lock = BuildLock::acquire(&target);
-    build_ffi_libraries(&target);
-    wait_for_file(&target.join(library_name))
+    build_fixture(Some(library_name))
 }
 
 /// A lock file in the system temp directory, keyed by the canonical target
@@ -159,7 +151,7 @@ fn wait_for_file(path: &Path) -> PathBuf {
     while !path.is_file() {
         assert!(
             Instant::now() < deadline,
-            "library not built at {}; run `cargo build -p physis-ffi`",
+            "Cargo artifact missing at {}",
             path.display()
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -167,65 +159,19 @@ fn wait_for_file(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn build_ffi_libraries(target: &Path) {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let mut build = Command::new(cargo);
-    build
-        .arg("build")
-        .arg("-p")
-        .arg("physis-ffi")
-        .arg("--target-dir")
-        .arg(target.parent().expect("target profile directory"))
-        .current_dir(repo_root());
-    if is_release_profile(target) {
-        build.arg("--release");
-    }
-    let status = build
-        .status()
-        .expect("run cargo to build the FFI libraries");
-    assert!(status.success(), "cargo build -p physis-ffi failed");
-}
-
-/// Whether `target` is the `release` profile directory.
-fn is_release_profile(target: &Path) -> bool {
-    target.file_name().is_some_and(|name| name == "release")
-}
-
-/// Builds `physis` on demand so the CLI side of a comparison is the binary
-/// compiled from this checkout, not one installed elsewhere.
-fn ensure_cli_binary() -> PathBuf {
-    let target = target_dir();
-    let name = if cfg!(windows) {
-        "physis.exe"
-    } else {
-        "physis"
-    };
-    let binary = target.join(name);
-    if binary.is_file() {
-        return binary;
-    }
+/// Ask Cargo to check freshness for every fixture, including the CLI used
+/// for comparison. A binary in the right directory can still be out of date.
+fn build_fixture(library: Option<&str>) -> PathBuf {
+    let target = cargo_artifact::profile_dir().expect("test profile");
     let _lock = BuildLock::acquire(&target);
-    if !binary.is_file() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let mut build = Command::new(cargo);
-        build
-            .args(["build", "-p", "physis-cli", "--target-dir"])
-            .arg(target.parent().expect("target profile directory"))
-            .current_dir(repo_root());
-        if is_release_profile(&target) {
-            build.arg("--release");
-        }
-        let status = build
-            .status()
-            .expect("run cargo to build the physis binary");
-        assert!(status.success(), "cargo build -p physis-cli failed");
-    }
-    wait_for_file(&binary)
+    let built = cargo_artifact::build(&repo_root(), library, Some(cfg!(feature = "surrogate")))
+        .expect("build fixture from the current checkout");
+    wait_for_file(&built)
 }
 
 /// Runs `physis run --json --backend cpu` on `path` and returns its report.
 fn cli_report(path: &Path) -> String {
-    let output = Command::new(ensure_cli_binary())
+    let output = Command::new(build_fixture(None))
         .arg("run")
         .arg(path)
         .args(["--json", "--backend", "cpu"])

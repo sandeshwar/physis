@@ -134,6 +134,7 @@ impl Solution3 {
 
     /// Gradient at cell `(i, j, k)`: centred inside the domain and one-sided
     /// at the edges. Exact for a linear field.
+    /// A singleton axis has no resolved variation and contributes zero.
     pub fn gradient(&self, i: usize, j: usize, k: usize) -> [f64; 3] {
         let at = |ii: usize, jj: usize, kk: usize| self.values[(kk * self.ny + jj) * self.nx + ii];
         let axis = |along: usize| {
@@ -142,6 +143,9 @@ impl Solution3 {
                 1 => (j, self.ny - 1),
                 _ => (k, self.nz - 1),
             };
+            if last == 0 {
+                return 0.0;
+            }
             if coord == 0 {
                 let next = match along {
                     0 => at(i + 1, j, k),
@@ -440,4 +444,16 @@ pub fn relative_l2_3d(coarse: &Solution3, fine: &Solution3, ratio: usize) -> f64
         }
     }
     (num / den).sqrt()
+}
+
+#[test]
+fn gradient_is_zero_only_along_singleton_axes() {
+    let field = Solution3 {
+        nx: 1,
+        ny: 2,
+        nz: 1,
+        h: 0.5,
+        values: vec![1., 2.],
+    };
+    assert_eq!(field.gradient(0, 1, 0), [0., 2., 0.]);
 }

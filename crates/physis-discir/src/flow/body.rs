@@ -411,8 +411,8 @@ impl RigidBody2D {
         let dy = centre[1] - self.centre[1];
         let displacement = dx.hypot(dy);
         let wall_impulse = [
-            mass * (velocity[0] - free_velocity[0]),
-            mass * (velocity[1] - free_velocity[1]),
+            effective_mass * (velocity[0] - free_velocity[0]),
+            effective_mass * (velocity[1] - free_velocity[1]),
         ];
         self.velocity = velocity;
         self.centre = centre;
@@ -478,6 +478,26 @@ mod tests {
             [0.0, -9.81],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn contact_cancels_incoming_momentum_and_the_full_force_impulse() {
+        let grid = Grid2D::square(1.0, 40).unwrap();
+        let dt = 0.01;
+        for initial in [0.0, -0.25] {
+            let mut ball = body();
+            ball.centre[1] = ball.radius();
+            ball.velocity[1] = initial;
+            let added =
+                4.0 * ball.fluid_density * ball.region(&grid).count() as f64 * grid.volume();
+            let incoming = (ball.mass() + added) * initial;
+            let weight = (ball.density - ball.fluid_density) * ball.area() * ball.gravity[1];
+            let step = ball
+                .advance(dt, [0.; 2], 0., added, 0., Some(&grid))
+                .unwrap();
+            assert_eq!(ball.velocity[1], 0.);
+            assert!((step.wall_impulse[1] + incoming + weight * dt).abs() < 1e-12);
+        }
     }
 
     #[test]

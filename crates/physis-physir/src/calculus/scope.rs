@@ -133,6 +133,40 @@ impl Scope {
                             }
                         }
                     }
+                    if body.ty.name == "RigidBody" {
+                        // The rigid solver defaults both velocities to zero.
+                        let angular = match members.get("shape") {
+                            Some(Expr::Call { callee, .. })
+                                if matches!(callee.as_ref(),
+                                Expr::Ident(name) if name == "Circle2D") =>
+                            {
+                                Form::Point
+                            }
+                            _ => Form::Edge,
+                        };
+                        for (name, unit, form) in [
+                            ("pos", "m", Form::Edge),
+                            ("vel", "m/s", Form::Edge),
+                            ("omega", "rad/s", angular),
+                        ] {
+                            let statics = match members.get(name) {
+                                None if name != "pos" => {
+                                    Statics::new(unit_dimension(unit), form, None)
+                                }
+                                // Bare position components are in metres. Components
+                                // carrying their own units must be convertible.
+                                Some(tuple @ Expr::Tuple(_)) => {
+                                    let unit = physis_syntax::ast::Dimension::new(unit);
+                                    let Ok(term) = self.translate_quantity(tuple, &unit) else {
+                                        continue;
+                                    };
+                                    term.statics()
+                                }
+                                _ => continue,
+                            };
+                            self.define(format!("{}.{name}", body.name), statics);
+                        }
+                    }
                     self.owners.insert(body.name.clone(), members);
                 }
                 Item::Population(population) => {
@@ -227,40 +261,53 @@ impl Scope {
 
     /// Translates a single expression.
     pub fn translate(&self, expr: &Expr) -> Result<Term, Diagnostic> {
+        self.translate_expr(expr, &mut Vec::new())
+    }
+
+    // Follow nonliteral properties with a per-expression expansion stack.
+    // Resolve aliases before testing for cycles, and release each binding
+    // after expansion so sibling expressions can use the same property.
+    fn translate_expr(&self, expr: &Expr, active: &mut Vec<String>) -> Result<Term, Diagnostic> {
         match expr {
             Expr::Ident(name) => self.symbol_term(name),
             Expr::Number(text) => Ok(Term::number(parse_number(text)?)),
             Expr::Bool(_) => Err(diagnostic("a boolean has no physical dimension")),
             Expr::String(_) => Err(diagnostic("a string literal is not a term")),
             Expr::Tuple(items) => Ok(Term::vector(
-                numeric_components(items)?,
+                numeric_components(items, &Unit::dimensionless())?,
                 Unit::dimensionless(),
             )),
             Expr::Quantity { value, unit } => self.translate_quantity(value, unit),
             Expr::Unary { op, expr } => match op {
-                UnaryOp::Neg => Ok(self.translate(expr)?.neg()),
-                UnaryOp::Pos => self.translate(expr),
+                UnaryOp::Neg => Ok(self.translate_expr(expr, active)?.neg()),
+                UnaryOp::Pos => self.translate_expr(expr, active),
                 UnaryOp::Not => Err(diagnostic("`!` does not apply to a physical term")),
             },
-            Expr::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs),
-            Expr::Call { callee, args } => self.translate_call(callee, args),
-            Expr::Member { base, name } => self.translate_member(base, name),
-            Expr::Restrict { base, surface } => Ok(self.translate(base)?.restrict(surface.clone())),
-            Expr::Grad(inner) => self.translate(inner)?.grad(),
+            Expr::Binary { op, lhs, rhs } => self.translate_binary(*op, lhs, rhs, active),
+            Expr::Call { callee, args } => self.translate_call(callee, args, active),
+            Expr::Member { base, name } => self.translate_member(base, name, active),
+            Expr::Restrict { base, surface } => {
+                Ok(self.translate_expr(base, active)?.restrict(surface.clone()))
+            }
+            Expr::Grad(inner) => self.translate_expr(inner, active)?.grad(),
             Expr::GradOp => Ok(Term::grad_op()),
-            Expr::Divergence(inner) => self.translate(inner)?.divergence(),
-            Expr::Curl(inner) => self.translate(inner)?.curl(),
-            Expr::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
-            Expr::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
+            Expr::Divergence(inner) => self.translate_expr(inner, active)?.divergence(),
+            Expr::Curl(inner) => self.translate_expr(inner, active)?.curl(),
+            Expr::Partial { var, expr } => {
+                self.translate_expr(expr, active)?.try_partial(var.clone())
+            }
+            Expr::MaterialDerivative(inner) => {
+                Ok(self.translate_expr(inner, active)?.material_derivative())
+            }
             Expr::Integral {
                 surface,
                 integrand,
                 measure,
             } => {
-                let integrand = self.translate(integrand)?;
+                let integrand = self.translate_expr(integrand, active)?;
                 Ok(Term::integral(surface.clone(), integrand, measure.clone()))
             }
-            Expr::Abs(inner) => Ok(self.translate(inner)?.magnitude()),
+            Expr::Abs(inner) => Ok(self.translate_expr(inner, active)?.magnitude()),
             Expr::Where(_) => Err(diagnostic("a `where` guard has no physical value")),
         }
     }
@@ -314,6 +361,32 @@ impl Scope {
         }
     }
 
+    /// Field literals without a unit inherit the unit of the declaration.
+    pub(crate) fn translate_initializer(
+        &self,
+        expr: &Expr,
+        unit: Option<&physis_syntax::ast::Dimension>,
+    ) -> Result<Term, Diagnostic> {
+        match (expr, unit) {
+            (Expr::Number(_) | Expr::Tuple(_), Some(unit)) => self.translate_quantity(expr, unit),
+            (
+                Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr,
+                },
+                _,
+            ) => Ok(self.translate_initializer(expr, unit)?.neg()),
+            (
+                Expr::Unary {
+                    op: UnaryOp::Pos,
+                    expr,
+                },
+                _,
+            ) => self.translate_initializer(expr, unit),
+            _ => self.translate(expr),
+        }
+    }
+
     fn translate_quantity(
         &self,
         value: &Expr,
@@ -323,32 +396,39 @@ impl Scope {
             .map_err(|error| diagnostic(format!("unknown unit `{}`: {error}", unit.text)))?;
         match value {
             Expr::Number(text) => Ok(Term::constant(Quantity::new(parse_number(text)?, unit))),
-            Expr::Tuple(items) => Ok(Term::vector(numeric_components(items)?, unit)),
+            Expr::Tuple(items) => Ok(Term::vector(numeric_components(items, &unit)?, unit)),
             _ => Err(diagnostic(
                 "a unit literal can only scale a number or a tuple of numbers",
             )),
         }
     }
 
-    fn translate_binary(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Term, Diagnostic> {
+    fn translate_binary(
+        &self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        active: &mut Vec<String>,
+    ) -> Result<Term, Diagnostic> {
+        let mut translate = |expr: &Expr| self.translate_expr(expr, active);
         if let BinOp::Pow = op
             && let Expr::Ident(word) = rhs
             && word == "T"
         {
-            return self.translate(lhs)?.transpose();
+            return translate(lhs)?.transpose();
         }
         match op {
-            BinOp::Add => self.translate(lhs)?.add(self.translate(rhs)?),
-            BinOp::Sub => self.translate(lhs)?.sub(self.translate(rhs)?),
-            BinOp::Mul => self.translate(lhs)?.mul(self.translate(rhs)?),
-            BinOp::Div => self.translate(lhs)?.div(self.translate(rhs)?),
-            BinOp::Dot => self.translate(lhs)?.dot(self.translate(rhs)?),
-            BinOp::Cross => self.translate(lhs)?.cross(self.translate(rhs)?),
+            BinOp::Add => translate(lhs)?.add(translate(rhs)?),
+            BinOp::Sub => translate(lhs)?.sub(translate(rhs)?),
+            BinOp::Mul => translate(lhs)?.mul(translate(rhs)?),
+            BinOp::Div => translate(lhs)?.div(translate(rhs)?),
+            BinOp::Dot => translate(lhs)?.dot(translate(rhs)?),
+            BinOp::Cross => translate(lhs)?.cross(translate(rhs)?),
             BinOp::Pow => {
                 let exponent = rational_exponent(rhs).ok_or_else(|| {
                     diagnostic("a power must have a numeric exponent or be a transpose `^T`")
                 })?;
-                self.translate(lhs)?.pow(exponent)
+                translate(lhs)?.pow(exponent)
             }
             other => Err(diagnostic(format!(
                 "operator `{}` does not produce a symbolic term",
@@ -357,14 +437,19 @@ impl Scope {
         }
     }
 
-    fn translate_call(&self, callee: &Expr, args: &[Argument]) -> Result<Term, Diagnostic> {
+    fn translate_call(
+        &self,
+        callee: &Expr,
+        args: &[Argument],
+        active: &mut Vec<String>,
+    ) -> Result<Term, Diagnostic> {
         let Expr::Ident(name) = callee else {
             return Err(diagnostic("only named functions can be applied to terms"));
         };
         let mut positional = Vec::with_capacity(args.len());
         for arg in args {
             match arg {
-                Argument::Positional(expr) => positional.push(self.translate(expr)?),
+                Argument::Positional(expr) => positional.push(self.translate_expr(expr, active)?),
                 Argument::Named { name: argument, .. } => {
                     return Err(diagnostic(format!(
                         "named argument `{argument}` is not supported by `{name}`"
@@ -385,7 +470,12 @@ impl Scope {
         }
     }
 
-    fn translate_member(&self, base: &Expr, name: &str) -> Result<Term, Diagnostic> {
+    fn translate_member(
+        &self,
+        base: &Expr,
+        name: &str,
+        active: &mut Vec<String>,
+    ) -> Result<Term, Diagnostic> {
         let Some(path) = dotted_name(base) else {
             return Err(diagnostic(
                 "member access must start from a material or body name",
@@ -406,7 +496,17 @@ impl Scope {
         }
         match self.owners.get(owner) {
             Some(members) => match members.get(name) {
-                Some(value) => self.translate(value),
+                Some(value) => {
+                    if active.contains(&qualified) {
+                        return Err(diagnostic(format!(
+                            "cyclic property reference to `{qualified}`"
+                        )));
+                    }
+                    active.push(qualified);
+                    let result = self.translate_expr(value, active);
+                    active.pop();
+                    result
+                }
                 None => Err(diagnostic(format!("`{owner}` has no member `{name}`"))),
             },
             None => Err(diagnostic(format!(
@@ -475,25 +575,35 @@ fn parse_number(text: &str) -> Result<f64, Diagnostic> {
         .map_err(|_| diagnostic(format!("`{text}` is not a numeric literal")))
 }
 
-fn numeric_components(items: &[Expr]) -> Result<Vec<f64>, Diagnostic> {
-    items
-        .iter()
-        .map(|item| match item {
+fn numeric_components(items: &[Expr], unit: &Unit) -> Result<Vec<f64>, Diagnostic> {
+    fn component(expr: &Expr, unit: &Unit) -> Result<f64, Diagnostic> {
+        match expr {
             Expr::Number(text) => parse_number(text),
             Expr::Unary {
                 op: UnaryOp::Neg,
                 expr,
-            } => match expr.as_ref() {
-                Expr::Number(text) => Ok(-parse_number(text)?),
-                _ => Err(diagnostic(
-                    "a vector literal may only contain numeric components",
-                )),
-            },
+            } => Ok(-component(expr, unit)?),
+            Expr::Unary {
+                op: UnaryOp::Pos,
+                expr,
+            } => component(expr, unit),
+            Expr::Quantity {
+                value,
+                unit: source,
+            } => {
+                let source = parse_unit(&source.text)
+                    .map_err(|error| diagnostic(format!("invalid component unit: {error}")))?;
+                Quantity::new(component(value, &source)?, source)
+                    .to_unit(unit)
+                    .map(|value| value.value())
+                    .map_err(|error| diagnostic(format!("incompatible vector component: {error}")))
+            }
             _ => Err(diagnostic(
                 "a vector literal may only contain numeric components",
             )),
-        })
-        .collect()
+        }
+    }
+    items.iter().map(|item| component(item, unit)).collect()
 }
 
 fn rational_exponent(expr: &Expr) -> Option<Rational> {

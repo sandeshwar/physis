@@ -1,6 +1,6 @@
 # Physis examples
 
-Eight complete `.phys` programs, plus a C embedding example. Seven programs run
+Nine complete `.phys` programs, plus a C embedding example. Eight programs run
 end to end through `physis run`; the 3D `SoftVolume3D` program and the
 embedding example only check.
 
@@ -9,9 +9,10 @@ embedding example only check.
 | `hot_sphere_2d.phys` | Example A, reduced to 2D | coupled flow + thermal path (GPU/CPU) | domains, materials, fields, a rigid body, three laws, a fluid-solid couple, and a solve block |
 | `tissue_oxygen_2d.phys` | Example B, reduced to 2D | reaction path (CPU/GPU) | species, a Michaelis–Menten reaction, a reservoir field, a permeable-wall couple, and a solve block |
 | `capillary_o2.phys` | Example B, 3D | not lowered | a 3D tube network, a stoichiometric reaction, a membrane couple, and a surrogate solve clause |
-| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU); coupled 3D with an explicit `--grid` | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
+| `hot_sphere_3d.phys` | Example A, in 3D | 3D conduction path (GPU/CPU); coupled 3D with `--grid 32` | a `Volume3D` box, `Sphere3D` body, the same three laws, and a `Vector<m/s> @Edge` velocity field |
 | `conduction_2d.phys` | Example A, reduced to 2D conduction | 2D conduction path (CPU, dense, `--tiles` or `--amr`) | a momentum-free thermal module, the same fluid-solid couple, and a tiled or adaptive brick run |
 | `soft_block_2d.phys` | — (MPM soft body) | MPM path (CPU) | a `SoftBody<Steel>` box released under gravity, lowering to 64 material points on an 8×8×4 grid |
+| `soft_block_fluid_3d.phys` | — (MPM in water) | MPM path (CPU) | an elastic rubber block settling under gravity with two-way momentum exchange via `fluid: Water` |
 | `soft_bar_yield_3d.phys` | — (MPM plastic bar) | MPM path (CPU) | a `SoftBody<Steel>` bar pulled through its grips with J2 plasticity, lowering to 90 material points on a 9×9×16 grid |
 | `tissue_oxygen_3d.phys` | Example B, 3D | 3D spatial reaction path (CPU) | a `Volume3D` tissue slab, a `Volume3D` vessel, a Michaelis–Menten reaction, and a permeable capillary wall on the spatial 3D solver |
 | `embed/check.c` | — | — | a C host that links `physis-ffi` and checks a module in memory |
@@ -33,6 +34,8 @@ $ cargo run --quiet -p physis-cli -- check examples/conduction_2d.phys
 ok: 10 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_block_2d.phys
 ok: 4 items
+$ cargo run --quiet -p physis-cli -- check examples/soft_block_fluid_3d.phys
+ok: 5 items
 $ cargo run --quiet -p physis-cli -- check examples/tissue_oxygen_3d.phys
 ok: 9 items
 $ cargo run --quiet -p physis-cli -- check examples/soft_bar_yield_3d.phys
@@ -142,7 +145,7 @@ water mean temperature: 293.15009736380546 K
 
 The 3D path is conduction only on the default 80×80×80 grid: momentum,
 buoyancy and advection are notes, and the body stays at its initial position.
-An explicit `--grid` runs the coupled 3D solve; at `--grid 32` (32,768 cells)
+The coupled 3D solve runs at `--grid 32` (32,768 cells). At that size
 the run takes 32 steps and reaches 599.5167872879864 K in the sphere and
 293.15005434316697 K in the water with zero drift, and a gravity-declared body
 translates and rotates through the grid. With `--backend gpu` the 3D thermal
@@ -226,16 +229,16 @@ steps: 202
 simulated seconds: 5.0000000000001386
 max CFL: 0.1
 steady-state warm-up steps: 555
-O2 molecules before: 32454260274
-O2 inflow through wall: 61177699066 molecules
-O2 outflow through wall: 39276072246 molecules
-O2 consumed by respiration: 20275984722 molecules
-O2 molecules after: 34079902372
+O2 molecules before: 32453497716
+O2 inflow through wall: 61177365919 molecules
+O2 outflow through wall: 39275744998 molecules
+O2 consumed by respiration: 20276170440 molecules
+O2 molecules after: 34078948197
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
-min tissue O2: 0.00015384746172406545 mol/m³
-mean tissue O2: 0.0017317507259488848 mol/m³
-diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.1456076609732051e-7 mol/(m² s)
+min tissue O2: 0.00015382692641734792 mol/m³
+mean tissue O2: 0.0017317148754601062 mol/m³
+diffusion length: 0.00011888931253166483 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
 ```
 
 The tiled 2D conduction run:
@@ -285,7 +288,8 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
+net boundary heat: 0.0 J
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -322,15 +326,23 @@ simulated seconds: 0.005003110589566113
 gravity: (0.0, -9.81, 0.0) m/s^2
 initial centre of mass height: 0.24999999999999958 m
 centre of mass height: 0.24987722237812182 m
-centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+centre of mass velocity: (-1.0899291436866615e-32, -0.04905957609743071, -7.409310104521593e-32) m/s
 mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
 `SoftBody<Steel>` lowers to 64 material points, releases the block under
-gravity, and reports the mass total against its declared value. The path is
-not coupled to a fluid solve, and damage stays off because this module declares
-no damage model; `--backend gpu` prints a note and keeps the solve on the CPU.
+gravity, and reports the mass total against its declared value. This example
+declares neither a fluid nor a damage model. MPM runs on the CPU.
+
+To see two-way coupling, run the elastic rubber block in water.
+
+```sh
+cargo run --quiet -p physis-cli -- run examples/soft_block_fluid_3d.phys
+```
+
+The body's `fluid: Water` property selects the fluid material. Its density
+and dynamic viscosity determine the drag on the settling block.
 
 The yielding MPM bar:
 
@@ -350,9 +362,9 @@ simulated seconds: 0.1501415180040865
 gravity: (0.0, 0.0, 0.0) m/s^2
 mass drift: 3.3306690738754696e-16 (relative 4.625929269271482e-16)
 plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa
-peak mean von Mises stress: 1000.9836892719228 Pa
-mean plastic strain: 0.01967378397597389
-plastic dissipation: 0.014172125934581416 J
+peak mean von Mises stress: 1000.9836892719183 Pa
+mean plastic strain: 0.019673783975971526
+plastic dissipation: 0.01417212593457974 J
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
@@ -381,15 +393,15 @@ exit: 2
 ```
 
 The limits behind this split — body motion released only by a declared body
-`gravity`, 3D conduction without momentum on the default grid (an explicit
-`--grid` runs the coupled 3D solve), the GPU running the 2D and 3D conduction
+`gravity`, 3D conduction without momentum on the default grid (use
+`--grid 32` for the coupled 3D solve), the GPU running the 2D and 3D conduction
 thermal steps (and, at ≥ 65,536 cells, the coupled 2D pressure projection and
 the reaction diffusion step, and at ≥ 32,768 cells the coupled 3D projection
 and diffusion), tiled and adaptive execution for the 2D and 3D conduction paths
 (`--tiles` and `--amr` reject coupled and reaction modules), the CPU-only
 spatial 3D reaction solver, and the limits of the MPM path (one
-`SoftBody<Material>` box, no fluid coupling, J2 plasticity or scalar damage
-selected by body properties but not both, and grips on one axis) — are
+`SoftBody<Material>` box, fluid coupling for elastic bodies only, mutually
+exclusive J2 plasticity and scalar damage, and grips on one axis) — are
 listed in [Runtime limits](../docs/language-reference.md#not-yet-implemented).
 
 ## Embedding example

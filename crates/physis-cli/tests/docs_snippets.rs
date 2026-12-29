@@ -167,6 +167,7 @@ fn example_programs_check_clean() {
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
         "examples/soft_block_2d.phys",
+        "examples/soft_block_fluid_3d.phys",
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
     ] {
@@ -227,6 +228,7 @@ fn quickstart_check_summaries_match_cli() {
         "examples/hot_sphere_3d.phys",
         "examples/conduction_2d.phys",
         "examples/soft_block_2d.phys",
+        "examples/soft_block_fluid_3d.phys",
         "examples/tissue_oxygen_3d.phys",
         "examples/soft_bar_yield_3d.phys",
     ] {

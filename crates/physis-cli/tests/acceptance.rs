@@ -2682,15 +2682,16 @@ fn amr_conduction_run_reports_splits_merges_and_conservation() {
     );
     assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+        number_after(&report, "temperature integral drift:") < 0.0,
+        "heat flowing into higher-capacity water reduces the temperature integral:\n{report}"
     );
     assert!(
         relative_after(&report, "energy drift:") < 1e-12,
         "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
     );
     assert!(
-        report.contains("rather than a speedup"),
+        report.contains("does not estimate speedup")
+            && report.contains("local heat capacities and conductivities"),
         "the report must not imply a speedup:\n{report}"
     );
 }
@@ -2713,8 +2714,8 @@ fn amr_max_level_controls_how_far_bricks_split() {
         "the deeper run reports three levels:\n{report}"
     );
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the deeper run stays conservative:\n{report}"
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the deeper run conserves capacity-weighted energy:\n{report}"
     );
 
     let json = run_conduction(&["--amr", "--amr-max-level", "2", "--json"]);
@@ -2952,15 +2953,16 @@ fn amr_3d_conduction_run_reports_splits_merges_and_conservation() {
     );
     assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+        number_after(&report, "temperature integral drift:") < 0.0,
+        "heat flowing into higher-capacity water reduces the temperature integral:\n{report}"
     );
     assert!(
         relative_after(&report, "energy drift:") < 1e-12,
         "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
     );
     assert!(
-        report.contains("rather than a speedup"),
+        report.contains("does not estimate speedup")
+            && report.contains("local heat capacities and conductivities"),
         "the report must not imply a speedup:\n{report}"
     );
 }
@@ -2983,8 +2985,8 @@ fn amr_3d_max_level_controls_how_far_bricks_split() {
         "the deeper run reports three levels:\n{report}"
     );
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the deeper run stays conservative:\n{report}"
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the deeper run conserves capacity-weighted energy:\n{report}"
     );
 
     let json = fixture.run_with(&["--grid", "16", "--amr", "--amr-max-level", "2", "--json"]);
@@ -3478,6 +3480,7 @@ solve SurrogateConduction for 39.0625<s> {
 }
 "#;
 
+#[cfg(feature = "surrogate")]
 fn report_line(report: &str, prefix: &str) -> String {
     report
         .lines()
@@ -3486,6 +3489,7 @@ fn report_line(report: &str, prefix: &str) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_inside_regime_runs_and_reports_every_step() {
     let case = TempPhys::new(SURROGATE_CONDUCTION);
@@ -3532,6 +3536,7 @@ fn surrogate_inside_regime_runs_and_reports_every_step() {
     assert!(body.contains("\"zero_drift_steps\": 200"), "{body}");
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
     let case = TempPhys::new(SURROGATE_CONDUCTION);
@@ -3600,4 +3605,15 @@ fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
         "{}",
         stdout(&moving_output)
     );
+}
+
+#[cfg(not(feature = "surrogate"))]
+#[test]
+fn surrogate_disabled_build_reports_why_it_used_fvm() {
+    let case = TempPhys::new(SURROGATE_CONDUCTION);
+    let output = case.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "1", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("fvm (reference finite-volume)"), "{body}");
+    assert!(body.contains("surrogate feature disabled"), "{body}");
 }

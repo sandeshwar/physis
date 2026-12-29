@@ -46,7 +46,13 @@ impl HeatCapacity {
 
     /// Assigns a material's capacity to every cell of `region`.
     pub fn assign(&mut self, region: &Region, material: &Material) {
-        let value = material.volumetric_heat_capacity();
+        self.assign_weighted(region, material, 1.0);
+    }
+
+    /// Assigns a material with a per-cell volume weight. A moving mask may
+    /// cover a different number of cells while representing a fixed volume.
+    pub fn assign_weighted(&mut self, region: &Region, material: &Material, weight: f64) {
+        let value = material.volumetric_heat_capacity() * weight;
         for (i, j) in region.cells() {
             self.field.set_value(i, j, value);
         }

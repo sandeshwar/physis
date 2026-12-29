@@ -266,17 +266,16 @@ pub fn run(
 /// bucket boundary. Both cells of a face see the same flux sequence, so the
 /// transfer is antisymmetric to rounding and the flush is exact for any mix of
 /// buckets.
+///
+/// Activity can only coarsen a step up to the upwind CFL limit. If necessary,
+/// the finest tick is subdivided to preserve the requested interval duration.
 pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advection) -> Plan {
-    let plan = {
-        let space_ref: &Space = space;
-        schedule.plan_interval(space_ref, &mut |key, tile| {
-            crate::schedule::max_gradient(space_ref, *key, tile)
-        })
-    };
-    let dt = schedule.config().dt;
     let dx = scheme.dx;
+    let limit = crate::schedule::StepLimit::upwind(schedule.config().dt, dx, &scheme.velocity);
+    let plan = schedule.plan_advection(space, limit, scheme.velocity);
+    let dt = schedule.config().dt / f64::from(limit.subdivisions);
     let levels = usize::from(schedule.bucket_levels());
-    let master = schedule.master_substeps();
+    let master = schedule.master_substeps() * limit.subdivisions;
 
     let mut index: BTreeMap<Cell, usize> = BTreeMap::new();
     let mut cells: Vec<Cell> = Vec::new();
@@ -306,6 +305,11 @@ pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advect
             for key in plan.bucket(bucket) {
                 carried.add_tile_tracked(space, *key, scheme.velocity, &mut changed);
             }
+        }
+        // A tile that wakes joins bucket zero until the next replan. Its
+        // interior fluxes change after each update just like any fine tile.
+        for &key in &woken {
+            carried.add_tile_tracked(space, key, scheme.velocity, &mut changed);
         }
         loop {
             let newly: Vec<Key> = schedule
@@ -395,7 +399,7 @@ pub fn step_interval(space: &mut Space, schedule: &mut Schedule, scheme: &Advect
             }
             schedule.record_bucket_steps(bucket, keys.len());
         }
-        schedule.record_skipped(plan.asleep.saturating_sub(woken.len()));
+        schedule.record_sleep(plan.asleep, woken.len());
     }
     plan
 }

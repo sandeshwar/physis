@@ -153,7 +153,10 @@ impl AdvectionOperator3D {
 
     /// Applies the operator to a field without any conservation fix-up.
     pub fn apply(&self, field: &Field3D) -> Field3D {
-        let mut coefs = self.basis.analysis(field);
+        self.apply_coefficients(self.basis.analysis(field))
+    }
+
+    fn apply_coefficients(&self, mut coefs: Vec<Complex>) -> Field3D {
         let mut table = vec![Complex::ZERO; self.basis.mode_count()];
         for index in 0..self.basis.independent_count() {
             let (p, q, r) = self.basis.independent_mode(index);
@@ -363,8 +366,10 @@ impl Surrogate3D for AdvectionOperator3D {
     type Error = RegimeError3D;
 
     fn step(&self, state: &Field3D) -> Result<Field3D, Self::Error> {
-        self.regime.check(state, &self.basis)?;
+        self.regime.check_field(state)?;
+        let coefs = self.basis.analysis(state);
+        self.regime.check_tail(self.basis.tail_fraction(&coefs))?;
         self.regime.check_velocity(self.velocity)?;
-        Ok(self.apply(state))
+        Ok(self.apply_coefficients(coefs))
     }
 }

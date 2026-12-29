@@ -756,7 +756,9 @@ dependencies = [
  "physis-mpm",
  "physis-physir",
  "physis-reaction",
+ "physis-surrogate",
  "physis-syntax",
+ "serde_json",
 ]
 
 [[package]]

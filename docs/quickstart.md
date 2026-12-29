@@ -46,6 +46,8 @@ $ ./target/debug/physis check examples/conduction_2d.phys
 ok: 10 items
 $ ./target/debug/physis check examples/soft_block_2d.phys
 ok: 4 items
+$ ./target/debug/physis check examples/soft_block_fluid_3d.phys
+ok: 5 items
 $ ./target/debug/physis check examples/tissue_oxygen_3d.phys
 ok: 9 items
 $ ./target/debug/physis check examples/soft_bar_yield_3d.phys
@@ -103,7 +105,7 @@ they look like this on this machine:
 ```text
 note: body `Sphere`: no gravity is declared, so translation is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity`, while rotation about the centre is integrated from the interface torque (initial omega = 0 rad/s)
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, driving the body's translation and rotation
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
@@ -446,16 +448,16 @@ steps: 202
 simulated seconds: 5.0000000000001386
 max CFL: 0.1
 steady-state warm-up steps: 555
-O2 molecules before: 32454260274
-O2 inflow through wall: 61177699066 molecules
-O2 outflow through wall: 39276072246 molecules
-O2 consumed by respiration: 20275984722 molecules
-O2 molecules after: 34079902372
+O2 molecules before: 32453497716
+O2 inflow through wall: 61177365919 molecules
+O2 outflow through wall: 39275744998 molecules
+O2 consumed by respiration: 20276170440 molecules
+O2 molecules after: 34078948197
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
-min tissue O2: 0.00015384746172406545 mol/m³
-mean tissue O2: 0.0017317507259488848 mol/m³
-diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.1456076609732051e-7 mol/(m² s)
+min tissue O2: 0.00015382692641734792 mol/m³
+mean tissue O2: 0.0017317148754601062 mol/m³
+diffusion length: 0.00011888931253166483 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
 ```
 
 `--spatial-tau` is accepted only by the 3D spatial reaction solver and rejects
@@ -478,7 +480,8 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
+net boundary heat: 0.0 J
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -487,6 +490,10 @@ amr cells per level: [16128, 1024]
 amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
+
+The temperature integral uses base-cell units. Its value falls as heat
+moves from the steel to water, whose volumetric heat capacity is larger.
+The capacity-weighted energy stays constant.
 
 Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
 and covers the 2D and 3D conduction lowerings; the coupled and reaction
@@ -553,14 +560,14 @@ simulated seconds: 0.005003110589566113
 gravity: (0.0, -9.81, 0.0) m/s^2
 initial centre of mass height: 0.24999999999999958 m
 centre of mass height: 0.24987722237812182 m
-centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+centre of mass velocity: (-1.0899291436866615e-32, -0.04905957609743071, -7.409310104521593e-32) m/s
 mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
-The MPM path is not coupled to a fluid solve, and damage stays off because this
-module declares no damage model. `--backend gpu` prints a note that there is no
-GPU path for MPM and keeps the solve on the CPU.
+This module declares neither a fluid nor a damage model. For an elastic
+block immersed in water, run `./target/debug/physis run examples/soft_block_fluid_3d.phys`.
+Both MPM examples stay on the CPU even with `--backend gpu`.
 
 ### Run the yielding soft-body example
 
@@ -584,9 +591,9 @@ simulated seconds: 0.1501415180040865
 gravity: (0.0, 0.0, 0.0) m/s^2
 mass drift: 3.3306690738754696e-16 (relative 4.625929269271482e-16)
 plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa
-peak mean von Mises stress: 1000.9836892719228 Pa
-mean plastic strain: 0.01967378397597389
-plastic dissipation: 0.014172125934581416 J
+peak mean von Mises stress: 1000.9836892719183 Pa
+mean plastic strain: 0.019673783975971526
+plastic dissipation: 0.01417212593457974 J
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
@@ -631,7 +638,7 @@ To reformat a module without checking it, use `physis fmt minimal.phys`.
 
 - [Language reference](language-reference.md) for the complete syntax and the
   precise remaining limits.
-- [Examples](../examples/README.md) for the eight reference programs and the C
+- [Examples](../examples/README.md) for the nine reference programs and the C
   embedding example.
 - [Architecture](architecture.md) for the crate map, the seven lowered paths,
   the 3D parity map and what is not wired yet.

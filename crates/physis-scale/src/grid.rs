@@ -153,6 +153,7 @@ impl Solution {
     /// flux fit needs; the clamped alternative halves the boundary gradient.
     ///
     /// This is a diagnostic: the solver itself is flux based.
+    /// A singleton axis has no resolved variation and contributes zero.
     pub fn gradient(&self, i: usize, j: usize) -> [f64; 2] {
         let value = |ii: usize, jj: usize| self.values[jj * self.nx + ii];
         let axis = |i: usize, j: usize, along_x: bool| {
@@ -162,6 +163,9 @@ impl Solution {
                 (self.ny - 1, self.nx)
             };
             let flat = j * self.nx + i;
+            if last == 0 {
+                return 0.0;
+            }
             if i == 0 && along_x || j == 0 && !along_x {
                 (self.values[flat + step] - self.values[flat]) / self.h
             } else if i == last && along_x || j == last && !along_x {
@@ -374,4 +378,22 @@ pub fn east_flux(k: &Tensor, g: [f64; 2]) -> f64 {
 /// Flux density through the north face, positive upwards.
 pub fn north_flux(k: &Tensor, g: [f64; 2]) -> f64 {
     mul_vec(k, g)[1]
+}
+
+#[test]
+fn gradient_is_zero_only_along_singleton_axes() {
+    let field = Solution {
+        nx: 1,
+        ny: 2,
+        h: 0.5,
+        values: vec![1., 2.],
+    };
+    assert_eq!(field.gradient(0, 1), [0., 2.]);
+    let field = Solution {
+        nx: 1,
+        ny: 1,
+        h: 0.5,
+        values: vec![1.],
+    };
+    assert_eq!(field.gradient(0, 0), [0., 0.]);
 }

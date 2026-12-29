@@ -157,7 +157,7 @@ fn walk_frames(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Frames {
         }
         TermKind::Partial { var, expr } => {
             let inner = walk_frames(expr.as_ref(), diagnostics);
-            if inner.lagrangian {
+            if var == "t" && inner.lagrangian {
                 diagnostics.push(diagnostic(format!(
                     "∂/∂{var} of a Lagrangian (body-local) quantity: use the material derivative D/Dt"
                 )));
@@ -239,7 +239,7 @@ fn walk_forms(term: &Term, diagnostics: &mut Vec<Diagnostic>) -> Option<Shape> {
         TermKind::Gradient(_) => gradient_shape(shapes[0]),
         TermKind::Divergence(_) => divergence_shape(shapes[0]),
         TermKind::Curl(_) => curl_shape(shapes[0]),
-        TermKind::Partial { .. } => Ok(partial_shape(shapes[0])),
+        TermKind::Partial { var, .. } => partial_shape(shapes[0], var),
         TermKind::MaterialDerivative(_) => Ok(material_derivative_shape(shapes[0])),
         TermKind::Restrict { .. } => Ok(shapes[0]),
         TermKind::Integral { measure, .. } => Ok(integral_shape(shapes[0], measure.as_deref())),

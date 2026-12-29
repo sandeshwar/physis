@@ -331,8 +331,8 @@ advances momentum explicitly,
 `∂v/∂t = −(v·∇)v + ν∇²v + a_buoy(T) − (v − v_s)/η`, then removes the divergence
 with a pressure projection `v ← v* − dt ∇φ`. The projection is a matrix-free
 preconditioned conjugate-gradient solve on a Poisson equation (`flow/pressure.rs`)
-warm-started from the previous potential; it accepts a relative residual of
-`1e-12` in the CLI. Open domains (`FlowBounds::inflow_outflow()`) use a
+that starts from the previous potential unless its initial residual exceeds
+that of a zero guess. The CLI accepts a relative residual of `1e-12`. Open domains (`FlowBounds::inflow_outflow()`) use a
 homogeneous Dirichlet pressure on each outlet face (`pressure_bounds` in
 `flow/momentum.rs`), which anchors the gauge and lets the projection adjust the
 outlet flux; no-slip walls and prescribed-velocity inlets stay homogeneous
@@ -341,15 +341,56 @@ the projected velocity retained a uniform divergence equal to the net flux
 imbalance. Buoyancy is `−β (T − T_ref) g`; the immersed body is a
 Brinkman drag over the `Region` mask.
 
-`execute_flow` applies the operator split the report names: momentum
-prediction (advection, viscosity, buoyancy), Brinkman penalization, pressure
-projection, then energy advection–diffusion with the projected velocity. The
-step is clamped by `clamp_coupled_dt` (`simulate.rs:135`), the tightest of the
-flow CFL limit, the thermal diffusion limit, and an acceleration bound
-`dt · 2(|v| + a dt)/dx ≤ max_courant` derived from the hottest cell's buoyant
-acceleration. That acceleration bound is why the coupled example takes 51
-steps with a maximum CFL of `0.0152` rather than a handful at `0.5`: the first
-steps are limited by how fast buoyancy can spin the plume up.
+`execute_coupled` predicts momentum from advection, viscosity and buoyancy,
+applies the Brinkman penalty, projects the velocity and then advances heat.
+`clamp_coupled_dt` takes the tightest of the flow CFL limit, the thermal
+limit and the buoyancy bound `2 dt (|v| + a dt) ≤ max_courant Δx`. Here
+`a` uses the largest absolute temperature difference from the reference
+across both phases. This limits the initial step for cold and hot bodies
+alike. The held sphere example takes
+51 steps with a maximum CFL of `0.0152`.
+
+For a translating body, both the 2D and 3D CLI paths also require
+`|v_body| dt + ½ |a_body| dt² ≤ max_courant Δx` using the smallest grid spacing
+and the body's buoyancy-adjusted gravity. The drag depends on the trial
+step. If the resulting translation exceeds the budget, the solver discards
+the trial and halves the step before updating heat or recording fluxes.
+At contact the wall impulse uses the same body plus added mass as the
+velocity update. When occupied cells touch a closed wall, the solver
+sets the wall-normal speed to zero. It balances the remaining net volume
+flux over the exposed body faces before measuring the impulse. Heat uses
+the projected velocity and subcycles over the accepted interval if the
+updated flow requires a shorter thermal step.
+
+#### Heat transfer at a moving interface
+
+The CPU and GPU paths share the moving-body treatment in
+`crates/physis-cli/src/moving.rs`. For transport relative to the body, the
+solver closes the faces touching the solid and projects the remaining
+velocity to zero divergence in the fluid. This avoids transporting heat
+twice as material sweeps through the grid and preserves a uniform
+temperature. The solver also checks the current angular velocity each
+step, including when torque starts a stationary body spinning. Conduction
+still crosses the interface using the harmonic face conductivity.
+
+When the occupied cells change, the solver transfers displaced fluid and
+solid heat separately. Each phase keeps its initial rasterised volume.
+A phase occupying `N` cells with an initial count `N₀` assigns volume
+weight `w = N₀ / N` to each current cell. This approximation represents
+subcell motion on a binary mask. Retained cells keep as much of their old
+volume as possible. The displaced portion supplies newly occupied cells
+and any additional volume required by retained cells in that phase. The
+transfer preserves each phase's mean temperature and enthalpy, although
+pooling the displaced material can smooth local temperature differences.
+
+To integrate a published field, use the reported `solid_volume_weight`
+or `fluid_volume_weight` and sum `w ρ cp T ΔV` over all cells. The thermal
+solver uses capacity `w ρ cp` and diffusivity `k / (w ρ cp)`, keeping the
+material conductivity unchanged. The reported `remap_energy_residual`
+sums the energy change across the transfers in joules. The full energy
+drift includes this residual and accounts only for external heat flux.
+The tests in `crates/physis-cli/tests/moving_body.rs` reconstruct the mask
+from the reported position and integrate the exported VTI field independently.
 
 The 3D conduction path (`execute_thermal3d`) is the same flux-form step on the
 7-point stencil: `Grid3D`, `Scalar3D`, `AdvectionDiffusion3D`,
@@ -567,7 +608,8 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
+net boundary heat: 0.0 J
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -577,14 +619,24 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Adaptive transport uses the grid-mean diffusivity and volumetric heat
-capacity. The diffusion flux through a face is proportional to the
-temperature difference divided by the distance between cell centres. At a
-coarse–fine interface the fine cell computes the transfer and records the
-opposite contribution for its coarse neighbour. The solver subdivides each
-interval further when the refined diffusion stability limit requires it.
-Physical diffusivity is converted to base-cell units by dividing by the
-squared cell width in both dimensions.
+Each refined cell inherits the conductivity and volumetric heat capacity
+of its base cell. Heat crosses two half cells in series, so the conductance
+per unit area is \(2 / (h_i / k_i + h_j / k_j)\). At a coarse–fine interface
+the fine cell computes each transfer once and records the opposite change
+in the coarse cell’s temperature integral using the receiving capacity.
+Splitting and merging preserve the heat content of each base cell.
+
+The energy ledger integrates local capacity times temperature over physical
+volume, using unit depth in 2D. The separate temperature integral uses
+base-cell volumes and can change as heat moves between different materials.
+The Neumann boundary condition sets conductive heat flow to zero. Where
+a uniform flow crosses an outer face, the incoming or outgoing enthalpy
+uses the adjacent cell temperature and capacity. The report records the
+net heat entering the grid as `boundary_heat` in joules. The energy
+residual subtracts this measured exchange from the change in heat content.
+The JSON material averages describe the input. The largest local diffusivity
+bounds the refined time step. Adaptive runs use the built-in gradient
+criterion for splitting and merging, independently of the source predicate.
 
 Like `--tiles`, `--amr` rejects the coupled and reaction lowerings with exit
 code `2`. The 3D adaptive driver (`discir::amr3d`, `physis-space::refine3d`)
@@ -651,16 +703,16 @@ steps: 202
 simulated seconds: 5.0000000000001386
 max CFL: 0.1
 steady-state warm-up steps: 555
-O2 molecules before: 32454260274
-O2 inflow through wall: 61177699066 molecules
-O2 outflow through wall: 39276072246 molecules
-O2 consumed by respiration: 20275984722 molecules
-O2 molecules after: 34079902372
+O2 molecules before: 32453497716
+O2 inflow through wall: 61177365919 molecules
+O2 outflow through wall: 39275744998 molecules
+O2 consumed by respiration: 20276170440 molecules
+O2 molecules after: 34078948197
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456079695320837e-7 mol/(m² s)
-min tissue O2: 0.00015384746172406545 mol/m³
-mean tissue O2: 0.0017317507259488848 mol/m³
-diffusion length: 0.00011889037853277545 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.1456076609732051e-7 mol/(m² s)
+min tissue O2: 0.00015382692641734792 mol/m³
+mean tissue O2: 0.0017317148754601062 mol/m³
+diffusion length: 0.00011888931253166483 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
 ```
 
 ### The MPM soft-body run
@@ -685,7 +737,7 @@ simulated seconds: 0.005003110589566113
 gravity: (0.0, -9.81, 0.0) m/s^2
 initial centre of mass height: 0.24999999999999958 m
 centre of mass height: 0.24987722237812182 m
-centre of mass velocity: (-3.531149618290013e-29, -0.0490595760974307, 4.906513846804572e-29) m/s
+centre of mass velocity: (-1.0899291436866615e-32, -0.04905957609743071, -7.409310104521593e-32) m/s
 mass drift: 7.105427357601002e-14 (relative 1.1314374773249987e-15)
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
@@ -713,9 +765,9 @@ simulated seconds: 0.1501415180040865
 gravity: (0.0, 0.0, 0.0) m/s^2
 mass drift: 3.3306690738754696e-16 (relative 4.625929269271482e-16)
 plasticity: J2 yield stress 1000.0 Pa, hardening 50.0 Pa
-peak mean von Mises stress: 1000.9836892719228 Pa
-mean plastic strain: 0.01967378397597389
-plastic dissipation: 0.014172125934581416 J
+peak mean von Mises stress: 1000.9836892719183 Pa
+mean plastic strain: 0.019673783975971526
+plastic dissipation: 0.01417212593457974 J
 not coupled: fluid flow; damage is off unless a damage declaration is integrated
 ```
 
@@ -735,6 +787,10 @@ step each step against the projected staggered velocity before the field is
 read back. The coupled thermal kernel implements the same minmod-limited
 second-order upwind reconstruction as the host thermal model, so device and
 host steps agree on the coupled fixture (see the advection-scheme section).
+The 2D thermal solver retains the compiled pipelines and device buffers
+across mask changes. A remap queues new material coefficients and the
+transferred temperature for upload with the next projected velocity. The
+3D diffusion solver also refreshes material buffers in place.
 
 `execute_coupled_3d` handles `Config::Flow3D`: host prediction and Brinkman
 penalization, a device `PressureProjection3D` at **32,768 cells or more**
@@ -745,10 +801,9 @@ after the coarse correction, restriction of `b - A x`, a coarsest Jacobi-PCG
 solve, and prolongation. On the 24³ body-in-fluid fixture it takes 16 V-cycles
 against 192 Jacobi-only iterations (pressure agreement 1.32e-12, velocity
 1.18e-10, divergence 1.28e-21 1/s) and at 64³ cuts cold solves from 512
-iterations to 16 (ADR 0006). Between the projection and transport the projected
-3D velocity stays device-resident (`projection3d_resident`), so a coupled step
-does not round-trip the velocity through the host. The host still owns the 3D
-staggered advection flux. Below 32,768 cells the 3D coupled run stays on the
+iterations to 16 (ADR 0006). The library supports device-resident projected
+velocity (`projection3d_resident`). The CLI reads it back for the host's 3D
+staggered advection flux and moving-interface projection. Below 32,768 cells the 3D coupled run stays on the
 host with a note. A gravity-declared body moves through `Flow3DBody`.
 
 `execute_reaction` handles `Config::Reaction`: it builds a zero-velocity,
@@ -852,9 +907,11 @@ never splits anything itself.
 `refine::Patch` acts on those recommendations. `Patch::split` replaces a brick
 with its four quadrants and injects the parent field; `Patch::merge` carries
 the area-weighted average back and returns the parent bit for bit when the
-children were only injected. Faces between levels share a flux register: the
-fine side applies its share at once and the coarse share lands on the coarse
-cell's next step, so mass is conserved across a resolution change. Splitting or
+children were only injected. Each coarse cell keeps its initial value for
+both finer steps in its time window. The fine side applies its share of
+each transfer at once. A flux register holds the coarse share until the
+next coarse window or an explicit flush. This preserves a uniform field
+across an interface even at a Courant number of one. Splitting or
 merging a brick with pending register mass moves that mass onto the surviving
 cells — the reflux a mid-run resolution change needs. `advect.rs` is its own
 conservative upwind solver so the crate can prove conservation without
@@ -904,7 +961,17 @@ counts are large, and spatial tau-leaping for large populations (`tau.rs`).
 the finite-permeability wall of the blueprint's `couple CapillaryWall`: a
 diffusive channel with rate `p·A·(c_outside − c_inside)` on each boundary face,
 split into inward and outward channels, with per-step inflow/outflow counters
-so the molecule balance holds exactly.
+so the molecule balance holds exactly. A sparse expansion preserves
+fractional transfers for existing reactions, walls and diffusion edges.
+Replacing one reservoir resets the accumulated fractions only on its side.
+During a tau leap, competing reactions reserve molecules from the same
+starting inventory before outward transfers are applied.
+
+A reactant with a tissue field has a finite inventory, including when the
+field starts at zero. A reactant without a tissue field, such as glucose
+in the oxygen examples, is held at 1 mol/m³. Its reservoir exchange counts
+toward the reported element supply. All species in a reaction share the
+extent admitted by the limiting finite reactant.
 
 Attach points: for a 2D tissue the CLI uses `ReactionNetwork` +
 `MichaelisMenten` during lowering and then runs its own operator split in
@@ -1023,15 +1090,14 @@ and ledger.
 
 Device: assemble face fluxes, update fine and coarse cells, combine them and
 total the wall balance, all in double-single arithmetic; in the coupled path
-the kernel reads the projected staggered velocity for limited second-order
-upwind advection and the
-body mask for zero-speed penalized faces. From 65,536 cells the device also
+the 2D kernel reads the staggered velocity supplied by the host for limited
+second-order upwind advection. Moving-interface velocities are already
+relative to the body when uploaded. From 65,536 cells the device also
 runs the V-cycle-preconditioned double-single 2D pressure projection over the
 predicted face velocities, and the reaction path runs its zero-velocity
 diffusion step on the same transport kernel. The 3D coupled path reaches the
-device at 32,768 cells: a geometric V-cycle projects the pressure, the
-projected velocity stays device-resident, and the 3D transport kernel advances
-against it; the staggered advection flux remains on the host.
+device at 32,768 cells. A geometric V-cycle projects the pressure, the host
+advances the staggered advection flux and the device advances diffusion.
 
 Both 2D thermal paths reach the device, conduction-only and coupled; the 3D
 conduction path reaches it at 65,536 cells, the 3D coupled path at 32,768, and
@@ -1125,13 +1191,13 @@ steps one uniform grid.
 | 3D MPM resampling | 90 → 144 particles by 54 splits; max particle axis 0.0298 → 0.0250 m; max stretch 1.492 → 1.499; mass exact, energy change 0; total-energy drift 6.866e-2 vs 3.002e-1 J | `physis-mpm` `resample3d` test |
 | 3D SSA threshold sweep | thresholds 1/100/1000 mean O₂ 242.27–242.41 (0.06% spread); resolved continuum 232.07 (0.79% from SSA); dt = 0.1 worst offset 5.28% | `physis-reaction` `spatial3d_threshold` test |
 | 3D tissue result | 16×8×8 grid, 202 steps, 555 warm-up steps, before 33,068,903,301, inflow 22,326,835,493, consumed 20,665,379,430, after 34,730,359,364 molecules, integer balance exact, diffusion length 1.2221565628142982e-4 m vs 1.2598815766974242e-4 m analytic (2.99%) | `physis run examples/tissue_oxygen_3d.phys --backend cpu` |
-| 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,454,260,274, inflow 61,177,699,066, outflow 39,276,072,246, consumed 20,275,984,722, after 34,079,902,372 (exact); diffusion length 1.1889037853277545e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
+| 3D tissue tau-leaping | same grid via `--spatial-tau`: before 32,453,497,716, inflow 61,177,365,919, outflow 39,275,744,998, consumed 20,276,170,440, after 34,078,948,197 (exact); diffusion length 1.1888931253166483e-4 m (5.63% error) | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu` |
 | 3D spatial tau-leaping (slab) | tissue slab: tau mean 231.22, exact SSA mean 230.25, continuum 232.10 (tau error 0.38%, SSA 0.80%) | `physis-reaction` `spatial3d_tau` test |
 | Adaptive conduction result | 128×128 grid, 3 steps, 268 bricks, 4 splits, 0 merges, cells per level [16128, 1024], zero register residual, relative energy drift 0.0 | `physis run examples/conduction_2d.phys --amr` |
 | 3D MPM material validation | z-bar J2 yields at 1000.001 Pa, residual ε_zz 0.019815; damage peak 198.390 Pa vs f_t 200 Pa, dissipated 6.0535e-3 J vs G_c·A 5.7600e-3 J; wave speed 9.9863 m/s | `physis-mpm` `material_3d` test |
-| 3D refine (octree) | 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× vs flat, 0.0 register residual | `physis-space` `refine3d` test |
+| 3D refine (octree) | 18 splits, 9 merges, relative drift 1.308e-15, L1 error gain 6.05× vs flat, 0.0 register residual | `physis-space` `refine3d` test |
 | Tiled conduction result | 128 × 128 cells, 3 steps, 16 bricks of 32 × 32 cells, fine 6.2% / coarse 62.5% / asleep 31.2%, 30 skipped brick-steps, zero energy drift | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu` |
-| MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.0490595760974307 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
+| MPM soft-body result | 64 particles on an 8 × 8 × 4 grid, 1172 steps, centre of mass 0.24987722237812182 m, velocity -0.04905957609743071 m/s, relative mass drift 1.1314374773249987e-15 | `physis run examples/soft_block_2d.phys` |
 | Tissue run | 31 × 31 cells, 171 steps, 3942 warm-up steps, supplied 1.4942020171648122e-9 mol, consumed 1.4942019373283121e-9 mol, wall flux 7.47101008582406e-8 mol/(m² s) | `physis run examples/tissue_oxygen_2d.phys --backend cpu` |
 | Penetration depth | 2.6406140421257493e-4 m measured vs 2.5819888974716116e-4 m analytic | same run |
 | Reaction diffusion threshold | 65,536 cells (256×256); 961 cells prints the host note | `DEVICE_DIFFUSION_MIN_CELLS` in `crates/physis-cli/src/gpu.rs`; `physis run examples/tissue_oxygen_2d.phys --backend gpu` |
@@ -1197,7 +1263,7 @@ note: body `Sphere`: rigid-body motion (translation/rotation through the grid) i
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; interface traction/torque and body motion are not integrated
 note: law `FluidMomentum`: momentum is not integrated in the 3D reference solve; the run is conduction only and buoyancy is advisory
 note: field `v`: the 3D conduction solve does not advect; the declared velocity is not applied
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used by the 3D conduction solve
@@ -1308,7 +1374,7 @@ The coupled run on the CPU:
 ```text
 note: body `Sphere`: no gravity is declared, so translation is held at the initial position and the declared velocity is not applied; free translation is integrated when the body declares `gravity`, while rotation about the centre is integrated from the interface torque (initial omega = 0 rad/s)
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, driving the body's translation and rotation
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
@@ -1384,7 +1450,8 @@ The reaction run:
 ```text
 note: couple `CapillaryWall`: the permeable wall is integrated as `J = p (c_blood - c_wall)` per boundary face with p = 0.005 m/s and c_blood = 0.01 mol/m³ on the x = 0 face
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
-note: products of `AerobicRespiration` (CO2, H2O, ATP) are not tracked by the reference solve
+note: reaction `AerobicRespiration` products (CO2, H2O, ATP) are tracked as tissue totals
+note: species `Glucose` has no tissue field and is buffered at 1 mol/m³. Its reservoir exchange contributes to element supply
 note: target: the reference CPU solve ignores the accelerator hint
 note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
 grid: 31 x 31 cells (3.2258064516129034e-5 m per cell)

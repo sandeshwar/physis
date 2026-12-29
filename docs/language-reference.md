@@ -102,6 +102,9 @@ Semantic diagnostics are `path: error: Declaration: message` or
 source span because the AST does not retain spans. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
+- cyclic property references, duplicate declarations of the same kind
+  and repeated bindings within a scope. A species and its concentration
+  field can share a name;
 - unparseable units and dimensionally unbalanced equations, `let` annotations
   and field declarations;
 - illegal differential-operator operands and inconsistent topological forms;
@@ -328,9 +331,12 @@ The spelling of a derivative and the inferred frame are then checked:
 | Source | AST | Rule |
 | --- | --- | --- |
 | `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian fields; rejected on a Lagrangian field |
+| `∂T/∂x`, `∂T/∂y`, `∂T/∂z` | `Expr::Partial { var, .. }` | divide the dimension by length and preserve the frame |
 | `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian fields; rejected on a Eulerian field |
 
-`d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
+`d/dt` sets `var` to `t`. The parser accepts any identifier after `∂`, but
+the checker supports only `t`, `x`, `y` and `z`. Only `∂/∂t` and `D/Dt`
+count as time derivatives in a conservation claim. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
 is rejected: use an explicit `D/Dt` to convert the body-local quantity.
 
@@ -555,7 +561,10 @@ diag/field.phys:1:9: error: expected `:`
 ```
 
 Fields carry no frame annotation; a top-level field is Eulerian by
-construction. The checker validates the unit and resolves the `over` domain.
+construction. The checker resolves the `over` domain and checks the dimension
+and form of the initialiser against the field type. A bare number or vector
+component inherits the declared unit. A quantity with its own unit must have
+the declared dimension.
 The topological form comes from the type name, not the `@` marker when the type
 name is known: `Scalar<K> @Cell` is a 0-form sampled at cells, as described in
 [Topological forms](#topological-forms-and-operator-legality).
@@ -621,6 +630,11 @@ spacing), `gravity` (released translation) and `vel` (initial particle
 velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
 smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
 domain and one `solve` block.
+
+An elastic body can specify `fluid: Water` to exchange momentum with the
+3D incompressible flow. The named material supplies density (`rho` or `rho0`)
+and dynamic viscosity (`mu`). See
+[`soft_block_fluid_3d.phys`](../examples/soft_block_fluid_3d.phys).
 
 The inelastic model is also selected by body properties:
 
@@ -758,10 +772,10 @@ stoich-term   = [ number ] ident ;
 ```
 
 A reaction has exactly one stoichiometric equation, followed by ordinary
-bindings such as `rate`. Coefficients are parsed as numeric tokens and must be
-integers for the checker. `conserves` is again a list of names; the checker does
-not use it to choose which balances to perform, because it checks atoms, molar
-mass and charge for every reaction with known species.
+bindings such as `rate`. The checker resolves each name in the `over` set and
+checks for integer coefficients on both sides even when a species is unknown.
+The checker balances atoms, molar mass and charge for every reaction with
+known species, regardless of the `conserves` list.
 
 ```phys
 reaction AerobicRespiration over Tissue conserves atoms, energy {
@@ -819,10 +833,15 @@ diag/couple.phys:1:10: error: expected `on`
 ```
 
 The checker resolves the surface identifiers in the set, resolves every
-restricted boundary variable such as `T|_S`, and rejects an equation whose two
-sides carry different dimensions. It does not enforce flux continuity, Newton's
-third law, or that the named surface is actually the boundary of the declared
-set; those remain blueprint intent.
+restricted boundary variable such as `T|_S`, and checks `let` bindings,
+equations and assignments for dimensional agreement. A membrane's `flux(C)`
+takes a scalar concentration and returns a normal molar flux in mol/(m²·s).
+
+The rigid-body solver supports no-slip in the form
+`v|_S == Sphere.vel + Sphere.omega × (x - Sphere.pos)`. It accepts the stress
+traction and its force and torque integrals shown in
+[`hot_sphere_2d.phys`](../examples/hot_sphere_2d.phys). Lowering rejects
+other mechanical conditions even when their units match.
 
 ### `solve`
 
@@ -858,8 +877,10 @@ diag/solve.phys:1:29: error: expected `:`
 
 The checker resolves `refine` targets as declared domains or bodies, `surrogate`
 targets as declared laws or reactions, and the parameters mentioned by a
-`refine` guard or a `sleep` setting. Setting names and values are otherwise
-unvalidated at check time. `physis run` accepts a horizon and
+`refine` guard or a `sleep` setting. The checker rejects repeated settings.
+At run time the solver rejects repeated named arguments and requires
+`max_courant` and `error_bound` to be positive dimensionless numbers.
+`physis run` accepts a horizon and
 `timestep: local_cfl(max_courant: …)`; it reports `refine`, `sleep` and `target`
 as advisory notes, and rejects any other `timestep` setting with status `2`.
 
@@ -921,8 +942,9 @@ cover.
   They do not enforce flux continuity, traction balance, or that the named
   surface is the boundary of the set.
 - **Solve validation.** Only `refine`, `surrogate`, and arbitrary settings are
-  parsed. Target references and guard parameters are checked; setting names and
-  values are not. `physis run` supports only a horizon and
+  parsed. The checker validates target references, guard parameters and
+  unique setting names. The supported values are checked during lowering.
+  `physis run` supports only a horizon and
   `local_cfl(max_courant: …)`.
 - **ASCII spellings.** `grad`, `div`, `curl`, `dot`, `cross`, `d/dt`, and
   `D/Dt` exist. The blueprint's `integral` spelling is not implemented: there is
@@ -933,7 +955,9 @@ cover.
   `(v · ∇)v` advection case.
 - **Runtime scope.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
-  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
+  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. Each
+  law uses the density property it names (`rho` or `rho0`). Momentum and
+  fluid energy must use the same material and density property. When a
   `conserves momentum` (or `conserves mass`) law is present it integrates
   incompressible flow with Boussinesq buoyancy reading the temperature field
   and Brinkman no-slip on the body, operator-split as momentum prediction,
@@ -953,7 +977,8 @@ cover.
   same fluid/solid thermal laws and couple, on a cell-centred `Grid3D`. A
   momentum law lowers to the 3D coupled flow path; the default grid above the
   coupled solver's 64,000-cell budget (including the 80³ example) stays
-  conduction-only, while an explicit `--grid` runs the coupled solve. A body
+  conduction-only. Pass `--grid 32` to run the coupled solve. Only a body
+  released by nonzero gravity can exceed the budget with `--grid`. A body
   that declares `gravity` translates and rotates through the grid; a body
   without gravity is held. The coupled path puts the projection and thermal
   diffusion on the device at 32,768 cells or more and keeps them on the host
@@ -991,8 +1016,8 @@ cover.
   `fracture_strength`/`fracture_energy` select J2 plasticity or scalar damage,
   and `grip_velocity` pulls the end layers apart. The run reports the particle
   count, centre-of-mass height and velocity, mass drift, and the plasticity or
-  damage figures with `backend: cpu (mpm)`. That path is not coupled to a fluid
-  solve.
+  damage figures with `backend: cpu (mpm)`. Fluid coupling requires an
+  elastic body.
 - **GPU integration.** `physis-gpu` has a working Metal five-point stencil,
   double-single transport and coupled-transport steps, a double-single
   V-cycle-preconditioned pressure projection, and a geometric V-cycle for the

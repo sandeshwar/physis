@@ -843,21 +843,15 @@ impl Patch3 {
             return;
         }
         let max_level = self.used_max_level();
-        let substeps = 1u32 << max_level;
-        for sub in 0..substeps {
-            for level in 0..=max_level {
-                if sub % (1u32 << (max_level - level)) != 0 {
-                    continue;
-                }
-                let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, flow, step_dt);
-            }
+        let cycles =
+            crate::refine::thermal::Transport::Uniform(0.0).cycles(flow.velocity, dt, max_level);
+        for _ in 0..cycles {
+            self.step_level(0, max_level, flow, dt / cycles as f64);
+            self.stats.peak_pending = self.stats.peak_pending.max(self.pending_mass());
         }
-        let pending = self.pending_mass();
-        self.stats.peak_pending = self.stats.peak_pending.max(pending);
     }
 
-    fn step_level(&mut self, level: u8, flow: &Flow3, dt: f64) {
+    fn step_level(&mut self, level: u8, max_level: u8, flow: &Flow3, dt: f64) {
         let entries: Vec<(CellId3, f64)> = self
             .registers
             .iter()
@@ -869,6 +863,14 @@ impl Patch3 {
         for (id, mass) in entries {
             self.registers.remove(&id);
             self.add_cell(id, mass / volume);
+        }
+
+        // Both fine ticks must read the same old coarse state, including
+        // transfers from the previous window but none from this one.
+        if level < max_level {
+            for _ in 0..2 {
+                self.step_level(level + 1, max_level, flow, dt * 0.5);
+            }
         }
 
         let keys: Vec<Key3> = self

@@ -3,8 +3,8 @@
 Every performance and accuracy claim in this repository is a measurement. The
 `xtask bench` suite re-measures the ones that would otherwise regress silently
 and compares them with the committed baseline in
-[`benchmarks.json`](benchmarks.json). CI runs the check on macOS, where the
-timing numbers are meaningful.
+[`benchmarks.json`](benchmarks.json). The GPU throughput comparison requires
+the same adapter as the baseline.
 
 ```sh
 # Measure and print the metrics as JSON.
@@ -172,13 +172,10 @@ stdout:
 }
 ```
 
-## CI
+## Running the checks
 
-`.github/workflows/ci.yml` runs:
-
-- `fmt, clippy, test` on macOS, Ubuntu and Windows. GPU tests skip cleanly when
-  no adapter is present (`device_or_skip` in `crates/physis-gpu/tests`).
-- `benchmark baseline` on macOS only: builds `physis-cli` in release mode (the
-  tissue fixture runs through it) and runs
-  `cargo run --release -p xtask -- bench --check`. Timing on other runners is
-  meaningless, so it is not attempted there.
+This checkout includes no CI workflow. Run the commands above locally or
+add them to a runner with the reference hardware. The tissue fixture asks
+Cargo to build the CLI with the benchmark's profile and target directory,
+then uses the executable Cargo reports. Set `PHYSIS_BIN` to an explicit CLI
+path to benchmark a different binary. That override bypasses the build.

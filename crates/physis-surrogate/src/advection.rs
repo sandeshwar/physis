@@ -177,7 +177,10 @@ impl AdvectionOperator {
 
     /// Applies the operator to a field without any conservation fix-up.
     pub fn apply(&self, field: &Field) -> Field {
-        let mut coefs = self.basis.analysis(field);
+        self.apply_coefficients(self.basis.analysis(field))
+    }
+
+    fn apply_coefficients(&self, mut coefs: Vec<Complex>) -> Field {
         for q in 0..self.basis.ny() {
             let qs = FourierBasis::signed(q, self.basis.ny());
             for p in 0..self.basis.nx() {
@@ -363,8 +366,10 @@ impl Surrogate for AdvectionOperator {
     type Error = RegimeError;
 
     fn step(&self, state: &Field) -> Result<Field, Self::Error> {
-        self.regime.check(state, &self.basis)?;
+        self.regime.check_field(state)?;
+        let coefs = self.basis.analysis(state);
+        self.regime.check_tail(self.basis.tail_fraction(&coefs))?;
         self.regime.check_velocity(self.velocity)?;
-        Ok(self.apply(state))
+        Ok(self.apply_coefficients(coefs))
     }
 }

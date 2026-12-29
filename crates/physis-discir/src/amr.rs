@@ -45,10 +45,9 @@
 //! worse. Refinement pays off when the fine structure crosses the solution
 //! front; it is not a general substitute for resolving the medium.
 //!
-//! The adaptive kernel carries one conserved scalar. The coarse–fine register
-//! conserves its mass exactly; the reported energy is the same total weighted
-//! by the config's constant capacity, so with the default unit capacity the
-//! two relative drifts coincide.
+//! With local thermal fields each cell stores temperature, and the conserved
+//! quantity is heat. Unweighted temperature integrals can vary when cells
+//! have different capacities.
 //!
 //! # Example
 //!
@@ -76,6 +75,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use physis_space::Key;
+use physis_space::refine::thermal::{ThermalGrid, Transport};
 use physis_space::refine::{BRICK_SIDE, Flow, Patch, RefineError, cell_size};
 
 use crate::field::{FaceVector2D, Scalar2D};
@@ -138,6 +138,7 @@ pub struct AmrDomain {
     patch: Patch,
     config: AmrConfig,
     refining: bool,
+    thermal: Option<ThermalGrid<2>>,
 }
 
 impl AmrDomain {
@@ -151,6 +152,7 @@ impl AmrDomain {
             patch,
             config,
             refining: true,
+            thermal: None,
         })
     }
 
@@ -165,7 +167,37 @@ impl AmrDomain {
             patch,
             config,
             refining: false,
+            thermal: None,
         })
+    }
+
+    /// Attach cell-centred physical coefficients from the base grid. Children
+    /// inherit the base material. The uniform capacity and diffusivity in the
+    /// configuration no longer control the transport or energy ledger.
+    pub fn with_thermal_fields(
+        mut self,
+        diffusivity: &Scalar2D,
+        capacity: &Scalar2D,
+    ) -> Result<Self, String> {
+        let grid = diffusivity.grid();
+        let dimensions = [grid.nx(), grid.ny()];
+        if diffusivity.location() != Location::Cell
+            || capacity.location() != Location::Cell
+            || !capacity.on_grid(grid)
+            || dimensions != self.patch.base_extent().map(|v| v as usize)
+            || (grid.dy() - grid.dx()).abs() > 1e-12 * grid.dx()
+        {
+            return Err(
+                "AMR thermal fields must share the isotropic base grid at cell centres".into(),
+            );
+        }
+        self.thermal = Some(ThermalGrid::new(dimensions, grid.dx(), |[i, j]| {
+            (
+                diffusivity.value(i as isize, j as isize),
+                capacity.value(i as isize, j as isize),
+            )
+        })?);
+        Ok(self)
     }
 
     pub fn patch(&self) -> &Patch {
@@ -185,9 +217,26 @@ impl AmrDomain {
         self.patch.mass()
     }
 
-    /// Capacity-weighted volume integral (`capacity * mass`).
+    /// Capacity-weighted volume integral in physical units for thermal fields.
     pub fn energy(&self) -> f64 {
-        self.config.capacity * self.patch.mass()
+        let Some(fields) = &self.thermal else {
+            return self.config.capacity * self.patch.mass();
+        };
+        let mut sum = crate::KahanSum::new();
+        for (key, brick) in self.patch.bricks() {
+            let level = key.level();
+            let volume = fields.volume(level);
+            let origin = key.tile().map(|v| i64::from(v) * BRICK_SIDE as i64);
+            for (mut offset, &temperature) in brick.values().iter().enumerate() {
+                let cell = origin.map(|base| {
+                    let global = base + (offset % BRICK_SIDE) as i64;
+                    offset /= BRICK_SIDE;
+                    global
+                });
+                sum.add(fields.at(level, cell).capacity * temperature * volume);
+            }
+        }
+        sum.value()
     }
 
     /// Number of cells at each level, indexed by level.
@@ -207,7 +256,9 @@ impl AmrDomain {
     pub fn indicators(&self) -> BTreeMap<Key, f64> {
         match self.config.indicator {
             Indicator::Gradient => self.patch.gradients(),
-            Indicator::FluxResidual => flux_residuals(&self.patch, &self.config),
+            Indicator::FluxResidual => {
+                flux_residuals(&self.patch, &self.config, self.thermal.as_ref())
+            }
         }
     }
 
@@ -237,7 +288,11 @@ impl AmrDomain {
                 merged.insert(parent);
             }
         }
-        let second = self.indicators();
+        let second = if merged.is_empty() {
+            first
+        } else {
+            self.indicators()
+        };
         for (key, indicator) in second {
             if indicator > config.refine_threshold
                 && key.level() < config.max_level
@@ -251,22 +306,39 @@ impl AmrDomain {
 
     /// Advances the patch by one coarse interval.
     pub fn advance(&mut self) {
+        self.advance_interval();
+        if self.thermal.is_some() {
+            // A caller may read the temperature field or regrid immediately.
+            self.patch.flush_registers();
+        }
+    }
+
+    fn advance_interval(&mut self) -> f64 {
         let flow = Flow::new(self.config.velocity);
+        let transport = match &self.thermal {
+            Some(fields) => Transport::Thermal(fields),
+            None => Transport::Uniform(self.config.diffusivity),
+        };
         self.patch
-            .advance_with_diffusion(&flow, self.config.dt, self.config.diffusivity);
+            .advance_transport(&flow, self.config.dt, transport)
     }
 
     /// Runs `intervals` coarse intervals and measures the outcome.
     pub fn run(&mut self, intervals: u32) -> AmrRunReport {
         let clock = Instant::now();
+        self.patch.flush_registers();
+        let mut boundary_heat = crate::KahanSum::new();
         let mass_start = self.mass();
         let energy_start = self.energy();
         let before = self.patch.stats();
-        for _ in 0..intervals {
+        for interval in 0..intervals {
+            if interval != 0 && self.thermal.is_some() {
+                self.patch.flush_registers();
+            }
             if self.refining {
                 self.adapt();
             }
-            self.advance();
+            boundary_heat.add(self.advance_interval());
         }
         let in_flight = self.patch.pending_net();
         let closed = self.patch.flush_registers();
@@ -291,6 +363,7 @@ impl AmrDomain {
             mass_end,
             energy_start,
             energy_end,
+            boundary_heat: boundary_heat.value(),
             cells_per_level: self.cells_per_level(),
             elapsed: clock.elapsed(),
         }
@@ -336,6 +409,8 @@ pub struct AmrRunReport {
     pub mass_end: f64,
     pub energy_start: f64,
     pub energy_end: f64,
+    /// Net heat entering through the outer boundary, in joules.
+    pub boundary_heat: f64,
     /// Cells at each level, indexed by level.
     pub cells_per_level: Vec<usize>,
     pub elapsed: Duration,
@@ -352,9 +427,9 @@ impl AmrRunReport {
         relative(self.mass_drift(), self.mass_start)
     }
 
-    /// Absolute change in the capacity-weighted total.
+    /// Signed heat balance after accounting for boundary transport.
     pub fn energy_drift(&self) -> f64 {
-        self.energy_end - self.energy_start
+        self.energy_end - self.energy_start - self.boundary_heat
     }
 
     /// [`Self::energy_drift`] relative to the initial total.
@@ -515,14 +590,22 @@ fn relative(drift: f64, initial: f64) -> f64 {
 }
 
 /// Largest flux divergence of the `AdvectionDiffusion` model in each brick.
-fn flux_residuals(patch: &Patch, config: &AmrConfig) -> BTreeMap<Key, f64> {
+fn flux_residuals(
+    patch: &Patch,
+    config: &AmrConfig,
+    thermal: Option<&ThermalGrid<2>>,
+) -> BTreeMap<Key, f64> {
     let side = BRICK_SIDE;
     let padded = side + 2;
     let view = CellView::of(patch);
+    let extent = patch.base_extent();
     let mut out = BTreeMap::new();
     for (key, _) in patch.bricks() {
         let level = key.level();
         let h = cell_size(level);
+        // The brick halo is inside the padded grid. Extend boundary cells
+        // there for Neumann walls, sampling neighbours at internal faces.
+        let last = extent.map(|n| (n << level) - 1);
         let tile = key.tile();
         let base_x = i64::from(tile[0]) * side as i64;
         let base_y = i64::from(tile[1]) * side as i64;
@@ -539,23 +622,29 @@ fn flux_residuals(patch: &Patch, config: &AmrConfig) -> BTreeMap<Key, f64> {
             continue;
         };
         let mut state = Scalar2D::cell(grid.clone());
+        let mut diffusivity = Scalar2D::constant(grid.clone(), Location::Cell, config.diffusivity);
+        let mut capacity = Scalar2D::constant(grid.clone(), Location::Cell, config.capacity);
         for py in 0..padded {
             for px in 0..padded {
-                let x = (base_x + px as i64 - 1) as f64 * h + 0.5 * h;
-                let y = (base_y + py as i64 - 1) as f64 * h + 0.5 * h;
+                let cell = [
+                    (base_x + px as i64 - 1).clamp(0, last[0]),
+                    (base_y + py as i64 - 1).clamp(0, last[1]),
+                ];
+                let [x, y] = cell.map(|i| (i as f64 + 0.5) * h);
                 state.set_value(px, py, view.sample(x, y));
+                if let Some(fields) = thermal {
+                    let m = fields.at(level, cell);
+                    diffusivity.set_value(px, py, m.conductivity / m.capacity);
+                    capacity.set_value(px, py, m.capacity);
+                }
             }
         }
         state.set_bounds(Bounds::neumann());
         let model = AdvectionDiffusion::from_fields(
             FaceVector2D::uniform(&grid, config.velocity),
-            Scalar2D::constant(grid.clone(), Location::Cell, config.diffusivity),
+            diffusivity,
         )
-        .with_capacity(Scalar2D::constant(
-            grid.clone(),
-            Location::Cell,
-            config.capacity,
-        ))
+        .with_capacity(capacity)
         .with_scheme(AdvectionScheme::Upwind)
         .with_bounds(Bounds::neumann());
         let fluxes = face_fluxes(&state, &model);

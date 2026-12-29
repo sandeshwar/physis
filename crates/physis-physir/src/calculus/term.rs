@@ -187,7 +187,7 @@ pub enum TermKind {
     Curl(Box<Term>),
     /// A bare nabla, as in the advection operator `(v · ∇)v`.
     GradOp,
-    /// A time derivative `∂x/∂t` at fixed position.
+    /// A partial derivative with respect to time or a Cartesian coordinate.
     Partial {
         /// The differentiated variable.
         var: String,
@@ -477,14 +477,27 @@ impl Term {
         })
     }
 
-    /// `∂self/∂var`. Time derivatives divide the dimension by time and keep
-    /// the frame, so that [`super::check_frames`] can reject a Eulerian
-    /// derivative of a Lagrangian quantity.
+    /// `∂self/∂var` for time `t` or Cartesian coordinates `x`, `y`, `z`.
+    /// As with [`Self::from_parts`], [`super::check_forms`] reports an
+    /// unsupported variable. Use [`Self::try_partial`] for source expressions.
     pub fn partial(self, var: impl Into<String>) -> Term {
-        let statics = Statics::new(per_time(self.dimension()), self.form(), self.frame());
+        let var = var.into();
+        let shape = partial_shape(self.statics.shape(), &var).unwrap_or(self.statics.shape());
+        self.partial_with_shape(var, shape)
+    }
+
+    /// Constructs a derivative, rejecting unknown variables and dimension overflow.
+    pub fn try_partial(self, var: impl Into<String>) -> Result<Term, Diagnostic> {
+        let var = var.into();
+        let shape = partial_shape(self.statics.shape(), &var)?;
+        Ok(self.partial_with_shape(var, shape))
+    }
+
+    fn partial_with_shape(self, var: String, shape: Shape) -> Term {
+        let statics = Statics::new(shape.dimension, shape.form, self.frame());
         Term {
             kind: TermKind::Partial {
-                var: var.into(),
+                var,
                 expr: Box::new(self),
             },
             statics,
@@ -922,15 +935,27 @@ pub(crate) fn curl_shape(input: Shape) -> Result<Shape, Diagnostic> {
     }
 }
 
-pub(crate) fn partial_shape(input: Shape) -> Shape {
+pub(crate) fn partial_shape(input: Shape, var: &str) -> Result<Shape, Diagnostic> {
+    let base = match var {
+        "t" => Base::Time,
+        "x" | "y" | "z" => Base::Length,
+        _ => {
+            return Err(diagnostic(format!(
+                "unsupported derivative variable `{var}`, expected t, x, y or z"
+            )));
+        }
+    };
+    Ok(Shape {
+        dimension: dimension_quotient(input.dimension, base_dimension(base))?,
+        form: input.form,
+    })
+}
+
+pub(crate) fn material_derivative_shape(input: Shape) -> Shape {
     Shape {
         dimension: per_time(input.dimension),
         form: input.form,
     }
-}
-
-pub(crate) fn material_derivative_shape(input: Shape) -> Shape {
-    partial_shape(input)
 }
 
 pub(crate) fn transpose_shape(input: Shape) -> Result<Shape, Diagnostic> {
@@ -961,6 +986,24 @@ pub(crate) fn integral_shape(integrand: Shape, measure: Option<&str>) -> Shape {
 
 fn apply_shape(function: &str, args: &[Term]) -> Result<Shape, Diagnostic> {
     match function {
+        "flux" => {
+            // Normal molar flux equals concentration times a transfer speed.
+            let [concentration] = args else {
+                return Err(diagnostic("`flux` needs one species concentration"));
+            };
+            let molar_density =
+                dimension_quotient(base_dimension(Base::Amount), measure_dimension(Some("dV")))?;
+            if concentration.form() != Form::Point || concentration.dimension() != molar_density {
+                return Err(diagnostic("`flux` needs a scalar concentration in mol/m³"));
+            }
+            Ok(Shape {
+                dimension: per_time(dimension_product(
+                    molar_density,
+                    base_dimension(Base::Length),
+                )?),
+                form: Form::Point,
+            })
+        }
         "min" | "max" => {
             let mut shapes = args.iter().map(Term::statics);
             let first = shapes

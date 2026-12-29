@@ -118,6 +118,8 @@ pub struct Reaction {
     name: String,
     substrates: Vec<(SpeciesIndex, u32)>,
     products: Vec<(SpeciesIndex, u32)>,
+    /// Gross per-event demand, including repeated terms and catalysts.
+    required: Vec<(SpeciesIndex, u64)>,
     /// Substrate species repeated per stoichiometric coefficient.
     expanded: Vec<SpeciesIndex>,
     /// Net change per species, `products − substrates`.
@@ -169,6 +171,23 @@ impl Reaction {
     #[must_use]
     pub fn expanded_substrates(&self) -> &[SpeciesIndex] {
         &self.expanded
+    }
+
+    /// Largest number of successive firings possible without replenishment
+    /// from other channels. Catalysts must be present for the first firing,
+    /// but each event returns them before the next one.
+    pub(crate) fn firing_limit(&self, counts: &[u64]) -> u64 {
+        let mut limit = u64::MAX;
+        for &(kind, needed) in &self.required {
+            if counts[kind] < needed {
+                return 0;
+            }
+            let change = self.delta(kind);
+            if change < 0 {
+                limit = limit.min(1 + (counts[kind] - needed) / change.unsigned_abs());
+            }
+        }
+        limit
     }
 
     /// True when the reaction leaves the total molecule count unchanged.
@@ -354,7 +373,17 @@ impl ReactionNetwork {
         net.retain(|(_, delta)| *delta != 0);
         net.sort_unstable_by_key(|(index, _)| *index);
 
+        let mut needed = vec![0_u64; self.species.len()];
+        for &(kind, coefficient) in &substrates {
+            needed[kind] += u64::from(coefficient);
+        }
+        let required = needed
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, n)| n > 0)
+            .collect();
         self.reactions.push(Reaction {
+            required,
             name: spec.name,
             substrates,
             products,
@@ -363,6 +392,27 @@ impl ReactionNetwork {
             law: spec.law,
         });
         Ok(self.reactions.len() - 1)
+    }
+
+    /// Returns an open network in which each named reservoir species
+    /// participates in the rate law but is restored after every reaction.
+    /// Use the original reactions to account for exchange with the reservoirs.
+    #[must_use]
+    pub fn with_buffers(mut self, reservoirs: &[SpeciesIndex]) -> Self {
+        for reaction in &mut self.reactions {
+            reaction.net.retain(|(kind, _)| !reservoirs.contains(kind));
+            reaction
+                .products
+                .retain(|(kind, _)| !reservoirs.contains(kind));
+            reaction.products.extend(
+                reaction
+                    .substrates
+                    .iter()
+                    .filter(|(kind, _)| reservoirs.contains(kind))
+                    .copied(),
+            );
+        }
+        self
     }
 
     /// Net stoichiometry matrix, indexed `[species][reaction]`.
@@ -444,6 +494,17 @@ impl ReactionNetwork {
             .reactions
             .iter()
             .map(|reaction| {
+                if reaction.required.iter().any(|&(kind, n)| counts[kind] < n) {
+                    return 0.0;
+                }
+                if let RateLaw::MassAction(law) = reaction.law {
+                    // The deterministic convention is k c^m. Each successive
+                    // factor samples a different molecule of that species.
+                    let factors = reaction.required.iter().flat_map(|&(kind, n)| {
+                        (0..n).map(move |i| (counts[kind] - i) as f64 / volume)
+                    });
+                    return volume * (law.rate_constant * factors.product::<f64>());
+                }
                 let substrates: Vec<u64> = reaction
                     .expanded
                     .iter()
@@ -467,8 +528,8 @@ impl ReactionNetwork {
                 what: "count vector",
             });
         }
-        for &(species, delta) in &reaction.net {
-            if delta < 0 && counts[species] < delta.unsigned_abs() {
+        for &(species, needed) in &reaction.required {
+            if counts[species] < needed {
                 return Err(NetworkError::NegativePopulation {
                     species: self.species[species].clone(),
                     reaction: reaction.name.clone(),

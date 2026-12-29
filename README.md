@@ -9,17 +9,17 @@ numerical code; the blueprint in
 describes that target.
 
 The repository now runs a vertical slice end to end: `physis check` parses and
-semantically checks a module, and `physis run` lowers six reference examples
+semantically checks a module, and `physis run` lowers eight reference examples
 onto the finite-volume, spatial-reaction and material-point solvers. The
 hot-sphere modules (2D and 3D) have a momentum law, so they can run the coupled
 incompressible-flow and thermal path; a module without one takes the
 conduction-only thermal path, in 2D or in 3D. The 2D and 3D conduction paths
 can step on a brick decomposition with `--tiles BX BY [BZ]` (two counts in 2D,
 three in 3D), or with adaptive brick refinement (`--amr`, `--amr-max-level`);
-the coupled and reaction lowerings reject both flags. The thermal step runs on
-Metal with `--backend gpu` in both
-2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
-coupled path. A 2D coupled run also puts the pressure projection on the device
+the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
+compatible wgpu adapter runs the thermal step in both 2D paths, on the 3D
+conduction path and, at 32,768 cells or more, in the 3D coupled path.
+A 2D coupled run also puts the pressure projection on the device
 when the grid has at least 65,536 cells (256×256). Below that threshold the
 projection stays on the host and the run prints a note. The 3D coupled path
 uses the device pressure projection and thermal diffusion at 32,768 cells or
@@ -34,13 +34,14 @@ checks without being lowered.
 
 ## Status
 
-- `physis check` accepts all eight reference examples:
+- `physis check` accepts all nine reference examples:
   `examples/hot_sphere_2d.phys` (`ok: 12 items`),
   `examples/tissue_oxygen_2d.phys` (`ok: 9 items`),
   `examples/capillary_o2.phys` (`ok: 8 items`),
   `examples/hot_sphere_3d.phys` (`ok: 12 items`),
   `examples/conduction_2d.phys` (`ok: 10 items`),
   `examples/soft_block_2d.phys` (`ok: 4 items`),
+  `examples/soft_block_fluid_3d.phys` (`ok: 5 items`),
   `examples/tissue_oxygen_3d.phys` (`ok: 9 items`) and
   `examples/soft_bar_yield_3d.phys` (`ok: 4 items`). It checks names, units,
   dimensions, topological forms, frames, `conserves` claims, stoichiometry, and
@@ -107,9 +108,9 @@ water mean temperature: 293.1517366517635 K
   spatial SSA has no GPU path, so `--backend gpu` prints a note and stays on
   the CPU. `--spatial-tau` instead keeps every cell stochastic and advances it
   with tau-leaping (the default exact hybrid switches the large populations to
-  the continuum limit): the integer ledger still closes exactly (32,454,260,274
-  before, 61,177,699,066 in, 39,276,072,246 out, 20,275,984,722 consumed,
-  34,079,902,372 after) and the diffusion-length error is 5.63%.
+  the continuum limit): the integer ledger still closes exactly (32,453,497,716
+  before, 61,177,365,919 in, 39,275,744,998 out, 20,276,170,440 consumed,
+  34,078,948,197 after) and the diffusion-length error is 5.63%.
   `--spatial-exact` names the default exact hybrid explicitly.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
@@ -121,10 +122,9 @@ water mean temperature: 293.1517366517635 K
   `3.8952375049298194e-16`), sphere `598.3089873403524 K` and water
   `293.15009736380557 K`, agreeing with the CPU sphere mean to `4.8e-15`
   relative. At 96³ the GPU run takes 0.093 s against 0.300 s for the CPU
-  (release, 3.2×). An explicit `--grid` on the 3D module runs the coupled 3D flow
-  instead; at `--grid 32` (32,768 cells, the device threshold) it takes 32
-  steps to 599.5167872879864 K sphere and 293.15005434316697 K water with
-  zero drift on the CPU. `--backend gpu` runs the device pressure projection
+  (release, 3.2×). At `--grid 32` (32,768 cells, the device threshold), the
+  coupled 3D flow takes 32 steps to 599.5167872879864 K sphere and
+  293.15005434316697 K water with zero drift on the CPU. `--backend gpu` runs the device pressure projection
   and thermal diffusion at that size, agreeing with the CPU, while below
   32,768 cells both stay on the host with a note. A gravity-declared 3D body
   translates and rotates through the grid; a body without `gravity` is held.
@@ -161,23 +161,25 @@ water mean temperature: 293.15009736380557 K
   declaration to 64 material points on an 8×8×4 MPM grid and releases the
   block under gravity: `backend: cpu (mpm)`, 1172 steps over 0.005 simulated
   seconds, the centre of mass falling from 0.25 m to 0.24987722237812182 m
-  with velocity -0.0490595760974307 m/s, and a relative mass drift of
+  with velocity -0.04905957609743071 m/s, and a relative mass drift of
   1.1314374773249987e-15. A `SoftBody<Material>` box declaration selects this
   path automatically. It is not coupled to a fluid solve, and damage stays off
   because this module declares no damage model; `--backend gpu` prints a note
   and stays on the CPU.
+- `physis run examples/soft_block_fluid_3d.phys` uses `fluid: Water` to
+  couple an elastic rubber block to a 3D incompressible flow. Water supplies
+  the density and dynamic viscosity for momentum exchange.
 - `physis run examples/soft_bar_yield_3d.phys` selects J2 plasticity from
   `yield_stress: 1000<Pa>` and `hardening: 50<Pa>` and pulls the bar's end
   layers apart with `grip_velocity: 0.02<m/s>`: 90 material points on a
   9×9×16 grid, 871 steps over 0.15 simulated seconds, peak mean von Mises
-  stress 1000.9836892719228 Pa, mean plastic strain 0.01967378397597389 and
-  plastic dissipation 0.014172125934581416 J. A `fracture_strength` /
+  stress 1000.9836892719183 Pa, mean plastic strain 0.019673783975971526 and
+  plastic dissipation 0.01417212593457974 J. A `fracture_strength` /
   `fracture_energy` pair selects scalar tensile damage instead; `spacing` and
   `load_axis` tune the lattice and the loading axis.
 - `capillary_o2.phys` checks but is outside the current run subset: it declares
-  a 3D `SoftVolume3D` tissue domain, which `physis run` does not lower. Its
-  `surrogate` solve clause is accepted; when a solve falls outside the learned
-  operator's regime (as this one would) the run falls back to the FVM reference.
+  a 3D `SoftVolume3D` tissue domain. Lowering stops before its `surrogate`
+  clause can select a solver.
 - The Metal backend in `physis-gpu` measures **2.6e9 cell updates/s** on an
   Apple M4 Max (40-core GPU), 512×512, 100 iterations after warm-up
   ([ADR 0006](docs/adr/0006-gpu-compute-model.md)). Its double-single path costs
@@ -188,21 +190,15 @@ water mean temperature: 293.15009736380557 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace` passes **862 tests** (828 library/integration plus 34
-  doctests; one ignored 12-cell/D cylinder benchmark). `cargo fmt --all --check` and
-  `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
-  `cargo run -p xtask -- bench --check` reports every metric inside its band.
-  The [reproducibility page](docs/reproducibility.md) records the clean-checkout
-  run that measures this count.
 - `physis-mpm` implements the 3D material point method with neo-Hookean
   elasticity, quadratic B-spline transfer and scalar damage with fracture
-  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)). A
-  `SoftBody<Material>` body declaration lowers to MPM particles and runs from
-  `physis run`; its two-way coupling to a 3D incompressible flow and damage
-  integration remain library-level. `physis-surrogate` implements one
-  conservation-bounded learned coarse step
-  ([ADR 0014](docs/adr/0014-learned-surrogates.md)) and is not reachable from
-  `physis run`.
+  energy accounting ([ADR 0013](docs/adr/0013-material-point-method.md)).
+- The default CLI and host bindings enable the `surrogate` feature. A
+  `surrogate` solve clause can select the learned step for 32×32 Neumann
+  conduction on the unit square. The solver checks the trained regime and
+  audits each step. If the problem falls outside the regime or a step exceeds
+  its error bound, it uses the finite-volume reference and reports why
+  ([ADR 0014](docs/adr/0014-learned-surrogates.md)).
 
 See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
@@ -271,8 +267,8 @@ expose 2D and 3D tiled and adaptive brick refinement for the conduction thermal
 paths, and a `surrogate` solve clause now runs the learned step when the
 problem is inside its regime and falls back to the FVM reference otherwise.
 The 3D conduction example on a default 80×80×80 grid is still conduction-only,
-because the default grid is above the coupled solver's 64,000-cell budget; an
-explicit `--grid` runs the coupled 3D solve.
+because the default grid is above the coupled solver's 64,000-cell budget.
+Use `--grid 32` to run the coupled 3D solve.
 
 ## 30-second check
 
@@ -302,9 +298,9 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   path's thermal step;
 - a coupled 3D incompressible-flow and thermal path on a cell-centred `Grid3D`,
   with Boussinesq buoyancy, Brinkman no-slip, a gravity-released `Sphere3D`
-  body (translation and rotation) and the same operator split; an explicit
-  `--grid` selects it, and the default 80³ grid stays conduction-only because
-  it exceeds the coupled solver's 64,000-cell budget;
+  body (translation and rotation) and the same operator split. Only a body
+  released by nonzero gravity with an explicit `--grid` can override the
+  coupled solver's 64,000-cell budget.
 - a conduction-only 3D thermal path for one `Volume3D` domain and one
   `Sphere3D` rigid body, with the same thermal laws and couple but no momentum,
   buoyancy or advection;
@@ -320,9 +316,9 @@ instead, use `cargo run --quiet -p physis-cli -- fmt <file>`.
   or `Box3D` shape, material density `rho`/`rho0`, optional `E` and `nu`,
   optional `gravity`, `vel` and `spacing`, and body-property J2 plasticity
   (`yield_stress`, `hardening`), scalar tensile damage (`fracture_strength`,
-  `fracture_energy`) or tension grips (`grip_velocity`); the body is filled
-  with particles on a background lattice, with no fluid coupling and no
-  GPU path.
+  `fracture_energy`) or tension grips (`grip_velocity`). An elastic body can
+  also declare `fluid: Water` to exchange momentum with a 3D flow. All MPM
+  runs use the CPU.
 
 The thermal solver recognizes the energy equations and temperature
 continuity condition used in the hot-sphere examples. It rejects unsupported
@@ -358,8 +354,8 @@ CLI lowers no-slip flow domains and does not expose resampling. The 3D momentum
 operator uses the TVD-limited second-order upwind scheme.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
-note and the run stays conduction-only (an explicit `--grid` runs the coupled
-solve). The precise list, with the commands used to verify it, is in
+note and the run stays conduction-only. A coarser grid such as `--grid 32`
+selects the coupled solve. The precise list, with the commands used to verify it, is in
 [Runtime limits](docs/language-reference.md#not-yet-implemented). Semantic
 diagnostics also name a declaration rather than a source span because the AST
 does not retain spans.
@@ -373,7 +369,7 @@ does not retain spans.
   the dimensional type system, enforced topological and frame rules, runtime
   scope, and what is still missing.
 - [Grammar](docs/grammar.md): EBNF for the grammar `parser.rs` accepts.
-- [Examples](examples/README.md): the eight reference programs and the C
+- [Examples](examples/README.md): the nine reference programs and the C
   embedding example.
 - [Architecture](docs/architecture.md): the crate map, the seven lowered paths,
   the tiled and adaptive modes, the 3D parity map, the conservation story and
@@ -384,7 +380,7 @@ does not retain spans.
   it.
 
 Every ` ```phys ` block in the reference, quickstart, architecture and example
-documentation, all eight example programs, and the documented check/run output
+documentation, all nine example programs, and the documented check/run output
 are exercised by `crates/physis-cli/tests/docs_snippets.rs`, so the
 documentation cannot drift from the parser, checker or CLI without a test
 failure.
@@ -421,6 +417,7 @@ cargo run --release -p xtask -- bench --check
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
-clippy). CI runs the format, clippy and test commands on macOS, Ubuntu and
-Windows, and the benchmark baseline check on macOS, where the GPU timing is
-meaningful.
+clippy). This checkout includes no CI workflow. Run these checks locally or
+configure them in your own CI. Compare the GPU timing with the published
+baseline on the reference adapter. The [reproducibility page](docs/reproducibility.md)
+records a clean-checkout run and describes how to repeat it.

@@ -216,3 +216,29 @@ fn adaptively_split_run_conserves_mass_and_beats_the_flat_grid() {
     );
     assert!(error_adaptive < error_flat, "refinement did not help");
 }
+
+#[test]
+fn fine_substeps_sample_the_coarse_cell_before_its_update() {
+    let mut patch = Patch3::uniform(2, 0, [2, 1, 1], |_, _, _| 1.0).unwrap();
+    patch.split(Key3::new(0, [1, 0, 0])).unwrap();
+    patch.split(Key3::new(1, [2, 0, 0])).unwrap();
+    let mass = patch.mass();
+    patch.advance(&Flow3::new([1., 0., 0.]), 1.);
+    patch.flush_registers();
+    assert_eq!(patch.mass(), mass);
+    // In a closed box only the two outer walls should change.
+    for x in 1..15 {
+        assert_eq!(patch.average_cell(0, x, 1, 1), Some(1.0), "x = {x}");
+    }
+}
+
+#[test]
+fn oversized_3d_advection_step_is_subdivided() {
+    let mut patch = Patch3::uniform(0, 0, [1; 3], |x, _, _| f64::from(x.floor() == 2.)).unwrap();
+    let mass = patch.mass();
+    patch.advance(&Flow3::new([1., 0., 0.]), 2.);
+    assert_eq!(patch.mass(), mass);
+    for x in 0..8 {
+        assert_eq!(patch.cell_value(0, x, 1, 1), Some(f64::from(x == 4)));
+    }
+}

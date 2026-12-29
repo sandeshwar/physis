@@ -98,6 +98,7 @@ pub struct NodeGrid {
     geometry: Grid3D,
     nodes: usize,
     mass: Vec<f64>,
+    mass_correction: Vec<f64>,
     momentum: Vec<[f64; 3]>,
     force: Vec<[f64; 3]>,
     velocity: Vec<[f64; 3]>,
@@ -111,6 +112,7 @@ impl NodeGrid {
             geometry,
             nodes,
             mass: vec![0.0; nodes],
+            mass_correction: vec![0.0; nodes],
             momentum: vec![[0.0; 3]; nodes],
             force: vec![[0.0; 3]; nodes],
             velocity: vec![[0.0; 3]; nodes],
@@ -207,12 +209,33 @@ impl NodeGrid {
     /// Clears mass, momentum, force and velocity before a scatter.
     pub fn clear(&mut self) {
         self.mass.fill(0.0);
+        self.mass_correction.fill(0.0);
         self.momentum.fill([0.0; 3]);
         self.force.fill([0.0; 3]);
         self.velocity.fill([0.0; 3]);
     }
 
-    /// Sets a node's mass (used when finalising the exact scatter).
+    // Keep the Neumaier correction beside the reusable node storage.
+    pub(crate) fn add_mass(&mut self, node: usize, value: f64) {
+        let total = &mut self.mass[node];
+        let compensation = &mut self.mass_correction[node];
+        let sum = *total + value;
+        *compensation += if total.abs() >= value.abs() {
+            (*total - sum) + value
+        } else {
+            (value - sum) + *total
+        };
+        *total = sum;
+    }
+
+    pub(crate) fn finish_mass(&mut self) -> &[f64] {
+        for (mass, correction) in self.mass.iter_mut().zip(&mut self.mass_correction) {
+            *mass += std::mem::take(correction);
+        }
+        &self.mass
+    }
+
+    /// Sets a node's mass.
     pub fn set_mass(&mut self, node: usize, value: f64) {
         self.mass[node] = value;
     }

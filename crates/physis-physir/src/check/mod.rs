@@ -20,12 +20,14 @@ mod balance;
 mod conservation;
 mod geometry;
 mod interface;
+mod names;
 mod stoichiometry;
 mod world;
 
 use physis_core::Dimension;
 use physis_syntax::{Item, Span};
 
+pub use self::interface::momentum_stress_binding;
 use self::world::World;
 
 use crate::{Diagnostic, Severity};
@@ -36,6 +38,8 @@ use crate::{Diagnostic, Severity};
 /// improve without breaking the negative corpus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    /// A declaration or local binding has already been defined in this scope.
+    DuplicateName { name: String },
     /// Two values that must agree carry different canonical dimensions.
     DimensionMismatch {
         /// The dimension found on the declared or left side.
@@ -246,7 +250,9 @@ pub fn check(items: &[Item]) -> Vec<Diagnostic> {
 pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
     let world = World::from_items(items);
     let mut diagnostics = Vec::new();
+    let mut names = names::Declarations::default();
     for item in items {
+        names.check(item, &mut diagnostics);
         match item {
             Item::Domain(domain) => {
                 diagnostics.extend(balance::check_domain(&world, domain));

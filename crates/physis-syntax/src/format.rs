@@ -237,7 +237,12 @@ fn write_name_list(out: &mut String, names: &[String]) {
 }
 
 fn format_statements(out: &mut String, body: &[Stmt]) {
-    for statement in body {
+    for (index, statement) in body.iter().enumerate() {
+        // A newline is whitespace. Without a delimiter a following signed
+        // left-hand side can become part of the preceding right-hand side.
+        if index > 0 {
+            out.push_str(";\n");
+        }
         out.push_str(INDENT);
         match statement {
             Stmt::Let { name, ty, value } => {
@@ -267,6 +272,8 @@ fn format_statements(out: &mut String, body: &[Stmt]) {
                 write_expr(out, value, 0);
             }
         }
+    }
+    if !body.is_empty() {
         out.push('\n');
     }
 }
@@ -422,6 +429,9 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
                 }
                 write_expr(out, item, 0);
             }
+            if items.len() == 1 {
+                out.push(',');
+            }
             out.push(')');
         }
         Expr::Quantity { value, unit } => {
@@ -483,7 +493,13 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         }
         Expr::Grad(inner) => {
             out.push('∇');
-            write_expr(out, inner, P_UNARY);
+            // A sign following a bare nabla starts a binary expression.
+            let min = if matches!(inner.as_ref(), Expr::Unary { .. }) {
+                P_UNARY + 1
+            } else {
+                P_UNARY
+            };
+            write_expr(out, inner, min);
         }
         Expr::GradOp => out.push('∇'),
         Expr::Divergence(inner) => {
@@ -524,7 +540,14 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         }
         Expr::Abs(inner) => {
             out.push('|');
+            let start = out.len();
             write_expr(out, inner, P_OR + 1);
+            // Adjacent bars form the logical-or token, including when a
+            // nested magnitude is the first or last operand of a sum.
+            if out[start..].starts_with('|') || out.ends_with('|') {
+                out.insert(start, '(');
+                out.push(')');
+            }
             out.push('|');
         }
         Expr::Where(inner) => {
@@ -554,7 +577,9 @@ fn write_string(out: &mut String, value: &str) {
 
 fn expr_prec(expr: &Expr) -> u8 {
     match expr {
-        Expr::Where(_) => 0,
+        // Without a measure token an integral consumes the entire following
+        // expression, including an enclosing equation's equality operator.
+        Expr::Where(_) | Expr::Integral { measure: None, .. } => 0,
         Expr::Binary { op, .. } => bin_prec(*op),
         Expr::Unary { .. }
         | Expr::Grad(_)

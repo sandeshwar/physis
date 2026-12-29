@@ -162,7 +162,7 @@ claims pinned by the docs-snippet tests.
 | S05 | Sleep/wake 64×8 run: 188 intervals, 172 skipped, 108 sleeps, 108 wakes | `188` | `cargo test -p physis-space --test sleep_wake -- --nocapture` prints `sleep/wake run: 188 intervals, 225 skipped, 95 sleeps, 95 wakes`; documented skipped/sleeps/wakes are stale (`172`/`108`/`108`) | stale |
 | S06 | Sleep/wake final mass 16.000000000000007 against 16, relative drift 4.4e-16 | `4.4e-16` | same test prints final mass `15.999999999999998` and relative drift `1.110e-16`; documented mass and drift are stale | stale |
 | S07 | Memory accounting 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat | `10` | `cargo test -p physis-space --test hierarchy -- --nocapture` prints `memory accounting: 10 tiles / 33 KB hierarchical vs 64 tiles / 37 KB flat` | verified |
-| S08 | 3D octree refine run: 18 splits, 9 merges, relative drift 1.453e-15, error gain 1.37× | `18` | `cargo test -p physis-space --test refine3d -- --nocapture` prints the split/merge and error lines | verified |
+| S08 | 3D octree refine run: 18 splits, 9 merges, relative drift 1.308e-15, L1 error gain 6.05× | `18` | `cargo test -p physis-space --test refine3d -- --nocapture` prints the split/merge and error lines | verified |
 
 ## ADR 0008: Reaction kinetics
 
@@ -368,13 +368,13 @@ claims pinned by the docs-snippet tests.
 | T15 | GPU coupled limiter: 50-step GPU vs CPU max relative difference | `1.429e-10` | `cargo test -p physis-gpu --test coupled_transport -- --nocapture` | verified |
 | T16 | GPU coupled limiter: smooth-field 50-step max relative difference | `2.637e-11` | same test | verified |
 | T17 | GPU coupled limiter: 500-step coupled energy drift | `1.910e-15` | same test | verified |
-| T18 | `--spatial-tau` 3D tissue diffusion length (m) | `1.1889037853277545e-4` | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu`; pinned in `docs_snippets.rs` | verified |
+| T18 | `--spatial-tau` 3D tissue diffusion length (m) | `1.1888931253166483e-4` | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu`; pinned in `docs_snippets.rs` | verified |
 | T19 | `--spatial-tau` 3D tissue diffusion-length error (%) | `5.63` | same run and test | verified |
-| T20 | `--spatial-tau` 3D tissue O2 molecules before | `32454260274` | same run and test | verified |
-| T21 | `--spatial-tau` 3D tissue O2 inflow through wall | `61177699066` | same run and test | verified |
-| T22 | `--spatial-tau` 3D tissue O2 outflow through wall | `39276072246` | same run and test | verified |
-| T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `20275984722` | same run and test | verified |
-| T24 | `--spatial-tau` 3D tissue O2 molecules after | `34079902372` | same run and test | verified |
+| T20 | `--spatial-tau` 3D tissue O2 molecules before | `32453497716` | same run and test | verified |
+| T21 | `--spatial-tau` 3D tissue O2 inflow through wall | `61177365919` | same run and test | verified |
+| T22 | `--spatial-tau` 3D tissue O2 outflow through wall | `39275744998` | same run and test | verified |
+| T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `20276170440` | same run and test | verified |
+| T24 | `--spatial-tau` 3D tissue O2 molecules after | `34078948197` | same run and test | verified |
 
 ## Newest validation wave
 

@@ -248,3 +248,38 @@ fn conflicting_exports_preserve_the_module_and_existing_collection() {
     assert!(!out.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rectangular_grid_report_matches_export_spacing() {
+    let path = temp_path("rectangular.phys");
+    let vti = temp_path("rectangular.vti");
+    let source = fs::read_to_string(example("tissue_oxygen_2d.phys")).unwrap();
+    fs::write(
+        &path,
+        source.replace(", 0..1), adaptive", ", 0..0.5), adaptive"),
+    )
+    .unwrap();
+    let output = run(&[
+        "run",
+        path.to_str().unwrap(),
+        "--backend",
+        "cpu",
+        "--grid",
+        "8",
+        "--steps",
+        "1",
+        "--json",
+        "--vti",
+        vti.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json = String::from_utf8(output.stdout).unwrap();
+    let [dx, dy, _] = read_vti(&vti).unwrap().spacing;
+    assert_eq!([dx, dy], [0.000125, 0.0000625]);
+    assert!(
+        json.contains(&format!("\"dx\": {dx:?}, \"dy\": {dy:?}")),
+        "{json}"
+    );
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(vti);
+}
