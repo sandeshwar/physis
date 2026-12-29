@@ -35,8 +35,9 @@ listed below.
   covering every capability-matrix row plus engineering gates, and an
   8-constant registry with sources, uncertainties and code sites),
   validated by `scripts/check-evidence.py` (`--check --check-matrix`,
-  plus `--check-registry` freshness gate in CI) and wired into
-  `.github/workflows/ci.yml`. Production gravity migrated from `9.81` to
+  plus `--check-registry` freshness gate), run locally; a drafted CI
+  workflow was removed before push (push token lacks `workflow` scope).
+  Production gravity migrated from `9.81` to
   the defined standard gravity `9.80665` at all 10 sites (CONST-01;
   −0.034% deviation removed), with affected test pins and documented
   numbers re-pinned. Every registry entry then received an independent
@@ -44,8 +45,8 @@ listed below.
   overstated scopes were corrected (notably the E3 cavity claim now
   covers only Ghia and de Vahl Davis). The capability matrix carries
   E1–E3 evidence levels (no E4/E5 claimed) and the roadmap gained a
-  per-phase status table with Waves 1–3 committed. First green GitHub
-  CI run remains pending the push.
+  per-phase status table with Waves 1–3 committed. There is no CI workflow
+  in the tree; gates run locally via `scripts/fresh-build.sh`.
 - Wave 2 (roadmap Phase 1): added the shared `physis-runtime` crate
   (`crates/physis-runtime`): a solver `Session` lifecycle
   (commit-on-success stepping via a `Stepper` trait, rollback of rejected
@@ -61,10 +62,9 @@ listed below.
   `physis resume` validates/inspects a checkpoint (it does not continue a
   run), and Python gained `checkpoint_info`; the runtime `Session` does not
   yet drive the CLI run loop. See `docs/runtime.md` and ADR 0015.
-  Added `.github/workflows/ci.yml` (fmt/clippy/test on macOS/Ubuntu/Windows;
-  release bench check on macOS) implementing the previously documented but
-  absent CI matrix — unproven until its first GitHub run. Refreshed drifted
-  GPU run pins and claims-audit totals (278 verified / 327 rows).
+  Refreshed drifted GPU run pins and claims-audit totals (278 verified /
+  327 rows). (A CI workflow draft implementing the documented matrix was
+  removed before push — see the Wave 1 bullet above.)
 
 - Wave 3 (roadmap Phases 2-3): added library-level numerical modules in
   `physis-equations` (semi-explicit index-1 DAE solver, 2D periodic tensor

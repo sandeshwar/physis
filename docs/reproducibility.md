@@ -157,26 +157,30 @@ consumed O₂ agree to `2.6e-8` relative. That pair is not a fresh-build stage.
 
 In this debug build `xtask` deliberately skips `gpu_f32_throughput` and
 `tau_leap_speedup` because they need an optimised build; the other ten metrics
-are checked. CI runs the same check from a release build, where the throughput
-metrics are measured too — except on GitHub-hosted `macos-latest`, which is
-not the M4 Max baseline machine, so the GPU throughput metrics are
-masked/skipped there (see `docs/benchmarks.md`, Masked GPU metrics) and the
-deterministic CPU metrics are the guard.
+are checked. Run the same check locally from a release build, where the
+throughput metrics are measured too — except that GPU throughput needs
+baseline-class hardware (Apple M4 Max in `docs/benchmarks.json`), so on
+other machines those metrics are masked/skipped (see
+`docs/benchmarks.md`, Masked GPU metrics) and the deterministic CPU
+metrics are the guard.
 
-The workflow (`.github/workflows/ci.yml`) runs, per job:
+There is no CI workflow in the tree. The gates to run locally before
+pushing are:
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-  and `cargo test --workspace --locked` on macOS, Ubuntu and Windows.
-- On Ubuntu only: `python3 scripts/check-evidence.py --check --check-matrix --check-registry`
+  and `cargo test --workspace --locked`.
+- `python3 scripts/check-evidence.py --check --check-matrix --check-registry`
   (fails if the merged `docs/evidence-registry.json` is missing or stale
   relative to the slices in `docs/evidence/`).
-- On macOS only (benchmark baseline): an explicit release build,
+- Benchmark baseline: an explicit release build,
   `cargo build --release -p physis-cli` (the tissue fixture runs through it),
   then `cargo run --release -p xtask -- bench --check`.
 
-`scripts/fresh-build.sh` and `scripts/check-claims.sh` are local-only and are
-not CI steps. The workflow definition is in the tree; its first green
-GitHub run is still pending push, so CI is not yet proven end-to-end.
+`scripts/fresh-build.sh` bundles the fmt/clippy stages locally, and
+`scripts/check-claims.sh` guards the documented numbers. A drafted GitHub
+Actions workflow implementing this matrix was removed before push (the
+push token lacked the `workflow` scope); re-adding it requires such a
+token.
 
 ## Requirements
 

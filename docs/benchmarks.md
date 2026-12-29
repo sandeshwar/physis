@@ -3,10 +3,11 @@
 Every performance and accuracy claim in this repository is a measurement. The
 `xtask bench` suite re-measures the ones that would otherwise regress silently
 and compares them with the committed baseline in
-[`benchmarks.json`](benchmarks.json). CI runs the check on GitHub-hosted
-macOS (`macos-latest`, which is not the Apple M4 Max baseline machine): the
-deterministic CPU metrics are guarded there, while the GPU throughput
-metrics are masked/skipped (see Masked GPU metrics below).
+[`benchmarks.json`](benchmarks.json). There is no CI workflow in the tree,
+so run the check locally from a release build; the deterministic CPU
+metrics are the guard, while the GPU throughput metrics are
+timing-dependent and masked/skipped unless measured on baseline-class
+hardware (see Masked GPU metrics below).
 
 ```sh
 # Measure and print the metrics as JSON.
@@ -232,20 +233,22 @@ stdout:
 }
 ```
 
-## CI
+## Local gates (no CI workflow in the tree)
 
-`.github/workflows/ci.yml` runs:
+Run locally before pushing (or via `scripts/fresh-build.sh`):
 
-- `fmt, clippy, test` on macOS, Ubuntu and Windows. GPU tests skip cleanly when
-  no adapter is present (`device_or_skip` in `crates/physis-gpu/tests`).
-- Evidence registry check on Ubuntu only:
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo test --workspace --locked`. GPU tests skip cleanly when no
+  adapter is present (`device_or_skip` in `crates/physis-gpu/tests`).
+- Evidence registry check:
   `python3 scripts/check-evidence.py --check --check-matrix --check-registry`
   (the freshness flag fails if `docs/evidence-registry.json` is missing or
   stale relative to the slices in `docs/evidence/`).
-- `benchmark baseline` on macOS only: builds `physis-cli` in release mode (the
-  tissue fixture runs through it) and runs
-  `cargo run --release -p xtask -- bench --check`. Timing on other runners is
-  meaningless, so it is not attempted there; and because `macos-latest` is
-  not the M4 Max baseline machine, both GPU throughput metrics are
-  masked/skipped in CI while the deterministic CPU metrics (plus
-  `tau_leap_speedup`) are still guarded.
+- Benchmark baseline: build `physis-cli` in release mode (the tissue
+  fixture runs through it) and run
+  `cargo run --release -p xtask -- bench --check`. GPU throughput metrics
+  are masked/skipped unless measured on baseline-class hardware (not a
+  shared/hosted runner), while the deterministic CPU metrics (plus
+  `tau_leap_speedup` in release) are guarded. A drafted GitHub Actions
+  workflow implementing this matrix was removed before push (the push
+  token lacked the `workflow` scope); re-adding it requires such a token.

@@ -642,10 +642,11 @@ cargo run --release -p xtask -- bench --check
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
-clippy). CI runs the format, clippy and test commands on macOS, Ubuntu and
-Windows, and the benchmark baseline check on macOS. On GitHub-hosted
-`macos-latest` — which is not the Apple M4 Max baseline machine — the GPU
-throughput metrics are masked/skipped, so the deterministic CPU metrics are
-the guard there (see `docs/benchmarks.md`, Masked GPU metrics); an Ubuntu
-step additionally runs the evidence-registry freshness check
-(`scripts/check-evidence.py --check --check-matrix --check-registry`).
+clippy). There is no CI workflow in the tree: run those commands locally
+(or via `scripts/fresh-build.sh`) before pushing. The release benchmark
+baseline check (`cargo run --release -p xtask -- bench --check`) guards the
+deterministic CPU metrics; GPU throughput metrics are timing-dependent and
+masked/skipped unless measured on the baseline-class hardware (see
+`docs/benchmarks.md`, Masked GPU metrics). The evidence-registry freshness
+check is likewise a local gate:
+`python3 scripts/check-evidence.py --check --check-matrix --check-registry`.

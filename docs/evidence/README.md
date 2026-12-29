@@ -23,9 +23,9 @@ production `g` has been migrated from `9.81` to the defined `9.80665`
 (CONST-01) with dependent test/doc outputs re-pinned. Freshness gate:
 `scripts/check-evidence.py --check-registry` regenerates the merged
 registry in memory and fails if `docs/evidence-registry.json` is
-missing or stale; it is wired into the CI evidence step. Honest limit:
-the CI workflow is defined in the tree but its first green GitHub run
-is still pending push — CI is not yet proven.
+missing or stale. There is no CI workflow in the tree (a draft was
+removed before push — the push token lacked the `workflow` scope), so
+run the freshness check locally; do not claim CI gating.
 
 ## File layout
 
@@ -150,10 +150,12 @@ validate the vocabulary, so keep role names consistent within a slice.
   independently reviewed in Wave 1 (see [reviews](../reviews/)); the
   review corrected overstated scopes (EQ-04, EQ-05) without claiming
   any E4/E5. An unreviewed claim should be `Unassessed`.
-- **CI not yet proven.** The workflow (including the `--check-registry`
-  freshness gate) is defined in `.github/workflows/ci.yml`, but its
-  first green GitHub run is still pending push; do not claim CI proven
-  until that run exists.
+- **No CI workflow in the tree.** The `--check-registry` freshness gate
+  and the other engineering gates run locally
+  (`scripts/check-evidence.py`, `scripts/fresh-build.sh`). A drafted
+  GitHub Actions workflow was removed before push (token lacks the
+  `workflow` scope); do not claim CI gating until a workflow exists and
+  has a green run.
 - **No E4/E5 claimed.** At this revision the tree contains no
   measurement-with-uncertainty validation (E4) or expert/application
   review (E5) evidence, matching the capability matrix. The checker only
