@@ -239,6 +239,91 @@
       "limitations": "Laminate closed forms are exact only for layered media; POD truncation is snapshot-ensemble energy, not an error bound for unseen regimes; the selection policy owns no state (the runtime feeds it observations). Library APIs, not .phys syntax.",
       "owner": "B - Numerical algorithms and linear algebra",
       "next_work": "General microstructures, held-out snapshot validation, selection driven by measured error estimators."
+    },
+    {
+      "id": "EQ-18",
+      "area": "DAE classification in the equation compiler",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): explicit algebraic laws (no time derivative) eliminated by substitution in dependency order, dropped from Program/Solution and recorded in Program::algebraic_eliminated(); analytic y(1)=-0.5 within 1e-9 for direct and 0==z-expr forms, dependent chain in dependency order, nonlinear z*z==y compile error naming the law and directing to dae::solve_semi_explicit, ordinary ODE classification unchanged (classification)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-equations/tests/classification.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test classification",
+      "limitations": "Explicit forms only: z==expr, expr==z, 0==z-expr, z-expr==0 and additive analogues for a single algebraic candidate field, expression not mentioning z. Nonlinear/non-explicit algebraic laws are compile errors at the law span; general semi-explicit DAE systems remain the library solver (EQ-06).",
+      "owner": "A - Programming language and mathematical compiler",
+      "next_work": "Consistent-initialisation reporting on the compiled path; implicit algebraic elimination beyond explicit forms."
+    },
+    {
+      "id": "EQ-19",
+      "area": "Tensor law classification and elasticity dispatch",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): TensorClassification None/TensorLaw/IsotropicElasticity2d{lambda,mu} with lame_mu/shear_modulus material binding names (mu reserved for viscosity); isotropic 2D programs dispatch to tensor::Elasticity2d matching a direct reference step-for-step; other tensor laws compile/classify but run errors directing to the library; nonconstant displacement and nonzero velocity initial forms are compile errors (classification)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-equations/tests/classification.rs",
+        "crates/physis-equations/src/tensor.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-equations --test classification",
+      "limitations": "Tensor execution only for the isotropic 2D pattern (2D domain, vector displacement, declared symmetric-tensor stress mentioned in laws, momentum law, flat lambda plus lame_mu binding) with constant displacement and zero velocity initial values. TensorLaw programs are not executed by the finite-volume runtime.",
+      "owner": "A - Programming language and mathematical compiler",
+      "next_work": "Tensor execution beyond the isotropic-2D pattern, boundaries and anisotropy."
+    },
+    {
+      "id": "EQ-20",
+      "area": "Discontinuous Galerkin",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): 1D nodal LGL periodic advection, degree-2 L2 errors 7.15e-3/8.37e-4/1.03e-4 at N=8/16/32 (ratios 8.5/8.2, order ~3), integral drift 2.2e-16 relative, constant state preserved, degree-3 beats degree-1 by factor >5 (dg)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/dg.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib dg",
+      "limitations": "1D periodic linear advection with positive speed only, degrees 1-4, explicit RK4 with dt=CFL*h/(a*p^2). No diffusion/SIPG, multi-D, unstructured or non-periodic support; library API, not compiler-selected.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Multi-dimensional DG and diffusion (SIPG); DG selection in the equation compiler."
+    },
+    {
+      "id": "EQ-21",
+      "area": "Fourier spectral methods",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): derivative/laplacian spectral accuracy <1e-10 (derivative >100x below same-grid finite difference), heat integrating factor exact (relative <1e-10), advection exact whole-cell shift and analytic half-cell shift (spectral)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/spectral.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib spectral",
+      "limitations": "1D periodic smooth problems on power-of-two grids only; derivative/laplacian/linear heat/advection operators, Nyquist mode projected per operator. No general nonlinear, multi-D or non-periodic spectral solver; library API.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "General nonlinear spectral solvers and multi-dimensional support."
+    },
+    {
+      "id": "EQ-22",
+      "area": "PIC/FLIP particle-grid methods",
+      "evidence_level": "E1",
+      "level_scope": "E1: uniform translation exact for pure PIC and pure FLIP; gravity free-fall mean velocity within 15% of analytic after 1 s; gentle-vortex kinetic-energy retention FLIP ~0.522 vs PIC ~0.0004 over 300 steps (picflip)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/picflip.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib picflip",
+      "limitations": "No pressure projection: grid velocity is not divergence-free and incompressibility is not enforced; vigorous unprojected FLIP amplifies divergent grid noise and blows up (documented in module). Gravity and explicit viscosity only, rectangular wall clamp, equal-weight tracers with no density tracking. E1 qualitative energy ordering only.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Incompressible pressure projection for a faithful FLIP/APIC solver."
+    },
+    {
+      "id": "EQ-23",
+      "area": "Algebraic multigrid",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded): smoothed-aggregation hierarchy with strictly decreasing sizes; Gauss-Seidel V-cycle smoothing (weighted Jacobi measured amplifying on smooth-mode RHS, retained as standalone jacobi_sweep); 1D Poisson mean factor 0.237/cycle and sine-mode recovery; 2D poisson2d(16) 8 AMG cycles vs 53 unpreconditioned CG iterations to 1e-9 (amg)",
+      "formulation_doc": "docs/numerics.md",
+      "tests": [
+        "crates/physis-discir/src/amg.rs"
+      ],
+      "reproduce": "cargo test --locked -p physis-discir --lib amg",
+      "limitations": "SPD square CSR systems only (caller owns SPD obligation); dense Gaussian-elimination coarsest solve. No nonsymmetric, indefinite or anisotropic robustness claim; library API.",
+      "owner": "B - Numerical algorithms and linear algebra",
+      "next_work": "Nonsymmetric/anisotropic robustness; conditioning estimates."
     }
   ]
 }

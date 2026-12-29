@@ -1,7 +1,10 @@
 //! Cell-centred finite volumes with one shared flux per face. A stage always
 //! reads the same snapshot of every field, including in coupled source terms.
 
-use crate::{DiffusionScheme, Grid, Integrator, Program, Scalar, Solution, Term};
+use crate::{
+    DiffusionScheme, ElasticitySpec, Grid, Integrator, Program, Scalar, Solution,
+    TensorClassification, Term,
+};
 
 mod global;
 mod implicit;
@@ -837,6 +840,21 @@ fn run_core<F>(
 where
     F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
 {
+    // Tensor classification dispatch: isotropic elasticity delegates to
+    // the tensor library; other tensor laws are honestly not executed by
+    // this finite-volume runtime.
+    if let Some(spec) = &program.elasticity {
+        if initial.is_some_and(|i| !i.is_empty()) {
+            return Err("initial overrides are not supported for isotropic elasticity tensor programs; use the physis_equations::tensor::Elasticity2d library API directly".to_owned());
+        }
+        return run_elasticity(program, spec, start_time, steps_to_run, observe);
+    }
+    if matches!(
+        program.tensor_classification,
+        TensorClassification::TensorLaw { .. }
+    ) {
+        return Err("tensor-law program is classified as TensorLaw but is not executed by the finite-volume runtime; use the physis_equations::tensor::Elasticity2d library API for isotropic elasticity, or formulate scalar/vector evolution laws for this solver".to_owned());
+    }
     let mut result = match initial {
         Some(initial) => initialize_with_overrides(program, start_time, initial)?,
         None => initialize(program, start_time, None)?,
@@ -852,6 +870,136 @@ where
             observe,
             &mut work,
         )?;
+    }
+    Ok(result)
+}
+
+/// Execute an isotropic-elasticity program with
+/// [`crate::tensor::Elasticity2d`]. The timestep is the program's fixed or
+/// maximum `dt` when the solve block sets one, else half the library
+/// stable step; the step count is the nominal count for that step size
+/// (equal to [`total_steps`] for fixed-step programs), capped as usual.
+/// Solution ordering follows `Program::fields` declaration order with
+/// flattened per-node values: displacement `[ux, uy]`, velocity `[vx, vy]`,
+/// stress `[sxx, syy, sxy]`, each x-fastest. Other (scalar) fields carry
+/// their declared initial values in every cell.
+fn run_elasticity<F>(
+    program: &Program,
+    spec: &ElasticitySpec,
+    start_time: f64,
+    steps_to_run: Option<usize>,
+    mut observe: F,
+) -> Result<Solution, String>
+where
+    F: FnMut(usize, f64, &[Vec<f64>]) -> Result<(), String>,
+{
+    let grid = &program.grid;
+    if grid.dim != 2 || !start_time.is_finite() || !(0.0..=program.duration).contains(&start_time) {
+        return Err("isotropic elasticity dispatch requires a 2D program and a start time inside its duration".into());
+    }
+    let (nx, ny) = (grid.shape[0], grid.shape[1]);
+    let cells = nx * ny;
+    let mut sim = crate::tensor::Elasticity2d::new(
+        nx,
+        ny,
+        grid.spacing[0],
+        grid.spacing[1],
+        spec.rho,
+        spec.lambda,
+        spec.mu,
+    );
+    sim.set_displacement(|_, _| spec.init);
+    let state = State {
+        grid,
+        mask: program.mask.as_deref(),
+        time: start_time,
+        fields: &[],
+    };
+    let base: Vec<Vec<f64>> = program
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            if i == spec.displacement || i == spec.stress || spec.velocity == Some(i) {
+                Vec::new()
+            } else {
+                (0..cells)
+                    .map(|c| state.value(&field.initial, c).unwrap_or(0.0))
+                    .collect()
+            }
+        })
+        .collect();
+    let build = |sim: &crate::tensor::Elasticity2d| -> Vec<Vec<f64>> {
+        program
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if i == spec.displacement {
+                    sim.displacement()
+                        .iter()
+                        .flat_map(|u| [u[0], u[1]])
+                        .collect()
+                } else if i == spec.stress {
+                    let mut out = Vec::with_capacity(3 * cells);
+                    for j in 0..ny {
+                        for i2 in 0..nx {
+                            let s = sim.stress(i2, j);
+                            out.extend([s[0][0], s[1][1], s[0][1]]);
+                        }
+                    }
+                    out
+                } else if spec.velocity == Some(i) {
+                    sim.velocity().iter().flat_map(|v| [v[0], v[1]]).collect()
+                } else {
+                    base[i].clone()
+                }
+            })
+            .collect()
+    };
+    let initial_values = build(&sim);
+    let volume: f64 = grid.spacing.iter().product();
+    let initial_integrals: Vec<f64> = initial_values
+        .iter()
+        .map(|values| {
+            if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<f64>() * volume * cells as f64 / values.len() as f64
+            }
+        })
+        .collect();
+    let dt = program
+        .max_dt
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or_else(|| 0.5 * sim.stable_dt());
+    let remaining = program.duration - start_time;
+    let total = nominal_step_count(remaining, dt);
+    let steps = steps_to_run.map_or(total, |cap| cap.min(total));
+    let stable = sim.stable_dt();
+    let mut result = Solution {
+        integrator: program.integrator,
+        values: initial_values,
+        initial_integrals,
+        steps: 0,
+        time: start_time,
+        max_courant: if stable > 0.0 { dt / stable } else { 0.0 },
+    };
+    let mut elapsed = 0.0;
+    for step in 1..=steps {
+        let h = dt.min(remaining - elapsed);
+        if !(h.is_finite() && h > 0.0) {
+            break;
+        }
+        sim.step(h);
+        elapsed += h;
+        result.values = build(&sim);
+        result.steps = step;
+        result.time = start_time + elapsed;
+        observe(step, result.time, &result.values)?;
+    }
+    if steps > 0 && elapsed > 0.0 {
+        result.time = start_time + elapsed;
     }
     Ok(result)
 }
@@ -1195,6 +1343,9 @@ mod tests {
                 source: Const(0.0),
                 terms: vec![],
             }],
+            algebraic_eliminated: vec![],
+            tensor_classification: TensorClassification::None,
+            elasticity: None,
             duration: 1.0,
             courant: 0.5,
             max_dt: None,

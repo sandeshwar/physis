@@ -46,10 +46,12 @@
 //! ```
 
 pub mod advection3d;
+pub mod amg;
 pub mod amr;
 pub mod amr3d;
 pub mod case;
 pub mod conservation;
+pub mod dg;
 pub mod field;
 pub mod field3d;
 pub mod flow;
@@ -62,7 +64,9 @@ pub mod kahan;
 pub mod lbm;
 pub mod material;
 pub mod parallel;
+pub mod picflip;
 pub mod sparse;
+pub mod spectral;
 pub mod sph;
 pub mod taylor_green;
 pub mod tiled;

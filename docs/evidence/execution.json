@@ -152,6 +152,36 @@
       "limitations": "ctypes CPU path over the C ABI. Duration override rewrites the model solve horizon before lowering (not a second integrator); non-finite durations rejected. Result.export writes JSON only (.h5/.nc raise ValueError honestly). No notebook/Jupyter integration.",
       "owner": "H - Python, APIs and scientific data",
       "next_work": "Array-facing API once an HDF5-class backend exists; notebook integration."
+    },
+    {
+      "id": "EX-11",
+      "area": "Studio scene editing",
+      "evidence_level": "E1",
+      "level_scope": "E1: copy-on-write add_body/remove_body/move_body/set_velocity with stable never-reused body ids (scene next_id), POST /edit/add|remove|move|velocity endpoints, HTML add/delete/click-move/numeric inputs and offline local-edit fallback; save/load round-trip (test_studio, 17 tests)",
+      "formulation_doc": "docs/studio.md",
+      "tests": [
+        "examples/simulation/test_studio.py",
+        "examples/simulation/studio.py"
+      ],
+      "reproduce": "cd examples/simulation && python3 -m unittest test_studio",
+      "limitations": "Collision scenes only: up to 24 sphere/box bodies and 48 rods with validated numeric ranges; solver-facing link indices are insertion-ordered separately from stable body ids. Offline edits apply locally in the page; simulate and video remain server-only. No general GUI layer.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "General GUI layer polish (geometry import, material assignment, inspection)."
+    },
+    {
+      "id": "EX-12",
+      "area": "Video export",
+      "evidence_level": "E1",
+      "level_scope": "E1: ffmpeg concat-demuxer MP4 pipeline (libx264/yuv420p, crf 18) from frame files or in-memory images; ~2600-byte mp4 from 8 gradient frames; studio Export video button (POST /edit/export-video) and CLI --export-video; FfmpegUnavailable honest when ffmpeg absent (viz video tests, test_studio)",
+      "formulation_doc": "docs/visualization.md",
+      "tests": [
+        "crates/physis-io/src/viz.rs",
+        "examples/simulation/test_studio.py"
+      ],
+      "reproduce": "cargo test --locked -p physis-io --lib viz && (cd examples/simulation && python3 -m unittest test_studio)",
+      "limitations": "Requires an external ffmpeg on PATH; no compile-time or link-time ffmpeg dependency. Unavailable or failed encodes error without creating a fake output; video quality/playback not assessed. Process-level E1 only.",
+      "owner": "H - Python, APIs and scientific data",
+      "next_work": "General GUI-layer polish for video workflows."
     }
   ]
 }

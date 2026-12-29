@@ -1,0 +1,1185 @@
+//! Smoothed-aggregation algebraic multigrid (SA-AMG) for SPD systems.
+//!
+//! This module builds a multigrid hierarchy for a symmetric positive
+//! definite sparse system by greedy aggregation of strongly connected
+//! unknowns, smooths the tentative (piecewise constant) prolongator with
+//! one damped-Jacobi step, forms coarse operators by the Galerkin product
+//! A_c = P^T A P, and solves systems with recursive V-cycles whose
+//! smoother is Gauss-Seidel iteration.
+//!
+//! # Hierarchy convention
+//!
+//! AmgHierarchy::levels is ordered finest first: levels[0] is the fine
+//! system supplied by the caller and the last level is the coarsest. Each
+//! AmgLevel stores its operator in the field a and, except on the
+//! coarsest level, the prolongator from the next coarser level in the
+//! field p_to_coarse. That matrix has shape n_fine by n_coarse and maps a
+//! coarse-grid correction to the level that owns it:
+//! x_fine += P x_coarse. The coarsest level has p_to_coarse == None.
+//! Restriction is the transpose of prolongation, R = P^T, applied on the
+//! fly through a locally transposed copy of P.
+//!
+//! # Aggregation
+//!
+//! Within a row i, an off-diagonal entry a_ij is a strong connection when
+//! |a_ij| >= theta * max over k != i of |a_ik|, with theta = 0.25. Rows
+//! are visited in increasing index order; the first still-unaggregated
+//! row seeds an aggregate and absorbs its still unaggregated strong
+//! neighbours, smallest index first, up to a maximum aggregate size of
+//! 9. Every unknown therefore ends in exactly one aggregate and the
+//! assignment is fully deterministic.
+//!
+//! # Smoothed prolongator
+//!
+//! The tentative prolongator P_tent is piecewise constant: row i has a
+//! single entry 1 in the column of its aggregate. The smoothed
+//! prolongator is P = (I - omega D^-1 A) P_tent with omega = 4 / (3 rho),
+//! where rho approximates the spectral radius of D^-1 A. The estimate
+//! comes from 10 power iterations on D^-1 A started from the
+//! checkerboard vector (+1, -1, +1, ...), taking the infinity norm of
+//! each iterate as the radius estimate (the initial vector already has
+//! infinity norm 1), with a safeguard of half the infinity-norm
+//! (row-sum) bound of D^-1 A when the power estimate is suspiciously
+//! small. This is the standard SA smoothing choice; the safeguard only
+//! guards against a gross underestimate on coarse levels whose dominant
+//! eigenvector is not checkerboard-shaped.
+//!
+//! # Smoother and coarse solve
+//!
+//! Pre-smoothing uses forward Gauss-Seidel sweeps and post-smoothing
+//! uses backward Gauss-Seidel sweeps: one sweep updates each unknown
+//! from the newest values of its neighbours. Gauss-Seidel is the
+//! standard SA-AMG smoother, and its strong high-frequency damping
+//! removes the sawtooth error a coarse correction injects before that
+//! error can dominate the Euclidean residual; weighted Jacobi at
+//! weight 0.8 did not achieve this on a pure smooth-mode right-hand
+//! side in testing, where the first V-cycle amplified the residual.
+//! The public jacobi_sweep function still provides the damped Jacobi
+//! iteration x <- x + omega D^-1 (b - A x) as a standalone smoother.
+//! The coarsest level is solved exactly by dense Gaussian
+//! elimination with partial pivoting on CsrMatrix::to_dense, which is
+//! appropriate because hierarchy construction stops once the coarsest
+//! size is at most the caller supplied minimum, by level count, or when
+//! aggregation stops coarsening.
+//!
+//! # Stopping rules for hierarchy construction
+//!
+//! build_hierarchy adds a coarser level only while all of the following
+//! hold: the level count has not reached max_levels, the current size
+//! exceeds min_coarse_size, and aggregation produced strictly fewer
+//! aggregates than unknowns. When aggregation fails to coarsen,
+//! construction stops before adding a degenerate level.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+
+use crate::sparse::CsrMatrix;
+
+/// Strong-connection threshold theta: an off-diagonal entry is strong
+/// when its magnitude is at least this fraction of the largest
+/// off-diagonal magnitude in its row.
+const THETA: f64 = 0.25;
+
+/// Maximum number of unknowns in one aggregate, seed included.
+const MAX_AGGREGATE_SIZE: usize = 9;
+
+/// Power iterations used to estimate the spectral radius of D^-1 A for
+/// prolongator smoothing.
+const POWER_ITERATIONS: usize = 10;
+
+/// Default level cap used by solve_amg.
+const DEFAULT_MAX_LEVELS: usize = 20;
+
+/// Default coarsest-level target size used by solve_amg.
+const DEFAULT_MIN_COARSE_SIZE: usize = 8;
+
+/// Pre-smoothing sweeps per V-cycle level in solve_amg.
+const PRE_SMOOTH: usize = 3;
+
+/// Post-smoothing sweeps per V-cycle level in solve_amg.
+const POST_SMOOTH: usize = 3;
+
+/// Errors returned by the algebraic multigrid operations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AmgError {
+    /// Matrix and vector dimensions do not agree.
+    DimensionMismatch(String),
+    /// An input is unusable for AMG, for example an empty matrix, a
+    /// zero level budget, a non-positive tolerance, or a zero diagonal
+    /// entry where Jacobi information is required.
+    InvalidInput(String),
+    /// The requested tolerance was not reached within the cycle budget.
+    NonConverged {
+        /// Relative residual norm(r) / norm(b) when the solver gave up.
+        rel_residual: f64,
+    },
+}
+
+impl fmt::Display for AmgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DimensionMismatch(message) => {
+                write!(f, "dimension mismatch: {message}")
+            }
+            Self::InvalidInput(message) => {
+                write!(f, "invalid input: {message}")
+            }
+            Self::NonConverged { rel_residual } => {
+                write!(f, "AMG did not converge (relative residual {rel_residual})")
+            }
+        }
+    }
+}
+
+impl Error for AmgError {}
+
+/// One level of an AmgHierarchy.
+///
+/// Field a is the operator on this level (the Galerkin coarse operator
+/// for every level except the finest, which stores the matrix supplied
+/// by the caller). Field p_to_coarse is the smoothed prolongator mapping
+/// corrections from the next coarser level to this one, of shape
+/// n_this by n_next; it is None exactly on the coarsest level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmgLevel {
+    /// Operator on this level.
+    pub a: CsrMatrix,
+    /// Prolongator to the next coarser level, or None on the coarsest.
+    pub p_to_coarse: Option<CsrMatrix>,
+}
+
+/// A smoothed-aggregation AMG hierarchy, finest level first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmgHierarchy {
+    /// Levels ordered from finest to coarsest.
+    pub levels: Vec<AmgLevel>,
+}
+
+impl AmgHierarchy {
+    /// Number of unknowns on each level, finest first.
+    pub fn sizes(&self) -> Vec<usize> {
+        self.levels.iter().map(|level| level.a.nrows).collect()
+    }
+}
+
+/// Result of a successful solve_amg run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmgResult {
+    /// Solution vector.
+    pub x: Vec<f64>,
+    /// V-cycles performed.
+    pub cycles: usize,
+    /// Final relative residual norm(b - A x) / norm(b).
+    pub rel_residual: f64,
+    /// Number of unknowns on each hierarchy level, finest first.
+    pub hierarchy_sizes: Vec<usize>,
+}
+
+fn mismatch(message: String) -> AmgError {
+    AmgError::DimensionMismatch(message)
+}
+
+fn invalid(message: String) -> AmgError {
+    AmgError::InvalidInput(message)
+}
+
+/// Validates squareness and basic CSR structural consistency.
+fn validate_square(matrix: &CsrMatrix, operation: &str) -> Result<(), AmgError> {
+    if matrix.nrows != matrix.ncols {
+        return Err(mismatch(format!(
+            "{operation} needs a square matrix, got {} by {}",
+            matrix.nrows, matrix.ncols
+        )));
+    }
+    if matrix.row_ptr.len() != matrix.nrows + 1
+        || matrix.cols.len() != matrix.data.len()
+        || matrix.row_ptr.last() != Some(&matrix.data.len())
+    {
+        return Err(mismatch(format!(
+            "{operation} received structurally inconsistent CSR storage"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the stored entries of one row as parallel column/value slices.
+fn row_entries(matrix: &CsrMatrix, row: usize) -> (&[usize], &[f64]) {
+    let start = matrix.row_ptr[row];
+    let end = matrix.row_ptr[row + 1];
+    let cols = matrix.cols.get(start..end).unwrap_or(&[]);
+    let data = matrix.data.get(start..end).unwrap_or(&[]);
+    (cols, data)
+}
+
+/// Transposes a CSR matrix, with column indices sorted within each row.
+fn transpose_csr(matrix: &CsrMatrix) -> CsrMatrix {
+    let mut counts = vec![0usize; matrix.ncols];
+    for &col in &matrix.cols {
+        if col < matrix.ncols {
+            counts[col] += 1;
+        }
+    }
+    let mut row_ptr = Vec::with_capacity(matrix.ncols + 1);
+    row_ptr.push(0);
+    for &count in &counts {
+        row_ptr.push(row_ptr.last().unwrap() + count);
+    }
+    let mut next = row_ptr.clone();
+    let mut cols = vec![0usize; matrix.cols.len()];
+    let mut data = vec![0.0f64; matrix.cols.len()];
+    for (row, pair) in matrix.row_ptr.windows(2).enumerate() {
+        let start = pair[0];
+        let end = pair[1].min(matrix.cols.len());
+        for position in start..end {
+            let col = matrix.cols[position];
+            if col >= matrix.ncols {
+                continue;
+            }
+            let destination = next[col];
+            cols[destination] = row;
+            data[destination] = matrix.data[position];
+            next[col] += 1;
+        }
+    }
+    CsrMatrix {
+        nrows: matrix.ncols,
+        ncols: matrix.nrows,
+        row_ptr,
+        cols,
+        data,
+    }
+}
+
+/// Builds a CSR matrix from rows of (column, value) pairs sorted by
+/// column, dropping exact zeros.
+fn csr_from_rows(nrows: usize, ncols: usize, rows: Vec<Vec<(usize, f64)>>) -> CsrMatrix {
+    let mut row_ptr = Vec::with_capacity(nrows + 1);
+    row_ptr.push(0);
+    let mut cols = Vec::new();
+    let mut data = Vec::new();
+    for row in rows {
+        for (col, value) in row {
+            if value != 0.0 && col < ncols {
+                cols.push(col);
+                data.push(value);
+            }
+        }
+        row_ptr.push(cols.len());
+    }
+    CsrMatrix {
+        nrows,
+        ncols,
+        row_ptr,
+        cols,
+        data,
+    }
+}
+
+/// Computes A B for CSR operands by accumulating each output row in a
+/// hash map keyed by column, then emitting columns in sorted order.
+fn csr_matmat(a: &CsrMatrix, b: &CsrMatrix) -> Result<CsrMatrix, AmgError> {
+    if a.ncols != b.nrows {
+        return Err(mismatch(format!(
+            "matrix product needs matching inner dimensions, got {} by {} times {} by {}",
+            a.nrows, a.ncols, b.nrows, b.ncols
+        )));
+    }
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(a.nrows);
+    for i in 0..a.nrows {
+        let mut accumulated: HashMap<usize, f64> = HashMap::new();
+        let (a_cols, a_data) = row_entries(a, i);
+        for (&mid, &a_value) in a_cols.iter().zip(a_data) {
+            if a_value == 0.0 || mid >= b.nrows {
+                continue;
+            }
+            let (b_cols, b_data) = row_entries(b, mid);
+            for (&col, &b_value) in b_cols.iter().zip(b_data) {
+                *accumulated.entry(col).or_insert(0.0) += a_value * b_value;
+            }
+        }
+        let mut row_vec: Vec<(usize, f64)> = accumulated
+            .into_iter()
+            .filter(|(_, value)| *value != 0.0)
+            .collect();
+        row_vec.sort_by_key(|&(col, _)| col);
+        rows.push(row_vec);
+    }
+    Ok(csr_from_rows(a.nrows, b.ncols, rows))
+}
+
+/// Greedy maximal aggregation based on strong connections.
+///
+/// Rows are scanned in order. An unaggregated row seeds a new aggregate
+/// and absorbs its unaggregated strong neighbours (smallest index first)
+/// until the aggregate reaches MAX_AGGREGATE_SIZE members.
+fn aggregate(matrix: &CsrMatrix) -> Vec<Vec<usize>> {
+    let n = matrix.nrows;
+    let mut aggregate_of: Vec<Option<usize>> = vec![None; n];
+    let mut aggregates: Vec<Vec<usize>> = Vec::new();
+    for seed in 0..n {
+        if aggregate_of[seed].is_some() {
+            continue;
+        }
+        let aggregate_index = aggregates.len();
+        let mut members = vec![seed];
+        let (cols, data) = row_entries(matrix, seed);
+        let max_off_diagonal = cols
+            .iter()
+            .zip(data)
+            .filter(|entry| *entry.0 != seed)
+            .map(|entry| entry.1.abs())
+            .fold(0.0f64, f64::max);
+        if max_off_diagonal > 0.0 {
+            let threshold = THETA * max_off_diagonal;
+            let mut strong: Vec<usize> = cols
+                .iter()
+                .zip(data)
+                .filter(|entry| *entry.0 != seed && entry.1.abs() >= threshold)
+                .map(|entry| *entry.0)
+                .collect();
+            strong.sort_unstable();
+            strong.dedup();
+            for candidate in strong {
+                if members.len() >= MAX_AGGREGATE_SIZE {
+                    break;
+                }
+                if candidate < n
+                    && aggregate_of[candidate].is_none()
+                    && !members.contains(&candidate)
+                {
+                    members.push(candidate);
+                }
+            }
+        }
+        for &member in &members {
+            aggregate_of[member] = Some(aggregate_index);
+        }
+        aggregates.push(members);
+    }
+    aggregates
+}
+
+/// Estimates the spectral radius of D^-1 A attached to matrix.
+///
+/// Ten power iterations are run from the checkerboard starting vector,
+/// normalising by the infinity norm each step so each ratio
+/// norm_inf(D^-1 A v) / norm_inf(v) estimates the radius. The result is
+/// raised to at least half of the infinity-norm bound
+/// max_i sum_j |(D^-1 A)_ij| as a safeguard against a gross underestimate
+/// when the dominant eigenvector is far from checkerboard shaped; see
+/// the module documentation.
+fn estimate_spectral_radius(matrix: &CsrMatrix, diag: &[f64]) -> f64 {
+    let n = matrix.nrows;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut vector: Vec<f64> = (0..n)
+        .map(|index| if index % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let mut estimate = 0.0f64;
+    for _ in 0..POWER_ITERATIONS {
+        let product = matrix.matvec(&vector);
+        let mut norm_inf = 0.0f64;
+        let mut next = Vec::with_capacity(n);
+        for (&value, &diagonal_entry) in product.iter().zip(diag) {
+            let scaled = value / diagonal_entry;
+            norm_inf = norm_inf.max(scaled.abs());
+            next.push(scaled);
+        }
+        if norm_inf == 0.0 || !norm_inf.is_finite() {
+            return 0.0;
+        }
+        estimate = norm_inf;
+        for value in &mut next {
+            *value /= norm_inf;
+        }
+        vector = next;
+    }
+    let mut bound = 0.0f64;
+    for (row, &diagonal_entry) in diag.iter().enumerate() {
+        let (_, data) = row_entries(matrix, row);
+        let row_sum: f64 = data.iter().map(|value| value.abs()).sum();
+        bound = bound.max(row_sum / diagonal_entry.abs());
+    }
+    estimate.max(0.5 * bound)
+}
+
+/// Builds the smoothed prolongator for one coarsening step:
+/// P = (I - omega D^-1 A) P_tent with omega = 4 / (3 rho) and rho from
+/// estimate_spectral_radius.
+fn smoothed_prolongator(
+    matrix: &CsrMatrix,
+    aggregate_of: &[Option<usize>],
+    diag: &[f64],
+) -> Result<CsrMatrix, AmgError> {
+    let n = matrix.nrows;
+    let n_coarse = aggregate_of
+        .iter()
+        .filter_map(|entry| *entry)
+        .max()
+        .map_or(0, |max_index| max_index + 1);
+    // Tentative piecewise-constant prolongator: one entry of 1 per row.
+    let tentative = CsrMatrix {
+        nrows: n,
+        ncols: n_coarse,
+        row_ptr: (0..=n).collect(),
+        cols: aggregate_of
+            .iter()
+            .map(|&entry| entry.unwrap_or(0))
+            .collect(),
+        data: vec![1.0f64; n],
+    };
+    let a_tentative = csr_matmat(matrix, &tentative)?;
+    let rho = estimate_spectral_radius(matrix, diag);
+    let omega = if rho > 0.0 && rho.is_finite() {
+        4.0 / (3.0 * rho)
+    } else {
+        0.0
+    };
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n);
+    for row in 0..n {
+        let mut accumulated: HashMap<usize, f64> = HashMap::new();
+        if let Some(coarse) = aggregate_of[row] {
+            accumulated.insert(coarse, 1.0);
+        }
+        let (cols, data) = row_entries(&a_tentative, row);
+        for (&col, &value) in cols.iter().zip(data) {
+            *accumulated.entry(col).or_insert(0.0) -= omega * value / diag[row];
+        }
+        let mut row_vec: Vec<(usize, f64)> = accumulated
+            .into_iter()
+            .filter(|(_, value)| *value != 0.0)
+            .collect();
+        row_vec.sort_by_key(|&(col, _)| col);
+        rows.push(row_vec);
+    }
+    Ok(csr_from_rows(n, n_coarse, rows))
+}
+
+/// Returns the diagonal of matrix, rejecting zero or non-finite entries
+/// because both the Jacobi smoother and prolongator smoothing divide by
+/// it.
+fn checked_diagonal(matrix: &CsrMatrix) -> Result<Vec<f64>, AmgError> {
+    let diag = matrix.diagonal();
+    for (index, &entry) in diag.iter().enumerate() {
+        if entry == 0.0 || !entry.is_finite() {
+            return Err(invalid(format!(
+                "zero or non-finite diagonal entry at index {index}"
+            )));
+        }
+    }
+    Ok(diag)
+}
+
+/// Builds a smoothed-aggregation hierarchy for the SPD system with
+/// operator a.
+///
+/// Aggregation uses the strong-connection threshold theta = 0.25
+/// documented at module level. Construction stops at the coarsest level
+/// once max_levels levels exist, once the current size is at most
+/// min_coarse_size (values of 0 are clamped to 1), or when aggregation
+/// fails to reduce the unknown count, in which case no degenerate level
+/// is added.
+///
+/// Returns AmgError::DimensionMismatch for a non-square or structurally
+/// inconsistent matrix, and AmgError::InvalidInput for an empty matrix,
+/// max_levels == 0, or a zero/non-finite diagonal entry.
+pub fn build_hierarchy(
+    a: &CsrMatrix,
+    max_levels: usize,
+    min_coarse_size: usize,
+) -> Result<AmgHierarchy, AmgError> {
+    validate_square(a, "build_hierarchy")?;
+    if a.nrows == 0 {
+        return Err(invalid("AMG requires a non-empty matrix".to_string()));
+    }
+    if max_levels == 0 {
+        return Err(invalid("max_levels must be at least 1".to_string()));
+    }
+    let effective_min_coarse = min_coarse_size.max(1);
+    let mut levels: Vec<AmgLevel> = Vec::new();
+    let mut current = a.clone();
+    loop {
+        let diag = checked_diagonal(&current)?;
+        if levels.len() + 1 >= max_levels || current.nrows <= effective_min_coarse {
+            levels.push(AmgLevel {
+                a: current,
+                p_to_coarse: None,
+            });
+            break;
+        }
+        let aggregates = aggregate(&current);
+        let n_coarse = aggregates.len();
+        if n_coarse == 0 || n_coarse >= current.nrows {
+            levels.push(AmgLevel {
+                a: current,
+                p_to_coarse: None,
+            });
+            break;
+        }
+        let mut aggregate_of: Vec<Option<usize>> = vec![None; current.nrows];
+        for (index, members) in aggregates.iter().enumerate() {
+            for &member in members {
+                aggregate_of[member] = Some(index);
+            }
+        }
+        let prolongation = smoothed_prolongator(&current, &aggregate_of, &diag)?;
+        let a_prolongation = csr_matmat(&current, &prolongation)?;
+        let restriction = transpose_csr(&prolongation);
+        let coarse = csr_matmat(&restriction, &a_prolongation)?;
+        levels.push(AmgLevel {
+            a: current,
+            p_to_coarse: Some(prolongation),
+        });
+        current = coarse;
+    }
+    Ok(AmgHierarchy { levels })
+}
+
+/// Applies iters damped Jacobi sweeps
+/// x <- x + omega D^-1 (b - A x) in place.
+///
+/// Every sweep computes the full residual from the previous iterate
+/// before updating, which is what makes the iteration Jacobi (rather
+/// than Gauss-Seidel) and keeps the update independent of row ordering
+/// within a sweep. V-cycles instead smooth with Gauss-Seidel sweeps
+/// (see the module documentation); this weighted Jacobi sweep is the
+/// simple standalone smoother and is exercised directly in the tests.
+///
+/// Returns AmgError::DimensionMismatch if a is not square or x/b have
+/// the wrong length, and AmgError::InvalidInput for a non-finite omega
+/// or a zero/non-finite diagonal entry.
+pub fn jacobi_sweep(
+    a: &CsrMatrix,
+    x: &mut [f64],
+    b: &[f64],
+    omega: f64,
+    iters: usize,
+) -> Result<(), AmgError> {
+    validate_square(a, "jacobi_sweep")?;
+    if x.len() != a.nrows || b.len() != a.nrows {
+        return Err(mismatch(format!(
+            "jacobi_sweep expects vectors of length {}, got x of length {} and b of length {}",
+            a.nrows,
+            x.len(),
+            b.len()
+        )));
+    }
+    if !omega.is_finite() {
+        return Err(invalid("Jacobi omega must be finite".to_string()));
+    }
+    if iters == 0 {
+        return Ok(());
+    }
+    let diag = checked_diagonal(a)?;
+    for _ in 0..iters {
+        let product = a
+            .try_matvec(x)
+            .map_err(|error| mismatch(error.to_string()))?;
+        for index in 0..a.nrows {
+            x[index] += omega * (b[index] - product[index]) / diag[index];
+        }
+    }
+    Ok(())
+}
+
+/// Applies iters Gauss-Seidel sweeps in place, forward if reverse is
+/// false and backward otherwise.
+///
+/// One sweep updates each unknown in order from the newest values of
+/// its neighbours: x_i gets (b_i - sum over j != i of a_ij x_j) / a_ii,
+/// reading x entries already updated during this sweep. V-cycles use
+/// forward sweeps before the coarse correction and backward sweeps
+/// after it, which makes the combined cycle symmetric.
+///
+/// Returns AmgError::DimensionMismatch if a is not square or x/b have
+/// the wrong length, and AmgError::InvalidInput for a zero or
+/// non-finite diagonal entry.
+fn gauss_seidel_sweep(
+    a: &CsrMatrix,
+    x: &mut [f64],
+    b: &[f64],
+    reverse: bool,
+    iters: usize,
+) -> Result<(), AmgError> {
+    validate_square(a, "gauss_seidel_sweep")?;
+    if x.len() != a.nrows || b.len() != a.nrows {
+        return Err(mismatch(format!(
+            "gauss_seidel_sweep expects vectors of length {}, got x of length {} and b of length {}",
+            a.nrows,
+            x.len(),
+            b.len()
+        )));
+    }
+    if iters == 0 {
+        return Ok(());
+    }
+    let diag = checked_diagonal(a)?;
+    let mut order: Vec<usize> = (0..a.nrows).collect();
+    if reverse {
+        order.reverse();
+    }
+    for _ in 0..iters {
+        for &row in &order {
+            let (cols, data) = row_entries(a, row);
+            let mut off_diagonal_sum = 0.0f64;
+            for (&col, &value) in cols.iter().zip(data) {
+                if col != row {
+                    off_diagonal_sum += value * x[col];
+                }
+            }
+            x[row] = (b[row] - off_diagonal_sum) / diag[row];
+        }
+    }
+    Ok(())
+}
+
+/// Solves a small square system by dense Gaussian elimination with
+/// partial pivoting on the expanded matrix.
+fn dense_solve(a: &CsrMatrix, b: &[f64]) -> Result<Vec<f64>, AmgError> {
+    validate_square(a, "dense_solve")?;
+    if b.len() != a.nrows {
+        return Err(mismatch(format!(
+            "dense_solve expects a right-hand side of length {}, got {}",
+            a.nrows,
+            b.len()
+        )));
+    }
+    let n = a.nrows;
+    if n == 0 {
+        return Err(invalid("cannot solve an empty system".to_string()));
+    }
+    let dense = a.to_dense();
+    let scale = dense
+        .iter()
+        .flatten()
+        .fold(0.0f64, |best, &value| best.max(value.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return Err(invalid(
+            "cannot solve a system with a zero or non-finite matrix".to_string(),
+        ));
+    }
+    let pivot_tolerance = 1e-12 * scale;
+    let mut augmented: Vec<Vec<f64>> = dense
+        .into_iter()
+        .zip(b)
+        .map(|(mut row, &rhs)| {
+            row.push(rhs);
+            row
+        })
+        .collect();
+    for column in 0..n {
+        let pivot_row = (column..n)
+            .max_by(|&left, &right| {
+                augmented[left][column]
+                    .abs()
+                    .partial_cmp(&augmented[right][column].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
+        if augmented[pivot_row][column].abs() <= pivot_tolerance {
+            return Err(invalid(format!(
+                "singular matrix: pivot {column} is zero to working precision"
+            )));
+        }
+        if pivot_row != column {
+            augmented.swap(column, pivot_row);
+        }
+        let (head, tail) = augmented.split_at_mut(column + 1);
+        let pivot_row = &head[column];
+        let pivot = pivot_row[column];
+        for row_slice in tail {
+            let factor = row_slice[column] / pivot;
+            if factor != 0.0 {
+                for (target, &pivot_entry) in
+                    row_slice[column..].iter_mut().zip(&pivot_row[column..])
+                {
+                    *target -= factor * pivot_entry;
+                }
+            }
+        }
+    }
+    let mut x = vec![0.0f64; n];
+    for row in (0..n).rev() {
+        let mut sum = augmented[row][n];
+        for column in row + 1..n {
+            sum -= augmented[row][column] * x[column];
+        }
+        x[row] = sum / augmented[row][row];
+    }
+    if x.iter().any(|value| !value.is_finite()) {
+        return Err(invalid(
+            "dense solve produced a non-finite solution".to_string(),
+        ));
+    }
+    Ok(x)
+}
+
+/// Applies one multigrid V-cycle starting at level of hierarchy h.
+///
+/// The level system is A_level x = b: pre forward Gauss-Seidel sweeps,
+/// residual restriction r_c = P^T (b - A x), a recursive coarse
+/// correction, prolongation of the correction, and backward
+/// Gauss-Seidel post sweeps. On the
+/// coarsest level the operator is solved directly by dense Gaussian
+/// elimination and x is overwritten with that solution, regardless of
+/// the smoothing counts.
+///
+/// Returns AmgError::InvalidInput for an empty hierarchy, an
+/// out-of-range level, or a singular coarsest operator, and
+/// AmgError::DimensionMismatch when b or x do not match the level size
+/// or a stored prolongator has inconsistent shape.
+pub fn vcycle(
+    h: &AmgHierarchy,
+    level: usize,
+    b: &[f64],
+    x: &mut [f64],
+    pre: usize,
+    post: usize,
+) -> Result<(), AmgError> {
+    if h.levels.is_empty() {
+        return Err(invalid(
+            "cannot run a V-cycle on an empty hierarchy".to_string(),
+        ));
+    }
+    if level >= h.levels.len() {
+        return Err(invalid(format!(
+            "multigrid level {level} is out of range for {} levels",
+            h.levels.len()
+        )));
+    }
+    let current = &h.levels[level];
+    validate_square(&current.a, "vcycle")?;
+    if b.len() != current.a.nrows || x.len() != current.a.nrows {
+        return Err(mismatch(format!(
+            "vcycle at level {level} expects vectors of length {}, got b of length {} and x of length {}",
+            current.a.nrows,
+            b.len(),
+            x.len()
+        )));
+    }
+    let is_coarsest = level + 1 >= h.levels.len() || current.p_to_coarse.is_none();
+    if is_coarsest {
+        let solution = dense_solve(&current.a, b)?;
+        x.copy_from_slice(&solution);
+        return Ok(());
+    }
+    let prolongation = current
+        .p_to_coarse
+        .as_ref()
+        .ok_or_else(|| invalid("non-coarsest level is missing its prolongator".to_string()))?;
+    gauss_seidel_sweep(&current.a, x, b, false, pre)?;
+    let product = current
+        .a
+        .try_matvec(x)
+        .map_err(|error| mismatch(error.to_string()))?;
+    let residual: Vec<f64> = b
+        .iter()
+        .zip(&product)
+        .map(|(&rhs, &value)| rhs - value)
+        .collect();
+    let restriction = transpose_csr(prolongation);
+    let coarse_residual = restriction
+        .try_matvec(&residual)
+        .map_err(|error| mismatch(error.to_string()))?;
+    let coarse_size = h.levels[level + 1].a.nrows;
+    if coarse_residual.len() != coarse_size {
+        return Err(mismatch(format!(
+            "restricted residual has length {} but level {} has {} unknowns",
+            coarse_residual.len(),
+            level + 1,
+            coarse_size
+        )));
+    }
+    let mut coarse_correction = vec![0.0f64; coarse_size];
+    vcycle(
+        h,
+        level + 1,
+        &coarse_residual,
+        &mut coarse_correction,
+        pre,
+        post,
+    )?;
+    let correction = prolongation
+        .try_matvec(&coarse_correction)
+        .map_err(|error| mismatch(error.to_string()))?;
+    if correction.len() != x.len() {
+        return Err(mismatch(format!(
+            "prolongated correction has length {} but level {level} has {} unknowns",
+            correction.len(),
+            x.len()
+        )));
+    }
+    for (value, &delta) in x.iter_mut().zip(&correction) {
+        *value += delta;
+    }
+    gauss_seidel_sweep(&current.a, x, b, true, post)?;
+    Ok(())
+}
+
+fn euclidean_norm(vector: &[f64]) -> f64 {
+    vector
+        .iter()
+        .map(|&value| value * value)
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// True relative residual norm(b - A x) / norm(b) for a non-zero b.
+fn relative_residual(a: &CsrMatrix, x: &[f64], b: &[f64]) -> Result<f64, AmgError> {
+    let product = a
+        .try_matvec(x)
+        .map_err(|error| mismatch(error.to_string()))?;
+    let residual_norm = b
+        .iter()
+        .zip(&product)
+        .map(|(&rhs, &value)| rhs - value)
+        .map(|difference| difference * difference)
+        .sum::<f64>()
+        .sqrt();
+    let rhs_norm = euclidean_norm(b);
+    if rhs_norm == 0.0 {
+        Ok(residual_norm)
+    } else {
+        Ok(residual_norm / rhs_norm)
+    }
+}
+
+/// Solves A x = b by repeated SA-AMG V-cycles from x = 0.
+///
+/// The hierarchy is built with at most DEFAULT_MAX_LEVELS levels down to
+/// a coarsest size of DEFAULT_MIN_COARSE_SIZE; each cycle applies 3
+/// forward pre-smoothing and 3 backward post-smoothing Gauss-Seidel
+/// sweeps per level.
+/// Iteration stops as soon as the true relative residual
+/// norm(b - A x) / norm(b) <= tol and reports the cycle count. A zero
+/// right-hand side returns the zero solution with zero cycles.
+///
+/// Returns AmgError::DimensionMismatch for a non-square operator or a
+/// right-hand side of the wrong length, AmgError::InvalidInput for an
+/// empty operator, a non-positive/non-finite tol, or max_cycles == 0,
+/// and AmgError::NonConverged when max_cycles cycles are exhausted
+/// first.
+pub fn solve_amg(
+    a: &CsrMatrix,
+    b: &[f64],
+    tol: f64,
+    max_cycles: usize,
+) -> Result<AmgResult, AmgError> {
+    validate_square(a, "solve_amg")?;
+    if a.nrows == 0 {
+        return Err(invalid("AMG requires a non-empty matrix".to_string()));
+    }
+    if b.len() != a.nrows {
+        return Err(mismatch(format!(
+            "solve_amg expects a right-hand side of length {}, got {}",
+            a.nrows,
+            b.len()
+        )));
+    }
+    if tol <= 0.0 || !tol.is_finite() {
+        return Err(invalid("tolerance must be positive and finite".to_string()));
+    }
+    if max_cycles == 0 {
+        return Err(invalid("max_cycles must be at least 1".to_string()));
+    }
+    let hierarchy = build_hierarchy(a, DEFAULT_MAX_LEVELS, DEFAULT_MIN_COARSE_SIZE)?;
+    let hierarchy_sizes = hierarchy.sizes();
+    let mut x = vec![0.0f64; a.nrows];
+    if euclidean_norm(b) == 0.0 {
+        return Ok(AmgResult {
+            x,
+            cycles: 0,
+            rel_residual: 0.0,
+            hierarchy_sizes,
+        });
+    }
+    let mut rel_residual = 1.0f64;
+    for cycle in 1..=max_cycles {
+        vcycle(&hierarchy, 0, b, &mut x, PRE_SMOOTH, POST_SMOOTH)?;
+        rel_residual = relative_residual(a, &x, b)?;
+        if rel_residual <= tol {
+            return Ok(AmgResult {
+                x,
+                cycles: cycle,
+                rel_residual,
+                hierarchy_sizes,
+            });
+        }
+    }
+    Err(AmgError::NonConverged { rel_residual })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AmgError, build_hierarchy, csr_matmat, jacobi_sweep, solve_amg, transpose_csr, vcycle,
+    };
+    use crate::sparse::{CsrMatrix, pcg, poisson2d};
+
+    /// One-dimensional Dirichlet Poisson matrix (2 on the diagonal, -1 on
+    /// the off-diagonals) built through the dense constructor.
+    fn poisson1d(n: usize) -> CsrMatrix {
+        let mut dense = vec![vec![0.0f64; n]; n];
+        for index in 0..n {
+            dense[index][index] = 2.0;
+            if index > 0 {
+                dense[index][index - 1] = -1.0;
+            }
+            if index + 1 < n {
+                dense[index][index + 1] = -1.0;
+            }
+        }
+        CsrMatrix::from_dense(&dense)
+    }
+
+    fn sin_mode_1d(n: usize) -> Vec<f64> {
+        let denom = (n + 1) as f64;
+        (0..n)
+            .map(|index| (std::f64::consts::PI * (index + 1) as f64 / denom).sin())
+            .collect()
+    }
+
+    fn rel_residual(a: &CsrMatrix, x: &[f64], b: &[f64]) -> f64 {
+        let product = a.try_matvec(x).unwrap();
+        let residual_norm = b
+            .iter()
+            .zip(&product)
+            .map(|(&rhs, &value)| rhs - value)
+            .map(|difference| difference * difference)
+            .sum::<f64>()
+            .sqrt();
+        let rhs_norm = b.iter().map(|&value| value * value).sum::<f64>().sqrt();
+        if rhs_norm == 0.0 {
+            residual_norm
+        } else {
+            residual_norm / rhs_norm
+        }
+    }
+
+    fn assert_strictly_decreasing(sizes: &[usize]) {
+        assert!(
+            sizes.len() >= 2,
+            "expected at least two levels, got {sizes:?}"
+        );
+        for pair in sizes.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "hierarchy sizes are not strictly decreasing: {sizes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchy_sizes_strictly_decrease_1d() {
+        let matrix = poisson1d(64);
+        let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+        let sizes = hierarchy.sizes();
+        println!("poisson1d(64) AMG sizes: {sizes:?}");
+        assert_eq!(sizes.first(), Some(&64));
+        assert_strictly_decreasing(&sizes);
+        let last = hierarchy.levels.len() - 1;
+        assert!(hierarchy.levels[last].p_to_coarse.is_none());
+        for (index, level) in hierarchy.levels.iter().enumerate() {
+            if index < last {
+                let prolongation = level.p_to_coarse.as_ref().unwrap();
+                assert_eq!(prolongation.nrows, sizes[index]);
+                assert_eq!(prolongation.ncols, sizes[index + 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn amg_solves_1d_sin_mode() {
+        let matrix = poisson1d(64);
+        let exact = sin_mode_1d(64);
+        let rhs = matrix.try_matvec(&exact).unwrap();
+        let result = solve_amg(&matrix, &rhs, 1e-11, 100).unwrap();
+        let max_error = result
+            .x
+            .iter()
+            .zip(&exact)
+            .map(|(&value, &expected)| (value - expected).abs())
+            .fold(0.0f64, f64::max);
+        println!(
+            "poisson1d(64) AMG: cycles {} relres {:.3e} maxerr {:.3e} sizes {:?}",
+            result.cycles, result.rel_residual, max_error, result.hierarchy_sizes
+        );
+        assert!(result.rel_residual <= 1e-11);
+        assert!(max_error < 1e-8, "max error {max_error}");
+    }
+
+    #[test]
+    fn vcycle_geometric_decay_1d() {
+        let matrix = poisson1d(64);
+        let exact = sin_mode_1d(64);
+        let rhs = matrix.try_matvec(&exact).unwrap();
+        let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+        let mut x = vec![0.0f64; 64];
+        let mut previous = rel_residual(&matrix, &x, &rhs);
+        let mut residuals = vec![previous];
+        for _ in 0..8 {
+            vcycle(&hierarchy, 0, &rhs, &mut x, 3, 3).unwrap();
+            let current = rel_residual(&matrix, &x, &rhs);
+            assert!(
+                current < 0.5 * previous,
+                "V-cycle decay {current} after {previous} is not below a factor 0.5"
+            );
+            residuals.push(current);
+            previous = current;
+        }
+        let ratio = (residuals.last().unwrap() / residuals.first().unwrap()).powf(1.0 / 8.0);
+        println!("poisson1d(64) V-cycle residuals: {residuals:?} mean factor {ratio:.3}");
+        assert!(ratio < 0.35, "mean convergence factor {ratio}");
+    }
+
+    #[test]
+    fn two_dimensional_poisson_beats_unpreconditioned_cg() {
+        let matrix = poisson2d(16);
+        let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+        let sizes = hierarchy.sizes();
+        assert_strictly_decreasing(&sizes);
+        // A deterministic right-hand side that excites the whole spectrum,
+        // unlike a single eigenmode (which CG would settle in one step).
+        let rhs: Vec<f64> = (0..256)
+            .map(|index| ((index * 37 + 11) % 13) as f64 - 6.0)
+            .collect();
+        let tol = 1e-9;
+        let amg = solve_amg(&matrix, &rhs, tol, 100).unwrap();
+        let cg = pcg(&matrix, &rhs, |r: &[f64]| r.to_vec(), tol, 1000).unwrap();
+        println!(
+            "poisson2d(16) tol {tol}: AMG cycles {} (sizes {:?}) vs unpreconditioned CG iterations {}",
+            amg.cycles, sizes, cg.iterations
+        );
+        assert!(amg.rel_residual <= tol);
+        assert!(cg.rel_residual <= tol);
+        assert!(
+            amg.cycles <= 25,
+            "AMG needed {} cycles to reach {tol}",
+            amg.cycles
+        );
+        // Measured on this matrix: AMG reaches 1e-9 in a small number of
+        // V-cycles while unpreconditioned CG needs several times as many
+        // iterations. The factor 3 mirrors the task guidance with the
+        // observed margin (see the printed counts under --nocapture).
+        assert!(
+            3 * amg.cycles <= cg.iterations,
+            "AMG cycles {} not at most a third of CG iterations {}",
+            amg.cycles,
+            cg.iterations
+        );
+    }
+
+    #[test]
+    fn smoothed_prolongator_preserves_constants_approximately() {
+        // The constant vector is the near-nullspace of the Laplacian. A
+        // smoothed prolongator does not reproduce it exactly (row sums of
+        // A times the constant vector vanish only in the interior of a
+        // Dirichlet Laplacian), but the deviation after one smoothing
+        // step must stay modest.
+        for matrix in [poisson1d(64), poisson2d(16)] {
+            let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+            let prolongation = hierarchy.levels[0].p_to_coarse.as_ref().unwrap();
+            let ones_coarse = vec![1.0f64; prolongation.ncols];
+            let lifted = prolongation.try_matvec(&ones_coarse).unwrap();
+            assert_eq!(lifted.len(), prolongation.nrows);
+            let max_deviation = lifted
+                .iter()
+                .map(|&value| (value - 1.0).abs())
+                .fold(0.0f64, f64::max);
+            println!(
+                "n={} smoothed P times ones: max deviation {max_deviation:.3}",
+                prolongation.nrows
+            );
+            assert!(
+                max_deviation < 0.5,
+                "smoothed prolongator deviates from constants by {max_deviation}"
+            );
+        }
+    }
+
+    #[test]
+    fn jacobi_sweep_reduces_residual() {
+        let matrix = poisson1d(32);
+        let rhs = vec![1.0f64; 32];
+        let mut x = vec![0.0f64; 32];
+        let before = rel_residual(&matrix, &x, &rhs);
+        jacobi_sweep(&matrix, &mut x, &rhs, 0.8, 3).unwrap();
+        let after = rel_residual(&matrix, &x, &rhs);
+        assert!(after < before, "residual {before} -> {after}");
+    }
+
+    #[test]
+    fn transpose_and_matmat_match_dense() {
+        let left = CsrMatrix::from_dense(&[vec![1.0, -2.0, 0.0], vec![0.0, 3.0, 4.0]]);
+        let right = CsrMatrix::from_dense(&[vec![0.0, 5.0], vec![-1.0, 0.0], vec![2.0, 1.0]]);
+        let product = csr_matmat(&left, &right).unwrap();
+        assert_eq!(product.to_dense(), vec![vec![2.0, 5.0], vec![5.0, 4.0]]);
+        let transposed = transpose_csr(&left);
+        assert_eq!(
+            transposed.to_dense(),
+            vec![vec![1.0, 0.0], vec![-2.0, 3.0], vec![0.0, 4.0],]
+        );
+    }
+
+    #[test]
+    fn error_cases_are_reported() {
+        // Non-square operator through the dense constructor (2 by 3).
+        let rectangular = CsrMatrix::from_dense(&[vec![1.0, 0.0, -1.0], vec![0.0, 2.0, 1.0]]);
+        let err = build_hierarchy(&rectangular, 10, 8).unwrap_err();
+        assert!(
+            matches!(err, AmgError::DimensionMismatch(_)),
+            "unexpected error {err:?}"
+        );
+        assert!(format!("{err}").contains("dimension mismatch"));
+        let err = solve_amg(&rectangular, &[1.0, 2.0], 1e-9, 10).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+
+        // Square operator with a right-hand side of the wrong length.
+        let matrix = poisson2d(4);
+        let err = solve_amg(&matrix, &[1.0, 2.0, 3.0], 1e-9, 10).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+
+        // Empty matrix.
+        let empty = CsrMatrix::from_dense(&[]);
+        let err = build_hierarchy(&empty, 10, 8).unwrap_err();
+        assert!(
+            matches!(err, AmgError::InvalidInput(_)),
+            "unexpected {err:?}"
+        );
+        assert!(format!("{err}").contains("invalid input"));
+        let err = solve_amg(&empty, &[], 1e-9, 10).unwrap_err();
+        assert!(matches!(err, AmgError::InvalidInput(_)));
+
+        // Zero diagonal entry needs Jacobi information.
+        let zero_diagonal = CsrMatrix::from_dense(&[vec![0.0, -1.0], vec![-1.0, 2.0]]);
+        let err = build_hierarchy(&zero_diagonal, 10, 1).unwrap_err();
+        assert!(
+            matches!(err, AmgError::InvalidInput(_)),
+            "unexpected {err:?}"
+        );
+
+        // Length mismatches in the smoother and V-cycle entry points.
+        let mut short = vec![0.0f64; 3];
+        let err = jacobi_sweep(&matrix, &mut short, &[0.0f64; 16], 0.8, 1).unwrap_err();
+        assert!(matches!(err, AmgError::DimensionMismatch(_)));
+        let hierarchy = build_hierarchy(&matrix, 10, 8).unwrap();
+        let mut solution = vec![0.0f64; 16];
+        let err = vcycle(&hierarchy, 99, &[0.0f64; 16], &mut solution, 1, 1).unwrap_err();
+        assert!(
+            matches!(err, AmgError::InvalidInput(_)),
+            "unexpected {err:?}"
+        );
+
+        // Exhausting the cycle budget reports the achieved residual.
+        let rhs = vec![1.0f64; 256];
+        let err = solve_amg(&poisson2d(16), &rhs, 1e-12, 1).unwrap_err();
+        match err {
+            AmgError::NonConverged { rel_residual } => {
+                assert!(rel_residual > 1e-12, "relative residual {rel_residual}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+}

@@ -122,12 +122,59 @@ pub struct Program {
     mask: Option<std::sync::Arc<[bool]>>,
     fields: Vec<Field>,
     equations: Vec<Equation>,
+    /// Algebraic fields eliminated at compile time by explicit substitution
+    /// (see `compile` DAE classification), in elimination order. Empty for
+    /// ordinary ODE programs. Eliminated fields are absent from `fields`.
+    algebraic_eliminated: Vec<String>,
+    tensor_classification: TensorClassification,
+    elasticity: Option<ElasticitySpec>,
     duration: f64,
     courant: f64,
     max_dt: Option<f64>,
     fixed_dt: bool,
     diffusion_scheme: DiffusionScheme,
     integrator: Integrator,
+}
+
+/// Classification of tensor-valued laws detected during compilation.
+///
+/// `TensorLaw` programs are classified but not executed by the
+/// finite-volume runtime; `run` returns an error directing the caller to
+/// the tensor library API. `IsotropicElasticity2d` programs are dispatched
+/// to [`tensor::Elasticity2d`] by `run`.
+///
+/// Isotropic classification requires, in a flat material binding, numeric
+/// `lambda` and `mu` parameters (in Pa). Because `mu` is reserved by the
+/// checker for viscosity (Pa·s), the accepted shear-modulus names are
+/// `lame_mu` and `shear_modulus` (a Pa-valued `mu` is also accepted but is
+/// rejected earlier by the checker); `lambda` is accepted as spelled.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TensorClassification {
+    /// No tensor field, tensor-valued `let`, or symmetric-gradient pattern.
+    None,
+    /// Tensor law(s) present. `fields` lists declared `SymTensor` field
+    /// names, or tensor-valued `let` names when no field is declared.
+    TensorLaw { fields: Vec<String> },
+    /// Two-dimensional isotropic elasticity with Lame parameters from a
+    /// flat material binding, a vector displacement field, a symmetric
+    /// tensor stress field, and a momentum law with a time derivative of
+    /// a vector field.
+    IsotropicElasticity2d { lambda: f64, mu: f64 },
+}
+
+/// Execution plan for isotropic elasticity dispatch. Field indices refer
+/// to `Program::fields` in declaration order: the displacement entry is
+/// flattened `[ux, uy]` per node and the stress entry flattened
+/// `[sxx, syy, sxy]` per node, both x-fastest like `tensor::Elasticity2d`.
+#[derive(Debug, Clone)]
+pub(crate) struct ElasticitySpec {
+    pub(crate) lambda: f64,
+    pub(crate) mu: f64,
+    pub(crate) rho: f64,
+    pub(crate) displacement: usize,
+    pub(crate) stress: usize,
+    pub(crate) velocity: Option<usize>,
+    pub(crate) init: [f64; 2],
 }
 
 impl Program {
@@ -202,6 +249,22 @@ impl Program {
     /// Source equations in normalized form with field indices resolved.
     pub fn equations(&self) -> &[Equation] {
         &self.equations
+    }
+
+    /// Algebraic fields eliminated by explicit substitution at compile
+    /// time, in elimination order. Empty when the program has no explicit
+    /// algebraic laws. Eliminated fields do not appear in `fields()` or in
+    /// `Solution::values`; their expressions were substituted into every
+    /// remaining law before normalization.
+    pub fn algebraic_eliminated(&self) -> &[String] {
+        &self.algebraic_eliminated
+    }
+
+    /// Tensor classification detected at compile time. Execution is
+    /// dispatched only for `IsotropicElasticity2d`; see
+    /// [`TensorClassification`].
+    pub fn tensor_classification(&self) -> &TensorClassification {
+        &self.tensor_classification
     }
 
     /// Indices of the evolving fields in equation order.

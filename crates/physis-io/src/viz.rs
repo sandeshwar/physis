@@ -712,3 +712,386 @@ mod tests {
         assert!(to_grayscale_rgba(&[0.0], 2, 2).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Video export (ffmpeg)
+//
+// Optional MP4 export built on the external `ffmpeg` binary, invoked
+// through `std::process::Command` only. There is no ffmpeg dependency at
+// compile time and none at link time: when the binary is absent every
+// entry point here degrades cleanly to [`VideoError::FfmpegUnavailable`] (or a
+// plain `false` from [`ffmpeg_available`]) instead of failing to run.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::png::write_png;
+
+/// Why video encoding failed.
+#[derive(Debug)]
+pub enum VideoError {
+    /// The frames or rate cannot make a video: no frames were supplied,
+    /// the frame rate is not positive and finite, or (for
+    /// [`encode_video_from_images`]) not every frame has the same size.
+    DimensionMismatch(String),
+    /// The `ffmpeg` binary was not found on `PATH`. This is the clean
+    /// degradation result when ffmpeg is not installed.
+    FfmpegUnavailable,
+    /// ffmpeg ran but failed: it exited without success, or it exited
+    /// cleanly yet left no (or an empty) output file behind.
+    FfmpegFailed {
+        /// Exit status of the ffmpeg process, as reported by
+        /// [`std::process::ExitStatus`].
+        status: String,
+        /// Everything ffmpeg wrote to stderr, lossily decoded. ffmpeg
+        /// reports its actual complaint (missing input, bad codec, ...)
+        /// here, so this is the diagnostic to read first.
+        stderr: String,
+    },
+    /// An underlying filesystem error (writing the concat list, the
+    /// scratch PNGs, or a frame file that does not exist).
+    Io(std::io::Error),
+}
+
+impl fmt::Display for VideoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VideoError::DimensionMismatch(msg) => write!(f, "dimension mismatch: {msg}"),
+            VideoError::FfmpegUnavailable => {
+                write!(f, "ffmpeg is not available on PATH")
+            }
+            VideoError::FfmpegFailed { status, stderr } => {
+                write!(f, "ffmpeg failed ({status}): {stderr}")
+            }
+            VideoError::Io(err) => write!(f, "io error: {err}"),
+        }
+    }
+}
+
+impl Error for VideoError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            VideoError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for VideoError {
+    fn from(err: std::io::Error) -> Self {
+        VideoError::Io(err)
+    }
+}
+
+/// Whether a working `ffmpeg` binary is on `PATH`, probed by running
+/// `ffmpeg -version` and checking for a successful exit. Any spawn
+/// failure (not installed, not executable) counts as unavailable.
+pub fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn validate_fps(fps: f64) -> Result<(), VideoError> {
+    if fps.is_finite() && fps > 0.0 {
+        Ok(())
+    } else {
+        Err(VideoError::DimensionMismatch(format!(
+            "fps must be positive and finite, got {fps}"
+        )))
+    }
+}
+
+/// Encodes the image files at `frame_paths` (in order) into an MP4 at
+/// `output` with an H.264 (`libx264`) video stream in `yuv420p` at
+/// `crf 18`, played back at `fps` frames per second.
+///
+/// The frames are handed to ffmpeg with the concat demuxer: a temporary
+/// list file written beside `output` names each frame (by absolute path)
+/// plus a `duration 1/fps` directive, and the last frame is repeated so
+/// its duration is honoured too. The list file is removed again whether
+/// encoding succeeds or fails. Odd frame sizes are padded up to even
+/// dimensions because `yuv420p` requires them. After a successful run
+/// the output is verified to exist and be non-empty.
+///
+/// # Errors
+///
+/// [`VideoError::DimensionMismatch`] if `frame_paths` is empty or `fps`
+/// is not positive and finite;
+/// [`VideoError::FfmpegUnavailable`] if no `ffmpeg` binary is on `PATH`;
+/// [`VideoError::FfmpegFailed`] if ffmpeg exits without success (its
+/// stderr is captured in the error) or produces no output;
+/// [`VideoError::Io`] if a frame file cannot be found or the concat
+/// list cannot be written.
+pub fn encode_video_mp4(
+    frame_paths: &[PathBuf],
+    fps: f64,
+    output: impl AsRef<Path>,
+) -> Result<(), VideoError> {
+    if frame_paths.is_empty() {
+        return Err(VideoError::DimensionMismatch(
+            "no frames supplied for video encoding".to_string(),
+        ));
+    }
+    validate_fps(fps)?;
+    if !ffmpeg_available() {
+        return Err(VideoError::FfmpegUnavailable);
+    }
+
+    // Resolve every frame up front: a missing frame is a plain io error
+    // here rather than an opaque ffmpeg failure later, and absolute
+    // paths keep the concat list unambiguous wherever it lives.
+    let mut frames: Vec<PathBuf> = Vec::with_capacity(frame_paths.len());
+    for path in frame_paths {
+        fs::metadata(path)?;
+        frames.push(fs::canonicalize(path)?);
+    }
+
+    let output = output.as_ref();
+    let list_path = PathBuf::from(format!(
+        "{}.concat-{}.txt",
+        output.display(),
+        std::process::id()
+    ));
+    let duration = 1.0 / fps;
+    let mut list = String::new();
+    for path in &frames {
+        let shown = path.display().to_string().replace('\'', "'\\''");
+        list.push_str(&format!("file '{shown}'\n"));
+        list.push_str(&format!("duration {duration:.6}\n"));
+    }
+    // The concat demuxer ignores the duration of the very last file
+    // unless it is listed again, so repeat the final frame.
+    if let Some(last) = frames.last() {
+        let shown = last.display().to_string().replace('\'', "'\\''");
+        list.push_str(&format!("file '{shown}'\n"));
+    }
+    if let Err(err) = fs::write(&list_path, list) {
+        let _ = fs::remove_file(&list_path);
+        return Err(err.into());
+    }
+
+    let fps_text = format!("{fps}");
+    let result = Command::new("ffmpeg")
+        .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path)
+        .args([
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-r",
+        ])
+        .arg(&fps_text)
+        .arg(output)
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&list_path);
+
+    let finished = match result {
+        Ok(finished) => finished,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(VideoError::FfmpegUnavailable);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let stderr = String::from_utf8_lossy(&finished.stderr).into_owned();
+    if !finished.status.success() {
+        return Err(VideoError::FfmpegFailed {
+            status: finished.status.to_string(),
+            stderr,
+        });
+    }
+    match fs::metadata(output) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        Ok(_) => Err(VideoError::FfmpegFailed {
+            status: format!(
+                "ffmpeg exited successfully ({}) but the output file is empty",
+                finished.status
+            ),
+            stderr,
+        }),
+        Err(_) => Err(VideoError::FfmpegFailed {
+            status: format!(
+                "ffmpeg exited successfully ({}) but produced no output file",
+                finished.status
+            ),
+            stderr,
+        }),
+    }
+}
+
+/// Encodes in-memory `frames` into an MP4 at `output` (see
+/// [`encode_video_mp4`] for the codec and rate semantics): each frame is
+/// first written as `frameNNNN.png` inside `scratch` (created if
+/// needed) with [`write_png`], then the written files are encoded. The
+/// scratch PNGs are left in place for the caller to inspect or reuse.
+///
+/// # Errors
+///
+/// [`VideoError::DimensionMismatch`] if `frames` is empty, `fps` is not
+/// positive and finite, or the frames do not all share one size;
+/// otherwise the errors of [`encode_video_mp4`] and [`write_png`].
+pub fn encode_video_from_images(
+    frames: &[RgbaImage],
+    fps: f64,
+    output: impl AsRef<Path>,
+    scratch: impl AsRef<Path>,
+) -> Result<(), VideoError> {
+    if frames.is_empty() {
+        return Err(VideoError::DimensionMismatch(
+            "no frames supplied for video encoding".to_string(),
+        ));
+    }
+    validate_fps(fps)?;
+    let (width, height) = (frames[0].width(), frames[0].height());
+    for (index, frame) in frames.iter().enumerate().skip(1) {
+        if frame.width() != width || frame.height() != height {
+            return Err(VideoError::DimensionMismatch(format!(
+                "frame {index} is {}x{}, expected {width}x{height} like frame 0",
+                frame.width(),
+                frame.height()
+            )));
+        }
+    }
+
+    let scratch = scratch.as_ref();
+    fs::create_dir_all(scratch)?;
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        let path = scratch.join(format!("frame{index:04}.png"));
+        write_png(frame, &path)?;
+        paths.push(path);
+    }
+    encode_video_mp4(&paths, fps, output)
+}
+
+#[cfg(test)]
+mod video_tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use super::{VideoError, encode_video_from_images, encode_video_mp4, ffmpeg_available};
+    use crate::png::RgbaImage;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("physis-viz-video-{name}-{}", std::process::id()))
+    }
+
+    fn gradient_frame(width: u32, height: u32, frame: u32) -> RgbaImage {
+        let mut image = RgbaImage::new(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let r = (x * 255 / (width - 1) + frame * 23) % 256;
+                let g = (y * 255 / (height - 1) + frame * 11) % 256;
+                let b = (x + y + frame * 7) % 256;
+                image.set(x, y, [r as u8, g as u8, b as u8, 255]);
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn eight_gradient_frames_encode_to_mp4() {
+        if !ffmpeg_available() {
+            eprintln!("ffmpeg unavailable; skipping mp4 encode smoke test");
+            return;
+        }
+        let dir = temp_dir("eight-frames");
+        let _ = fs::remove_dir_all(&dir);
+        let scratch = dir.join("frames");
+        let output = dir.join("anim.mp4");
+        let frames: Vec<RgbaImage> = (0..8).map(|i| gradient_frame(64, 48, i)).collect();
+        encode_video_from_images(&frames, 8.0, &output, &scratch).unwrap();
+
+        let meta = fs::metadata(&output).unwrap();
+        eprintln!(
+            "video test mp4: {} bytes at {}",
+            meta.len(),
+            output.display()
+        );
+        assert!(
+            meta.len() > 1000,
+            "mp4 of {} bytes is suspiciously small",
+            meta.len()
+        );
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".concat-"),
+                "concat list left behind: {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_frames_slice_errors() {
+        let dir = temp_dir("empty");
+        let output = dir.join("empty.mp4");
+        let no_paths: &[PathBuf] = &[];
+        assert!(matches!(
+            encode_video_mp4(no_paths, 24.0, &output),
+            Err(VideoError::DimensionMismatch(_))
+        ));
+        assert!(matches!(
+            encode_video_from_images(&[], 24.0, &output, &dir),
+            Err(VideoError::DimensionMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn nonexistent_frame_path_errors() {
+        let dir = temp_dir("missing");
+        let missing = dir.join("does-not-exist.png");
+        let output = dir.join("missing.mp4");
+        let err = encode_video_mp4(&[missing], 24.0, &output);
+        assert!(err.is_err(), "missing frame must error, got {err:?}");
+        eprintln!("nonexistent frame error: {err:?}");
+    }
+
+    #[test]
+    fn availability_matches_independent_probe() {
+        let probe = Command::new("ffmpeg")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert_eq!(ffmpeg_available(), probe);
+    }
+
+    #[test]
+    fn invalid_fps_and_mismatched_frames_error() {
+        let dir = temp_dir("invalid");
+        let output = dir.join("invalid.mp4");
+        let frame = gradient_frame(16, 16, 0);
+        for fps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    encode_video_from_images(std::slice::from_ref(&frame), fps, &output, &dir),
+                    Err(VideoError::DimensionMismatch(_))
+                ),
+                "fps {fps} must be rejected"
+            );
+        }
+        let other = RgbaImage::new(32, 16).unwrap();
+        assert!(matches!(
+            encode_video_from_images(&[frame, other], 24.0, &output, &dir),
+            Err(VideoError::DimensionMismatch(_))
+        ));
+    }
+}

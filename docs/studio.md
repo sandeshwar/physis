@@ -34,6 +34,81 @@ movable. Removing a body removes its attached rods and remaps the remaining
 ones. Exported IDs are zero-based and grouped by shape. The UI numbers
 objects from one in insertion order.
 
+## Editing scenes
+
+Scenes can be edited from Python, over the local server's JSON
+endpoints, or in the browser page; all three paths share the same
+validated operations and the same scene shape.
+
+**Python operations (copy-on-write).** In `examples/simulation/studio.py`,
+`add_body` / `remove_body` / `move_body` / `set_velocity` each return a
+deep-copied new scene and never modify the caller's scene. `add_body`
+accepts a `sphere` or `box` kind, a `[x, y, z]` position, an optional
+velocity (default zero), a radius/half-size (default 0.2, via `radius`
+or its `size` alias) and a mass (default 1); position, velocity, size
+and mass are finite-number checked against the server ranges, a fixed
+(mass 0) body must have zero velocity, and the 24-body cap is enforced.
+`remove_body` drops rods attached to the removed body and remaps the
+remaining link indices; `move_body` and `set_velocity` set one body's
+position or velocity by id. `load_scene`/`save_scene` persist a scene
+as validated JSON.
+
+**Stable ids.** Every body carries a stable integer `id`. Legacy scenes
+without ids are materialised in insertion order (`_ensure_ids`), and
+`scene["next_id"]` only ever advances, so an id is **never reused**
+after its body is deleted — deleting a body does not renumber the
+survivors' ids. (This is separate from the solver-facing numbering:
+`command()` still exports zero-based ids grouped by shape, spheres
+before boxes, and link indices are remapped to insertion order when a
+body is removed.)
+
+**Endpoints.** `POST /edit/add`, `/edit/remove`, `/edit/move` and
+`/edit/velocity` accept the same origin-checked JSON as `/run`, with a
+payload of `{"scene": ..., ...}` (`kind`/`position`/`velocity`/
+`radius`/`size`/`mass` for add, `id` for remove/move/velocity,
+`position` for move, `velocity` for velocity); replies are
+`{"scene": updated}` plus the new body's `id` for an add
+(`apply_edit` in `studio.py` is the shared dispatcher). Invalid ids,
+out-of-range numbers and fixed-body velocities are 400s; a wrong
+origin is a 403.
+
+**Browser editing.** The page has Add body / Delete selected controls
+with kind, position (X/Y/height), radius-or-half-size and mass inputs;
+per-body numeric inputs for position, size, mass and velocity; and
+click-move: clicking/dragging a body on the canvas moves it
+(`moveSelectedToScreen`, keeping its height, clamped to the scene
+range) through the same `/edit/move` endpoint. The page numbers objects
+from one in insertion order and selects by the stable id under the
+hood.
+
+**Offline fallback.** In the offline file (`--offline`, below) there is
+no server: the page's `edit()` helper applies the move/velocity/add/
+remove locally to the in-page scene instead of fetching, so editing
+still works (a later **Save .phys** / CSV reload replays it through the
+CLI). Two actions stay server-only offline and say so: **Simulate**
+(disabled) and **Export video** (disabled, titled "needs the local
+studio.py server and ffmpeg").
+
+**Video export.** The page's **Export video** button captures the
+canvas frame-by-frame as PNG data URLs and posts them (at 12 fps) to
+`POST /edit/export-video`, which encodes them with ffmpeg and returns
+the MP4 as a `studio.mp4` download. The same encoder is available
+without the browser as `python3 examples/simulation/studio.py
+--export-video out.mp4 --frames-dir DIR [--video-fps N]`, encoding the
+`frame_0000.png, ...` files in DIR in filename order (a concat-list
+fallback handles non-sequential names). Both need an `ffmpeg`
+executable on PATH and fail honestly when it is missing (a
+`RuntimeError` / HTTP 500, never a fake MP4); see
+[visualisation](visualization.md#video-export-mp4-via-ffmpeg) for the
+library pipeline.
+
+Evidence: `test_studio` (17 tests, `python3 -m unittest test_studio`
+in `examples/simulation`) covers copy-on-write add/remove/move/velocity,
+id non-reuse after delete, save/load round-trip, the live edit and
+export-video endpoints, and the missing-ffmpeg error. Process-level
+E1 (EX-11 for editing, EX-12 for video): functional round-trips only,
+no claim about collision physics.
+
 ## Read the measurements
 
 The timeline steps through 181 samples including the initial state.
@@ -61,9 +136,11 @@ Mass, geometry, forces and break events are absent from the CSV. Use the
 matching file. Breakable rods appear as dashed references when event data
 is missing, and command timing and contact counts remain blank.
 
-Run `python3 examples/simulation/test_studio.py` after a release build
-to test command validation, body ID ordering, origin checks and replay
-data from the actual CLI.
+Run `python3 examples/simulation/test_studio.py` (or
+`python3 -m unittest test_studio` in `examples/simulation`) after a
+release build to test command validation, body ID ordering, origin
+checks, replay data, scene editing and video export from the actual
+CLI. The video tests skip when ffmpeg is not on PATH.
 
 ## Library visualisation primitives (not the studio editor)
 
@@ -72,6 +149,7 @@ scenes. Separately, `physis-io` provides library-level visualisation
 primitives over plain fields — volume ray marching, streamlines,
 axis sections and uncertainty overlays — plus scientific dataset
 export (XDMF subset, Zarr-like store, `.npy`; HDF5/NetCDF report
-`UnsupportedBackend`). Those are pure computations on slices with no
-window and no video export; see
+`UnsupportedBackend`) and an ffmpeg-backed MP4 video export (the same
+encoder behind this page's Export video button). Those library pieces
+are pure computations on slices with no window; see
 [visualisation primitives and dataset formats](visualization.md).

@@ -134,6 +134,33 @@ listed below.
   PM-16..26, EX-04..10; bounded E2 where analytic/balance tests exist,
   E1 for registry/formats/Python/study/distributed gates; no E4/E5).
 
+- Bucket-3 slices: `.phys` DAE/tensor classification in the equation
+  compiler (explicit algebraic laws with no time derivative eliminated by
+  substitution in dependency order and recorded in
+  `Program::algebraic_eliminated()`; nonlinear algebraic laws are compile
+  errors directing to `dae::solve_semi_explicit`; `TensorClassification`
+  `None`/`TensorLaw`/`IsotropicElasticity2d{lambda, mu}` with `lame_mu`/
+  `shear_modulus` binding names — `mu` is reserved for viscosity — runtime
+  dispatch to `tensor::Elasticity2d` for isotropic 2D programs only, other
+  tensor laws classifying but erroring honestly at run; 9 classification
+  tests, analytic `y(1) = -0.5` within `1e-9`), plus library-level 1D DG
+  (nodal LGL periodic advection, degree-2 order ~3), Fourier spectral
+  (spectral accuracy `<1e-10`), PIC/FLIP on a MAC grid (no pressure
+  projection — incompressible accuracy is not claimed), and smoothed-
+  aggregation AMG (Gauss-Seidel V-cycle smoothing; weighted Jacobi was
+  measured amplifying) in `physis-discir`, documented in
+  `docs/numerics.md` (EQ-18..EQ-23); studio scene editing (copy-on-write
+  add/remove/move/velocity ops with stable never-reused ids,
+  `POST /edit/*` endpoints, HTML add/delete/click-move/inputs, offline
+  local-edit fallback) and ffmpeg MP4 video export (`physis-io::viz`
+  concat pipeline, studio Export video button and `--export-video` CLI,
+  honest `FfmpegUnavailable` when ffmpeg is absent) in
+  `docs/studio.md` / `docs/visualization.md` (EX-11/EX-12). Evidence
+  registry and capability matrix grew to 68 entries / 61 areas; bounded
+  E2 where analytic/order tests exist, E1 for PIC/FLIP (no pressure
+  projection, qualitative energy ordering) and the studio/video process
+  slices; no E4/E5.
+
 ## 0.2.1 — 2026-12-26
 
 The second release of the 0.2 series, covering the 280 commits landed since

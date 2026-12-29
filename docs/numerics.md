@@ -4,17 +4,25 @@ This page documents the library-level numerical modules added in Wave 3
 (roadmap Phases 2-3): DAE integration, tensor elasticity, weak-form finite
 elements, eigenproblems and optimisation, stochastic integrators, advanced
 time integrators, lattice Boltzmann, smoothed-particle kernel diffusion,
-and CSR sparse linear algebra. Each section gives the formulation, the
+and CSR sparse linear algebra, plus the later bucket-3 slices: `.phys`
+DAE/tensor **classification** in the equation compiler, 1D discontinuous
+Galerkin, Fourier spectral, PIC/FLIP particle-grid, and smoothed-
+aggregation algebraic multigrid. Each section gives the formulation, the
 Rust API surface, applicability limits, and the measured evidence in the
 module tests (inline tests in the linked source files, run with
 `cargo test --locked -p physis-equations` / `-p physis-discir`).
 
-**Honest scope.** These are ordinary Rust library APIs in
-`physis-equations` and `physis-discir`. They are **not** new `.phys`
-language syntax: no parser, checker, or lowering classification accepts a
-DAE constraint, a tensor law, a weak form, an LBM/SPH discretisation, or
-a stochastic law from a `.phys` file today. A caller writes closures or
-constructs the types below directly. Evidence levels per module are in
+**Honest scope.** Most of these are ordinary Rust library APIs in
+`physis-equations` and `physis-discir` (a caller writes closures or
+constructs the types below directly). The DAE/tensor **classification**
+section below is the exception: explicit algebraic laws and the
+isotropic-2D elasticity pattern are now classified — and, for those
+explicit forms only, executed — from a `.phys` file by the equation
+compiler. General nonlinear algebraic laws still go to the library DAE
+solver, general tensor laws classify but do not execute, and no parser,
+checker, or lowering classification accepts a weak form, an LBM/SPH/DG/
+spectral/PIC-FLIP discretisation, or a stochastic law from a `.phys`
+file today. Evidence levels per module are in
 the [capability matrix](capability-matrix.md) and the
 [evidence registry](evidence/README.md) (EQ-06 onwards); a level applies
 only to the named check, regime and quantity, never to a whole domain.
@@ -69,6 +77,77 @@ drift after 200 steps measured `2.1e-17`. The transverse shear standing
 mode (analytic period `L/c_s = 1`, `c_s = sqrt(mu/rho) = 1`) measures
 period errors 2.61% at `nx=16`, 0.64% at `nx=32`, 0.16% at `nx=64` -
 strictly decreasing under refinement. Bounded E2 (EQ-07).
+## DAE and tensor classification in the .phys equation compiler
+
+Modules: [`compile.rs`](../crates/physis-equations/src/compile.rs),
+[`lib.rs`](../crates/physis-equations/src/lib.rs)
+(`TensorClassification`), [`runtime.rs`](../crates/physis-equations/src/runtime.rs)  
+API: `Program::algebraic_eliminated()`, `Program::tensor_classification()`;
+tests: [`classification.rs`](../crates/physis-equations/tests/classification.rs)
+(9 tests).
+
+**DAE classification and elimination.** A law (after expansion of lets)
+with no time derivative anywhere is algebraic; a scalar field with no
+time derivative in any law is an algebraic candidate, while a field with
+no equation at all stays prescribed exactly as before. Only **explicit**
+algebraic forms for a single candidate field `z` are eliminated:
+`z == <expr>`, `<expr> == z`, `0 == z - <expr>`, `z - <expr> == 0`,
+and the additive analogues (`0 == z + <expr>` gives `z = -<expr>`).
+The defining expression must not mention `z` itself. Elimination runs
+in dependency order: a law is taken when its expression mentions only
+already-eliminated fields (never a still-pending candidate), the
+substitution `z := <expr>` (expanded AST) is applied to every remaining
+algebraic law and every differential law, and the eliminated field is
+dropped from `Program` fields and from `Solution` values, recorded in
+elimination order in `Program::algebraic_eliminated()`. Any remaining
+algebraic law that mentions a candidate but admits no such explicit
+elimination is a **compile error at the law statement's span**, naming
+the law and directing the caller to
+`physis_equations::dae::solve_semi_explicit` for general semi-explicit
+DAE systems. Evidence: `z = 1 - t` with `y' = -z` integrates
+analytically to `y(1) = -0.5` within `1e-9` through both the direct
+and the `0 == z - <expr>` spellings; a two-field chain eliminates in
+dependency order (`z1`, then `z2`; `y(1) = -1.5` within `1e-9`);
+the nonlinear `z * z == y` law is the compile error above; an ordinary
+ODE program keeps an empty eliminated list and `TensorClassification::None`.
+Bounded E2 (EQ-18).
+
+**Tensor classification and dispatch.** Detection (`TensorInfo`) fires
+on a tensor-typed (`SymTensor`) declared field, a tensor-typed `let`,
+or a symmetric-gradient pattern. `TensorClassification` is then `None`,
+`TensorLaw { fields }`, or `IsotropicElasticity2d { lambda, mu }`.
+The isotropic pattern requires all of: a 2D domain; a vector displacement
+field (`u` when present, else the first vector field); a declared
+symmetric tensor stress field mentioned in the laws; a momentum law
+differentiating a vector field; and a flat material binding with numeric
+`lambda` and shear modulus in Pa (finite, `lambda + 2*mu > 0`; `rho`/
+`rho0` in kg/m³, default 1). The shear-modulus names accepted are
+`lame_mu` and `shear_modulus`: `mu` is reserved by the checker for
+viscosity (Pa·s), so naming the Lamé shear modulus `lame_mu` keeps the
+two symbols from colliding (a Pa-valued `mu` is also read, but the
+checker rejects that spelling earlier). Dispatch mapping: an
+`IsotropicElasticity2d` program is executed by `run` through
+`tensor::Elasticity2d` (EQ-07), with displacement flattened `[ux, uy]`,
+any second vector field as velocity `[vx, vy]`, and stress flattened
+`[sxx, syy, sxy]` per node, x-fastest; initial-value overrides are not
+supported on that path. Any other tensor law compiles and classifies as
+`TensorLaw` but `run` returns an error directing the caller to the
+tensor library API — no silent finite-volume approximation. The
+dispatch path additionally supports only a **constant** displacement
+initial value and **zero** velocity initial values; other forms are
+compile errors at the field span directing to `Elasticity2d` directly.
+Evidence: the isotropic fixture matches a direct `Elasticity2d`
+reference step-for-step on the same grid/step/initial state (displacement
+bit-exact in the test, stress within `1e-6`), and the non-isotropic
+fixture classifies as `TensorLaw` with the honest run error. Bounded
+E2 (EQ-19).
+
+**Remaining, honestly.** Nonlinear / non-explicit algebraic laws are not
+eliminated by the compiler — they are the library DAE solver's job
+(EQ-06). Tensor execution exists only for the isotropic 2D pattern
+above; `TensorLaw` programs, coordinate-dependent displacement or
+nonzero-velocity initialisations, boundaries, anisotropy and 3D are not
+executed from `.phys` today.
 
 ## Weak-form finite elements (P1 Poisson)
 
@@ -237,9 +316,10 @@ Frobenius norm - a Gershgorin enclosure is a spectral bound, not a
 condition-number estimate, and is labelled as such.
 
 Limits: PCG requires an SPD matrix (the caller owns that obligation);
-no direct solver, GMRES, or algebraic multigrid in this module (the
-discir multigrid pressure path is separate). Dense conversion helpers
-suit modest sizes.
+no direct solver, GMRES, or algebraic multigrid in this module
+(algebraic multigrid is the separate `amg` module below; the discir
+geometric-multigrid pressure path is separate again). Dense conversion
+helpers suit modest sizes.
 
 Evidence: matvec matches the dense definition to `1e-12` on a
 fixed-seed rectangular matrix; dense round-trip, identity, and storage
@@ -248,6 +328,149 @@ exactly [1, 3]; PCG with Jacobi recovers the Poisson solution (max
 error `< 1e-9`); at tolerance `1e-10` on `poisson2d(16)`, SSOR takes 21
 iterations vs 58 for Jacobi (= identity there, as the test explains).
 Bounded E2 (EQ-14).
+## Discontinuous Galerkin (1D nodal LGL periodic advection)
+
+Module: [`dg.rs`](../crates/physis-discir/src/dg.rs)  
+API: `Dg1d::new(n_elements, degree, length, speed)` (degree 1-4,
+positive length and speed), `set_initial`, `step`/`run`/`run_until`,
+`solution`, `total_integral`, `l2_error`, `lgl_nodes`/`lgl_weights`.
+
+Formulation: linear advection `u_t + a*u_x = 0` with `a > 0` on a
+periodic domain `[0, L]`, split into uniform elements of width
+`h = L/n_elements`. The solution is nodal on Legendre-Gauss-Lobatto
+points per element (computed numerically by Newton iteration on Legendre
+polynomials, not tabulated); the semi-discrete scheme is the nodal weak
+form with a diagonal (lumped) mass matrix from LGL quadrature and an
+upwind numerical flux `a*u_upwind` at every interface, wrapping
+periodically. Time integration is classical RK4 with
+`dt = CFL*h/(a*degree^2)`, `CFL = 0.1`. For degree `p` and a smooth
+solution the L2 error is `O(h^(p+1))` (RK4 adds `O(dt^4)`).
+
+Limits: 1D periodic linear advection with positive speed only, degrees
+1-4, explicit RK4 under the CFL above. No diffusion term (no SIPG or
+other diffusive flux), no multi-dimensional, unstructured or
+non-periodic elements, and no DG selection from `.phys` — this is a
+library solver, not compiler-generated.
+
+Evidence: degree-2 sine advection over one period gives L2 errors
+`7.15e-3` / `8.37e-4` / `1.03e-4` at `N = 8/16/32` elements
+(refinement ratios 8.5 and 8.2, measured order ~3 = `p+1`; the tests
+assert the ratios exceed 3); degree 3 beats degree 1 by more than a
+factor 5 at 16 elements; a constant state is preserved; the integral
+drift over one period is `2.2e-16` relative. Element/degree/time-step
+validation and LGL node/weight checks (weights sum to 2, analytic p2/p3
+nodes) are asserted. Bounded E2 (EQ-20).
+
+## Fourier spectral methods (1D periodic)
+
+Module: [`spectral.rs`](../crates/physis-discir/src/spectral.rs)  
+API: `SpectralSolver1d::new(n, length)` (`n` a nonzero power of two),
+`derivative`, `laplacian`, `heat_step`, `advect`; `C64`, `fft`/`ifft`.
+
+Formulation: `n` equally spaced points on a periodic domain of length
+`L` (`dx = L/n`, endpoint not stored), a self-contained stdlib-only
+radix-2 FFT, and pseudospectral multipliers in wavenumber
+`k = 2*pi*q/L`. The Nyquist mode is treated per operator so real
+results stay real: derivative zeroes it, laplacian applies `-k^2`,
+heat applies the real integrating factor `exp(-nu*k^2*dt)`, and
+advection applies `cos(k*a*dt)`. For smooth well-resolved fields its
+coefficient is round-off, so these choices do not affect accuracy.
+
+Limits: 1D periodic smooth problems on power-of-two grids only; the
+provided operators are derivative/laplacian/linear heat/advection —
+there is no general nonlinear spectral solver, no multi-dimensional or
+non-periodic variant, and no `.phys` spectral selection.
+
+Evidence: derivative and laplacian of a sine mode are spectrally
+accurate (max error `< 1e-10`, the derivative more than 100x below a
+same-grid central finite difference); the heat integrating factor is
+exact (relative error `< 1e-10` after 10 steps against the analytic
+decay); advection by whole cells recovers the exact permutation
+(`< 1e-12`) and a half-cell shift matches the analytic shift
+(L2 `< 1e-8`). Bounded E2 (EQ-21).
+
+## PIC/FLIP particle-grid methods (2D MAC, no pressure projection)
+
+Module: [`picflip.rs`](../crates/physis-discir/src/picflip.rs)  
+API: `PicFlip2d::new(nx, ny, dx, particles, flip_alpha)`, `Particle`
+(`position`, `velocity`), `step(dt)`, `scatter_particles_to_grid`,
+`sample_velocity`, `set_uniform_grid_velocity`,
+`kinetic_energy_particles`/`positions`/`velocities`; public `gravity`
+and `viscosity` fields and `flip_alpha` in `[0, 1]`.
+
+Formulation: a staggered MAC grid on `[0, nx*dx] x [0, ny*dx]` — `u`
+on the `(nx+1)*ny` vertical faces, `v` on the `nx*(ny+1)` horizontal
+faces. Each step scatters particle velocities to the grid by bilinear
+PIC weights, applies the grid forces, blends the particle update by
+`flip_alpha` (0 = pure PIC, particles take the interpolated grid
+velocity; 1 = pure FLIP, particles keep their velocity plus the
+interpolated grid-velocity change), then advects particles by RK2
+midpoint through the new grid velocity, with a rectangular wall clamp.
+Grid forces are gravity plus explicit viscosity diffusion only.
+
+**No pressure projection (read this first).** There is deliberately no
+pressure Poisson solve in this slice: the grid velocity is not made
+divergence-free and incompressibility is not enforced. There is also no
+density/pressure equation of state, no surface tension, and no solid
+geometry beyond the rectangular domain walls; particles are
+equal-weight unit-mass tracers and density is not tracked. A documented
+consequence, recorded in the module's vortex fixture: at vigorous
+amplitudes pure FLIP **without** a projection amplifies divergent grid
+noise and blows up over a few hundred steps — the energy test therefore
+uses a deliberately gentle vortex, and a faithful FLIP/APIC solver needs
+the pressure projection this slice omits.
+
+Evidence (qualitative/functional, not a PDE verification case): uniform
+translation is exact for both pure PIC and pure FLIP; free fall under
+gravity reaches a mean `vy` within 15% of `-9.81` after 1 s; in the
+gentle vortex over 300 steps FLIP retains far more kinetic energy than
+PIC (retained fractions ~0.522 for FLIP vs ~0.0004 for PIC, asserted as
+FLIP > 1.5x PIC with both below their initial energies). E1 (EQ-22):
+the energy ordering and the fall/translation checks only, never an
+incompressible-flow accuracy claim.
+
+## Algebraic multigrid (smoothed aggregation, SPD)
+
+Module: [`amg.rs`](../crates/physis-discir/src/amg.rs) (on the CSR
+storage of EQ-14)  
+API: `build_hierarchy(a, max_levels, min_coarse_size)`, `AmgHierarchy`
+(`levels`, `sizes()`), `vcycle`, `solve_amg(a, b, tol, max_cycles)`,
+`jacobi_sweep` (standalone smoother), `AmgResult`.
+
+Formulation: smoothed-aggregation AMG for SPD systems. Strong
+connections use threshold `theta = 0.25` (off-diagonal at least a
+quarter of the row's largest off-diagonal); greedy deterministic
+aggregation (seed = first unaggregated row, absorbs strong neighbours,
+maximum aggregate size 9). The tentative piecewise-constant prolongator
+is smoothed by one damped-Jacobi step `P = (I - omega*D^-1*A) P_tent`
+with `omega = 4/(3*rho)` (`rho` from 10 power iterations on `D^-1*A`
+with a row-sum safeguard); coarse operators are Galerkin
+`A_c = P^T*A*P` with restriction `R = P^T`. V-cycles pre-smooth with
+forward sweeps and post-smooth with backward sweeps; the coarsest level
+is solved exactly by dense Gaussian elimination.
+
+**Smoother deviation (measured, not assumed).** The V-cycle smoother is
+Gauss-Seidel (3 forward + 3 backward sweeps in `solve_amg`), not
+weighted Jacobi: in testing, weighted Jacobi at weight 0.8 on a pure
+smooth-mode right-hand side **amplified** the residual on the first
+V-cycle, where Gauss-Seidel's sawtooth damping works. `jacobi_sweep`
+remains the public standalone damped-Jacobi smoother and is exercised
+directly (it reduces the residual as a smoother); it is just not what
+the V-cycle uses.
+
+Limits: SPD square CSR systems only (the caller owns the SPD
+obligation, as for PCG); the dense coarsest solve suits the small
+coarsest levels the stopping rules produce. No non-symmetric, indefinite
+or anisotropic-robustness claim is made, and there is no `.phys`
+multigrid selection — `solve_amg` is a library solver.
+
+Evidence: the 1D Poisson hierarchy decreases strictly and a V-cycle
+contracts the residual geometrically (measured mean factor ~0.237 per
+cycle on `poisson1d(64)`; the test asserts < 0.35 over 8 cycles with
+every cycle < 0.5) and recovers the sine mode to `1e-8`; on 2D
+`poisson2d(16)` AMG reaches relative tolerance `1e-9` in 8 cycles
+where unpreconditioned CG needs 53 iterations (the test asserts at
+most a third as many AMG cycles as CG iterations). Bounded E2 (EQ-23).
 
 ## Homogenisation, POD and model selection (pointers)
 
@@ -290,14 +513,20 @@ numerics above:
 
 ```sh
 cargo test --locked -p physis-equations --lib dae -- --nocapture
+cargo test --locked -p physis-equations --test classification -- --nocapture
 cargo test --locked -p physis-equations --lib tensor -- --nocapture
 cargo test --locked -p physis-equations --lib fem -- --nocapture
 cargo test --locked -p physis-discir --lib integrators -- --nocapture
 cargo test --locked -p physis-discir --lib sparse -- --nocapture
+cargo test --locked -p physis-discir --lib dg -- --nocapture
+cargo test --locked -p physis-discir --lib spectral -- --nocapture
+cargo test --locked -p physis-discir --lib picflip -- --nocapture
+cargo test --locked -p physis-discir --lib amg -- --nocapture
 ```
 
-Measured values quoted above (`eprintln!` output in the tensor, fem,
-lbm, sph, and sparse tests) appear with `--nocapture`.
+Measured values quoted above (`eprintln!`/`println!` output in the
+tensor, fem, lbm, sph, sparse, dg and amg tests) appear with
+`--nocapture`.
 
 See also: [capability matrix](capability-matrix.md),
 [evidence registry](evidence/README.md),

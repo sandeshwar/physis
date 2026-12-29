@@ -1,5 +1,5 @@
 //! Link fields, geometry, equations, and time integration into one reusable plan.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use physis_core::parse_unit;
 use physis_physir::{
@@ -9,13 +9,13 @@ use physis_physir::{
 use physis_syntax::{
     Span,
     ast::{
-        Argument, BinOp, Domain, DomainSet, Expr, ExprKind, Frame, Item, Solve, SolveClause, Stmt,
-        UnaryOp,
+        Argument, BinOp, Domain, DomainSet, Expr, ExprKind, Frame, Item, Law, Solve, SolveClause,
+        Stmt, StringPart, UnaryOp,
     },
 };
 
 use crate::{
-    DiffusionScheme, Error, Field, Grid, Program,
+    DiffusionScheme, ElasticitySpec, Error, Field, Grid, Program, Scalar, TensorClassification,
     expr::Context,
     normalize::{derivative_targets, normalize},
 };
@@ -112,6 +112,22 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     let domain = domain.ok_or_else(|| Error::new(span, "missing equation domain"))?;
     let solve = solve.ok_or_else(|| Error::new(span, "missing solve block"))?;
     let grid = grid(domain, cells)?;
+    // Tensor-classified programs (SymTensor fields / symmetric-gradient
+    // laws) cannot lower through the scalar/vector pipeline below; they
+    // are classified here and either dispatched to the tensor library at
+    // run time (isotropic elasticity) or rejected honestly by `run`.
+    if let Some(info) = detect_tensor(&declarations, &laws) {
+        return compile_tensor(items, solve, &declarations, &laws, grid, info);
+    }
+    // DAE classification: explicit algebraic laws are eliminated by
+    // substitution on expanded expressions before normalization (see
+    // `dae_plan`). Ordinary programs get an all-`Normal` plan and are
+    // otherwise unchanged.
+    let dae = dae_plan(items, &laws, &declarations, grid.dim)?;
+    if !dae.eliminated.is_empty() {
+        let gone: HashSet<&str> = dae.eliminated.iter().map(String::as_str).collect();
+        declarations.retain(|f| !gone.contains(f.name.as_str()));
+    }
     // Preserve the established behavior of prescribed vector velocities,
     // including dependence on coordinates, time and evolving scalar fields.
     // Only vectors that occur inside a time derivative need state slots.
@@ -210,7 +226,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     }
     let mut equations = Vec::new();
 
-    for law in laws {
+    for (law_idx, law) in laws.into_iter().enumerate() {
         if !matches!(&law.over, Some(DomainSet::Name(name)) if name == &domain.name) {
             return Err(Error::new(
                 law.span,
@@ -227,7 +243,8 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         }
         let ctx = Context::new(items, grid.dim, &names, Some(law));
         let start = equations.len();
-        for stmt in &law.body {
+        let mut eliminated_here = 0usize;
+        for (stmt_idx, stmt) in law.body.iter().enumerate() {
             let Stmt::Equation { lhs, rhs, span } = stmt else {
                 if let Stmt::Let { name, span, .. } = stmt {
                     unique(&mut scope, name, *span)?;
@@ -238,13 +255,21 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                     "assignments are not evolution equations",
                 ));
             };
+            let (expanded_lhs, expanded_rhs) = match &dae.prepared[law_idx][stmt_idx] {
+                PreparedStmt::Eliminated => {
+                    eliminated_here += 1;
+                    continue;
+                }
+                PreparedStmt::Substituted(l, r) => (l.clone(), r.clone()),
+                PreparedStmt::Normal => (ctx.expand(lhs)?, ctx.expand(rhs)?),
+            };
             let components =
-                normalize(&ctx, &ctx.expand(lhs)?, &ctx.expand(rhs)?, *span).map_err(|error| {
+                normalize(&ctx, &expanded_lhs, &expanded_rhs, *span).map_err(|error| {
                     Error::new(error.span, format!("{}: {}", law.name, error.message))
                 })?;
             equations.extend(components);
         }
-        if equations.len() == start {
+        if equations.len() == start && eliminated_here == 0 {
             return Err(Error::new(
                 law.span,
                 format!("law '{}' has no evolution equation", law.name),
@@ -272,6 +297,9 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         mask: None,
         fields,
         equations,
+        algebraic_eliminated: dae.eliminated,
+        tensor_classification: TensorClassification::None,
+        elasticity: None,
         duration: positive(&solve.horizon, "s", None)?,
         courant: 0.5,
         max_dt: None,
@@ -300,6 +328,844 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
             .with_active_mask(mask)
             .map_err(|e| Error::new(span, e))?;
     }
+    settings(solve, &mut program)?;
+    Ok(program)
+}
+
+/// One law statement after DAE classification. `Normal` statements lower
+/// exactly as before; `Substituted` carries expanded expressions with
+/// eliminated algebraic fields already replaced; `Eliminated` statements
+/// were explicit algebraic laws consumed by substitution.
+#[derive(Debug, Clone)]
+enum PreparedStmt {
+    Normal,
+    Eliminated,
+    Substituted(Expr, Expr),
+}
+
+struct DaePlan {
+    eliminated: Vec<String>,
+    prepared: Vec<Vec<PreparedStmt>>,
+}
+
+/// Classify laws as differential (a derivative occurs) or algebraic (no
+/// derivative anywhere). A scalar field with no time derivative in any law
+/// is an algebraic candidate; fields with no equation at all stay
+/// prescribed exactly as before. Explicit algebraic laws
+/// (`z == <expr>`, `<expr> == z`, `0 == z - <expr>`, `z - <expr> == 0`, and
+/// the additive analogues) for a single candidate field `z` are eliminated
+/// by substituting `z := <expr>` (expanded AST expressions) into every
+/// remaining law, in dependency order: an expression may depend on
+/// already-eliminated fields but not on pending algebraic fields.
+/// Remaining algebraic laws that mention a candidate field but admit no
+/// such explicit elimination are a compile error directing the caller to
+/// `physis_equations::dae::solve_semi_explicit`.
+fn dae_plan(
+    items: &[Item],
+    laws: &[&Law],
+    declarations: &[&physis_syntax::ast::Field],
+    dim: usize,
+) -> Result<DaePlan, Error> {
+    let scalar_names: Vec<String> = declarations
+        .iter()
+        .filter(|f| f.ty.name == "Scalar")
+        .map(|f| f.name.clone())
+        .collect();
+    struct Info {
+        expanded: Option<(Expr, Expr)>,
+        has_deriv: bool,
+    }
+    let mut infos: Vec<Vec<Info>> = Vec::with_capacity(laws.len());
+    let mut deriv_fields: HashSet<String> = HashSet::new();
+    for law in laws {
+        let ctx = Context::new(items, dim, &[], Some(law));
+        let mut row = Vec::with_capacity(law.body.len());
+        for stmt in &law.body {
+            let Stmt::Equation { lhs, rhs, .. } = stmt else {
+                row.push(Info {
+                    expanded: None,
+                    has_deriv: false,
+                });
+                continue;
+            };
+            match (ctx.expand(lhs), ctx.expand(rhs)) {
+                (Ok(el), Ok(er)) => {
+                    let hd = contains_partial(&el) || contains_partial(&er);
+                    if hd {
+                        let mut ids = HashSet::new();
+                        collect_derivative_idents(&el, &mut ids);
+                        collect_derivative_idents(&er, &mut ids);
+                        deriv_fields.extend(ids.into_iter().filter(|n| scalar_names.contains(n)));
+                    }
+                    row.push(Info {
+                        expanded: Some((el, er)),
+                        has_deriv: hd,
+                    });
+                }
+                _ => row.push(Info {
+                    expanded: None,
+                    has_deriv: false,
+                }),
+            }
+        }
+        infos.push(row);
+    }
+    let normal = |infos: &Vec<Vec<Info>>| -> DaePlan {
+        DaePlan {
+            eliminated: Vec::new(),
+            prepared: infos
+                .iter()
+                .map(|row| row.iter().map(|_| PreparedStmt::Normal).collect())
+                .collect(),
+        }
+    };
+    let candidates: HashSet<String> = scalar_names
+        .into_iter()
+        .filter(|n| !deriv_fields.contains(n))
+        .collect();
+    struct Alg {
+        law_idx: usize,
+        stmt_idx: usize,
+        law_name: String,
+        span: Span,
+        lhs: Expr,
+        rhs: Expr,
+    }
+    let mut remaining: Vec<Alg> = Vec::new();
+    for (li, row) in infos.iter().enumerate() {
+        for (si, info) in row.iter().enumerate() {
+            if info.has_deriv {
+                continue;
+            }
+            let Some((el, er)) = &info.expanded else {
+                continue;
+            };
+            let mut ids = idents_of(el);
+            ids.extend(idents_of(er));
+            if ids.iter().any(|n| candidates.contains(n)) {
+                remaining.push(Alg {
+                    law_idx: li,
+                    stmt_idx: si,
+                    law_name: laws[li].name.clone(),
+                    span: laws[li].body[si].span(),
+                    lhs: el.clone(),
+                    rhs: er.clone(),
+                });
+            }
+        }
+    }
+    if remaining.is_empty() {
+        return Ok(normal(&infos));
+    }
+    // Algebraic fields still awaiting elimination: explicit subjects.
+    let pending: HashSet<String> = remaining
+        .iter()
+        .filter_map(|a| explicit_algebraic(&a.lhs, &a.rhs, &candidates).map(|(z, _)| z))
+        .collect();
+    let mut eliminated: Vec<String> = Vec::new();
+    let mut eliminated_set: HashSet<String> = HashSet::new();
+    let mut eliminated_stmts: HashSet<(usize, usize)> = HashSet::new();
+    for _ in 0..=candidates.len() {
+        let mut found: Option<usize> = None;
+        for (i, a) in remaining.iter().enumerate() {
+            let Some((z, expr)) = explicit_algebraic(&a.lhs, &a.rhs, &candidates) else {
+                continue;
+            };
+            if eliminated_set.contains(&z) {
+                continue;
+            }
+            if idents_of(&expr)
+                .iter()
+                .any(|n| pending.contains(n) && !eliminated_set.contains(n))
+            {
+                continue;
+            }
+            found = Some(i);
+            break;
+        }
+        let Some(i) = found else { break };
+        let a = remaining.remove(i);
+        let (z, expr) = explicit_algebraic(&a.lhs, &a.rhs, &candidates).expect("located above");
+        let map: HashMap<String, Expr> = HashMap::from([(z.clone(), expr)]);
+        for r in &mut remaining {
+            r.lhs = substitute(&r.lhs, &map);
+            r.rhs = substitute(&r.rhs, &map);
+        }
+        for info in infos.iter_mut().flatten() {
+            if info.has_deriv
+                && let Some((el, er)) = &mut info.expanded
+            {
+                *el = substitute(el, &map);
+                *er = substitute(er, &map);
+            }
+        }
+        eliminated.push(z.clone());
+        eliminated_set.insert(z);
+        eliminated_stmts.insert((a.law_idx, a.stmt_idx));
+    }
+    if !remaining.is_empty() {
+        let a = &remaining[0];
+        return Err(Error::new(
+            a.span,
+            format!(
+                "law '{}': algebraic law is not explicitly solvable by the compiler: expected an explicit form such as `z == <expr>` or `0 == z - <expr>` for a single algebraic field `z` with no time derivative in any law; use the physis_equations::dae::solve_semi_explicit library API for general semi-explicit DAE systems",
+                a.law_name
+            ),
+        ));
+    }
+    let mut prepared: Vec<Vec<PreparedStmt>> = infos
+        .iter()
+        .map(|row| row.iter().map(|_| PreparedStmt::Normal).collect())
+        .collect();
+    for (li, row) in infos.iter().enumerate() {
+        for (si, info) in row.iter().enumerate() {
+            if eliminated_stmts.contains(&(li, si)) {
+                prepared[li][si] = PreparedStmt::Eliminated;
+            } else if info.has_deriv
+                && let Some((el, er)) = &info.expanded
+            {
+                prepared[li][si] = PreparedStmt::Substituted(el.clone(), er.clone());
+            }
+        }
+    }
+    Ok(DaePlan {
+        eliminated,
+        prepared,
+    })
+}
+
+fn ident_name(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
+fn is_zero_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Number(s) => s.parse::<f64>() == Ok(0.0),
+        ExprKind::Quantity { value, .. } => is_zero_literal(value),
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::Pos,
+            expr,
+        } => is_zero_literal(expr),
+        _ => false,
+    }
+}
+
+/// Explicit algebraic forms for one candidate field. The defining
+/// expression must not mention the field itself; dependence on other
+/// pending algebraic fields is resolved by the elimination loop.
+fn explicit_algebraic(
+    lhs: &Expr,
+    rhs: &Expr,
+    candidates: &HashSet<String>,
+) -> Option<(String, Expr)> {
+    for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+        if let Some(z) = ident_name(a)
+            && candidates.contains(z)
+            && !idents_of(b).contains(z)
+        {
+            return Some((z.to_owned(), b.clone()));
+        }
+    }
+    for (zero, other) in [(lhs, rhs), (rhs, lhs)] {
+        if !is_zero_literal(zero) {
+            continue;
+        }
+        match &other.kind {
+            ExprKind::Binary {
+                op: BinOp::Sub,
+                lhs: a,
+                rhs: b,
+            } => {
+                if let Some(z) = ident_name(a)
+                    && !idents_of(b).contains(z)
+                {
+                    return Some((z.to_owned(), (**b).clone()));
+                }
+                if let Some(z) = ident_name(b)
+                    && !idents_of(a).contains(z)
+                {
+                    return Some((z.to_owned(), (**a).clone()));
+                }
+            }
+            ExprKind::Binary {
+                op: BinOp::Add,
+                lhs: a,
+                rhs: b,
+            } => {
+                if let Some(z) = ident_name(a)
+                    && !idents_of(b).contains(z)
+                {
+                    return Some((z.to_owned(), negated(b, other.span)));
+                }
+                if let Some(z) = ident_name(b)
+                    && !idents_of(a).contains(z)
+                {
+                    return Some((z.to_owned(), negated(a, other.span)));
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                if let Some(z) = ident_name(expr)
+                    && candidates.contains(z)
+                {
+                    return Some((z.to_owned(), zero.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn negated(e: &Expr, span: Span) -> Expr {
+    Expr::new(
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(e.clone()),
+        },
+        span,
+    )
+}
+
+fn children(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Ident(_)
+        | ExprKind::Number(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::GradOp => Vec::new(),
+        ExprKind::InterpolatedString(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                StringPart::Expr(x) => Some(x),
+                StringPart::Literal(_) => None,
+            })
+            .collect(),
+        ExprKind::Tuple(items) => items.iter().collect(),
+        ExprKind::Quantity { value, .. } => vec![value.as_ref()],
+        ExprKind::Unary { expr, .. } => vec![expr.as_ref()],
+        ExprKind::Binary { lhs, rhs, .. } => vec![lhs.as_ref(), rhs.as_ref()],
+        ExprKind::Call { callee, args } => {
+            let mut v = vec![callee.as_ref()];
+            for a in args {
+                v.push(match a {
+                    Argument::Positional(x) => x,
+                    Argument::Named { value, .. } => value,
+                });
+            }
+            v
+        }
+        ExprKind::Member { base, .. } => vec![base.as_ref()],
+        ExprKind::Index { base, index } => vec![base.as_ref(), index.as_ref()],
+        ExprKind::Restrict { base, .. } => vec![base.as_ref()],
+        ExprKind::Grad(x)
+        | ExprKind::Divergence(x)
+        | ExprKind::Curl(x)
+        | ExprKind::MaterialDerivative(x)
+        | ExprKind::Abs(x)
+        | ExprKind::Where(x) => vec![x.as_ref()],
+        ExprKind::Partial { expr, .. } => vec![expr.as_ref()],
+        ExprKind::FrameConversion { expr, .. } => vec![expr.as_ref()],
+        ExprKind::Integral { integrand, .. } => vec![integrand.as_ref()],
+    }
+}
+
+fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    f(e);
+    for c in children(e) {
+        walk(c, f);
+    }
+}
+
+fn idents_of(e: &Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk(e, &mut |x| {
+        if let ExprKind::Ident(name) = &x.kind {
+            out.insert(name.clone());
+        }
+    });
+    out
+}
+
+fn contains_partial(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if matches!(
+            &x.kind,
+            ExprKind::Partial { .. } | ExprKind::MaterialDerivative(_)
+        ) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn contains_grad(e: &Expr) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if matches!(&x.kind, ExprKind::Grad(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn collect_derivative_idents(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Partial { var, expr } if var == "t" => {
+            out.extend(idents_of(expr));
+        }
+        _ => {
+            for c in children(e) {
+                collect_derivative_idents(c, out);
+            }
+        }
+    }
+}
+
+/// Replace identifier references by their substitution expressions,
+/// preserving spans and every other node kind.
+fn substitute(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
+    if let ExprKind::Ident(name) = &e.kind
+        && let Some(replacement) = map.get(name)
+    {
+        return replacement.clone();
+    }
+    let sub = |x: &Expr| substitute(x, map);
+    let boxed = |x: &Expr| Box::new(substitute(x, map));
+    let kind = match &e.kind {
+        ExprKind::Ident(n) => ExprKind::Ident(n.clone()),
+        ExprKind::Number(n) => ExprKind::Number(n.clone()),
+        ExprKind::Bool(b) => ExprKind::Bool(*b),
+        ExprKind::String(s) => ExprKind::String(s.clone()),
+        ExprKind::InterpolatedString(parts) => ExprKind::InterpolatedString(
+            parts
+                .iter()
+                .map(|p| match p {
+                    StringPart::Literal(s) => StringPart::Literal(s.clone()),
+                    StringPart::Expr(x) => StringPart::Expr(sub(x)),
+                })
+                .collect(),
+        ),
+        ExprKind::Tuple(items) => ExprKind::Tuple(items.iter().map(&sub).collect()),
+        ExprKind::Quantity { value, unit } => ExprKind::Quantity {
+            value: boxed(value),
+            unit: unit.clone(),
+        },
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: boxed(expr),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: boxed(lhs),
+            rhs: boxed(rhs),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: boxed(callee),
+            args: args
+                .iter()
+                .map(|a| match a {
+                    Argument::Positional(x) => Argument::Positional(sub(x)),
+                    Argument::Named { name, value } => Argument::Named {
+                        name: name.clone(),
+                        value: sub(value),
+                    },
+                })
+                .collect(),
+        },
+        ExprKind::Member { base, name } => ExprKind::Member {
+            base: boxed(base),
+            name: name.clone(),
+        },
+        ExprKind::Index { base, index } => ExprKind::Index {
+            base: boxed(base),
+            index: boxed(index),
+        },
+        ExprKind::Restrict { base, surface } => ExprKind::Restrict {
+            base: boxed(base),
+            surface: surface.clone(),
+        },
+        ExprKind::Grad(x) => ExprKind::Grad(boxed(x)),
+        ExprKind::GradOp => ExprKind::GradOp,
+        ExprKind::Divergence(x) => ExprKind::Divergence(boxed(x)),
+        ExprKind::Curl(x) => ExprKind::Curl(boxed(x)),
+        ExprKind::Partial { var, expr } => ExprKind::Partial {
+            var: var.clone(),
+            expr: boxed(expr),
+        },
+        ExprKind::MaterialDerivative(x) => ExprKind::MaterialDerivative(boxed(x)),
+        ExprKind::FrameConversion { target, expr } => ExprKind::FrameConversion {
+            target: *target,
+            expr: boxed(expr),
+        },
+        ExprKind::Integral {
+            surface,
+            integrand,
+            measure,
+        } => ExprKind::Integral {
+            surface: surface.clone(),
+            integrand: boxed(integrand),
+            measure: measure.clone(),
+        },
+        ExprKind::Abs(x) => ExprKind::Abs(boxed(x)),
+        ExprKind::Where(x) => ExprKind::Where(boxed(x)),
+    };
+    Expr::new(kind, e.span)
+}
+
+// ---- Tensor classification ----
+
+struct TensorInfo {
+    fields: Vec<String>,
+    lets: Vec<String>,
+}
+
+fn is_tensor_type(name: &str) -> bool {
+    matches!(name, "SymTensor" | "Symmetric2")
+}
+
+/// Detect tensor laws narrowly so ordinary scalar/vector programs (
+/// including vector diffusion `div(k grad(v))`) are unaffected: a declared
+/// `SymTensor` field, a `SymTensor`-typed `let`, divergence of a
+/// tensor-typed name, or a symmetric-gradient pattern
+/// (`transpose(grad(v))` / `(grad(v))^T`) marks the program.
+fn detect_tensor(declarations: &[&physis_syntax::ast::Field], laws: &[&Law]) -> Option<TensorInfo> {
+    let fields: Vec<String> = declarations
+        .iter()
+        .filter(|f| is_tensor_type(&f.ty.name))
+        .map(|f| f.name.clone())
+        .collect();
+    let mut tensor_names: HashSet<String> = fields.iter().cloned().collect();
+    let mut lets: Vec<String> = Vec::new();
+    let mut pattern = false;
+    let mut scan = |e: &Expr, tensor_names: &HashSet<String>| {
+        walk(e, &mut |x| match &x.kind {
+            ExprKind::Call { callee, args }
+                if ident_name(callee) == Some("transpose")
+                    && args.iter().any(|a| match a {
+                        Argument::Positional(v) => contains_grad(v),
+                        Argument::Named { value, .. } => contains_grad(value),
+                    }) =>
+            {
+                pattern = true;
+            }
+            ExprKind::Binary {
+                op: BinOp::Pow,
+                lhs,
+                rhs,
+            } if ident_name(rhs) == Some("T") && contains_grad(lhs) => {
+                pattern = true;
+            }
+            ExprKind::Divergence(inner)
+                if ident_name(inner).is_some_and(|n| tensor_names.contains(n)) =>
+            {
+                pattern = true;
+            }
+            _ => {}
+        });
+    };
+    for law in laws {
+        for stmt in &law.body {
+            match stmt {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    if ty.as_ref().is_some_and(|t| is_tensor_type(&t.name)) {
+                        tensor_names.insert(name.clone());
+                        if !lets.contains(name) {
+                            lets.push(name.clone());
+                        }
+                    }
+                    scan(value, &tensor_names);
+                }
+                Stmt::Equation { lhs, rhs, .. } => {
+                    scan(lhs, &tensor_names);
+                    scan(rhs, &tensor_names);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    scan(target, &tensor_names);
+                    scan(value, &tensor_names);
+                }
+            }
+        }
+    }
+    if fields.is_empty() && lets.is_empty() && !pattern {
+        None
+    } else {
+        Some(TensorInfo { fields, lets })
+    }
+}
+
+fn stmt_idents(stmt: &Stmt) -> HashSet<String> {
+    let mut out = HashSet::new();
+    match stmt {
+        Stmt::Let { value, .. } => out.extend(idents_of(value)),
+        Stmt::Equation { lhs, rhs, .. } => {
+            out.extend(idents_of(lhs));
+            out.extend(idents_of(rhs));
+        }
+        Stmt::Assign { target, value, .. } => {
+            out.extend(idents_of(target));
+            out.extend(idents_of(value));
+        }
+    }
+    out
+}
+
+fn has_vector_derivative(e: &Expr, vectors: &HashSet<String>) -> bool {
+    let mut found = false;
+    walk(e, &mut |x| {
+        if let ExprKind::Partial { var, expr } = &x.kind
+            && var == "t"
+            && idents_of(expr).iter().any(|n| vectors.contains(n))
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Numeric literal value converted to `target` SI units. Bare numbers are
+/// read as already in the target unit.
+fn numeric_si(e: &Expr, target: &str) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Number(s) => s.parse().ok().filter(|v: &f64| v.is_finite()),
+        ExprKind::Quantity { value, unit } => {
+            let v = numeric_si(value, target)?;
+            let factor = parse_unit(&unit.text)
+                .ok()?
+                .conversion_factor(&parse_unit(target).ok()?)?;
+            Some(v * factor)
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => numeric_si(expr, target).map(|v| -v),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => numeric_si(expr, target),
+        _ => None,
+    }
+}
+
+fn const_si(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Number(s) => s.parse().ok().filter(|v: &f64| v.is_finite()),
+        ExprKind::Quantity { value, unit } => {
+            const_si(value).and_then(|v| parse_unit(&unit.text).ok().map(|u| v * u.scale()))
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => const_si(expr).map(|v| -v),
+        ExprKind::Unary {
+            op: UnaryOp::Pos,
+            expr,
+        } => const_si(expr),
+        _ => None,
+    }
+}
+
+/// Constant vector initial value: a tuple of numeric literals, optionally
+/// carrying one quantity unit. Anything coordinate-, time- or
+/// field-dependent returns `None`.
+fn constant_vector(init: Option<&Expr>, dim: usize) -> Option<Vec<f64>> {
+    let init = init?;
+    match &init.kind {
+        ExprKind::Tuple(items) if items.len() == dim => items.iter().map(const_si).collect(),
+        ExprKind::Quantity { value, unit } => {
+            let ExprKind::Tuple(items) = &value.kind else {
+                return None;
+            };
+            if items.len() != dim {
+                return None;
+            }
+            let scale = parse_unit(&unit.text).ok()?.scale();
+            items
+                .iter()
+                .map(|x| const_si(x).map(|v| v * scale))
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// Build a tensor-classified program. Isotropic elasticity requires a 2D
+/// domain, a vector displacement field (named `u` when present, else the
+/// first vector field), a declared symmetric tensor stress field, numeric
+/// Lame parameters from a flat material binding (`lambda` plus `lame_mu` /
+/// `shear_modulus` / `mu`, all in Pa; `rho`/`rho0` in kg/m³ defaults to 1),
+/// a momentum law differentiating a vector field, and a law mentioning
+/// the stress field. Anything less falls back to `TensorLaw`. Elastic
+/// dispatch additionally supports only constant displacement and zero
+/// velocity initial values; other forms are a compile error here.
+/// One `Field` entry is stored per declared field (vector and tensor
+/// fields are single entries; `run` fills them with flattened values).
+fn compile_tensor(
+    items: &[Item],
+    solve: &Solve,
+    declarations: &[&physis_syntax::ast::Field],
+    laws: &[&Law],
+    grid: Grid,
+    info: TensorInfo,
+) -> Result<Program, Error> {
+    let stress_decl = declarations.iter().find(|f| is_tensor_type(&f.ty.name));
+    let disp_decl = declarations
+        .iter()
+        .find(|f| f.ty.name == "Vector" && f.name == "u")
+        .or_else(|| declarations.iter().find(|f| f.ty.name == "Vector"));
+    let mut params: Option<(f64, f64, f64)> = None;
+    for item in items {
+        let Item::Material(m) = item else { continue };
+        let entry_si = |names: &[&str], target: &str, m: &physis_syntax::ast::Material| {
+            names.iter().find_map(|n| {
+                m.entries
+                    .iter()
+                    .find(|b| b.name == *n)
+                    .and_then(|b| numeric_si(&b.value, target))
+            })
+        };
+        let lambda = entry_si(&["lambda"], "Pa", m);
+        let mu = entry_si(&["lame_mu", "shear_modulus", "mu"], "Pa", m);
+        if let (Some(l), Some(mu)) = (lambda, mu) {
+            let rho = entry_si(&["rho", "rho0"], "kg/m³", m).unwrap_or(1.0);
+            params = Some((l, mu, rho));
+            break;
+        }
+    }
+    let vectors: HashSet<String> = declarations
+        .iter()
+        .filter(|f| f.ty.name == "Vector")
+        .map(|f| f.name.clone())
+        .collect();
+    let momentum = laws.iter().any(|law| {
+        law.body.iter().any(|s| match s {
+            Stmt::Equation { lhs, rhs, .. } => {
+                has_vector_derivative(lhs, &vectors) || has_vector_derivative(rhs, &vectors)
+            }
+            _ => false,
+        })
+    });
+    let stress_in_laws = stress_decl.is_some_and(|sd| {
+        laws.iter()
+            .any(|law| law.body.iter().any(|s| stmt_idents(s).contains(&sd.name)))
+    });
+    let eligible = grid.dim == 2
+        && disp_decl.is_some()
+        && stress_decl.is_some()
+        && momentum
+        && stress_in_laws
+        && params.is_some_and(|(l, mu, rho)| {
+            l.is_finite() && mu.is_finite() && rho.is_finite() && rho > 0.0 && l + 2.0 * mu > 0.0
+        });
+    let mut disp_init = [0.0_f64; 2];
+    if eligible {
+        let d = disp_decl.expect("eligible displacement");
+        let init = constant_vector(d.init.as_ref(), 2).ok_or_else(|| {
+            Error::new(
+                d.span,
+                format!("field '{}': unsupported initial form for isotropic elasticity dispatch: only a constant vector initial value is supported (with zero velocity); use the physis_equations::tensor::Elasticity2d library API for coordinate-dependent initial displacement", d.name),
+            )
+        })?;
+        disp_init = [init[0], init[1]];
+        for vd in declarations
+            .iter()
+            .filter(|f| f.ty.name == "Vector" && f.name != d.name)
+        {
+            if constant_vector(vd.init.as_ref(), 2) != Some(vec![0.0, 0.0]) {
+                return Err(Error::new(
+                    vd.span,
+                    format!(
+                        "field '{}': unsupported initial form for isotropic elasticity dispatch: only zero velocity initial values are supported; use the physis_equations::tensor::Elasticity2d library API for nonzero initial velocity",
+                        vd.name
+                    ),
+                ));
+            }
+        }
+    }
+    let scalar_names: Vec<String> = declarations
+        .iter()
+        .filter(|f| f.ty.name == "Scalar")
+        .map(|f| f.name.clone())
+        .collect();
+    let global = Context::new(items, grid.dim, &scalar_names, None);
+    let mut fields = Vec::with_capacity(declarations.len());
+    for f in declarations {
+        let unit =
+            f.ty.unit
+                .as_ref()
+                .map_or_else(|| "1".to_owned(), |u| u.text.clone());
+        let initial = if f.ty.name == "Scalar" {
+            global.initial(f).unwrap_or(Scalar::Const(0.0))
+        } else if eligible && disp_decl.is_some_and(|d| d.name == f.name) {
+            Scalar::Const(disp_init[0])
+        } else {
+            Scalar::Const(0.0)
+        };
+        fields.push(Field {
+            name: f.name.clone(),
+            unit,
+            initial,
+        });
+    }
+    let classification = if eligible {
+        let (l, mu, _) = params.expect("eligible parameters");
+        TensorClassification::IsotropicElasticity2d { lambda: l, mu }
+    } else if !info.fields.is_empty() {
+        TensorClassification::TensorLaw {
+            fields: info.fields,
+        }
+    } else {
+        TensorClassification::TensorLaw { fields: info.lets }
+    };
+    let elasticity = if eligible {
+        let (l, mu, rho) = params.expect("eligible parameters");
+        let pos = |name: &str| {
+            fields
+                .iter()
+                .position(|x| x.name == name)
+                .expect("declared field stored")
+        };
+        let d_name = disp_decl.expect("eligible displacement").name.clone();
+        let s_name = stress_decl.expect("eligible stress").name.clone();
+        let velocity = declarations
+            .iter()
+            .find(|f| f.ty.name == "Vector" && f.name != d_name)
+            .map(|f| pos(&f.name));
+        Some(ElasticitySpec {
+            lambda: l,
+            mu,
+            rho,
+            displacement: pos(&d_name),
+            stress: pos(&s_name),
+            velocity,
+            init: disp_init,
+        })
+    } else {
+        None
+    };
+    let mut program = Program {
+        grid,
+        mask: None,
+        fields,
+        equations: Vec::new(),
+        algebraic_eliminated: Vec::new(),
+        tensor_classification: classification,
+        elasticity,
+        duration: positive(&solve.horizon, "s", None)?,
+        courant: 0.5,
+        max_dt: None,
+        fixed_dt: false,
+        diffusion_scheme: DiffusionScheme::default(),
+        integrator: crate::Integrator::default(),
+    };
     settings(solve, &mut program)?;
     Ok(program)
 }

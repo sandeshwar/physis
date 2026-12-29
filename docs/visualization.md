@@ -3,10 +3,12 @@
 Two `physis-io` layers that post-process plain fields: visualisation
 primitives (volume ray marching, streamlines, sections, uncertainty
 overlays) and scientific dataset exporters (XDMF sidecars, a Zarr-like
-store, `.npy`). Both are library-level pure computation on slices — no
-interactive window, no video export. The interactive collision studio
-is unchanged and separate (see [studio](studio.md)); rendering stays
-outside the solvers.
+store, `.npy`), plus an optional ffmpeg-backed MP4 video export. The
+primitives and dataset exporters are library-level pure computation on
+slices — no interactive window. The interactive collision studio is
+separate (see [studio](studio.md), including its Export video button
+which uses the same ffmpeg pipeline); rendering stays outside the
+solvers.
 
 ## Visualisation primitives (`physis-io::viz`)
 
@@ -103,9 +105,51 @@ out of scope here.
 `physis inspect <dir>` reads a Zarr directory (one containing
 `zarr.json`) at the CLI level; see [validation](validation.md).
 
+
+## Video export (MP4 via ffmpeg)
+
+API in `physis-io::viz`: `ffmpeg_available()`,
+`encode_video_mp4(frame_paths, fps, output)`,
+`encode_video_from_images(frames, fps, output, scratch)`, and
+`VideoError::{DimensionMismatch, FfmpegUnavailable, FfmpegFailed, Io}`.
+
+Pipeline: frames are handed to the external `ffmpeg` binary (invoked
+through `std::process::Command` only — no ffmpeg dependency at compile
+time or link time) with the **concat demuxer**: a temporary list file
+written beside the output names each frame by absolute path plus a
+`duration 1/fps` directive, with the last frame repeated so its
+duration is honoured, and the list is removed again whether encoding
+succeeds or fails. Encoding is H.264 (`libx264`), `yuv420p`, `crf 18`,
+at the caller's `fps`, with odd frame sizes padded up to even
+dimensions (`yuv420p` requires them); a successful run is verified to
+have produced a non-empty output file. `encode_video_from_images`
+first writes each in-memory frame as `frameNNNN.png` in the caller's
+scratch directory (all frames must share one size) and then encodes
+those files; the scratch PNGs are left for the caller to inspect.
+
+Unavailable behaviour is honest, never a fake success: with no
+`ffmpeg` on `PATH`, `ffmpeg_available()` returns `false` (it probes
+`ffmpeg -version`) and the encoders return
+`VideoError::FfmpegUnavailable` before touching any frame. An empty
+frame list, a non-positive/non-finite `fps`, or mismatched frame sizes
+are `DimensionMismatch`; a missing frame is an `Io` error (resolved up
+front, not an opaque ffmpeg failure); ffmpeg exiting non-zero, or
+exiting cleanly with no/empty output, is `FfmpegFailed` carrying the
+exit status and captured stderr. The studio's Export video button and
+`studio.py --export-video` CLI use the same pipeline (see
+[studio](studio.md#editing-scenes)).
+
+Evidence: eight 64x48 gradient frames encode to an MP4 (measured
+~2600 bytes on the landing machine; the test asserts >1000 bytes and
+that no `.concat-` list is left behind), skipping cleanly when ffmpeg
+is unavailable; empty/missing-frame, invalid-fps and mismatched-size
+inputs error as above, and `ffmpeg_available()` matches an independent
+`ffmpeg -version` probe. Process-level E1 (EX-12): the encode path and
+its unavailable/error behaviour, not video quality or playback.
 ## Reproduce
 
 ```sh
 cargo test --locked -p physis-io --lib viz
 cargo test --locked -p physis-io --lib formats
+cargo test --locked -p physis-io --lib viz::video_tests -- --nocapture
 ```

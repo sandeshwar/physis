@@ -34,7 +34,7 @@ output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-to
 <body>
 <header><div><strong>PHYSIS</strong><h1>Collision studio</h1></div>
 <div class="row"><select id="preset" aria-label="Example scene"><option value="bridge">Bridge impact</option><option value="balls">Head-on collision</option><option value="pendulum">Pendulum</option></select>
-<button id="reset">Reset</button><button id="save">Save .phys</button><label class="button">Load CSV<input id="csv" hidden type="file" accept=".csv"></label>
+<button id="reset">Reset</button><button id="save">Save .phys</button><button id="video">Export video</button><label class="button">Load CSV<input id="csv" hidden type="file" accept=".csv"></label>
 <button id="run">Simulate</button></div></header>
 <main>
 <article>
@@ -53,14 +53,17 @@ output{display:block;color:#eaf3ff;font:bold 16px/1.6 monospace}#graph{margin-to
 </div>
 <canvas width="1120" height="108" id="graph" aria-label="Selected object's speed over time"></canvas>
 <div id="status" role="status"></div>
-<div class="muted">Click to select · drag to orbit · scroll to zoom · 0.5 m grid · velocity arrows show 0.2 s of travel</div>
+<div class="muted">Click a body to select it · click empty canvas (or Shift+click) to move the selected body in its plane, keeping its height · drag to orbit · scroll to zoom · 0.5 m grid · velocity arrows show 0.2 s of travel</div>
 </article>
 <aside>
 <section>
-<h2>Objects</h2><div class="row"><button id="ball">+ Sphere</button><button id="box">+ Cube</button><button id="remove">Remove</button></div>
+<h2>Objects</h2>
+<div class="row"><select id="add-kind" aria-label="New body kind"><option value="sphere">Sphere</option><option value="box">Cube</option></select><button id="add">Add body</button><button id="remove">Delete selected</button></div>
+<div class="trio"><label>New X (m)<input id="add-x" type="number" value="0" min="-10" max="10" step="any"></label><label>New Y (m)<input id="add-y" type="number" value="0" min="-10" max="10" step="any"></label><label>New height (m)<input id="add-z" type="number" value="1.6" min="-10" max="10" step="any"></label></div>
+<div class="trio"><label>Radius / half-size<input id="add-radius" type="number" value="0.2" min="0.05" max="2" step="any"></label><label>Mass (kg)<input id="add-mass" type="number" value="1" min="0" max="100" step="any"></label></div>
 <label id="object">Selected object<select id="list"></select></label>
 <div id="parts"></div>
-<div class="muted">Positions in m and velocities in m/s. Zero mass fixes an object in place.</div>
+<div class="muted">Positions in m and velocities in m/s. Zero mass fixes an object in place. Click empty canvas (or Shift+click) to move the selected object in its horizontal plane, keeping its height.</div>
 </section>
 <hr>
 <section>
@@ -103,6 +106,7 @@ function number(label,value,edit,low,high){
   node.append(input);return node;
 }
 function controls(){
+  ensureLocalIds();
   const entries=bodies().map((b,i)=>new Option((i+1)+' · '+b.kind,i));
   $('list').replaceChildren(...entries);$('list').value=selected;
   const b=bodies()[selected],form=$('parts');
@@ -111,7 +115,8 @@ function controls(){
     const row=document.createElement('div');row.className='trio';
     for(const i of indexes){
       const name=['X','Y','Height',b.kind==='box'?'Half size':'Radius','Mass (kg)','Vx','Vy','Vz'][i];
-      row.append(number(name,b.data[i],x=>b.data[i]=x,i===3?.05:i===4?0:i<3?-10:-20,i===3?2:i===4?100:i<3?10:20));
+      const editValue=i<3?x=>{const p=b.data.slice(0,3);p[i]=x;moveBody(b.id,p)}:i>=5?x=>{const v=b.data.slice(5);v[i-5]=x;setVelocity(b.id,v)}:x=>b.data[i]=x;
+      row.append(number(name,b.data[i],editValue,i===3?.05:i===4?0:i<3?-10:-20,i===3?2:i===4?100:i<3?10:20));
     }
     form.append(row);
   }
@@ -309,6 +314,8 @@ $('save').onclick=()=>{
 };
 $('run').disabled=offline;
 if(offline)$('run').textContent='Offline';
+$('video').disabled=offline;
+if(offline)$('video').title='Export video needs the local studio.py server and ffmpeg';
 $('run').onclick=async()=>{
   const ticket=epoch;stop();$('run').disabled=true;mark('Running Physis…');
   try{
@@ -316,6 +323,29 @@ $('run').onclick=async()=>{
     const body=await r.text();if(ticket!==epoch)return;if(!r.ok)throw Error(body);
     readCSV(body,JSON.parse(r.headers.get('X-Physis-Stats')));
   }catch(e){if(ticket===epoch)mark(e.message)}finally{$('run').disabled=offline}
+};
+$('video').onclick=async()=>{
+  if(offline)return mark('Export video needs the local studio.py server and ffmpeg.');
+  if(!frames.length)return mark('Simulate first, then export the replay as video.');
+  const btn=$('video'),original=index,count=frames.length,out=[];
+  btn.disabled=true;stop();mark('Capturing '+count+' frames for video…');
+  try{
+    for(let f=0;f<count;f++){
+      index=f;draw();
+      const blob=await new Promise(resolve=>view.toBlob(resolve,'image/png'));
+      if(!blob)throw Error('Canvas capture failed');
+      out.push(await new Promise((resolve,reject)=>{
+        const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);
+      }));
+    }
+    index=original;draw();mark('Encoding video with ffmpeg…');
+    const r=await fetch('/edit/export-video',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fps:12,frames:out})});
+    if(!r.ok)throw Error(await r.text()||'Video export failed');
+    const blob=await r.blob(),a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='studio.mp4';a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    mark('Saved studio.mp4 ('+count+' frames).');
+  }catch(e){index=original;draw();mark(e.message)}finally{btn.disabled=offline}
 };
 $('csv').onchange=async e=>{
   const ticket=epoch;
@@ -326,16 +356,84 @@ $('csv').onchange=async e=>{
   e.target.value='';
 };
 $('list').onchange=e=>{selected=Number(e.target.value);controls()};
-function add(kind){
-  if(bodies().length>=24)return mark('Maximum 24 objects');
-  bodies().push({kind,data:[0,0,1.6,.2,1,0,0,0]});selected=bodies().length-1;invalidate();controls();
+function ensureLocalIds(){
+  let highest=-1;
+  for(const b of bodies())if(Number.isInteger(b.id))highest=Math.max(highest,b.id);
+  let next=Math.max(Number.isInteger(scene.next_id)?scene.next_id:0,highest+1);
+  for(const b of bodies())if(!Number.isInteger(b.id))b.id=next++;
+  scene.next_id=next;
 }
-$('ball').onclick=()=>add('sphere');$('box').onclick=()=>add('box');
-$('remove').onclick=()=>{
-  bodies().splice(selected,1);
-  const remap=i=>i>selected?i-1:i;
-  scene.links=scene.links.filter(([a,b])=>a!==selected&&b!==selected).map(([a,b,t])=>[remap(a),remap(b),t]);
-  selected=0;invalidate();controls();
+function bodyIndexById(id){return bodies().findIndex(b=>b.id===id)}
+async function edit(path,payload,local){
+  if(offline){local();return null}
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scene,...payload})});
+  const text=await r.text();
+  if(!r.ok)throw Error(text||'Server error '+r.status);
+  const data=JSON.parse(text);
+  if(!data.scene||!Array.isArray(data.scene.bodies))throw Error('Unexpected server response');
+  scene=data.scene;return data;
+}
+async function moveBody(id,position){
+  try{
+    await edit('/edit/move',{id,position},()=>{
+      const i=bodyIndexById(id);if(i<0)throw Error('Unknown body');
+      bodies()[i].data.splice(0,3,...position);
+    });
+    selected=bodyIndexById(id);if(selected<0)selected=0;
+    invalidate();controls();
+  }catch(e){mark(e.message);controls()}
+}
+async function setVelocity(id,velocity){
+  try{
+    await edit('/edit/velocity',{id,velocity},()=>{
+      const i=bodyIndexById(id);if(i<0)throw Error('Unknown body');
+      if(!bodies()[i].data[4]&&velocity.some(v=>v))throw Error('A fixed object (mass 0) needs zero velocity');
+      bodies()[i].data.splice(5,3,...velocity);
+    });
+    selected=bodyIndexById(id);if(selected<0)selected=0;
+    invalidate();controls();
+  }catch(e){mark(e.message);controls()}
+}
+function moveSelectedToScreen(sx,sy){
+  ensureLocalIds();
+  const b=bodies()[selected];if(!b)return;
+  const k=190*zoom,c=Math.cos(yaw),s=Math.sin(yaw),a=Math.cos(pitch),p=Math.sin(pitch);
+  const ux=(sx-560)/k,uy=(320-sy)/k,height=b.data[2]-center[2];
+  let X,Y;
+  if(Math.abs(p)<1e-6){Y=b.data[1]-center[1];X=Math.abs(c)<1e-6?b.data[0]-center[0]:(ux+Y*s)/c}
+  else{const w=(uy-height*a)/p;X=ux*c+w*s;Y=-ux*s+w*c}
+  const clamp=v=>Math.max(-10,Math.min(10,v));
+  const position=[clamp(center[0]+X),clamp(center[1]+Y),b.data[2]];
+  mark('Moving #'+(selected+1)+' to '+position[0].toFixed(2)+', '+position[1].toFixed(2)+' m (keeping height)');
+  moveBody(b.id,position);
+}
+function addValue(id){const el=$(id);if(!el.value.trim()||!el.checkValidity())return NaN;return Number(el.value)}
+$('add').onclick=async()=>{
+  if(bodies().length>=24)return mark('Maximum 24 objects');
+  const kind=$('add-kind').value,position=[addValue('add-x'),addValue('add-y'),addValue('add-z')],
+    radius=addValue('add-radius'),mass=addValue('add-mass');
+  if(!position.every(Number.isFinite)||!Number.isFinite(radius)||!Number.isFinite(mass))
+    return mark('Enter position -10..10 m, radius 0.05..2 m and mass 0..100 kg.');
+  try{
+    const data=await edit('/edit/add',{kind,position,radius,mass},()=>{
+      ensureLocalIds();bodies().push({id:scene.next_id++,kind,data:[...position,radius,mass,0,0,0]});
+    });
+    selected=data&&Number.isInteger(data.id)?bodyIndexById(data.id):bodies().length-1;
+    invalidate();controls();
+  }catch(e){mark(e.message);controls()}
+};
+$('remove').onclick=async()=>{
+  if(bodies().length<=1)return mark('Keep at least one body');
+  ensureLocalIds();
+  const id=bodies()[selected].id;
+  try{
+    await edit('/edit/remove',{id},()=>{
+      const i=bodyIndexById(id);if(i<0)throw Error('Unknown body');
+      bodies().splice(i,1);
+      scene.links=scene.links.filter(([a,b])=>a!==i&&b!==i).map(([a,b,t])=>[a>i?a-1:a,b>i?b-1:b,t]);
+    });
+    selected=0;invalidate();controls();
+  }catch(e){mark(e.message);controls()}
 };
 $('reset').onclick=reset;$('preset').onchange=reset;
 $('seek').oninput=e=>{stop();index=Number(e.target.value);draw()};
@@ -367,7 +465,8 @@ view.onpointerup=e=>{
   if(drag&&Math.hypot(e.clientX-drag[0],e.clientY-drag[1])<5){
     const rect=view.getBoundingClientRect(),x=(e.clientX-rect.left)*1120/rect.width,y=(e.clientY-rect.top)*640/rect.height;
     const hit=pick.slice().reverse().find(o=>Math.hypot(x-o.x,y-o.y)<=o.r);
-    if(hit){selected=hit.i;controls()}
+    if(hit&&!e.shiftKey){selected=hit.i;controls()}
+    else moveSelectedToScreen(x,y)
   }
   drag=null;
 };
