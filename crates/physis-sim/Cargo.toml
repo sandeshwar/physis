@@ -11,5 +11,10 @@ physis-discir.workspace = true
 physis-reaction.workspace = true
 physis-runtime.workspace = true
 
+[dev-dependencies]
+physis-materials.workspace = true
+physis-io.workspace = true
+physis-equations.workspace = true
+
 [lints]
 workspace = true

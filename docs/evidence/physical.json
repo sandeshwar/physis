@@ -454,6 +454,22 @@
       "limitations": "Honest subset, no CAD kernel: PLANE single-bound faces only; faces with holes, curved/other surfaces, misaligned or degenerate loops are skipped-and-counted (skipped_faces; unsupported_surfaces lists sorted unique surface types for curved skips only); no trimming-curve evaluation, holes, curved-surface triangulation, placements beyond the subset, or units guarantee; physis mesh CLI still reports STEP points/bbox (meshing is library API); read_step_brep_mesh errors EmptyMesh when every face is skipped.",
       "owner": "C - Geometry, mesh generation and materials",
       "next_work": "Hole support; curved-surface triangulation; CAD kernel decision (ADR 0016); Gmsh binary 4.1 remains rejected (mesh import scope)."
+    },
+    {
+      "id": "PM-31",
+      "area": "Materials-by-design loop",
+      "evidence_level": "E2",
+      "level_scope": "E2 (bounded, pipeline demonstration): static T=0 Lennard-Jones FCC virial estimate (md pressure_tensor/fcc_lattice/estimate_uniaxial_moduli; reduced C11=109.4 C12=63.0 E=63.4 nu=0.365 K=78.5, slope SE 0.638) recorded as lj_fcc_argon_model rev 1 (density 1839.78 kg/m3, E=2.671948e9 Pa, nu=0.365382, K=3.308054e9 Pa) in a 21-material registry with round-trip and validated full-coverage beam assignment (n=6, 343 nodes, 1296 elements); P2 FEM imposed-extension check recovers the MD Young modulus within 2.75% (E_check=2.745338e9 Pa, 5% gate); BFGS aspect optimisation meets required stiffness (aspect 1.388712, stiffness 4.008091e8 vs required 4.007922e8 N/m); claim limited to pipeline consistency - MD-estimated modulus recovered by FEM within 2.75pct on the imposed-extension check, not experimental validation of argon (md analytic tests, materials_design example, materials_design_loop driver).",
+      "formulation_doc": "docs/materials-design.md",
+      "tests": [
+        "crates/physis-sim/examples/materials_design.rs",
+        "examples/materials_design_loop.py",
+        "crates/physis-sim/src/md.rs"
+      ],
+      "reproduce": "cargo run -p physis-sim --example materials_design -- /tmp/materials_loop_out && python3 examples/materials_design_loop.py --skip-run --out /tmp/materials_loop_out",
+      "limitations": "Static T=0 lattice estimate only (clamped small strains, tangent slopes at rho*=1.09, zero temperature coefficients); model Lennard-Jones potential solid with argon-like parameters, not a specific alloy and not measurement-validated (Metal is a registry class label; source/notes carry the model-solid disclaimer, nominal 10-80K range); FEM uniform-strain/imposed-extension check is exactness-of-implementation/pipeline consistency, not validation against experiment; optimisation probe uses a coarse n=2 mesh (~8pct boundary-layer excess documented vs 2.75pct at n=6); recorded uncertainties cover slope-regression propagation only, not potential-form error.",
+      "owner": "C - Geometry, mesh generation and materials",
+      "next_work": "Finite-temperature MD moduli; Green-Kubo thermal conductivity; temperature-dependent coefficients; other lattices/potentials; measured-property transfer against experimental data (E4 path); finer optimisation probe meshes."
     }
   ]
 }

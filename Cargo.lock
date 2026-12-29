@@ -865,6 +865,9 @@ name = "physis-sim"
 version = "0.2.1"
 dependencies = [
  "physis-discir",
+ "physis-equations",
+ "physis-io",
+ "physis-materials",
  "physis-reaction",
  "physis-runtime",
 ]
