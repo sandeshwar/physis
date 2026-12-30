@@ -1453,7 +1453,10 @@ cover.
   as cells change ownership. The report includes position, velocity, force,
   torque, traction, distance and the thermal energy residual of the remap. A body that declares none of them is held at its
   initial position. Without a
-  momentum law the run is conduction-only with a fixed initial velocity. A
+  momentum law the body is at rest and heat moves by conduction. A nonzero
+  velocity there is accepted only when the fluid and the body have the same
+  `rho * cp` and `k`: it then advects the whole, thermally uniform, domain.
+  Otherwise it would carry heat through the solid, and the module is rejected. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
   cell-centred `Grid3D`. A momentum law lowers to the 3D coupled flow path; the

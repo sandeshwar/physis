@@ -1665,6 +1665,13 @@ where
         ));
     }
 
+    if config.body_released() {
+        flow.set_body_velocity(body.velocity);
+        flow.set_body_angular_velocity(body.angular_velocity);
+        flow.set_body_pivot(body.centre);
+        flow.impose_body_velocity(&region);
+    }
+
     let mut capacity = config.capacity.clone();
     let mut diffusivity = config.diffusivity.clone();
     let mut thermal = make_thermal(&flow, &capacity, &diffusivity)?;
@@ -1672,7 +1679,6 @@ where
     let max_acceleration = moving::buoyancy_limit_2d(config);
 
     let body_mass = body.mass();
-    let body_inertia = body.moment_of_inertia();
     let net_weight = (config.sphere_density - config.density) * body.area();
     let cell = config.grid.dx().min(config.grid.dy());
 
@@ -1729,7 +1735,7 @@ where
         }
 
         let added_inertia = body.rotational_added_inertia(config.density, &region, &config.grid);
-        let carried_inertia = body_inertia + added_inertia;
+        let carried_inertia = body.carried_inertia(added_inertia);
         flow.set_body_velocity(if free_body { body.velocity } else { [0.0, 0.0] });
         flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
@@ -1832,7 +1838,7 @@ where
             // Per-step total momentum audit: body + fluid, against the external
             // impulses and the boundary flux.
             let fluid_momentum_after = flow.momentum();
-            let carried_mass = body_mass + added_mass;
+            let carried_mass = body.carried_mass(added_mass);
             let velocity_before = [
                 body_momentum_before[0] / body_mass,
                 body_momentum_before[1] / body_mass,
@@ -1862,8 +1868,8 @@ where
             let external = traction_force.unwrap_or([0.0, 0.0]);
             expected[0] += external[0] * flow_step.dt;
             expected[1] += external[1] * flow_step.dt;
-            expected[0] += body_pressure_impulse[0];
-            expected[1] += body_pressure_impulse[1];
+            expected[0] += body_pressure_impulse[0] + body_step.lagged_impulse[0];
+            expected[1] += body_pressure_impulse[1] + body_step.lagged_impulse[1];
             expected[0] += flow_step.inflow[0] - flow_step.outflow[0];
             expected[1] += flow_step.inflow[1] - flow_step.outflow[1];
             let delta = [
@@ -1898,6 +1904,7 @@ where
             - angular.outflow
             + angular.enforcement
             + body_pressure_moment
+            + body_step.lagged_angular_impulse
             + if free_body {
                 0.0
             } else {
@@ -2306,6 +2313,7 @@ fn execute_flow3d_free(
         let velocity = config.velocity;
         coupled.flow_mut().set_velocity_fn(|_, _, _| velocity);
     }
+    coupled.impose_body_velocity();
 
     let mut region = coupled.region().clone();
     let mut temperature = config.temperature.clone();
@@ -6147,29 +6155,23 @@ fn react_single_michaelis_menten(
     Ok(consumed)
 }
 
+/// Largest `h * speed` of a reaction substep; see [`reaction_speed`].
+const REACTION_STEP_LIMIT: f64 = 0.1;
+/// Substeps one cell may take per operator step before the kinetics are
+/// reported as too stiff for the explicit integrator.
+const MAX_REACTION_SUBSTEPS: usize = 100_000;
+
 /// The general path for a multi-reaction network: every cell advances the
-/// whole network with sub-stepped RK4.
+/// whole network with sub-stepped RK4, each substep sized from the cell's own
+/// concentrations.
 fn react_network(
     config: &ReactionConfig,
     next: &mut [Scalar2D],
     dt: f64,
     extents: &mut [KahanSum],
 ) -> Result<f64, String> {
-    let network = &config.network;
-    let species_count = network.species_count();
+    let species_count = config.network.species_count();
     let volume = config.grid.volume();
-    let scale = network
-        .reactions()
-        .iter()
-        .map(|reaction| reaction.law().rate_scale())
-        .fold(0.0_f64, f64::max);
-    let target = if scale.is_finite() && scale > 0.0 {
-        0.1 / scale
-    } else {
-        dt
-    };
-    let substeps = ((dt / target).ceil() as usize).clamp(1, 10_000);
-    let h = dt / substeps as f64;
     let mut cell = vec![0.0; species_count];
     let mut consumed = 0.0;
 
@@ -6178,7 +6180,23 @@ fn react_network(
             cell[species] = next[species].value(i as isize, j as isize);
         }
         let before_primary = cell[config.substrate];
-        rk4_network(config, &mut cell, h, substeps, extents)?;
+        config
+            .network
+            .check_state(&cell)
+            .map_err(|error| error.to_string())?;
+        let mut remaining = dt;
+        let mut substeps = 0;
+        while remaining > 0.0 {
+            substeps += 1;
+            let h = reaction_substep(config, &cell, remaining)?;
+            if substeps > MAX_REACTION_SUBSTEPS || h < dt / MAX_REACTION_SUBSTEPS as f64 {
+                return Err(format!(
+                    "the reactions are too stiff for explicit substepping over a {dt} s step; refine the grid to shorten it"
+                ));
+            }
+            rk4_step(config, &mut cell, h, extents)?;
+            remaining -= h;
+        }
         for species in 0..species_count {
             next[species].set_value(i, j, cell[species]);
         }
@@ -6188,59 +6206,130 @@ fn react_network(
     Ok(consumed)
 }
 
-/// Integrate the rate of each reaction. Bound its extent before applying
-/// stoichiometry, including at intermediate stages. Independently clipping
-/// species would retain products of reactions that could not take place.
-fn rk4_network(
+/// Upper bound, `1/s`, on how fast the kinetics respond at `state`: the
+/// Gershgorin bound on the Jacobian of `dc/dt` over the unbuffered species.
+/// A rate constant alone says nothing for reactions above first order.
+fn reaction_speed(config: &ReactionConfig, state: &[f64]) -> f64 {
+    let network = &config.network;
+    // Derivatives are taken no closer to zero than this, which bounds them
+    // for rate laws that are steep there.
+    let floor = 1e-6 * state.iter().copied().fold(config.wall_value, f64::max);
+    let mut gradient = vec![0.0; network.reactions().len()];
+    let mut point = state.to_vec();
+    for species in 0..state.len() {
+        let at = state[species].max(floor);
+        let delta = 1e-6 * at;
+        if config.buffered.contains(&species) || delta <= 0.0 {
+            continue;
+        }
+        point[species] = at;
+        let base = network.reaction_rates(&point);
+        point[species] = at + delta;
+        let shifted = network.reaction_rates(&point);
+        point[species] = state[species];
+        for ((sum, high), low) in gradient.iter_mut().zip(shifted).zip(base) {
+            *sum += (high - low).abs() / delta;
+        }
+    }
+    (0..state.len())
+        .filter(|species| !config.buffered.contains(species))
+        .map(|species| {
+            network
+                .reactions()
+                .iter()
+                .zip(&gradient)
+                .map(|(reaction, gradient)| {
+                    reaction.delta(species).unsigned_abs() as f64 * gradient
+                })
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The next substep from `state`, at most `remaining`. It has to resolve the
+/// kinetics where it starts and where an Euler predictor ends, so that a
+/// reactant which builds up within the step cannot outrun it.
+fn reaction_substep(config: &ReactionConfig, state: &[f64], remaining: f64) -> Result<f64, String> {
+    let fitted = |speed: f64| {
+        let count = (remaining / (REACTION_STEP_LIMIT / speed)).ceil();
+        if count > 1.0 {
+            remaining / count
+        } else {
+            remaining
+        }
+    };
+    let speed = reaction_speed(config, state);
+    if !speed.is_finite() {
+        return Err("non-finite reaction rate".to_string());
+    }
+    let mut h = fitted(speed);
+    let rates = config.network.reaction_rates(state);
+    let mut predicted = state.to_vec();
+    // Halving reaches the starting state, where the bound holds.
+    for _ in 0..64 {
+        predicted.copy_from_slice(state);
+        apply_extents(config, &mut predicted, &rates, h, None)?;
+        let ahead = reaction_speed(config, &predicted);
+        if h * ahead <= 2.0 * REACTION_STEP_LIMIT {
+            break;
+        }
+        h = fitted(ahead).min(0.5 * h);
+    }
+    Ok(h)
+}
+
+/// Apply `rates * dt` to `values`, one bounded extent per reaction.
+/// Independently clipping species would retain products of reactions that
+/// could not take place.
+fn apply_extents(
+    config: &ReactionConfig,
+    values: &mut [f64],
+    rates: &[f64],
+    dt: f64,
+    mut totals: Option<&mut [KahanSum]>,
+) -> Result<(), String> {
+    let network = &config.network;
+    for (r, reaction) in network.reactions().iter().enumerate() {
+        let requested = rates[r] * dt;
+        if !requested.is_finite() {
+            return Err("non-finite reaction extent".to_string());
+        }
+        let extent = limit_extent(reaction, &config.buffered, requested, |s| values[s]);
+        for &(kind, delta) in reaction.net() {
+            if !config.buffered.contains(&kind) {
+                values[kind] = (values[kind] + delta as f64 * extent).max(0.0);
+            }
+        }
+        if let Some(sums) = totals.as_deref_mut() {
+            sums[r].add(extent * config.grid.volume());
+        }
+    }
+    network
+        .check_state(values)
+        .map_err(|error| error.to_string())
+}
+
+/// One classical Runge-Kutta step in reaction extents, bounded at the
+/// intermediate stages too.
+fn rk4_step(
     config: &ReactionConfig,
     state: &mut [f64],
     h: f64,
-    substeps: usize,
     extents: &mut [KahanSum],
 ) -> Result<(), String> {
     let network = &config.network;
-    network
-        .check_state(state)
-        .map_err(|error| error.to_string())?;
-    let apply = |values: &mut [f64],
-                 rates: &[f64],
-                 dt: f64,
-                 mut totals: Option<&mut [KahanSum]>|
-     -> Result<(), String> {
-        for (r, reaction) in network.reactions().iter().enumerate() {
-            let requested = rates[r] * dt;
-            if !requested.is_finite() {
-                return Err("non-finite reaction extent".to_string());
-            }
-            let extent = limit_extent(reaction, &config.buffered, requested, |s| values[s]);
-            for &(kind, delta) in reaction.net() {
-                if !config.buffered.contains(&kind) {
-                    values[kind] = (values[kind] + delta as f64 * extent).max(0.0);
-                }
-            }
-            if let Some(sums) = totals.as_deref_mut() {
-                sums[r].add(extent * config.grid.volume());
-            }
-        }
-        network
-            .check_state(values)
-            .map_err(|error| error.to_string())
-    };
     let mut stage = vec![0.0; state.len()];
-    for _ in 0..substeps {
-        let mut rates = network.reaction_rates(state);
-        let mut combined = rates.clone();
-        for (step, weight) in [(0.5, 2.0), (0.5, 2.0), (1.0, 1.0)] {
-            stage.copy_from_slice(state);
-            apply(&mut stage, &rates, step * h, None)?;
-            rates = network.reaction_rates(&stage);
-            for (sum, rate) in combined.iter_mut().zip(&rates) {
-                *sum += weight * rate;
-            }
+    let mut rates = network.reaction_rates(state);
+    let mut combined = rates.clone();
+    for (step, weight) in [(0.5, 2.0), (0.5, 2.0), (1.0, 1.0)] {
+        stage.copy_from_slice(state);
+        apply_extents(config, &mut stage, &rates, step * h, None)?;
+        rates = network.reaction_rates(&stage);
+        for (sum, rate) in combined.iter_mut().zip(&rates) {
+            *sum += weight * rate;
         }
-        apply(state, &combined, h / 6.0, Some(extents))?;
     }
-    Ok(())
+    apply_extents(config, state, &combined, h / 6.0, Some(extents))
 }
 
 fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
@@ -9547,5 +9636,55 @@ mod surrogate_tests {
         let flow = outcome.flow.unwrap();
         assert_eq!(flow.body_angular_velocity, 0.0);
         assert!(flow.angular_momentum_residual < 1e-10);
+    }
+}
+
+#[cfg(test)]
+mod reaction_tests {
+    use super::*;
+
+    /// `2 A -> B` in a closed cell follows `c0 / (1 + 2 k c0 t)`. Its rate
+    /// grows with concentration, so `k` alone cannot size the substep.
+    #[test]
+    fn second_order_kinetics_stay_resolved_at_high_concentration() {
+        let source = r#"
+domain Tissue : Volume2D<mm> [box: (0..1, 0..1), adaptive: 5um..50um]
+domain Vessel : Volume2D<mm> [box: (-0.1..0, 0..1), adaptive: 5um..50um]
+species A in Tissue { D: 2.0e-9<m²/s> }
+species A_blood in Vessel
+field A_blood : Scalar<mol/m³> @Cell over Vessel = 1000<mol/m³>
+field A : Scalar<mol/m³> @Cell over Tissue = 0.0<mol/m³>
+reaction Dimerise over Tissue {
+    2 A -> B
+    rate : mass_action(k: 0.05<m^3/(mol*s)>)
+}
+couple Wall on M = ∂(Vessel ∩ Tissue) {
+    let permeability : Scalar<m/s> = 5.0e-3<m/s>
+    flux(A)|_M == permeability * (A_blood|_M - A|_M)
+}
+solve S for 5.0<s> { timestep : local_cfl(max_courant: 0.9) }
+"#;
+        let items = physis_syntax::parse(source).expect("source parses");
+        let Ok(Config::Reaction(config)) = crate::lower::lower_with_grid(&items, Some(4)) else {
+            panic!("expected a reaction configuration");
+        };
+        let mut fields: Vec<Scalar2D> = config
+            .species_fields
+            .iter()
+            .map(|field| field.initial.clone())
+            .collect();
+        for (i, j) in config.region.cells() {
+            fields[config.substrate].set_value(i, j, 1000.0);
+        }
+        let mut extents = vec![KahanSum::new(); config.network.reactions().len()];
+        // Operator steps far longer than the initial `1 / (4 k c)` of 5 ms.
+        for _ in 0..5 {
+            react_network(&config, &mut fields, 1.0, &mut extents).unwrap();
+        }
+        let exact = 1000.0 / (1.0 + 2.0 * 0.05 * 1000.0 * 5.0);
+        for (i, j) in config.region.cells() {
+            let value = fields[config.substrate].value(i as isize, j as isize);
+            assert!((value / exact - 1.0).abs() < 1e-4, "{value} vs {exact}");
+        }
     }
 }

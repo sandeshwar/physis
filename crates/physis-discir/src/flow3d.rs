@@ -1112,6 +1112,43 @@ impl IncompressibleFlow3D {
         Ok((impulse, torque))
     }
 
+    /// Sets every penalized face of `body` to the current rigid-body velocity.
+    ///
+    /// A released body has to start this way: the fluid cells inside it move
+    /// with it, and [`RigidBody3D::carried_mass`] discounts their inertia on
+    /// that basis.
+    pub fn impose_body_velocity(&mut self, body: &Region3D) {
+        let Some(brinkman) = self.config.brinkman else {
+            return;
+        };
+        let bounds = self.config.bounds;
+        let wrap = [
+            bounds.left == FlowBc3D::Periodic && bounds.right == FlowBc3D::Periodic,
+            bounds.bottom == FlowBc3D::Periodic && bounds.top == FlowBc3D::Periodic,
+            bounds.back == FlowBc3D::Periodic && bounds.front == FlowBc3D::Periodic,
+        ];
+        let grid = self.grid.clone();
+        let mask = brinkman3d::FaceMask3D::build(&grid, body, wrap);
+        // An infinite step leaves exactly the target velocity.
+        brinkman3d::penalize(
+            &mut self.velocity.x,
+            &mut self.velocity.y,
+            &mut self.velocity.z,
+            &grid,
+            &mask,
+            &brinkman,
+            f64::INFINITY,
+        );
+        let walls = self.walls();
+        momentum3d::enforce_velocity_bounds(
+            &mut self.velocity.x,
+            &mut self.velocity.y,
+            &mut self.velocity.z,
+            &grid,
+            walls,
+        );
+    }
+
     /// Fills the face velocity from a function of the face-centre position.
     pub fn set_velocity_fn(&mut self, mut f: impl FnMut(f64, f64, f64) -> [f64; 3]) {
         let grid = self.grid.clone();
@@ -5105,6 +5142,8 @@ mod review_fix_tests {
                 angular_velocity: [0.0; 3],
                 centre: [0.5; 3],
                 wall_impulse: [0.0; 3],
+                lagged_impulse: [0.0; 3],
+                lagged_angular_impulse: [0.0; 3],
             },
             region_changed: false,
             momentum_residual: [0.0; 3],

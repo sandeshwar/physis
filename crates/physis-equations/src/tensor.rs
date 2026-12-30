@@ -421,12 +421,13 @@ impl Elasticity2d {
     /// Courant limit `0.5 * min(dx, dy) / sqrt((lambda + 2 * mu) / rho)`,
     /// based on the longitudinal wave speed. With an anisotropic
     /// stiffness matrix the longitudinal modulus is
-    /// `max(C11, C22)` (equal to `lambda + 2 * mu` for an isotropic
+    /// `max(C11, C22, C66)` (equal to `lambda + 2 * mu` for an isotropic
     /// matrix), keeping the estimate finite for every positive
     /// definite `C`.
     pub fn stable_dt(&self) -> f64 {
         let longitudinal = match self.stiffness {
-            Some(c) => c[0][0].max(c[1][1]),
+            // `C66` sets the shear speed, which can be the fastest one.
+            Some(c) => c[0][0].max(c[1][1]).max(c[2][2]),
             None => self.lambda + 2.0 * self.mu,
         };
         0.5 * self.dx.min(self.dy) / (longitudinal / self.rho).sqrt()

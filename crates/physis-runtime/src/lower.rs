@@ -2349,6 +2349,23 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     }
 
     if velocity != [0.0, 0.0] && momentum_law.is_none() {
+        // One velocity on every face carries `rho cp T` straight through the
+        // body. Where the two phases differ that creates and destroys heat, so
+        // only a thermally uniform domain can be advected this way.
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs());
+        if !(same(
+            fluid_material.density() * fluid_material.heat_capacity(),
+            solid_material.density() * solid_material.heat_capacity(),
+        ) && same(fluid_material.conductivity(), solid_material.conductivity()))
+        {
+            return Err(LowerError::new(
+                velocity_name.unwrap_or(&domain.name),
+                format!(
+                    "a uniform velocity would flow through body `{}`, whose thermal properties differ from the fluid's; add a momentum law to solve the flow around it, or set the velocity to zero",
+                    body.name
+                ),
+            ));
+        }
         notes.push(format!(
             "advection uses the fixed initial velocity ({velocity:?} m/s); it is not updated by the momentum law"
         ));

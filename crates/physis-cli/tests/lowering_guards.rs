@@ -466,3 +466,22 @@ fn relative_solver_tolerances_require_dimensionless_values() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn a_velocity_cannot_carry_heat_through_a_body_of_another_material() {
+    let moving = CONDUCTION.replace("= (0, 0)<m/s>", "= (0.01, 0)<m/s>");
+    assert_ne!(moving, CONDUCTION);
+    rejected(&moving, "a uniform velocity would flow through body");
+
+    // With one material throughout there is nothing to cross, so it advects.
+    let uniform = moving.replace(
+        "rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>",
+        "rho: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)>",
+    );
+    let output = invoke("run", &uniform);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

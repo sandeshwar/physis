@@ -195,3 +195,61 @@ fn falling_ellipse_receives_a_pressure_moment_and_spins() {
     );
     assert!((body.angle - 0.4).abs() > 1e-5, "{:e}", body.angle);
 }
+
+/// Couples a released disk to still fluid for `steps` steps of 2 ms, returning
+/// the vertical velocity after each.
+fn release(rho_s: f64, centre_y: f64, steps: usize) -> Vec<f64> {
+    let grid = Grid2D::square(1.0, 64).unwrap();
+    let rho = 1000.0;
+    let config = FlowConfig::new(1.0e-6)
+        .with_density(rho)
+        .with_brinkman(Brinkman::new(1.0e-6))
+        .with_bounds(FlowBounds::no_slip())
+        .with_pressure_tolerance(1.0e-12);
+    let mut flow = IncompressibleFlow::new(grid.clone(), config).unwrap();
+    let mut body = RigidBody2D::new(
+        [0.5, centre_y],
+        [0.0; 2],
+        0.0,
+        0.1,
+        rho_s,
+        rho,
+        [0.0, -9.81],
+    )
+    .unwrap();
+    let mut region = body.region(&grid);
+    let cfl = CflControl::default();
+    (0..steps)
+        .map(|_| {
+            step_body(&mut flow, &mut body, &mut region, &grid, &cfl, true);
+            body.velocity[1]
+        })
+        .collect()
+}
+
+/// Inviscid theory for a disk starting from rest: the added mass equals the
+/// displaced mass, so `a = (rho_s - rho_f) / (rho_s + rho_f) g`.
+#[test]
+fn a_released_disk_accelerates_at_the_added_mass_rate() {
+    for rho_s in [2000.0, 500.0] {
+        let velocity = release(rho_s, 0.5, 25);
+        let acceleration = (velocity[24] - velocity[9]) / (15.0 * 0.002);
+        let theory = (rho_s - 1000.0) / (rho_s + 1000.0) * -9.81;
+        let ratio = acceleration / theory;
+        assert!((0.85..1.1).contains(&ratio), "rho_s {rho_s}: {ratio}");
+    }
+}
+
+/// The added-mass term carries the last velocity change forward. A wall stops
+/// that change too, or the body would rebound from an inelastic contact.
+#[test]
+fn a_disk_dropped_onto_the_floor_does_not_bounce() {
+    let velocity = release(3000.0, 0.115, 80);
+    let contact = velocity
+        .windows(2)
+        .position(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+        .expect("the disk reaches the floor");
+    let rebound = velocity[contact..].iter().copied().fold(0.0, f64::max);
+    let impact = velocity[contact].abs();
+    assert!(rebound < 0.05 * impact, "rebound {rebound} after {impact}");
+}

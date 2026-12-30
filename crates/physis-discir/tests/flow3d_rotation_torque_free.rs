@@ -107,7 +107,9 @@ fn the_angular_update_uses_the_fluid_torque_and_added_inertia() {
         .advance(dt, [0.0; 3], fluid_torque, 0.0, added, None)
         .unwrap();
     let expected_torque = -fluid_torque[2] / dt;
-    let expected_omega = expected_torque * dt / (inertia + added);
+    // The fluid cells inside the sphere come off its own inertia.
+    let carried = inertia * (1.0 - 998.0 / 7850.0) + added;
+    let expected_omega = expected_torque * dt / carried;
     assert!((step.torque[2] - expected_torque).abs() < 1.0e-12);
     assert!(
         (step.angular_velocity[2] - expected_omega).abs() < 1.0e-12 * expected_omega.abs(),

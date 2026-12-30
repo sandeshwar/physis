@@ -27,11 +27,11 @@
 //! explicitly.
 //!
 //! The sphere's velocity, centre and [`Region3D`] are advanced with the flow's
-//! own step, `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, and the mask is
-//! re-rasterised from the new centre each step. The explicit partitioned
-//! coupling carries the displaced fluid's inertia through `added_mass`, four
-//! times the fluid volume the penalty has to accelerate in one step, exactly as
-//! in two dimensions.
+//! own step, `x ← x + ½ (v_old + v) dt`, and the mask is re-rasterised from the
+//! new centre each step. The velocity change solves
+//! `(m - ρ_f V + M) Δv = F dt + M Δv_last` exactly as in two dimensions: the
+//! fluid inside the sphere comes off its own inertia, and the stabilising
+//! `added_mass` `M` cancels against its lagged value.
 //!
 //! Rotation about the centre is integrated from the same face-weighted
 //! interface integral: the angular momentum the penalization transferred to the
@@ -133,6 +133,11 @@ pub struct RigidBody3D {
     pub torque: [f64; 3],
     /// Path length travelled since the start, in metres.
     pub travelled: f64,
+    /// Velocity change over the last step, m/s; zero on an axis held by a
+    /// wall. It carries the added-mass term of the next step.
+    pub last_velocity_change: [f64; 3],
+    /// Angular velocity change over the last step, rad/s.
+    pub last_angular_velocity_change: [f64; 3],
 }
 
 /// Diagnostics from one [`RigidBody3D::advance`].
@@ -154,6 +159,11 @@ pub struct BodyStep3D {
     pub centre: [f64; 3],
     /// Impulse the tank wall delivered to the body over the step, kg·m/s.
     pub wall_impulse: [f64; 3],
+    /// Lagged added-mass impulse `added_mass * last_velocity_change` the
+    /// step applied, kg·m/s. A momentum audit counts it with the impulses.
+    pub lagged_impulse: [f64; 3],
+    /// Its rotational counterpart, kg·m²/s.
+    pub lagged_angular_impulse: [f64; 3],
 }
 
 impl RigidBody3D {
@@ -188,6 +198,8 @@ impl RigidBody3D {
             force: [0.0; 3],
             torque: [0.0; 3],
             travelled: 0.0,
+            last_velocity_change: [0.0; 3],
+            last_angular_velocity_change: [0.0; 3],
         })
     }
 
@@ -266,6 +278,24 @@ impl RigidBody3D {
         4.0 * fluid_density * region.volume(grid)
     }
 
+    /// The mass the body equation steps: `m - ρ_f V + added_mass`.
+    ///
+    /// The penalty impulse already includes accelerating the fluid cells
+    /// inside the body, so their inertia `ρ_f V` comes off the solid's, and
+    /// the stabilising `added_mass` is cancelled by the lagged term. With no
+    /// added mass there is no coupled fluid and this is just `m`.
+    pub fn carried_mass(&self, added_mass: f64) -> f64 {
+        let added = added_mass.max(0.0);
+        self.mass() - (self.fluid_density * self.volume()).min(added) + added
+    }
+
+    /// Rotational counterpart of [`Self::carried_mass`].
+    pub fn carried_inertia(&self, added_inertia: f64) -> f64 {
+        let added = added_inertia.max(0.0);
+        let inside = self.moment_of_inertia() * self.fluid_density / self.density;
+        self.moment_of_inertia() - inside.min(added) + added
+    }
+
     /// Advances the body by `dt`, given the fluid impulse the penalization
     /// removed over the step and its angular impulse about the centre.
     ///
@@ -275,9 +305,10 @@ impl RigidBody3D {
     /// fluid; the reaction torque drives the angular velocity. `domain`
     /// confines the body to the tank: when the centre reaches a wall it is held
     /// there and the outward velocity component is removed (inelastic contact).
-    /// `added_mass` is the displaced fluid mass the penalty must accelerate
-    /// with the body; `added_inertia` is the corresponding rotational added
-    /// inertia ([`Self::rotational_added_inertia`]).
+    /// `added_mass` is the stabilising mass of the explicit partitioned
+    /// coupling and `added_inertia` its rotational counterpart
+    /// ([`Self::rotational_added_inertia`]). Each is added on the new step and
+    /// taken off again with the last one; see [`Self::carried_mass`].
     ///
     /// # Errors
     ///
@@ -336,9 +367,11 @@ impl RigidBody3D {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(BodyError3D::InvalidStep);
         }
-        let mass = self.mass();
-        let effective_mass = mass + added_mass.max(0.0);
-        let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
+        let effective_mass = self.carried_mass(added_mass);
+        let effective_inertia = self.carried_inertia(added_inertia);
+        let lagged_impulse = scale3(self.last_velocity_change, added_mass.max(0.0));
+        let lagged_angular_impulse =
+            scale3(self.last_angular_velocity_change, added_inertia.max(0.0));
         let net_weight = (self.density - self.fluid_density) * self.volume();
         let mut force = [0.0; 3];
         let mut torque = [0.0; 3];
@@ -351,12 +384,13 @@ impl RigidBody3D {
         let previous = self.velocity;
         let mut velocity = [0.0; 3];
         for k in 0..3 {
-            velocity[k] = previous[k] + force[k] / effective_mass * dt;
+            velocity[k] = previous[k] + (force[k] * dt + lagged_impulse[k]) / effective_mass;
         }
         let previous_omega = self.angular_velocity;
         let mut angular_velocity = [0.0; 3];
         for k in 0..3 {
-            let raw = previous_omega[k] + torque[k] / effective_inertia * dt;
+            let raw = previous_omega[k]
+                + (torque[k] * dt + lagged_angular_impulse[k]) / effective_inertia;
             // A symmetric body's torque is round-off (`~1e-19 N·m`); do not
             // seed that noise back into the flow as a spinning boundary.
             angular_velocity[k] = if raw.abs() < 1.0e-16 { 0.0 } else { raw };
@@ -366,6 +400,7 @@ impl RigidBody3D {
         for k in 0..3 {
             centre[k] = self.centre[k] + 0.5 * (previous[k] + velocity[k]) * dt;
         }
+        let mut contact = [false; 3];
         if let Some(grid) = domain {
             let [x0, y0, z0] = grid.origin();
             let x1 = x0 + grid.dx() * grid.nx() as f64;
@@ -380,6 +415,7 @@ impl RigidBody3D {
                 if lo > hi {
                     return Err(BodyError3D::OutsideDomain { centre });
                 }
+                contact[axis] = centre[axis] < lo || centre[axis] > hi;
                 if centre[axis] < lo {
                     centre[axis] = lo;
                     velocity[axis] = velocity[axis].max(0.0);
@@ -407,6 +443,17 @@ impl RigidBody3D {
         for (k, impulse) in wall_impulse.iter_mut().enumerate() {
             *impulse = effective_mass * (velocity[k] - free_velocity[k]);
         }
+        // A wall stops the body and the fluid it drags; carrying that change
+        // forward would bounce it off.
+        self.last_velocity_change = std::array::from_fn(|axis| {
+            if contact[axis] {
+                0.0
+            } else {
+                velocity[axis] - previous[axis]
+            }
+        });
+        self.last_angular_velocity_change =
+            std::array::from_fn(|axis| angular_velocity[axis] - previous_omega[axis]);
         self.velocity = velocity;
         self.angular_velocity = angular_velocity;
         self.centre = centre;
@@ -422,6 +469,8 @@ impl RigidBody3D {
             angular_velocity,
             centre,
             wall_impulse,
+            lagged_impulse,
+            lagged_angular_impulse,
         })
     }
 }
@@ -601,12 +650,22 @@ impl Flow3DBody {
         flow.set_body_velocity(body.velocity);
         flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
-        Ok(Self {
+        let mut coupled = Self {
             grid,
             flow,
             body,
             region,
-        })
+        };
+        coupled.impose_body_velocity();
+        Ok(coupled)
+    }
+
+    /// Makes the fluid cells inside a released body move with it. Call this
+    /// again after overwriting the velocity field; a held body is left alone.
+    pub fn impose_body_velocity(&mut self) {
+        if self.body.released() {
+            self.flow.impose_body_velocity(&self.region);
+        }
     }
 
     /// The grid the flow and body live on.
@@ -814,6 +873,7 @@ impl Flow3DBody {
             scale3(self.body.external_force, flow_step.dt),
             pressure_impulse,
             body_step.wall_impulse,
+            body_step.lagged_impulse,
             scale3(
                 [
                     flow_step.inflow[0] - flow_step.outflow[0],
@@ -851,6 +911,7 @@ impl Flow3DBody {
             boundary_angular,
             angular.enforcement,
             pressure_torque,
+            body_step.lagged_angular_impulse,
         ] {
             for k in 0..3 {
                 expected_angular[k] += term[k];
@@ -886,8 +947,8 @@ impl Flow3DBody {
         let added_inertia = self
             .body
             .rotational_added_inertia(density, &self.region, &self.grid);
-        let carried_mass = self.body.mass() + added_mass;
-        let carried_inertia = self.body.moment_of_inertia() + added_inertia;
+        let carried_mass = self.body.carried_mass(added_mass);
+        let carried_inertia = self.body.carried_inertia(added_inertia);
         let region_before = self.region.clone();
         let fluid_before = self.flow.momentum();
         let total_before = add3(fluid_before, scale3(self.body.velocity, carried_mass));

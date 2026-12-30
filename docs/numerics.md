@@ -97,7 +97,17 @@ no equation at all stays prescribed exactly as before. Only **explicit**
 algebraic forms for a single candidate field `z` are eliminated:
 `z == <expr>`, `<expr> == z`, `0 == z - <expr>`, `z - <expr> == 0`,
 and the additive analogues (`0 == z + <expr>` gives `z = -<expr>`).
-The defining expression must not mention `z` itself. Elimination runs
+The defining expression must not mention `z` itself, and an evolving
+field, `t` or a coordinate is never solved for. Where a law such as
+`z == q` could define either of two candidates, a field another law
+already defines drops out; then the field the rest of the program reads
+is the unknown and the other its input (`z` when `u' = z`, so `q` stays
+prescribed). If neither is read the first written is taken, and if both
+are read the law is a **compile error**; write `z == 1.0 * q` to say
+which is defined. A law is also a compile error if it would be solved
+for a field nothing reads while another field it mentions, read
+elsewhere, is left without a value (`0 == 2 * z - q` with `u' = z`);
+`w == <expr>`, written that way round, always defines `w`. Elimination runs
 in dependency order: a law is taken when its expression mentions only
 already-eliminated fields (never a still-pending candidate), the
 substitution `z := <expr>` (expanded AST) is applied to every remaining
@@ -160,6 +170,18 @@ dispatch path additionally supports only a **constant** displacement
 initial value and **zero** velocity initial values; other forms are
 compile errors at the field span directing to `Elasticity2d` directly.
 
+**Only the equations that are integrated are accepted.** The path steps
+`du/dt = v` and `rho * dv/dt = div(sigma)` (or `rho * d2u/dt2 =
+div(sigma)` without a velocity field) with the material's own stress
+law and never reads the equations again. Every equation in every law
+must therefore be one of those two, with the density equal to the
+material's; a body force, damping, extra factor, explicit stress law or
+evolving temperature is a compile error at that statement. The same
+goes for a `let` no equation uses, except the thermal stress below, which
+must be exactly `-2 * (lambda + lame_mu) * alpha * (T - t_ref) * I`. A `fixed`
+step above the wave-speed limit is a compile error too, and `max_dt`
+only lowers the `max_courant` step.
+
 **Thermoelastic variant (`ThermoElastic2d`).** The isotropic criteria
 plus two more classify as `ThermoElastic2d { lambda, mu, alpha }`: the
 same flat material binding provides a numeric linear thermal expansion
@@ -169,7 +191,8 @@ field is mentioned in a stress statement (a single statement, expanded
 through `let` bindings, mentioning both the stress field / a
 `SymTensor` `let` and a scalar recognised as temperature — declared in
 kelvin, or named `temperature` / `temp` / `T`). Missing either half
-classifies as plain `IsotropicElasticity2d`. Dispatch is a
+classifies as plain `IsotropicElasticity2d` (a thermal stress written
+without `alpha` is an error, since nothing would apply it). Dispatch is a
 **frozen-temperature slice**: the temperature field's declared initial
 values seed `Elasticity2d` (`set_thermal_expansion(alpha, t_ref)`,
 stress from elastic strain `eps - alpha*(T - T_ref)*I`) and are held

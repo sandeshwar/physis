@@ -2066,6 +2066,7 @@ fn execute_coupled_3d_free(
         let velocity = config.velocity;
         coupled.flow_mut().set_velocity_fn(|_, _, _| velocity);
     }
+    coupled.impose_body_velocity();
 
     let mut region = coupled.region().clone();
     let mut momentum = DeviceMomentum3D::new(device, &config.grid, coupled.flow())?;
@@ -2104,10 +2105,16 @@ fn execute_coupled_3d_free(
         let region_before = region.clone();
         let fluid_before = coupled.flow().momentum();
         let angular_before = coupled.flow().angular_momentum();
-        let carried_mass = body_before.mass()
-            + body_before.added_mass(config.density, &region_before, &config.grid);
-        let carried_inertia = body_before.moment_of_inertia()
-            + body_before.rotational_added_inertia(config.density, &region_before, &config.grid);
+        let carried_mass = body_before.carried_mass(body_before.added_mass(
+            config.density,
+            &region_before,
+            &config.grid,
+        ));
+        let carried_inertia = body_before.carried_inertia(body_before.rotational_added_inertia(
+            config.density,
+            &region_before,
+            &config.grid,
+        ));
 
         let budget = config.cfl.max_courant * cell;
         let mut dt = moving::body_dt(
@@ -2203,6 +2210,7 @@ fn execute_coupled_3d_free(
             scale3_3d(body_before.external_force, step.flow.dt),
             pressure_delivered,
             step.body.wall_impulse,
+            step.body.lagged_impulse,
             sub3(step.flow.inflow, step.flow.outflow),
         ] {
             expected = add3_3d(expected, term);
@@ -2230,6 +2238,7 @@ fn execute_coupled_3d_free(
             scale3_3d(angular.outflow, -1.0),
             angular.enforcement,
             pressure_torque_delivered,
+            step.body.lagged_angular_impulse,
         ] {
             expected_angular = add3_3d(expected_angular, term);
         }

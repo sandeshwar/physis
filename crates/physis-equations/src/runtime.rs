@@ -918,23 +918,48 @@ pub struct ElasticityDispatch {
     pub dt: f64,
 }
 
+/// The wave-speed limit of [`crate::tensor::Elasticity2d::stable_dt`],
+/// evaluated without allocating a simulator.
+fn elastic_stable_dt(program: &Program, spec: &ElasticitySpec) -> f64 {
+    let modulus = match spec.stiffness {
+        Some(c) => c[0][0].max(c[1][1]).max(c[2][2]),
+        None => spec.lambda + 2.0 * spec.mu,
+    };
+    0.5 * program.grid.spacing[0].min(program.grid.spacing[1]) / (modulus / spec.rho).sqrt()
+}
+
+/// The step an elasticity program integrates with. `max_dt` only lowers the
+/// `max_courant` step; a `fixed` step above the stability limit is an error.
+pub(crate) fn elastic_step(program: &Program) -> Result<f64, String> {
+    let spec = program
+        .elasticity
+        .as_ref()
+        .ok_or("not an elasticity program")?;
+    let stable = elastic_stable_dt(program, spec);
+    if !(stable.is_finite() && stable > 0.0) {
+        return Err("the elastic wave speed gives no positive stable timestep".into());
+    }
+    if program.fixed_dt {
+        let dt = program.max_dt.ok_or("fixed timestep without a value")?;
+        if dt > stable * (1.0 + 1e-9) {
+            return Err(format!(
+                "fixed timestep {dt} s exceeds the elastic stability limit {stable} s on this grid; lower it or use local_cfl"
+            ));
+        }
+        return Ok(dt);
+    }
+    let dt = program.courant * stable;
+    Ok(program.max_dt.map_or(dt, |cap| cap.min(dt)))
+}
+
 /// The [`ElasticityDispatch`] for `program`, when it classifies as
 /// isotropic, thermoelasticity, or anisotropic elasticity and would
 /// dispatch to [`crate::tensor::Elasticity2d`] in [`run`]; `None`
 /// otherwise.
 pub fn elasticity_dispatch(program: &Program) -> Option<ElasticityDispatch> {
     let spec = program.elasticity.as_ref()?;
-    let grid = &program.grid;
-    // Mirror Elasticity2d::stable_dt without allocating a simulator.
-    let longitudinal = match spec.stiffness {
-        Some(c) => c[0][0].max(c[1][1]),
-        None => spec.lambda + 2.0 * spec.mu,
-    };
-    let stable = 0.5 * grid.spacing[0].min(grid.spacing[1]) / ((longitudinal) / spec.rho).sqrt();
-    let dt = program
-        .max_dt
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .unwrap_or(0.5 * stable);
+    // `compile` already rejected a program with no acceptable step.
+    let dt = elastic_step(program).ok()?;
     Some(ElasticityDispatch {
         lambda: spec.lambda,
         mu: spec.mu,
@@ -1471,10 +1496,7 @@ where
             }
         })
         .collect();
-    let dt = program
-        .max_dt
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .unwrap_or_else(|| 0.5 * sim.stable_dt());
+    let dt = elastic_step(program)?;
     let remaining = program.duration - start_time;
     let total = nominal_step_count(remaining, dt);
     let steps = steps_to_run.map_or(total, |cap| cap.min(total));
@@ -1865,6 +1887,11 @@ fn nominal_step_count(duration: f64, dt: f64) -> usize {
 /// count and a run may take more, smaller steps. The integrator is
 /// selected against the declared initial state, as at run time.
 pub fn total_steps(program: &Program) -> usize {
+    if program.elasticity.is_some()
+        && let Ok(dt) = elastic_step(program)
+    {
+        return nominal_step_count(program.duration, dt);
+    }
     let (_, time_resolution) = Rates::new(program);
     let imex = match initialize(program, 0., None) {
         Ok(solution) => solution.integrator != Integrator::Explicit,

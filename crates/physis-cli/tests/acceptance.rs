@@ -732,8 +732,10 @@ fn a_body_with_a_declared_velocity_moves_without_gravity() {
         "the body must travel close to its declared displacement {expected:e} m, travelled \
          {travelled:e} m\n{report}"
     );
+    // Viscous drag takes about a second to stop this disk, so half a second
+    // in it keeps a good share of its speed.
     assert!(
-        velocity[0] > 0.5 * 0.01 && velocity[0] < 0.01,
+        velocity[0] > 0.3 * 0.01 && velocity[0] < 0.01,
         "the body must start at its declared velocity and decelerate against the fluid, got \
          {:?} m/s\n{report}",
         velocity
@@ -2824,7 +2826,6 @@ fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
     )
     .unwrap();
     let mut region = body.region(&grid);
-    let inertia = body.moment_of_inertia();
     let cfl = CflControl::default();
 
     let analytic = 2.0 * std::f64::consts::PI / gamma * (2.0 + 0.5);
@@ -2841,22 +2842,24 @@ fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
         flow.set_body_angular_velocity(body.angular_velocity);
         flow.set_body_pivot(body.centre);
         let fluid_l_before = flow.angular_momentum();
-        let body_l_before = (inertia + added_inertia) * body.angular_velocity;
+        let carried_inertia = body.carried_inertia(added_inertia);
+        let body_l_before = carried_inertia * body.angular_velocity;
         let flow_step = flow
             .step(&cfl, 1.0, Some(&temperature), Some(&region))
             .unwrap();
-        body.advance(
-            flow_step.dt,
-            [0.0, 0.0],
-            flow_step.penalty_torque,
-            0.0,
-            added_inertia,
-            None,
-        )
-        .unwrap();
+        let motion = body
+            .advance(
+                flow_step.dt,
+                [0.0, 0.0],
+                flow_step.penalty_torque,
+                0.0,
+                added_inertia,
+                None,
+            )
+            .unwrap();
         region = body.region(&grid);
         let fluid_l_after = flow.angular_momentum();
-        let body_l_after = (inertia + added_inertia) * body.angular_velocity;
+        let body_l_after = carried_inertia * body.angular_velocity;
         let angular = flow_step.angular_impulse;
         let expected = angular.advective
             + angular.viscous
@@ -2865,7 +2868,8 @@ fn a_two_to_one_ellipse_tumbles_in_simple_shear() {
             + angular.buoyancy
             + angular.inflow
             - angular.outflow
-            + angular.enforcement;
+            + angular.enforcement
+            + motion.lagged_angular_impulse;
         let before = fluid_l_before + body_l_before;
         let after = fluid_l_after + body_l_after;
         let scale = before.abs().max(after.abs()).max(expected.abs());
@@ -2941,7 +2945,7 @@ material Steel {
     rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>
 }
 
-field v : Vector<m/s> @Edge over Tank = (0.2, 0)<m/s>
+field v : Vector<m/s> @Edge over Tank = (0, 0)<m/s>
 field T : Scalar<K> @Cell over Tank = 293.15<K>
 
 body Sphere : RigidBody<Steel> {

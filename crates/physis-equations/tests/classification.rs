@@ -246,7 +246,7 @@ law Motion(m: Steel) over Sheet {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
 
 #[test]
@@ -269,7 +269,7 @@ fn isotropic_elasticity_classifies_and_matches_library_reference() {
     let mut reference = Elasticity2d::new(4, 4, 0.25, 0.25, 7800.0, 1e11, 5e10);
     reference.set_displacement(|_, _| [0.1, -0.05]);
     for _ in 0..10 {
-        reference.step(0.001);
+        reference.step(5e-6);
     }
     let flat_u: Vec<f64> = reference
         .displacement()
@@ -332,7 +332,7 @@ law Motion(m: Steel) over Sheet {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
 
 #[test]
@@ -386,7 +386,7 @@ fn thermoelastic_classifies_and_constrained_rise_is_hydrostatic() {
     reference.set_thermal_expansion(12e-6, 293.15);
     reference.set_temperature(&[313.15; 16]);
     for _ in 0..10 {
-        reference.step(0.001);
+        reference.step(5e-6);
     }
     let mut flat_sigma = Vec::new();
     for j in 0..4 {
@@ -399,21 +399,14 @@ fn thermoelastic_classifies_and_constrained_rise_is_hydrostatic() {
 }
 
 #[test]
-fn thermoelastic_without_alpha_binding_classifies_as_plain_isotropic() {
-    // Same temperature-mentioning stress statement, but the coefficient is
-    // a literal rather than an `alpha`/`thermal_expansion` binding: the
-    // documented pattern requires the binding, so plain isotropic remains.
+fn a_thermal_stress_without_an_alpha_binding_is_rejected_not_dropped() {
+    // The coefficient is a literal rather than an `alpha` /
+    // `thermal_expansion` binding, so no thermal stress would be applied.
     let src = THERMO
         .replace(", alpha: 12e-6<1/K>", "")
         .replace("m.alpha", "12e-6<1/K>");
-    let p = plan(&src, 4);
-    assert_eq!(
-        p.tensor_classification(),
-        &TensorClassification::IsotropicElasticity2d {
-            lambda: 1e11,
-            mu: 5e10
-        }
-    );
+    let error = compile_err(&src);
+    assert!(error.to_string().contains("thermal_stress"), "{error}");
 }
 
 #[test]
@@ -639,7 +632,7 @@ law Motion(m: Steel) {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
 
 #[test]
@@ -684,7 +677,7 @@ fn anisotropic_execution_matches_direct_stiffness_reference() {
         .unwrap();
     reference.set_displacement(|_, _| [0.1, -0.05]);
     for _ in 0..10 {
-        reference.step(0.001);
+        reference.step(5e-6);
     }
     let flat_u: Vec<f64> = reference
         .displacement()
@@ -1036,4 +1029,141 @@ fn source_nonperiodic_and_zero_velocity_are_not_dg_classified() {
         plan(&zero_velocity, 4).advection_classification(),
         &AdvectionClassification::None
     );
+}
+
+/// `q` is a prescribed input, `z` the unknown that `u' = z` reads. Every way
+/// of writing `z = q` must solve for `z`, giving `u(1) = 2`.
+#[test]
+fn elimination_solves_for_the_field_the_program_reads() {
+    for law in ["z == q", "q == z", "0 == z - q", "0 == q - z", "q - z == 0"] {
+        let p = plan(
+            &format!(
+                r#"
+domain D : Volume2D<m> [box: (0..1, 0..1)]
+field q : Scalar<1> @Cell over D = 2
+field z : Scalar<1> @Cell over D = 0
+field u : Scalar<1> @Cell over D = 0
+law A() over D {{ {law} }}
+law B() over D {{ d/dt(u) == z / 1<s> }}
+solve S for 1<s> {{ max_dt: 100<ms> }}
+"#
+            ),
+            2,
+        );
+        assert_eq!(p.algebraic_eliminated(), ["z"], "{law}");
+        let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+        let u = p.field_names().position(|name| name == "u").unwrap();
+        assert!(
+            (s.values[u][0] - 2.0).abs() < 1e-9,
+            "{law}: {}",
+            s.values[u][0]
+        );
+    }
+}
+
+/// An evolving field and the time coordinate are never solved for.
+#[test]
+fn elimination_never_removes_an_evolving_field_or_time() {
+    let p = plan(
+        r#"
+domain D : Volume2D<m> [box: (0..1, 0..1)]
+field T : Scalar<K> @Cell over D = 300<K>
+field z : Scalar<K> @Cell over D = 0<K>
+law A() over D { d/dt(T) == 1<K/s> }
+law B() over D { 0<K> == T - z }
+solve S for 1<s> { max_dt: 100<ms> }
+"#,
+        2,
+    );
+    assert_eq!(p.algebraic_eliminated(), ["z"]);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert!((s.values[0][0] - 301.0).abs() < 1e-9, "{}", s.values[0][0]);
+
+    let p = plan(
+        r#"
+domain D : Volume2D<m> [box: (0..1, 0..1)]
+field y : Scalar<1> @Cell over D = 0
+field z : Scalar<1> @Cell over D = 0
+law A() over D { d/dt(y) == z / 1<s> }
+law B() over D { 0 == t / 1<s> - z }
+solve S for 1<s> { timestep: fixed(dt: 1<ms>) }
+"#,
+        2,
+    );
+    assert_eq!(p.algebraic_eliminated(), ["z"]);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert!((s.values[0][0] - 0.5).abs() < 1e-9, "{}", s.values[0][0]);
+}
+
+#[test]
+fn elimination_rejects_a_law_between_two_fields_the_program_reads() {
+    let err = compile_err(
+        r#"
+domain D : Volume2D<m> [box: (0..1, 0..1)]
+field q : Scalar<1> @Cell over D = 2
+field z : Scalar<1> @Cell over D = 0
+field u : Scalar<1> @Cell over D = 0
+law A() over D { z == q }
+law B() over D { d/dt(u) == (z + q) / 1<s> }
+solve S for 1<s> { max_dt: 100<ms> }
+"#,
+    );
+    assert!(err.to_string().contains("cannot tell"), "{err}");
+}
+
+/// The elastic path integrates its own momentum balance, so an equation that
+/// says anything else has to be an error rather than be dropped.
+#[test]
+fn elasticity_rejects_equations_it_would_ignore() {
+    for momentum in [
+        "d/dt(v) == div(sigma) / m.rho + (0, -10)<m/s^2>",
+        "d/dt(v) == -7 * div(sigma) / m.rho",
+        "d/dt(v) == div(sigma) / m.rho - v / 1<s>",
+        "d/dt(v) == div(sigma) / 1<kg/m^3>",
+    ] {
+        let source = ISOTROPIC.replace("d/dt(v) == div(sigma) / m.rho", momentum);
+        let err = compile_err(&source);
+        assert!(
+            err.to_string().contains("would be ignored"),
+            "{momentum}: {err}"
+        );
+    }
+    let heated = THERMO.replace("d/dt(u) == v", "d/dt(u) == v\n    d/dt(temp) == 1<K/s>");
+    let err = compile_err(&heated);
+    assert!(err.to_string().contains("would be ignored"), "{err}");
+    // The same balance written with the density on the left is accepted.
+    let p = plan(
+        &ISOTROPIC.replace(
+            "d/dt(v) == div(sigma) / m.rho",
+            "m.rho * d/dt(v) == div(sigma)",
+        ),
+        4,
+    );
+    assert!(matches!(
+        p.tensor_classification(),
+        TensorClassification::IsotropicElasticity2d { .. }
+    ));
+}
+
+#[test]
+fn elasticity_never_steps_beyond_its_wave_speed_limit() {
+    let err = compile_err(&ISOTROPIC.replace("fixed(dt: 5<us>)", "fixed(dt: 1<ms>)"));
+    assert!(err.to_string().contains("stability limit"), "{err}");
+
+    // `max_dt` is a cap: a generous one must not become the step. The uneven
+    // temperature drives real waves, which blow up if it does.
+    let source = THERMO
+        .replace(
+            "= 313.15<K>",
+            "= 293.15<K> + 20<K> * sin(6.283185307179586 * x[0] / 1<m>)",
+        )
+        .replace(
+            "for 50<us> { timestep: fixed(dt: 5<us>) }",
+            "for 5<ms> { max_dt: 1<ms> }",
+        );
+    let p = plan(&source, 8);
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert!(s.max_courant <= 1.0, "{}", s.max_courant);
+    let largest = s.values[0].iter().fold(0.0_f64, |m, u| m.max(u.abs()));
+    assert!(largest > 0.0 && largest < 1e-3, "{largest}");
 }

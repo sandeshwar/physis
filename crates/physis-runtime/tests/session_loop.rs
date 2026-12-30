@@ -242,7 +242,7 @@ law Motion(m: Steel) over Sheet {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
     session_matches_direct_config("isotropic_elasticity", compiled_config(source, 4, 0));
 }
@@ -264,7 +264,7 @@ law Motion(m: Steel) over Sheet {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
     session_matches_direct_config("thermoelastic", compiled_config(source, 4, 0));
 }
@@ -362,7 +362,7 @@ law Motion(m: Steel) over Sheet {
     d/dt(u) == v
     d/dt(v) == div(sigma) / m.rho
 }
-solve Test for 0.01<s> { timestep: fixed(dt: 1<ms>) }
+solve Test for 50<us> { timestep: fixed(dt: 5<us>) }
 "#;
     let config = compiled_config(source, 4, 0);
     let full = direct_outcome(&config);

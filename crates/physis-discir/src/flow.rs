@@ -884,6 +884,35 @@ impl IncompressibleFlow {
         momentum::enforce_velocity_bounds(&mut self.velocity.x, &mut self.velocity.y, &grid, walls);
     }
 
+    /// Sets every penalized face of `body` to the current rigid-body velocity.
+    ///
+    /// A released body has to start this way: the fluid cells inside it move
+    /// with it, and [`RigidBody2D::carried_mass`] discounts their inertia on
+    /// that basis.
+    pub fn impose_body_velocity(&mut self, body: &Region) {
+        let Some(brinkman) = self.config.brinkman else {
+            return;
+        };
+        let bounds = self.config.bounds;
+        let wrap = [
+            bounds.left == FlowBc::Periodic && bounds.right == FlowBc::Periodic,
+            bounds.bottom == FlowBc::Periodic && bounds.top == FlowBc::Periodic,
+        ];
+        let grid = self.grid.clone();
+        let mask = brinkman::FaceMask::build(&grid, body, wrap);
+        // An infinite step leaves exactly the target velocity.
+        brinkman::penalize(
+            &mut self.velocity.x,
+            &mut self.velocity.y,
+            &grid,
+            &mask,
+            &brinkman,
+            f64::INFINITY,
+        );
+        let walls = self.walls();
+        momentum::enforce_velocity_bounds(&mut self.velocity.x, &mut self.velocity.y, &grid, walls);
+    }
+
     /// Overwrites the face velocity with an existing field and enforces walls.
     pub fn set_velocity(&mut self, velocity: FaceVector2D) {
         self.velocity = velocity;

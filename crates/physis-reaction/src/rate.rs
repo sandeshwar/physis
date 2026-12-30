@@ -381,11 +381,11 @@ impl RateLaw {
         }
     }
 
-    /// Characteristic first-order rate constant, in `1/s`.
+    /// The law's rate constant, or `Vmax / Km`: the characteristic rate, in
+    /// `1/s`, of a first-order or saturating law.
     ///
-    /// Explicit reaction integrators use this to bound their substep: a step
-    /// `h` with `rate_scale() · h <= 0.1` keeps explicit stages well inside the
-    /// stability region for the linearised kinetics.
+    /// Above first order the true rate also grows with concentration, so this
+    /// does not bound an explicit integrator's step there.
     #[must_use]
     pub fn rate_scale(&self) -> f64 {
         match self {

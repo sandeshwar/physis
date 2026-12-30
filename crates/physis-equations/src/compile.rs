@@ -606,6 +606,8 @@ fn dae_plan(
         span: Span,
         lhs: Expr,
         rhs: Expr,
+        /// The field this law is solved for, if it is an explicit one.
+        subject: Option<String>,
     }
     let mut remaining: Vec<Alg> = Vec::new();
     for (li, row) in infos.iter().enumerate() {
@@ -626,6 +628,7 @@ fn dae_plan(
                     span: laws[li].body[si].span(),
                     lhs: el.clone(),
                     rhs: er.clone(),
+                    subject: None,
                 });
             }
         }
@@ -633,35 +636,115 @@ fn dae_plan(
     if remaining.is_empty() {
         return Ok(normal(&infos));
     }
-    // Algebraic fields still awaiting elimination: explicit subjects.
-    let pending: HashSet<String> = remaining
+    // Every field each statement reads, to tell an unknown from its input.
+    let reads: Vec<((usize, usize), HashSet<String>)> = infos
         .iter()
-        .filter_map(|a| explicit_algebraic(&a.lhs, &a.rhs, &candidates).map(|(z, _)| z))
+        .enumerate()
+        .flat_map(|(li, row)| {
+            row.iter().enumerate().filter_map(move |(si, info)| {
+                let (el, er) = info.expanded.as_ref()?;
+                let mut ids = idents_of(el);
+                ids.extend(idents_of(er));
+                Some(((li, si), ids))
+            })
+        })
         .collect();
+    let options: Vec<Vec<String>> = remaining
+        .iter()
+        .map(|a| {
+            explicit_subjects(&a.lhs, &a.rhs, &candidates)
+                .into_iter()
+                .map(|(z, _)| z)
+                .collect()
+        })
+        .collect();
+    let read_elsewhere = |alg: &Alg, name: &str| {
+        let here = (alg.law_idx, alg.stmt_idx);
+        reads
+            .iter()
+            .any(|(stmt, ids)| *stmt != here && ids.contains(name))
+    };
+    let subjects = choose_subjects(&options, |alg, name| {
+        read_elsewhere(&remaining[alg], name)
+    })
+    .map_err(|(alg, first, second)| {
+        let a = &remaining[alg];
+        Error::new(
+            a.span,
+            format!(
+                "law '{}': cannot tell whether this defines `{first}` or `{second}`, because other laws read both; write the defined field alone against an expression, e.g. `{first} == 1.0 * {second}`",
+                a.law_name
+            ),
+        )
+    })?;
+    for (a, subject) in remaining.iter_mut().zip(subjects) {
+        a.subject = subject;
+    }
+    // Solving for a field nothing reads must not leave one that is read
+    // without a value: `0 == 2 * z - q` would "define" the input `q` and
+    // freeze `z`. `w == <expr>` states outright which field it defines.
+    let has_value = |name: &str| {
+        remaining.iter().any(|b| match &b.subject {
+            Some(subject) => subject == name,
+            None => idents_of(&b.lhs).contains(name) || idents_of(&b.rhs).contains(name),
+        })
+    };
+    for a in &remaining {
+        let Some(subject) = &a.subject else { continue };
+        if ident_name(&a.lhs) == Some(subject.as_str()) || read_elsewhere(a, subject) {
+            continue;
+        }
+        let mut mentioned: Vec<String> = idents_of(&a.lhs)
+            .union(&idents_of(&a.rhs))
+            .filter(|n| candidates.contains(*n))
+            .cloned()
+            .collect();
+        mentioned.sort();
+        if let Some(other) = mentioned
+            .iter()
+            .find(|n| *n != subject && read_elsewhere(a, n) && !has_value(n))
+        {
+            return Err(Error::new(
+                a.span,
+                format!(
+                    "law '{}': this would be solved for `{subject}`, which nothing else reads, leaving `{other}` without a value; write the defined field alone on the left, e.g. `{other} == <expr>`",
+                    a.law_name
+                ),
+            ));
+        }
+    }
+    // Algebraic fields still awaiting elimination: explicit subjects.
+    let pending: HashSet<String> = remaining.iter().filter_map(|a| a.subject.clone()).collect();
     let mut eliminated: Vec<String> = Vec::new();
     let mut eliminated_set: HashSet<String> = HashSet::new();
     let mut eliminated_stmts: HashSet<(usize, usize)> = HashSet::new();
     for _ in 0..=candidates.len() {
-        let mut found: Option<usize> = None;
+        let mut found: Option<(usize, String, Expr)> = None;
         for (i, a) in remaining.iter().enumerate() {
-            let Some((z, expr)) = explicit_algebraic(&a.lhs, &a.rhs, &candidates) else {
+            let Some(subject) = &a.subject else {
                 continue;
             };
-            if eliminated_set.contains(&z) {
+            if eliminated_set.contains(subject) {
                 continue;
             }
+            // Substitution rewrites the sides, so solve for the subject again.
+            let Some((z, expr)) = explicit_subjects(&a.lhs, &a.rhs, &candidates)
+                .into_iter()
+                .find(|(z, _)| z == subject)
+            else {
+                continue;
+            };
             if idents_of(&expr)
                 .iter()
                 .any(|n| pending.contains(n) && !eliminated_set.contains(n))
             {
                 continue;
             }
-            found = Some(i);
+            found = Some((i, z, expr));
             break;
         }
-        let Some(i) = found else { break };
+        let Some((i, z, expr)) = found else { break };
         let a = remaining.remove(i);
-        let (z, expr) = explicit_algebraic(&a.lhs, &a.rhs, &candidates).expect("located above");
         let map: HashMap<String, Expr> = HashMap::from([(z.clone(), expr)]);
         for r in &mut remaining {
             r.lhs = substitute(&r.lhs, &map);
@@ -803,20 +886,21 @@ fn is_zero_literal(e: &Expr) -> bool {
     }
 }
 
-/// Explicit algebraic forms for one candidate field. The defining
-/// expression must not mention the field itself; dependence on other
-/// pending algebraic fields is resolved by the elimination loop.
-fn explicit_algebraic(
-    lhs: &Expr,
-    rhs: &Expr,
-    candidates: &HashSet<String>,
-) -> Option<(String, Expr)> {
+/// Every field an algebraic statement could be solved for by rearranging it,
+/// in the order written: `z == <expr>`, `<expr> == z`, and `0 == a - b`,
+/// `0 == a + b`, `0 == -z` in either orientation. Only algebraic candidates
+/// qualify, so an evolving field, `t` or a coordinate is never solved for.
+/// The defining expression must not mention the field itself.
+fn explicit_subjects(lhs: &Expr, rhs: &Expr, candidates: &HashSet<String>) -> Vec<(String, Expr)> {
+    let subject = |e: &Expr, other: &Expr| {
+        ident_name(e)
+            .filter(|z| candidates.contains(*z) && !idents_of(other).contains(*z))
+            .map(str::to_owned)
+    };
+    let mut found: Vec<(String, Expr)> = Vec::new();
     for (a, b) in [(lhs, rhs), (rhs, lhs)] {
-        if let Some(z) = ident_name(a)
-            && candidates.contains(z)
-            && !idents_of(b).contains(z)
-        {
-            return Some((z.to_owned(), b.clone()));
+        if let Some(z) = subject(a, b) {
+            found.push((z, b.clone()));
         }
     }
     for (zero, other) in [(lhs, rhs), (rhs, lhs)] {
@@ -825,51 +909,82 @@ fn explicit_algebraic(
         }
         match &other.kind {
             ExprKind::Binary {
-                op: BinOp::Sub,
+                op: op @ (BinOp::Sub | BinOp::Add),
                 lhs: a,
                 rhs: b,
             } => {
-                if let Some(z) = ident_name(a)
-                    && !idents_of(b).contains(z)
-                {
-                    return Some((z.to_owned(), (**b).clone()));
-                }
-                if let Some(z) = ident_name(b)
-                    && !idents_of(a).contains(z)
-                {
-                    return Some((z.to_owned(), (**a).clone()));
-                }
-            }
-            ExprKind::Binary {
-                op: BinOp::Add,
-                lhs: a,
-                rhs: b,
-            } => {
-                if let Some(z) = ident_name(a)
-                    && !idents_of(b).contains(z)
-                {
-                    return Some((z.to_owned(), negated(b, other.span)));
-                }
-                if let Some(z) = ident_name(b)
-                    && !idents_of(a).contains(z)
-                {
-                    return Some((z.to_owned(), negated(a, other.span)));
+                for (z, rest) in [(a, b), (b, a)] {
+                    if let Some(z) = subject(z, rest) {
+                        let value = if *op == BinOp::Sub {
+                            (**rest).clone()
+                        } else {
+                            negated(rest, other.span)
+                        };
+                        found.push((z, value));
+                    }
                 }
             }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr,
             } => {
-                if let Some(z) = ident_name(expr)
-                    && candidates.contains(z)
-                {
-                    return Some((z.to_owned(), zero.clone()));
+                if let Some(z) = subject(expr, zero) {
+                    found.push((z, zero.clone()));
                 }
             }
             _ => {}
         }
     }
-    None
+    found
+}
+
+/// Decide which field each algebraic law defines, given the fields it could be
+/// solved for. A law with one possibility takes it. With two, a field another
+/// law already defines drops out; then the field read elsewhere is the unknown
+/// and the other is its input. If neither is read elsewhere the first written
+/// wins. If both are, the law is ambiguous: `Err((law, first, second))`.
+fn choose_subjects(
+    options: &[Vec<String>],
+    read_elsewhere: impl Fn(usize, &str) -> bool,
+) -> Result<Vec<Option<String>>, (usize, String, String)> {
+    let mut chosen: Vec<Option<String>> = vec![None; options.len()];
+    let mut claimed: HashSet<&str> = HashSet::new();
+    loop {
+        let open: Vec<(usize, Vec<&str>)> = (0..options.len())
+            .filter(|i| chosen[*i].is_none())
+            .map(|i| {
+                let free = options[i]
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|z| !claimed.contains(z))
+                    .collect::<Vec<_>>();
+                (i, free)
+            })
+            .filter(|(_, free)| !free.is_empty())
+            .collect();
+        let forced = open.iter().find_map(|(i, free)| match free.as_slice() {
+            [only] => Some((*i, *only)),
+            _ => None,
+        });
+        let next = forced.or_else(|| {
+            open.iter().find_map(|(i, free)| {
+                let mut read = free.iter().filter(|z| read_elsewhere(*i, z));
+                match (read.next(), read.next()) {
+                    (Some(z), None) => Some((*i, *z)),
+                    (None, _) => Some((*i, free[0])),
+                    _ => None,
+                }
+            })
+        });
+        let Some((i, z)) = next else {
+            return match open.first() {
+                Some((i, free)) => Err((*i, free[0].to_owned(), free[1].to_owned())),
+                None => Ok(chosen),
+            };
+        };
+        claimed.insert(z);
+        chosen[i] = Some(z.to_owned());
+    }
 }
 
 /// Constant numeric factor of an expanded expression in SI (bare numbers
@@ -1605,6 +1720,229 @@ fn thermo_temperature_in(
     }
     None
 }
+
+/// The thermal stress elasticity dispatch applies:
+/// `coefficient * (temperature - reference) * I`.
+struct ThermalStress {
+    temperature: String,
+    coefficient: f64,
+    reference: f64,
+}
+
+impl ThermalStress {
+    /// Whether an expanded expression is exactly this stress.
+    fn matches(&self, e: &Expr) -> bool {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs();
+        affine_in(e, &self.temperature).is_some_and(|found| {
+            found.tensor
+                && near(found.slope, self.coefficient)
+                && near(found.constant, -self.coefficient * self.reference)
+        })
+    }
+}
+
+/// `constant + slope * temperature`, times the identity when `tensor`.
+#[derive(Clone, Copy)]
+struct Affine {
+    constant: f64,
+    slope: f64,
+    tensor: bool,
+}
+
+/// Read an expanded expression as affine in one field, or `None`.
+fn affine_in(e: &Expr, field: &str) -> Option<Affine> {
+    let scalar = |constant, slope| Affine {
+        constant,
+        slope,
+        tensor: false,
+    };
+    let scaled = |a: Affine, factor: f64, tensor| Affine {
+        constant: a.constant * factor,
+        slope: a.slope * factor,
+        tensor,
+    };
+    match &e.kind {
+        ExprKind::Number(_) | ExprKind::Quantity { .. } => const_si(e).map(|v| scalar(v, 0.0)),
+        ExprKind::Ident(name) if name == field => Some(scalar(0.0, 1.0)),
+        ExprKind::Ident(name) if name == "I" => Some(Affine {
+            constant: 1.0,
+            slope: 0.0,
+            tensor: true,
+        }),
+        ExprKind::Unary { op, expr } => {
+            let a = affine_in(expr, field)?;
+            match op {
+                UnaryOp::Neg => Some(scaled(a, -1.0, a.tensor)),
+                UnaryOp::Pos => Some(a),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (affine_in(lhs, field)?, affine_in(rhs, field)?);
+            match op {
+                BinOp::Add | BinOp::Sub if a.tensor == b.tensor => {
+                    let sign = if *op == BinOp::Sub { -1.0 } else { 1.0 };
+                    Some(Affine {
+                        constant: a.constant + sign * b.constant,
+                        slope: a.slope + sign * b.slope,
+                        tensor: a.tensor,
+                    })
+                }
+                BinOp::Mul if !(a.tensor && b.tensor) => {
+                    let tensor = a.tensor || b.tensor;
+                    if a.slope == 0.0 {
+                        Some(scaled(b, a.constant, tensor))
+                    } else if b.slope == 0.0 {
+                        Some(scaled(a, b.constant, tensor))
+                    } else {
+                        None
+                    }
+                }
+                BinOp::Div if !b.tensor && b.slope == 0.0 && b.constant != 0.0 => {
+                    Some(scaled(a, 1.0 / b.constant, a.tensor))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Elasticity dispatch integrates `du/dt = v` and `rho dv/dt = div(sigma)`
+/// (or `rho d2u/dt2 = div(sigma)` without a velocity field) with the
+/// material's own stress law, plus its own thermal stress. It never reads the
+/// statements again, so reject any that says something else instead of
+/// dropping it.
+#[allow(clippy::too_many_arguments)]
+fn check_elastic_equations(
+    items: &[Item],
+    laws: &[&Law],
+    dim: usize,
+    displacement: &str,
+    velocity: Option<&str>,
+    stress: &str,
+    rho: f64,
+    thermal: Option<&ThermalStress>,
+) -> Result<(), Error> {
+    let close = |value: Option<f64>, expected: f64| {
+        value.is_some_and(|v| (v - expected).abs() <= 1e-9 * expected.abs())
+    };
+    let time_derivative = |e: &Expr| match &e.kind {
+        ExprKind::Partial { var, expr } if var == "t" => Some((**expr).clone()),
+        ExprKind::MaterialDerivative(expr) => Some((**expr).clone()),
+        _ => None,
+    };
+    // The rate of the momentum balance: `dv/dt`, or `d2u/dt2`.
+    let acceleration = |e: &Expr| {
+        time_derivative(e).is_some_and(|inner| match velocity {
+            Some(v) => ident_name(&inner) == Some(v),
+            None => time_derivative(&inner).is_some_and(|u| ident_name(&u) == Some(displacement)),
+        })
+    };
+    let divergence = |e: &Expr| matches!(&e.kind, ExprKind::Divergence(inner) if ident_name(inner) == Some(stress));
+    // `div(sigma) / rho`, however the density is written.
+    let specific_force = |e: &Expr| match &e.kind {
+        ExprKind::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => divergence(lhs) && close(const_factor(rhs), rho),
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            (divergence(lhs) && close(const_factor(rhs), 1.0 / rho))
+                || (divergence(rhs) && close(const_factor(lhs), 1.0 / rho))
+        }
+        _ => divergence(e) && close(Some(1.0), rho),
+    };
+    let inertia = |e: &Expr| match &e.kind {
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            (acceleration(lhs) && close(const_factor(rhs), rho))
+                || (acceleration(rhs) && close(const_factor(lhs), rho))
+        }
+        _ => false,
+    };
+    let ignored = |law: &Law, stmt: &Stmt| {
+        Error::new(
+            stmt.span(),
+            format!(
+                "law '{}': elasticity runs only `d/dt({displacement}) == {}` and `d/dt({}) == div({stress}) / rho` with the material's density {rho} kg/m^3; this equation would be ignored (body forces, damping, extra factors, stress laws and other fields are not supported here)",
+                law.name,
+                velocity.unwrap_or("v"),
+                velocity.map_or_else(|| format!("d/dt({displacement})"), str::to_owned),
+            ),
+        )
+    };
+    let (mut kinematic, mut momentum) = (0, 0);
+    for law in laws {
+        let ctx = Context::new(items, dim, &[], Some(law));
+        for (index, stmt) in law.body.iter().enumerate() {
+            let (lhs, rhs) = match stmt {
+                Stmt::Let { name, value, .. } => {
+                    // A used binding is checked where it is used.
+                    let used = law
+                        .body
+                        .iter()
+                        .enumerate()
+                        .any(|(i, other)| i != index && stmt_idents(other).contains(name));
+                    if used {
+                        continue;
+                    }
+                    let value = ctx.expand(value)?;
+                    if thermal.is_some_and(|t| t.matches(&value)) {
+                        continue;
+                    }
+                    let expected = thermal.map_or_else(
+                        || "no thermal stress applies to this program (that needs `alpha` in the material and a temperature field)".to_owned(),
+                        |t| format!("the one thermal stress applied is `-2 * (lambda + lame_mu) * alpha * ({} - t_ref) * I`", t.temperature),
+                    );
+                    return Err(Error::new(
+                        stmt.span(),
+                        format!(
+                            "law '{}': `let {name}` is not used by any equation and would be ignored; {expected}",
+                            law.name
+                        ),
+                    ));
+                }
+                Stmt::Equation { lhs, rhs, .. } => (ctx.expand(lhs)?, ctx.expand(rhs)?),
+                Stmt::Assign { .. } => return Err(ignored(law, stmt)),
+            };
+            let sides = [(&lhs, &rhs), (&rhs, &lhs)];
+            if velocity.is_some_and(|v| {
+                sides.iter().any(|(a, b)| {
+                    time_derivative(a).is_some_and(|d| ident_name(&d) == Some(displacement))
+                        && ident_name(b) == Some(v)
+                })
+            }) {
+                kinematic += 1;
+            } else if sides.iter().any(|(a, b)| {
+                (acceleration(a) && specific_force(b)) || (inertia(a) && divergence(b))
+            }) {
+                momentum += 1;
+            } else {
+                return Err(ignored(law, stmt));
+            }
+        }
+    }
+    let expected = usize::from(velocity.is_some());
+    if momentum != 1 || kinematic != expected {
+        return Err(Error::new(
+            // Eligibility needs a momentum law, so there is a first one.
+            laws[0].span,
+            format!(
+                "elasticity needs exactly one momentum equation and {expected} kinematic equation(s); found {momentum} and {kinematic}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Build a tensor-classified program. Isotropic elasticity requires a 2D
 /// domain, a vector displacement field (named `u` when present, else the
 /// first vector field), a declared symmetric tensor stress field, numeric
@@ -1790,6 +2128,33 @@ fn compile_tensor(
             )
         })?;
         disp_init = [init[0], init[1]];
+        let rho = if eligible_aniso {
+            aniso_params.expect("eligible anisotropic parameters").1
+        } else {
+            params.expect("eligible parameters").2
+        };
+        let velocity = declarations
+            .iter()
+            .find(|f| f.ty.name == "Vector" && f.name != d.name);
+        check_elastic_equations(
+            items,
+            laws,
+            grid.dim,
+            &d.name,
+            velocity.map(|f| f.name.as_str()),
+            &stress_decl.expect("eligible stress").name,
+            rho,
+            thermo
+                .then(|| {
+                    let (lambda, mu, ..) = params.expect("eligible parameters");
+                    ThermalStress {
+                        temperature: temp_name.clone().expect("thermoelastic temperature"),
+                        coefficient: -2.0 * (lambda + mu) * alpha,
+                        reference: t_ref,
+                    }
+                })
+                .as_ref(),
+        )?;
         for vd in declarations
             .iter()
             .filter(|f| f.ty.name == "Vector" && f.name != d.name)
@@ -1920,6 +2285,10 @@ fn compile_tensor(
         integrator: crate::Integrator::default(),
     };
     settings(solve, &mut program)?;
+    if program.elasticity.is_some() {
+        crate::runtime::elastic_step(&program)
+            .map_err(|message| Error::new(solve.span, message))?;
+    }
     Ok(program)
 }
 

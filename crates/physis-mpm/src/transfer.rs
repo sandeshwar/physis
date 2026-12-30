@@ -174,10 +174,13 @@ fn axis_weights(
         let shifted = fraction - 1.0;
         let w0 = 0.5 * (0.5 - shifted) * (0.5 - shifted);
         let w1 = 0.75 - shifted * shifted;
-        let w2 = 1.0 - w0 - w1;
+        // Not `1 - w0 - w1`: just past the half-cell point that subtraction
+        // cancels to zero or noise while the slope stays finite, which puts a
+        // force on a node that has no mass.
+        let w2 = 0.5 * (0.5 + shifted) * (0.5 + shifted);
         let d0 = -(0.5 - shifted);
         let d1 = -2.0 * shifted;
-        let d2 = -(d0 + d1);
+        let d2 = 0.5 + shifted;
         (
             [clamp(base), clamp(base + 1), clamp(base + 2)],
             [w0, w1, w2],
@@ -381,6 +384,78 @@ mod tests {
 
     fn grid() -> NodeGrid {
         NodeGrid::new(Grid3D::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 8, 8, 8).unwrap())
+    }
+
+    /// An outer node's slope must never outrun its weight: force goes with the
+    /// slope and mass with the weight, and `slope² = 2·weight` for both.
+    #[test]
+    fn outer_weights_keep_their_slopes_next_to_the_half_cell() {
+        for offset in [1e-12, 1e-9, 5e-9, 1e-6, 1e-3, 0.25] {
+            for fraction in [0.5 - offset, 0.5 + offset] {
+                let (_, weights, slopes) = super::axis_weights(0.0, 1.0, 8, 3.0 + fraction);
+                for side in [0, 2] {
+                    let expected = 0.5 * slopes[side] * slopes[side];
+                    assert!(
+                        (weights[side] - expected).abs() <= 1e-9 * expected,
+                        "fraction {fraction}: weight {} slope {}",
+                        weights[side],
+                        slopes[side]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Invariant over every coordinate: weights are non-negative and sum to
+    /// one, slopes sum to zero, and a node with no weight has no slope.
+    /// Swept over varied grids, densely around the half-cell point where the
+    /// stencil changes over.
+    #[test]
+    fn spline_weights_stay_a_partition_of_unity_with_no_massless_slope() {
+        let mut state = 1_u64;
+        let mut random = move || {
+            // Splitmix64, so that the sweep is varied and repeatable.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            (z >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let check = |origin: f64, step: f64, coordinate: f64| {
+            let (_, weights, slopes) = super::axis_weights(origin, step, 16, coordinate);
+            let case = format!("origin {origin}, step {step}, coordinate {coordinate:?}");
+            assert!(weights.iter().all(|&w| w >= 0.0), "{case}: {weights:?}");
+            assert!((weights.iter().sum::<f64>() - 1.0).abs() <= 1e-12, "{case}");
+            assert!((slopes.iter().sum::<f64>() * step).abs() <= 1e-12, "{case}");
+            for (weight, slope) in weights.into_iter().zip(slopes) {
+                assert!(weight > 0.0 || slope == 0.0, "{case}: slope {slope}");
+            }
+        };
+        for trial in 0..64 {
+            // The first grid is exact in binary, so a half is a half.
+            let (origin, step) = if trial == 0 {
+                (0.0, 1.0)
+            } else {
+                (4.0 * random() - 2.0, 10f64.powf(3.0 * random() - 3.0))
+            };
+            for cell in 1..15 {
+                let half = origin + step * (f64::from(cell) + 0.5);
+                let (mut below, mut above) = (half, half);
+                for _ in 0..16 {
+                    check(origin, step, below);
+                    check(origin, step, above);
+                    below = below.next_down();
+                    above = above.next_up();
+                }
+                for power in 2..=52 {
+                    let offset = step * 0.5f64.powi(power);
+                    check(origin, step, half - offset);
+                    check(origin, step, half + offset);
+                }
+                check(origin, step, origin + step * (f64::from(cell) + random()));
+            }
+        }
     }
 
     #[test]

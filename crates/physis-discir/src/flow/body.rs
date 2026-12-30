@@ -40,13 +40,21 @@
 //! is `I = ¼ m (a² + b²)`, which reduces to `½ m a²` for a disk.
 //!
 //! The velocity, position and orientation are advanced with the flow's own step,
-//! `v ← v + a dt`, `x ← x + ½ (v_old + v) dt`, `ω ← ω + (τ / I_eff) dt`,
-//! `θ ← θ + ½ (ω_old + ω) dt`, and the body's [`Region`] is re-rasterised from
-//! the rotated geometry each step. The explicit partitioned coupling carries the
-//! displaced fluid's inertia so it stays stable: `added_mass` for translation
-//! and `added_inertia` for rotation, each four times the displaced fluid's
-//! discrete inertia about the body centre. The factor mirrors the translation
-//! term, which carries the fluid the penalty has to accelerate in one step.
+//! `x ← x + ½ (v_old + v) dt`, `θ ← θ + ½ (ω_old + ω) dt`, and the body's
+//! [`Region`] is re-rasterised from the rotated geometry each step. The
+//! velocity change solves
+//!
+//! ```text
+//! (m - ρ_f V + M) Δv = F dt + M Δv_last,
+//! ```
+//!
+//! where `F` is the force above. `ρ_f V` is the fluid inside the body, whose
+//! acceleration the penalty impulse already contains. `M` (`added_mass`, four
+//! times the displaced fluid's mass) stabilises the explicit partitioned
+//! coupling and cancels against `M Δv_last` as the motion becomes smooth, so it
+//! does not change the dynamics. Rotation uses `added_inertia` the same way. A
+//! released body must start with the fluid inside it moving with it
+//! ([`IncompressibleFlow::impose_body_velocity`](super::IncompressibleFlow::impose_body_velocity)).
 //!
 //! For a circular body rotation leaves the rasterised mask unchanged by
 //! geometry, so the CLI's disk does not move its cells as it turns; the angle
@@ -146,6 +154,11 @@ pub struct RigidBody2D {
     pub torque: f64,
     /// Path length travelled since the start, in metres.
     pub travelled: f64,
+    /// Velocity change over the last step, m/s; zero on an axis held by a
+    /// wall. It carries the added-mass term of the next step.
+    pub last_velocity_change: [f64; 2],
+    /// Angular velocity change over the last step, rad/s.
+    pub last_angular_velocity_change: f64,
 }
 
 /// Diagnostics from one [`RigidBody2D::advance`].
@@ -169,6 +182,11 @@ pub struct BodyStep {
     pub angle: f64,
     /// Impulse the tank wall delivered to the body over the step, kg·m/s.
     pub wall_impulse: [f64; 2],
+    /// Lagged added-mass impulse `added_mass * last_velocity_change` the
+    /// step applied, kg·m/s. A momentum audit counts it with the impulses.
+    pub lagged_impulse: [f64; 2],
+    /// Its rotational counterpart, kg·m²/s.
+    pub lagged_angular_impulse: f64,
 }
 
 impl RigidBody2D {
@@ -241,6 +259,8 @@ impl RigidBody2D {
             force: [0.0; 2],
             torque: 0.0,
             travelled: 0.0,
+            last_velocity_change: [0.0; 2],
+            last_angular_velocity_change: 0.0,
         })
     }
 
@@ -336,6 +356,24 @@ impl RigidBody2D {
             || self.angular_velocity != 0.0
     }
 
+    /// The mass the body equation steps: `m - ρ_f V + added_mass`.
+    ///
+    /// The penalty impulse already includes accelerating the fluid cells
+    /// inside the body, so their inertia `ρ_f V` comes off the solid's, and
+    /// the stabilising `added_mass` is cancelled by the lagged term. With no
+    /// added mass there is no coupled fluid and this is just `m`.
+    pub fn carried_mass(&self, added_mass: f64) -> f64 {
+        let added = added_mass.max(0.0);
+        self.mass() - (self.fluid_density * self.area()).min(added) + added
+    }
+
+    /// Rotational counterpart of [`Self::carried_mass`].
+    pub fn carried_inertia(&self, added_inertia: f64) -> f64 {
+        let added = added_inertia.max(0.0);
+        let inside = self.moment_of_inertia() * self.fluid_density / self.density;
+        self.moment_of_inertia() - inside.min(added) + added
+    }
+
     /// Advances the body by `dt`, given the fluid impulse the penalization
     /// removed over the step and its first moment about the centre.
     ///
@@ -345,10 +383,11 @@ impl RigidBody2D {
     /// `domain` confines the body to the tank: when the centre reaches a wall it
     /// is held there and the outward velocity component is removed (inelastic
     /// contact), so a body resting on the floor is simulated rather than lost.
-    /// `added_mass` is the displaced-fluid mass the penalty must accelerate with
-    /// the body; `added_inertia` is the corresponding rotational added inertia
-    /// ([`Self::rotational_added_inertia`]). The partitioned explicit coupling
-    /// is only stable when the body carries both.
+    /// `added_mass` is the stabilising mass of the explicit partitioned
+    /// coupling and `added_inertia` its rotational counterpart
+    /// ([`Self::rotational_added_inertia`]). Each is added on the new step and
+    /// taken off again with the last one, so neither changes the dynamics; see
+    /// [`Self::carried_mass`].
     ///
     /// # Errors
     ///
@@ -408,9 +447,13 @@ impl RigidBody2D {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(BodyError::InvalidStep);
         }
-        let mass = self.mass();
-        let effective_mass = mass + added_mass.max(0.0);
-        let effective_inertia = self.moment_of_inertia() + added_inertia.max(0.0);
+        let effective_mass = self.carried_mass(added_mass);
+        let effective_inertia = self.carried_inertia(added_inertia);
+        let lagged_impulse = [
+            added_mass.max(0.0) * self.last_velocity_change[0],
+            added_mass.max(0.0) * self.last_velocity_change[1],
+        ];
+        let lagged_angular_impulse = added_inertia.max(0.0) * self.last_angular_velocity_change;
         let net_weight = (self.density - self.fluid_density) * self.area();
         let force = [
             (-fluid_impulse[0] + pressure_impulse[0]) / dt
@@ -421,15 +464,14 @@ impl RigidBody2D {
                 + self.external_force[1],
         ];
         let torque = (-fluid_moment + pressure_moment) / dt;
-        let acceleration = [force[0] / effective_mass, force[1] / effective_mass];
-        let angular_acceleration = torque / effective_inertia;
         let previous = self.velocity;
         let mut velocity = [
-            previous[0] + acceleration[0] * dt,
-            previous[1] + acceleration[1] * dt,
+            previous[0] + (force[0] * dt + lagged_impulse[0]) / effective_mass,
+            previous[1] + (force[1] * dt + lagged_impulse[1]) / effective_mass,
         ];
         let previous_omega = self.angular_velocity;
-        let raw_angular_velocity = previous_omega + angular_acceleration * dt;
+        let raw_angular_velocity =
+            previous_omega + (torque * dt + lagged_angular_impulse) / effective_inertia;
         // A symmetric body's torque is round-off (`~1e-19 N·m`); do not seed
         // that noise back into the flow as a spinning no-slip boundary.
         let angular_velocity = if raw_angular_velocity.abs() < 1.0e-16 {
@@ -443,6 +485,7 @@ impl RigidBody2D {
             self.centre[0] + 0.5 * (previous[0] + velocity[0]) * dt,
             self.centre[1] + 0.5 * (previous[1] + velocity[1]) * dt,
         ];
+        let mut contact = [false; 2];
         if let Some(grid) = domain {
             let radius = self.radius();
             let [x0, y0] = grid.origin();
@@ -453,6 +496,10 @@ impl RigidBody2D {
             if lo_x > hi_x || lo_y > hi_y {
                 return Err(BodyError::OutsideDomain { centre });
             }
+            contact = [
+                centre[0] < lo_x || centre[0] > hi_x,
+                centre[1] < lo_y || centre[1] > hi_y,
+            ];
             if centre[0] < lo_x {
                 centre[0] = lo_x;
                 velocity[0] = velocity[0].max(0.0);
@@ -487,6 +534,16 @@ impl RigidBody2D {
             effective_mass * (velocity[0] - free_velocity[0]),
             effective_mass * (velocity[1] - free_velocity[1]),
         ];
+        // A wall stops the body and the fluid it drags; carrying that change
+        // forward would bounce it off.
+        self.last_velocity_change = std::array::from_fn(|axis| {
+            if contact[axis] {
+                0.0
+            } else {
+                velocity[axis] - previous[axis]
+            }
+        });
+        self.last_angular_velocity_change = angular_velocity - previous_omega;
         self.velocity = velocity;
         self.centre = centre;
         self.angular_velocity = angular_velocity;
@@ -504,6 +561,8 @@ impl RigidBody2D {
             angular_velocity,
             angle,
             wall_impulse,
+            lagged_impulse,
+            lagged_angular_impulse,
         })
     }
 }
@@ -563,7 +622,7 @@ mod tests {
             ball.velocity[1] = initial;
             let added =
                 4.0 * ball.fluid_density * ball.region(&grid).count() as f64 * grid.volume();
-            let incoming = (ball.mass() + added) * initial;
+            let incoming = ball.carried_mass(added) * initial;
             let weight = (ball.density - ball.fluid_density) * ball.area() * ball.gravity[1];
             let step = ball
                 .advance(dt, [0.; 2], 0., added, 0., Some(&grid))
@@ -738,7 +797,8 @@ mod tests {
             .advance(dt, [0.0, 0.0], 1.0e-6, 0.0, added, None)
             .unwrap();
         let expected_torque = -1.0e-6 / dt;
-        let expected_omega = expected_torque * dt / (inertia + added);
+        let expected_omega = expected_torque * dt / ellipse.carried_inertia(added);
+        assert!(ellipse.carried_inertia(added) > inertia);
         assert!((step.torque - expected_torque).abs() < 1e-12);
         assert!((step.angular_velocity - expected_omega).abs() < 1e-18);
         assert!(step.angle.abs() > 0.0);
