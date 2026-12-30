@@ -603,17 +603,22 @@ pub(crate) fn check_field(
             ),
         ));
     }
-    // Free fields can be initialized by expressions. Body and reaction
-    // models have their own profile constructors and initialization rules.
-    if inferred == Frame::Eulerian
-        && world.bodies.is_empty()
-        && world.reactions.is_empty()
-        && !world.laws.is_empty()
-        && matches!(field.ty.name.as_str(), "Scalar" | "Vector")
+    // Use the owner-qualified name for body fields, which may shadow a
+    // free field or a member of a different body. The Taylor-Green profile
+    // has a dedicated velocity constructor and unit check in lowering.
+    if matches!(field.ty.name.as_str(), "Scalar" | "Vector")
         && let Some(init) = &field.init
-        && let Some(symbol) = world.scope.symbol(&field.name)
+        && !matches!(&init.kind, ExprKind::Call { callee, .. }
+            if field.ty.name == "Vector" && matches!(&callee.kind, ExprKind::Ident(name) if name == "taylor_green"))
     {
-        check_initializer(world, field, init, symbol.statics, &mut diagnostics);
+        let name = if inferred == Frame::Lagrangian {
+            format!("{declaration}.{}", field.name)
+        } else {
+            field.name.clone()
+        };
+        if let Some(symbol) = world.scope.symbol(&name) {
+            check_initializer(world, field, init, symbol.statics, &mut diagnostics);
+        }
     }
     diagnostics
 }

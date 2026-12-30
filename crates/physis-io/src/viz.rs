@@ -1259,7 +1259,7 @@ mod video_tests {
         let _ = fs::remove_dir_all(&dir);
         let output = dir.join("meta.mp4");
         let frames: Vec<RgbaImage> = (0..8).map(|i| gradient_frame(64, 48, i)).collect();
-        encode_video_from_images(&frames, 8.0, &output, &dir.join("frames")).unwrap();
+        encode_video_from_images(&frames, 8.0, &output, dir.join("frames")).unwrap();
         let probe = probe_video(&output);
         eprintln!("ffprobe meta.mp4: {probe:?}");
         assert_eq!(probe.get("codec_name").map(String::as_str), Some("h264"));
@@ -1294,7 +1294,7 @@ mod video_tests {
         // Odd frame sizes must be padded so yuv420p stays valid.
         let odd = dir.join("odd.mp4");
         let odd_frames: Vec<RgbaImage> = (0..4).map(|i| gradient_frame(65, 47, i)).collect();
-        encode_video_from_images(&odd_frames, 8.0, &odd, &dir.join("odd-frames")).unwrap();
+        encode_video_from_images(&odd_frames, 8.0, &odd, dir.join("odd-frames")).unwrap();
         let probe = probe_video(&odd);
         assert_eq!(probe.get("width").map(String::as_str), Some("66"));
         assert_eq!(probe.get("height").map(String::as_str), Some("48"));

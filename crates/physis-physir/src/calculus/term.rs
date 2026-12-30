@@ -1131,15 +1131,18 @@ pub(crate) fn curl_shape(input: Shape) -> Result<Shape, Diagnostic> {
     }
 }
 
-pub(crate) fn partial_shape(input: Shape) -> Shape {
+pub(crate) fn partial_shape(input: Shape, var: &str) -> Shape {
     Shape {
-        dimension: per_time(input.dimension),
+        dimension: match var {
+            "x" | "y" | "z" => per_length(input.dimension),
+            _ => per_time(input.dimension),
+        },
         form: input.form,
     }
 }
 
 pub(crate) fn material_derivative_shape(input: Shape) -> Shape {
-    partial_shape(input)
+    partial_shape(input, "t")
 }
 
 pub(crate) fn transpose_shape(input: Shape) -> Result<Shape, Diagnostic> {

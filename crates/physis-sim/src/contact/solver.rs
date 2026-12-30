@@ -790,10 +790,10 @@ fn primitive_manifold(a: &Body, b: &Body, normal: V, depth: f64, out: &mut Vec<s
             }
         }
         (Shape::Cuboid { half_extents: h }, Shape::Plane { normal: n, offset }) => {
-            box_plane_manifold(a, b, *h, *n, *offset, 1., normal, out);
+            box_plane_manifold(a, b, *h, (*n, *offset), 1., normal, out);
         }
         (Shape::Plane { normal: n, offset }, Shape::Cuboid { half_extents: h }) => {
-            box_plane_manifold(b, a, *h, *n, *offset, -1., normal, out);
+            box_plane_manifold(b, a, *h, (*n, *offset), -1., normal, out);
         }
         _ => {}
     }
@@ -803,8 +803,7 @@ fn box_plane_manifold(
     box_body: &Body,
     plane_body: &Body,
     half: V,
-    plane_normal: V,
-    offset: f64,
+    (plane_normal, offset): (V, f64),
     sign: f64,
     contact_normal: V,
     out: &mut Vec<surface::Point>,

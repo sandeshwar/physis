@@ -173,7 +173,7 @@ impl SpatialSsa3 {
             }
         }
         let max_dt = self.grid.max_stable_dt().min(self.wall_max_dt());
-        if continuum_cells > 0 && dt > max_dt {
+        if (continuum_cells > 0 || self.continuum_wall()) && dt > max_dt {
             return Err(SpatialError3::CflViolated { dt, max_dt });
         }
 
@@ -182,7 +182,7 @@ impl SpatialSsa3 {
         let wall_base = reactions + 6 * species;
         let mut propensities = vec![0.0_f64; slots * channels];
         let mut firings = vec![0_u64; slots * channels];
-        let mut removed = vec![0_u64; species];
+        let mut available = vec![0_u64; species];
         let mut changed = vec![false; slots];
         let mut continuum_touched = Vec::new();
 
@@ -190,11 +190,12 @@ impl SpatialSsa3 {
             if self.threshold.is_some() {
                 region_flips += self.reclassify()?;
             }
-            let any_continuum = self
-                .slots
-                .iter()
-                .enumerate()
-                .any(|(slot, state)| state.total > 0 && !self.stochastic[slot]);
+            let any_continuum = self.continuum_wall()
+                || self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, state)| state.total > 0 && !self.stochastic[slot]);
             let remaining = end - self.time;
             self.fill_stochastic_propensities(&mut propensities)?;
             let mut tau = self.leap_limit(&propensities, channels, remaining);
@@ -231,50 +232,38 @@ impl SpatialSsa3 {
                     if !self.stochastic[slot] || state.pinned {
                         continue;
                     }
-                    removed.fill(0);
+                    // Reserve each channel against the same initial stock, in
+                    // application order. A previous reaction may have spent a
+                    // molecule this reaction needs, even as a catalyst. Do not
+                    // borrow from products or inward hops in the same leap.
+                    available.copy_from_slice(&state.counts);
                     let base = slot * channels;
                     for (reaction, spec) in self.net.reactions().iter().enumerate() {
                         let fired = firings[base + reaction];
                         if fired == 0 {
                             continue;
                         }
+                        if fired > spec.firing_limit(&available) {
+                            valid = false;
+                            break 'validate;
+                        }
                         for &(kind, delta) in spec.net() {
                             if delta < 0 {
-                                let Some(term) = delta.unsigned_abs().checked_mul(fired) else {
-                                    valid = false;
-                                    break 'validate;
-                                };
-                                let Some(sum) = removed[kind].checked_add(term) else {
-                                    valid = false;
-                                    break 'validate;
-                                };
-                                removed[kind] = sum;
+                                available[kind] -= delta.unsigned_abs() * fired;
                             }
                         }
                     }
-                    for dir in 0..6 {
-                        for kind in 0..species {
-                            let fired = firings[base + reactions + dir * species + kind];
-                            let Some(sum) = removed[kind].checked_add(fired) else {
+                    let hops = &firings[base + reactions..base + wall_base];
+                    let outward = (channels > wall_base)
+                        .then(|| &firings[base + wall_base + species..base + channels]);
+                    for channel in hops.chunks_exact(species).chain(outward) {
+                        for (stock, &fired) in available.iter_mut().zip(channel) {
+                            let Some(left) = stock.checked_sub(fired) else {
                                 valid = false;
                                 break 'validate;
                             };
-                            removed[kind] = sum;
+                            *stock = left;
                         }
-                    }
-                    if channels > wall_base {
-                        for kind in 0..species {
-                            let fired = firings[base + wall_base + species + kind];
-                            let Some(sum) = removed[kind].checked_add(fired) else {
-                                valid = false;
-                                break 'validate;
-                            };
-                            removed[kind] = sum;
-                        }
-                    }
-                    if (0..species).any(|kind| removed[kind] > state.counts[kind]) {
-                        valid = false;
-                        break 'validate;
                     }
                 }
 
@@ -365,6 +354,7 @@ impl SpatialSsa3 {
                     }
                 }
                 if any_continuum {
+                    continuum_touched.clear();
                     self.advance_continuum(
                         step_dt,
                         &mut continuum_by_reaction,

@@ -39,8 +39,8 @@ use crate::lower::{
 use crate::simulate::{
     Amr3dOutcome, AmrOutcome, CoupledFlow, CoupledThermal, FinalField, FlowOutcome3D, FrameSink,
     HostFlow, Outcome, SpatialEngine, Tiled3dGpuOutcome, TiledGpuOutcome, advance_time, amr_setup,
-    amr3d_setup, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, phase_fields_3d,
-    plume_profile3d, traction_force_3d,
+    amr3d_setup, clamp_coupled_dt3d, conservation_3d, mean_temperature3d, moving, plume_profile3d,
+    traction_force_3d,
 };
 
 /// Number of census readbacks the GPU path takes over a run.
@@ -106,6 +106,15 @@ fn device_diffusion_min_cells() -> usize {
         .unwrap_or(DEVICE_DIFFUSION_MIN_CELLS)
 }
 
+// The single-substrate device kernel has no stock limiter for other reactants.
+fn has_finite_coreactant(config: &ReactionConfig) -> bool {
+    config.network.reactions().iter().any(|reaction| {
+        reaction.net().iter().any(|&(kind, delta)| {
+            delta < 0 && kind != config.substrate && !config.buffered.contains(&kind)
+        })
+    })
+}
+
 /// Whether a reaction run on `config` should put diffusion on the device.
 ///
 /// Both finite-permeability walls and the fixed-concentration (`p → ∞`)
@@ -117,6 +126,7 @@ pub(crate) fn reaction_uses_device(config: &ReactionConfig) -> bool {
         .filter(|field| field.diffusivity > 0.0)
         .count();
     config.network.reactions().len() == 1
+        && !has_finite_coreactant(config)
         && matches!(
             config.network.reactions()[0].law(),
             physis_reaction::rate::RateLaw::MichaelisMenten(_)
@@ -140,7 +150,9 @@ pub(crate) fn reaction_note(config: &ReactionConfig) -> String {
             config.network.reactions()[0].law(),
             physis_reaction::rate::RateLaw::MichaelisMenten(_)
         );
-    if config.network.reactions().len() > 1 || mobile_species > 1 {
+    if has_finite_coreactant(config) {
+        "finite co-reactant inventories require the CPU reaction solver".to_owned()
+    } else if config.network.reactions().len() > 1 || mobile_species > 1 {
         "multiple reactions or diffusing species keep the reaction diffusion step on the CPU \
          backend; the device kernel transports a single diffusing species"
             .to_owned()
@@ -711,7 +723,20 @@ pub fn execute_amr(
         temperature.value(i, j)
     };
     let mut domain = AmrDomain::adaptive(setup.amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?
+        .with_thermal_fields(&config.diffusivity, config.capacity.field())?;
+    let materials: Vec<_> = config
+        .grid
+        .iter_cells()
+        .map(|(i, j)| {
+            let capacity = config.capacity.at(i as isize, j as isize);
+            let alpha = config.diffusivity.value(i as isize, j as isize);
+            [
+                capacity,
+                alpha / config.grid.dx() / config.grid.dx() * capacity,
+            ]
+        })
+        .collect();
     let report = domain.run_with(setup.intervals, |patch, dt, velocity| {
         let keys: Vec<_> = patch.keys().into_iter().collect();
         let mut payload: Vec<(u8, [u32; 2], Vec<f64>)> = Vec::with_capacity(keys.len());
@@ -729,8 +754,14 @@ pub fn execute_amr(
             })
             .collect();
         let registers = patch.register_entries();
-        let mut stepper = DsAmrTransport2D::new(device, patch.max_level(), &views, &registers)
-            .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
+        let mut stepper = DsAmrTransport2D::new_with_materials(
+            device,
+            patch.max_level(),
+            &views,
+            &registers,
+            &materials,
+        )
+        .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
         stepper
             .advance_with_diffusion(velocity, dt, setup.diffusivity)
             .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
@@ -790,7 +821,20 @@ pub fn execute_amr3d(
         temperature.value(i, j, k)
     };
     let mut domain = AmrDomain3D::adaptive(setup.amr_config, initial)
-        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?;
+        .map_err(|error| format!("adaptive solver rejected the run: {error}"))?
+        .with_thermal_fields(&config.diffusivity, config.capacity.field())?;
+    let materials: Vec<_> = config
+        .grid
+        .iter_cells()
+        .map(|(i, j, k)| {
+            let capacity = config.capacity.at(i as isize, j as isize, k as isize);
+            let alpha = config.diffusivity.value(i as isize, j as isize, k as isize);
+            [
+                capacity,
+                alpha / config.grid.dx() / config.grid.dx() * capacity,
+            ]
+        })
+        .collect();
     let report = domain.run_with(setup.intervals, |patch, dt, velocity| {
         let keys: Vec<_> = patch.keys().into_iter().collect();
         let mut payload: Vec<(u8, [u32; 3], Vec<f64>)> = Vec::with_capacity(keys.len());
@@ -808,8 +852,14 @@ pub fn execute_amr3d(
             })
             .collect();
         let registers = patch.register_entries();
-        let mut stepper = DsAmrTransport3D::new(device, patch.max_level(), &views, &registers)
-            .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
+        let mut stepper = DsAmrTransport3D::new_with_materials(
+            device,
+            patch.max_level(),
+            &views,
+            &registers,
+            &materials,
+        )
+        .map_err(|error| format!("GPU adaptive solver setup failed: {error}"))?;
         stepper
             .advance_with_diffusion(velocity, dt, setup.diffusivity)
             .map_err(|error| format!("GPU adaptive step failed: {error}"))?;
@@ -1778,16 +1828,15 @@ fn finish_coupled_3d_gpu(
     mut report: physis_discir::ConservationReport3D,
     gpu_energy_in: f64,
     gpu_energy_out: f64,
-    material_swap_energy: f64,
+    remap: moving::Remap,
     stats: Gpu3DStats,
     body: &RigidBody3D,
     body_held: bool,
 ) -> Outcome {
     report.energy_in += gpu_energy_in;
     report.energy_out += gpu_energy_out;
-    report.energy_drift = (report.energy_final - report.energy_initial)
-        - (report.energy_in - report.energy_out)
-        - material_swap_energy;
+    report.energy_drift =
+        (report.energy_final - report.energy_initial) - (report.energy_in - report.energy_out);
     let sphere_mean = mean_temperature3d(temperature, region);
     let water_mean = mean_temperature3d(temperature, &region.complement());
     let plume = plume_profile3d(flow, region, body.centre, config.sphere_radius);
@@ -1824,6 +1873,7 @@ fn finish_coupled_3d_gpu(
             body_torque: body.torque,
             body_travel: body.travelled,
             body_held,
+            remap,
             momentum_residual: stats.momentum_residual,
             angular_momentum_residual: stats.angular_momentum_residual,
             mean_pressure_iterations: if stats.steps == 0 {
@@ -1887,13 +1937,7 @@ fn execute_coupled_3d_held(
     let mut projector = DeviceProjection3D::new(device, config.grid.clone(), 1.0e-11, 25_000)?;
     let mut thermal = GpuThermal3D::new(device, config.grid.clone(), config.cfl.max_courant)?;
 
-    let max_acceleration = config
-        .buoyancy
-        .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(temperature.max_abs());
-            deviation[0].hypot(deviation[1]).hypot(deviation[2])
-        })
-        .unwrap_or(0.0);
+    let max_acceleration = moving::buoyancy_limit_3d(config);
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon;
     let mut stats = Gpu3DStats::new();
@@ -1934,11 +1978,15 @@ fn execute_coupled_3d_held(
         flow_step.max_speed = flow.velocity().max_speed();
         flow_step.slip_speed = slip_speed_3d(flow.velocity(), &config.grid, sphere);
 
-        let (next_temperature, energy_in, energy_out) = thermal.step(&temperature, flow_step.dt)?;
-        temperature = next_temperature;
-        gpu_energy_in += energy_in;
-        gpu_energy_out += energy_out;
-
+        let model = flow.thermal_model(capacity.field(), &diffusivity);
+        let substeps = moving::thermal_steps(flow_step.dt, config.cfl.stable_dt(&model))?;
+        for _ in 0..substeps {
+            let (next_temperature, energy_in, energy_out) =
+                thermal.step(&temperature, flow_step.dt / f64::from(substeps))?;
+            temperature = next_temperature;
+            gpu_energy_in += energy_in;
+            gpu_energy_out += energy_out;
+        }
         stats.time = advance_time(stats.time, flow_step.dt, horizon)?;
         stats.steps += 1;
         stats.max_courant = stats.max_courant.max(flow_step.courant);
@@ -1980,7 +2028,7 @@ fn execute_coupled_3d_held(
         report,
         gpu_energy_in,
         gpu_energy_out,
-        0.0,
+        moving::Remap::new(sphere.count(), config.grid.cell_count()),
         stats,
         &body,
         true,
@@ -2026,18 +2074,12 @@ fn execute_coupled_3d_free(
     let mut diffusivity = config.diffusivity.clone();
     let mut ledger = ConservationLedger3D::new();
     ledger.begin_energy(&temperature, &capacity);
-    let mut material_swap_energy = 0.0;
+    let mut remap = moving::Remap::new(region.count(), config.grid.cell_count());
 
     let mut projector = DeviceProjection3D::new(device, config.grid.clone(), 1.0e-11, 25_000)?;
     let mut thermal = GpuThermal3D::new(device, config.grid.clone(), config.cfl.max_courant)?;
 
-    let max_acceleration = config
-        .buoyancy
-        .map(|buoyancy| {
-            let deviation = buoyancy.acceleration(temperature.max_abs());
-            deviation[0].hypot(deviation[1]).hypot(deviation[2])
-        })
-        .unwrap_or(0.0);
+    let max_acceleration = moving::buoyancy_limit_3d(config);
     let cell = config.grid.dx().min(config.grid.dy()).min(config.grid.dz());
     let horizon = config.duration;
     let tolerance = 1e-12 * horizon;
@@ -2051,25 +2093,13 @@ fn execute_coupled_3d_free(
         }
         let remaining = horizon - stats.time;
         let pre_step_model = coupled.flow().thermal_model(capacity.field(), &diffusivity);
-        let mut dt = clamp_coupled_dt3d(
+        let dt = clamp_coupled_dt3d(
             coupled.flow(),
             &pre_step_model,
             &config.cfl,
             max_acceleration,
             remaining,
         )?;
-        let body_speed = coupled
-            .body()
-            .velocity
-            .iter()
-            .fold(0.0_f64, |speed, v| speed.hypot(*v));
-        if body_speed > 0.0 {
-            dt = dt.min(config.cfl.max_courant * cell / body_speed);
-        }
-        if !(dt.is_finite() && dt > 0.0) {
-            return Err("the coupled time step with a moving body became invalid".to_owned());
-        }
-
         let body_before = *coupled.body();
         let region_before = region.clone();
         let fluid_before = coupled.flow().momentum();
@@ -2079,55 +2109,84 @@ fn execute_coupled_3d_free(
         let carried_inertia = body_before.moment_of_inertia()
             + body_before.rotational_added_inertia(config.density, &region_before, &config.grid);
 
-        coupled
-            .stage_body()
-            .map_err(|error| format!("flow step failed: {error}"))?;
-        let prediction = momentum.predict(
-            &config.grid,
-            coupled.flow(),
+        let budget = config.cfl.max_courant * cell;
+        let mut dt = moving::body_dt(
+            body_before.velocity,
+            body_before.gravity,
+            body_before.density,
+            body_before.fluid_density,
+            budget,
             dt,
-            &temperature,
-            &region_before,
-        )?;
-        let mut stage = coupled
-            .stage_for_device_projection_flow(&config.cfl, prediction)
-            .map_err(|error| format!("flow step failed: {error}"))?;
-        let fluid_pred = coupled.flow().momentum();
-        let angular_pred = coupled.flow().angular_momentum();
-        let metrics = projector.project(coupled.flow_mut(), stage.flow.dt, &region_before)?;
-        if metrics.rebuilt {
-            thermal.rebuild(&capacity, &diffusivity, metrics.velocity.clone())?;
-        }
-        let divergence_tolerance = coupled.flow().config().divergence_tolerance;
-        if !metrics.max_divergence.is_finite() || metrics.max_divergence > divergence_tolerance {
-            return Err(format!(
-                "GPU 3D pressure projection left divergence {:e} s^-1 above tolerance {divergence_tolerance:e} s^-1",
-                metrics.max_divergence
-            ));
-        }
-        // Reconstruct the pressure impulse and torque the device projection
-        // delivered to the body faces from its cell-centred potential, with the
-        // same stencil, weights and sign convention as the host `step`.
-        let (body_pressure_impulse, body_pressure_torque) = coupled
-            .flow()
-            .body_pressure_response_from_potential(&metrics.pressure, &region_before, stage.flow.dt)
-            .map_err(|error| format!("body pressure reconstruction failed: {error}"))?;
-        stage.flow.body_pressure_impulse = body_pressure_impulse;
-        stage.flow.body_pressure_torque = body_pressure_torque;
-        let fluid_after = coupled.flow().momentum();
-        let angular_after = coupled.flow().angular_momentum();
-        stage.flow.impulse.pressure = sub3(fluid_after, fluid_pred);
-        stage.flow.angular_impulse.pressure = sub3(angular_after, angular_pred);
-        stage.flow.angular_impulse.enforcement = [0.0; 3];
-        stage.flow.pressure_iterations = metrics.iterations;
-        stage.flow.pressure_residual = metrics.residual;
-        stage.flow.max_divergence = metrics.max_divergence;
-        stage.flow.max_speed = coupled.flow().velocity().max_speed();
-        stage.flow.slip_speed =
-            slip_speed_3d(coupled.flow().velocity(), &config.grid, &region_before);
-        let step = coupled
-            .finish_device_projection(stage, body_pressure_impulse, body_pressure_torque)
-            .map_err(|error| format!("body step failed: {error}"))?;
+        );
+        let before = coupled.clone();
+        let (step, fluid_after, angular_after, body_pressure_impulse, body_pressure_torque) = loop {
+            coupled
+                .stage_body()
+                .map_err(|error| format!("flow step failed: {error}"))?;
+            let prediction = momentum.predict(
+                &config.grid,
+                coupled.flow(),
+                dt,
+                &temperature,
+                &region_before,
+            )?;
+            let mut stage = coupled
+                .stage_for_device_projection_flow(&config.cfl, prediction)
+                .map_err(|error| format!("flow step failed: {error}"))?;
+            let fluid_pred = coupled.flow().momentum();
+            let angular_pred = coupled.flow().angular_momentum();
+            let metrics = projector.project(coupled.flow_mut(), stage.flow.dt, &region_before)?;
+            if metrics.rebuilt {
+                thermal.rebuild(&capacity, &diffusivity, metrics.velocity.clone())?;
+            }
+            let divergence_tolerance = coupled.flow().config().divergence_tolerance;
+            if !metrics.max_divergence.is_finite() || metrics.max_divergence > divergence_tolerance
+            {
+                return Err(format!(
+                    "GPU 3D pressure projection left divergence {:e} s^-1 above tolerance {divergence_tolerance:e} s^-1",
+                    metrics.max_divergence
+                ));
+            }
+            // Reconstruct the pressure impulse and torque the device projection
+            // delivered to the body faces from its cell-centred potential, with the
+            // same stencil, weights and sign convention as the host `step`.
+            let (body_pressure_impulse, body_pressure_torque) = coupled
+                .flow()
+                .body_pressure_response_from_potential(
+                    &metrics.pressure,
+                    &region_before,
+                    stage.flow.dt,
+                )
+                .map_err(|error| format!("body pressure reconstruction failed: {error}"))?;
+            stage.flow.body_pressure_impulse = body_pressure_impulse;
+            stage.flow.body_pressure_torque = body_pressure_torque;
+            let fluid_after = coupled.flow().momentum();
+            let angular_after = coupled.flow().angular_momentum();
+            stage.flow.impulse.pressure = sub3(fluid_after, fluid_pred);
+            stage.flow.angular_impulse.pressure = sub3(angular_after, angular_pred);
+            stage.flow.angular_impulse.enforcement = [0.0; 3];
+            stage.flow.pressure_iterations = metrics.iterations;
+            stage.flow.pressure_residual = metrics.residual;
+            stage.flow.max_divergence = metrics.max_divergence;
+            stage.flow.max_speed = coupled.flow().velocity().max_speed();
+            stage.flow.courant = coupled.flow().projected_courant(stage.flow.dt, &config.cfl);
+            stage.flow.slip_speed =
+                slip_speed_3d(coupled.flow().velocity(), &config.grid, &region_before);
+            let step = coupled
+                .finish_device_projection(stage, body_pressure_impulse, body_pressure_torque)
+                .map_err(|error| format!("body step failed: {error}"))?;
+            if step.body.displacement <= budget && step.flow.courant <= config.cfl.max_courant {
+                break (
+                    step,
+                    fluid_after,
+                    angular_after,
+                    body_pressure_impulse,
+                    body_pressure_torque,
+                );
+            }
+            dt = step.flow.dt * 0.5;
+            coupled.clone_from(&before);
+        };
         let body_after = *coupled.body();
         let pressure_delivered = scale3_3d(body_pressure_impulse, -1.0);
         let pressure_torque_delivered = scale3_3d(body_pressure_torque, -1.0);
@@ -2155,6 +2214,7 @@ fn execute_coupled_3d_free(
         let scale = magnitude3_3d(total_before)
             .max(magnitude3_3d(total_after))
             .max(magnitude3_3d(expected))
+            .max(magnitude3_3d(step.body.wall_impulse))
             .max(f64::MIN_POSITIVE);
         stats.momentum_residual = stats.momentum_residual.max(magnitude3_3d(residual) / scale);
 
@@ -2194,24 +2254,45 @@ fn execute_coupled_3d_free(
                 .max(magnitude3_3d(delta) / angular_scale);
         }
 
-        let (next_temperature, energy_in, energy_out) = thermal.step(&temperature, step.flow.dt)?;
-        temperature = next_temperature;
-        gpu_energy_in += energy_in;
-        gpu_energy_out += energy_out;
-
-        let next_region = coupled.region().clone();
-        if next_region != region {
-            let solid_mean = mean_temperature3d(&temperature, &region);
-            let energy_before = capacity.energy(&temperature);
-            for (i, j, k) in next_region.cells() {
-                temperature.set_value(i, j, k, solid_mean);
-            }
-            let (next_capacity, next_diffusivity) = phase_fields_3d(config, &next_region);
-            let energy_after = next_capacity.energy(&temperature);
-            material_swap_energy += energy_after - energy_before;
-            capacity = next_capacity;
-            diffusivity = next_diffusivity;
-            region = next_region;
+        let model = moving::thermal_model_3d(
+            coupled.flow(),
+            &region,
+            &temperature,
+            &capacity,
+            &diffusivity,
+        )?;
+        let (nx, ny, nz) = (config.grid.nx(), config.grid.ny(), config.grid.nz());
+        // Device projection is complete. Heat transport uses the relative
+        // face velocity, since swept volume is transferred by the remap.
+        thermal
+            .solver
+            .as_mut()
+            .ok_or("missing thermal solver")?
+            .update_velocity(
+                &flatten_x3d(&model.velocity, nx, ny, nz),
+                &flatten_y3d(&model.velocity, nx, ny, nz),
+                &flatten_z3d(&model.velocity, nx, ny, nz),
+            )
+            .map_err(|e| format!("GPU thermal projection upload failed: {e}"))?;
+        let substeps = moving::thermal_steps(step.flow.dt, config.cfl.stable_dt(&model))?;
+        for _ in 0..substeps {
+            let (next_temperature, energy_in, energy_out) =
+                thermal.step(&temperature, step.flow.dt / f64::from(substeps))?;
+            temperature = next_temperature;
+            gpu_energy_in += energy_in;
+            gpu_energy_out += energy_out;
+        }
+        let next_region = coupled.region();
+        if *next_region != region {
+            remap.move_3d(
+                config,
+                &region,
+                next_region,
+                &mut temperature,
+                &mut capacity,
+                &mut diffusivity,
+            )?;
+            region.clone_from(next_region);
         }
 
         stats.time = advance_time(stats.time, step.flow.dt, horizon)?;
@@ -2247,7 +2328,7 @@ fn execute_coupled_3d_free(
         report,
         gpu_energy_in,
         gpu_energy_out,
-        material_swap_energy,
+        remap,
         stats,
         &body,
         false,
@@ -2317,7 +2398,7 @@ pub fn execute_reaction(
     let product_species: Vec<(usize, f64)> = reaction
         .net()
         .iter()
-        .filter(|(species, _)| *species != config.substrate)
+        .filter(|(species, _)| *species != config.substrate && !config.buffered.contains(species))
         .map(|(species, delta)| (*species, *delta as f64))
         .collect();
     let product_deltas: Vec<f64> = product_species.iter().map(|(_, delta)| *delta).collect();
@@ -2464,9 +2545,15 @@ pub fn execute_reaction(
     };
 
     let species_names = config.network.species().to_vec();
-    let supply_element = crate::simulate::supplied_element_content(
-        &config.formulas[config.substrate],
-        supplied_total,
+    let supply_element = physis_reaction::element_totals(
+        &config.formulas,
+        &crate::simulate::species_supply(
+            &config.network,
+            config.substrate,
+            supplied_total,
+            &config.buffered,
+            std::iter::once(consumed / (-config.substrate_delta) as f64),
+        ),
     );
     let mut before = physis_reaction::element_totals(&config.formulas, &initial_totals);
     for (element, amount) in &supply_element {
@@ -2570,8 +2657,8 @@ pub fn execute_coupled(
             config,
             step_cap,
             sink,
-            |flow, capacity, diffusivity, region| {
-                CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
+            |flow, capacity, diffusivity| {
+                CoupledGpu::new(device, config, flow, capacity, diffusivity)
             },
             stepper,
         )
@@ -2580,8 +2667,8 @@ pub fn execute_coupled(
             config,
             step_cap,
             sink,
-            |flow, capacity, diffusivity, region| {
-                CoupledGpu::new(device, config, flow, capacity, diffusivity, region)
+            |flow, capacity, diffusivity| {
+                CoupledGpu::new(device, config, flow, capacity, diffusivity)
             },
             HostFlow,
         )
@@ -2958,6 +3045,7 @@ struct CoupledGpu<'a> {
     device: &'a Device,
     grid: GpuGrid,
     solver: DsTransportSolver<'a>,
+    remapped: bool,
     temperature: Scalar2D,
     max_courant: f64,
     energy_initial: f64,
@@ -2975,16 +3063,14 @@ impl<'a> CoupledGpu<'a> {
         flow: &IncompressibleFlow,
         capacity: &HeatCapacity,
         diffusivity: &Scalar2D,
-        region: &Region,
     ) -> Result<Self, String> {
         let lane = |error: physis_gpu::GpuError| format!("GPU coupled solver failed: {error}");
         let grid = GpuGrid::new(config.grid.nx() as u32, config.grid.ny() as u32)
             .map_err(|error| format!("GPU grid rejected: {error}"))?;
         let model = coupled_model(
-            flow,
+            flow.velocity(),
             capacity,
             diffusivity,
-            region,
             grid,
             config.cfl.max_courant,
         );
@@ -3002,6 +3088,7 @@ impl<'a> CoupledGpu<'a> {
             device,
             grid,
             solver,
+            remapped: false,
             energy_initial: capacity.energy(&temperature),
             temperature,
             max_courant: config.cfl.max_courant,
@@ -3011,30 +3098,6 @@ impl<'a> CoupledGpu<'a> {
             boundary_in: 0.0,
             boundary_out: 0.0,
         })
-    }
-
-    /// Rebuilds the solver for the new material fields and body mask, keeping
-    /// the boundary account already accumulated before the change.
-    fn rebuild(
-        &mut self,
-        flow: &IncompressibleFlow,
-        capacity: &HeatCapacity,
-        diffusivity: &Scalar2D,
-        region: &Region,
-    ) -> Result<(), String> {
-        let lane = |error: physis_gpu::GpuError| format!("GPU coupled solver failed: {error}");
-        let (boundary_in, boundary_out) = self.solver.boundary_totals();
-        self.boundary_in += boundary_in;
-        self.boundary_out += boundary_out;
-        let max_courant = self.max_courant;
-        let model = coupled_model(flow, capacity, diffusivity, region, self.grid, max_courant);
-        let mut solver = DsTransportSolver::new_coupled(self.device, self.grid, model)
-            .map_err(|error| format!("GPU coupled solver setup failed: {error}"))?;
-        solver
-            .upload_state(&haloed_field(&self.temperature, self.grid))
-            .map_err(lane)?;
-        self.solver = solver;
-        Ok(())
     }
 }
 
@@ -3048,34 +3111,45 @@ impl CoupledThermal for CoupledGpu<'_> {
     }
 
     fn temperature_mut(&mut self) -> &mut Scalar2D {
+        // The host remaps temperature and material fields together. Upload
+        // them with the next step’s projected velocity, once it is available.
+        self.remapped = true;
         &mut self.temperature
     }
 
     fn advance(
         &mut self,
-        flow: &IncompressibleFlow,
+        model: &AdvectionDiffusion,
         capacity: &HeatCapacity,
-        _diffusivity: &Scalar2D,
         dt: f64,
     ) -> Result<(), String> {
         let lane = |error: physis_gpu::GpuError| format!("GPU coupled solver failed: {error}");
         let nx = self.grid.width() as usize;
         let ny = self.grid.height() as usize;
-        let mut velocity_x = Vec::with_capacity((nx + 1) * ny);
-        for j in 0..ny {
-            for i in 0..=nx {
-                velocity_x.push(flow.velocity().x_at(i as isize, j as isize));
-            }
+        if self.remapped {
+            let (boundary_in, boundary_out) = self.solver.boundary_totals();
+            self.boundary_in += boundary_in;
+            self.boundary_out += boundary_out;
+            let updated = coupled_model(
+                &model.velocity,
+                capacity,
+                &model.diffusivity,
+                self.grid,
+                self.max_courant,
+            );
+            self.solver.update_coupled(updated).map_err(lane)?;
+            self.solver
+                .upload_state(&haloed_field(&self.temperature, self.grid))
+                .map_err(lane)?;
+            self.remapped = false;
+        } else {
+            self.solver
+                .update_velocity(
+                    &flatten_x(&model.velocity, nx, ny),
+                    &flatten_y(&model.velocity, nx, ny),
+                )
+                .map_err(lane)?;
         }
-        let mut velocity_y = Vec::with_capacity(nx * (ny + 1));
-        for j in 0..=ny {
-            for i in 0..nx {
-                velocity_y.push(flow.velocity().y_at(i as isize, j as isize));
-            }
-        }
-        self.solver
-            .update_velocity(&velocity_x, &velocity_y)
-            .map_err(lane)?;
         self.solver.step(dt).map_err(lane)?;
         let haloed = self.solver.read_f64().map_err(lane)?;
         for y in 0..ny {
@@ -3090,16 +3164,6 @@ impl CoupledThermal for CoupledGpu<'_> {
                 .push(capacity.energy(&self.temperature));
         }
         Ok(())
-    }
-
-    fn sync(
-        &mut self,
-        flow: &IncompressibleFlow,
-        capacity: &HeatCapacity,
-        diffusivity: &Scalar2D,
-        region: &Region,
-    ) -> Result<(), String> {
-        self.rebuild(flow, capacity, diffusivity, region)
     }
 
     fn conservation(&mut self, capacity: &HeatCapacity) -> Result<ConservationReport, String> {
@@ -3125,51 +3189,26 @@ impl CoupledThermal for CoupledGpu<'_> {
     }
 }
 
-/// Builds the GPU coupled model from the CPU flow, materials and body mask.
+/// Builds the GPU coupled model from the CPU flow and materials.
+/// The split already supplies projected relative velocities for each step.
 fn coupled_model(
-    flow: &IncompressibleFlow,
+    velocity: &FaceVector2D,
     capacity: &HeatCapacity,
     diffusivity: &Scalar2D,
-    region: &Region,
     grid: GpuGrid,
     max_courant: f64,
 ) -> CoupledModel {
     let nx = grid.width() as usize;
     let ny = grid.height() as usize;
-    let stride = grid.stride() as usize;
-    let mut velocity_x = Vec::with_capacity((nx + 1) * ny);
-    for j in 0..ny {
-        for i in 0..=nx {
-            velocity_x.push(flow.velocity().x_at(i as isize, j as isize));
-        }
-    }
-    let mut velocity_y = Vec::with_capacity(nx * (ny + 1));
-    for j in 0..=ny {
-        for i in 0..nx {
-            velocity_y.push(flow.velocity().y_at(i as isize, j as isize));
-        }
-    }
-    let mut haloed_capacity = vec![0.0; grid.len()];
-    let mut haloed_diffusivity = vec![0.0; grid.len()];
-    let mut body = vec![false; nx * ny];
-    for j in 0..ny {
-        for i in 0..nx {
-            let index = (j + 1) * stride + (i + 1);
-            haloed_capacity[index] = capacity.at(i as isize, j as isize);
-            haloed_diffusivity[index] = diffusivity.value(i as isize, j as isize);
-            body[j * nx + i] = region.contains(i, j);
-        }
-    }
     CoupledModel::new(
-        flow.grid().dx(),
-        flow.grid().dy(),
-        velocity_x,
-        velocity_y,
-        haloed_capacity,
-        haloed_diffusivity,
+        diffusivity.grid().dx(),
+        diffusivity.grid().dy(),
+        flatten_x(velocity, nx, ny),
+        flatten_y(velocity, nx, ny),
+        haloed_field(capacity.field(), grid),
+        haloed_field(diffusivity, grid),
         max_courant,
     )
-    .with_body(body)
 }
 
 /// Copies the interior of a cell field into the GPU's haloed layout.
@@ -3220,6 +3259,7 @@ mod tests {
             wall_value: 1.0,
             permeability: f64::INFINITY,
             network,
+            buffered: Vec::new(),
             reaction_index: 0,
             substrate: 0,
             substrate_delta: -1,

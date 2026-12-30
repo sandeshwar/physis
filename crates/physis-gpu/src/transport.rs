@@ -252,8 +252,36 @@ struct UniformState {
     coarse_groups: [wgpu::BindGroup; 2],
 }
 
+/// Retain the material planes independently of the pipeline and bindings.
+/// Rerasterising a body updates their contents in place.
+pub(crate) struct MaterialBuffers {
+    pub capacity: wgpu::Buffer,
+    pub conductivity: wgpu::Buffer,
+    pub inverse: wgpu::Buffer,
+}
+
+impl MaterialBuffers {
+    pub fn write(&self, device: &Device, capacity: &[f64], diffusivity: &[f64]) {
+        let write = |buffer: &wgpu::Buffer, values: &[f64]| {
+            device.queue().write_buffer(buffer, 0, &interleave(values));
+        };
+        write(&self.capacity, capacity);
+        let mut scratch: Vec<_> = capacity
+            .iter()
+            .zip(diffusivity)
+            .map(|(c, d)| c * d)
+            .collect();
+        write(&self.conductivity, &scratch);
+        for (out, &c) in scratch.iter_mut().zip(capacity) {
+            *out = if c > 0.0 { 1.0 / c } else { 0.0 };
+        }
+        write(&self.inverse, &scratch);
+    }
+}
+
 /// Coupled (staggered-velocity, Heun) state.
 struct CoupledState {
+    materials: MaterialBuffers,
     stage1: wgpu::ComputePipeline,
     stage2: wgpu::ComputePipeline,
     balance: wgpu::ComputePipeline,
@@ -720,19 +748,7 @@ impl<'a> DsTransportSolver<'a> {
         })
     }
 
-    /// Compiles the coupled thermal kernels for a staggered velocity field.
-    ///
-    /// This is the library half of the coupled thermal–flow step: the caller
-    /// supplies the cell-centred temperature with [`Self::upload_state`] and
-    /// advances it with [`Self::step`], which reproduces `physis-discir`'s
-    /// `flow.thermal_model` (`AdvectionScheme::LimitedSecondOrderUpwind`,
-    /// `TimeScheme::Heun`, harmonic conductivity and Neumann walls). Body faces
-    /// carry the body's own conductivity and no advective flux.
-    pub fn new_coupled(
-        device: &'a Device,
-        grid: Grid,
-        model: CoupledModel,
-    ) -> Result<Self, GpuError> {
+    fn prepare_coupled(grid: Grid, model: &mut CoupledModel) -> Result<f64, GpuError> {
         let len = grid.len();
         let stride = grid.stride() as usize;
         let nx = grid.width() as usize;
@@ -793,23 +809,71 @@ impl<'a> DsTransportSolver<'a> {
                 "velocity must be finite".to_owned(),
             ));
         }
-        check_grid(device, grid, 8, 12)?;
 
-        let mut velocity_x = model.velocity_x.clone();
-        let mut velocity_y = model.velocity_y.clone();
+        let velocity_x = &mut model.velocity_x;
+        let velocity_y = &mut model.velocity_y;
         if let Some(body) = &model.body {
-            penalize_body_faces(nx, ny, body, &mut velocity_x, &mut velocity_y);
+            penalize_body_faces(nx, ny, body, velocity_x, velocity_y);
         }
 
         let max_rate = coupled_max_rate(
-            &velocity_x,
-            &velocity_y,
+            velocity_x,
+            velocity_y,
             &model.diffusivity,
             grid,
             model.dx,
             model.dy,
         )?;
 
+        Ok(max_rate)
+    }
+
+    /// Refreshes material coefficients, mask, and velocity while keeping
+    /// the temperature, accumulated boundary totals, and compiled kernels.
+    pub fn update_coupled(&mut self, mut model: CoupledModel) -> Result<(), GpuError> {
+        if !self.is_coupled() || self.dx != model.dx || self.dy != model.dy {
+            return Err(GpuError::InvalidConfig(
+                "expected a coupled model with unchanged spacing".to_owned(),
+            ));
+        }
+        let max_rate = Self::prepare_coupled(self.grid, &mut model)?;
+        self.flush()?;
+        let Mode::Coupled(state) = &mut self.mode else {
+            unreachable!()
+        };
+        state
+            .materials
+            .write(self.device, &model.capacity, &model.diffusivity);
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_x, 0, &interleave(&model.velocity_x));
+        self.device
+            .queue()
+            .write_buffer(&state.velocity_y, 0, &interleave(&model.velocity_y));
+        state.body = model.body;
+        state.diffusivity = model.diffusivity;
+        self.max_rate = max_rate;
+        self.max_courant = model.max_courant;
+        Ok(())
+    }
+
+    /// Compiles the coupled thermal kernels for a staggered velocity field.
+    ///
+    /// This is the library half of the coupled thermal–flow step: the caller
+    /// supplies the cell-centred temperature with [`Self::upload_state`] and
+    /// advances it with [`Self::step`], which reproduces `physis-discir`'s
+    /// `flow.thermal_model` (`AdvectionScheme::LimitedSecondOrderUpwind`,
+    /// `TimeScheme::Heun`, harmonic conductivity and Neumann walls). Body faces
+    /// carry the body's own conductivity and no advective flux.
+    pub fn new_coupled(
+        device: &'a Device,
+        grid: Grid,
+        mut model: CoupledModel,
+    ) -> Result<Self, GpuError> {
+        let max_rate = Self::prepare_coupled(grid, &mut model)?;
+        check_grid(device, grid, 8, 12)?;
+        let velocity_x = model.velocity_x;
+        let velocity_y = model.velocity_y;
         let wgpu_device = device.wgpu_device();
         let balance_module =
             shader_module(wgpu_device, "physis coupled balance kernel", BALANCE_WGSL);
@@ -890,20 +954,12 @@ impl<'a> DsTransportSolver<'a> {
         let write_pairs = |buffer: &wgpu::Buffer, values: &[f64]| {
             device.queue().write_buffer(buffer, 0, &interleave(values));
         };
-        write_pairs(&capacity_buffer, &model.capacity);
-        let conductivity_field: Vec<f64> = model
-            .capacity
-            .iter()
-            .zip(&model.diffusivity)
-            .map(|(capacity, diffusivity)| capacity * diffusivity)
-            .collect();
-        write_pairs(&conductivity_buffer, &conductivity_field);
-        let inv_capacity_field: Vec<f64> = model
-            .capacity
-            .iter()
-            .map(|capacity| if *capacity > 0.0 { 1.0 / capacity } else { 0.0 })
-            .collect();
-        write_pairs(&inv_capacity_buffer, &inv_capacity_field);
+        let materials = MaterialBuffers {
+            capacity: capacity_buffer,
+            conductivity: conductivity_buffer,
+            inverse: inv_capacity_buffer,
+        };
+        materials.write(device, &model.capacity, &model.diffusivity);
         write_pairs(&velocity_x_buffer, &velocity_x);
         write_pairs(&velocity_y_buffer, &velocity_y);
 
@@ -956,9 +1012,9 @@ impl<'a> DsTransportSolver<'a> {
                     bind(0, &params),
                     bind(1, base),
                     bind(2, base),
-                    bind(3, &capacity_buffer),
-                    bind(4, &conductivity_buffer),
-                    bind(5, &inv_capacity_buffer),
+                    bind(3, &materials.capacity),
+                    bind(4, &materials.conductivity),
+                    bind(5, &materials.inverse),
                     bind(6, &velocity_x_buffer),
                     bind(7, &velocity_y_buffer),
                     bind(8, &flux_first_x),
@@ -980,9 +1036,9 @@ impl<'a> DsTransportSolver<'a> {
                     bind(0, &params),
                     bind(1, base),
                     bind(2, predicted),
-                    bind(3, &capacity_buffer),
-                    bind(4, &conductivity_buffer),
-                    bind(5, &inv_capacity_buffer),
+                    bind(3, &materials.capacity),
+                    bind(4, &materials.conductivity),
+                    bind(5, &materials.inverse),
                     bind(6, &velocity_x_buffer),
                     bind(7, &velocity_y_buffer),
                     bind(8, &flux_first_x),
@@ -1037,6 +1093,7 @@ impl<'a> DsTransportSolver<'a> {
             max_courant: model.max_courant,
             max_rate,
             mode: Mode::Coupled(Box::new(CoupledState {
+                materials,
                 stage1,
                 stage2,
                 balance: balance_pipeline,
@@ -1224,10 +1281,10 @@ impl<'a> DsTransportSolver<'a> {
                 "update_velocity needs a coupled solver".to_owned(),
             ));
         };
-        let mut penalized_x = velocity_x.to_vec();
-        let mut penalized_y = velocity_y.to_vec();
+        let mut penalized_x = std::borrow::Cow::Borrowed(velocity_x);
+        let mut penalized_y = std::borrow::Cow::Borrowed(velocity_y);
         if let Some(body) = &state.body {
-            penalize_body_faces(nx, ny, body, &mut penalized_x, &mut penalized_y);
+            penalize_body_faces(nx, ny, body, penalized_x.to_mut(), penalized_y.to_mut());
         }
         let max_rate = coupled_max_rate(
             &penalized_x,

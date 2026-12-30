@@ -40,6 +40,12 @@ pub enum RegimeError3D {
         /// Lattice of the rejected state.
         found: (usize, usize, usize),
     },
+    /// The transform cannot represent the requested lattice or band.
+    InvalidBasis(crate::BasisError),
+    /// The supplied basis uses a different lattice or retained band.
+    BasisMismatch,
+    /// Training was requested without any input pairs.
+    EmptyTrainingSet,
     /// A value was NaN or infinite.
     NonFinite,
     /// A value fell outside the training amplitude band.
@@ -75,6 +81,12 @@ impl std::fmt::Display for RegimeError3D {
                 "state is {}x{}x{} but the 3D surrogate was trained on {}x{}x{}",
                 found.0, found.1, found.2, expected.0, expected.1, expected.2
             ),
+            RegimeError3D::InvalidBasis(error) => error.fmt(f),
+            RegimeError3D::BasisMismatch => write!(
+                f,
+                "the spectral basis must match the trained lattice and retained band"
+            ),
+            RegimeError3D::EmptyTrainingSet => write!(f, "training needs at least one sample"),
             RegimeError3D::NonFinite => write!(f, "state contains a non-finite value"),
             RegimeError3D::OutOfAmplitude { min, max, band } => write!(
                 f,
@@ -96,8 +108,7 @@ impl std::fmt::Display for RegimeError3D {
                 velocity[0],
                 velocity[1],
                 velocity[2],
-                (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2])
-                    .sqrt(),
+                velocity[0].hypot(velocity[1]).hypot(velocity[2]),
                 limit
             ),
         }
@@ -179,9 +190,7 @@ impl Regime3D {
     /// Returns [`RegimeError3D::OutOfVelocity`] when the speed is non-finite
     /// or exceeds [`Regime3D::max_speed`].
     pub fn check_velocity(&self, velocity: [f64; 3]) -> Result<(), RegimeError3D> {
-        let speed =
-            (velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2])
-                .sqrt();
+        let speed = velocity[0].hypot(velocity[1]).hypot(velocity[2]);
         if !speed.is_finite() || speed > self.max_speed {
             return Err(RegimeError3D::OutOfVelocity {
                 velocity,
@@ -208,12 +217,21 @@ impl Regime3D {
     }
 
     /// Checks a state against the regime.
+    /// Checks the field and the supplied spectral basis against the regime.
     ///
     /// # Errors
     ///
     /// Returns [`RegimeError3D`] naming the first violated condition: lattice
-    /// size, finiteness, amplitude band, or smoothness (energy above band).
+    /// size, finiteness, amplitude band, basis compatibility or smoothness.
     pub fn check(&self, field: &Field3D, basis: &impl Truncation3D) -> Result<(), RegimeError3D> {
+        self.check_field(field)?;
+        if !self.matches(basis) {
+            return Err(RegimeError3D::BasisMismatch);
+        }
+        self.check_tail(basis.tail_fraction_of(field))
+    }
+
+    pub(crate) fn check_field(&self, field: &Field3D) -> Result<(), RegimeError3D> {
         if (field.nx(), field.ny(), field.nz()) != (self.nx, self.ny, self.nz) {
             return Err(RegimeError3D::OutOfSize {
                 expected: (self.nx, self.ny, self.nz),
@@ -231,7 +249,13 @@ impl Regime3D {
                 band: self.amplitude,
             });
         }
-        let tail = basis.tail_fraction_of(field);
+        Ok(())
+    }
+
+    pub(crate) fn check_tail(&self, tail: f64) -> Result<(), RegimeError3D> {
+        if !tail.is_finite() {
+            return Err(RegimeError3D::NonFinite);
+        }
         if tail > self.max_tail_fraction {
             return Err(RegimeError3D::TooRough {
                 tail_fraction: tail,

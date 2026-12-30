@@ -435,11 +435,11 @@ fn constant_bindings(
         for binding in entries {
             let mut others = values.clone();
             others.remove(&binding.name);
-            if let Some(value) = evaluate_constant(&binding.value, &others) {
-                if values.get(&binding.name) != Some(&value) {
-                    values.insert(binding.name.clone(), value);
-                    progressed = true;
-                }
+            if let Some(value) = evaluate_constant(&binding.value, &others)
+                && values.get(&binding.name) != Some(&value)
+            {
+                values.insert(binding.name.clone(), value);
+                progressed = true;
             }
         }
         if !progressed {

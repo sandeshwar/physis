@@ -198,10 +198,11 @@ token.
 - The locked crate sources in the cargo registry, or network access to fetch
   them on the first run.
 
-### A GPU (Metal on macOS)
+### A compatible GPU adapter
 
-The thermal GPU path needs a Metal-capable adapter. On this machine it is the
-Apple M4 Max, so all GPU tests and the documented `--backend gpu` command run.
+The thermal path uses wgpu. The reference run used Metal on an Apple M4
+Max. The clean-build script probes the selected adapter and checks the
+backend in both GPU reports against it. Vulkan can also run these checks.
 Without an adapter:
 
 - The GPU tests in `physis-gpu` and the CLI GPU acceptance test print

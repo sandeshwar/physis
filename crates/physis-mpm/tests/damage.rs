@@ -179,7 +179,8 @@ fn multiaxial_band_calibration_and_tension_gate() {
     let material = NeoHookean::from_youngs(YOUNGS, POISSON, DENSITY).unwrap();
     let params = fracture_params();
     let expected = band_density();
-    let paths: Vec<(&str, Box<dyn Fn(f64) -> Mat3>)> = vec![
+    type LoadingPath = Box<dyn Fn(f64) -> Mat3>;
+    let paths: Vec<(&str, LoadingPath)> = vec![
         (
             "equibiaxial tension",
             Box::new(|t| Mat3::diag([1.0 + 0.4 * t, 1.0 + 0.4 * t, 1.0])),

@@ -57,6 +57,9 @@
 
 pub mod front;
 
+pub mod thermal;
+use thermal::Transport;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
@@ -804,42 +807,49 @@ impl Patch {
             "advection velocity must be finite, got {:?}",
             flow.velocity
         );
+        self.advance_transport(flow, dt, Transport::Uniform(diffusivity));
+    }
+
+    /// Subcycle a scalar or a temperature field with local heat capacities.
+    /// Returns the net advected heat received through exterior faces in
+    /// thermal mode. The generic scalar patch has impermeable walls.
+    pub fn advance_transport(&mut self, flow: &Flow, dt: f64, transport: Transport<'_, 2>) -> f64 {
         if dt <= 0.0 {
-            return;
+            return 0.0;
+        }
+        if let Transport::Thermal(fields) = transport {
+            assert_eq!(fields.dimensions(), self.base_extent().map(|d| d as usize));
         }
         let max_level = self.used_max_level();
-        // A level-l step lasts dt * h. Diffusion scales as 1/h², and
-        // centre spacing across a coarse-fine face is at least h/2.
-        // Bound the sum of outgoing weights even at the finest level.
-        let cycles = if diffusivity > 0.0 {
-            let speed = flow.velocity.iter().map(|v| v.abs()).sum::<f64>();
-            let rate =
-                speed + 4.0 * flow.velocity.len() as f64 * diffusivity / cell_size(max_level);
-            (dt * rate).ceil().max(1.0) as usize
-        } else {
-            1
-        };
+        let cycles = transport.cycles(flow.velocity, dt, max_level);
+        let mut deltas = Vec::new();
+        let mut boundary_heat = 0.0;
         for _ in 0..cycles {
-            self.advance_cycle(flow, dt / cycles as f64, diffusivity, max_level);
+            boundary_heat += self.step_level(
+                0,
+                max_level,
+                flow,
+                dt / cycles as f64,
+                transport,
+                &mut deltas,
+            );
+            let pending = self.pending_mass();
+            self.stats.peak_pending = self.stats.peak_pending.max(pending);
         }
+        boundary_heat
     }
 
-    fn advance_cycle(&mut self, flow: &Flow, dt: f64, diffusivity: f64, max_level: u8) {
-        let substeps = 1u32 << max_level;
-        for sub in 0..substeps {
-            for level in 0..=max_level {
-                if sub % (1u32 << (max_level - level)) != 0 {
-                    continue;
-                }
-                let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, flow, step_dt, diffusivity);
-            }
-        }
-        let pending = self.pending_mass();
-        self.stats.peak_pending = self.stats.peak_pending.max(pending);
-    }
-
-    fn step_level(&mut self, level: u8, flow: &Flow, dt: f64, diffusivity: f64) {
+    fn step_level(
+        &mut self,
+        level: u8,
+        max_level: u8,
+        flow: &Flow,
+        dt: f64,
+        transport: Transport<'_, 2>,
+        deltas: &mut Vec<f64>,
+    ) -> f64 {
+        let mut boundary_heat = 0.0;
+        let diffusivity = transport.max_diffusivity();
         let entries: Vec<(CellId, f64)> = self
             .registers
             .iter()
@@ -851,6 +861,16 @@ impl Patch {
             self.registers.remove(&id);
             self.add_cell(id, mass / area);
         }
+        // Keep this level at the start of its time window while its children
+        // compute both interface transfers. Updating only the same-level
+        // faces first would give the children a partially advanced donor.
+        if level < max_level {
+            for _ in 0..2 {
+                boundary_heat +=
+                    self.step_level(level + 1, max_level, flow, dt * 0.5, transport, deltas);
+            }
+        }
+
         let view = self.snapshot();
         let keys: Vec<Key> = self
             .bricks
@@ -860,11 +880,10 @@ impl Patch {
             .collect();
         let h = cell_size(level);
         let side = BRICK_SIDE as i64;
-        let max_level = self.max_level;
         let mut register: Vec<(CellId, f64)> = Vec::new();
+        deltas.resize(BRICK_SIDE * BRICK_SIDE, 0.0);
         for key in keys {
             let tile = key.tile();
-            let mut deltas = vec![0.0f64; BRICK_SIDE * BRICK_SIDE];
             for j in 0..BRICK_SIDE {
                 for i in 0..BRICK_SIDE {
                     let gx = i64::from(tile[0]) * side + i as i64;
@@ -874,6 +893,7 @@ impl Patch {
                         continue;
                     };
                     let (x0, y0) = Self::corner(level, gx, gy);
+                    let local = transport.at(level, [gx, gy]);
                     let mut delta = 0.0f64;
                     for (axis, sign) in [(0u8, 1i8), (0, -1), (1, 1), (1, -1)] {
                         let velocity = if axis == 0 {
@@ -901,6 +921,14 @@ impl Patch {
                                 (probe, fy + f64::from(sign) * eps)
                             };
                             let Some(neighbour) = Self::lookup(&view, max_level, px, py) else {
+                                // A Neumann temperature ghost copies the adjacent
+                                // material and state. Only advection crosses it.
+                                if let Transport::Thermal(fields) = transport {
+                                    let amount =
+                                        f64::from(sign) * velocity * value * (seg_hi - offset) * dt;
+                                    delta -= amount / area;
+                                    boundary_heat -= amount * local.capacity * fields.volume(0);
+                                }
                                 break;
                             };
                             if neighbour.level > level {
@@ -919,15 +947,21 @@ impl Patch {
                             let Some(&other) = view.get(&neighbour) else {
                                 break;
                             };
-                            let self_upwind = (velocity > 0.0) == (sign > 0);
-                            let upwind = if self_upwind { value } else { other };
-                            let distance = 0.5 * (h + cell_size(neighbour.level));
-                            let flux = f64::from(sign) * velocity * upwind
-                                + diffusivity * (value - other) / distance;
+                            let adjacent =
+                                transport.at(neighbour.level, [neighbour.gx, neighbour.gy]);
+                            let flux = local.flux(
+                                adjacent,
+                                h,
+                                cell_size(neighbour.level),
+                                f64::from(sign) * velocity,
+                                value,
+                                other,
+                            );
                             let transfer = flux * (end - offset) * dt;
-                            delta -= transfer / area;
+                            delta -= transfer / (area * local.capacity);
                             if neighbour.level < level {
-                                register.push((neighbour, transfer));
+                                // Registers store the receiving temperature integral.
+                                register.push((neighbour, transfer / adjacent.capacity));
                             }
                             offset = end;
                         }
@@ -936,7 +970,7 @@ impl Patch {
                 }
             }
             if let Some(brick) = self.bricks.get_mut(&key) {
-                for (slot, delta) in brick.values_mut().iter_mut().zip(&deltas) {
+                for (slot, delta) in brick.values_mut().iter_mut().zip(deltas.iter()) {
                     *slot += delta;
                 }
             }
@@ -945,6 +979,7 @@ impl Patch {
             *self.registers.entry(id).or_insert(0.0) += mass;
             self.stats.register_traffic += mass.abs();
         }
+        boundary_heat
     }
 
     /// Every brick in the patch as `(key, level, values)` for inspection.

@@ -553,7 +553,7 @@ fn validate_property(
         )));
     }
     let unit_text = property.unit.trim();
-    let source = parse_property_unit(unit_text).map_err(|message| bad(message))?;
+    let source = parse_property_unit(unit_text).map_err(bad)?;
     if let Some(target_text) = canonical_unit_for(&property.name) {
         let target = parse_property_unit(target_text).map_err(|message| {
             bad(format!(
@@ -589,7 +589,7 @@ fn validate_property(
         property.value,
         "at the reference temperature",
     )
-    .map_err(|message| bad(message))?;
+    .map_err(bad)?;
     let evaluate = |temp_k: f64| -> Result<f64, MaterialError> {
         let dt = temp_k - REFERENCE_TEMP_K;
         let value = property.value
@@ -604,8 +604,7 @@ fn validate_property(
     };
     for temp_k in [min_temp_k, max_temp_k] {
         let value = evaluate(temp_k)?;
-        check_property_value(&property.name, value, &format!("at {temp_k} K"))
-            .map_err(|message| bad(message))?;
+        check_property_value(&property.name, value, &format!("at {temp_k} K")).map_err(bad)?;
     }
     if property.temp_coeff2_per_k2 != 0.0 {
         let turning_point =
@@ -617,7 +616,7 @@ fn validate_property(
                 value,
                 &format!("at turning point {turning_point} K"),
             )
-            .map_err(|message| bad(message))?;
+            .map_err(bad)?;
         }
     }
     Ok(())

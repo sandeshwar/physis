@@ -790,6 +790,7 @@ dependencies = [
  "physis-reaction",
  "physis-runtime",
  "physis-syntax",
+ "serde_json",
 ]
 
 [[package]]

@@ -46,7 +46,7 @@ use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, ResampleConfig
 use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
-    Argument, BinOp, Body, Couple, Domain, DomainSet, Expr, ExprKind, Field, Item, Law,
+    Argument, AssignOp, BinOp, Body, Couple, Domain, DomainSet, Expr, ExprKind, Field, Item, Law,
     Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, StringPart,
     UnaryOp,
 };
@@ -98,9 +98,8 @@ const BRINKMAN_PENALTY_TIME: f64 = 1.0e-4;
 
 /// Initial concentration of a reactant that has no declared tissue field.
 ///
-/// Such a species is buffered: it takes part in the reaction stoichiometry so
-/// its elements are accounted for, but it does not diffuse and does not feed
-/// back into the rate law.
+/// Its concentration is held fixed. Reservoir exchange contributes to the
+/// element balance using the same extent as the other species.
 const UNTRACKED_REACTANT_CONCENTRATION: f64 = 1.0;
 
 /// Avogadro's number, the conversion from moles to the integer molecule counts
@@ -631,6 +630,8 @@ pub struct ReactionConfig {
     pub region: Region,
     /// The reaction network built from the module's species and reactions.
     pub network: ReactionNetwork,
+    /// Species held at fixed concentration by an implicit reservoir.
+    pub buffered: Vec<usize>,
     /// Index of the first Michaelis–Menten reaction in `network`, or zero when
     /// the network has none.
     pub reaction_index: usize,
@@ -675,6 +676,8 @@ pub struct ReactionSpatial3DConfig {
     pub permeability: f64,
     /// The reaction network built from the module's species and reactions.
     pub network: ReactionNetwork,
+    /// Species held at fixed concentration by an implicit reservoir.
+    pub buffered: Vec<usize>,
     /// Species index of the diffusing substrate.
     pub substrate: usize,
     /// Stoichiometric coefficient of the substrate in the primary reaction
@@ -940,20 +943,29 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                 "a momentum law needs a material parameter (not supported yet)",
             )
         })?;
-    let fluid_material =
-        build_material(&materials, &fluid_material_name, MaterialRole::Flow, None)?;
+    let mut density = "rho";
+    for stmt in &momentum_law.body {
+        visit_stmt(stmt, &mut |e| {
+            if property_of(e, &momentum_law.params[0].name, "rho0") {
+                density = "rho0";
+            }
+        });
+    }
+    let flow_binding = ThermalBinding {
+        name: &fluid_material_name,
+        density,
+        density_phase: None,
+        cp_phase: None,
+        k_phase: None,
+        temperature: "",
+    };
+    let fluid_material = build_material(&materials, flow_binding, MaterialRole::Flow, None)?;
     let velocity = velocity_field(&fields, &domain.name)?;
     let velocity_name = fields
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    check_momentum_law(
-        momentum_law,
-        &fluid_material_name,
-        velocity_name,
-        "",
-        &fields,
-    )?;
+    check_momentum_law(momentum_law, flow_binding, velocity_name, "", &fields)?;
     let grid = choose_channel_grid(domain, &geometry, cells)?;
     let (duration, cfl, solve_notes, surrogate) = lower_solve(solve, &domain.name, None)?;
 
@@ -1358,6 +1370,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             ));
         }
     };
+    unique_arguments(args, &body.name)?;
     let size_expr = named_arg(args, "size").ok_or_else(|| {
         LowerError::new(
             &body.name,
@@ -1920,6 +1933,22 @@ fn load_axis_in(expr: &Expr, declaration: &str) -> Result<usize, LowerError> {
     }
 }
 
+/// No named input should silently override another or depend on source order.
+fn unique_arguments(args: &[Argument], declaration: &str) -> Result<(), LowerError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for arg in args {
+        if let Argument::Named { name, .. } = arg
+            && !seen.insert(name)
+        {
+            return Err(LowerError::new(
+                declaration,
+                format!("duplicate argument `{name}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn named_arg<'a>(args: &'a [Argument], name: &str) -> Option<&'a Expr> {
     args.iter().find_map(|argument| match argument {
         Argument::Named { name: found, value } if found == name => Some(value),
@@ -2192,23 +2221,24 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    let fluid_material_name = check_energy_law(
+    let fluid_binding = check_energy_law(
         fluid_law,
         fluid_temperature,
         None,
         velocity_name,
         coupled || velocity != [0.0; 2],
     )?;
-    let solid_material_name =
-        check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
+    let solid_binding = check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
     check_couple(
         couple,
         domain,
         body,
-        fluid_temperature,
-        solid_temperature,
-        fluid_material_name,
-        solid_material_name,
+        fluid_binding,
+        solid_binding,
+        velocity_name,
+        momentum_law
+            .and_then(momentum_stress_binding)
+            .unwrap_or("sigma"),
     )?;
     if coupled {
         let motion = if released {
@@ -2244,11 +2274,10 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         ));
     }
 
-    let fluid_material =
-        build_material(&materials, fluid_material_name, MaterialRole::Fluid, None)?;
+    let fluid_material = build_material(&materials, fluid_binding, MaterialRole::Fluid, None)?;
     let solid_material = build_material(
         &materials,
-        solid_material_name,
+        solid_binding,
         MaterialRole::Solid,
         Some(fluid_material.reference_temperature()),
     )?;
@@ -2258,7 +2287,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     {
         check_momentum_law(
             law,
-            fluid_material_name,
+            fluid_binding,
             velocity_name,
             &fluid_temperature.name,
             &fields,
@@ -2274,7 +2303,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     append_constitutive_notes(
         &mut notes,
         &materials,
-        fluid_material_name,
+        fluid_binding.name,
         &fluid_temperature.name,
         fluid_material.reference_temperature(),
         boussinesq,
@@ -2282,7 +2311,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     append_constitutive_notes(
         &mut notes,
         &materials,
-        solid_material_name,
+        solid_binding.name,
         &solid_temperature.name,
         solid_material.reference_temperature(),
         None,
@@ -2727,18 +2756,19 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    let fluid_material_name =
+    let fluid_binding =
         check_energy_law(fluid_law, fluid_temperature, None, velocity_name, coupled)?;
-    let solid_material_name =
-        check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
+    let solid_binding = check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
     check_couple(
         couple,
         domain,
         body,
-        fluid_temperature,
-        solid_temperature,
-        fluid_material_name,
-        solid_material_name,
+        fluid_binding,
+        solid_binding,
+        velocity_name,
+        momentum_law
+            .and_then(momentum_stress_binding)
+            .unwrap_or("sigma"),
     )?;
     if coupled {
         let motion = if released {
@@ -2779,11 +2809,10 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         ));
     }
 
-    let fluid_material =
-        build_material(&materials, fluid_material_name, MaterialRole::Fluid, None)?;
+    let fluid_material = build_material(&materials, fluid_binding, MaterialRole::Fluid, None)?;
     let solid_material = build_material(
         &materials,
-        solid_material_name,
+        solid_binding,
         MaterialRole::Solid,
         Some(fluid_material.reference_temperature()),
     )?;
@@ -2793,7 +2822,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     {
         check_momentum_law(
             law,
-            fluid_material_name,
+            fluid_binding,
             velocity_name,
             &fluid_temperature.name,
             &fields,
@@ -2809,7 +2838,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     append_constitutive_notes(
         &mut notes,
         &materials,
-        fluid_material_name,
+        fluid_binding.name,
         &fluid_temperature.name,
         fluid_material.reference_temperature(),
         boussinesq,
@@ -2817,7 +2846,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     append_constitutive_notes(
         &mut notes,
         &materials,
-        solid_material_name,
+        solid_binding.name,
         &solid_temperature.name,
         solid_material.reference_temperature(),
         None,
@@ -3188,7 +3217,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
     let mut network = ReactionNetwork::new(species_names.clone())
         .map_err(|error| LowerError::new(&reaction.name, error.to_string()))?;
 
-    let mut primary_mm: Option<(String, f64, f64, f64, usize)> = None;
+    let mut primary_mm = None;
     for (reaction_item, (reactants, products)) in reactions.iter().zip(stoichiometries.iter()) {
         let order: f64 = reactants.iter().map(|(_, coefficient)| *coefficient).sum();
         let law = reaction_rate_law(reaction_item, order)?;
@@ -3210,17 +3239,15 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                         "`Km` must be a positive concentration",
                     ));
                 }
-                let consumed = reactants
+                if !reactants
                     .iter()
-                    .find(|(name, _)| name == &substrate)
-                    .map(|(_, coefficient)| *coefficient)
-                    .filter(|coefficient| *coefficient > 0.0)
-                    .ok_or_else(|| {
-                        LowerError::new(
-                            &substrate,
-                            "the Michaelis–Menten substrate must appear on the reactant side",
-                        )
-                    })?;
+                    .any(|(name, coefficient)| name == &substrate && *coefficient > 0.0)
+                {
+                    return Err(LowerError::new(
+                        &substrate,
+                        "the Michaelis–Menten substrate must appear on the reactant side",
+                    ));
+                }
                 let spec =
                     ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
                         .with_law(MichaelisMenten::new(vmax * law_scale, km * law_scale))
@@ -3229,7 +3256,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     .add_reaction(spec)
                     .map_err(|error| LowerError::new(&reaction_item.name, error.to_string()))?;
                 if primary_mm.is_none() {
-                    primary_mm = Some((substrate, vmax, km, consumed, index));
+                    primary_mm = Some((substrate, vmax, km, index));
                 }
             }
             LoweredRate::MassAction { rate_constant } => {
@@ -3262,10 +3289,8 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
 
     let (wall_species, reservoir, permeability) = wall_coupling(couple)?;
     let has_michaelis_menten = primary_mm.is_some();
-    let (primary_name, vmax, km, consumed_per_firing, reaction_index) = match primary_mm {
-        Some((substrate, vmax, km, consumed, index)) => (substrate, vmax, km, consumed, index),
-        None => (wall_species.to_owned(), 0.0, 1.0, 1.0, 0),
-    };
+    let (primary_name, vmax, km, reaction_index) =
+        primary_mm.unwrap_or_else(|| (wall_species.to_owned(), 0.0, 1.0, 0));
     if wall_species != primary_name {
         return Err(LowerError::new(
             &couple.name,
@@ -3293,7 +3318,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         ));
     }
     let analytic_depth = if has_michaelis_menten {
-        Some((diffusivity * km / (consumed_per_firing * vmax)).sqrt())
+        Some((diffusivity * km / (substrate_delta.unsigned_abs() as f64 * vmax)).sqrt())
     } else {
         None
     };
@@ -3312,6 +3337,12 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                 Some(init) => scalar_in(init, field, "mol/m³", &tissue_name)?,
                 None => 0.0,
             };
+            if !value.is_finite() || value < 0.0 {
+                return Err(LowerError::new(
+                    &field.name,
+                    "a tissue concentration must be finite and non-negative",
+                ));
+            }
             tissue_initial.insert(field.name.clone(), value);
         } else if !field_over(field, &vessel_name) {
             return Err(LowerError::new(
@@ -3361,24 +3392,34 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
 
     let mut species_initials = Vec::with_capacity(species_names.len());
     let mut species_diffusivities = Vec::with_capacity(species_names.len());
-    for name in &species_names {
+    let mut buffered = Vec::new();
+    for (kind, name) in species_names.iter().enumerate() {
         let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
             reactants
                 .iter()
                 .any(|(species_name, _)| species_name == name)
         });
-        let value = tissue_initial.get(name).copied().unwrap_or(if is_reactant {
-            UNTRACKED_REACTANT_CONCENTRATION
-        } else {
-            0.0
-        });
+        let value = match tissue_initial.get(name) {
+            Some(value) => *value,
+            None if is_reactant => {
+                buffered.push(kind);
+                UNTRACKED_REACTANT_CONCENTRATION
+            }
+            None => 0.0,
+        };
         let field_diffusivity = if name == &primary_name {
             diffusivity
         } else {
             declared_species_diffusivity(&species, name)?.unwrap_or(0.0)
         };
         species_initials.push(value);
-        species_diffusivities.push(field_diffusivity);
+        // A uniform reservoir has no degrees of freedom to diffuse. In
+        // particular, stochastic hops would perturb the fixed local counts.
+        species_diffusivities.push(if buffered.contains(&kind) {
+            0.0
+        } else {
+            field_diffusivity
+        });
     }
     let formulas: Vec<Formula> = species_names
         .iter()
@@ -3398,7 +3439,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             species_names: &species_names,
             primary_name: &primary_name,
             initial_value,
-            tissue_initial: &tissue_initial,
+            buffered,
             network,
             substrate,
             substrate_delta,
@@ -3486,16 +3527,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             reaction_item.name
         ));
     }
-    let product_names: Vec<String> = stoichiometries
-        .first()
-        .map(|(_, products)| products.iter().map(|(name, _)| name.clone()).collect())
-        .unwrap_or_default();
-    notes.push(format!(
-        "products of `{}` ({}) are not tracked by the reference solve",
-        reaction.name,
-        product_names.join(", ")
-    ));
-    for (reaction_item, (_, products)) in reactions.iter().zip(stoichiometries.iter()).skip(1) {
+    for (reaction_item, (_, products)) in reactions.iter().zip(&stoichiometries) {
         let product_names: Vec<String> = products.iter().map(|(name, _)| name.clone()).collect();
         if !product_names.is_empty() {
             notes.push(format!(
@@ -3511,22 +3543,12 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
              to the reaction–diffusion steady state before accounting"
         ));
     }
-    for name in &species_names {
-        if name == &primary_name || tissue_initial.contains_key(name) {
-            continue;
-        }
-        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
-            reactants
-                .iter()
-                .any(|(species_name, _)| species_name == name)
-        });
-        if is_reactant {
-            notes.push(format!(
-                "species `{name}` has no tissue field; it is held at \
-                 {UNTRACKED_REACTANT_CONCENTRATION} mol/m³ as a buffered reactant for \
-                 element accounting"
-            ));
-        }
+    for &kind in &buffered {
+        let name = &species_names[kind];
+        notes.push(format!(
+            "species `{name}` has no tissue field and is buffered at \
+             {UNTRACKED_REACTANT_CONCENTRATION} mol/m³. Its reservoir exchange contributes to element supply"
+        ));
     }
 
     let cfl = CflControl::new(max_courant);
@@ -3547,6 +3569,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
         permeability,
         region,
         network,
+        buffered,
         reaction_index,
         substrate,
         substrate_delta,
@@ -3571,7 +3594,7 @@ struct ReactionSpatial3DInput<'a> {
     species_names: &'a [String],
     primary_name: &'a str,
     initial_value: f64,
-    tissue_initial: &'a std::collections::BTreeMap<String, f64>,
+    buffered: Vec<usize>,
     network: ReactionNetwork,
     substrate: usize,
     substrate_delta: i64,
@@ -3600,7 +3623,7 @@ fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config,
         species_names,
         primary_name,
         initial_value,
-        tissue_initial,
+        buffered,
         network,
         substrate,
         substrate_delta,
@@ -3700,22 +3723,12 @@ fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config,
              to the reaction–diffusion steady state before accounting"
         ));
     }
-    for name in species_names {
-        if name == primary_name || tissue_initial.contains_key(name) {
-            continue;
-        }
-        let is_reactant = stoichiometries.iter().any(|(reactants, _)| {
-            reactants
-                .iter()
-                .any(|(species_name, _)| species_name == name)
-        });
-        if is_reactant {
-            notes.push(format!(
-                "species `{name}` has no tissue field; it is held at \
-                 {UNTRACKED_REACTANT_CONCENTRATION} mol/m³ as a buffered reactant for \
-                 element accounting"
-            ));
-        }
+    for &kind in &buffered {
+        let name = &species_names[kind];
+        notes.push(format!(
+            "species `{name}` has no tissue field and is buffered at \
+             {UNTRACKED_REACTANT_CONCENTRATION} mol/m³. Its reservoir exchange contributes to element supply"
+        ));
     }
     notes.extend(solve_notes);
     if let Some(clause) = &surrogate {
@@ -3734,6 +3747,7 @@ fn lower_reaction_spatial3d(input: ReactionSpatial3DInput<'_>) -> Result<Config,
             wall_value,
             permeability,
             network,
+            buffered,
             substrate,
             substrate_delta,
             vmax,
@@ -3810,6 +3824,7 @@ fn michaelis_menten_arguments(
     declaration: &str,
     args: &[Argument],
 ) -> Result<(f64, f64, String), LowerError> {
+    unique_arguments(args, declaration)?;
     let mut vmax = None;
     let mut km = None;
     let mut substrate = None;
@@ -4667,6 +4682,7 @@ fn body_geometry(body: &Body) -> Result<BodyGeometry, LowerError> {
             format!("shape `{shape_name}` is not supported yet (only `Circle2D`)"),
         ));
     }
+    unique_arguments(args, &body.name)?;
     let mut radius = None;
     for argument in args {
         match argument {
@@ -4796,6 +4812,7 @@ fn body_geometry3d(body: &Body) -> Result<BodyGeometry3D, LowerError> {
             format!("shape `{shape_name}` is not supported yet (only `Sphere3D`)"),
         ));
     }
+    unique_arguments(args, &body.name)?;
     let mut radius = None;
     for argument in args {
         match argument {
@@ -5038,6 +5055,18 @@ fn constant_scalar(expr: &Expr) -> Option<f64> {
     }
 }
 
+/// A qualified material parameter selects the named phase independently
+/// for each coefficient (e.g. m.Liquid.rho multiplied by m.cp).
+fn property_phase(expr: &Expr) -> Option<&str> {
+    if let ExprKind::Member { base, .. } = &expr.kind
+        && let ExprKind::Member { name, .. } = &base.kind
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
 fn property_of(expr: &Expr, owner: &str, key: &str) -> bool {
     matches!(&expr.kind, ExprKind::Member { base, name } if name == key && (ident(base, owner)
         || matches!(&base.kind, ExprKind::Member {base: material, ..} if ident(material, owner))))
@@ -5048,7 +5077,7 @@ fn property_of(expr: &Expr, owner: &str, key: &str) -> bool {
 /// the transpose in `(∇v)^T` does not refer to the temperature field `T`.
 fn check_momentum_law(
     law: &Law,
-    fluid_material: &str,
+    fluid_material: ThermalBinding<'_>,
     velocity: Option<&str>,
     temperature: &str,
     fields: &[&Field],
@@ -5062,7 +5091,7 @@ fn check_momentum_law(
     let [material] = law.params.as_slice() else {
         return Err(unsupported());
     };
-    if material.ty.name != fluid_material {
+    if material.ty.name != fluid_material.name {
         return Err(LowerError::new(
             &law.name,
             "momentum and heat must use the same fluid material",
@@ -5070,8 +5099,13 @@ fn check_momentum_law(
     }
     let velocity = velocity.ok_or_else(unsupported)?;
     let is_velocity = |expr: &Expr| ident(expr, velocity);
-    let property = |expr: &Expr, name| property_of(expr, &material.name, name);
-    let density = |expr: &Expr| property(expr, "rho0") || property(expr, "rho");
+    let property = |expr: &Expr, name| {
+        property_of(expr, &material.name, name) && property_phase(expr).is_none()
+    };
+    let density = |expr: &Expr| {
+        property_of(expr, &material.name, fluid_material.density)
+            && property_phase(expr) == fluid_material.density_phase
+    };
     let binding = |name: &str| {
         law.body.iter().find_map(|statement| match statement {
             Stmt::Let {
@@ -5182,15 +5216,27 @@ fn check_momentum_law(
     Ok(true)
 }
 
+/// The exact material properties and temperature selected by a heat law.
+/// A material may define both a reference and a current density.
+#[derive(Clone, Copy)]
+struct ThermalBinding<'a> {
+    name: &'a str,
+    density: &'static str,
+    density_phase: Option<&'a str>,
+    cp_phase: Option<&'a str>,
+    k_phase: Option<&'a str>,
+    temperature: &'a str,
+}
+
 /// The solver builds the capacity and conductivity directly from the material.
 /// Only lower equations for which that substitution represents the written law.
 fn check_energy_law<'a>(
     law: &'a Law,
-    field: &Field,
+    field: &'a Field,
     solid: Option<&Body>,
     velocity: Option<&str>,
     advects: bool,
-) -> Result<&'a str, LowerError> {
+) -> Result<ThermalBinding<'a>, LowerError> {
     let unsupported = || {
         LowerError::new(
             &law.name,
@@ -5261,7 +5307,12 @@ fn check_energy_law<'a>(
 
     let (capacity, rate) = binary(lhs, BinOp::Mul).ok_or_else(unsupported)?;
     let (density, cp) = binary(capacity, BinOp::Mul).ok_or_else(unsupported)?;
-    if !(property(density, "rho") || property(density, "rho0")) || !property(cp, "cp") {
+    let density_phase = property_phase(density);
+    let density = ["rho", "rho0"]
+        .into_iter()
+        .find(|key| property(density, key))
+        .ok_or_else(unsupported)?;
+    if !property(cp, "cp") {
         return Err(unsupported());
     }
     let partial = |expr: &Expr| matches!(&expr.kind, ExprKind::Partial { var, expr } if var == "t" && temperature(expr));
@@ -5283,7 +5334,14 @@ fn check_energy_law<'a>(
     if !supported {
         return Err(unsupported());
     }
-    Ok(&material.ty.name)
+    Ok(ThermalBinding {
+        name: &material.ty.name,
+        density,
+        density_phase,
+        cp_phase: property_phase(cp),
+        k_phase: property_phase(k),
+        temperature: &field.name,
+    })
 }
 
 fn restricted_to<'a>(expr: &'a Expr, surface: &str) -> Option<&'a Expr> {
@@ -5297,7 +5355,11 @@ fn restricted_to<'a>(expr: &'a Expr, surface: &str) -> Option<&'a Expr> {
 }
 
 /// Match the normal component of Fourier's law, `-k * ∇T · n_out`.
-fn normal_heat_flux(expr: &Expr, material: &str, temperature: impl Fn(&Expr) -> bool) -> bool {
+fn normal_heat_flux(
+    expr: &Expr,
+    material: ThermalBinding<'_>,
+    temperature: impl Fn(&Expr) -> bool,
+) -> bool {
     let Some((flux, normal)) = binary(expr, BinOp::Dot) else {
         return false;
     };
@@ -5305,18 +5367,34 @@ fn normal_heat_flux(expr: &Expr, material: &str, temperature: impl Fn(&Expr) -> 
         return false;
     };
     ident(normal, "n_out")
-        && matches!(&coefficient.kind, ExprKind::Unary { op: UnaryOp::Neg, expr } if property_of(expr, material, "k"))
+        && matches!(&coefficient.kind, ExprKind::Unary { op: UnaryOp::Neg, expr } if property_of(expr, material.name, "k") && property_phase(expr) == material.k_phase)
         && matches!(&gradient.kind, ExprKind::Grad(inner) if temperature(inner))
+}
+
+fn momentum_stress_binding(law: &Law) -> Option<&str> {
+    law.body.iter().find_map(|stmt| {
+        let Stmt::Equation { rhs, .. } = stmt else {
+            return None;
+        };
+        let stress = binary(rhs, BinOp::Add).map_or(rhs, |(lhs, _)| lhs);
+        let ExprKind::Divergence(operand) = &stress.kind else {
+            return None;
+        };
+        let ExprKind::Ident(name) = &operand.kind else {
+            return None;
+        };
+        Some(name.as_str())
+    })
 }
 
 fn check_couple(
     couple: &Couple,
     domain: &Domain,
     body: &Body,
-    fluid_temperature: &Field,
-    solid_temperature: &Field,
-    fluid_material: &str,
-    solid_material: &str,
+    fluid_binding: ThermalBinding<'_>,
+    solid_binding: ThermalBinding<'_>,
+    velocity: Option<&str>,
+    stress_name: &str,
 ) -> Result<(), LowerError> {
     let supported = matches!(
         &couple.on,
@@ -5334,16 +5412,35 @@ fn check_couple(
         ));
     }
 
-    let fluid = |expr: &Expr| matches!(&expr.kind, ExprKind::Ident(name) if name == &fluid_temperature.name);
-    let solid = |expr: &Expr| {
-        matches!(&expr.kind, ExprKind::Member { base, name }
-        if name == &solid_temperature.name && matches!(&base.kind, ExprKind::Ident(id) if id == &body.name))
-    };
+    let fluid = |expr: &Expr| ident(expr, fluid_binding.temperature);
+    let solid = |expr: &Expr| property_of(expr, &body.name, solid_binding.temperature);
     let flux = |a: &Expr, b: &Expr| {
-        normal_heat_flux(a, fluid_material, fluid) && normal_heat_flux(b, solid_material, solid)
+        normal_heat_flux(a, fluid_binding, fluid) && normal_heat_flux(b, solid_binding, solid)
+    };
+    let arm = |expr: &Expr| {
+        binary(expr, BinOp::Sub)
+            .is_some_and(|(x, pos)| ident(x, "x") && property_of(pos, &body.name, "pos"))
+    };
+    // The immersed-boundary solver imposes v = V + ω × (x - X).
+    let no_slip = |lhs: &Expr, rhs: &Expr| {
+        let Some(v) = restricted_to(lhs, &couple.surface) else {
+            return false;
+        };
+        let Some((translation, rotation)) = binary(rhs, BinOp::Add) else {
+            return false;
+        };
+        let Some((omega, offset)) = binary(rotation, BinOp::Cross) else {
+            return false;
+        };
+        velocity.is_some_and(|name| ident(v, name))
+            && property_of(translation, &body.name, "vel")
+            && property_of(omega, &body.name, "omega")
+            && arm(offset)
     };
     let mut continuous = false;
-    let mut unsupported_heat_equation = false;
+    let mut traction = None;
+    let mut force = false;
+    let mut torque = false;
     for statement in &couple.body {
         if let Stmt::Equation { lhs, rhs, .. } = statement
             && let (Some(a), Some(b)) = (
@@ -5359,22 +5456,83 @@ fn check_couple(
                 continue;
             }
         }
-        // Mechanical interface statements have their own lowering. A thermal
-        // constraint cannot be replaced by continuity without changing the model.
-        visit_stmt(statement, &mut |expr| {
-            unsupported_heat_equation |= fluid(expr) || solid(expr);
-        });
+        // The solver applies only the reference stress traction, force and
+        // torque. Reject a different mechanical model before building it.
+        match statement {
+            Stmt::Equation { lhs, rhs, .. } if no_slip(lhs, rhs) || no_slip(rhs, lhs) => continue,
+            Stmt::Let { name, value, .. }
+                if traction.is_none()
+                    && (matches!(&value.kind, ExprKind::Tuple(_) | ExprKind::Quantity { .. })
+                        && name.eq_ignore_ascii_case("traction")
+                        || binary(value, BinOp::Dot).is_some_and(|(stress, normal)| {
+                            ident(stress, stress_name) && ident(normal, "n_out")
+                        })) =>
+            {
+                traction = Some(name.as_str());
+                continue;
+            }
+            // Pure heat-transfer examples explicitly add a zero load.
+            Stmt::Assign {
+                target,
+                op: AssignOp::Add,
+                value,
+                ..
+            } if property_of(target, &body.name, "ext_force")
+                && (if domain.ty.name == "Volume3D" {
+                    vector3_in(value, None, "N", &couple.name, "force").is_ok_and(|f| f == [0.; 3])
+                } else {
+                    vector_in(value, None, "N", &couple.name, "force").is_ok_and(|f| f == [0.; 2])
+                }) =>
+            {
+                continue;
+            }
+            Stmt::Assign {
+                target,
+                op: AssignOp::Add,
+                value:
+                    Expr {
+                        kind:
+                            ExprKind::Integral {
+                                surface: Some(surface),
+                                integrand,
+                                measure: Some(measure),
+                            },
+                        ..
+                    },
+                ..
+            } if surface == &couple.surface && measure == "dA" => {
+                let is_traction = |term: &Expr| traction.is_some_and(|name| ident(term, name));
+                if !force && property_of(target, &body.name, "ext_force") && is_traction(integrand)
+                {
+                    force = true;
+                    continue;
+                }
+                if !torque
+                    && property_of(target, &body.name, "ext_torque")
+                    && binary(integrand, BinOp::Cross)
+                        .is_some_and(|(offset, load)| arm(offset) && is_traction(load))
+                {
+                    torque = true;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        let mut thermal = false;
+        visit_stmt(statement, &mut |expr| thermal |= fluid(expr) || solid(expr));
+        return Err(LowerError::new(
+            &couple.name,
+            if thermal {
+                "unsupported thermal interface equation: only temperature continuity and normal heat flux are supported"
+            } else {
+                "unsupported mechanical interface equation: expected rigid-body no-slip or the reference stress traction, force or torque"
+            },
+        ));
     }
     if !continuous {
         return Err(LowerError::new(
             &couple.name,
             "only temperature continuity between the fluid and the body is supported yet",
-        ));
-    }
-    if unsupported_heat_equation {
-        return Err(LowerError::new(
-            &couple.name,
-            "unsupported thermal interface equation: only continuity of temperature and normal heat flux is supported",
         ));
     }
     Ok(())
@@ -5572,10 +5730,11 @@ enum MaterialRole {
 
 fn build_material(
     materials: &[&physis_syntax::ast::Material],
-    name: &str,
+    binding: ThermalBinding<'_>,
     role: MaterialRole,
     reference: Option<f64>,
 ) -> Result<Material, LowerError> {
+    let name = binding.name;
     let material = materials
         .iter()
         .find(|material| material.name == name)
@@ -5596,27 +5755,55 @@ fn build_material(
         }
     }
 
-    let density = required_property(material, &["rho", "rho0"], "kg/m^3", "density")?;
+    let density = required_property(
+        material,
+        binding.density_phase,
+        binding.density,
+        "kg/m^3",
+        "density",
+    )?;
     let heat_capacity = match role {
         MaterialRole::Flow => zero_quantity("J/(kg*K)"),
-        _ => required_property(material, &["cp"], "J/(kg*K)", "heat capacity")?,
+        _ => required_property(
+            material,
+            binding.cp_phase,
+            "cp",
+            "J/(kg*K)",
+            "heat capacity",
+        )?,
     };
     let conductivity = match role {
         MaterialRole::Flow => zero_quantity("W/(m*K)"),
-        _ => required_property(material, &["k"], "W/(m*K)", "conductivity")?,
+        _ => required_property(material, binding.k_phase, "k", "W/(m*K)", "conductivity")?,
     };
 
     let viscosity = match role {
         MaterialRole::Solid => optional_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
-        _ => required_property(material, &["mu"], "Pa*s", "dynamic viscosity")?,
+        _ => required_property(material, None, "mu", "Pa*s", "dynamic viscosity")?,
     };
+    if density.value() <= 0.0
+        || (!matches!(role, MaterialRole::Flow) && heat_capacity.value() <= 0.0)
+    {
+        return Err(LowerError::new(
+            name,
+            "density and specific heat capacity must be positive",
+        ));
+    }
+    if conductivity.value() < 0.0 || viscosity.value() < 0.0 {
+        return Err(LowerError::new(
+            name,
+            "conductivity and dynamic viscosity must be non-negative",
+        ));
+    }
     let expansion = match role {
-        MaterialRole::Fluid => required_property(material, &["beta"], "1/K", "thermal expansion")?,
+        MaterialRole::Fluid => {
+            required_property(material, None, "beta", "1/K", "thermal expansion")?
+        }
         _ => optional_property(material, &["beta"], "1/K", "thermal expansion")?,
     };
     let reference_temperature = match (&role, reference) {
         (MaterialRole::Fluid, _) => {
-            required_property(material, &["T_ref"], "K", "reference temperature")?
+            required_property(material, None, "T_ref", "K", "reference temperature")?
         }
         (MaterialRole::Solid, Some(default)) => {
             optional_or(material, &["T_ref"], "K", "reference temperature", default)?
@@ -5627,9 +5814,8 @@ fn build_material(
         (MaterialRole::Flow, _) => zero_quantity("K"),
     };
 
-    let leaked: &'static str = Box::leak(material.name.clone().into_boxed_str());
     Material::new(
-        leaked,
+        &material.name,
         &density,
         &heat_capacity,
         &conductivity,
@@ -5648,23 +5834,30 @@ fn zero_quantity(target: &str) -> Quantity {
 }
 
 fn required_property(
-    material: &physis_syntax::ast::Material,
-    names: &[&str],
+    material: &AstMaterial,
+    phase: Option<&str>,
+    name: &str,
     target: &str,
     what: &str,
 ) -> Result<Quantity, LowerError> {
-    let binding = names
-        .iter()
-        .find_map(|name| {
-            material
-                .entries
+    let entries = match phase {
+        Some(name) => {
+            &material
+                .phases
                 .iter()
-                .find(|binding| &binding.name == name)
-        })
+                .find(|p| p.name == name)
+                .ok_or_else(|| LowerError::new(&material.name, format!("unknown phase `{name}`")))?
+                .entries
+        }
+        None => &material.entries,
+    };
+    let binding = entries
+        .iter()
+        .find(|entry| entry.name == name)
         .ok_or_else(|| {
             LowerError::new(
                 &material.name,
-                format!("`{what}` (`{}`) is required by the thermal solve", names[0]),
+                format!("`{what}` (`{name}`) is required by the thermal solve"),
             )
         })?;
     si_quantity(&binding.value, target, &material.name, what)
@@ -5916,7 +6109,7 @@ fn lower_solve_settings(
                     ));
                 }
                 notes.push(format!(
-                    "refine `{target}`: the reference grid is uniform, so refinement is not applied"
+                    "refine `{target}`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion"
                 ));
             }
             SolveClause::Surrogate { target, via } => {
@@ -6003,18 +6196,15 @@ fn surrogate_clause(
             format!("surrogate operator `{name}` is not supported yet (only `learned_operator`)"),
         ));
     }
+    unique_arguments(args, declaration)?;
     let mut error_bound = None;
     let mut enforce_conservation = true;
     for argument in args {
         match argument {
             Argument::Named { name, value } if name == "error_bound" => {
-                let magnitude = number(value).or_else(|| match &value.kind {
-                    ExprKind::Quantity { value, .. } => number(value),
-                    _ => None,
-                });
-                let bound = magnitude.ok_or_else(|| {
-                    LowerError::new(declaration, "`error_bound` must be a number")
-                })?;
+                // The comparison is a relative L2 error, so units must
+                // cancel and any scale factor must be applied.
+                let bound = dimensionless_in(value, declaration, "`error_bound`")?;
                 if !(bound.is_finite() && bound > 0.0) {
                     return Err(LowerError::new(
                         declaration,
@@ -6079,13 +6269,12 @@ fn cfl_control(value: &Expr, declaration: &str) -> Result<CflControl, LowerError
             format!("timestep `{name}` is not supported yet (only `local_cfl`)"),
         ));
     }
+    unique_arguments(args, declaration)?;
     let mut max_courant = None;
     for argument in args {
         match argument {
             Argument::Named { name, value } if name == "max_courant" => {
-                max_courant = Some(number(value).ok_or_else(|| {
-                    LowerError::new(declaration, "`max_courant` must be a number")
-                })?);
+                max_courant = Some(dimensionless_in(value, declaration, "`max_courant`")?);
             }
             Argument::Named { name, .. } => {
                 return Err(LowerError::new(
@@ -6119,6 +6308,18 @@ fn quantity_in(
     declaration: &str,
     what: &str,
 ) -> Result<f64, LowerError> {
+    // The parser places a leading sign outside the unit suffix, so
+    // -2<rad/s> is Unary(Neg, Quantity(2, rad/s)).
+    let mut expr = expr;
+    let mut sign = 1.0;
+    while let ExprKind::Unary { op, expr: inner } = &expr.kind {
+        match op {
+            UnaryOp::Neg => sign = -sign,
+            UnaryOp::Pos => {}
+            UnaryOp::Not => break,
+        }
+        expr = inner;
+    }
     let (magnitude, unit_text) = match &expr.kind {
         ExprKind::Quantity { value, unit } => (
             number(value).ok_or_else(|| {
@@ -6142,7 +6343,7 @@ fn quantity_in(
         )
     })?;
     let target_unit = parse_unit(target).expect("lowering target units are valid");
-    let value = Quantity::new(magnitude, unit)
+    let value = Quantity::new(sign * magnitude, unit)
         .to_unit(&target_unit)
         .map(|quantity| quantity.value())
         .map_err(|error| {

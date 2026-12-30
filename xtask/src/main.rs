@@ -7,6 +7,9 @@
 //! a regression shows up both as a failing test and as a failing baseline
 //! check with an explicit tolerance band.
 
+#[path = "../../scripts/cargo_artifact.rs"]
+mod cargo_artifact;
+
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -916,62 +919,18 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Locates the `physis` binary, building the CLI if no binary exists yet.
+/// A deliberate override is the only way to benchmark an external executable.
 fn physis_binary() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("PHYSIS_BIN").map(PathBuf::from) {
         if path.is_file() {
-            return Ok(path);
+            return path
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve PHYSIS_BIN: {error}"));
         }
         return Err(format!("PHYSIS_BIN={} is not a file", path.display()));
     }
 
-    let exe = if cfg!(windows) {
-        "physis.exe"
-    } else {
-        "physis"
-    };
-    let root = workspace_root();
-    let mut candidates = Vec::new();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(directory) = current.parent()
-    {
-        candidates.push(directory.join(exe));
-    }
-    for profile in ["release", "debug"] {
-        candidates.push(root.join("target").join(profile).join(exe));
-    }
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Ok(path);
-    }
-
-    eprintln!("xtask bench: building physis-cli so the tissue example can run");
-    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    command.args(["build", "--quiet", "-p", "physis-cli"]);
-    if !cfg!(debug_assertions) {
-        command.arg("--release");
-    }
-    let status = command
-        .current_dir(&root)
-        .status()
-        .map_err(|error| format!("cannot invoke cargo: {error}"))?;
-    if !status.success() {
-        return Err(format!("`cargo build -p physis-cli` failed with {status}"));
-    }
-
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let built = root.join("target").join(profile).join(exe);
-    if built.is_file() {
-        Ok(built)
-    } else {
-        Err(format!(
-            "built physis-cli but no binary at {}; set PHYSIS_BIN",
-            built.display()
-        ))
-    }
+    cargo_artifact::build(&workspace_root(), None, None)
 }
 
 // --- MPM -------------------------------------------------------------------
@@ -2620,6 +2579,94 @@ fn format_metric(value: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_artifacts_use_the_reported_paths_including_fresh_builds() {
+        let messages = r#"
+{"reason":"compiler-artifact","target":{"name":"build-script-build"},"executable":"/target/debug/build/dependency"}
+{"reason":"compiler-artifact","target":{"name":"physis_ffi"},"filenames":["/custom output/release/libphysis_ffi.rlib","/custom output/release/libphysis_ffi.so"]}
+{"reason":"compiler-artifact","target":{"name":"physis"},"fresh":true,"executable":"/custom output/release/physis"}
+{"reason":"build-finished","success":true}
+"#;
+        assert_eq!(
+            cargo_artifact::artifact(messages, None),
+            Some(PathBuf::from("/custom output/release/physis"))
+        );
+        assert_eq!(
+            cargo_artifact::artifact(messages, Some("libphysis_ffi.so")),
+            Some(PathBuf::from("/custom output/release/libphysis_ffi.so"))
+        );
+        assert!(cargo_artifact::artifact(messages, Some("missing.dll")).is_none());
+        assert!(cargo_artifact::artifact("", None).is_none());
+    }
+
+    #[test]
+    fn cargo_rebuilds_a_changed_cli_in_the_selected_target_and_profile() {
+        use std::fs;
+
+        // Keep this independent of the real CLI and its build directory.
+        let root = std::env::temp_dir().join(format!(
+            "physis-fixture-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[package]
+name = "physis-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "physis"
+path = "main.rs"
+
+[features]
+default = ["surrogate"]
+surrogate = []
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            r#"version = 4
+[[package]]
+name = "physis-cli"
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+        let source = root.join("main.rs");
+        let target = root.join("custom target");
+        let build = |profile: &str, enabled| {
+            let path =
+                cargo_artifact::build_in(&root, &target.join(profile), None, enabled).unwrap();
+            assert!(
+                path.canonicalize()
+                    .unwrap()
+                    .starts_with(target.canonicalize().unwrap())
+            );
+            assert!(path.parent().unwrap().ends_with(profile));
+            String::from_utf8(Command::new(path).output().unwrap().stdout).unwrap()
+        };
+        fs::write(&source, r#"fn main() { print!("old") }"#).unwrap();
+        assert_eq!(build("release", None), "old");
+        assert_eq!(build("debug", None), "old");
+        fs::write(
+            &source,
+            r#"fn main() { print!("new {}", cfg!(feature = "surrogate")) }"#,
+        )
+        .unwrap();
+        assert_eq!(build("debug", None), "new true");
+        assert_eq!(build("debug", Some(false)), "new false");
+        assert_eq!(build("debug", Some(true)), "new true");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn healthy() -> Measurements {
         Measurements {

@@ -110,6 +110,57 @@ pub enum InflowProfile {
     Parabolic,
 }
 
+/// A rasterised body can reach a closed wall before its exact surface does.
+/// A wall face then belongs to the body mask but must have zero normal speed.
+/// Balance the resulting net volume flux over the exposed interface: the
+/// constant correction to the outward speed minimises its area-weighted
+/// squared change and makes the closed fluid pressure problem compatible.
+/// Apply this *inside* the penalty impulse measurement so the body receives
+/// the reaction to the velocities that the projection actually retains.
+pub(crate) fn contact_velocities<const D: usize>(
+    cells: impl Iterator<Item = [usize; D]>,
+    size: [usize; D],
+    spacing: [f64; D],
+    inside: impl Fn([usize; D]) -> bool,
+    velocity: impl Fn(usize, [usize; D]) -> f64,
+) -> Vec<(usize, [usize; D], f64)> {
+    let mut faces = Vec::new();
+    let mut area = 0.;
+    let mut flux = 0.;
+    for cell in cells {
+        for axis in 0..D {
+            for high in [false, true] {
+                let mut face = cell;
+                face[axis] += usize::from(high);
+                if face[axis] == 0 || face[axis] == size[axis] {
+                    faces.push((axis, face, 0.));
+                    continue;
+                }
+                let mut neighbour = face;
+                neighbour[axis] -= usize::from(!high);
+                if inside(neighbour) {
+                    continue;
+                }
+                // Face area divided by the common cell volume.
+                let weight = 1. / spacing[axis];
+                let sign = if high { 1. } else { -1. };
+                flux += weight * sign * velocity(axis, face);
+                area += weight;
+                faces.push((axis, face, sign));
+            }
+        }
+    }
+    if area > 0. {
+        let correction = flux / area;
+        for (axis, face, sign) in &mut faces {
+            if *sign != 0. {
+                *sign = velocity(*axis, *face) - *sign * correction;
+            }
+        }
+    }
+    faces
+}
+
 /// Boundary conditions for all four sides of the flow domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowBounds {
@@ -1101,6 +1152,23 @@ impl IncompressibleFlow {
                 let before = self.weighted_velocity(&u_pred, &v_pred);
                 let before_moment = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
                 brinkman::penalize(&mut u_pred, &mut v_pred, &grid, mask, &brinkman, dt);
+                if let Some(body) = body
+                    && bounds == FlowBounds::no_slip()
+                    && body
+                        .cells()
+                        .any(|(i, j)| i == 0 || j == 0 || i + 1 == nx || j + 1 == ny)
+                {
+                    let faces = contact_velocities(
+                        body.cells().map(|(i, j)| [i, j]),
+                        [nx, ny],
+                        [grid.dx(), grid.dy()],
+                        |[i, j]| body.contains(i, j),
+                        |axis, [i, j]| [&u_pred, &v_pred][axis].value(i as isize, j as isize),
+                    );
+                    for (axis, [i, j], value) in faces {
+                        [&mut u_pred, &mut v_pred][axis].set_value(i, j, value);
+                    }
+                }
                 let after = self.weighted_velocity(&u_pred, &v_pred);
                 let after_moment = body::weighted_moment(&u_pred, &v_pred, &grid, self.body_pivot);
                 drag[0] += rho * (after[0] - before[0]);

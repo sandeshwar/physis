@@ -217,3 +217,45 @@ fn rejects_overlapping_and_overflowing_bricks() {
     }];
     assert!(DsAmrTransport3D::new(&device, 0, &overflow, &[]).is_err());
 }
+
+#[test]
+fn local_material_transfer_matches_cpu_across_refinement() {
+    use physis_space::refine::thermal::{ThermalGrid, Transport};
+    let Some((device, _guard)) = device_or_skip("local thermal transfer") else {
+        return;
+    };
+    let mut cpu = mixed_patch();
+    let mut materials = Vec::new();
+    let fields = ThermalGrid::new([32, 16, 8], 1., |index| {
+        let capacity = if index[0] < 8 { 2. } else { 5. };
+        let alpha = if index[0] < 8 { 0.1 } else { 0.25 };
+        materials.push([capacity, alpha * capacity]);
+        (alpha, capacity)
+    })
+    .unwrap();
+    let bricks = gpu_bricks(&cpu);
+    let views: Vec<_> = bricks
+        .iter()
+        .map(|(values, level, tile)| AmrBrick3D {
+            level: *level,
+            tile: *tile,
+            values,
+        })
+        .collect();
+    let mut gpu =
+        DsAmrTransport3D::new_with_materials(&device, 1, &views, &[], &materials).unwrap();
+    let flow = Flow3::new([0.; 3]);
+    for _ in 0..3 {
+        cpu.advance_transport(&flow, 0.5, Transport::Thermal(&fields));
+        gpu.advance([0.; 3], 0.5).unwrap();
+    }
+    let expected = gpu_bricks(&cpu);
+    let actual = gpu.read_bricks().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (got, (values, _, _)) in actual.iter().zip(expected) {
+        for (a, b) in got.iter().zip(values) {
+            assert!((a - b).abs() < 1e-10, "GPU {a} vs CPU {b}");
+        }
+    }
+    assert!((gpu.register_traffic() - cpu.stats().register_traffic).abs() < 1e-9);
+}

@@ -648,8 +648,8 @@ impl MomentumBalance3D {
         add3(&mut total, &self.impulse.body);
         add3(&mut total, &self.impulse.buoyancy);
         add3(&mut total, &self.impulse.drag);
-        for k in 0..3 {
-            total[k] += self.inflow[k] - self.outflow[k];
+        for (k, sum) in total.iter_mut().enumerate() {
+            *sum += self.inflow[k] - self.outflow[k];
         }
         let mut accumulated = [0.0; 3];
         let mut residual = [0.0; 3];
@@ -1210,6 +1210,58 @@ impl IncompressibleFlow3D {
             .with_bounds(momentum3d::cell_bounds(self.config.bounds))
     }
 
+    /// Projects heat transport in a closed tank relative to a rigid body.
+    ///
+    /// Moving the material mask transfers the swept volume separately. Set
+    /// its normal flux to zero here, then restore zero divergence in the
+    /// remaining fluid. Merely deleting the body faces creates local sources
+    /// even in a constant temperature field.
+    pub fn relative_thermal_velocity(
+        &self,
+        region: &Region3D,
+    ) -> Result<FaceVector3D, FlowError3D> {
+        if !region.matches(&self.grid) {
+            return Err(FlowError3D::SolidGridMismatch);
+        }
+        let close_faces = |velocity: &mut FaceVector3D| {
+            for (i, j, k) in region.cells() {
+                velocity.x.set_value(i, j, k, 0.0);
+                velocity.x.set_value(i + 1, j, k, 0.0);
+                velocity.y.set_value(i, j, k, 0.0);
+                velocity.y.set_value(i, j + 1, k, 0.0);
+                velocity.z.set_value(i, j, k, 0.0);
+                velocity.z.set_value(i, j, k + 1, 0.0);
+            }
+        };
+        let mut velocity = self.velocity.clone();
+        close_faces(&mut velocity);
+        let mut rhs = velocity.divergence();
+        for (i, j, k) in self.grid.iter_cells() {
+            rhs.set_value(i, j, k, -rhs.value(i as isize, j as isize, k as isize));
+        }
+        let tolerance = 1e-12;
+        let poisson = pressure3d::solve_with_initial(
+            &rhs,
+            None,
+            tolerance,
+            25_000,
+            crate::Bounds3D::neumann(),
+            Some(region),
+        );
+        if !poisson.residual.is_finite() || poisson.residual > tolerance {
+            return Err(FlowError3D::PressureFailed {
+                iterations: poisson.iterations,
+                residual: poisson.residual,
+            });
+        }
+        let gradient = poisson.pressure.gradient();
+        velocity.x.axpy(-1.0, &gradient.x);
+        velocity.y.axpy(-1.0, &gradient.y);
+        velocity.z.axpy(-1.0, &gradient.z);
+        close_faces(&mut velocity);
+        Ok(velocity)
+    }
+
     /// Transport model used only to query the stability limit.
     fn stability_model(&self) -> AdvectionDiffusion3D {
         let mut model =
@@ -1522,6 +1574,26 @@ impl IncompressibleFlow3D {
                     &brinkman,
                     dt,
                 );
+                if let Some(body) = body
+                    && bounds == FlowBounds3D::no_slip()
+                    && body.cells().any(|(i, j, k)| {
+                        i == 0 || j == 0 || k == 0 || i + 1 == nx || j + 1 == ny || k + 1 == nz
+                    })
+                {
+                    let faces = crate::flow::contact_velocities(
+                        body.cells().map(|(i, j, k)| [i, j, k]),
+                        [nx, ny, nz],
+                        [grid.dx(), grid.dy(), grid.dz()],
+                        |[i, j, k]| body.contains(i, j, k),
+                        |axis, [i, j, k]| {
+                            [&u_pred, &v_pred, &w_pred][axis]
+                                .value(i as isize, j as isize, k as isize)
+                        },
+                    );
+                    for (axis, [i, j, k], value) in faces {
+                        [&mut u_pred, &mut v_pred, &mut w_pred][axis].set_value(i, j, k, value);
+                    }
+                }
                 let after = self.weighted_velocity(&u_pred, &v_pred, &w_pred);
                 let after_moment =
                     balance3d::angular_momentum(&u_pred, &v_pred, &w_pred, &grid, self.body_pivot);
@@ -2281,6 +2353,12 @@ impl IncompressibleFlow3D {
             balance3d::weighted_y(v, &self.grid),
             balance3d::weighted_z(w, &self.grid),
         ]
+    }
+
+    /// Courant number of the current field, including a device projection
+    /// that replaced the provisional velocity after prediction.
+    pub fn projected_courant(&self, dt: f64, cfl: &CflControl3D) -> f64 {
+        cfl.local_cfl(&self.stability_model(), dt).max_abs()
     }
 
     fn courant(
@@ -4619,14 +4697,23 @@ mod pressure3d {
         let mut ap = vec![0.0; count];
         apply(&x, &mut ap);
         let mut r: Vec<f64> = b.iter().zip(&ap).map(|(b, ap)| b - ap).collect();
+        let b_norm = norm(&b).max(f64::MIN_POSITIVE);
+        let mut residual = norm(&r) / b_norm;
+        // A rapid change in body motion or forcing can make the previous
+        // pressure a worse guess than zero. Avoid subtracting a much larger
+        // potential to recover a tiny correction in a singular system.
+        if residual > 1.0 {
+            x.fill(0.);
+            r.copy_from_slice(&b);
+            residual = norm(&r) / b_norm;
+        }
         let mut z = vec![0.0; count];
         precondition(&r, &mut z);
         let mut p = z.clone();
         let mut rz = dot(&r, &z);
-        let b_norm = norm(&b).max(f64::MIN_POSITIVE);
 
         let mut iterations = 0;
-        let mut residual = norm(&r) / b_norm;
+
         let mut since_restart = 0usize;
         while residual.is_finite() && residual > tolerance && iterations < max_iterations {
             if !rz.is_finite() || rz == 0.0 {

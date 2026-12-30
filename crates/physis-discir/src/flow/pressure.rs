@@ -259,14 +259,23 @@ pub(crate) fn solve_with_initial(
     let mut ap = vec![0.0; count];
     apply(&x, &mut ap);
     let mut r: Vec<f64> = b.iter().zip(&ap).map(|(b, ap)| b - ap).collect();
+    let b_norm = norm(&b).max(f64::MIN_POSITIVE);
+    let mut residual = norm(&r) / b_norm;
+    // A rapid change in body motion or forcing can make the previous
+    // pressure a worse guess than zero. Avoid subtracting a much larger
+    // potential to recover a tiny correction in a singular system.
+    if residual > 1.0 {
+        x.fill(0.);
+        r.copy_from_slice(&b);
+        residual = norm(&r) / b_norm;
+    }
     let mut z = vec![0.0; count];
     precondition(&r, &mut z, &mut work);
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
-    let b_norm = norm(&b).max(f64::MIN_POSITIVE);
 
     let mut iterations = 0;
-    let mut residual = norm(&r) / b_norm;
+
     let mut since_restart = 0usize;
     while residual.is_finite() && residual > tolerance && iterations < max_iterations {
         if !rz.is_finite() || rz == 0.0 {

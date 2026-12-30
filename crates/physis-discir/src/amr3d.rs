@@ -63,6 +63,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use physis_space::Key3;
+use physis_space::refine::thermal::{ThermalGrid, Transport};
 
 use crate::advection3d::{AdvectionDiffusion3D, face_fluxes3d};
 use crate::field3d::{FaceVector3D, Scalar3D};
@@ -206,95 +207,57 @@ struct CellId3 {
     gz: i64,
 }
 
-impl CellId3 {
-    /// Physical extent of this cell along `axis`, in base cells.
-    fn extent(&self, axis: usize) -> (f64, f64) {
-        let h = cell_size(self.level);
-        let g = match axis {
-            0 => self.gx,
-            1 => self.gy,
-            _ => self.gz,
-        } as f64;
-        (g * h, (g + 1.0) * h)
-    }
-}
-
-/// Dense read-only snapshot of every stored cell, indexed per level.
-///
-/// Building it is a flat fill of at most one vector per level, and a lookup
-/// is an array read instead of a hash probe, which keeps the debug-build
-/// sweep fast.
-struct DenseView {
+/// A read-only directory of live bricks. Use one pointer per brick slot up
+/// to the finest *occupied* level, without copying any cell temperatures.
+struct BrickView<'a> {
     max_level: u8,
     dims: Vec<[usize; 3]>,
     offset: Vec<usize>,
-    values: Vec<f64>,
-    occupied: Vec<bool>,
+    bricks: Vec<Option<&'a Brick3D>>,
 }
 
-impl DenseView {
-    fn of(patch: &Patch3D) -> Self {
+impl<'a> BrickView<'a> {
+    fn of(patch: &'a Patch3D) -> Self {
         let extent = patch.base_extent();
-        let max_level = patch.max_level;
+        let max_level = patch.used_max_level();
         let mut dims = Vec::new();
         let mut offset = Vec::new();
         let mut total = 0usize;
         for level in 0..=max_level {
-            let scale = 1i64 << level;
-            let level_dims = [
-                (extent[0] * scale).max(1) as usize,
-                (extent[1] * scale).max(1) as usize,
-                (extent[2] * scale).max(1) as usize,
-            ];
+            let level_dims = extent.map(|n| (n as usize / BRICK_SIDE) << level);
             dims.push(level_dims);
             offset.push(total);
-            total += level_dims[0] * level_dims[1] * level_dims[2];
+            total += level_dims.iter().product::<usize>();
         }
-        let mut values = vec![0.0f64; total];
-        let mut occupied = vec![false; total];
-        let side = BRICK_SIDE as i64;
+        let mut bricks = vec![None; total];
         for (key, brick) in &patch.bricks {
             let level = key.level() as usize;
             let [nx, ny, _] = dims[level];
-            let tile = key.tile();
-            for k in 0..BRICK_SIDE {
-                for j in 0..BRICK_SIDE {
-                    for i in 0..BRICK_SIDE {
-                        let gx = (i64::from(tile[0]) * side + i as i64) as usize;
-                        let gy = (i64::from(tile[1]) * side + j as i64) as usize;
-                        let gz = (i64::from(tile[2]) * side + k as i64) as usize;
-                        let slot = offset[level] + (gz * ny + gy) * nx + gx;
-                        values[slot] = brick.value(i, j, k);
-                        occupied[slot] = true;
-                    }
-                }
-            }
+            let [x, y, z] = key.tile().map(|v| v as usize);
+            bricks[offset[level] + (z * ny + y) * nx + x] = Some(brick);
         }
         Self {
             max_level,
             dims,
             offset,
-            values,
-            occupied,
+            bricks,
         }
     }
 
-    fn slot(&self, id: CellId3) -> Option<usize> {
-        if id.level > self.max_level || id.gx < 0 || id.gy < 0 || id.gz < 0 {
-            return None;
-        }
+    fn brick(&self, id: CellId3) -> Option<&Brick3D> {
         let level = id.level as usize;
-        let [nx, ny, nz] = self.dims[level];
-        let (gx, gy, gz) = (id.gx as usize, id.gy as usize, id.gz as usize);
-        if gx >= nx || gy >= ny || gz >= nz {
+        let [nx, ny, nz] = *self.dims.get(level)?;
+        let [x, y, z] = [id.gx, id.gy, id.gz].map(|v| v as usize / BRICK_SIDE);
+        if x >= nx || y >= ny || z >= nz {
             return None;
         }
-        let slot = self.offset[level] + (gz * ny + gy) * nx + gx;
-        self.occupied[slot].then_some(slot)
+        self.bricks[self.offset[level] + (z * ny + y) * nx + x]
     }
 
     fn get(&self, id: CellId3) -> Option<f64> {
-        self.slot(id).map(|slot| self.values[slot])
+        let brick = self.brick(id)?;
+        let [i, j, k] = [id.gx, id.gy, id.gz].map(|v| v as usize % BRICK_SIDE);
+        Some(brick.value(i, j, k))
     }
 
     /// Cell containing a point, searched by level until the unique owner is
@@ -308,7 +271,7 @@ impl DenseView {
                 gy: (p[1] / h).floor() as i64,
                 gz: (p[2] / h).floor() as i64,
             };
-            if self.slot(id).is_some() {
+            if self.brick(id).is_some() {
                 return Some(id);
             }
         }
@@ -668,10 +631,6 @@ impl Patch3D {
         false
     }
 
-    fn dense_view(&self) -> DenseView {
-        DenseView::of(self)
-    }
-
     /// Offset of a level-`level` cell's lower corner, in base cells.
     fn corner(level: u8, gx: i64, gy: i64, gz: i64) -> [f64; 3] {
         let h = cell_size(level);
@@ -680,7 +639,7 @@ impl Patch3D {
 
     /// Largest physical gradient (value change per base cell) in each brick.
     pub fn gradients(&self) -> BTreeMap<Key3, f64> {
-        let view = self.dense_view();
+        let view = BrickView::of(self);
         let side = BRICK_SIDE as i64;
         let mut out = BTreeMap::new();
         for (key, brick) in &self.bricks {
@@ -975,43 +934,49 @@ impl Patch3D {
         {
             return;
         }
+        self.advance_transport(flow, dt, Transport::Uniform(diffusivity));
+    }
+
+    /// Subcycle a scalar or a temperature field with local heat capacities.
+    /// Returns the net advected heat received through exterior faces in
+    /// thermal mode. The generic scalar patch has impermeable walls.
+    pub fn advance_transport(&mut self, flow: &Flow3, dt: f64, transport: Transport<'_, 3>) -> f64 {
+        if dt <= 0.0 {
+            return 0.0;
+        }
+        if let Transport::Thermal(fields) = transport {
+            assert_eq!(fields.dimensions(), self.base_extent().map(|d| d as usize));
+        }
         let max_level = self.used_max_level();
-        // A level-l step lasts dt * h. Diffusion scales as 1/h², and
-        // centre spacing across a coarse-fine face is at least h/2.
-        // Bound the sum of outgoing weights even at the finest level.
-        let cycles = if diffusivity > 0.0 {
-            let speed = flow.velocity.iter().map(|v| v.abs()).sum::<f64>();
-            let rate =
-                speed + 4.0 * flow.velocity.len() as f64 * diffusivity / cell_size(max_level);
-            let total = dt * rate;
-            if !rate.is_finite() || !total.is_finite() {
-                return;
-            }
-            total.ceil().max(1.0) as usize
-        } else {
-            1
-        };
+        let cycles = transport.cycles(flow.velocity, dt, max_level);
+        let mut deltas = Vec::new();
+        let mut boundary_heat = 0.0;
         for _ in 0..cycles {
-            self.advance_cycle(flow, dt / cycles as f64, diffusivity, max_level);
+            boundary_heat += self.step_level(
+                0,
+                max_level,
+                flow,
+                dt / cycles as f64,
+                transport,
+                &mut deltas,
+            );
+            let pending = self.pending_mass();
+            self.stats.peak_pending = self.stats.peak_pending.max(pending);
         }
+        boundary_heat
     }
 
-    fn advance_cycle(&mut self, flow: &Flow3, dt: f64, diffusivity: f64, max_level: u8) {
-        let substeps = 1u32 << max_level;
-        for sub in 0..substeps {
-            for level in 0..=max_level {
-                if sub % (1u32 << (max_level - level)) != 0 {
-                    continue;
-                }
-                let step_dt = dt / f64::from(1u32 << level);
-                self.step_level(level, flow, step_dt, diffusivity);
-            }
-        }
-        let pending = self.pending_mass();
-        self.stats.peak_pending = self.stats.peak_pending.max(pending);
-    }
-
-    fn step_level(&mut self, level: u8, flow: &Flow3, dt: f64, diffusivity: f64) {
+    fn step_level(
+        &mut self,
+        level: u8,
+        max_level: u8,
+        flow: &Flow3,
+        dt: f64,
+        transport: Transport<'_, 3>,
+        deltas: &mut Vec<f64>,
+    ) -> f64 {
+        let mut boundary_heat = 0.0;
+        let diffusivity = transport.max_diffusivity();
         let volume = cell_size(level).powi(3);
         let entries: Vec<(CellId3, f64)> = self
             .registers
@@ -1024,7 +989,17 @@ impl Patch3D {
             self.add_cell(id, mass / volume);
         }
 
-        let view = self.dense_view();
+        // Keep this level at the start of its time window while its children
+        // compute both interface transfers. Updating only the same-level
+        // faces first would give the children a partially advanced donor.
+        if level < max_level {
+            for _ in 0..2 {
+                boundary_heat +=
+                    self.step_level(level + 1, max_level, flow, dt * 0.5, transport, deltas);
+            }
+        }
+
+        let view = BrickView::of(self);
         let keys: Vec<Key3> = self
             .bricks
             .keys()
@@ -1033,109 +1008,78 @@ impl Patch3D {
             .collect();
         let side = BRICK_SIDE as i64;
         let h = cell_size(level);
-        let max_level = self.max_level;
-        // Fine enough to resolve any neighbour cell at the patch's finest
-        // level across the face.
-        let subs = 1usize << (max_level - level);
-        let step = h / subs as f64;
         let eps = h * 1e-9;
-
         let mut register: Vec<(CellId3, f64)> = Vec::new();
-        for key in keys {
+        deltas.clear();
+        for key in &keys {
             let tile = key.tile();
-            let mut deltas = vec![0.0f64; BRICK_SIDE * BRICK_SIDE * BRICK_SIDE];
+            let brick = &self.bricks[key];
             for k in 0..BRICK_SIDE {
                 for j in 0..BRICK_SIDE {
                     for i in 0..BRICK_SIDE {
                         let gx = i64::from(tile[0]) * side + i as i64;
                         let gy = i64::from(tile[1]) * side + j as i64;
                         let gz = i64::from(tile[2]) * side + k as i64;
-                        let id = CellId3 { level, gx, gy, gz };
-                        let Some(value) = view.get(id) else {
-                            continue;
-                        };
-                        let origin = Self::corner(level, gx, gy, gz);
-                        let mut delta = 0.0f64;
+                        let value = brick.value(i, j, k);
+                        let local = transport.at(level, [gx, gy, gz]);
+                        let centre = Self::corner(level, gx, gy, gz).map(|x| x + 0.5 * h);
+                        let mut delta = 0.0;
                         for axis in 0..3usize {
                             let velocity = flow.velocity[axis];
                             if velocity == 0.0 && diffusivity == 0.0 {
                                 continue;
                             }
-                            let (b, c) = match axis {
-                                0 => (1usize, 2usize),
-                                1 => (0usize, 2usize),
-                                _ => (0usize, 1usize),
-                            };
-                            for sign in [1i8, -1i8] {
-                                let face = if sign > 0 {
-                                    origin[axis] + h
-                                } else {
-                                    origin[axis]
-                                };
-                                let t0 = origin[b];
-                                let t1 = origin[c];
-
-                                // Fast path: one cell owns the whole face.
-                                let mut centre = [0.0f64; 3];
-                                centre[axis] = face + f64::from(sign) * eps;
-                                centre[b] = t0 + 0.5 * h;
-                                centre[c] = t1 + 0.5 * h;
-                                let covered = view.lookup(centre).filter(|nb| {
-                                    nb.level <= level
-                                        && covers_face(nb, b, c, t0, t0 + h, t1, t1 + h)
-                                });
-                                let flux = |nb: CellId3| {
-                                    let other = view.get(nb).unwrap();
-                                    let self_upwind = (velocity > 0.0) == (sign > 0);
-                                    let upwind = if self_upwind { value } else { other };
-                                    let distance = 0.5 * (h + cell_size(nb.level));
-                                    f64::from(sign) * velocity * upwind
-                                        + diffusivity * (value - other) / distance
-                                };
-                                if let Some(nb) = covered {
-                                    let transfer = flux(nb) * h * h * dt;
-                                    delta -= transfer / volume;
-                                    if nb.level < level {
-                                        register.push((nb, transfer));
+                            for sign in [1.0, -1.0] {
+                                let mut probe = centre;
+                                probe[axis] += sign * (0.5 * h + eps);
+                                let Some(nb) = view.lookup(probe) else {
+                                    if let Transport::Thermal(fields) = transport {
+                                        let amount = sign * velocity * value * h * h * dt;
+                                        delta -= amount / volume;
+                                        boundary_heat -= amount * local.capacity * fields.volume(0);
                                     }
                                     continue;
+                                };
+                                // Dyadic cells are aligned. A same-level or coarser
+                                // neighbour covers the entire face. Otherwise every
+                                // subface belongs to a finer cell and is handled there.
+                                if nb.level > level {
+                                    continue;
                                 }
-
-                                for sb in 0..subs {
-                                    for sc in 0..subs {
-                                        let mut p = [0.0f64; 3];
-                                        p[axis] = face + f64::from(sign) * eps;
-                                        p[b] = t0 + (sb as f64 + 0.5) * step;
-                                        p[c] = t1 + (sc as f64 + 0.5) * step;
-                                        let Some(nb) = view.lookup(p) else {
-                                            continue;
-                                        };
-                                        if nb.level > level {
-                                            continue;
-                                        }
-                                        let transfer = flux(nb) * step * step * dt;
-                                        delta -= transfer / volume;
-                                        if nb.level < level {
-                                            register.push((nb, transfer));
-                                        }
-                                    }
+                                let adjacent = transport.at(nb.level, [nb.gx, nb.gy, nb.gz]);
+                                let other = view.get(nb).unwrap();
+                                let flux = local.flux(
+                                    adjacent,
+                                    h,
+                                    cell_size(nb.level),
+                                    sign * velocity,
+                                    value,
+                                    other,
+                                );
+                                let transfer = flux * h * h * dt;
+                                delta -= transfer / (volume * local.capacity);
+                                if nb.level < level {
+                                    register.push((nb, transfer / adjacent.capacity));
                                 }
                             }
                         }
-                        deltas[(k * BRICK_SIDE + j) * BRICK_SIDE + i] = delta;
+                        deltas.push(delta);
                     }
                 }
             }
-            if let Some(brick) = self.bricks.get_mut(&key) {
-                for (slot, delta) in brick.values_mut().iter_mut().zip(&deltas) {
-                    *slot += delta;
-                }
+        }
+        // Keep one old-time view until the entire level has been evaluated.
+        for (key, updates) in keys.iter().zip(deltas.chunks_exact(BRICK_SIDE.pow(3))) {
+            let brick = self.bricks.get_mut(key).unwrap();
+            for (slot, delta) in brick.values_mut().iter_mut().zip(updates) {
+                *slot += delta;
             }
         }
         for (id, mass) in register {
             *self.registers.entry(id).or_insert(0.0) += mass;
             self.stats.register_traffic += mass.abs();
         }
+        boundary_heat
     }
 
     /// Every brick in the patch as `(key, level, values)` for inspection.
@@ -1150,13 +1094,6 @@ impl Patch3D {
     pub fn keys(&self) -> BTreeSet<Key3> {
         self.bricks.keys().copied().collect()
     }
-}
-
-/// Whether a neighbour cell spans the whole tangential face.
-fn covers_face(nb: &CellId3, b: usize, c: usize, b0: f64, b1: f64, c0: f64, c1: f64) -> bool {
-    let (nb_b0, nb_b1) = nb.extent(b);
-    let (nb_c0, nb_c1) = nb.extent(c);
-    nb_b0 <= b0 && nb_b1 >= b1 && nb_c0 <= c0 && nb_c1 >= c1
 }
 
 /// Tuning for the adaptive 3D run.
@@ -1204,6 +1141,7 @@ pub struct AmrDomain3D {
     patch: Patch3D,
     config: AmrConfig3D,
     refining: bool,
+    thermal: Option<ThermalGrid<3>>,
 }
 
 impl AmrDomain3D {
@@ -1217,6 +1155,7 @@ impl AmrDomain3D {
             patch,
             config,
             refining: true,
+            thermal: None,
         })
     }
 
@@ -1231,7 +1170,38 @@ impl AmrDomain3D {
             patch,
             config,
             refining: false,
+            thermal: None,
         })
+    }
+
+    /// Attach cell-centred physical coefficients from the base grid. Children
+    /// inherit the base material. The uniform capacity and diffusivity in the
+    /// configuration no longer control the transport or energy ledger.
+    pub fn with_thermal_fields(
+        mut self,
+        diffusivity: &Scalar3D,
+        capacity: &Scalar3D,
+    ) -> Result<Self, String> {
+        let grid = diffusivity.grid();
+        let dimensions = [grid.nx(), grid.ny(), grid.nz()];
+        if diffusivity.location() != Location3D::Cell
+            || capacity.location() != Location3D::Cell
+            || !capacity.on_grid(grid)
+            || dimensions != self.patch.base_extent().map(|v| v as usize)
+            || (grid.dy() - grid.dx()).abs() > 1e-12 * grid.dx()
+            || (grid.dz() - grid.dx()).abs() > 1e-12 * grid.dx()
+        {
+            return Err(
+                "AMR thermal fields must share the isotropic base grid at cell centres".into(),
+            );
+        }
+        self.thermal = Some(ThermalGrid::new(dimensions, grid.dx(), |[i, j, k]| {
+            (
+                diffusivity.value(i as isize, j as isize, k as isize),
+                capacity.value(i as isize, j as isize, k as isize),
+            )
+        })?);
+        Ok(self)
     }
 
     pub fn patch(&self) -> &Patch3D {
@@ -1251,9 +1221,26 @@ impl AmrDomain3D {
         self.patch.mass()
     }
 
-    /// Capacity-weighted volume integral (`capacity * mass`).
+    /// Capacity-weighted volume integral in physical units for thermal fields.
     pub fn energy(&self) -> f64 {
-        self.config.capacity * self.patch.mass()
+        let Some(fields) = &self.thermal else {
+            return self.config.capacity * self.patch.mass();
+        };
+        let mut sum = crate::KahanSum::new();
+        for (key, brick) in self.patch.bricks() {
+            let level = key.level();
+            let volume = fields.volume(level);
+            let origin = key.tile().map(|v| i64::from(v) * BRICK_SIDE as i64);
+            for (mut offset, &temperature) in brick.values().iter().enumerate() {
+                let cell = origin.map(|base| {
+                    let global = base + (offset % BRICK_SIDE) as i64;
+                    offset /= BRICK_SIDE;
+                    global
+                });
+                sum.add(fields.at(level, cell).capacity * temperature * volume);
+            }
+        }
+        sum.value()
     }
 
     /// Number of cells at each level, indexed by level.
@@ -1273,7 +1260,9 @@ impl AmrDomain3D {
     pub fn indicators(&self) -> BTreeMap<Key3, f64> {
         match self.config.indicator {
             Indicator::Gradient => self.patch.gradients(),
-            Indicator::FluxResidual => flux_residuals(&self.patch, &self.config),
+            Indicator::FluxResidual => {
+                flux_residuals(&self.patch, &self.config, self.thermal.as_ref())
+            }
         }
     }
 
@@ -1303,7 +1292,11 @@ impl AmrDomain3D {
                 merged.insert(parent);
             }
         }
-        let second = self.indicators();
+        let second = if merged.is_empty() {
+            first
+        } else {
+            self.indicators()
+        };
         for (key, indicator) in second {
             if indicator > config.refine_threshold
                 && key.level() < config.max_level
@@ -1317,19 +1310,27 @@ impl AmrDomain3D {
 
     /// Advances the patch by one coarse interval.
     pub fn advance(&mut self) {
+        self.advance_interval();
+        if self.thermal.is_some() {
+            // A caller may read the temperature field or regrid immediately.
+            self.patch.flush_registers();
+        }
+    }
+
+    fn advance_interval(&mut self) -> f64 {
         let flow = Flow3::new(self.config.velocity);
+        let transport = match &self.thermal {
+            Some(fields) => Transport::Thermal(fields),
+            None => Transport::Uniform(self.config.diffusivity),
+        };
         self.patch
-            .advance_with_diffusion(&flow, self.config.dt, self.config.diffusivity);
+            .advance_transport(&flow, self.config.dt, transport)
     }
 
     /// Runs `intervals` coarse intervals and measures the outcome.
     pub fn run(&mut self, intervals: u32) -> AmrRunReport3D {
-        let diffusivity = self.config.diffusivity;
-        self.run_with(intervals, |patch, dt, velocity| {
-            patch.advance_with_diffusion(&Flow3::new(velocity), dt, diffusivity);
-            Ok(())
-        })
-        .expect("the CPU brick advance cannot fail")
+        self.run_intervals(intervals, |domain| Ok(domain.advance_interval()))
+            .expect("the CPU brick advance cannot fail")
     }
 
     /// Runs `intervals` coarse intervals, delegating the brick stepping of
@@ -1341,6 +1342,8 @@ impl AmrDomain3D {
     /// interval after `adapt`, and must leave the updated brick values
     /// and the pending coarse–fine register in the patch.
     ///
+    /// External steppers must use the configured materials and closed boundaries.
+    ///
     /// # Errors
     ///
     /// Returns whatever error `advance` reports.
@@ -1348,16 +1351,32 @@ impl AmrDomain3D {
     where
         F: FnMut(&mut Patch3D, f64, [f64; 3]) -> Result<(), String>,
     {
+        self.run_intervals(intervals, |domain| {
+            advance(&mut domain.patch, domain.config.dt, domain.config.velocity)?;
+            domain.patch.observe_pending();
+            Ok(0.)
+        })
+    }
+
+    fn run_intervals(
+        &mut self,
+        intervals: u32,
+        mut advance: impl FnMut(&mut Self) -> Result<f64, String>,
+    ) -> Result<AmrRunReport3D, String> {
         let clock = Instant::now();
+        self.patch.flush_registers();
+        let mut boundary_heat = crate::KahanSum::new();
         let mass_start = self.mass();
         let energy_start = self.energy();
         let before = self.patch.stats();
-        for _ in 0..intervals {
+        for interval in 0..intervals {
+            if interval != 0 && self.thermal.is_some() {
+                self.patch.flush_registers();
+            }
             if self.refining {
                 self.adapt();
             }
-            advance(&mut self.patch, self.config.dt, self.config.velocity)?;
-            self.patch.observe_pending();
+            boundary_heat.add(advance(self)?);
         }
         let in_flight = self.patch.pending_net();
         let closed = self.patch.flush_registers();
@@ -1382,6 +1401,7 @@ impl AmrDomain3D {
             mass_end,
             energy_start,
             energy_end,
+            boundary_heat: boundary_heat.value(),
             cells_per_level: self.cells_per_level(),
             elapsed: clock.elapsed(),
         })
@@ -1427,6 +1447,8 @@ pub struct AmrRunReport3D {
     pub mass_end: f64,
     pub energy_start: f64,
     pub energy_end: f64,
+    /// Net heat entering through the outer boundary, in joules.
+    pub boundary_heat: f64,
     /// Cells at each level, indexed by level.
     pub cells_per_level: Vec<usize>,
     pub elapsed: Duration,
@@ -1443,9 +1465,9 @@ impl AmrRunReport3D {
         relative(self.mass_drift(), self.mass_start)
     }
 
-    /// Absolute change in the capacity-weighted total.
+    /// Signed heat balance after accounting for boundary transport.
     pub fn energy_drift(&self) -> f64 {
-        self.energy_end - self.energy_start
+        self.energy_end - self.energy_start - self.boundary_heat
     }
 
     /// [`Self::energy_drift`] relative to the initial total.
@@ -1606,21 +1628,22 @@ fn relative(drift: f64, initial: f64) -> f64 {
 }
 
 /// Largest flux divergence of the `AdvectionDiffusion3D` model in each brick.
-fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> {
+fn flux_residuals(
+    patch: &Patch3D,
+    config: &AmrConfig3D,
+    thermal: Option<&ThermalGrid<3>>,
+) -> BTreeMap<Key3, f64> {
     let side = BRICK_SIDE;
     let padded = side + 2;
+    let view = BrickView::of(patch);
     let extent = patch.base_extent();
-    if extent[0] <= 0 || extent[1] <= 0 || extent[2] <= 0 {
-        return BTreeMap::new();
-    }
-    let extent_x = extent[0] as f64;
-    let extent_y = extent[1] as f64;
-    let extent_z = extent[2] as f64;
-    let view = DenseView::of(patch);
     let mut out = BTreeMap::new();
     for (key, _) in patch.bricks() {
         let level = key.level();
         let h = cell_size(level);
+        // The brick halo is inside the padded grid. Extend boundary cells
+        // there for Neumann walls, sampling neighbours at internal faces.
+        let last = extent.map(|n| (n << level) - 1);
         let tile = key.tile();
         let base_x = i64::from(tile[0]) * side as i64;
         let base_y = i64::from(tile[1]) * side as i64;
@@ -1642,33 +1665,37 @@ fn flux_residuals(patch: &Patch3D, config: &AmrConfig3D) -> BTreeMap<Key3, f64> 
             continue;
         };
         let mut state = Scalar3D::cell(grid.clone());
-        let max_x = (extent_x - 0.5 * h).max(0.5 * h);
-        let max_y = (extent_y - 0.5 * h).max(0.5 * h);
-        let max_z = (extent_z - 0.5 * h).max(0.5 * h);
+        let mut diffusivity =
+            Scalar3D::constant(grid.clone(), Location3D::Cell, config.diffusivity);
+        let mut capacity = Scalar3D::constant(grid.clone(), Location3D::Cell, config.capacity);
         for pz in 0..padded {
             for py in 0..padded {
                 for px in 0..padded {
-                    let x = ((base_x + px as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_x);
-                    let y = ((base_y + py as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_y);
-                    let z = ((base_z + pz as i64 - 1) as f64 * h + 0.5 * h).clamp(0.5 * h, max_z);
+                    let cell = [
+                        (base_x + px as i64 - 1).clamp(0, last[0]),
+                        (base_y + py as i64 - 1).clamp(0, last[1]),
+                        (base_z + pz as i64 - 1).clamp(0, last[2]),
+                    ];
+                    let point = cell.map(|i| (i as f64 + 0.5) * h);
                     let value = view
-                        .lookup([x, y, z])
+                        .lookup(point)
                         .and_then(|id| view.get(id))
                         .unwrap_or(0.0);
                     state.set_value(px, py, pz, value);
+                    if let Some(fields) = thermal {
+                        let m = fields.at(level, cell);
+                        diffusivity.set_value(px, py, pz, m.conductivity / m.capacity);
+                        capacity.set_value(px, py, pz, m.capacity);
+                    }
                 }
             }
         }
         state.set_bounds(Bounds3D::neumann());
         let model = AdvectionDiffusion3D::from_fields(
             FaceVector3D::uniform(&grid, config.velocity),
-            Scalar3D::constant(grid.clone(), Location3D::Cell, config.diffusivity),
+            diffusivity,
         )
-        .with_capacity(Scalar3D::constant(
-            grid.clone(),
-            Location3D::Cell,
-            config.capacity,
-        ))
+        .with_capacity(capacity)
         .with_scheme(AdvectionScheme::Upwind)
         .with_bounds(Bounds3D::neumann());
         let fluxes = face_fluxes3d(&state, &model);
@@ -1729,4 +1756,21 @@ mod review_fix_tests {
             .advance_with_diffusion(&Flow3::new([f64::NAN, 0.0, 0.0]), 0.1, 0.0);
         assert_eq!(domain.mass(), mass_before);
     }
+}
+
+#[test]
+fn brick_directory_tracks_occupied_levels() {
+    let mut patch = Patch3D::new(3, [2, 1, 1]).unwrap();
+    let view = BrickView::of(&patch);
+    assert_eq!(view.bricks.len(), 2);
+    assert_eq!(view.max_level, 0);
+    let first = Key3::new(0, [0; 3]);
+    patch.split(first).unwrap();
+    let view = BrickView::of(&patch);
+    assert_eq!(view.bricks.len(), 2 + 2 * 8);
+    assert_eq!(view.lookup([7.9, 0.1, 2.0]).unwrap().level, 1);
+    assert_eq!(view.lookup([8.0, 0.1, 2.0]).unwrap().level, 0);
+    assert!(view.lookup([-0.01, 0.1, 2.0]).is_none());
+    patch.merge(first).unwrap();
+    assert_eq!(BrickView::of(&patch).bricks.len(), 2);
 }

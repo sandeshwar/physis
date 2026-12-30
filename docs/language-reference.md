@@ -153,6 +153,8 @@ whose operands disagree), then at the enclosing statement or binding, and
 otherwise at the declaration header. They report:
 
 - unknown domains, materials, bodies, fields and boundary variables;
+- cyclic property references, repeated bindings and duplicate declarations
+  of the same kind. A species and its concentration field can share a name;
 - unparseable units and dimensionally unbalanced equations, assignments,
   `let` annotations and field declarations;
 - illegal differential-operator operands and inconsistent topological forms;
@@ -435,9 +437,12 @@ The spelling of a derivative and the effective frame are then checked:
 | Source | AST | Rule |
 | --- | --- | --- |
 | `∂T/∂t`, `∂/∂t T`, `d/dt(T)` | `Expr::Partial { var, .. }` | legal for Eulerian quantities; rejected on a Lagrangian quantity |
+| `∂T/∂x`, `∂T/∂y`, `∂T/∂z` | `Expr::Partial { var, .. }` | divide the dimension by length and preserve the frame |
 | `DT/Dt`, `D/Dt(T)` | `Expr::MaterialDerivative` | legal for Lagrangian quantities; rejected on a Eulerian quantity |
 
-`d/dt` hard-codes `var` to `t`; `∂` accepts any identifier. A term that combines
+`d/dt` fixes the variable to `t`. The checker accepts `t`, `x`, `y` and `z`
+after `∂`. Only `∂/∂t` and `D/Dt` count as time derivatives for a
+conservation claim. A term that combines
 Eulerian and Lagrangian quantities, or an equation whose two sides mix frames,
 is rejected: use an explicit frame conversion or a material derivative to make
 the relationship explicit.
@@ -831,7 +836,8 @@ diag/field.phys:1:9: error: expected `:`
 
 Fields may carry an explicit `[frame: eulerian|lagrangian]` attribute; a
 top-level field is Eulerian by construction, so an explicit `lagrangian` is
-rejected. The checker validates the unit and resolves the `over` domain.
+rejected. The checker validates the unit, resolves the `over` domain
+and checks the initial value against the field's dimension and form.
 The topological form comes from the `@` marker, cross-checked against a known
 type name: `@Cell` is a 3-form and `@Edge` a 1-form, so the checker rejects a
 contradiction such as `Scalar @Edge`. The conventional cell-centred
@@ -1424,7 +1430,9 @@ cover.
   first-order time derivative.
 - **Thermal and flow models.** `physis run` lowers one two-dimensional `Volume2D` domain,
   one circular `RigidBody`, a fluid and solid thermal law, and a
-  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. When a
+  `∂(domain ∩ body)` temperature-continuity couple onto a uniform grid. Each law uses the
+  density property it names (`rho` or `rho0`). Momentum and fluid energy must
+  reference the same material and density property. When a
   momentum law with a velocity time derivative is present (whether or not it
   claims `conserves momentum` or `conserves mass`) it integrates
   incompressible flow with Boussinesq buoyancy reading the temperature field
@@ -1440,16 +1448,19 @@ cover.
   unit-depth disk), the momentum the Brinkman penalty removes from the fluid,
   and the pressure impulse and moment reconstructed from the projected potential
   move it; the body region is re-rasterised each
-  step, and its position, velocity, force, torque, declared traction and
-  distance are reported. A body that declares none of them is held at its
+  step. The solver retries shorter steps when displacement or the projected
+  Courant number exceeds its limit. Each phase retains its original volume
+  as cells change ownership. The report includes position, velocity, force,
+  torque, traction, distance and the thermal energy residual of the remap. A body that declares none of them is held at its
   initial position. Without a
   momentum law the run is conduction-only with a fixed initial velocity. A
   `Volume3D` domain instead takes the 3D path: one `Volume3D` box, one
   `Sphere3D` rigid body, the same fluid/solid thermal laws and couple, on a
   cell-centred `Grid3D`. A momentum law lowers to the 3D coupled flow path; the
   default grid above the coupled solver's 64,000-cell budget (including the 80³
-  example) stays conduction-only, while an explicit `--grid` runs the coupled
-  solve. Its momentum operator defaults to the TVD-limited second-order upwind
+  example) stays conduction-only. Use `--grid 32` for coupled flow. A
+  larger grid can exceed the budget only with an explicit `--grid` and a
+  released body. Its momentum operator defaults to the TVD-limited second-order upwind
   scheme. A body that declares `gravity`, `vel`, `omega` or a constant couple
   `traction` translates and rotates through the grid; a body that declares none
   of them is held. The 3D projection delivers the same reconstructed pressure

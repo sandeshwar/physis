@@ -180,8 +180,8 @@ impl MomentumBalance {
         add(&mut total, &self.impulse.buoyancy);
         add(&mut total, &self.impulse.drag);
         add(&mut total, &self.inflow);
-        for k in 0..2 {
-            total[k] -= self.outflow[k];
+        for (k, sum) in total.iter_mut().enumerate() {
+            *sum -= self.outflow[k];
         }
         let mut residual = [0.0; 2];
         for k in 0..2 {

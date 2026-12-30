@@ -16,6 +16,24 @@ listed below.
 
 ## Unreleased
 
+### Conservation and solver selection
+
+- Moving thermal bodies keep their represented volumes when the cell mask
+  changes. The report exposes the per-phase weights and the energy error
+  introduced by the transfer. Body travel includes a trial displacement check.
+- Adaptive heat transport uses local capacity and conductivity on CPU and GPU.
+  The CPU accounts for heat crossing the boundary when velocity is nonzero.
+- Explicit co-reactants limit reaction extent during warm-up and measurement.
+  Implicit reservoirs contribute to the element supply. Sparse stochastic
+  channels retain fractional transfers as the active region grows.
+- Additional checks cover field initialization, density bindings, derivative
+  coordinates, unsupported mechanical conditions and surrogate input ranges.
+  The FFI enables the same surrogate feature as the CLI by default.
+
+The [original review](https://github.com/sandeshwar/physis/blob/4d067d6b164c387ec94b25ade9917d4ddb493a8d/docs/code-review.md)
+and [reproduction commands](https://github.com/sandeshwar/physis/blob/4d067d6b164c387ec94b25ade9917d4ddb493a8d/docs/code-review-probes.md)
+describe the earlier branch and its measurements.
+
 - Accuracy and realism review (2026-12-29; [review](docs/reviews/accuracy-realism-2026-12-29.md)): flow pressure force/moment is delivered to immersed bodies in 2D and 3D on CPU and GPU (including the 3D device projection and its momentum/angular audits); CFL clamps include acceleration and temperature and report post-step Courant; pressure solves gate on absolute divergence (`1e-4 s^-1` default); `FlowConfig3D` defaults to TVD-limited upwind; 2D/3D momentum ledgers include boundary pressure/net momentum and the 3D outlet is a homogeneous Dirichlet pressure outlet; SST omega production uses the limited `P_k`. Checker: strict `conserves` rejects unaccounted sources and contradictory signs, reaction conservation is restricted to `atoms`/`mass`/`charge` with known formulas, integer charge expressions, real ATP/ADP/Pi formulas and material/species property validation (`atoms` rejects; optional wall `permeability` remains the documented fixed-concentration limit). MPM: total-work fracture calibration, multiaxial energy-equivalent tensile damage with a tension gate, gross grip work with separate kinetic/override components (override is a work surplus, not dissipation), reference-frame objective SLS with Maxwell free energy/dissipation, labelled shadow velocity and two-sided closures. Materials/validation: water/air density fits with physical admissibility and SI canonicalization; validation statistics renamed `tolerance_coverage`/`chi2_per_observation`/`reduced_chi2(p)`. Contact: opt-in manifolds, rolling/torsional friction, material pairs, impulse restitution and solver convergence diagnostics. Visual: 256-entry inferno LUT, annotated aspect-fit PNG figures, field-viewer axes/colorbar/range/sidecar, data-derived gallery scales/times/video settings, and an offline WebGL2 cinematic viewer for rigid, splash, reacting-gas and weather scenes. Evidence: all 91 entries at the `2026-12-29-review` revision (27 independently reviewed, 64 provisional), DOM01–DOM08 guards, tighter astro/reacting bounds, refreshed claims audit/test count (2630 listed) and dashboard. P11 (compiler DG initial data) and P16 (two top-level MPM examples still use 9.81) remain open, as do the bounded realism limits listed in the review.
 
 - Flagship materials-by-design loop (PM-31, E2 bounded pipeline demonstration; [docs/materials-design.md](docs/materials-design.md)): static T=0 MD virial elastic estimate for an argon-like LJ FCC model solid (`physis-sim` `md.rs`: reduced C11=109.4, C12=63.0, E=63.4, nu=0.365, K=78.5) recorded as `lj_fcc_argon_model` rev 1 (E=2.671948e9 Pa, nu=0.365382, K=3.308054e9 Pa) in a 21-material registry with validated beam-mesh assignment; P2 FEM imposed-extension check recovers the MD modulus within 2.75% (n=6; ~8% at n=2 documented as boundary layer); BFGS aspect optimisation meets required stiffness (aspect 1.388712, 4.008091e8 vs 4.007922e8 N/m); Python driver `examples/materials_design_loop.py` verifies outputs end to end. Pipeline consistency only — not experimental validation of any real material. Evidence registry grown to 91 entries / 84 areas.

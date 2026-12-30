@@ -76,9 +76,9 @@ the coupled and reaction lowerings reject both flags. With `--backend gpu`, a
 2D or 3D `--tiles` run steps its bricks on the device through
 `DsTiledTransportSolver` / `DsTiledTransportSolver3D`, and a 2D or 3D `--amr`
 run steps its refined bricks on the device through `DsAmrTransport2D` /
-`DsAmrTransport3D` while the split and merge decisions stay on the host. The
-thermal step runs on
-Metal with `--backend gpu` in both
+`DsAmrTransport3D` while the split and merge decisions stay on the host. Adaptive 2D runs with a
+nonzero advection velocity use the CPU and print a note. A compatible
+wgpu adapter runs the thermal step with `--backend gpu` in both
 2D paths, on the 3D conduction path and, at 32,768 cells or more, in the 3D
 coupled path. A 2D coupled run also puts the momentum prediction, Brinkman
 penalization and pressure projection on the device
@@ -90,7 +90,8 @@ and stays on the host below with a note. A
 reaction–diffusion run puts its diffusion step, capillary wall exchange,
 Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more and keeps them on the host below with a note; the field is read
-back only at census.
+back only at census. A finite co-reactant field keeps this run on the
+CPU so every reaction can be limited by the remaining inventory.
 The 3D tissue module instead runs on the spatial 3D compartment solver (SSA);
 its continuum diffusion step reaches the device at 65,536 cells or more, while
 the reactions, wall exchange and stochastic SSA stay on the host. Only the 3D
@@ -175,7 +176,8 @@ water mean temperature: 293.1517366517497 K
   `1.4942019373283121e-9 mol` consumed by respiration. At 961 cells
   `--backend gpu` keeps the reaction step on the host and says so in a note;
   from 65,536 cells the diffusion, wall exchange, Michaelis–Menten uptake and
-  ledger all run on the device and the field is read back only at census. At
+  ledger all run on the device and the field is read back only at census. A finite co-reactant field keeps this run on the
+CPU so every reaction can be limited by the remaining inventory. At
   256², selected with `--grid 256`, the device run takes 8.8 s against the CPU
   reference (≈111× in a run where the CPU shared the machine; the clean 655 s
   baseline gives ≈74×) and agrees with it to `2.6e-8` relative in consumed O₂
@@ -493,8 +495,8 @@ expose 2D and 3D tiled and adaptive brick refinement for the conduction thermal
 paths, and a `surrogate` solve clause now runs the learned step when the
 problem is inside its regime and falls back to the FVM reference otherwise.
 The 3D conduction example on a default 80×80×80 grid is still conduction-only,
-because the default grid is above the coupled solver's 64,000-cell budget; an
-explicit `--grid` runs the coupled 3D solve.
+because the default grid exceeds the coupled solver's 64,000-cell budget.
+Use `--grid 32` to run the coupled example.
 
 ## 30-second check
 
@@ -587,7 +589,8 @@ prediction, Brinkman penalization and pressure projection on the device at
 2D reaction run puts its diffusion step, capillary wall exchange,
 Michaelis–Menten uptake and conservation accumulators on the device at 65,536
 cells or more, keeps them on the host below with a note, and reads the field
-back only at census. The 3D coupled path puts its momentum prediction,
+back only at census. A finite co-reactant field keeps this run on the
+CPU so every reaction can be limited by the remaining inventory. The 3D coupled path puts its momentum prediction,
 Brinkman penalization,
 projection and coupled advection–diffusion thermal step on the device at
 32,768 cells or more and keeps them on the host below with a note; the 3D
@@ -611,8 +614,8 @@ runs the unsteady zoom runtime on the same paths; unsteady upscaling outside
 them stays library-level.
 `SoftVolume3D` domains are rejected with status `2`; a 3D momentum law on a
 default grid above the coupled solver's 64,000-cell budget is reported as a
-note and the run stays conduction-only (an explicit `--grid` runs the coupled
-solve). The precise list, with the commands used to verify it, is in the
+note and the run stays conduction-only. An explicit `--grid` can override
+the budget for a released body. The precise list, with the commands used to verify it, is in the
 [Runtime limits](docs/language-reference.md#not-yet-implemented) and the
 [not-wired table](docs/architecture.md#what-is-not-wired-yet). Semantic
 diagnostics carry the offending expression's source span.

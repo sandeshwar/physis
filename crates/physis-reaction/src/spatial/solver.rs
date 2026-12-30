@@ -838,8 +838,8 @@ impl SpatialSsa {
     /// [`SpatialStep::wall_inflow`] / [`SpatialStep::wall_outflow`], so
     /// `after + outflow == before + inflow` holds in integers.
     ///
-    /// A [`Wall::Sealed`] wall removes the wall from that side. Two walls may
-    /// not share a cell (that would leave its outer face ambiguous).
+    /// Setting a side again replaces its wall. [`Wall::Sealed`] removes it.
+    /// Walls on different sides may not share a boundary cell.
     pub fn set_wall(&mut self, side: WallSide, wall: Wall) -> Result<(), SpatialError> {
         let species = self.net.species_count();
         if let Err(err) = wall.validate(species) {
@@ -851,17 +851,47 @@ impl SpatialSsa {
         if !matches!(wall, Wall::Sealed) {
             for (index, existing) in self.walls.iter().enumerate() {
                 let other = WallSide::from_index(index);
-                if existing.is_some() && other.cells_overlap(side, &self.grid) {
+                if index != side.index()
+                    && existing.is_some()
+                    && other.cells_overlap(side, &self.grid)
+                {
                     return Err(SpatialError::InvalidWall(
                         "walls on two sides that share a boundary cell are ambiguous",
                     ));
                 }
             }
         }
-        self.walls[side.index()] = match wall {
+        // An unoccupied boundary cell still has an inward channel. Walk
+        // just the source face, keeping the rest of the domain sparse.
+        if (0..species).any(|kind| wall.split_flux(kind, 0.0).0 > 0.0) {
+            let [mut x, mut y] = [0..self.grid.cells_x(), 0..self.grid.cells_y()];
+            match side {
+                WallSide::Left => x = 0..1,
+                WallSide::Right => x.start = x.end - 1,
+                WallSide::Bottom => y = 0..1,
+                WallSide::Top => y.start = y.end - 1,
+            }
+            for j in y {
+                for i in x.clone() {
+                    self.ensure_slot(Cell::new(i as i64, j as i64))?;
+                }
+            }
+        }
+        let replacement = match wall {
             Wall::Sealed => None,
             wall => Some(wall),
         };
+        if self.walls[side.index()] == replacement {
+            return Ok(());
+        }
+        // Discard only the old reservoir's unfinished transfer. A change
+        // here cannot erase fractions on other walls, reactions or edges.
+        for (slot, owner) in self.slot_walls.iter().enumerate() {
+            if *owner == Some(side.index()) {
+                self.wall_residual[slot * species..(slot + 1) * species].fill(0.0);
+            }
+        }
+        self.walls[side.index()] = replacement;
         self.sync()
     }
 
@@ -1055,7 +1085,7 @@ impl SpatialSsa {
             }
         }
 
-        if continuum_cells > 0 {
+        if continuum_cells > 0 || self.continuum_wall() {
             let max_dt = self.continuum_max_dt();
             if dt > max_dt {
                 return Err(SpatialError::CflViolated { dt, max_dt });
@@ -1200,7 +1230,14 @@ impl SpatialSsa {
     }
 
     fn is_stochastic(&self, total: u64) -> bool {
-        self.threshold.is_none_or(|threshold| total < threshold)
+        // Threshold one is the continuum limit. An empty slot may receive
+        // a macroscopic wall flux before the next reclassification.
+        self.threshold
+            .is_none_or(|threshold| threshold > 1 && total < threshold)
+    }
+
+    fn continuum_wall(&self) -> bool {
+        self.threshold == Some(1) && self.wall_channels() > 0
     }
 
     /// Creates the slot for `cell` if needed, plus a one-cell halo so that every
@@ -1237,6 +1274,8 @@ impl SpatialSsa {
     }
 
     /// Rebuilds channel ids, classification, propensities and the Fenwick tree.
+    /// Frontier growth only appends slots. Keep the fractions accumulated
+    /// by every existing channel and initialise just the new slots.
     fn sync(&mut self) -> Result<(), SpatialError> {
         let species = self.net.species_count();
         let channels = self.channels_per_slot();
@@ -1462,14 +1501,11 @@ impl SpatialSsa {
             for (index, rate) in rates.iter().enumerate() {
                 let residual = &mut self.reaction_residual[slot * reactions + index];
                 *residual += volume * rate * dt;
-                let mut fired = residual.floor().max(0.0) as u64;
                 let reaction = &self.net.reactions()[index];
-                for &(kind, delta) in reaction.net() {
-                    if delta < 0 {
-                        fired = fired.min(self.slots[slot].counts[kind] / delta.unsigned_abs());
-                    }
-                }
-                *residual -= fired as f64;
+                let fired =
+                    (residual.floor() as u64).min(reaction.firing_limit(&self.slots[slot].counts));
+                // Keep rounding remainder only, never inaccessible events.
+                *residual = residual.fract();
                 if fired == 0 {
                     continue;
                 }

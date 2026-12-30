@@ -1,8 +1,9 @@
 //! Stochastic solvers: Gillespie's direct method and fixed-step tau-leaping.
 //!
 //! Both work on integer molecule counts for a well-mixed volume. The reaction
-//! `j` fires with propensity `a_j = Ω · rate_j(n/Ω)` in `1/s`, and a firing
-//! changes counts by the reaction's integer net stoichiometry.
+//! `j` fires at the extensive rate `Ω · rate_j(n/Ω)` with falling factorials
+//! for repeated mass-action reactants. Every event requires all reactants
+//! and changes counts by the reaction's integer net stoichiometry.
 //!
 //! # Gillespie direct method
 //!
@@ -304,18 +305,12 @@ pub fn tau_leap(
                 if firings == 0 {
                     continue;
                 }
-                let net_change = net.reactions()[reaction].net();
-                for &(species, delta) in net_change {
-                    if delta < 0 {
-                        let consumed = delta.unsigned_abs() * firings;
-                        if trial[species] < consumed {
-                            valid = false;
-                        }
-                    }
-                }
-                if !valid {
+                let spec = &net.reactions()[reaction];
+                if firings > spec.firing_limit(&trial) {
+                    valid = false;
                     break;
                 }
+                let net_change = spec.net();
                 for &(species, delta) in net_change {
                     if delta >= 0 {
                         trial[species] += delta as u64 * firings;

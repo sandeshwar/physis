@@ -1003,7 +1003,7 @@ fn format_number(value: f64) -> String {
         return "0".to_owned();
     }
     let magnitude = value.abs();
-    if magnitude >= 1.0e6 || magnitude < 1.0e-3 {
+    if !(1.0e-3..1.0e6).contains(&magnitude) {
         format!("{value:.2E}")
     } else {
         let text = format!("{value:.4}");

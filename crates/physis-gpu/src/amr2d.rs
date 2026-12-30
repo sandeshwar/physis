@@ -23,7 +23,10 @@ use crate::float_float::Ds;
 use crate::support::{map_buffer, storage_entry};
 use crate::transport::{make_pipeline, shader_module};
 
-const STEP_WGSL: &str = include_str!("amr2d_step.wgsl");
+const STEP_WGSL: &str = concat!(
+    include_str!("amr_heat.wgsl"),
+    include_str!("amr2d_step.wgsl")
+);
 const DRAIN_WGSL: &str = include_str!("amr2d_drain.wgsl");
 
 /// Cells per brick side, matching `physis_space::refine::BRICK_SIDE`.
@@ -69,6 +72,7 @@ pub struct DsAmrTransport2D<'a> {
     device: &'a Device,
     max_level: u32,
     used_level: u32,
+    thermal_limit: Option<f64>,
     levels: [LevelView; MAX_LEVELS],
     total_cells: usize,
     brick_slots: Vec<(u8, Vec<u32>)>,
@@ -110,6 +114,22 @@ impl<'a> DsAmrTransport2D<'a> {
         max_level: u8,
         bricks: &[AmrBrick2D<'_>],
         initial_registers: &[(u8, [i64; 2], f64)],
+    ) -> Result<Self, GpuError> {
+        Self::new_with_materials(device, max_level, bricks, initial_registers, &[])
+    }
+
+    /// Builds a conductive heat patch with x-fastest base cells containing
+    /// [volumetric capacity, conductivity / spacing²]. An empty slice uses
+    /// the uniform scalar solver. Thermal patches require zero advection.
+    ///
+    /// # Errors
+    /// Rejects invalid brick layouts, materials or unsupported buffer sizes.
+    pub fn new_with_materials(
+        device: &'a Device,
+        max_level: u8,
+        bricks: &[AmrBrick2D<'_>],
+        initial_registers: &[(u8, [i64; 2], f64)],
+        materials: &[[f64; 2]],
     ) -> Result<Self, GpuError> {
         if max_level > MAX_LEVEL {
             return Err(GpuError::InvalidConfig(format!(
@@ -315,6 +335,38 @@ impl<'a> DsAmrTransport2D<'a> {
                 mapped_at_creation: false,
             })
         };
+        if !materials.is_empty() && materials.len() != levels[0].dense as usize {
+            return Err(GpuError::InvalidConfig(
+                "thermal properties must cover the base grid".into(),
+            ));
+        }
+        let material_bytes = (materials.len().max(1) as u64) * 16;
+        check_buffer(device, "AMR material grid", material_bytes)?;
+        let material_buffer = make_storage("AMR material grid", material_bytes);
+        let mut thermal_limit: Option<f64> = None;
+        if !materials.is_empty() {
+            let mut data = Vec::with_capacity(material_bytes as usize);
+            for &[capacity, conductivity] in materials {
+                if !(capacity > 0.
+                    && conductivity >= 0.
+                    && (conductivity / capacity).is_finite()
+                    && (capacity as f32).is_normal()
+                    && (conductivity == 0. || (conductivity as f32).is_normal()))
+                {
+                    return Err(GpuError::InvalidConfig(
+                        "invalid AMR thermal properties".into(),
+                    ));
+                }
+                thermal_limit = Some(
+                    thermal_limit
+                        .unwrap_or_default()
+                        .max(conductivity / capacity),
+                );
+                data.extend_from_slice(&ds_bytes(capacity));
+                data.extend_from_slice(&ds_bytes(conductivity));
+            }
+            queue.write_buffer(&material_buffer, 0, &data);
+        }
         let values = make_storage("physis amr2d values", values_bytes);
         let out = make_storage("physis amr2d out", values_bytes);
         let occupancy = make_storage("physis amr2d occupancy", occupancy_bytes);
@@ -357,6 +409,7 @@ impl<'a> DsAmrTransport2D<'a> {
                 storage_entry(4, false),
                 storage_entry(5, false),
                 storage_entry(6, false),
+                storage_entry(7, true),
             ],
         });
         let step_module = shader_module(wgpu_device, "physis amr2d step", STEP_WGSL);
@@ -399,6 +452,10 @@ impl<'a> DsAmrTransport2D<'a> {
                     binding: 6,
                     resource: reg_values.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: material_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -432,6 +489,7 @@ impl<'a> DsAmrTransport2D<'a> {
             device,
             max_level: u32::from(max_level),
             used_level: u32::from(used_level),
+            thermal_limit,
             levels,
             total_cells: total,
             brick_slots,
@@ -498,9 +556,15 @@ impl<'a> DsAmrTransport2D<'a> {
                 "AMR transport requires finite inputs and non-negative diffusivity".to_owned(),
             ));
         }
+        if self.thermal_limit.is_some() && velocity.iter().any(|v| *v != 0.) {
+            return Err(GpuError::InvalidConfig(
+                "adaptive heat advection requires the CPU boundary ledger".into(),
+            ));
+        }
+        let diffusivity = self.thermal_limit.unwrap_or(diffusivity);
         let used = self.used_level;
         let substeps = 1u32 << used;
-        let cycles = if diffusivity > 0.0 {
+        let cycles = if diffusivity > 0.0 || velocity.iter().any(|v| *v != 0.) {
             // Match Patch's finest-level bound. The shortest center distance
             // across any of the four faces is at least half a local cell.
             let h = 1.0 / f64::from(substeps);
@@ -518,15 +582,7 @@ impl<'a> DsAmrTransport2D<'a> {
         };
         let cycle_dt = dt / f64::from(cycles);
         for _ in 0..cycles {
-            for sub in 0..substeps {
-                for level in 0..=used {
-                    if sub % (1u32 << (used - level)) != 0 {
-                        continue;
-                    }
-                    let step_dt = cycle_dt / f64::from(1u32 << level);
-                    self.step_level(level, velocity, step_dt, diffusivity)?;
-                }
-            }
+            self.step_level(0, velocity, cycle_dt, diffusivity)?;
         }
         Ok(())
     }
@@ -580,6 +636,12 @@ impl<'a> DsAmrTransport2D<'a> {
         diffusivity: f64,
     ) -> Result<(), GpuError> {
         self.drain_registers(level)?;
+        // Both child substeps must sample the same coarse starting state.
+        if level < self.used_level {
+            for _ in 0..2 {
+                self.step_level(level + 1, velocity, 0.5 * dt, diffusivity)?;
+            }
+        }
         let view = &self.levels[level as usize];
         let count = view.occupied;
         if count == 0 {

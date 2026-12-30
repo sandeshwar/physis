@@ -316,7 +316,12 @@ fn write_name_list(out: &mut String, names: &[String]) {
 }
 
 fn format_statements(out: &mut String, body: &[Stmt]) {
-    for statement in body {
+    for (index, statement) in body.iter().enumerate() {
+        // A newline is whitespace. Without a delimiter a following signed
+        // left-hand side can become part of the preceding right-hand side.
+        if index > 0 {
+            out.push_str(";\n");
+        }
         out.push_str(INDENT);
         match statement {
             Stmt::Let {
@@ -350,6 +355,8 @@ fn format_statements(out: &mut String, body: &[Stmt]) {
                 write_expr(out, value, 0);
             }
         }
+    }
+    if !body.is_empty() {
         out.push('\n');
     }
 }
@@ -595,7 +602,13 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         }
         ExprKind::Grad(inner) => {
             out.push('∇');
-            write_expr(out, inner, P_UNARY);
+            // A sign following a bare nabla starts a binary expression.
+            let min = if matches!(inner.kind, ExprKind::Unary { .. }) {
+                P_UNARY + 1
+            } else {
+                P_UNARY
+            };
+            write_expr(out, inner, min);
         }
         ExprKind::GradOp => out.push('∇'),
         ExprKind::Divergence(inner) => {
@@ -644,7 +657,14 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
         }
         ExprKind::Abs(inner) => {
             out.push('|');
+            let start = out.len();
             write_expr(out, inner, P_OR + 1);
+            // Adjacent bars form the logical-or token, including when a
+            // nested magnitude is the first or last operand of a sum.
+            if out[start..].starts_with('|') || out.ends_with('|') {
+                out.insert(start, '(');
+                out.push(')');
+            }
             out.push('|');
         }
         ExprKind::Where(inner) => {

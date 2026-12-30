@@ -1529,7 +1529,7 @@ fn mpm_soft_block_run_matches_docs() {
         ("docs/architecture.md", "<!-- architecture-mpm-run-output"),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_mpm_lines(&actual, &expected, path);
     }
 }
 
@@ -1564,7 +1564,7 @@ fn mpm_soft_bar_run_matches_docs() {
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_mpm_lines(&actual, &expected, path);
     }
 }
 
@@ -1599,7 +1599,7 @@ fn mpm_soft_block_fluid_run_matches_docs() {
         ),
     ] {
         let expected = text_block_after(&root.join(path), marker);
-        assert_lines_present(&actual, &expected, path);
+        assert_mpm_lines(&actual, &expected, path);
     }
 }
 
@@ -1958,6 +1958,59 @@ fn check_command_path(line: &str) -> Option<&str> {
         }
     }
     None
+}
+
+// Different targets round the final digits of MPM stresses and centre-of-mass
+// velocities differently. Keep labels, units, integer counts and punctuation exact.
+fn mpm_line_matches(actual: &str, expected: &str) -> bool {
+    let parts = |c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '%');
+    let mut tokens = actual.split_inclusive(parts);
+    for token in expected.split_inclusive(parts) {
+        let Some(found) = tokens.next() else {
+            return false;
+        };
+        if found == token {
+            continue;
+        }
+        let a = found.trim_end_matches(parts);
+        let b = token.trim_end_matches(parts);
+        if !b.contains('.') || found[a.len()..] != token[b.len()..] {
+            return false;
+        }
+        let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) else {
+            return false;
+        };
+        if !x.is_finite() || (x - y).abs() > 1e-16 + 1e-12 * y.abs() {
+            return false;
+        }
+    }
+    tokens.next().is_none()
+}
+
+fn assert_mpm_lines(actual: &str, expected: &str, context: &str) {
+    for line in expected.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        assert!(
+            actual.lines().any(|s| mpm_line_matches(s.trim(), line)),
+            "{context}: documented MPM line `{line}` is missing from:\n{actual}"
+        );
+    }
+}
+
+#[test]
+fn mpm_snapshots_allow_only_roundoff() {
+    assert!(mpm_line_matches(
+        "v: (-1e-29, 0.09999999999999999) m/s",
+        "v: (0.0, 0.1) m/s"
+    ));
+    for wrong in [
+        "v: 1.000001 m/s",
+        "v: NaN m/s",
+        "v: 1.0 m",
+        "v: 1.0 m/s extra",
+    ] {
+        assert!(!mpm_line_matches(wrong, "v: 1.0 m/s"));
+    }
+    assert!(!mpm_line_matches("steps: 31", "steps: 30"));
 }
 
 fn assert_lines_present(actual: &str, expected: &str, context: &str) {

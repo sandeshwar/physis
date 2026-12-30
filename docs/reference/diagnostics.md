@@ -116,6 +116,7 @@ described set and the conserving laws over it.
 
 | Variant | Severity | Meaning |
 | --- | --- | --- |
+| `DuplicateName` | error | A declaration repeats a name of the same kind, or a scope repeats a binding or solve setting. A species and its concentration field may share a name. |
 | `UndefinedReference` | error | A referenced domain, material, body, field, species, rate-law parameter, constitutive target or boundary variable is not declared. |
 | `UnknownGeometryType` | error | A domain type or body shape name is not a known geometry. |
 | `DomainBoxArity` | error | A `box:` attribute does not have one range per space dimension. |

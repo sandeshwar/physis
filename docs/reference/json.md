@@ -128,6 +128,9 @@ flow and body figures.
 | `pressure_iterations_max` | iterations | always | Largest conjugate-gradient iteration count in one projection. |
 | `max_divergence` | 1/s | always | Largest `abs(div v)` immediately after a projection. |
 | `max_slip_speed` | m/s | always | Largest residual slip on a face touching the body. |
+| `remap_energy_residual` | J/m | always | Cumulative energy change from moving the body mask. |
+| `solid_volume_weight` | 1 | always | Initial solid cell count divided by current count. |
+| `fluid_volume_weight` | 1 | always | Initial fluid cell count divided by current count. |
 | `body_position` | m | always | Two-element `[x, y]` body centre. |
 | `body_velocity` | m/s | always | Two-element `[vx, vy]` body velocity. |
 | `body_net_force` | N | always | Two-element `[Fx, Fy]` net force on the body. |
@@ -203,6 +206,9 @@ The 3D coupled incompressible-flow and thermal path (`Config::Flow3D`). Run
 | `pressure_iterations_max` | iterations | always | Largest conjugate-gradient iteration count in one projection. |
 | `max_divergence` | 1/s | always | Largest `abs(div v)` immediately after a projection. |
 | `max_slip_speed` | m/s | always | Largest residual slip on a face touching the body. |
+| `remap_energy_residual` | J | always | Cumulative energy change from moving the body mask. |
+| `solid_volume_weight` | 1 | always | Initial solid cell count divided by current count. |
+| `fluid_volume_weight` | 1 | always | Initial fluid cell count divided by current count. |
 | `body_position` | m | always | Three-element `[x, y, z]` body centre. |
 | `body_velocity` | m/s | always | Three-element `[vx, vy, vz]` body velocity. |
 | `body_angular_velocity` | rad/s | always | Three-element angular-velocity vector. |
@@ -335,11 +341,12 @@ The fields below live inside the top-level objects named in the tables above.
 
 ### Grid
 
-The `grid` object gives cell counts and spacing (m).
+The `grid` object gives cell counts and spacing (m). In compact reports,
+omitted spacings equal `dx`.
 
 | Kind | Fields | Units |
 | --- | --- | --- |
-| Thermal, Flow, Reaction | `nx`, `ny`, `dx` | cells, cells, m |
+| Thermal, Flow, Reaction | `nx`, `ny`, `dx`, optional `dy` | cells, cells, m, m |
 | Channel | `nx`, `ny`, `dx`, `dy` | cells, cells, m, m |
 | Thermal 3D, Flow 3D, MPM | `nx`, `ny`, `nz`, `dx`, `dy`, `dz` | cells, cells, cells, m, m, m |
 | Reaction (3D spatial) | `nx`, `ny`, `nz`, `dx` | cells, cells, cells, m |
@@ -513,3 +520,16 @@ report above with a mode-specific JSON object:
   `rounds`, `created`, `retired`, `peak_live`, `patch_solves`, `energy_drift`
   and `converged`), `l2_error_coarse`, `l2_error_zoomed` and
   `elapsed_seconds`.
+
+## Thermal conservation diagnostics
+
+For moving thermal bodies, `solid_volume_weight` and `fluid_volume_weight`
+give each phase's initial cell count divided by its current count. To
+reconstruct energy from the exported field, multiply each temperature by
+its material's volumetric heat capacity, the phase weight and cell volume,
+then sum over the grid. `remap_energy_residual` is the accumulated change
+during mask transfers in J/m in 2D or J in 3D. It remains part of `energy_drift`.
+
+Adaptive heat reports include `boundary_heat` in joules, positive for net
+inflow. `energy_drift` measures the change in stored heat after subtracting
+that inflow. `temperature_integral_drift` is the unweighted change.

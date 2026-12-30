@@ -172,16 +172,25 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let jump = ds_sub(self_val, other, one);
                 flux = ds_add(flux, ds_mul(coefficient, jump), one);
             }
-            let transfer = ds_mul_f32(ds_mul(flux, unit_dt), f32(end - pos));
+            var transfer = ds_mul_f32(ds_mul(flux, unit_dt), f32(end - pos));
+            var received = transfer;
+            if (arrayLength(&materials) > 1u) {
+                let a = slot_of(0u, vec2<i32>(lx, ly) / i32(1u << level));
+                let b_slot = slot_of(0u, nb.yz / i32(1u << u32(nb.x)));
+                let amounts = heat_transfer(a, b_slot, level, u32(nb.x), ds_sub(self_val, other, one),
+                                            ds_mul_f32(unit_dt, f32(end - pos)), one);
+                transfer = to_ds(amounts.xy);
+                received = to_ds(amounts.zw);
+            }
             delta = ds_sub(delta, ds_mul(transfer, inv_area), one);
             if (nb.x < i32(level)) {
                 let entry = idx * 4u + fi;
                 if (reg_slots[entry] == 0u) {
                     reg_slots[entry] = nb_slot + 1u;
-                    reg_values[entry] = vec2<f32>(transfer.hi, transfer.lo);
+                    reg_values[entry] = vec2<f32>(received.hi, received.lo);
                 } else if (reg_slots[entry] == nb_slot + 1u) {
                     let prev = Ds(reg_values[entry].x, reg_values[entry].y);
-                    let sum = ds_add(prev, transfer, one);
+                    let sum = ds_add(prev, received, one);
                     reg_values[entry] = vec2<f32>(sum.hi, sum.lo);
                 }
             }

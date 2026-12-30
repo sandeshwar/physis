@@ -37,22 +37,21 @@ pub(crate) fn check_reaction(world: &World, reaction: &Reaction) -> Vec<CheckDia
         .conserves
         .iter()
         .any(|quantity| REACTION_CONSERVATIONS.contains(&quantity.as_str()));
-    let Some(reactants) = side(
+    let reactants = side(
         world,
         reaction,
         &reaction.reactants,
         claims_balance,
         &mut diagnostics,
-    ) else {
-        return diagnostics;
-    };
-    let Some(products) = side(
+    );
+    let products = side(
         world,
         reaction,
         &reaction.products,
         claims_balance,
         &mut diagnostics,
-    ) else {
+    );
+    let (Some(reactants), Some(products)) = (reactants, products) else {
         return diagnostics;
     };
 

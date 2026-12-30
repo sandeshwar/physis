@@ -11,7 +11,7 @@ use physis_core::{Quantity, QuantityError, parse_unit};
 /// A homogeneous material described by scalar transport properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    name: &'static str,
+    name: String,
     density: f64,
     heat_capacity: f64,
     conductivity: f64,
@@ -90,7 +90,7 @@ impl Material {
     /// admissibility checks above.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        name: &'static str,
+        name: impl Into<String>,
         density: &Quantity,
         heat_capacity: &Quantity,
         conductivity: &Quantity,
@@ -113,7 +113,7 @@ impl Material {
             reference_temperature,
         )?;
         Ok(Self {
-            name,
+            name: name.into(),
             density,
             heat_capacity,
             conductivity,
@@ -154,8 +154,8 @@ impl Material {
     }
 
     /// Material name.
-    pub fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Mass density in kg/m³.
@@ -350,7 +350,7 @@ mod tests {
     fn quantities_are_converted_into_si() {
         // A density given in g/cm³ must arrive as kg/m³.
         let material = Material::new(
-            "Test",
+            format!("Test-{}", 42),
             &Quantity::new(1.0, parse_unit("g/cm^3").unwrap()),
             &Quantity::new(1000.0, parse_unit("J/(kg*K)").unwrap()),
             &Quantity::new(1.0, parse_unit("W/(m*K)").unwrap()),
@@ -359,6 +359,7 @@ mod tests {
             &Quantity::new(300.0, parse_unit("K").unwrap()),
         )
         .unwrap();
+        assert_eq!(material.name(), "Test-42");
         assert!((material.density() - 1000.0).abs() < 1e-9);
     }
 

@@ -6,13 +6,15 @@
 //! `2^b * dt`; one master interval spans the coarsest bucket's step,
 //! `2^(N-1) * dt`, so bucket `b` takes `2^(N-1-b)` steps per interval and all
 //! buckets synchronise at the interval boundary. Bucket choice is driven by a
-//! local CFL budget: the caller measures an activity (by default
+//! local activity budget: the caller measures an activity (by default
 //! [`max_gradient`], a per-cell change per step), and a brick is placed in the
 //! largest bucket whose step keeps `activity * step` inside the budget that
 //! `fine_activity` allows at `dt`. Concretely a brick with activity `a` may
 //! take steps up to `dt * fine_activity / a`, so bucket
 //! `b = clamp(floor(log2(fine_activity / a)), 0, N - 1)`. With `N = 2`
-//! the coarse step is safe at or below half the fine-step budget.
+//! the coarse step is selected at or below half the fine-step budget.
+//! Upwind advection independently limits this choice using the velocity,
+//! cell spacing and time step. It subdivides the finest tick if necessary.
 //!
 //! Sleep and wake are unchanged: bricks quiet for
 //! [`ScheduleConfig::sleep_after`] intervals go inert and take no steps until
@@ -38,6 +40,38 @@ pub const DEFAULT_BUCKETS: u8 = 2;
 
 /// Largest supported number of time-step buckets.
 pub const MAX_BUCKETS: usize = 4;
+
+/// A stability bound on a schedule. Subdivide the base tick only if even
+/// bucket zero would violate the unsplit upwind CFL condition.
+#[derive(Clone, Copy)]
+pub(crate) struct StepLimit {
+    pub(crate) max_bucket: usize,
+    pub(crate) subdivisions: u32,
+}
+
+impl StepLimit {
+    pub(crate) const UNRESTRICTED: Self = Self {
+        max_bucket: usize::MAX,
+        subdivisions: 1,
+    };
+
+    pub(crate) fn upwind(dt: f64, dx: f64, velocity: &[f64]) -> Self {
+        assert!(dt.is_finite() && dt >= 0.0 && dx.is_finite() && dx > 0.0);
+        let cfl = dt / dx * velocity.iter().map(|v| v.abs()).sum::<f64>();
+        assert!(
+            cfl.is_finite() && cfl <= f64::from(u32::MAX >> (MAX_BUCKETS - 1)),
+            "invalid advection Courant number {cfl}"
+        );
+        let max_bucket = (0..MAX_BUCKETS)
+            .rev()
+            .find(|b| cfl * f64::from(1u32 << b) <= 1.0)
+            .unwrap_or(0);
+        Self {
+            max_bucket,
+            subdivisions: (cfl.ceil() as u32).max(1),
+        }
+    }
+}
 
 /// Tuning for the schedule.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,7 +463,7 @@ impl Schedule {
         space: &Space,
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
     ) -> Plan {
-        self.plan_interval_inner(space, activity, None)
+        self.plan_interval_inner(space, activity, None, StepLimit::UNRESTRICTED)
     }
 
     /// Like [`Self::plan_interval`], but measures the refinement indicator with
@@ -440,7 +474,22 @@ impl Schedule {
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
         projection: &mut dyn FnMut(&Key, &Tile) -> f64,
     ) -> Plan {
-        self.plan_interval_inner(space, activity, Some(projection))
+        self.plan_interval_inner(space, activity, Some(projection), StepLimit::UNRESTRICTED)
+    }
+
+    pub(crate) fn plan_advection(
+        &mut self,
+        space: &Space,
+        limit: StepLimit,
+        velocity: [f64; 2],
+    ) -> Plan {
+        let awake = self.config.sleep_activity;
+        self.plan_interval_inner(
+            space,
+            &mut |_, tile| transport_gradient(space, tile, velocity, awake),
+            None,
+            limit,
+        )
     }
 
     fn plan_interval_inner(
@@ -448,6 +497,7 @@ impl Schedule {
         space: &Space,
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
         projection: Option<RefineProbe<'_>>,
+        limit: StepLimit,
     ) -> Plan {
         let mut plan = Plan {
             deeper: vec![Vec::new(); usize::from(self.buckets - 2)],
@@ -500,7 +550,7 @@ impl Schedule {
                 asleep += 1;
                 continue;
             }
-            match self.bucket_for_activity(activity) {
+            match self.bucket_for_activity(activity).min(limit.max_bucket) {
                 0 => plan.fine.push(key),
                 1 => plan.coarse.push(key),
                 b => plan.deeper[b - 2].push(key),
@@ -520,7 +570,8 @@ impl Schedule {
         }
         self.stats.bucket_tiles = tiles;
         let live: u64 = tiles.iter().sum();
-        self.stats.all_finest_tile_steps += live * u64::from(self.master_substeps());
+        self.stats.all_finest_tile_steps +=
+            live * u64::from(self.master_substeps() * limit.subdivisions);
         self.plan = plan.clone();
         plan
     }
@@ -544,10 +595,6 @@ impl Schedule {
         true
     }
 
-    pub(crate) fn record_woken_steps(&mut self, remaining_substeps: u32) {
-        self.stats.all_finest_tile_steps += u64::from(remaining_substeps);
-    }
-
     pub(crate) fn record_bucket_steps(&mut self, bucket: usize, bricks: usize) {
         if bucket >= MAX_BUCKETS {
             return;
@@ -560,24 +607,39 @@ impl Schedule {
         }
     }
 
-    pub(crate) fn record_skipped(&mut self, bricks: usize) {
-        self.stats.skipped_tile_steps += bricks as u64;
+    pub(crate) fn record_sleep(&mut self, initial: usize, woken: usize) {
+        // The plan accounted only for tiles awake at the interval start.
+        self.stats.all_finest_tile_steps += woken as u64;
+        self.stats.skipped_tile_steps += (initial - woken) as u64;
     }
 }
 
 /// Default activity measure: the largest value difference between a brick's
 /// cells and their stored neighbours (a discrete max gradient).
 pub fn max_gradient(space: &Space, _key: Key, tile: &Tile) -> f64 {
+    transport_gradient(space, tile, [0.0; 2], 0.)
+}
+
+fn transport_gradient(space: &Space, tile: &Tile, velocity: [f64; 2], awake: f64) -> f64 {
     let mut activity = 0.0f64;
     for (cell, value) in tile.cells() {
-        for neighbour in [
+        for (face, neighbour) in [
             Cell::new(cell.x + 1, cell.y),
             Cell::new(cell.x - 1, cell.y),
             Cell::new(cell.x, cell.y + 1),
             Cell::new(cell.x, cell.y - 1),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if let Some(other) = space.get(neighbour) {
                 activity = activity.max((other - value).abs());
+            } else if velocity[face / 2] != 0.0 {
+                // The wall face has zero flux even when all interior values
+                // agree. The normal transport still changes the edge cell.
+                // Keep the tile awake without inflating its gradient for
+                // bucket selection. The separate CFL limit bounds the step.
+                activity = activity.max(value.abs().min(awake));
             }
         }
     }

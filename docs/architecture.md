@@ -273,7 +273,9 @@ permeability is integrated as a finite-permeability wall
 fixed-concentration `p → ∞` limit). The grid is
 sized from the first-order reaction–diffusion length `√(D·Km/(n·Vmax))`, at
 `λ/8` clamped into the domain's `adaptive` range; `--grid N` overrides it with
-an `N × N` grid, so `--grid 256` reaches the device diffusion path. A
+an `N × N` grid. With buffered co-reactants, `--grid 256` reaches the device
+diffusion path. A finite co-reactant field selects the CPU solver, which
+limits uptake by each cell's available reactants during warm-up and measurement. A
 `Volume3D` tissue instead selects `lower_reaction_spatial3d`: the same network
 and wall couple lower onto a `SpatialGrid3` of cubic cells, with integer
 molecule counts and a per-face wall channel. `--spatial` selects that path
@@ -710,7 +712,7 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -720,14 +722,19 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Adaptive transport uses the grid-mean diffusivity and volumetric heat
-capacity. The diffusion flux through a face is proportional to the
-temperature difference divided by the distance between cell centres. At a
+Each adaptive cell inherits the base material's conductivity and volumetric
+heat capacity. Heat crosses a face according to the temperature difference
+and the sum of the two half-cell thermal resistances. The cells exchange
+equal amounts of energy. Their temperature changes depend on their heat
+capacities, so the unweighted temperature integral can change even in an
+insulated domain. At a
 coarse–fine interface the fine cell computes the transfer and records the
 opposite contribution for its coarse neighbour. The solver subdivides each
 interval further when the refined diffusion stability limit requires it.
 Physical diffusivity is converted to base-cell units by dividing by the
-squared cell width in both dimensions.
+squared cell width. The reported averages describe the input materials.
+In 2D, a prescribed nonzero velocity selects the CPU boundary heat balance.
+The device handles adaptive conduction with zero advection in 2D and 3D.
 
 Like `--tiles`, `--amr` rejects the coupled and reaction lowerings with exit
 code `2`. The 3D adaptive driver (`discir::amr3d`, `physis-space::refine3d`)
@@ -945,7 +952,7 @@ flow on a 20×20×24 grid. Its stable report lines are:
 <!-- architecture-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-grid: 20 x 20 x 24 cells (0.05 m per cell)
+grid: 20 x 20 x 24 cells (0.05 x 0.05 x 0.049999999999999996 m per cell)
 backend: cpu (mpm)
 body: Block (material Rubber)
 particles: 64
@@ -1542,7 +1549,7 @@ note: body `Sphere`: rigid-body motion (translation/rotation through the grid) i
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; interface traction/torque and body motion are not integrated
 note: law `FluidMomentum`: momentum is not integrated in the 3D reference solve; the run is conduction only and buoyancy is advisory
 note: field `v`: the 3D conduction solve does not advect; the declared velocity is not applied
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used by the 3D conduction solve
@@ -1653,7 +1660,7 @@ The coupled run on the CPU:
 ```text
 note: body `Sphere`: no gravity, velocity or angular velocity is declared, so the body is held at its initial position and the interface traction does not move it
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, though the body is held because neither gravity nor a velocity is declared
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
@@ -1730,8 +1737,8 @@ The reaction run:
 ```text
 note: couple `CapillaryWall`: the permeable wall is integrated as `J = p (c_blood - c_wall)` per boundary face with p = 0.005 m/s and c_blood = 0.01 mol/m³ on the x = 0 face
 note: reaction `AerobicRespiration`: diffusion and reaction are operator-split (diffuse, then consume); the splitting error is first order in dt
-note: products of `AerobicRespiration` (CO2, H2O) are not tracked by the reference solve
-note: species `Glucose` has no tissue field; it is held at 1 mol/m³ as a buffered reactant for element accounting
+note: reaction `AerobicRespiration` products (CO2, H2O) are tracked as tissue totals
+note: species `Glucose` has no tissue field and is buffered at 1 mol/m³. Its reservoir exchange contributes to element supply
 note: target: the reference CPU solve ignores the accelerator hint
 note: the reaction run keeps diffusion on the host because 961 cells is below the 65536 cell threshold where the device solve wins
 grid: 31 x 31 cells (3.2258064516129034e-5 m per cell)
@@ -1748,13 +1755,13 @@ O2 conservation residual: -4.1359030627651384e-25 mol (relative 2.76796779501934
 min tissue O2: 0.0004306222187829417 mol/m³
 mean tissue O2: 0.002613841521526234 mol/m³
 penetration depth: 0.00026406140421257493 m (analytic lambda 0.00025819888974716116 m)
-Glucose total: 9.94219081214489e-7 mol
+Glucose total: 1.0000000000000002e-6 mol
 CO2 total: 3.468551271306761e-8 mol
 H2O total: 3.468551271306761e-8 mol
 stoichiometry: atoms balance across 1 reaction(s)
-element C: before 6.000000000000001e-6 mol, after 6.000000000000003e-6 mol (supplied 0.0 mol, relative drift 2.8234431575143333e-16)
-element H: before 1.2000000000000002e-5 mol, after 1.2000000000000005e-5 mol (supplied 0.0 mol, relative drift 2.8234431575143333e-16)
-element O: before 6.0745987084691896e-6 mol, after 6.07459870846919e-6 mol (supplied 2.9884040343296243e-9 mol, relative drift 1.3943850250937056e-16)
+element C: before 6.034685512713069e-6 mol, after 6.034685512713069e-6 mol (supplied 1.4942019373283113e-9 mol, relative drift 0.0)
+element H: before 1.2069371025426137e-5 mol, after 1.2069371025426137e-5 mol (supplied 2.9884038746566226e-9 mol, relative drift 0.0)
+element O: before 6.1092842211822564e-6 mol, after 6.1092842211822564e-6 mol (supplied 4.482605971657936e-9 mol, relative drift 0.0)
 ```
 
 The TVD and validation fixtures (stable lines; wall-clock times omitted):

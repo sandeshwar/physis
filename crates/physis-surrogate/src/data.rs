@@ -227,8 +227,8 @@ impl Dataset {
     ///
     /// # Errors
     ///
-    /// Returns [`RegimeError`] if a generated field somehow left the regime,
-    /// which would mean the generator and the accepted band disagree.
+    /// Returns [`RegimeError`] for an unsupported basis, a solver outside
+    /// the trained regime or a generated field that violates its bounds.
     pub fn generate(
         solver: &Solver,
         regime: &Regime,
@@ -244,17 +244,22 @@ impl Dataset {
         } else {
             Some(
                 SpectralBasis::new(solver.nx(), solver.ny(), regime.k_band())
-                    .expect("regime was built for this lattice"),
+                    .map_err(RegimeError::InvalidBasis)?,
             )
         };
         let fourier = if solver.is_periodic() {
             Some(
                 FourierBasis::new(solver.nx(), solver.ny(), regime.k_band())
-                    .expect("regime was built for this lattice"),
+                    .map_err(RegimeError::InvalidBasis)?,
             )
         } else {
             None
         };
+        if cosine.as_ref().is_some_and(|basis| !regime.matches(basis))
+            || fourier.as_ref().is_some_and(|basis| !regime.matches(basis))
+        {
+            return Err(RegimeError::BasisMismatch);
+        }
         let make = |count: usize, stream: u64| -> Result<Vec<Sample>, RegimeError> {
             let mut stream_rng = Rng::new(seed ^ stream);
             (0..count)

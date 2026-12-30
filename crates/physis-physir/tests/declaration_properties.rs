@@ -154,7 +154,7 @@ reaction R over Tissue conserves atoms {
     rate: arrhenius(A: 1.0e10<1/s>, Ea: missing_energy)
 }
 "#;
-    assert!(has_kind(&missing_energy, |kind| matches!(
+    assert!(has_kind(missing_energy, |kind| matches!(
         kind,
         DiagnosticKind::UndefinedReference { name } if name == "missing_energy"
     )));

@@ -260,7 +260,7 @@ they look like this on this machine:
 note: body `Sphere`: no gravity, velocity or angular velocity is declared, so the body is held at its initial position and the interface traction does not move it
 note: couple `FluidSolid`: temperature continuity is realised by the piecewise material properties; the interface traction is integrated from the Brinkman penalization force and torque, though the body is held because neither gravity nor a velocity is declared
 note: constitutive `rho` in material `Water`: evaluated at T_ref = 293.15 K to 9.98e2 kg/m³ with slope -2.0958e-1 (kg/m³)/K in `T`; matches the Boussinesq buoyancy the coupled flow integrates from rho0 = 9.98e2 kg/m³, beta = 2.1e-4 1/K and T_ref = 293.15 K
-note: refine `Tank`: the reference grid is uniform, so refinement is not applied
+note: refine `Tank`: the dense grid stays uniform. Adaptive runs use the built-in gradient criterion
 note: sleep: cells are not woken or suspended by the reference CPU solve
 note: target: the reference CPU solve ignores the accelerator hint
 note: field `p`: its initial value is not used; the pressure is the projection potential (zero-mean gauge)
@@ -417,13 +417,15 @@ simulated seconds after the steady-state warm-up and an O₂ conservation residu
 that is zero to about `2.8e-16` relative. The reaction report has no `backend:`
 line, and the run above is the CPU reference. The notes say that the wall is
 integrated as `J = p (c_blood - c_wall)` per boundary face, that diffusion and
-reaction are operator-split, and that the reaction's products (CO₂ and H₂O) are
-not tracked by the reference solve. Glucose, the buffered reactant, is reported
-through its constant total; there is no ATP term in the balanced reaction.
+reaction are operator-split, and that a reservoir keeps glucose at 1 mol/m³
+when its concentration field is omitted. The report tracks CO₂ and H₂O
+production and includes reservoir supply in the element balance. An explicit
+glucose field gives a finite inventory. Once exhausted, it stops the reaction,
+including during warm-up.
 
 `--grid N` applies to this path too, so `--grid 256` runs a 256×256 tissue grid.
-The diffusion step moves to the device at 65,536 cells or more; below that the
-host solve is kept and a note says why. At 31×31 (961 cells) `--backend gpu`
+With buffered glucose the diffusion step moves to the device at 65,536 cells
+or more. Smaller grids and finite co-reactant fields use the CPU with a note. At 31×31 (961 cells) `--backend gpu`
 prints:
 
 <!-- quickstart-reaction-gpu-note: docs_snippets.rs checks this line -->
@@ -642,7 +644,7 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -652,12 +654,12 @@ amr register residual: 0.0 (relative 0.0)
 amr register traffic: 0.0 (peak pending 0.0)
 ```
 
-Like `--tiles`, `--amr` is a resolvability demonstration rather than a speedup
-and covers the 2D and 3D conduction lowerings; the coupled and reaction
-lowerings reject it with exit code `2`. Adding `--backend gpu` steps each
-refinement level's brick grid on the device for both 2D and 3D conduction
-(`backend: gpu (metal) (amr)`) while the split and merge decisions stay on the
-host.
+Check the energy drift against the boundary heat balance. The temperature
+integral can change as heat moves between steel and water because they have
+different heat capacities. Adding `--backend gpu` steps the adaptive conduction
+grid on the device. The host decides which bricks to split or merge. A 2D
+run with nonzero advection uses the CPU to account for heat crossing the
+boundary. Coupled and reaction models reject `--amr` with exit code `2`.
 
 ### Run the language-feature conduction example
 
@@ -893,7 +895,7 @@ stable lines are:
 <!-- quickstart-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-grid: 20 x 20 x 24 cells (0.05 m per cell)
+grid: 20 x 20 x 24 cells (0.05 x 0.05 x 0.049999999999999996 m per cell)
 backend: cpu (mpm)
 body: Block (material Rubber)
 particles: 64

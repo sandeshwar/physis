@@ -1372,6 +1372,7 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
         outcome.surrogate = Some(simulate::SurrogateOutcome {
             target,
             ran: false,
+            #[cfg(feature = "surrogate")]
             regime: None,
             agreement: None,
             fallback: Some(reason.clone()),
@@ -1664,7 +1665,11 @@ fn run_amr(
                     "note: --amr runs the adaptive FVM reference; the declared surrogate is not used"
                 );
             }
-            if backend == BackendRequest::Gpu {
+            if backend == BackendRequest::Gpu && thermal.velocity != [0.; 2] {
+                eprintln!(
+                    "note: adaptive heat advection uses the CPU for the boundary heat balance"
+                );
+            } else if backend == BackendRequest::Gpu {
                 let device = match backend::resolve(BackendRequest::Gpu, physis_gpu::Device::new) {
                     Ok(Resolution::Gpu(device)) => device,
                     Ok(Resolution::Cpu { .. }) => {

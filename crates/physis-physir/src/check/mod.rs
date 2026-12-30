@@ -22,6 +22,7 @@ mod conservation;
 pub mod experiment;
 mod geometry;
 mod interface;
+mod names;
 mod population;
 mod stoichiometry;
 mod units;
@@ -41,6 +42,8 @@ use crate::{Diagnostic, Severity};
 /// improve without breaking the negative corpus.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    /// A declaration or binding is ambiguous.
+    DuplicateName { name: String },
     /// An unknown experiment, invalid setting or incompatible combination.
     Experiment { detail: String },
     /// Two values that must agree carry different canonical dimensions.
@@ -469,8 +472,10 @@ pub fn check(items: &[Item]) -> Vec<Diagnostic> {
 pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
     let world = World::from_items(items);
     let mut diagnostics = Vec::new();
+    let mut names = names::Declarations::default();
     for item in items {
         let before = diagnostics.len();
+        names.check(item, &mut diagnostics);
         diagnostics.extend(units::check_item_units(item));
         match item {
             Item::Experiment(model) => {

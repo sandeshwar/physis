@@ -185,11 +185,20 @@ fn step(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nb_slot = slot_of(u32(nb.x), vec3<i32>(nb.y, nb.z, nb.w));
             let other = Ds(values[nb_slot].x, values[nb_slot].y);
             let flux = face_flux(self_val, other, vel, sign, u32(nb.x));
-            let transfer = ds_mul(flux, to_ds(params.area_dt));
+            var transfer = ds_mul(flux, to_ds(params.area_dt));
+            var received = transfer;
+            if (arrayLength(&materials) > 1u) {
+                let a = slot_of(0u, vec3<i32>(lx, ly, lz) / i32(1u << level));
+                let b_slot = slot_of(0u, nb.yzw / i32(1u << u32(nb.x)));
+                let amounts = heat_transfer(a, b_slot, level, u32(nb.x), ds_sub(self_val, other, one),
+                                            to_ds(params.area_dt), one);
+                transfer = to_ds(amounts.xy);
+                received = to_ds(amounts.zw);
+            }
             delta = ds_sub(delta, ds_mul(transfer, inv_volume), one);
             if (nb.x < i32(level)) {
                 reg_slots[idx * 6u + fi] = nb_slot + 1u;
-                reg_values[idx * 6u + fi] = vec2<f32>(transfer.hi, transfer.lo);
+                reg_values[idx * 6u + fi] = vec2<f32>(received.hi, received.lo);
             }
             continue;
         }

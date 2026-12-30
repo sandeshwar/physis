@@ -49,6 +49,7 @@ use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, shader_source};
 use crate::grid3d::Grid3D;
 use crate::support::{MAX_PENDING_BATCHES, map_buffer, read_back, storage_entry};
+use crate::transport::MaterialBuffers;
 use crate::velocity3d::StaggeredVelocity3D;
 
 pub(crate) const STAGE_WGSL: &str = concat!(
@@ -470,6 +471,7 @@ struct Layouts3D {
 
 /// Uniform-velocity (direction-consistent upwind, Euler or Heun) state.
 struct UniformState3D {
+    materials: MaterialBuffers,
     velocity: [f64; 3],
     scheme: AdvectionScheme3D,
     time: TimeScheme3D,
@@ -553,12 +555,7 @@ pub struct DsTransportSolver3D<'a> {
 }
 
 impl<'a> DsTransportSolver3D<'a> {
-    /// Compiles the kernels and allocates the double-single planes.
-    pub fn new(
-        device: &'a Device,
-        grid: Grid3D,
-        model: TransportModel3D,
-    ) -> Result<Self, GpuError> {
+    fn uniform_rate(grid: Grid3D, model: &TransportModel3D) -> Result<f64, GpuError> {
         let len = grid.len();
         if model.capacity.len() != len || model.diffusivity.len() != len {
             return Err(GpuError::InvalidConfig(format!(
@@ -603,7 +600,6 @@ impl<'a> DsTransportSolver3D<'a> {
                 }
             }
         }
-        check_grid3d(device, grid, 6)?;
 
         let mut max_rate = 0.0_f64;
         for z in 0..grid.nz() {
@@ -620,6 +616,50 @@ impl<'a> DsTransportSolver3D<'a> {
             }
         }
 
+        Ok(max_rate)
+    }
+
+    /// Refreshes the material planes of a uniform-velocity model in place.
+    pub fn update_materials(&mut self, model: &TransportModel3D) -> Result<(), GpuError> {
+        let Mode3D::Uniform(state) = &self.mode else {
+            return Err(GpuError::InvalidConfig(
+                "expected a uniform-velocity model".to_owned(),
+            ));
+        };
+        if self.dx != model.dx
+            || self.dy != model.dy
+            || self.dz != model.dz
+            || state.velocity != model.velocity
+            || state.bounds != model.bounds
+            || state.time != model.time
+            || state.scheme != model.scheme
+        {
+            return Err(GpuError::InvalidConfig(
+                "material updates require unchanged geometry, velocity, bounds and schemes"
+                    .to_owned(),
+            ));
+        }
+        let max_rate = Self::uniform_rate(self.grid, model)?;
+        self.flush()?;
+        let Mode3D::Uniform(state) = &self.mode else {
+            unreachable!()
+        };
+        state
+            .materials
+            .write(self.device, &model.capacity, &model.diffusivity);
+        self.max_rate = max_rate;
+        self.max_courant = model.max_courant;
+        Ok(())
+    }
+
+    /// Compiles the kernels and allocates the double-single planes.
+    pub fn new(
+        device: &'a Device,
+        grid: Grid3D,
+        model: TransportModel3D,
+    ) -> Result<Self, GpuError> {
+        let max_rate = Self::uniform_rate(grid, &model)?;
+        check_grid3d(device, grid, 6)?;
         let wgpu_device = device.wgpu_device();
         let stage_module =
             shader_module(wgpu_device, "physis transport 3d stage kernel", STAGE_WGSL);
@@ -686,28 +726,12 @@ impl<'a> DsTransportSolver3D<'a> {
             new_pair("physis transport 3d state B"),
             new_pair("physis transport 3d state C"),
         ];
-        let capacity = new_pair("physis transport 3d capacity");
-        let conductivity = new_pair("physis transport 3d conductivity");
-        let inv_capacity = new_pair("physis transport 3d inverse capacity");
-
-        let write_pairs = |buffer: &wgpu::Buffer, values: &[f64]| {
-            device.queue().write_buffer(buffer, 0, &interleave(values));
+        let materials = MaterialBuffers {
+            capacity: new_pair("physis transport 3d capacity"),
+            conductivity: new_pair("physis transport 3d conductivity"),
+            inverse: new_pair("physis transport 3d inverse capacity"),
         };
-        write_pairs(&capacity, &model.capacity);
-        let conductivity_field: Vec<f64> = model
-            .capacity
-            .iter()
-            .zip(&model.diffusivity)
-            .map(|(capacity, diffusivity)| capacity * diffusivity)
-            .collect();
-        write_pairs(&conductivity, &conductivity_field);
-        let inv_capacity_field: Vec<f64> = model
-            .capacity
-            .iter()
-            .map(|capacity| if *capacity > 0.0 { 1.0 / capacity } else { 0.0 })
-            .collect();
-        write_pairs(&inv_capacity, &inv_capacity_field);
-
+        materials.write(device, &model.capacity, &model.diffusivity);
         let params_stage = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("physis transport 3d stage params"),
             size: STAGE_PARAMS_BYTES,
@@ -767,9 +791,9 @@ impl<'a> DsTransportSolver3D<'a> {
                         bind(0, &params_stage),
                         bind(1, state_buf),
                         bind(2, half_buf),
-                        bind(3, &capacity),
-                        bind(4, &conductivity),
-                        bind(5, &inv_capacity),
+                        bind(3, &materials.capacity),
+                        bind(4, &materials.conductivity),
+                        bind(5, &materials.inverse),
                         bind(6, out_buf),
                     ],
                 )
@@ -799,8 +823,8 @@ impl<'a> DsTransportSolver3D<'a> {
                     },
                     bind(1, base),
                     bind(2, predicted),
-                    bind(3, &capacity),
-                    bind(4, &conductivity),
+                    bind(3, &materials.capacity),
+                    bind(4, &materials.conductivity),
                     bind(5, &totals),
                 ],
             )
@@ -832,6 +856,7 @@ impl<'a> DsTransportSolver3D<'a> {
             max_courant: model.max_courant,
             max_rate,
             mode: Mode3D::Uniform(Box::new(UniformState3D {
+                materials,
                 velocity: model.velocity,
                 scheme: model.scheme,
                 time: model.time,

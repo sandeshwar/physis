@@ -833,7 +833,8 @@ impl Flow3DBody {
         }
         let momentum_scale = magnitude3(stage.total_before)
             .max(magnitude3(total_after))
-            .max(magnitude3(expected));
+            .max(magnitude3(expected))
+            .max(magnitude3(body_step.wall_impulse));
 
         let fluid_angular_after = self.flow.angular_momentum();
         let body_angular_after = scale3(self.body.angular_velocity, stage.carried_inertia);

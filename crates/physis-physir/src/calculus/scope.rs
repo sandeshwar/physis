@@ -184,7 +184,7 @@ impl Scope {
                     }
                     self.owners.insert(body.name.clone(), members);
                     if body.ty.name == "RigidBody" {
-                        self.declare_body_accumulators(&body.name);
+                        self.declare_body_defaults(&body.name);
                     }
                 }
                 Item::Population(population) => {
@@ -250,10 +250,12 @@ impl Scope {
         diagnostics
     }
 
-    /// Declares the external-force accumulators a rigid body carries, so a
-    /// couple can update them with compound assignment (`Sphere.ext_force += …`).
-    fn declare_body_accumulators(&mut self, owner: &str) {
+    /// Rigid bodies default to rest. Interface equations can read their
+    /// motion and update the external loads even without explicit bindings.
+    fn declare_body_defaults(&mut self, owner: &str) {
         for (name, unit, form) in [
+            ("vel", "m/s", Form::Edge),
+            ("omega", "1/s", Form::Point),
             ("ext_force", "N", Form::Edge),
             ("ext_torque", "N*m", Form::Point),
         ] {
@@ -385,7 +387,12 @@ impl Scope {
             ExprKind::GradOp => Ok(Term::grad_op()),
             ExprKind::Divergence(inner) => self.translate(inner)?.divergence(),
             ExprKind::Curl(inner) => self.translate(inner)?.curl(),
-            ExprKind::Partial { var, expr } => Ok(self.translate(expr)?.partial(var.clone())),
+            ExprKind::Partial { var, expr } => match var.as_str() {
+                "t" | "x" | "y" | "z" => Ok(self.translate(expr)?.partial(var.clone())),
+                _ => Err(diagnostic(format!(
+                    "unsupported derivative variable `{var}`"
+                ))),
+            },
             ExprKind::MaterialDerivative(inner) => Ok(self.translate(inner)?.material_derivative()),
             ExprKind::FrameConversion { target, expr } => {
                 Ok(self.translate(expr)?.convert_frame(Frame::from(*target)))
@@ -519,6 +526,17 @@ impl Scope {
         let ExprKind::Ident(name) = &callee.kind else {
             return Err(diagnostic("only named functions can be applied to terms"));
         };
+        if name == "flux"
+            && !matches!(
+                args,
+                [Argument::Positional(Expr {
+                    kind: ExprKind::Ident(_) | ExprKind::Member { .. },
+                    ..
+                })]
+            )
+        {
+            return Err(diagnostic("flux requires one field reference"));
+        }
         let mut positional = Vec::with_capacity(args.len());
         for arg in args {
             match arg {

@@ -3388,15 +3388,16 @@ fn amr_conduction_run_reports_splits_merges_and_conservation() {
     );
     assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+        number_after(&report, "temperature integral drift:") < 0.0,
+        "heat flowing into higher-capacity water reduces the temperature integral:\n{report}"
     );
     assert!(
         relative_after(&report, "energy drift:") < 1e-12,
         "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
     );
     assert!(
-        report.contains("rather than a speedup"),
+        report.contains("does not estimate speedup")
+            && report.contains("local heat capacities and conductivities"),
         "the report must not imply a speedup:\n{report}"
     );
 }
@@ -3419,8 +3420,8 @@ fn amr_max_level_controls_how_far_bricks_split() {
         "the deeper run reports three levels:\n{report}"
     );
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the deeper run stays conservative:\n{report}"
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the deeper run conserves energy:\n{report}"
     );
 
     let json = run_conduction(&["--amr", "--amr-max-level", "2", "--json"]);
@@ -3513,8 +3514,12 @@ fn amr_gpu_conduction_matches_the_cpu_and_reports_the_device() {
         let cpu_relative = relative_after(&cpu_report, key);
         let gpu_relative = relative_after(&gpu_report, key);
         assert!(
-            gpu_relative < 1e-12,
-            "the adaptive GPU run must stay conservative on `{key}`:\n{gpu_report}"
+            (if key == "energy drift:" {
+                gpu_relative.abs() < 1e-12
+            } else {
+                number_after(&gpu_report, key) < 0.0
+            }),
+            "the adaptive GPU run must match heat transfer on `{key}`:\n{gpu_report}"
         );
         assert!(
             (gpu_relative - cpu_relative).abs() < 1e-12,
@@ -3863,15 +3868,16 @@ fn amr_3d_conduction_run_reports_splits_merges_and_conservation() {
     );
     assert_eq!(number_after(&report, "amr register traffic:"), 0.0);
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the adaptive scalar drift must stay below 1e-12:\n{report}"
+        number_after(&report, "temperature integral drift:") < 0.0,
+        "heat flowing into higher-capacity water reduces the temperature integral:\n{report}"
     );
     assert!(
         relative_after(&report, "energy drift:") < 1e-12,
         "the capacity-weighted energy drift must stay below 1e-12:\n{report}"
     );
     assert!(
-        report.contains("rather than a speedup"),
+        report.contains("does not estimate speedup")
+            && report.contains("local heat capacities and conductivities"),
         "the report must not imply a speedup:\n{report}"
     );
 }
@@ -3894,8 +3900,8 @@ fn amr_3d_max_level_controls_how_far_bricks_split() {
         "the deeper run reports three levels:\n{report}"
     );
     assert!(
-        relative_after(&report, "temperature integral drift:") < 1e-12,
-        "the deeper run stays conservative:\n{report}"
+        relative_after(&report, "energy drift:") < 1e-12,
+        "the deeper run conserves energy:\n{report}"
     );
 
     let json = fixture.run_with(&["--grid", "16", "--amr", "--amr-max-level", "2", "--json"]);
@@ -3980,8 +3986,12 @@ fn amr_3d_gpu_conduction_matches_the_cpu_and_reports_the_device() {
         let cpu_relative = relative_after(&cpu_report, key);
         let gpu_relative = relative_after(&gpu_report, key);
         assert!(
-            gpu_relative < 1e-12,
-            "the adaptive GPU run must stay conservative on `{key}`:\n{gpu_report}"
+            (if key == "energy drift:" {
+                gpu_relative.abs() < 1e-12
+            } else {
+                number_after(&gpu_report, key) < 0.0
+            }),
+            "the adaptive GPU run must match heat transfer on `{key}`:\n{gpu_report}"
         );
         assert!(
             (gpu_relative - cpu_relative).abs() < 1e-12,
@@ -4918,6 +4928,7 @@ solve SurrogateConduction for 39.0625<s> {
 }
 "#;
 
+#[cfg(feature = "surrogate")]
 fn report_line(report: &str, prefix: &str) -> String {
     report
         .lines()
@@ -4926,6 +4937,7 @@ fn report_line(report: &str, prefix: &str) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_inside_regime_runs_and_reports_every_step() {
     let case = TempPhys::new(SURROGATE_CONDUCTION);
@@ -4972,6 +4984,7 @@ fn surrogate_inside_regime_runs_and_reports_every_step() {
     assert!(body.contains("\"zero_drift_steps\": 200"), "{body}");
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
     let case = TempPhys::new(SURROGATE_CONDUCTION);
@@ -5041,6 +5054,7 @@ fn surrogate_outside_regime_falls_back_to_the_fvm_numbers() {
     );
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_advection_inside_regime_runs_with_the_periodic_operator() {
     let source = SURROGATE_CONDUCTION
@@ -5144,6 +5158,7 @@ solve SurrogateConduction for 39.0625<s> {
 }
 "#;
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_inside_regime_runs_with_the_periodic_operator() {
     let case = TempPhys::new(SURROGATE_CONDUCTION_3D);
@@ -5203,6 +5218,7 @@ fn surrogate_3d_inside_regime_runs_with_the_periodic_operator() {
     assert!(body.contains("\"surrogate_agreement\":"), "{body}");
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_outside_regime_falls_back_to_the_fvm_numbers() {
     let case = TempPhys::new(SURROGATE_CONDUCTION_3D);
@@ -5322,6 +5338,7 @@ solve SurrogateCoupled for 39.0625<s> {
 }
 "#;
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_coupled_inside_regime_runs_with_the_periodic_operator() {
     let case = TempPhys::new(SURROGATE_COUPLED_3D);
@@ -5385,6 +5402,7 @@ fn surrogate_3d_coupled_inside_regime_runs_with_the_periodic_operator() {
     assert!(body.contains("\"surrogate_agreement\":"), "{body}");
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_coupled_outside_regime_falls_back_to_the_fvm_numbers() {
     let case = TempPhys::new(SURROGATE_COUPLED_3D);
@@ -5489,6 +5507,7 @@ solve SurrogateCoupled for 39.0625<s> {
 }
 "#;
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_coupled_taylor_green_inside_regime_runs_with_the_nonuniform_operator() {
     let case = TempPhys::new(SURROGATE_COUPLED_TAYLOR_GREEN_3D);
@@ -5551,6 +5570,7 @@ fn surrogate_3d_coupled_taylor_green_inside_regime_runs_with_the_nonuniform_oper
     assert!(body.contains("\"surrogate_agreement\":"), "{body}");
 }
 
+#[cfg(feature = "surrogate")]
 #[test]
 fn surrogate_3d_coupled_taylor_green_outside_regime_falls_back_to_the_fvm_numbers() {
     let too_fast = SURROGATE_COUPLED_TAYLOR_GREEN_3D.replace("0.05<m/s>", "0.1<m/s>");
@@ -5604,5 +5624,23 @@ fn surrogate_3d_coupled_taylor_green_outside_regime_falls_back_to_the_fvm_number
             report_line(&plain_report, key),
             "the 3D Taylor–Green fallback must produce the FVM numbers for `{key}`"
         );
+    }
+}
+
+#[cfg(not(feature = "surrogate"))]
+#[test]
+fn surrogate_disabled_build_reports_why_it_used_fvm() {
+    for source in [
+        SURROGATE_CONDUCTION,
+        SURROGATE_CONDUCTION_3D,
+        SURROGATE_COUPLED_3D,
+        SURROGATE_COUPLED_TAYLOR_GREEN_3D,
+    ] {
+        let case = TempPhys::new(source);
+        let output = case.run_with(&["--grid", "32", "--backend", "cpu", "--steps", "1", "--json"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let body = stdout(&output);
+        assert!(body.contains("fvm (reference finite-volume)"), "{body}");
+        assert!(body.contains("surrogate feature disabled"), "{body}");
     }
 }

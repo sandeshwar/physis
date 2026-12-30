@@ -32,9 +32,13 @@ fn invoke(command: &str, source: &str) -> Output {
 }
 
 fn rejected(source: &str, message: &str) {
+    rejected_with_code(source, message, 2);
+}
+
+fn rejected_with_code(source: &str, message: &str, code: i32) {
     let output = invoke("run", source);
     let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert_eq!(output.status.code(), Some(code), "{error}");
     assert!(error.contains(message), "{error}");
     assert!(output.stdout.is_empty());
 }
@@ -373,6 +377,23 @@ solve ChannelFlow for 30.0<s> {
 }
 
 #[test]
+fn conflicting_arguments_cannot_silently_override_physical_inputs() {
+    rejected(
+        &CONDUCTION.replace("radius: 5<cm>", "radius: 5<cm>, radius: 6<cm>"),
+        "duplicate argument `radius`",
+    );
+    rejected_with_code(
+        &CONDUCTION.replace("max_courant: 0.5", "max_courant: 0.1, max_courant: 0.9"),
+        "takes a single `max_courant`",
+        1,
+    );
+    rejected(
+        &TISSUE.replace("Km:", "Km: 1<mol/m³>, Km:"),
+        "duplicate argument `Km`",
+    );
+}
+
+#[test]
 fn cli_notes_ignored_steps_and_population_gpu_fallback() {
     let pop = Command::new(env!("CARGO_BIN_EXE_physis"))
         .args([
@@ -412,5 +433,36 @@ fn cli_notes_ignored_steps_and_population_gpu_fallback() {
     assert!(
         upscale_stderr.contains("--steps is ignored by steady --upscale"),
         "{upscale_stderr}"
+    );
+}
+
+#[test]
+fn relative_solver_tolerances_require_dimensionless_values() {
+    let source = CONDUCTION.replace(
+        "    timestep",
+        "    surrogate FluidThermal via learned_operator(error_bound: 1e-3)\n    timestep",
+    );
+    rejected_with_code(
+        &source.replace("error_bound: 1e-3", "error_bound: 5<Pa>"),
+        "`error_bound` must be dimensionless",
+        1,
+    );
+    rejected(
+        &source.replace("error_bound: 1e-3", "error_bound: 1, error_bound: 0.1"),
+        "duplicate argument `error_bound`",
+    );
+    rejected_with_code(
+        &source.replace("max_courant: 0.5", "max_courant: 0.5<s>"),
+        "`max_courant` must be dimensionless",
+        1,
+    );
+    let output = invoke(
+        "run",
+        &source.replace("error_bound: 1e-3", "error_bound: 1<mm/m>"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

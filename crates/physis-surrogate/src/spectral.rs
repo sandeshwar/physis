@@ -323,7 +323,10 @@ impl SpectralOperator {
 
     /// Applies the operator to a field without any conservation fix-up.
     pub fn apply(&self, field: &Field) -> Field {
-        let mut coefs = self.basis.analysis(field);
+        self.apply_coefficients(self.basis.analysis(field))
+    }
+
+    fn apply_coefficients(&self, mut coefs: Vec<f64>) -> Field {
         for q in 0..self.basis.ny() {
             for p in 0..self.basis.nx() {
                 let slot = p + q * self.basis.nx();
@@ -443,8 +446,10 @@ impl Surrogate for SpectralOperator {
     type Error = RegimeError;
 
     fn step(&self, state: &Field) -> Result<Field, Self::Error> {
-        self.regime.check(state, &self.basis)?;
-        Ok(self.apply(state))
+        self.regime.check_field(state)?;
+        let coefs = self.basis.analysis(state);
+        self.regime.check_tail(self.basis.tail_fraction(&coefs))?;
+        Ok(self.apply_coefficients(coefs))
     }
 }
 
@@ -465,4 +470,29 @@ pub fn diffusion_symbol(basis: &SpectralBasis, alpha: f64, dt: f64, dx: f64, dy:
             1.0 + z + 0.5 * z * z
         })
         .collect()
+}
+
+#[test]
+fn unsupported_even_lengths_return_a_basis_error() {
+    for (nx, ny) in [(6, 8), (8, 6)] {
+        assert_eq!(
+            SpectralBasis::new(nx, ny, 1).unwrap_err(),
+            BasisError::NotPowerOfTwo
+        );
+    }
+}
+
+#[test]
+fn checked_prediction_matches_direct_application() {
+    let basis = SpectralBasis::new(8, 8, 2).unwrap();
+    let operator = SpectralOperator::new(basis, Regime::standard(8, 8, 2));
+    let field = Field::from_values(
+        8,
+        8,
+        (0..64)
+            .map(|i| 1.0 + 0.01 * (std::f64::consts::PI * (i as f64 % 8.0 + 0.5) / 8.).cos())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(operator.step(&field).unwrap(), operator.apply(&field));
 }

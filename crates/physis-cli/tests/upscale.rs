@@ -723,3 +723,18 @@ fn zoom_runtime_rejects_unsupported_inputs() {
         stderr(&zero)
     );
 }
+
+#[test]
+fn single_coarse_cell_has_no_resolved_gradient() {
+    let output = run_conduction(&[
+        "--grid",
+        "32",
+        "--upscale",
+        "32",
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stdout(&output).contains("NaN"));
+}

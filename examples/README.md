@@ -322,7 +322,7 @@ backend: cpu (amr)
 steps: 3
 simulated seconds: 5.0
 mass drift: 0.0 (relative 0.0)
-temperature integral drift: 0.0 (relative 0.0)
+temperature integral drift: -14.66156329587102 (relative 3.0424961712153804e-6)
 energy drift: 0.0 (relative 0.0)
 amr bricks: 268 (16 x 16 base bricks, up to level 1)
 amr splits: 4
@@ -464,7 +464,7 @@ cargo run --quiet -p physis-cli -- run examples/soft_block_fluid_3d.phys
 <!-- examples-mpm-fluid-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-grid: 20 x 20 x 24 cells (0.05 m per cell)
+grid: 20 x 20 x 24 cells (0.05 x 0.05 x 0.049999999999999996 m per cell)
 backend: cpu (mpm)
 body: Block (material Rubber)
 particles: 64
