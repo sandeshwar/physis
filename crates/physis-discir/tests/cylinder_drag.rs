@@ -30,18 +30,27 @@
 //!   `St ≈ 0.20`.
 //!
 //! The inlet is the benchmark's Poiseuille profile, `u(y) = 6 U (y/H)(1 -
-//! y/H)` with mean `U = 1`. The default `cylinder_at_re_100` run keeps a
-//! bounded wall clock at about 6 cells per diameter and measures Cd ≈ 3.36,
-//! St ≈ 0.28. The
-//! `#[ignore]`d `cylinder_at_re_100_refined` test resolves the cylinder with
-//! about 12 cells per diameter (`264 × 49`) and measures Cd ≈ 3.44, St ≈ 0.290
-//! against the published 3.22 and 0.30. What remains is about 7 % from the
-//! Brinkman penalty smearing the cylinder boundary over roughly one cell and
-//! from the discrete zero-gradient outlet. The `Re = 200` case uses the same
+//! y/H)` with mean `U = 1`. The published drag is the peak over a shedding
+//! period, so the tests compare the peak. Measured at `Re = 100`:
+//!
+//! | cells per diameter | mean Cd | peak Cd | St |
+//! | --- | --- | --- | --- |
+//! | 6 (`cylinder_at_re_100`) | 3.36 | 3.39 | 0.280 |
+//! | 12 (`cylinder_at_re_100_refined`, ignored) | 3.44 | 3.51 | 0.290 |
+//! | 24 (`cylinder_at_re_100_converged`, ignored) | 3.21 | 3.26 | 0.302 |
+//!
+//! The excess on the coarse grids is discretisation error next to the cylinder.
+//! The advection limiter falls back towards first order in the thin layer at
+//! the surface: at 12 cells per diameter, another limiter within a quarter
+//! diameter of the surface moves the mean drag by 0.1 to 0.3, and by 0.01
+//! everywhere else. The staircase outline is worth up to 3 % (a shift of the
+//! cylinder by half a cell) and the first-order time step about 1 %. The penalty
+//! time, the pressure tolerance and the outlet do not matter: each moves the drag
+//! by less than 0.1 %. The `Re = 200` case uses the same
 //! parabolic inlet and `132 × 25` grid; higher Reynolds number raises the
 //! shedding frequency and strengthens the wake relative to `Re = 100`. The
-//! tests assert wide, resolution-aware bands around the measured values rather
-//! than the literature numbers.
+//! `Re = 20` and `Re = 100` drags are held to the published values, the others
+//! to wide bands around the measured ones.
 
 use physis_discir::flow::{Brinkman, FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{CflControl, Grid2D, Region};
@@ -59,9 +68,9 @@ const PENALTY_TIME: f64 = 1.0e-4;
 const MAX_COURANT: f64 = 0.9;
 const PRESSURE_TOLERANCE: f64 = 1.0e-8;
 
-/// Published confined-channel drag and Strouhal bands (Schäfer & Turek 1996,
-/// DFG 2D-2, parabolic inlet).
-const LITERATURE_CONFINED_CD: f64 = 3.22;
+/// Middle of the published ranges of the peak drag and the Strouhal number in
+/// the confined channel (Schäfer & Turek 1996, DFG 2D-2, parabolic inlet).
+const LITERATURE_CONFINED_PEAK_CD: f64 = 3.23;
 const LITERATURE_CONFINED_ST: f64 = 0.30;
 /// Published steady drag at `Re = 20` (Schäfer & Turek 1996, DFG 2D-1).
 const LITERATURE_CONFINED_CD_RE20: f64 = 5.5795;
@@ -152,6 +161,7 @@ fn run_steady(nx: usize, ny: usize, viscosity: f64, duration: f64) -> SteadyCyli
 struct CylinderReport {
     cells_per_diameter: f64,
     cd: f64,
+    cd_peak: f64,
     cd_viscous: f64,
     cd_pressure: f64,
     cl_mean: f64,
@@ -164,8 +174,8 @@ struct CylinderReport {
     wall_seconds: f64,
 }
 
-fn run(nx: usize, ny: usize, viscosity: f64, duration: f64) -> CylinderReport {
-    let grid = Grid2D::new(0.0, 0.0, CHANNEL_LENGTH, CHANNEL_HEIGHT, nx, ny).unwrap();
+fn run(length: f64, nx: usize, ny: usize, viscosity: f64, duration: f64) -> CylinderReport {
+    let grid = Grid2D::new(0.0, 0.0, length, CHANNEL_HEIGHT, nx, ny).unwrap();
     let body = Region::disk(&grid, CENTRE, DIAMETER / 2.0);
     let config = FlowConfig::new(viscosity)
         .with_bounds(FlowBounds::inflow_outflow())
@@ -208,6 +218,7 @@ fn run(nx: usize, ny: usize, viscosity: f64, duration: f64) -> CylinderReport {
     let mean = |series: &[f64]| series.iter().sum::<f64>() / series.len() as f64;
     let tail_mean = |series: &[f64]| mean(&series[half..]);
     let cd_tail = tail_mean(&cd);
+    let cd_peak = cd[half..].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let cd_viscous_tail = tail_mean(&cd_viscous);
     let cd_pressure_tail = tail_mean(&cd_pressure);
     let cl_tail = &cl[half..];
@@ -232,6 +243,7 @@ fn run(nx: usize, ny: usize, viscosity: f64, duration: f64) -> CylinderReport {
     CylinderReport {
         cells_per_diameter: DIAMETER / grid.dx(),
         cd: cd_tail,
+        cd_peak,
         cd_viscous: cd_viscous_tail,
         cd_pressure: cd_pressure_tail,
         cl_mean,
@@ -357,7 +369,7 @@ fn cylinder_at_re_40_has_steady_wake() {
 
 #[test]
 fn cylinder_at_re_100() {
-    let report = run(132, 25, VISCOSITY, 3.5);
+    let report = run(CHANNEL_LENGTH, 132, 25, VISCOSITY, 3.5);
     print_cylinder_report(&report);
     check_cylinder(&report);
 }
@@ -371,7 +383,7 @@ fn cylinder_at_re_100() {
 #[test]
 #[ignore = "12 cells/D benchmark; run in release with --ignored"]
 fn cylinder_at_re_100_refined() {
-    let report = run(264, 49, VISCOSITY, 3.5);
+    let report = run(CHANNEL_LENGTH, 264, 49, VISCOSITY, 3.5);
     print_cylinder_report(&report);
     check_cylinder(&report);
     assert!(
@@ -381,13 +393,31 @@ fn cylinder_at_re_100_refined() {
     );
     let strouhal = report.strouhal.expect("the wake did not shed periodically");
     assert!(
-        (3.0..=3.45).contains(&report.cd),
-        "refined Cd {:.4} fell outside the 3.0–3.45 DFG band around 3.22",
-        report.cd
+        (0.28..=0.32).contains(&strouhal),
+        "refined St {strouhal:.4} fell outside the band 0.28–0.32 around 0.30"
+    );
+}
+
+/// The same benchmark at about 24 cells per diameter, where the drag has reached
+/// the published value. The channel is cut to half its length, which moves the
+/// drag by less than 0.001 on the coarse grid. It is ignored by default because
+/// it takes more than ten minutes in release.
+#[test]
+#[ignore = "24 cells/D benchmark; takes over ten minutes in release"]
+fn cylinder_at_re_100_converged() {
+    let report = run(CHANNEL_LENGTH / 2.0, 264, 98, VISCOSITY, 3.5);
+    print_cylinder_report(&report);
+    check_cylinder(&report);
+    assert!(report.cells_per_diameter > 23.5);
+    let strouhal = report.strouhal.expect("the wake did not shed periodically");
+    assert!(
+        (report.cd_peak / LITERATURE_CONFINED_PEAK_CD - 1.0).abs() < 0.02,
+        "peak Cd {:.4} is more than 2 % from {LITERATURE_CONFINED_PEAK_CD}",
+        report.cd_peak
     );
     assert!(
-        (0.26..=0.32).contains(&strouhal),
-        "refined St {strouhal:.4} fell outside the 0.26–0.32 DFG band around 0.30"
+        (0.295..=0.305).contains(&strouhal),
+        "St {strouhal:.4} is outside the published 0.295–0.305"
     );
 }
 
@@ -395,7 +425,7 @@ fn print_cylinder_report(report: &CylinderReport) {
     let strouhal = report.strouhal.expect("the wake did not shed periodically");
     println!(
         "cylinder Re=100, {:.1} cells/D:\n  \
-         Cd = {:.4} (pressure {:.4}, viscous {:.4})\n  \
+         Cd mean {:.4} (pressure {:.4}, viscous {:.4}), peak {:.4}\n  \
          Cl mean {:.4}, range [{:.4}, {:.4}]\n  \
          St = {:.4} from {} crossings\n  \
          max |div v| = {:.2e}, mean CG = {:.1}, wall {:.1} s",
@@ -403,6 +433,7 @@ fn print_cylinder_report(report: &CylinderReport) {
         report.cd,
         report.cd_pressure,
         report.cd_viscous,
+        report.cd_peak,
         report.cl_mean,
         report.cl_min,
         report.cl_max,
@@ -413,9 +444,9 @@ fn print_cylinder_report(report: &CylinderReport) {
         report.wall_seconds,
     );
     println!(
-        "  literature: confined DFG 2D-2 (parabolic inlet) Cd = {:.2}, St = {:.2}; \
+        "  literature: confined DFG 2D-2 (parabolic inlet) peak Cd = {:.2}, St = {:.2}; \
          unconfined Re=100 Cd = {:.2}, St = {:.3}",
-        LITERATURE_CONFINED_CD,
+        LITERATURE_CONFINED_PEAK_CD,
         LITERATURE_CONFINED_ST,
         LITERATURE_UNCONFINED_CD,
         LITERATURE_UNCONFINED_ST,
@@ -435,12 +466,12 @@ fn check_cylinder(report: &CylinderReport) {
         strouhal > LITERATURE_UNCONFINED_ST * 1.15,
         "St {strouhal:.4} is not above the unconfined value {LITERATURE_UNCONFINED_ST}"
     );
-    // Resolution-limited band around the coarse-grid parabolic-inlet solution
-    // (published 3.22, 10–20 cells/D).
+    // The peak is 5 % above the published one at 6 cells per diameter and 9 %
+    // at 12; see the header for where that comes from.
     assert!(
-        (2.0..=3.5).contains(&report.cd),
-        "Cd {:.4} fell outside the resolution-limited band 2.0–3.5",
-        report.cd
+        (report.cd_peak / LITERATURE_CONFINED_PEAK_CD - 1.0).abs() < 0.1,
+        "peak Cd {:.4} is more than 10 % from {LITERATURE_CONFINED_PEAK_CD}",
+        report.cd_peak
     );
     assert!(
         (0.20..=0.31).contains(&strouhal),
@@ -465,7 +496,7 @@ fn check_cylinder(report: &CylinderReport) {
 
 #[test]
 fn cylinder_at_re_200() {
-    let report = run(132, 25, VISCOSITY_RE200, 8.0);
+    let report = run(CHANNEL_LENGTH, 132, 25, VISCOSITY_RE200, 8.0);
     let strouhal = report.strouhal.expect("the wake did not shed periodically");
     println!(
         "cylinder Re=200, {:.1} cells/D:\n  \

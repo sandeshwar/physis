@@ -74,7 +74,7 @@
       "area": "Continuum flow and heat",
       "evidence_level": "E3",
       "review_status": "independent",
-      "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.3563/St 0.2797 vs published 3.22/0.30); steady Re=20 drag asserted within 2.5% of the published 5.5795 on one grid; the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
+      "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 peak Cd within 10% of the published 3.23, St 0.20-0.31; measured peak Cd 3.39/St 0.280); steady Re=20 drag asserted within 2.5% of the published 5.5795 on one grid; the 12 and 24 cells/D checks (peak Cd 3.51 and 3.26) are ignored by default and are not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
       "formulation_doc": "docs/architecture.md",
       "tests": [
         "crates/physis-discir/tests/flow_cavity.rs",
@@ -86,7 +86,7 @@
         "crates/physis-discir/tests/rayleigh_benard_finite_amplitude.rs"
       ],
       "reproduce": "cargo test --locked -p physis-discir --test flow_cavity && cargo test --locked -p physis-discir --test cylinder_drag && cargo test --locked -p physis-discir --test heat3d_mode && cargo test --locked -p physis-discir --test natural_convection_cavity && cargo test --locked -p physis-discir --test mms_coupled && cargo test --locked -p physis-discir --test inflow_outflow_channel && cargo test --locked -p physis-discir --test rayleigh_benard_finite_amplitude",
-      "limitations": "Benchmarks cover laminar regimes on the stated grids only: Ghia at Re=100 (32x32), cylinder at 6 cells/D with a Brinkman-smeared boundary (refined check ignored by default), de Vahl Davis at Ra<=1e4, and Rayleigh-Benard rolls at solver Pr=1 against Pr=0.71/7 references. MMS evidence is for smooth periodic manufactured fields; the Poiseuille check uses a single grid per configuration.",
+      "limitations": "Benchmarks cover laminar regimes on the stated grids only: Ghia at Re=100 (32x32), cylinder at 6 cells/D with a staircase boundary (refined checks ignored by default), de Vahl Davis at Ra<=1e4, and Rayleigh-Benard rolls at solver Pr=1 against Pr=0.71/7 references. MMS evidence is for smooth periodic manufactured fields; the Poiseuille check uses a single grid per configuration.",
       "owner": "E - Domain-specific physics",
       "next_work": "Matched-Pr Rayleigh-Benard reruns (Pr=0.71, and Pr=7 at Ra=3000), routine running of the refined cylinder check, and turbulent/high-Re benchmarks."
     },

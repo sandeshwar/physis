@@ -561,10 +561,13 @@ run by `cargo test`:
   homogeneous Dirichlet outlet pressure is the fix described under the coupled
   flow step.
 - **Cylinder with a parabolic inlet** (`cylinder_drag.rs`): the Schäfer–Turek
-  channel. The bounded 6-cell/D run at Re = 100 measures `Cd = 3.3563`,
-  `St = 0.2797` and at Re = 200 measures `Cd = 3.0640`, `St = 0.2926`; the
-  `#[ignore]`d 12-cell/D refinement measures `Cd ≈ 3.44`, `St ≈ 0.290` against
-  the published confined `3.22`/`0.30`. The steady flow at Re = 20 is within
+  channel. At Re = 100 the published peak drag is `3.22`–`3.24` and `St` is
+  `0.295`–`0.305`. The peak measures `3.39` (`St = 0.280`) at 6 cells/D and, in
+  `#[ignore]`d runs, `3.51` (`0.290`) at 12 and `3.26` (`0.302`) at 24. The
+  coarse-grid excess is discretisation error next to the cylinder, mostly from
+  the advection limiter in the thin surface layer; the penalty time and the
+  outlet do not contribute. At Re = 200 the 6-cell/D run measures a mean
+  `Cd = 3.0640`, `St = 0.2926`. The steady flow at Re = 20 is within
   2.5% of the published drag `5.5795`.
 - **de Vahl Davis natural convection** (`natural_convection_cavity.rs`): the
   differentially heated cavity at `Pr = 0.71` gives `Nu = 1.12012` at
@@ -1436,7 +1439,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | `cargo test --workspace -- --list` lists 2800 tests at 2026-12-31 (2749 library/integration + 51 doctests; one ignored cylinder refinement → 2799 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
+| Workspace tests | `cargo test --workspace -- --list` lists 2801 tests at 2026-12-31 (2750 library/integration + 51 doctests; two ignored cylinder refinements → 2799 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:63` |
 | Coupled hot-sphere result | 598.9964179614548 K sphere, 293.15173665174956 K water, 51 steps, max CFL 0.015790723687658725, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179614581 K sphere, 293.1517366517497 K water, peak 0.000792400559819552 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1470,7 +1473,7 @@ steps one uniform grid.
 | 3D MPM coupling | sphere terminal velocity 4.326728e-3 m/s vs Stokes 4.360000e-3 and Schiller–Naumann 4.320076e-3 (0.154% error); worst ledger 1.798e-12 | `physis-mpm` `coupling3d` test |
 | Inflow/outflow channel (2D) | Poiseuille mid-channel L2 error 0.0827%; uniform inlet outlet error 0.160%; outlet/inlet flux mismatch 1.080e-13; outlet-layer divergence 2.205e-13 1/s | `physis-discir` `inflow_outflow_channel` test |
 | Inflow/outflow channel (3D) | uniform stream drift 0; Poiseuille mid-channel L2 error 0.4366%; flux mismatch 1.55e-14; run max divergence 5.995e-11 1/s | `physis-discir` `flow3d_inflow` test |
-| Cylinder at Re = 100 and 200 | Re = 100: Cd 3.3563, St 0.2797 (6 cells/D); refined 12 cells/D: Cd ≈ 3.44, St ≈ 0.290; Re = 200: Cd 3.0640, St 0.2926; uniform inlet drift 0 | `physis-discir` `cylinder_drag` test (`--ignored` for the refined run) |
+| Cylinder at Re = 100 and 200 | Re = 100, peak Cd (published 3.22–3.24): 3.39, St 0.2797 (6 cells/D); 3.51, St ≈ 0.290 (12 cells/D); 3.26, St ≈ 0.302 (24 cells/D); Re = 200: mean Cd 3.0640, St 0.2926; uniform inlet drift 0 | `physis-discir` `cylinder_drag` test (`--ignored` for the 12 and 24 cells/D runs) |
 | de Vahl Davis cavity | Ra = 1e3: Nu 1.12012 (benchmark 1.118); Ra = 1e4: Nu 2.26813 (benchmark 2.243); |u|max 3.703 / 19.618 on 32² | `physis-discir` `natural_convection_cavity` test |
 | Rayleigh–Bénard at Ra = 5000 | Nu 2.1393 vs Clever & Busse 2.112 (+1.3%); Ra = 3000: Nu 1.6772; +27.6% rise; max speed 18.134 | `physis-discir` `rayleigh_benard_finite_amplitude` test |
 | Conjugate convection | Ra_D 1382; solid temperature drops 0.2803/0.2825/0.2838 on 32²/48²/64²; 64² plume peak 0.27168 m/s; energy drift 1.528e-16 | `physis-discir` `conjugate_convection` test |
@@ -1511,7 +1514,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace -- --list 2>&1 | rg -c ': test$'
-2800 listed at 2026-12-31 (2749 library/integration + 51 doctests; one ignored → 2799 non-ignored; listed-only count, see Numbers table)
+2801 listed at 2026-12-31 (2750 library/integration + 51 doctests; two ignored → 2799 non-ignored; listed-only count, see Numbers table)
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

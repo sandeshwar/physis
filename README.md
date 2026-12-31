@@ -351,9 +351,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2800 tests** at 2026-12-31
-  (2749 library/integration plus 51 doctests; one ignored cylinder
-  refinement), so 2799 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2801 tests** at 2026-12-31
+  (2750 library/integration plus 51 doctests; two ignored cylinder
+  refinements), so 2799 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -436,9 +436,9 @@ boundaries and the pressure outlet became a homogeneous Dirichlet condition in
 open-domain Poisson problem and keeps the outlet divergence at round-off. The
 new channel fixtures match plane Poiseuille to 0.0827% at mid-channel in 2D and
 0.4366% in 3D, with 3D inlet/outlet flux matching to 1.55e-14. The cylinder
-benchmark now uses the parabolic inlet: Re = 100 measures Cd 3.356/St 0.280 on
-the bounded 6-cell/D grid and Cd 3.44/St 0.290 on the 12-cell/D refinement, and
-Re = 200 measures Cd 3.064/St 0.293. Natural convection now includes de Vahl
+benchmark now uses the parabolic inlet: at Re = 100 the peak drag is 3.39 on
+the 6-cell/D grid, 3.51 at 12 cells/D and 3.26 at 24 cells/D, against the
+published 3.22–3.24, and Re = 200 measures a mean Cd of 3.064 at St 0.293. Natural convection now includes de Vahl
 Davis (Nu 1.12012 at Ra = 1e3, 2.26813 at Ra = 1e4), finite-amplitude
 Rayleigh–Bénard (Nu 2.1393 at Ra = 5000 against Clever & Busse 2.112) and
 conjugate convection around a hot disc (Ra_D = 1382). Spatial convergence is

@@ -2,7 +2,7 @@
 
 > **Review update (2026-12-29):** Rows A15 and A16 are `stale`; P06 and
 > M11 are `unguarded`. R18 and A01 were re-pinned from 2534 to 2630 listed
-> tests after the review fixes, and to 2800 on 2026-12-31. B16 is current again. The review also added
+> tests after the review fixes, and to 2801 on 2026-12-31. B16 is current again. The review also added
 > DOM01–DOM08 (the astro and reacting-flow claims in `docs/domains.md`) and
 > [Assertion strength and C4 bounds](#assertion-strength-and-c4-bounds), and the
 > evidence registry labels 27 of its 91 entries `independent` and 64
@@ -82,7 +82,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2800` | `cargo test --workspace -- --list` lists 2800 tests (2749 library/integration + 51 doctests; one ignored cylinder refinement → 2799 non-ignored); full-suite pass on 2026-12-31 | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2801` | `cargo test --workspace -- --list` lists 2801 tests (2750 library/integration + 51 doctests; two ignored cylinder refinements → 2799 non-ignored); full-suite pass on 2026-12-31 | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -359,7 +359,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests listed by `--list` | `2800` | `--list` counts 2800 tests (2749 library/integration + 51 doctests; one ignored → 2799 non-ignored); refreshed after the review fixes | verified |
+| A01 | Workspace tests listed by `--list` | `2801` | `--list` counts 2801 tests (2750 library/integration + 51 doctests; two ignored → 2799 non-ignored); refreshed after the review fixes | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.015790723687658725, zero drift | `598.9964179614548` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007924005598230721 at 0.75 R; column mean 0.00015403032286222552 over 48 cells; edge -0.00011259876702626804 | `0.0007924005598230721` | same test and `acceptance` prints | verified |
@@ -436,8 +436,9 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | V01 | 2D inflow/outflow Poiseuille mid-channel L2 error (%) | `0.0827` | `cargo test -p physis-discir --test inflow_outflow_channel -- --nocapture` prints `0.0827%` | verified |
 | V02 | 2D channel outlet/inlet flux mismatch | `1.080e-13` | same test prints `relative mismatch=1.080e-13` | verified |
 | V03 | 2D uniform inlet outlet profile error (%) | `0.160` | same test prints `x = 1.938: L2 error vs Poiseuille = 0.160%` | verified |
-| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St (printed; test asserts broad bands Cd 2.0–3.5 / St 0.20–0.31, not these digits) | `3.3563` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2797`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
-| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St (test is `#[ignore]`d by default; asserts bands Cd 3.0–3.45 / St 0.26–0.32) | `3.44` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.290` against the published `3.22`/`0.30`; loose bound and not in the default suite/guard | verified |
+| V04 | Cylinder Re = 100 on 6 cells/D: peak Cd and St (test asserts the peak within 10% of the published 3.23 and St 0.20–0.31, not these digits) | `3.3937` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2797`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
+| V05 | Cylinder Re = 100 refined (12 cells/D): peak Cd and St (test is `#[ignore]`d by default; asserts the peak within 10% of the published 3.23 and St 0.28–0.32) | `3.51` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.290` against the published peak `3.22`–`3.24` and `0.295`–`0.305`; not in the default suite/guard | verified |
+| V25 | Cylinder Re = 100 converged (24 cells/D, half channel): peak Cd and St (test is `#[ignore]`d by default; asserts the peak within 2% of the published 3.23 and St 0.295–0.305) | `3.26` | same command; St `0.302`; not in the default suite/guard | verified |
 | V06 | Cylinder Re = 200 on 6 cells/D: Cd and St (printed; test asserts bands Cd 1.5–3.5 / St 0.20–0.32) | `3.0640` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2926`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | V07 | Rayleigh–Bénard Ra = 5000 Nu vs Clever & Busse 2.112 (+1.3%) | `2.1393` | `cargo test -p physis-discir --test rayleigh_benard_finite_amplitude -- --nocapture` | verified |
 | V08 | Rayleigh–Bénard Ra = 3000 Nu and rise to Ra = 5000 | `1.6772` | same test prints `+27.6%` | verified |
@@ -494,8 +495,9 @@ flow-test rows below were not edited in this review
 | --- | --- | --- | --- |
 | T11 / architecture 3D natural convection | Nu 4.71 vs Churchill 6.21 | printed; `nusselt_steady > 2.0` and within 30% of Churchill 6.21 | **loose bound**; exact Nu is not asserted |
 | T12 plume peak upward velocity | 0.3541 m/s | printed; only peak > mean and mean > 1e-2 | **loose bound**; numeric value not asserted |
-| V04 Re=100 6 cells/D | Cd 3.3563, St 0.2797 | Cd in 2.0–3.5 and > unconfined; St in 0.20–0.31 | **broad bands**; digits not asserted |
-| V05 Re=100 12 cells/D | Cd 3.44, St 0.290 | Cd in 3.0–3.45; St in 0.26–0.32; test `#[ignore]`d by default | **broad bands**; not in the default suite or guard |
+| V04 Re=100 6 cells/D | peak Cd 3.3937, St 0.2797 | peak Cd within 10% of 3.23; mean > unconfined; St in 0.20–0.31 | **bounded** against the published peak; digits not asserted |
+| V05 Re=100 12 cells/D | peak Cd 3.51, St 0.290 | peak Cd within 10% of 3.23; St in 0.28–0.32; test `#[ignore]`d by default | **bounded**; not in the default suite or guard |
+| V25 Re=100 24 cells/D | peak Cd 3.26, St 0.302 | peak Cd within 2% of 3.23; St in 0.295–0.305; test `#[ignore]`d by default | **bounded**; not in the default suite or guard |
 | V06 Re=200 6 cells/D | Cd 3.0640, St 0.2926 | Cd in 1.5–3.5 and >1.2× unconfined; St in 0.20–0.32 | **broad bands**; digits not asserted |
 | V22 heat3d_mode | order 2.011 | order in 1.8–2.2; only grids 16→32 (two levels) | **bounded**; E2 policy asks three levels |
 | EQ-05 / capability matrix | Ghia max\|Δu\| 0.00410; de Vahl Davis +0.19%/+1.12% | Ghia asserted <0.03; de Vahl Davis asserted <2% | asserted bounds documented in the matrix; quoted measurements are not separately pinned |
@@ -504,8 +506,8 @@ The wave-1 review separately records that the cylinder and Clever & Busse
 subclaims in EQ-05 are not E3; the matrix row states those caveats
 (`docs/capability-matrix.md`, Continuum flow and heat). Rows still needing a
 test-owner refresh after code fixes in this review: T11/T12
-(`natural_convection3d`), V04–V06 (`cylinder_drag`, including un-ignoring the
-refined case where appropriate), and V22 (`heat3d_mode` third grid for the
+(`natural_convection3d`), V06 (`cylinder_drag` at Re = 200, which has no
+published confined value to hold it to), and V22 (`heat3d_mode` third grid for the
 E2 convergence policy).
 
 ## Excluded (non-deterministic or hardware-dependent)

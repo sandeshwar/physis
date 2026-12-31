@@ -394,8 +394,8 @@ naming the declaration; a checker error exits `1` before any stepping starts.
 The solver's quantitative validation lives in the crate test suites rather than
 the CLI: `cargo test -p physis-discir` covers the 2D and 3D channel Poiseuille
 flows (inflow/outflow boundaries with a homogeneous Dirichlet pressure outlet in
-2D and 3D), the parabolic-inlet cylinder at Re = 100 and 200 (the 12-cell/D refinement
-runs with `--ignored` in release), de Vahl Davis and finite-amplitude
+2D and 3D), the parabolic-inlet cylinder at Re = 100 and 200 (the 12- and 24-cell/D
+refinements run with `--ignored` in release), de Vahl Davis and finite-amplitude
 Rayleigh–Bénard convection, 3D Taylor–Green and Poisson convergence, the 3D
 square duct, temporal order and conjugate convection;
 `cargo test -p physis-mpm --test resample3d` covers 3D resampling and
